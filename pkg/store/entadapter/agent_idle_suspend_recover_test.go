@@ -119,6 +119,35 @@ func TestAgentStore_IdleSuspendRecover(t *testing.T) {
 		assert.ErrorIs(t, s.UpdateAgentStatus(ctx, a.ID, recoverUpdate(a.ID, until)), store.ErrIdleSuspendPrecondition)
 	})
 
+	t.Run("runtime Phase=suspended heartbeat on expired claim coalesces to stopped and recovers once", func(t *testing.T) {
+		a, until := claimed(t, "rec-native-suspended", true)
+		require.NoError(t, s.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{
+			Phase:              string(state.PhaseSuspended),
+			ContainerStatus:    "suspended",
+			Heartbeat:          true,
+			ReportSource:       store.StatusReportSourceRuntime,
+			ReportRunID:        runIDs[a.ID],
+			GuardReincarnation: true,
+		}))
+		mid, err := s.GetAgent(ctx, a.ID)
+		require.NoError(t, err)
+		assert.Equal(t, string(state.PhaseStopped), mid.Phase, "runtime Phase=suspended heartbeat must coalesce to stopped while expired idle-suspend claim is unsettled")
+		assert.Empty(t, mid.SuspendReason)
+		assert.False(t, mid.IdleSuspendClaimLeaseActive)
+		assert.True(t, mid.IdleSuspendClaimActive, "expired unsettled claim must remain active until recovery settles it")
+		assert.True(t, listed(t, a.ID), "ListExpiredIdleSuspendClaims must include coalesced runtime-suspended rows")
+
+		require.NoError(t, s.UpdateAgentStatus(ctx, a.ID, recoverUpdate(a.ID, until)))
+		got, err := s.GetAgent(ctx, a.ID)
+		require.NoError(t, err)
+		assert.Equal(t, string(state.PhaseSuspended), got.Phase)
+		assert.Equal(t, string(state.SuspendReasonIdle), got.SuspendReason)
+		assert.Nil(t, got.IdleSuspendClaimUntil)
+		assert.False(t, got.IdleSuspendClaimActive)
+		assert.False(t, listed(t, a.ID))
+		assert.ErrorIs(t, s.UpdateAgentStatus(ctx, a.ID, recoverUpdate(a.ID, until)), store.ErrIdleSuspendPrecondition)
+	})
+
 	t.Run("an unexpired claim is never recovered", func(t *testing.T) {
 		a, until := claimed(t, "rec-active", false)
 		setPhase(t, a.ID, string(state.PhaseStopped))
@@ -259,7 +288,7 @@ func TestAgentStore_IdleSuspendRecover(t *testing.T) {
 		assert.Equal(t, "abandoned", got.Message)
 
 		// The marker keeps the row out of the candidate query and ClaimIdleSuspend.
-		cands, err := s.ListIdleSuspendCandidates(ctx, time.Now().Add(time.Hour), time.Now().Add(-time.Hour), time.Now(), time.Now().Add(-3*time.Hour), nil, 0)
+		cands, err := s.ListIdleSuspendCandidates(ctx, time.Now().Add(time.Hour), time.Now().Add(-time.Hour), time.Now(), time.Now().Add(-3*time.Hour), nil, 0, false)
 		require.NoError(t, err)
 		for _, c := range cands {
 			assert.NotEqual(t, a.ID, c.ID, "backoff: not a candidate")

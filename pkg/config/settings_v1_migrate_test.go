@@ -251,13 +251,11 @@ profiles:
 
 	result, err := MigrateSettingsFile(tmpDir, false)
 	require.NoError(t, err)
+	assert.NotEmpty(t, result.Warnings)
 
-	assert.True(t, result.StateMigrated)
-
-	// Verify state.yaml was created with the timestamp
-	state, err := LoadProjectState(tmpDir)
-	require.NoError(t, err)
-	assert.Equal(t, "2024-06-15T10:30:00Z", state.LastSyncedAt)
+	// state.yaml is no longer written on migration.
+	_, err = os.Stat(filepath.Join(tmpDir, "state.yaml"))
+	assert.True(t, os.IsNotExist(err))
 }
 
 func TestMigrateSettingsFile_BackupExists(t *testing.T) {
@@ -759,4 +757,66 @@ profiles:
 	// Also verify the raw YAML contains snake_case, not camelCase
 	assert.Contains(t, string(newData), "auth_selected_type")
 	assert.NotContains(t, string(newData), "auth_selectedType")
+}
+
+// TestConvertGlobalToV1ServerConfig_GCPProjectID pins that
+// ConvertGlobalToV1ServerConfig carries Hub.GCPProjectID into
+// server.hub.gcp_project_id (ptone/scion#5894).
+func TestConvertGlobalToV1ServerConfig_GCPProjectID(t *testing.T) {
+	gc := &GlobalConfig{
+		Hub: HubServerConfig{
+			GCPProjectID: "my-gcp-project-123",
+		},
+	}
+	v1 := ConvertGlobalToV1ServerConfig(gc)
+	require.NotNil(t, v1)
+	require.NotNil(t, v1.Hub)
+	assert.Equal(t, "my-gcp-project-123", v1.Hub.GCPProjectID)
+}
+
+// TestMigrateSettingsFile_ServerYAML_GCPProjectID pins that migrating a legacy
+// server.yaml with hub.gcpProjectId carries the value into
+// server.hub.gcp_project_id in the migrated settings.yaml and that it takes
+// effect when loaded back (ptone/scion#5894).
+func TestMigrateSettingsFile_ServerYAML_GCPProjectID(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	legacySettings := `
+active_profile: local
+default_template: gemini
+harnesses:
+  gemini:
+    image: example.com/gemini:latest
+    user: scion
+runtimes:
+  docker: {}
+profiles:
+  local:
+    runtime: docker
+`
+	serverYAML := `
+hub:
+  port: 9810
+  gcpProjectId: my-legacy-gcp-project
+`
+	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "settings.yaml"), []byte(legacySettings), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "server.yaml"), []byte(serverYAML), 0644))
+
+	result, err := MigrateSettingsFile(tmpDir, false)
+	require.NoError(t, err)
+	assert.True(t, result.ServerMigrated)
+
+	newData, err := os.ReadFile(filepath.Join(tmpDir, "settings.yaml"))
+	require.NoError(t, err)
+	assert.Contains(t, string(newData), "gcp_project_id: my-legacy-gcp-project")
+
+	var vs VersionedSettings
+	require.NoError(t, yaml.Unmarshal(newData, &vs))
+	require.NotNil(t, vs.Server)
+	require.NotNil(t, vs.Server.Hub)
+	assert.Equal(t, "my-legacy-gcp-project", vs.Server.Hub.GCPProjectID)
+
+	loaded, err := LoadGlobalConfig(tmpDir)
+	require.NoError(t, err)
+	assert.Equal(t, "my-legacy-gcp-project", loaded.Hub.GCPProjectID)
 }

@@ -87,6 +87,7 @@ const TEXT = 'We ship in Q3.\n';
 /** Stand-in for <scion-review-editor>: records calls, returns a set text. */
 class FakeReviewEditor extends HTMLElement {
   content = '';
+  baseContent?: string;
   next: string | null = null;
   /** flush() reports that the document cannot be written. */
   unwritable = false;
@@ -95,6 +96,13 @@ class FakeReviewEditor extends HTMLElement {
   scrollInset = 0;
   /** hasOwnMarks() answer. */
   own = false;
+  /** Out-of-mark edits passed from the page (#7506). */
+  outOfMarkEdits: unknown[] = [];
+  activeOutOfMarkIndex = -1;
+  revealed: number[] = [];
+  revealOutOfMarkEdit(index: number): void {
+    this.revealed.push(index);
+  }
   hasOwnMarks(): boolean {
     return this.own;
   }
@@ -1097,26 +1105,40 @@ describe('artifact page: graphical review editor experiment', () => {
     expect(byText(el, '.hint-strip sl-button', 'Open Source view')).toBeDefined();
   });
 
-  it('switching to Source with own suggestions says they become read-only in the graphical view', async () => {
+  it('passes baseContent across Source -> graphical round-trips with no read-only hint', async () => {
     mockFetch();
     const el = await mount(true);
     await startReview(el);
     const editor = $<FakeReviewEditor>(el, 'scion-review-editor')!;
-    // Without own suggestions, no notice.
+    expect(editor.baseContent).toBe(TEXT);
+    editor.own = true;
     await chooseView(el, 'source');
     expect($(el, '.hint-strip')).toBeNull();
     await chooseView(el, 'graphical');
     const again = $<FakeReviewEditor>(el, 'scion-review-editor')!;
-    // Returning from Source opens the text in a new editor: ownership starts over.
     expect(again).not.toBe(editor);
-    again.own = true;
-    await chooseView(el, 'source');
+    expect(again.baseContent).toBe(TEXT);
+    expect($(el, '.hint-strip')).toBeNull();
+  });
+
+  it('shows the unmarked-source fallback hint with Open Source view', async () => {
+    mockFetch();
+    const el = await mount(true);
+    await startReview(el);
+    const editor = $<FakeReviewEditor>(el, 'scion-review-editor')!;
+    editor.dispatchEvent(
+      new CustomEvent('review-hint', {
+        detail: { kind: 'unmarked-source' },
+        bubbles: true,
+        composed: true,
+      })
+    );
+    await settle(el);
     const strip = $(el, '.hint-strip')!;
     expect(strip.textContent).toContain(
-      "Suggestions you've made so far become read-only in the graphical view after you switch to Source."
+      'Existing marks are read-only in the graphical view while text outside marks has changed.'
     );
-    expect(strip.textContent).toContain('You can still change them there.');
-    expect(byText(el, '.hint-strip sl-button', 'Open Source view')).toBeUndefined();
+    expect(byText(el, '.hint-strip sl-button', 'Open Source view')).toBeDefined();
   });
 
   it('Ctrl+Alt+M comments in the source view', async () => {
@@ -1188,5 +1210,167 @@ describe('artifact page: graphical review editor experiment', () => {
     await settle(el);
     expect(writes).toEqual([]);
     expect($(el, '.hint-strip')!.textContent).toContain("Finish the text you're typing first.");
+  });
+
+  it('shows 1-of-N jump controls, per-flag revert, and revert-all while preserving marks (#7506)', async () => {
+    const base = 'Line one.\nLine two.\nLine three.\n';
+    mockFetch(base);
+    const el = await mount(true);
+    await startReview(el);
+    const editor = $<FakeReviewEditor>(el, 'scion-review-editor')!;
+
+    // Simulate two out-of-mark edits alongside a tracked insertion and comment.
+    const broken = 'Line ONE.\nLine {++extra ++}two.\nLine three!{>>keep me<<}\n';
+    editor.dispatchEvent(
+      new CustomEvent('review-change', {
+        detail: { text: broken, blur: false },
+        bubbles: true,
+        composed: true,
+      })
+    );
+    await settle(el);
+
+    const alert = $(el, 'sl-alert.oom-alert')!;
+    expect(alert).not.toBeNull();
+    expect(alert.textContent).toContain('Text outside marks has changed');
+    expect($(el, '.oom-counter')!.textContent).toBe('1 of 2');
+    expect(editor.outOfMarkEdits).toHaveLength(2);
+    expect(byText(el, '.edit-footer sl-button', 'Save review')!.hasAttribute('disabled')).toBe(
+      true
+    );
+
+    // Clicking Next jumps to 2 of 2 and calls revealOutOfMarkEdit(1).
+    $(el, '.oom-next-btn')!.click();
+    await settle(el);
+    expect($(el, '.oom-counter')!.textContent).toBe('2 of 2');
+    expect(editor.revealed).toEqual([1]);
+
+    // Reverting just the first flag keeps the second out-of-mark edit and all marks intact.
+    const firstEdit = editor.outOfMarkEdits[0];
+    editor.dispatchEvent(
+      new CustomEvent('review-revert-unmarked', {
+        detail: { edit: firstEdit, index: 0 },
+        bubbles: true,
+        composed: true,
+      })
+    );
+    await settle(el);
+    expect($(el, '.oom-counter')!.textContent).toBe('1 of 1');
+    expect((el as unknown as { reviewText: string }).reviewText).toContain('{++extra ++}');
+    expect((el as unknown as { reviewText: string }).reviewText).toContain('{>>keep me<<}');
+
+    // Revert all clears remaining out-of-mark edits, preserves all marks, and re-enables Save.
+    $(el, '.oom-revert-all-btn')!.click();
+    await settle(el);
+    expect($(el, 'sl-alert.oom-alert')).toBeNull();
+    expect((el as unknown as { reviewText: string }).reviewText).toBe(
+      'Line one.\nLine {++extra ++}two.\nLine three.{>>keep me<<}\n'
+    );
+    expect(byText(el, '.edit-footer sl-button', 'Save review')!.hasAttribute('disabled')).toBe(
+      false
+    );
+  });
+
+  it('never loses marks, comments, or editor state when a graphical review save is refused with 422 (#7506)', async () => {
+    const base = 'We ship in Q3.\n';
+    mockFetch(base, {
+      write: (_method, url) => {
+        if (url.includes('/finalize')) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: 'unmarked_changes',
+                message: 'unmarked changes',
+                details: {
+                  files: [{ path: 'plan.md', change: 'modified', hunks: [{ line: 1 }] }],
+                },
+              },
+            }),
+            { status: 422, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            artifact: { id: ID },
+            version: { seq: 2, state: 'pending', files: [] },
+            upload: { required: [] },
+          }),
+          { status: 201, headers: { 'Content-Type': 'application/json' } }
+        );
+      },
+    });
+
+    const el = await mount(true);
+    await startReview(el);
+    const editor = $<FakeReviewEditor>(el, 'scion-review-editor')!;
+    const reviewed = 'We {++really ++}ship in Q3.{>>important note<<}\n';
+    editor.dispatchEvent(
+      new CustomEvent('review-change', {
+        detail: { text: reviewed, blur: false },
+        bubbles: true,
+        composed: true,
+      })
+    );
+    await settle(el);
+
+    byText(el, '.edit-footer sl-button', 'Save review')!.click();
+    await settle(el);
+
+    // Editor stays mounted with all marks and comments intact, and the error alert is shown.
+    expect($(el, 'scion-review-editor')).toBe(editor);
+    expect((el as unknown as { reviewText: string }).reviewText).toBe(reviewed);
+    expect(editor.content).toBe(reviewed);
+    const dangerAlert = $(el, 'sl-alert[variant="danger"]');
+    expect(dangerAlert).not.toBeNull();
+    expect(dangerAlert!.textContent).toContain('plan.md (line 1)');
+  });
+
+  it('recomputes revert offsets when graphical flush() returns unflushed marks before an out-of-mark edit (#7506)', async () => {
+    const base = 'Line one.\nLine two.\nLine three.\n';
+    mockFetch(base);
+    const el = await mount(true);
+    await startReview(el);
+    const editor = $<FakeReviewEditor>(el, 'scion-review-editor')!;
+
+    // Initial state has two out-of-mark edits on lines 2 and 3.
+    const broken = 'Line one.\nLine TWO.\nLine THREE.\n';
+    editor.dispatchEvent(
+      new CustomEvent('review-change', {
+        detail: { text: broken, blur: false },
+        bubbles: true,
+        composed: true,
+      })
+    );
+    await settle(el);
+    expect(editor.outOfMarkEdits).toHaveLength(2);
+    const staleFirstEdit = editor.outOfMarkEdits[0];
+
+    // User types a tracked insertion on line 1 (shifting line 2 and 3 offsets by +11),
+    // then immediately clicks single-span Revert before review-change fires.
+    editor.next = '{++note ++}Line one.\nLine TWO.\nLine THREE.\n';
+    editor.dispatchEvent(
+      new CustomEvent('review-revert-unmarked', {
+        detail: { edit: staleFirstEdit, index: 0 },
+        bubbles: true,
+        composed: true,
+      })
+    );
+    await settle(el);
+
+    expect((el as unknown as { reviewText: string }).reviewText).toBe(
+      '{++note ++}Line one.\nLine two.\nLine THREE.\n'
+    );
+    expect($(el, '.oom-counter')!.textContent).toBe('1 of 1');
+
+    // User types another tracked insertion before clicking "Revert all out-of-mark edits"
+    // prior to review-change firing.
+    editor.next = '{++note ++}Line one.{>>ok<<}\nLine two.\nLine THREE.\n';
+    $(el, '.oom-revert-all-btn')!.click();
+    await settle(el);
+
+    expect($(el, 'sl-alert.oom-alert')).toBeNull();
+    expect((el as unknown as { reviewText: string }).reviewText).toBe(
+      '{++note ++}Line one.{>>ok<<}\nLine two.\nLine three.\n'
+    );
   });
 });

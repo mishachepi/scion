@@ -32,6 +32,7 @@ package hub
 //	webhook        — Authenticated via webhook signature (e.g. GitHub X-Hub-Signature-256).
 //	agent-token    — Authenticated via agent JWT token.
 //	oidc-public    — Public OIDC metadata endpoints (no auth, conditionally registered).
+//	scim-token     — Authenticated via SCIM 2.0 bearer token (UnifiedAuthMiddleware Step 0).
 //
 // When adding a new route:
 //  1. Add its handler to registerRoutes() in server.go.
@@ -80,6 +81,7 @@ var routeAuthzManifest = map[string]string{
 	// ── Projects ───────────────────────────────────────────────────────
 	"/api/v1/projects":          "authenticated", // List/create projects
 	"/api/v1/projects/register": "authenticated", // Project registration
+	"/api/v1/projects/import":   "authenticated", // Project template bundle import
 	"/api/v1/projects/":         "authenticated", // Project routes (by-id, nested resources)
 
 	// ── Runtime brokers ────────────────────────────────────────────────
@@ -87,6 +89,7 @@ var routeAuthzManifest = map[string]string{
 	"/api/v1/runtime-brokers/":        "authenticated", // Runtime broker routes
 	"/api/v1/runtime-brokers/connect": "broker-hmac",   // WebSocket control channel — broker HMAC
 	"/api/v1/attachment-deliveries/":  "broker-hmac",   // Attachment delivery capability redemption (broker credential, one 404)
+	"/api/v1/apps/snapshots/":         "broker-hmac",   // Scion Application snapshot manifest & blob download URLs (broker HMAC)
 
 	// ── Templates ──────────────────────────────────────────────────────
 	"/api/v1/templates":  "authenticated", // List/create templates
@@ -129,7 +132,10 @@ var routeAuthzManifest = map[string]string{
 	"/api/v1/pending-secrets/": "authenticated",
 
 	// ── Usage ──────────────────────────────────────────────────────────
-	"/api/v1/usage/me": "authenticated", // Caller's own quota usage
+	"/api/v1/usage/me":         "authenticated", // Caller's own quota usage (distinct from /api/v1/me/usage token usage)
+	"/api/v1/me/usage":         "authenticated", // Caller's own Track 1 token usage (behind tokenomics.usage_ledger)
+	"/api/v1/me/usage/budgets": "authenticated", // Caller's own token budgets (behind tokenomics.usage_ledger + tokenomics.token_budgets)
+	"/api/v1/usage":            "admin",         // Global Track 1 token usage — hub.metrics.read (behind tokenomics.usage_ledger)
 
 	// ── Session metrics ────────────────────────────────────────────────
 	"/api/v1/metrics/session/": "authenticated", // Session metrics (DB-backed)
@@ -165,10 +171,18 @@ var routeAuthzManifest = map[string]string{
 	"/api/v1/users/me/exec-container": "authenticated", // GET/PUT/DELETE: caller's own registration; session/dev credential only (requireSessionCredentialFor)
 
 	// ── Profile decisions roll-up ──────────────────────────────────────
-	"/api/v1/users/me/decisions": "authenticated", // GET: caller's decisions across member projects; session or scoped UAT (project:read + inbox:read for DMs)
+	"/api/v1/users/me/decisions":             "authenticated", // GET: caller's decisions across member projects; session or scoped UAT (project:read + inbox:read for DMs)
+	"/api/v1/users/me/decisions/suggestions": "authenticated", // GET: caller's decision filter suggestions across member projects; session or scoped UAT (project:read + inbox:read for DMs)
+
+	// ── Profile secret requests roll-up ────────────────────────────────
+	"/api/v1/users/me/secret-requests": "authenticated", // GET: caller's open/resolved secret requests across member projects and DMs; interactive session only
+
+	// ── Profile command requests roll-up ───────────────────────────────
+	"/api/v1/users/me/command-requests": "authenticated", // GET: caller's open/resolved command requests as named approver; interactive session only
 
 	// ── Profile inbox summary ──────────────────────────────────────────
-	"/api/v1/users/me/inbox/summary": "authenticated", // GET: caller's inbox summary across categories; session or UAT with inbox:read
+	"/api/v1/users/me/inbox/summary":   "authenticated", // GET: caller's inbox summary across categories; session or UAT with inbox:read
+	"/api/v1/users/me/messages/stream": "authenticated", // GET (SSE): caller's best-effort inbox message stream; session, UAT (inbox:read + REST conversation scopes), or project visitor (federation.project_visitors); gated by hub.mcp_server
 
 	// ── Hub-scoped injected skills ─────────────────────────────────────
 	"/api/v1/hub/settings/injected-skills": "authenticated", // GET: authenticated (any user), PUT: admin (role check in handler)
@@ -191,6 +205,7 @@ var routeAuthzManifest = map[string]string{
 	"/api/v1/admin/maintenance/operations":       "admin", // Maintenance operations
 	"/api/v1/admin/maintenance/operations/":      "admin", // Maintenance operation by ID
 	"/api/v1/admin/maintenance/migrations/":      "admin", // Maintenance migrations
+	"/api/v1/admin/attachments/backfill":         "admin", // Legacy attachment backfill into artifact service
 	"/api/v1/admin/maintenance/check-updates":    "admin", // Check for updates
 	"/api/v1/admin/maintenance/update-available": "admin", // Update availability status
 	"/api/v1/admin/maintenance/restart":          "admin", // Restart hub
@@ -200,6 +215,8 @@ var routeAuthzManifest = map[string]string{
 	"/api/v1/admin/scheduler":                    "admin", // Scheduler status
 	"/api/v1/admin/allow-list":                   "admin", // Allow list management
 	"/api/v1/admin/allow-list/":                  "admin", // Allow list by email
+	"/api/v1/admin/federated-workloads":          "admin", // Federated workload registration and listing
+	"/api/v1/admin/federated-workloads/":         "admin", // Federated workload read by ID
 	"/api/v1/admin/users/invite/bulk":            "admin", // Bulk user invite
 	"/api/v1/admin/users/invite":                 "admin", // User invite
 	"/api/v1/admin/invites":                      "admin", // List invites
@@ -229,15 +246,24 @@ var routeAuthzManifest = map[string]string{
 	"/api/v1/admin/experiments":                  "admin", // Admin experiment overrides
 	"/api/v1/admin/profiling":                    "admin", // Admin profiling switches (session only)
 	"/api/v1/admin/chat-retention":               "admin", // Admin chat retention settings (session only)
+	"/api/v1/admin/decision-retention":           "admin", // Admin decision retention settings (session only)
 	"/api/v1/admin/system-one/adapters":          "admin", // System One provider adapter capabilities (session only; 404 when hub.system_one is off)
 	"/api/v1/admin/system-one/instances":         "admin", // System One provider instances (session only; 404 when hub.system_one is off)
-	"/api/v1/admin/system-one/instances/":        "admin", // System One provider instance by name and probe (session only; 404 when hub.system_one is off)
+	"/api/v1/admin/system-one/instances/":        "admin", // System One provider instance by name, probe, and allowlisting projects (session only; 404 when hub.system_one is off)
 	"/api/v1/admin/conduit/grant-keys/rotate":    "admin", // POST: rotate the conduit grant signing key; returns kids and timestamps only; 404 when hub.conduit is off
 	"/api/v1/admin/conduit/grant-keys/revoke":    "admin", // POST {kid}: revoke a conduit grant key at once; returns the kid only; 404 when hub.conduit is off
 	"/api/v1/admin/keys/status":                  "admin", // GET: this instance's server key status report (IDs, deadlines, counts; never key material); platform admin only; 404 when server.secret_rotation is off
 	"/api/v1/admin/limits":                       "admin", // Admin limits
 	"/api/v1/admin/limits/":                      "admin", // Admin limit by ID
 	"/api/v1/admin/entitlements/":                "admin", // Admin entitlement by ID
+	"/api/v1/admin/pricing/overrides":            "admin", // Hub pricing overrides (behind tokenomics.pricing)
+	"/api/v1/admin/pricing/overrides/":           "admin", // Hub pricing override by ID (behind tokenomics.pricing)
+	"/api/v1/admin/pricing/aliases":              "admin", // Hub pricing aliases (behind tokenomics.pricing)
+	"/api/v1/admin/pricing/aliases/":             "admin", // Hub pricing alias by ID (behind tokenomics.pricing)
+	"/api/v1/admin/pricing/catalog":              "admin", // Hub pricing catalog lookup (behind tokenomics.pricing)
+	"/api/v1/admin/pricing/quote":                "admin", // Hub pricing quote preview (behind tokenomics.pricing)
+	"/api/v1/admin/pricing/export":               "admin", // Hub pricing config export (behind tokenomics.pricing)
+	"/api/v1/admin/pricing/import":               "admin", // Hub pricing config import (behind tokenomics.pricing)
 	"/api/v1/admin/usage":                        "admin", // Admin usage
 	"/api/v1/admin/usage/":                       "admin", // Admin usage by limit
 	"/api/v1/admin/roles":                        "admin", // Admin roles
@@ -245,6 +271,7 @@ var routeAuthzManifest = map[string]string{
 	"/api/v1/admin/roles/export":                 "admin", // Admin roles export
 	"/api/v1/admin/roles/import":                 "admin", // Admin roles import
 	"/api/v1/admin/role-bindings":                "admin", // Admin role bindings
+	"/api/v1/admin/role-bindings/replace":        "admin", // Admin role binding atomic replace
 	"/api/v1/admin/role-bindings/":               "admin", // Admin role binding by ID
 	"/api/v1/admin/permissions":                  "admin", // Admin permissions
 	"/api/v1/admin/access-constraints":           "admin", // Admin access constraints
@@ -270,8 +297,9 @@ var routeAuthzManifest = map[string]string{
 	"/api/v1/messages/":             "authenticated", // Message routes
 	"/api/v1/message-channels":      "authenticated", // Message channels
 	"/api/v1/conversations":         "authenticated", // List/create conversations
-	"/api/v1/conversations/":        "authenticated", // Conversation routes
+	"/api/v1/conversations/":        "authenticated", // Conversation routes (GET, DELETE/archive/unarchive behind hub.conversation_lifecycle, messages, reactions behind web.chat_reactions, watch, default-agent, participants, leave, attachment download)
 	"/api/v1/conversations/resolve": "authenticated", // Resolve a conversation reference
+	"/api/v1/conversations/bulk":    "authenticated", // Bulk archive/delete inactive conversations (behind hub.conversation_lifecycle)
 	"/api/v1/thread-groups":         "authenticated", // List/create thread groups
 	"/api/v1/thread-groups/":        "authenticated", // Thread group routes
 
@@ -293,6 +321,7 @@ var routeAuthzManifest = map[string]string{
 	"/api/v1/decisions/":                 "authenticated", // Decision prompt decisions (read, answer)
 	"/api/v1/decision-prompts/":          "authenticated", // Decision prompt set answers and dismissal
 	"/api/v1/secret-requests/":           "authenticated", // Secret request card read, fulfill, and dismiss (session-only; agent.read / agent.attach)
+	"/api/v1/command-requests/":          "authenticated", // Command request read, approve, and dismiss (session-only; recipient / named approver; 404 when hub.command_requests is off)
 	"/api/v1/chat/stars":                 "authenticated", // Caller's starred messages in one conversation; 404 when the experiment is off
 	"/api/v1/chat/stars/":                "authenticated", // Star state, star detail, star add/remove (caller's own); 404 when the experiment is off
 	"/api/v1/chat/starred-conversations": "authenticated", // Caller's conversations with starred messages (the Starred rail); 404 when the experiment is off
@@ -324,12 +353,15 @@ var routeAuthzManifest = map[string]string{
 	"/api/v1/agent/decisions/":         "agent-token", // Agent decision show, interpreted answers, and withdraw (self-scoped; 404 when web.decisions is off)
 	"/api/v1/agent/secret-requests":    "agent-token", // Agent secret-request list (self-scoped; 404 when hub.agent_secrets is off)
 	"/api/v1/agent/secret-requests/":   "agent-token", // Agent secret-request withdraw (self-scoped; 404 when hub.agent_secrets is off)
+	"/api/v1/agent/command-requests":   "agent-token", // Agent command-request list (self-scoped; 404 when hub.command_requests is off)
+	"/api/v1/agent/command-requests/":  "agent-token", // Agent command-request withdraw (self-scoped; 404 when hub.command_requests is off)
 
 	// ── Public settings ────────────────────────────────────────────────
 	"/api/v1/settings/public":       "authenticated", // Public settings — requires session despite name
 	"GET /api/v1/test-infra/status": "public",        // Test-identity gate status for the web banner — no auth (ptone/scion#4240)
 	"POST /api/v1/csp-reports":      "public",        // Browser policy reports for the web pages — no auth, rate limited, log only (ptone/scion#5912)
 	"/api/v1/experiments":           "authenticated", // Resolved experiment map — any signed-in identity (#2217)
+	"GET /api/v1/scm/providers":     "authenticated", // Built-in SaaS SCM provider host table (ptone/scion#1421)
 	"/api/v1/profiling":             "authenticated", // Profiling switches the web client acts on — any signed-in identity
 
 	// ── GitHub App integration (method-scoped) ────────────────────────
@@ -345,8 +377,47 @@ var routeAuthzManifest = map[string]string{
 	"GET /api/v1/github-app/repo-routing":                   "authenticated", // List GitHub App trigger repo routing
 	"PUT /api/v1/github-app/repo-routing/{owner}/{repo}":    "authenticated", // Set GitHub App trigger repo primary project
 	"DELETE /api/v1/github-app/repo-routing/{owner}/{repo}": "authenticated", // Delete GitHub App trigger repo primary project
-	"GET /api/v1/trigger-presets":                           "authenticated", // List trigger rule preset schemas (stateless; 404 when hub.github_triggers is off)
-	"POST /api/v1/trigger-presets/compile":                  "authenticated", // Compile trigger rule preset form (stateless; 404 when hub.github_triggers is off)
+	"GET /api/v1/trigger-presets":                           "authenticated", // List trigger rule preset schemas (stateless; 404 when no preset source kind is enabled)
+	"POST /api/v1/trigger-presets/compile":                  "authenticated", // Compile trigger rule preset form (optional project_id authorizes project read; 404 when no preset source kind is enabled)
+
+	// ── Jira Cloud integration (method-scoped, gated by hub.jira_integration) ──
+	"GET /api/v1/jira":                               "authenticated", // Get Jira Cloud site config and readiness
+	"PUT /api/v1/jira":                               "authenticated", // Update Jira Cloud site config
+	"DELETE /api/v1/jira":                            "authenticated", // Disconnect Jira Cloud site config
+	"POST /api/v1/jira/webhook-secret/rotate":        "authenticated", // Rotate Jira Cloud webhook signing secret
+	"GET /api/v1/jira/links":                         "authenticated", // List all Jira-linked Scion projects (admin overview)
+	"GET /api/v1/jira/service-accounts":              "authenticated", // List Hub-pool Jira Atlassian service accounts
+	"POST /api/v1/jira/service-accounts":             "authenticated", // Register a Hub-pool Jira Atlassian service account
+	"PUT /api/v1/jira/service-accounts/{id}":         "authenticated", // Update a Hub-pool Jira Atlassian service account
+	"DELETE /api/v1/jira/service-accounts/{id}":      "authenticated", // Delete a Hub-pool Jira Atlassian service account
+	"POST /api/v1/jira/service-accounts/{id}/verify": "authenticated", // Verify a Hub-pool Jira Atlassian service account
+
+	// ── SCIM 2.0 provisioning admin control plane (gated by hub.scim_provisioning, super-admin only) ──
+	"GET /api/v1/admin/scim/config":              "authenticated", // Get effective SCIM 2.0 provisioning config
+	"PUT /api/v1/admin/scim/config":              "authenticated", // Update SCIM 2.0 provisioning config (session only)
+	"GET /api/v1/admin/scim/tokens":              "authenticated", // List SCIM 2.0 bearer token metadata
+	"POST /api/v1/admin/scim/tokens":             "authenticated", // Create a SCIM 2.0 bearer token (session only)
+	"POST /api/v1/admin/scim/tokens/{id}/revoke": "authenticated", // Revoke a SCIM 2.0 bearer token (session only)
+	"DELETE /api/v1/admin/scim/tokens/{id}":      "authenticated", // Delete a SCIM 2.0 bearer token (session only)
+
+	// ── SCIM 2.0 provisioning protocol surface (gated by hub.scim_provisioning + SCIMConfig.Enabled, SCIM bearer token only) ──
+	"GET /scim/v2/ServiceProviderConfig": "scim-token", // SCIM 2.0 ServiceProviderConfig discovery
+	"GET /scim/v2/ResourceTypes":         "scim-token", // SCIM 2.0 ResourceTypes discovery list
+	"GET /scim/v2/ResourceTypes/{id}":    "scim-token", // SCIM 2.0 ResourceType discovery by ID
+	"GET /scim/v2/Schemas":               "scim-token", // SCIM 2.0 Schemas discovery list
+	"GET /scim/v2/Schemas/{id}":          "scim-token", // SCIM 2.0 Schema discovery by URN
+	"GET /scim/v2/Users":                 "scim-token", // SCIM 2.0 list/filter human users
+	"POST /scim/v2/Users":                "scim-token", // SCIM 2.0 provision human user
+	"GET /scim/v2/Users/{id}":            "scim-token", // SCIM 2.0 get human user by ID
+	"PUT /scim/v2/Users/{id}":            "scim-token", // SCIM 2.0 replace human user
+	"PATCH /scim/v2/Users/{id}":          "scim-token", // SCIM 2.0 patch human user / offboard
+	"DELETE /scim/v2/Users/{id}":         "scim-token", // SCIM 2.0 delete or deactivate human user
+	"GET /scim/v2/Groups":                "scim-token", // SCIM 2.0 list/filter eligible groups
+	"POST /scim/v2/Groups":               "scim-token", // SCIM 2.0 create group
+	"GET /scim/v2/Groups/{id}":           "scim-token", // SCIM 2.0 get eligible group by ID
+	"PUT /scim/v2/Groups/{id}":           "scim-token", // SCIM 2.0 replace eligible group & user members
+	"PATCH /scim/v2/Groups/{id}":         "scim-token", // SCIM 2.0 patch eligible group & user members
+	"DELETE /scim/v2/Groups/{id}":        "scim-token", // SCIM 2.0 delete eligible group
 
 	// ── Hub test identities (test_identity.issue; 404 unless enabled) ──
 	"POST /api/v1/test-identities":                     "authenticated", // Issue a test identity
@@ -373,6 +444,9 @@ var routeAuthzManifest = map[string]string{
 	"/api/v1/teams/link":           "authenticated", // Teams account linking
 	"/api/v1/teams/link/verify":    "authenticated", // Teams link verification
 	"/api/v1/teams/link/status":    "authenticated", // Teams link status
+	"/api/v1/slack/link":           "authenticated", // Slack account linking
+	"/api/v1/slack/link/verify":    "authenticated", // Slack link verification
+	"/api/v1/slack/link/status":    "authenticated", // Slack link status
 
 	// ── Resource import ────────────────────────────────────────────────
 	"/api/v1/resources/import":   "authenticated", // Resource import (templates + harness-configs)
@@ -380,7 +454,8 @@ var routeAuthzManifest = map[string]string{
 
 	// ── Webhooks ───────────────────────────────────────────────────────
 	"/api/v1/webhooks/github": "webhook", // GitHub webhook — signature verification
-	"/api/v1/hooks/{id}":      "webhook", // Generic webhook ingress — scion_v1 HMAC verification
+	"/api/v1/webhooks/jira":   "webhook", // Jira Cloud webhook — signature verification
+	"/api/v1/hooks/{id}":      "webhook", // Generic webhook ingress — dual-posture HMAC or hub_token (webhook_endpoint.send)
 	"/github-app/setup":       "public",  // GitHub App post-install callback — browser redirect
 
 	// ── Workstation-only system endpoints ──────────────────────────────

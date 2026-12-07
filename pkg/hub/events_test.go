@@ -20,6 +20,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -221,6 +222,7 @@ func TestChannelEventPublisher_PublishAgentCreated(t *testing.T) {
 	agent := &store.Agent{
 		ID:              "a1",
 		ProjectID:       "g1",
+		ProjectSlug:     "my-project",
 		Name:            "test-agent",
 		Slug:            "test-agent",
 		Template:        "claude",
@@ -241,7 +243,7 @@ func TestChannelEventPublisher_PublishAgentCreated(t *testing.T) {
 		if err := json.Unmarshal(evt.Data, &data); err != nil {
 			t.Fatalf("unmarshal: %v", err)
 		}
-		if data.AgentID != "a1" || data.Name != "test-agent" || data.Template != "claude" {
+		if data.AgentID != "a1" || data.ProjectSlug != "my-project" || data.Name != "test-agent" || data.Template != "claude" {
 			t.Errorf("unexpected identity data: %+v", data)
 		}
 		if data.Phase != "created" || data.Activity != "working" || data.ContainerStatus != "running" {
@@ -258,6 +260,13 @@ func TestChannelEventPublisher_PublishAgentCreated(t *testing.T) {
 	case evt := <-projectCh:
 		if evt.Subject != "project.g1.agent.created" {
 			t.Errorf("got subject %q, want %q", evt.Subject, "project.g1.agent.created")
+		}
+		var data AgentCreatedEvent
+		if err := json.Unmarshal(evt.Data, &data); err != nil {
+			t.Fatalf("unmarshal project event: %v", err)
+		}
+		if data.ProjectSlug != "my-project" {
+			t.Errorf("got projectSlug %q, want %q", data.ProjectSlug, "my-project")
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timeout waiting for project agent created event")
@@ -698,6 +707,76 @@ func TestChannelEventPublisher_Close(t *testing.T) {
 	pub.Close()
 }
 
+func TestChannelEventPublisher_SubscribeAfterClose(t *testing.T) {
+	pub := NewChannelEventPublisher()
+	pub.Close()
+
+	ch, unsub := pub.Subscribe("agent.>")
+	defer unsub()
+
+	// Calling Close() again is a no-op because p.closed is already true.
+	pub.Close()
+
+	select {
+	case _, ok := <-ch:
+		if ok {
+			t.Fatal("expected closed channel from Subscribe after Close()")
+		}
+	default:
+		t.Fatal("Subscribe after Close() returned an open channel that would block readers")
+	}
+
+	// Unsubscribe must be a safe no-op and no subscriber should remain registered.
+	unsub()
+	pub.mu.RLock()
+	remaining := len(pub.subscribers["agent.>"])
+	pub.mu.RUnlock()
+	if remaining != 0 {
+		t.Fatalf("expected 0 registered subscribers after Close(), got %d", remaining)
+	}
+}
+
+func TestChannelEventPublisher_SubscribeConcurrentWithClose(t *testing.T) {
+	const workers = 16
+	pub := NewChannelEventPublisher()
+
+	start := make(chan struct{})
+	chs := make([]<-chan Event, workers)
+	unsubs := make([]func(), workers)
+
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			chs[idx], unsubs[idx] = pub.Subscribe("agent.>")
+		}(i)
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		pub.Close()
+	}()
+
+	close(start)
+	wg.Wait()
+
+	for i, ch := range chs {
+		select {
+		case _, ok := <-ch:
+			if ok {
+				t.Fatalf("subscriber %d channel still open with value after Close()", i)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("subscriber %d channel was not closed after Close()", i)
+		}
+		unsubs[i]()
+	}
+}
+
 func TestChannelEventPublisher_WildcardSubscription(t *testing.T) {
 	pub := NewChannelEventPublisher()
 	defer pub.Close()
@@ -951,18 +1030,21 @@ func TestPublishUserMessage_ChatMessageSubject(t *testing.T) {
 
 	topicUUID := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 	msg := &store.Message{
-		ID:          "msg-1",
-		ProjectID:   "proj1",
-		Sender:      "agent:coder",
-		SenderID:    "agent-uuid-1",
-		Recipient:   "user:alice",
-		RecipientID: "user-uuid-1",
-		Msg:         "hello from agent",
-		Type:        "assistant-reply",
-		Channel:     "web",
-		ThreadID:    topicUUID,
-		CreatedAt:   time.Now(),
+		ID:             "msg-1",
+		ProjectID:      "proj1",
+		Sender:         "agent:coder",
+		SenderID:       "agent-uuid-1",
+		Recipient:      "user:alice",
+		RecipientID:    "user-uuid-1",
+		Msg:            "hello from agent",
+		Type:           "assistant-reply",
+		Channel:        "web",
+		ConversationID: "conv-topic-1",
+		CreatedAt:      time.Now(),
 	}
+	pub.SetConversationResolver(func(_ context.Context, _ string) (string, string) {
+		return "group", topicUUID
+	})
 
 	pub.PublishUserMessage(context.Background(), msg, nil, nil)
 
@@ -993,20 +1075,23 @@ func TestPublishUserMessage_NoChatMessageForDM(t *testing.T) {
 
 	// DM thread_id should NOT produce a project.*.chat.message event.
 	msg := &store.Message{
-		ID:          "msg-2",
-		ProjectID:   "proj1",
-		Sender:      "agent:coder",
-		SenderID:    "agent-uuid-1",
-		Recipient:   "user:alice",
-		RecipientID: "user-uuid-1",
-		Msg:         "DM message",
-		Type:        "assistant-reply",
-		Channel:     "web",
-		ThreadID:    "dm:agent:agent-uuid-1:user:user-uuid-1",
-		CreatedAt:   time.Now(),
+		ID:             "msg-2",
+		ProjectID:      "proj1",
+		Sender:         "agent:coder",
+		SenderID:       "agent-uuid-1",
+		Recipient:      "user:alice",
+		RecipientID:    "user-uuid-1",
+		Msg:            "DM message",
+		Type:           "assistant-reply",
+		Channel:        "web",
+		ConversationID: "conv-dm-1",
+		CreatedAt:      time.Now(),
 	}
+	pub.SetConversationResolver(func(_ context.Context, _ string) (string, string) {
+		return "direct", "dm:agent:agent-uuid-1:user:user-uuid-1"
+	})
 
-	pub.PublishUserMessage(context.Background(), msg, nil, nil)
+	pub.PublishUserMessage(context.Background(), msg, nil, nil, WithChatConversationKind("direct"))
 
 	select {
 	case evt := <-ch:
@@ -1025,18 +1110,21 @@ func TestPublishUserMessage_NoChatMessageForLegacyThread(t *testing.T) {
 
 	// Legacy agent:<slug> thread_id should NOT produce chat.message.
 	msg := &store.Message{
-		ID:          "msg-3",
-		ProjectID:   "proj1",
-		Sender:      "agent:coder",
-		SenderID:    "agent-uuid-1",
-		Recipient:   "user:alice",
-		RecipientID: "user-uuid-1",
-		Msg:         "legacy",
-		Type:        "assistant-reply",
-		Channel:     "web",
-		ThreadID:    "agent:coder",
-		CreatedAt:   time.Now(),
+		ID:             "msg-3",
+		ProjectID:      "proj1",
+		Sender:         "agent:coder",
+		SenderID:       "agent-uuid-1",
+		Recipient:      "user:alice",
+		RecipientID:    "user-uuid-1",
+		Msg:            "legacy",
+		Type:           "assistant-reply",
+		Channel:        "web",
+		ConversationID: "conv-legacy-1",
+		CreatedAt:      time.Now(),
 	}
+	pub.SetConversationResolver(func(_ context.Context, _ string) (string, string) {
+		return "group", "agent:coder"
+	})
 
 	pub.PublishUserMessage(context.Background(), msg, nil, nil)
 
@@ -1056,18 +1144,21 @@ func TestPublishUserMessage_NoChatMessageForNonWebChannel(t *testing.T) {
 	defer unsub()
 
 	msg := &store.Message{
-		ID:          "msg-4",
-		ProjectID:   "proj1",
-		Sender:      "agent:coder",
-		SenderID:    "agent-uuid-1",
-		Recipient:   "user:alice",
-		RecipientID: "user-uuid-1",
-		Msg:         "discord message",
-		Type:        "assistant-reply",
-		Channel:     "discord",
-		ThreadID:    "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
-		CreatedAt:   time.Now(),
+		ID:             "msg-4",
+		ProjectID:      "proj1",
+		Sender:         "agent:coder",
+		SenderID:       "agent-uuid-1",
+		Recipient:      "user:alice",
+		RecipientID:    "user-uuid-1",
+		Msg:            "discord message",
+		Type:           "assistant-reply",
+		Channel:        "discord",
+		ConversationID: "conv-discord-1",
+		CreatedAt:      time.Now(),
 	}
+	pub.SetConversationResolver(func(_ context.Context, _ string) (string, string) {
+		return "group", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	})
 
 	pub.PublishUserMessage(context.Background(), msg, nil, nil)
 
@@ -1146,11 +1237,14 @@ func TestPublishUserMessage_DispatchFailureFields(t *testing.T) {
 				Msg:                   "hello",
 				Type:                  "chat",
 				Channel:               "web",
-				ThreadID:              "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+				ConversationID:        "conv-fail-1",
 				CreatedAt:             time.Now(),
 				DispatchState:         tt.dispatchState,
 				DispatchFailureReason: tt.failureReason,
 			}
+			pub.SetConversationResolver(func(_ context.Context, _ string) (string, string) {
+				return "group", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+			})
 
 			pub.PublishUserMessage(context.Background(), msg, nil, nil)
 
@@ -1208,8 +1302,59 @@ func TestPublishChatTopicEvent(t *testing.T) {
 		if payload.Topic.ID != "topic-1" {
 			t.Errorf("expected topic ID topic-1, got %s", payload.Topic.ID)
 		}
+		if payload.ActorKind != "" || payload.ActorID != "" {
+			t.Errorf("expected empty actor for background ctx, got kind=%q id=%q", payload.ActorKind, payload.ActorID)
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for chat.topic event")
+	}
+}
+
+func TestPublishChatTopicEvent_ActorFromContext(t *testing.T) {
+	pub := NewChannelEventPublisher()
+	defer pub.Close()
+
+	ch, unsub := pub.Subscribe("project.proj1.chat.topic")
+	defer unsub()
+
+	topic := WebChatTopic{
+		ID:        "topic-1",
+		ProjectID: "proj1",
+		Name:      "general",
+	}
+
+	// 1. Authenticated user identity in context populates actorKind/actorId.
+	userCtx := contextWithIdentity(context.Background(), NewAuthenticatedUser("user-42", "u@example.com", "User 42", "member", "web"))
+	pub.PublishChatTopicEvent(userCtx, "proj1", "updated", topic)
+
+	select {
+	case evt := <-ch:
+		var payload TopicEvent
+		if err := json.Unmarshal(evt.Data, &payload); err != nil {
+			t.Fatalf("failed to unmarshal event: %v", err)
+		}
+		if payload.ActorKind != "user" || payload.ActorID != "user-42" {
+			t.Errorf("expected user/user-42, got %q/%q", payload.ActorKind, payload.ActorID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for user-attributed chat.topic event")
+	}
+
+	// 2. Explicit system actor override takes precedence over ambient identity.
+	sysCtx := withTopicEventActor(userCtx, "system", defaultAgentSystemActorAgentDeleted)
+	pub.PublishChatTopicEvent(sysCtx, "proj1", "updated", topic)
+
+	select {
+	case evt := <-ch:
+		var payload TopicEvent
+		if err := json.Unmarshal(evt.Data, &payload); err != nil {
+			t.Fatalf("failed to unmarshal event: %v", err)
+		}
+		if payload.ActorKind != "system" || payload.ActorID != defaultAgentSystemActorAgentDeleted {
+			t.Errorf("expected system/%s, got %q/%q", defaultAgentSystemActorAgentDeleted, payload.ActorKind, payload.ActorID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for system-attributed chat.topic event")
 	}
 }
 
@@ -1234,20 +1379,23 @@ func TestPublishUserMessage_DMChatSubject(t *testing.T) {
 	defer unsubP()
 
 	msg := &store.Message{
-		ID:          "dm-msg-1",
-		ProjectID:   "proj1",
-		Sender:      "user:alice@example.com",
-		SenderID:    userUUID,
-		Recipient:   "agent:coder",
-		RecipientID: agentUUID,
-		Msg:         "hello agent",
-		Type:        "instruction",
-		Channel:     "web",
-		ThreadID:    dmKey,
-		CreatedAt:   time.Now(),
+		ID:             "dm-msg-1",
+		ProjectID:      "proj1",
+		Sender:         "user:alice@example.com",
+		SenderID:       userUUID,
+		Recipient:      "agent:coder",
+		RecipientID:    agentUUID,
+		Msg:            "hello agent",
+		Type:           "instruction",
+		Channel:        "web",
+		ConversationID: "conv-agent-dm-1",
+		CreatedAt:      time.Now(),
 	}
+	pub.SetConversationResolver(func(_ context.Context, _ string) (string, string) {
+		return "direct", dmKey
+	})
 
-	pub.PublishUserMessage(context.Background(), msg, nil, nil)
+	pub.PublishUserMessage(context.Background(), msg, nil, nil, WithChatConversationKind("direct"))
 
 	// Should receive on user.{agentUUID}.chat.dm
 	select {
@@ -1299,20 +1447,23 @@ func TestPublishUserMessage_UserDM_BothSidesReceive(t *testing.T) {
 	defer unsub2()
 
 	msg := &store.Message{
-		ID:          "dm-msg-2",
-		ProjectID:   "",
-		Sender:      "user:alice@example.com",
-		SenderID:    user1,
-		Recipient:   "user:bob@example.com",
-		RecipientID: user2,
-		Msg:         "hey bob",
-		Type:        "chat",
-		Channel:     "web",
-		ThreadID:    dmKey,
-		CreatedAt:   time.Now(),
+		ID:             "dm-msg-2",
+		ProjectID:      "",
+		Sender:         "user:alice@example.com",
+		SenderID:       user1,
+		Recipient:      "user:bob@example.com",
+		RecipientID:    user2,
+		Msg:            "hey bob",
+		Type:           "chat",
+		Channel:        "web",
+		ConversationID: "conv-user-dm-1",
+		CreatedAt:      time.Now(),
 	}
+	pub.SetConversationResolver(func(_ context.Context, _ string) (string, string) {
+		return "direct", dmKey
+	})
 
-	pub.PublishUserMessage(context.Background(), msg, nil, nil)
+	pub.PublishUserMessage(context.Background(), msg, nil, nil, WithChatConversationKind("direct"))
 
 	// Both users should receive the DM event.
 	for _, ch := range []<-chan Event{ch1, ch2} {

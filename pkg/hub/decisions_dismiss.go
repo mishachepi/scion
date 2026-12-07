@@ -204,6 +204,28 @@ func (s *Server) handleDecisionPromptDismiss(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	// Authorize on the prompt's conversation using the exact answer check (D5)
+	// before reading the request body.
+	ds, chatKey, ok := s.loadAuthorizedDecisionPrompt(w, ctx, user, msgID)
+	if !ok {
+		return
+	}
+	// R-B (ptone/scion#10465): rule-proposal cards cannot be dismissed independently
+	// of the proposal (which would orphan the pending proposal).
+	if _, isRP := isRuleProposalChatKey(chatKey); isRP {
+		writeError(w, http.StatusConflict, ErrCodeConflict,
+			"rule-proposal decision cards cannot be dismissed; reject or withdraw the proposal instead", nil)
+		return
+	}
+	// Enforce UAT project boundary on DM prompts (topics are checked inside
+	// authorizeChatSend via loadAuthorizedDecisionPrompt).
+	if token != nil && strings.HasPrefix(chatKey, "dm:") {
+		if !s.newSelfScopeCheck(ctx, token, permInboxWrite).Allows(ds[0].ProjectID) {
+			NotFound(w, "Decision prompt")
+			return
+		}
+	}
+
 	var rawReq DismissDecisionPromptRequest
 	if err := readOptionalDismissJSON(r, &rawReq); err != nil {
 		BadRequest(w, "Invalid request body: "+err.Error())
@@ -228,20 +250,6 @@ func (s *Server) handleDecisionPromptDismiss(w http.ResponseWriter, r *http.Requ
 	}
 	surface := req.Surface
 	trimmedReason := req.Reason
-
-	// Authorize on the prompt's conversation using the exact answer check (D5).
-	ds, chatKey, ok := s.loadAuthorizedDecisionPrompt(w, ctx, user, msgID)
-	if !ok {
-		return
-	}
-	// Enforce UAT project boundary on DM prompts (topics are checked inside
-	// authorizeChatSend via loadAuthorizedDecisionPrompt).
-	if token != nil && strings.HasPrefix(chatKey, "dm:") {
-		if !s.newSelfScopeCheck(ctx, token, permInboxWrite).allows(ds[0].ProjectID) {
-			NotFound(w, "Decision prompt")
-			return
-		}
-	}
 
 	if !s.allowChatSend(w, user.ID(), chatSenderHuman) {
 		return
@@ -459,7 +467,6 @@ func (s *Server) decisionDismissResponseStoreMessage(ctx context.Context, user U
 		Type:           messages.TypeDecisionResponse,
 		AgentID:        first.AskerAgentID,
 		Channel:        "web",
-		ThreadID:       chatKey,
 		ConversationID: first.ConversationID,
 		DispatchState:  store.MessageDispatchDispatched,
 		CreatedAt:      now,
@@ -468,7 +475,7 @@ func (s *Server) decisionDismissResponseStoreMessage(ctx context.Context, user U
 		m.Recipient = "agent:" + first.AskerAgentName
 	} else {
 		m.Recipient = "agent:" + asker.Slug
-		if unreachable, why := s.isAgentUnreachable(asker); unreachable && !s.canAutoWakeDecisionAsker(ctx, asker) {
+		if unreachable, why := s.isAgentUnreachable(asker); unreachable && !s.canAutoWakeDecisionAsker(ctx, asker) && !s.canQueueForSuspendedAgent(ctx, asker) {
 			reason := agentUnreachableReason(why)
 			m.DispatchState = store.MessageDispatchFailed
 			m.DispatchFailureReason = &reason
@@ -597,7 +604,6 @@ func (s *Server) deliverDecisionDismissResponse(ctx context.Context, asker *stor
 		Msg:            text,
 		Type:           messages.TypeDecisionResponse,
 		Channel:        m.Channel,
-		ThreadID:       m.ThreadID,
 		ConversationID: m.ConversationID,
 	}
 	held, err := s.dispatchDecisionResponse(ctx, asker, m, text, sm, func(meta map[string]string) {

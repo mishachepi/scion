@@ -34,6 +34,7 @@ import (
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/authz"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -585,7 +586,7 @@ func TestTestAdmin_Revocation(t *testing.T) {
 		assert.Equal(t, http.StatusUnauthorized, tiAuthMe(t, srv, resp.AccessToken).Code)
 		assert.Equal(t, http.StatusForbidden, withoutRowBlock("/api/v1/admin/roles"), "decide grants nothing when the row block does not run")
 		assert.False(t, srv.authzService.IsHubAdmin(context.Background(), resp.Identity.ID))
-		perms, err := srv.authzService.getEffectivePermissions(context.Background(), store.RoleBindingPrincipalUser, resp.Identity.ID, "", "")
+		perms, err := srv.authzService.GetEffectivePermissions(context.Background(), store.RoleBindingPrincipalUser, resp.Identity.ID, "", "")
 		require.NoError(t, err)
 		assert.Empty(t, perms)
 	})
@@ -715,19 +716,19 @@ func TestTestAdmin_KindDiscipline(t *testing.T) {
 	adminID := resp.Identity.ID
 
 	// kindForPrincipal fails closed on a read error and on an unknown kind.
-	_, err := kindForPrincipalVia(ctx, kindErrStore{Store: s}, nil, adminID)
+	_, err := kindForPrincipalVia(ctx, newKindErrStore(s), nil, adminID)
 	require.Error(t, err)
 	_, err = classifyUserKind(&store.User{ID: "x", Kind: "bogus"})
-	require.ErrorIs(t, err, errUnknownPrincipalKind)
+	require.ErrorIs(t, err, authz.ErrUnknownPrincipalKind)
 	k, err := kindForPrincipalVia(ctx, s, nil, generateID())
 	require.NoError(t, err)
-	assert.False(t, k.isHuman(), "a missing user is never human")
+	assert.False(t, k.IsHuman(), "a missing user is never human")
 	_, reason, err := testAdminRowRejection(ctx, func(context.Context, string) (principalKind, error) {
 		return principalKind{}, errors.New("synthetic kind read failure")
 	}, func(string) bool { return true }, &store.User{ID: adminID}, store.UserRoleMember, time.Now())
 	require.Error(t, err, "the row block fails closed on a kind read error")
 	assert.Empty(t, reason)
-	errAuthz := NewAuthzService(kindErrStore{Store: s}, srv.authzService.logger)
+	errAuthz := NewAuthzService(newKindErrStore(s), srv.authzService.Logger())
 	d := errAuthz.CanDelegate(ctx, NewAuthenticatedUser(super.ID, super.Email, "s", store.UserRoleAdmin, "web"),
 		GrantDescriptor{Type: GrantTypeRoleBinding, ScopeType: store.RoleScopeProject, ScopeID: "p", GranteeType: store.RoleBindingPrincipalUser, GranteeID: adminID})
 	assert.False(t, d.Allowed, "CanDelegate denies when the grantee's kind cannot be read")
@@ -894,7 +895,7 @@ func TestTestAdmin_MemberClampTable(t *testing.T) {
 	srv.testAdminGate = testAdminGate{hubAdmin: true, superAdmin: true, hubID: taHubID, hubClass: config.HubClassTest}
 	ctx := context.Background()
 	perms := func(id string) []string {
-		p, err := srv.authzService.getEffectivePermissions(ctx, store.RoleBindingPrincipalUser, id, "", "")
+		p, err := srv.authzService.GetEffectivePermissions(ctx, store.RoleBindingPrincipalUser, id, "", "")
 		require.NoError(t, err)
 		sort.Strings(p)
 		return p
@@ -958,20 +959,20 @@ func TestTestAdmin_SiblingClamp(t *testing.T) {
 	project := &store.RoleBinding{ID: generateID(), PrincipalType: user.Type, PrincipalID: id, ScopeType: store.RoleScopeProject, ScopeID: "p"}
 	all := []*store.RoleBinding{issuance, noExpiry, outlives, short, groupSys, project}
 
-	c := srv.authzService.store.(*testFixtureGrantClamp)
-	got, err := c.clampTestAdmin(ctx, []store.PrincipalRef{user, group}, all)
+	c := srv.authzService.Store().(*testFixtureGrantClamp)
+	got, err := c.ClampTestAdmin(ctx, []store.PrincipalRef{user, group}, all)
 	require.NoError(t, err)
 	assert.ElementsMatch(t, []*store.RoleBinding{issuance, short, groupSys, project}, got,
 		"direct system bindings must expire no later than the identity")
 
 	// Tier off, or the identity expired: no authority at all.
 	srv.testAdminGate = testAdminGate{}
-	got, err = c.clampTestAdmin(ctx, []store.PrincipalRef{user, group}, all)
+	got, err = c.ClampTestAdmin(ctx, []store.PrincipalRef{user, group}, all)
 	require.NoError(t, err)
 	assert.Empty(t, got)
 	taEnableGate(srv)
 	srv.testIdentities.now = func() time.Time { return exp.Add(time.Second) }
-	got, err = c.clampTestAdmin(ctx, []store.PrincipalRef{user}, all)
+	got, err = c.ClampTestAdmin(ctx, []store.PrincipalRef{user}, all)
 	require.NoError(t, err)
 	assert.Empty(t, got)
 	srv.testIdentities.now = time.Now
@@ -980,17 +981,17 @@ func TestTestAdmin_SiblingClamp(t *testing.T) {
 	human := taUser(t, s, "ta-sc-human", store.SystemRoleHubMember)
 	hp := store.PrincipalRef{Type: store.RoleBindingPrincipalUser, ID: human.ID}
 	hb := []*store.RoleBinding{sys(hp, nil), sys(group, nil)}
-	got, err = c.clampTestAdmin(ctx, []store.PrincipalRef{hp, group}, hb)
+	got, err = c.ClampTestAdmin(ctx, []store.PrincipalRef{hp, group}, hb)
 	require.NoError(t, err)
 	assert.Equal(t, hb, got)
 
 	// An unreadable kind fails closed.
-	errClamp := &testFixtureGrantClamp{Store: kindErrStore{Store: s}, cache: &testFixtureClampCache{}}
-	_, err = errClamp.clampTestAdmin(ctx, []store.PrincipalRef{hp}, hb)
+	errClamp := wrapAuthzStoreWithTestFixtureClampWired(newKindErrStore(s), TestAdminTierHooks{}, nil, baseDeps{}).(*testFixtureGrantClamp)
+	_, err = errClamp.ClampTestAdmin(ctx, []store.PrincipalRef{hp}, hb)
 	require.Error(t, err)
 
 	// Outside the authorization service: unwired means off.
-	got, err = clampTestIdentityBindings(ctx, s, nil, []store.PrincipalRef{user}, []*store.RoleBinding{issuance})
+	got, err = hubClampTestIdentityBindings(ctx, s, nil, []store.PrincipalRef{user}, []*store.RoleBinding{issuance})
 	require.NoError(t, err)
 	assert.Empty(t, got, "no admin tier wiring: the admin kind has no authority")
 	got, err = clampTestIdentityBindings(ctx, s, srv.authzService, []store.PrincipalRef{user}, []*store.RoleBinding{issuance})
@@ -1016,7 +1017,7 @@ func TestTestAdmin_ProvenanceRootAndHealthCount(t *testing.T) {
 	stamp, err = resolveFixtureRoot(ctx, s, fixturePrincipal{Kind: fixturePrincipalUser, ID: superKind})
 	require.NoError(t, err)
 	assert.Equal(t, superKind, stamp.RootID)
-	_, err = resolveFixtureRoot(ctx, kindErrStore{Store: s}, fixturePrincipal{Kind: fixturePrincipalUser, ID: resp.Identity.ID})
+	_, err = resolveFixtureRoot(ctx, newKindErrStore(s), fixturePrincipal{Kind: fixturePrincipalUser, ID: resp.Identity.ID})
 	require.Error(t, err)
 
 	// A group created by the identity carries the stamp.
@@ -1140,8 +1141,7 @@ func TestTestAdmin_AE1ReadScenario(t *testing.T) {
 			ProjectID: projectID, Phase: "stopped", CreatedBy: human.ID, OwnerID: human.ID}
 		require.NoError(t, s.CreateAgent(ctx, a))
 		if i >= 4 {
-			a.DeletedAt = time.Now()
-			require.NoError(t, s.UpdateAgent(ctx, a))
+			markAgentSoftDeletedAt(t, ctx, s, a.ID, time.Now())
 		}
 		agentIDs = append(agentIDs, a.ID)
 	}
@@ -1314,10 +1314,12 @@ func TestTestAdmin_DecideHelpersHonourTierAndActivation(t *testing.T) {
 
 	check := func(want bool, why string) {
 		t.Helper()
-		assert.Equal(t, want, srv.authzService.isProjectOwnerOrAdmin(ctx, adminID, projectID), "isProjectOwnerOrAdmin: %s", why)
+		assert.Equal(t, want, srv.authzService.IsProjectOwnerOrAdmin(ctx, adminID, projectID), "isProjectOwnerOrAdmin: %s", why)
 		assert.Equal(t, want, srv.isActiveMember(ctx, adminID, projectID), "isActiveMember: %s", why)
 		assert.Equal(t, want, srv.isProjectOwner(ctx, adminID, projectID), "isProjectOwner: %s", why)
-		assert.Equal(t, want, srv.authzService.isCurrentHubMember(ctx, adminID), "isCurrentHubMember: %s", why)
+		gotHubMember, err := srv.authzService.IsCurrentHubMember(ctx, adminID)
+		require.NoError(t, err, "isCurrentHubMember: %s", why)
+		assert.Equal(t, want, gotHubMember, "isCurrentHubMember: %s", why)
 	}
 	check(true, "tier on, identity live")
 	srv.testAdminGate = testAdminGate{}
@@ -1335,7 +1337,7 @@ func TestTestAdmin_DecideHelpersHonourTierAndActivation(t *testing.T) {
 	_, err = s.CreateRoleBinding(ctx, &store.RoleBinding{RoleDefinitionID: ownerRD.ID, PrincipalType: store.RoleBindingPrincipalUser,
 		PrincipalID: human.ID, ScopeType: store.RoleScopeProject, ScopeID: projectID, ExpiresAt: &past, CreatedBy: "test"})
 	require.NoError(t, err)
-	assert.False(t, srv.authzService.isProjectOwnerOrAdmin(ctx, human.ID, projectID))
+	assert.False(t, srv.authzService.IsProjectOwnerOrAdmin(ctx, human.ID, projectID))
 	assert.False(t, srv.isActiveMember(ctx, human.ID, projectID))
 	assert.False(t, srv.isProjectOwner(ctx, human.ID, projectID))
 }
@@ -1352,7 +1354,7 @@ func TestTestAdmin_ConstraintAdminActivation(t *testing.T) {
 	_, err = s.CreateRoleBinding(ctx, &store.RoleBinding{RoleDefinitionID: rd.ID, PrincipalType: store.RoleBindingPrincipalUser,
 		PrincipalID: human.ID, ScopeType: store.RoleScopeSystem, ExpiresAt: &past, CreatedBy: "test"})
 	require.NoError(t, err)
-	ok, err := srv.governanceService.isConstraintAdmin(ctx, human.ID)
+	ok, err := srv.governanceService.IsConstraintAdmin(ctx, human.ID)
 	require.NoError(t, err)
 	assert.False(t, ok, "an expired binding does not make a constraint admin")
 
@@ -1360,7 +1362,7 @@ func TestTestAdmin_ConstraintAdminActivation(t *testing.T) {
 	_, err = s.CreateRoleBinding(ctx, &store.RoleBinding{RoleDefinitionID: rd.ID, PrincipalType: store.RoleBindingPrincipalUser,
 		PrincipalID: other.ID, ScopeType: store.RoleScopeSystem, CreatedBy: "test"})
 	require.NoError(t, err)
-	ok, err = srv.governanceService.isConstraintAdmin(ctx, other.ID)
+	ok, err = srv.governanceService.IsConstraintAdmin(ctx, other.ID)
 	require.NoError(t, err)
 	assert.True(t, ok, "control: an active binding does")
 }
@@ -1437,7 +1439,7 @@ func TestTestAdmin_UnknownKindFailsClosed(t *testing.T) {
 
 	// kindForPrincipal refuses it, so its token is not admitted.
 	_, err = srv.kindForPrincipal(ctx, unknown)
-	assert.ErrorIs(t, err, errUnknownPrincipalKind)
+	assert.ErrorIs(t, err, authz.ErrUnknownPrincipalKind)
 	tok, _, err := srv.userTokenService.GenerateAccessTokenWithTTL(unknown, row.Email, row.DisplayName, row.Role, ClientTypeAPI, 5*time.Minute)
 	require.NoError(t, err)
 	assert.NotEqual(t, http.StatusOK, tiAuthMe(t, srv, tok).Code)
@@ -1517,7 +1519,7 @@ func TestTestAdmin_MemberGranteeRefusalWithoutAuthz(t *testing.T) {
 	assert.Equal(t, testAdminGranteeReasonUnverified, testAdminGranteeRefusal(ctx, nil, nil, store.RoleBindingPrincipalUser, human.ID))
 	assert.Empty(t, testAdminGranteeRefusal(ctx, nil, nil, store.RoleBindingPrincipalGroup, generateID()))
 	assert.Equal(t, testAdminGranteeReasonRefused, testAdminGranteeRefusal(ctx, s, nil, store.RoleBindingPrincipalUser, resp.Identity.ID))
-	errSvc := NewProjectMembershipService(kindErrStore{Store: s}, nil, slog.Default())
+	errSvc := NewProjectMembershipService(newKindErrStore(s), nil, slog.Default())
 	d := errSvc.refuseTestAdminMemberGrantee(ctx, store.RoleBindingPrincipalUser, human.ID)
 	require.NotNil(t, d, "a kind read error refuses")
 	assert.Equal(t, http.StatusForbidden, d.HTTPStatus)
@@ -1552,7 +1554,7 @@ func TestTestAdmin_NotAConstraintAdminForRemovalLockout(t *testing.T) {
 	require.NoError(t, err)
 	var ids []string
 	for _, a := range admins {
-		ids = append(ids, a.userID)
+		ids = append(ids, a.UserID())
 	}
 	assert.Contains(t, ids, human.ID, "control: the human hub-admin counts")
 	assert.NotContains(t, ids, adminID, "the admin-kind identity never counts as a constraint admin")
@@ -1605,7 +1607,7 @@ func TestTestAdmin_OwnerPiercingFailsClosedOnRoleReadFault(t *testing.T) {
 	ms := newContainmentMockStore()
 	ms.users[ownerID] = &store.User{ID: ownerID, Email: "owner@example.com", Status: store.UserStatusActive, Role: "member"}
 	// Lineage mode: project-owner piercing is the owner's only allow.
-	target := &store.Agent{ID: "ta-pierce-target", Name: "t", Slug: "t", ProjectID: projectID, MessageMode: store.MessageModeLineage}
+	target := &store.Agent{ID: "ta-pierce-target", Name: "t", Slug: "t", ProjectID: projectID, MessageMode: store.MessageModeOwner}
 	ms.agents[target.ID] = target
 	ms.roleDefinitions["owner-role"] = &store.RoleDefinition{ID: "owner-role", Name: store.ProjectRoleOwner, ScopeType: store.RoleScopeProject, System: true}
 	ms.roleBindings = append(ms.roleBindings, &store.RoleBinding{
@@ -1646,4 +1648,20 @@ func TestTestAdmin_OwnerPiercingFailsClosedOnRoleReadFault(t *testing.T) {
 	assert.NotPanics(t, func() { h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/x", nil)) })
 	assert.Equal(t, http.StatusInternalServerError, rec.Code)
 	assert.False(t, allowWritten)
+}
+
+func TestTestAdmin_CanIssueTestAdminRejectsInactive(t *testing.T) {
+	srv, s, _ := taServer(t)
+	ctx := context.Background()
+	issuer := taUser(t, s, "ta-can-issue-inactive", store.SystemRoleSuperAdmin)
+
+	// Positive control: active super-admin can issue.
+	require.NoError(t, srv.canIssueTestAdmin(ctx, issuer.ID, permissionTestIdentityIssueAdmin))
+
+	// Suspended user is refused by the status check.
+	issuer.Status = store.UserStatusSuspended
+	require.NoError(t, s.UpdateUser(ctx, issuer))
+	err := srv.canIssueTestAdmin(ctx, issuer.ID, permissionTestIdentityIssueAdmin)
+	require.ErrorIs(t, err, errTestAdminIssuerNotLive)
+	assert.Contains(t, err.Error(), "user is not an active admin")
 }

@@ -245,6 +245,7 @@ func (s *AgentStore) ClaimAgentStart(ctx context.Context, agentID, owner string,
 			SetRunIntentAt(intentAt).
 			SetRunIntentMarkedAt(intentAt).
 			ClearIdleSuspendClaimUntil().
+			ClearAutoSuspendClaimReason().
 			Save(ctx); err != nil {
 			return false, mapError(err)
 		}
@@ -448,6 +449,9 @@ func (s *AgentStore) ConvertUnconfirmedToStop(ctx context.Context, agentID, clai
 	}
 	var claim store.StartClaim
 	err := s.withLockedAgent(ctx, agentID, func(ctx context.Context, c *ent.Client, row *ent.Agent, now time.Time) (bool, error) {
+		if row.DeletedAt != nil || store.DeletionHoldsRow(row.DeletionState, row.DeletionLeaseAt, time.Now()) {
+			return false, store.ErrDeleteInProgress
+		}
 		if !holdsClaim(row, claimID) || launchActive(row) ||
 			row.StartClaimState != string(store.StartClaimUnconfirmed) ||
 			(row.IdleSuspendClaimUntil != nil && now.Before(*row.IdleSuspendClaimUntil)) {
@@ -605,20 +609,23 @@ func (s *AgentStore) ClaimAgentReincarnation(ctx context.Context, agentID string
 	}
 	// One conditional update, so the claim is atomic on its own and also
 	// inside a caller's transaction (it opens none of its own).
+	now := time.Now()
 	newVersion := expectedVersion + 1
 	claim := func(ac *ent.AgentClient) (int, error) {
 		n, err := ac.Update().
 			Where(
 				agent.IDEQ(uid),
 				agent.StateVersionEQ(expectedVersion),
+				runIDWritable(now),
 				agent.StartClaimIDIsNil(),
 				agent.ReincarnationStateIn(store.ReincarnationStateNone, store.ReincarnationStateFailed),
 			).
 			SetReincarnationState(store.ReincarnationStatePending).
 			SetReincarnationUpdatedAt(at).
 			ClearIdleSuspendClaimUntil().
+			ClearAutoSuspendClaimReason().
 			SetStateVersion(newVersion).
-			SetUpdated(time.Now()).
+			SetUpdated(now).
 			Save(ctx)
 		return n, mapError(err)
 	}
@@ -642,6 +649,8 @@ func (s *AgentStore) ClaimAgentReincarnation(ctx context.Context, agentID string
 		return 0, mapError(err)
 	}
 	switch {
+	case row.DeletedAt != nil || store.DeletionHoldsRow(row.DeletionState, row.DeletionLeaseAt, now):
+		return 0, store.ErrDeleteInProgress
 	case row.StateVersion != expectedVersion:
 		return 0, store.ErrVersionConflict
 	case heldClaimError(row) != nil:

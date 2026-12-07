@@ -76,32 +76,50 @@ type ProjectVisitor struct {
 	// ID is the federated account ID; the item routes address it.
 	ID        string `json:"id"`
 	BindingID string `json:"bindingId"`
+	// Principal distinguishes a person visitor ("person") from a registered
+	// federated workload ("workload").
+	Principal string `json:"principal"`
 	// Email is the visitor's email as the issuer asserts it (lower case),
-	// never the account's synthetic address.
-	Email  string `json:"email"`
-	Issuer string `json:"issuer"`
+	// never the account's synthetic address and always empty for workloads.
+	Email string `json:"email,omitempty"`
+	// Subject is the issuer subject for a workload visitor; empty for persons.
+	Subject string `json:"subject,omitempty"`
+	// WorkloadClass is the workload class ("service" or "agent") derived from
+	// the workload's trusted issuer when currently accepted; empty for persons
+	// or when the issuer is no longer configured.
+	WorkloadClass string `json:"workloadClass,omitempty"`
+	// DisplayName is the account's display name.
+	DisplayName string `json:"displayName,omitempty"`
+	Issuer      string `json:"issuer"`
 	// Status is the account's status: pending until the visitor's first
 	// request links the account, then active, or suspended.
 	Status string `json:"status"`
-	// IssuerAccepted reports whether the hub accepts visitors from Issuer
-	// now (visitorGrantIssuer). While it is false the grant is kept but
-	// the visitor's requests are refused.
+	// IssuerAccepted reports whether the hub accepts visitors (or workloads,
+	// for a workload row) from Issuer now. While it is false the grant is kept
+	// but the visitor's requests are refused.
 	IssuerAccepted bool       `json:"issuerAccepted"`
 	GrantedBy      string     `json:"grantedBy,omitempty"`
 	NotBefore      *time.Time `json:"notBefore,omitempty"`
 	ExpiresAt      *time.Time `json:"expiresAt,omitempty"`
 	CreatedAt      time.Time  `json:"createdAt"`
 	// Source is how the visitor holds the grant: "email" for a grant by
-	// email (POST /visitors), or "rule" for a binding a visitor rule
-	// created, whose ID is SourceRuleID.
+	// email, "subject" for a workload grant by subject, or "rule" for a
+	// binding a visitor rule created, whose ID is SourceRuleID.
 	Source       string `json:"source"`
 	SourceRuleID string `json:"sourceRuleId,omitempty"`
 }
 
 // Values of ProjectVisitor.Source.
 const (
-	projectVisitorSourceEmail = "email"
-	projectVisitorSourceRule  = "rule"
+	projectVisitorSourceEmail   = "email"
+	projectVisitorSourceSubject = "subject"
+	projectVisitorSourceRule    = "rule"
+)
+
+// Values of ProjectVisitor.Principal.
+const (
+	projectVisitorPrincipalPerson   = "person"
+	projectVisitorPrincipalWorkload = "workload"
 )
 
 // ListProjectVisitorsResponse is the GET /visitors response.
@@ -110,9 +128,12 @@ type ListProjectVisitorsResponse struct {
 }
 
 // AddProjectVisitorRequest is the POST /visitors request.
+// Exactly one of Email (person visitor) or Subject (registered workload) must
+// be provided.
 type AddProjectVisitorRequest struct {
 	Issuer    string     `json:"issuer"`
-	Email     string     `json:"email"`
+	Email     string     `json:"email,omitempty"`
+	Subject   string     `json:"subject,omitempty"`
 	NotBefore *time.Time `json:"notBefore,omitempty"`
 	ExpiresAt *time.Time `json:"expiresAt,omitempty"`
 }
@@ -131,6 +152,12 @@ var (
 	// errVisitorAccountRace marks a concurrent create of the same
 	// federated account; the grant transaction is retried once.
 	errVisitorAccountRace = errors.New("federated account created concurrently")
+	// errWorkloadNotRegistered marks a subject-form visitor grant whose
+	// (issuer, subject) does not name an active registered workload account.
+	errWorkloadNotRegistered = errors.New("no registered workload for that issuer and subject")
+	// errVisitorEmailIsWorkload is the W2 defense-in-depth guard: an email-form
+	// grant never binds a workload account.
+	errVisitorEmailIsWorkload = errors.New("workload accounts cannot be granted by email")
 )
 
 // errVisitorGrantedByRule marks a grant by email to an account that is
@@ -240,13 +267,31 @@ func (s *Server) handleListProjectVisitors(w http.ResponseWriter, r *http.Reques
 		writeErrorFromErr(w, err, "")
 		return
 	}
+	var workloadIDs []string
+	for _, b := range bindings {
+		if u, ok := users[b.PrincipalID]; ok && u.IsFederatedWorkload() {
+			workloadIDs = append(workloadIDs, u.ID)
+		}
+	}
+	var workloadSubjects map[string]string
+	if len(workloadIDs) > 0 {
+		workloadSubjects, err = s.store.GetFederationSubjectsByUserIDs(ctx, workloadIDs)
+		if err != nil {
+			writeErrorFromErr(w, err, "")
+			return
+		}
+	}
 	resp := ListProjectVisitorsResponse{Visitors: make([]ProjectVisitor, 0, len(bindings))}
 	for _, b := range bindings {
 		u, ok := users[b.PrincipalID]
 		if !ok || !u.IsFederated() {
 			continue
 		}
-		resp.Visitors = append(resp.Visitors, s.projectVisitorResponse(u, b))
+		var subject string
+		if u.IsFederatedWorkload() {
+			subject = workloadSubjects[u.ID]
+		}
+		resp.Visitors = append(resp.Visitors, s.projectVisitorResponse(u, b, subject))
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -262,8 +307,17 @@ func (s *Server) handleAddProjectVisitor(w http.ResponseWriter, r *http.Request,
 	}
 	issuer := store.NormalizeFederatedIssuer(req.Issuer)
 	email := store.NormalizeFederatedEmail(req.Email)
+	subject := strings.TrimSpace(req.Subject)
 	if issuer == "" {
 		ValidationError(w, "issuer is required", map[string]interface{}{"field": "issuer"})
+		return
+	}
+	if email != "" && subject != "" {
+		ValidationError(w, "provide either email or subject, not both", map[string]interface{}{"field": "subject"})
+		return
+	}
+	if subject != "" {
+		s.handleAddProjectWorkloadVisitor(w, r, project, actor, issuer, subject, req.NotBefore, req.ExpiresAt)
 		return
 	}
 	if _, ok := domainOf(email); !ok || store.IsFederatedSyntheticEmail(email) {
@@ -304,6 +358,8 @@ func (s *Server) handleAddProjectVisitor(w http.ResponseWriter, r *http.Request,
 	switch {
 	case err == nil:
 		writeJSON(w, http.StatusCreated, visitor)
+	case errors.Is(err, errVisitorEmailIsWorkload):
+		ValidationError(w, "a valid email is required", map[string]interface{}{"field": "email"})
 	case errors.Is(err, errVisitorAlreadyGranted):
 		Conflict(w, "That email is already a visitor of this project for that issuer; change the grant's window instead")
 	case errors.Is(err, errVisitorGrantedByRule):
@@ -316,6 +372,91 @@ func (s *Server) handleAddProjectVisitor(w http.ResponseWriter, r *http.Request,
 		slog.Error("project visitor grant failed", "project_id", project.ID, "error", err)
 		writeErrorFromErr(w, err, "")
 	}
+}
+
+// handleAddProjectWorkloadVisitor answers the subject form of POST /visitors:
+// granting an already-registered federated workload access to project.
+func (s *Server) handleAddProjectWorkloadVisitor(w http.ResponseWriter, r *http.Request, project *store.Project, actor UserIdentity, issuer, subject string, notBefore, expiresAt *time.Time) {
+	ctx := r.Context()
+	if msg := validateWorkloadSubject(subject); msg != "" {
+		ValidationError(w, msg, map[string]interface{}{"field": "subject"})
+		return
+	}
+	if msg := validateVisitorWindow(notBefore, expiresAt, time.Now()); msg != "" {
+		ValidationError(w, msg, map[string]interface{}{"field": "expiresAt"})
+		return
+	}
+	if !s.visitorGrantNonAmplification(w, ctx, actor, project.ID) {
+		return
+	}
+	visitor, err := s.grantProjectWorkloadVisitor(ctx, project.ID, actor.ID(), issuer, subject, notBefore, expiresAt)
+	switch {
+	case err == nil:
+		writeJSON(w, http.StatusCreated, visitor)
+	case errors.Is(err, errWorkloadNotRegistered):
+		writeError(w, http.StatusNotFound, ErrCodeNotFound, errWorkloadNotRegistered.Error(), nil)
+	case errors.Is(err, errVisitorAlreadyGranted):
+		Conflict(w, "That workload is already a visitor of this project; change the grant's window instead")
+	case errors.Is(err, errVisitorAccountSuspended):
+		Conflict(w, "That visitor account is suspended")
+	default:
+		slog.Error("project workload visitor grant failed", "project_id", project.ID, "error", err)
+		writeErrorFromErr(w, err, "")
+	}
+}
+
+// grantProjectWorkloadVisitor binds an existing active registered workload
+// account for (issuer, subject) to the project-visitor role on projectID and
+// writes the grant audit record in one transaction. It never creates an
+// account.
+func (s *Server) grantProjectWorkloadVisitor(ctx context.Context, projectID, actorID, issuer, subject string, notBefore, expiresAt *time.Time) (ProjectVisitor, error) {
+	var out ProjectVisitor
+	err := s.store.WithTx(ctx, func(tx store.Store) error {
+		u, err := tx.GetFederatedUserBySubject(ctx, issuer, subject)
+		if errors.Is(err, store.ErrNotFound) {
+			return errWorkloadNotRegistered
+		}
+		if err != nil {
+			return err
+		}
+		if !u.IsFederatedWorkload() {
+			return errWorkloadNotRegistered
+		}
+		switch {
+		case userAccountActive(u):
+		case u.Status == store.UserStatusSuspended:
+			return errVisitorAccountSuspended
+		default:
+			return errWorkloadNotRegistered
+		}
+		if _, _, err := projectVisitorBinding(ctx, tx, projectID, u.ID); err == nil {
+			return errVisitorAlreadyGranted
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		rb, err := tx.CreateVisitorRoleBinding(ctx, &store.RoleBinding{
+			PrincipalType: store.RoleBindingPrincipalUser,
+			PrincipalID:   u.ID,
+			ScopeType:     store.RoleScopeProject,
+			ScopeID:       projectID,
+			NotBefore:     notBefore,
+			ExpiresAt:     expiresAt,
+			CreatedBy:     actorID,
+		})
+		if errors.Is(err, store.ErrAlreadyExists) {
+			return errVisitorAlreadyGranted
+		}
+		if err != nil {
+			return err
+		}
+		if err := writeVisitorAudit(ctx, tx, mutationTypeProjectVisitorGrant, projectID, nil,
+			visitorAuditSummary(u, rb, subject)); err != nil {
+			return err
+		}
+		out = s.projectVisitorResponse(u, rb, subject)
+		return nil
+	})
+	return out, err
 }
 
 // grantProjectVisitor binds the federated account of (issuer, email) to
@@ -342,6 +483,11 @@ func (s *Server) grantProjectVisitor(ctx context.Context, projectID, actorID, is
 			}
 		} else if err != nil {
 			return err
+		}
+		// Guard W2 (defense in depth): an email-form grant never binds a
+		// workload account.
+		if u.IsFederatedWorkload() {
+			return errVisitorEmailIsWorkload
 		}
 		if u.Status == store.UserStatusSuspended {
 			return errVisitorAccountSuspended
@@ -377,7 +523,7 @@ func (s *Server) grantProjectVisitor(ctx context.Context, projectID, actorID, is
 			visitorAuditSummary(u, rb, subject)); err != nil {
 			return err
 		}
-		out = s.projectVisitorResponse(u, rb)
+		out = s.projectVisitorResponse(u, rb, subject)
 		return nil
 	})
 	return out, err
@@ -486,7 +632,7 @@ func (s *Server) handleUpdateProjectVisitor(w http.ResponseWriter, r *http.Reque
 			visitorAuditSummary(u, before, subject), visitorAuditSummary(u, updated, subject)); err != nil {
 			return err
 		}
-		out = s.projectVisitorResponse(u, updated)
+		out = s.projectVisitorResponse(u, updated, subject)
 		return nil
 	})
 	if errors.Is(err, errVisitorWindowNotAmplifiable) {
@@ -526,6 +672,7 @@ func (s *Server) handleRemoveProjectVisitor(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	s.publishConduitAuthzChanged(conduitAuthzMatchForRoleBinding(removed))
+	s.publishMembershipChanged(visitorID, project.ID)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -622,24 +769,31 @@ func visitorEmailAllowedByIssuer(cfg config.TrustedIssuerConfig, email string) b
 	return true
 }
 
-// projectVisitorView renders a visitor grant.
-func projectVisitorView(u *store.User, rb *store.RoleBinding) ProjectVisitor {
+// projectVisitorView renders a visitor grant. For a workload account, Email is
+// always empty (the synthetic marker is never rendered) and Subject is set.
+func projectVisitorView(u *store.User, rb *store.RoleBinding, subject string) ProjectVisitor {
 	v := ProjectVisitor{
-		ID:        u.ID,
-		BindingID: rb.ID,
-		Status:    u.Status,
-		GrantedBy: rb.CreatedBy,
-		NotBefore: rb.NotBefore,
-		ExpiresAt: rb.ExpiresAt,
-		CreatedAt: rb.CreatedAt,
-		Source:    projectVisitorSourceEmail,
+		ID:          u.ID,
+		BindingID:   rb.ID,
+		Principal:   projectVisitorPrincipalPerson,
+		DisplayName: u.DisplayName,
+		Status:      u.Status,
+		GrantedBy:   rb.CreatedBy,
+		NotBefore:   rb.NotBefore,
+		ExpiresAt:   rb.ExpiresAt,
+		CreatedAt:   rb.CreatedAt,
+		Source:      projectVisitorSourceEmail,
+	}
+	if u.IsFederatedWorkload() {
+		v.Principal = projectVisitorPrincipalWorkload
+		v.Subject = subject
+		v.Source = projectVisitorSourceSubject
+	} else if u.FederatedEmail != nil {
+		v.Email = *u.FederatedEmail
 	}
 	if rb.SourceRuleID != nil {
 		v.Source = projectVisitorSourceRule
 		v.SourceRuleID = *rb.SourceRuleID
-	}
-	if u.FederatedEmail != nil {
-		v.Email = *u.FederatedEmail
 	}
 	if u.HomeIssuer != nil {
 		v.Issuer = *u.HomeIssuer
@@ -648,11 +802,19 @@ func projectVisitorView(u *store.User, rb *store.RoleBinding) ProjectVisitor {
 }
 
 // projectVisitorResponse renders a visitor grant as the visitor routes
-// return it: projectVisitorView plus whether the hub accepts visitors from
-// its issuer now.
-func (s *Server) projectVisitorResponse(u *store.User, rb *store.RoleBinding) ProjectVisitor {
-	v := projectVisitorView(u, rb)
-	_, v.IssuerAccepted = s.visitorGrantIssuer(v.Issuer)
+// return it: projectVisitorView plus whether the hub accepts visitors (or
+// workloads, for a workload row) from its issuer now.
+func (s *Server) projectVisitorResponse(u *store.User, rb *store.RoleBinding, subject string) ProjectVisitor {
+	v := projectVisitorView(u, rb, subject)
+	if u.IsFederatedWorkload() {
+		_, class, accepted := s.federatedWorkloadIssuer(v.Issuer)
+		v.IssuerAccepted = accepted
+		if accepted {
+			v.WorkloadClass = string(class)
+		}
+	} else {
+		_, v.IssuerAccepted = s.visitorGrantIssuer(v.Issuer)
+	}
 	return v
 }
 
@@ -672,15 +834,18 @@ func federationSubjectOf(ctx context.Context, st store.Store, userID string) (st
 }
 
 // visitorAuditSummary is the audit summary of a visitor grant: the account,
-// its issuer, email and subject (once linked), and the grant's binding and
-// window.
+// its principal kind, issuer, email (persons only; never a workload marker)
+// and subject (once linked), and the grant's binding and window.
 func visitorAuditSummary(u *store.User, rb *store.RoleBinding, subject string) map[string]interface{} {
-	v := projectVisitorView(u, rb)
+	v := projectVisitorView(u, rb, subject)
 	out := map[string]interface{}{
 		"visitor_id": v.ID,
 		"binding_id": v.BindingID,
+		"principal":  v.Principal,
 		"issuer":     v.Issuer,
-		"email":      v.Email,
+	}
+	if !u.IsFederatedWorkload() {
+		out["email"] = v.Email
 	}
 	if subject != "" {
 		out["subject"] = subject

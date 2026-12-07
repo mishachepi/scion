@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"net/http"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
@@ -75,6 +76,10 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) listUsers(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	if GetAgentIdentityFromContext(ctx) != nil {
+		Forbidden(w)
+		return
+	}
 	query := r.URL.Query()
 
 	// A user access token lists users only with user.list at the hub
@@ -179,7 +184,17 @@ func (s *Server) handleUserByID(w http.ResponseWriter, r *http.Request) {
 			s.getUserDeletion(w, r, id)
 		})(w, r)
 		return
+	case "usage":
+		s.handleUserUsage(w, r, id)
+		return
+	case "usage/budgets":
+		s.handleUserUsageBudgets(w, r, id)
+		return
 	default:
+		if budgetID, ok := parseUsageBudgetOverrideSubpath(action); ok {
+			s.handleUserUsageBudgetOverride(w, r, id, budgetID)
+			return
+		}
 		NotFound(w, "User resource")
 		return
 	}
@@ -209,6 +224,9 @@ func (s *Server) revokeUserSessions(w http.ResponseWriter, r *http.Request, id s
 		return
 	}
 
+	if u, err := s.store.GetUser(r.Context(), id); err == nil && u != nil && u.Email != "" {
+		s.InvalidateProxyUserCache(u.Email)
+	}
 	s.publishConduitAuthzChanged(conduitAuthzMatch{UserID: id})
 	slog.Info("Admin revoked all sessions for user",
 		"user_id", id,
@@ -224,6 +242,10 @@ func (s *Server) revokeUserSessions(w http.ResponseWriter, r *http.Request, id s
 // refused token gets the same 403 whether or not user id exists.
 func (s *Server) getUser(w http.ResponseWriter, r *http.Request, id string) {
 	ctx := r.Context()
+	if GetAgentIdentityFromContext(ctx) != nil {
+		Forbidden(w)
+		return
+	}
 	token, isToken := GetIdentityFromContext(ctx).(*ScopedUserIdentity)
 	if isToken {
 		decision := s.authzService.Decide(ctx, AuthzRequest{
@@ -298,13 +320,6 @@ func stripPreferencesForViewer(ctx context.Context, u *store.User, cap *Capabili
 // requireSessionCredentialFor (session_only_gate.go), which reports the
 // session-only reason.
 // ---------------------------------------------------------------------------
-
-// allowedMutationCredentials is the closed set of credential kinds permitted
-// for user mutation endpoints.
-var allowedMutationCredentials = map[CredentialKind]bool{
-	CredentialKindInteractive: true,
-	CredentialKindDev:         true,
-}
 
 // updateUserSessionOnlyReason is the session-only reason of PATCH
 // /api/v1/users/{id}: INTERACTIVE_STATE when the path names the caller's
@@ -716,6 +731,7 @@ func (s *Server) updateUser(w http.ResponseWriter, r *http.Request, id string) {
 		needsCrossUserUpdate = true
 	}
 
+	beforeEmail := user.Email
 	// The record the field permissions are checked on: a token's selectors
 	// name the hub-level user record; a session keeps the user record.
 	userTarget := Resource{Type: "user", ID: user.ID}
@@ -814,6 +830,14 @@ func (s *Server) updateUser(w http.ResponseWriter, r *http.Request, id string) {
 		writeError(w, http.StatusConflict, ErrCodeConflict, statusErr.Error(), nil)
 		return
 	}
+	if scimErr := s.checkSCIMManagedUserMutation(ctx, s.store, user, updates.DisplayName, updates.Status); scimErr != nil {
+		if errors.Is(scimErr, errSCIMManagedUserDisplayName) || errors.Is(scimErr, errSCIMManagedUserReactivate) {
+			writeError(w, http.StatusConflict, ErrCodeConflict, scimErr.Error(), map[string]interface{}{"reason": "scim_managed"})
+		} else {
+			writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "user update failed: "+scimErr.Error(), nil)
+		}
+		return
+	}
 
 	// ── Execute ALL mutations in a single atomic transaction (R4-C1) ──
 
@@ -842,6 +866,9 @@ func (s *Server) updateUser(w http.ResponseWriter, r *http.Request, id string) {
 		}
 		if statusErr := rejectInvitedStatusChange(updates.Status, beforeStatus); statusErr != nil {
 			return statusErr
+		}
+		if scimErr := s.checkSCIMManagedUserMutation(ctx, tx, txUser, updates.DisplayName, updates.Status); scimErr != nil {
+			return scimErr
 		}
 
 		// Suspension must not leave a scope with no active constraint
@@ -930,6 +957,7 @@ func (s *Server) updateUser(w http.ResponseWriter, r *http.Request, id string) {
 		if needsSuspend && beforeStatus != txUser.Status {
 			suspended = txUser.Status == store.UserStatusSuspended
 			mutationType := "user_suspend"
+			// Kept inline: classifies the admin suspend/reactivate audit mutation label, not an access-control check.
 			if txUser.Status == "active" {
 				mutationType = "user_reactivate"
 			}
@@ -963,7 +991,9 @@ func (s *Server) updateUser(w http.ResponseWriter, r *http.Request, id string) {
 			writeUserDeletionInProgress(w, userDeletionInProgressFor(ctx, s.store, user.ID))
 			return
 		}
-		if errors.Is(err, errLastSuperAdmin) || errors.Is(err, errSelfDemotion) || errors.Is(err, errRoleOnInvitedUser) || errors.Is(err, errActivateInvitedUser) || errors.Is(err, errSuspendInvitedUser) || errors.Is(err, errRoleOnTestFixture) {
+		if errors.Is(err, errSCIMManagedUserDisplayName) || errors.Is(err, errSCIMManagedUserReactivate) {
+			writeError(w, http.StatusConflict, ErrCodeConflict, err.Error(), map[string]interface{}{"reason": "scim_managed"})
+		} else if errors.Is(err, errLastSuperAdmin) || errors.Is(err, errSelfDemotion) || errors.Is(err, errRoleOnInvitedUser) || errors.Is(err, errActivateInvitedUser) || errors.Is(err, errSuspendInvitedUser) || errors.Is(err, errRoleOnTestFixture) {
 			writeError(w, http.StatusConflict, ErrCodeConflict, err.Error(), nil)
 		} else if errors.Is(err, errBindingStateDrift) {
 			writeBindingStateDrift(w, err)
@@ -976,6 +1006,9 @@ func (s *Server) updateUser(w http.ResponseWriter, r *http.Request, id string) {
 
 	if needsPromote || needsSuspend {
 		s.publishConduitAuthzChanged(conduitAuthzMatch{UserID: user.ID})
+	}
+	if needsPromote || needsSuspend || suspended || !strings.EqualFold(beforeEmail, user.Email) {
+		s.InvalidateProxyUserCache(beforeEmail, user.Email)
 	}
 	// A suspended issuer's agent delegation grants end, best effort:
 	// exchange and use already deny them (.design/agent-delegation.md
@@ -1090,6 +1123,11 @@ func (s *Server) checkUserPromotePermission(
 				"super-admin role definition not found", nil)
 			return err
 		}
+		if superAdminRD == nil {
+			writeError(w, http.StatusInternalServerError, ErrCodeInternalError,
+				"super-admin role definition not found", nil)
+			return errors.New("super-admin role definition not found")
+		}
 		canDel := s.authzService.CanDelegate(ctx, actor, GrantDescriptor{
 			Type:             GrantTypeRoleBinding,
 			RoleDefinitionID: superAdminRD.ID,
@@ -1147,6 +1185,63 @@ func rejectInvitedStatusChange(newStatus *string, currentStatus string) error {
 		return errSuspendInvitedUser
 	}
 	return errActivateInvitedUser
+}
+
+var (
+	errSCIMManagedUserDisplayName = errors.New("displayName is managed by SCIM and cannot be edited locally")
+	errSCIMManagedUserReactivate  = errors.New("SCIM-managed users cannot be reactivated locally; reactivate the user in your identity provider")
+)
+
+// isAdminEmail reports whether email matches an entry in server.admin_emails
+// (case-insensitively, ignoring surrounding whitespace).
+func (s *Server) isAdminEmail(email string) bool {
+	norm := strings.ToLower(strings.TrimSpace(email))
+	if norm == "" {
+		return false
+	}
+	for _, ae := range s.AdminEmails() {
+		if strings.EqualFold(strings.TrimSpace(ae), norm) {
+			return true
+		}
+	}
+	return false
+}
+
+// isSCIMPrivilegedUser reports whether u is considered privileged by SCIM
+// (matching scimserver/users.go:isPrivilegedUser): Role=="admin", configured in
+// server.admin_emails, or holding a direct system-scope role binding.
+func (s *Server) isSCIMPrivilegedUser(ctx context.Context, st store.Store, u *store.User) (bool, error) {
+	if u.Role == store.UserRoleAdmin || s.isAdminEmail(u.Email) {
+		return true, nil
+	}
+	return userHoldsSystemRoleBinding(ctx, st, u)
+}
+
+// checkSCIMManagedUserMutation blocks local edits to IdP-owned fields
+// (displayName and reactivation from suspended) on SCIM-managed users while
+// SCIM provisioning is enabled, preserving Scion-local RBAC role updates, user
+// preferences, and break-glass admin suspension. Privileged target users are
+// exempt from the local reactivation block because SCIM unconditionally refuses
+// to reactivate them (403 Forbidden), so interactive super-admins must remain
+// able to reactivate them locally.
+func (s *Server) checkSCIMManagedUserMutation(ctx context.Context, st store.Store, target *store.User, newDisplayName, newStatus *string) error {
+	if !s.isSCIMProvisioningEnabled() || !target.SCIMManaged {
+		return nil
+	}
+	if newDisplayName != nil && *newDisplayName != target.DisplayName {
+		return errSCIMManagedUserDisplayName
+	}
+	// Kept inline: classifies the admin reactivate target status, not an access-control check.
+	if newStatus != nil && *newStatus == store.UserStatusActive && target.Status != store.UserStatusActive {
+		privileged, err := s.isSCIMPrivilegedUser(ctx, st, target)
+		if err != nil {
+			return fmt.Errorf("check target privileged status: %w", err)
+		}
+		if !privileged {
+			return errSCIMManagedUserReactivate
+		}
+	}
+	return nil
 }
 
 // bindingMutationKind describes what happened to super-admin bindings during
@@ -1270,6 +1365,7 @@ func (s *Server) executeRoleTransition(
 	if err := syncHubRoleGrants(ctx, tx, user.ID, newRole, store.AdminAPICreatedBy); err != nil {
 		return bindingMutationNone, fmt.Errorf("sync hub role grants: %w", err)
 	}
+	s.InvalidatePooledGroupCacheForUser(user.ID)
 
 	user.Role = newRole
 	return mutation, nil
@@ -1399,6 +1495,7 @@ func (s *Server) checkLastSuperAdminTx(
 		// admin-kind identity's authority expires with it.
 		// Only a positively human row counts: an unrecognized kind never
 		// counts as a surviving super-admin (fail closed).
+		// Kept inline: counts surviving active human admins for the last-super-admin guard rather than checking a caller's request standing.
 		if u.Status == "active" && u.IsHumanKind() {
 			activeAdminCount++
 		}
@@ -1554,6 +1651,7 @@ func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request, id string) {
 	}
 
 	s.afterUserDeleted(ctx, id)
+	s.InvalidateProxyUserCache(user.Email)
 
 	w.WriteHeader(http.StatusNoContent)
 }

@@ -25,9 +25,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
+	"github.com/GoogleCloudPlatform/scion/pkg/filterquery"
+	"github.com/GoogleCloudPlatform/scion/pkg/filterquery/schemas"
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/google/uuid"
@@ -108,6 +109,8 @@ type ProjectDecisionPromptView struct {
 	CanAnswer             bool                      `json:"canAnswer"`
 	DisabledReason        string                    `json:"disabledReason,omitempty"`
 	WaitingReasons        map[string]string         `json:"waitingReasons,omitempty"`
+	Artifacts             []chatArtifactRef         `json:"artifacts,omitempty"`
+	ArtifactsUnavailable  bool                      `json:"artifactsUnavailable,omitempty"`
 	Decisions             []DecisionView            `json:"decisions"`
 }
 
@@ -138,6 +141,7 @@ type ProjectDecisionLogEntryView struct {
 	ChoiceID               string                     `json:"choiceId"`
 	Label                  string                     `json:"label"`
 	OtherText              string                     `json:"otherText,omitempty"`
+	Comment                string                     `json:"comment,omitempty"`
 	MatchedDefault         bool                       `json:"matchedDefault"`
 	PreviousChoiceLabel    string                     `json:"previousChoiceLabel,omitempty"`
 	PreviousOtherText      string                     `json:"previousOtherText,omitempty"`
@@ -161,27 +165,83 @@ type ProjectDecisionLogEntryView struct {
 	ConversationAvailable  bool                       `json:"conversationAvailable"`
 }
 
+// DecisionRetentionInfo describes the effective settled-decision retention
+// policy for a project (design-8984 §3.5). Present only when the
+// hub.decision_retention experiment is on, retention is enabled, and the
+// project has an effective window.
+type DecisionRetentionInfo struct {
+	Active bool `json:"active"`
+	Days   int  `json:"days"`
+}
+
 // ProjectPendingDecisionsResponse is the response of GET /api/v1/projects/{id}/decisions?tab=pending.
 // Counts are never filtered; FilteredCounts is present when q, conversation
 // or agent narrows the list (design D6).
 type ProjectPendingDecisionsResponse struct {
-	Counts         ProjectDecisionCounts             `json:"counts"`
-	FilteredCounts *ProjectDecisionCounts            `json:"filteredCounts,omitempty"`
-	Prompts        []ProjectDecisionPromptView       `json:"prompts"`
-	Agents         []ProjectDecisionActorView        `json:"agents"`
-	Answerers      []ProjectDecisionActorView        `json:"answerers"`
-	Conversations  []ProjectDecisionConversationView `json:"conversations"`
-	NextCursor     string                            `json:"nextCursor,omitempty"`
+	Counts          ProjectDecisionCounts             `json:"counts"`
+	FilteredCounts  *ProjectDecisionCounts            `json:"filteredCounts,omitempty"`
+	Prompts         []ProjectDecisionPromptView       `json:"prompts"`
+	Agents          []ProjectDecisionActorView        `json:"agents"`
+	Answerers       []ProjectDecisionActorView        `json:"answerers"`
+	Conversations   []ProjectDecisionConversationView `json:"conversations"`
+	FacetsTruncated *ProjectDecisionFacetsTruncated   `json:"facetsTruncated,omitempty"`
+	Retention       *DecisionRetentionInfo            `json:"retention,omitempty"`
+	NextCursor      string                            `json:"nextCursor,omitempty"`
 }
 
 // ProjectMadeDecisionsResponse is the response of GET /api/v1/projects/{id}/decisions?tab=made.
 type ProjectMadeDecisionsResponse struct {
-	Counts        ProjectDecisionCounts             `json:"counts"`
-	Entries       []ProjectDecisionLogEntryView     `json:"entries"`
-	Agents        []ProjectDecisionActorView        `json:"agents"`
-	Answerers     []ProjectDecisionActorView        `json:"answerers"`
-	Conversations []ProjectDecisionConversationView `json:"conversations"`
-	NextCursor    string                            `json:"nextCursor,omitempty"`
+	Counts          ProjectDecisionCounts             `json:"counts"`
+	Entries         []ProjectDecisionLogEntryView     `json:"entries"`
+	Agents          []ProjectDecisionActorView        `json:"agents"`
+	Answerers       []ProjectDecisionActorView        `json:"answerers"`
+	Conversations   []ProjectDecisionConversationView `json:"conversations"`
+	FacetsTruncated *ProjectDecisionFacetsTruncated   `json:"facetsTruncated,omitempty"`
+	Retention       *DecisionRetentionInfo            `json:"retention,omitempty"`
+	NextCursor      string                            `json:"nextCursor,omitempty"`
+}
+
+// projectDecisionRetentionInfo returns the effective retention info for
+// projectID from cached operational settings (0 DB queries), or nil when the
+// experiment is off, retention is disabled, or the project has no window.
+func (s *Server) projectDecisionRetentionInfo(projectID string) *DecisionRetentionInfo {
+	if projectID == "" || !s.experimentEnabled(experiments.DecisionRetention) {
+		return nil
+	}
+	cfg := s.decisionRetentionConfig()
+	if !cfg.Enabled {
+		return nil
+	}
+	days, ok := cfg.EffectiveDays(projectID)
+	if !ok {
+		return nil
+	}
+	return &DecisionRetentionInfo{Active: true, Days: days}
+}
+
+// profileDecisionRetentionInfo returns per-project retention info for all
+// projects in projectIDs that have an active retention window, or nil when
+// none do (or when the experiment is off / retention is disabled).
+func (s *Server) profileDecisionRetentionInfo(projectIDs []string) map[string]DecisionRetentionInfo {
+	if len(projectIDs) == 0 || !s.experimentEnabled(experiments.DecisionRetention) {
+		return nil
+	}
+	cfg := s.decisionRetentionConfig()
+	if !cfg.Enabled {
+		return nil
+	}
+	var out map[string]DecisionRetentionInfo
+	for _, pid := range projectIDs {
+		days, ok := cfg.EffectiveDays(pid)
+		if !ok {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]DecisionRetentionInfo)
+		}
+		out[pid] = DecisionRetentionInfo{Active: true, Days: days}
+	}
+	return out
 }
 
 // pendingPromptCursor is the keyset cursor for tab=pending: section 0 is
@@ -297,24 +357,45 @@ func projectDecisionsCaller(w http.ResponseWriter, r *http.Request, projectID st
 // (its AgentID mirrors agentID). On the profile endpoint (profile == true),
 // sort and projectID also apply.
 type projectDecisionsQuery struct {
-	profile           bool
-	viewerID          string
-	tab               string
-	sort              string
-	projectID         string
-	truncatedProjects bool
-	limit             int
-	cursor            string
-	pendingCursor     *pendingPromptCursor
-	q                 string
-	conversation      string
-	agentID           string
-	madeFilter        store.ProjectDecisionAnswerFilter
+	profile                bool
+	viewerID               string
+	tab                    string
+	sort                   string
+	projectID              string
+	truncatedProjects      bool
+	limit                  int
+	cursor                 string
+	pendingCursor          *pendingPromptCursor
+	q                      string
+	parsedQuery            *filterquery.Query
+	conversation           string
+	agentID                string
+	madeFilter             store.ProjectDecisionAnswerFilter
+	onUnfilteredBellCounts func(total, projects int)
+}
+
+// hasPendingStructuredFilter reports whether parsedQuery contains any term or
+// text clause that applies to tab=pending (ignoring Made-only keys by/provenance).
+func (q projectDecisionsQuery) hasPendingStructuredFilter() bool {
+	if q.parsedQuery == nil || q.parsedQuery.Mode != filterquery.ModeStructured {
+		return false
+	}
+	if q.parsedQuery.Text != "" || len(q.parsedQuery.ExcludeText) > 0 {
+		return true
+	}
+	for _, t := range q.parsedQuery.Terms {
+		switch strings.ToLower(t.Key) {
+		// "project" is used by the profile-decisions schema in Phase 3 (ptone/scion#9348).
+		case "agent", "conversation", "project":
+			return true
+		}
+	}
+	return false
 }
 
 // filtered reports whether a filter that applies to tab=pending is set.
 func (q projectDecisionsQuery) filtered() bool {
-	return q.q != "" || q.conversation != "" || q.agentID != "" || q.projectID != ""
+	return q.q != "" || q.conversation != "" || q.agentID != "" || q.projectID != "" || q.hasPendingStructuredFilter()
 }
 
 func parseProjectDecisionsQuery(w http.ResponseWriter, r *http.Request) (projectDecisionsQuery, bool) {
@@ -356,14 +437,12 @@ func parseProjectDecisionsQuery(w http.ResponseWriter, r *http.Request) (project
 		out.pendingCursor = &cur
 	}
 
-	if search := strings.TrimSpace(q.Get("q")); search != "" {
-		if n := utf8.RuneCountInString(search); n < minProjectDecisionsQueryRunes || n > maxProjectDecisionsQueryRunes {
-			ValidationError(w, fmt.Sprintf("q must be %d to %d characters", minProjectDecisionsQueryRunes, maxProjectDecisionsQueryRunes),
-				map[string]interface{}{"field": "q"})
-			return projectDecisionsQuery{}, false
-		}
-		out.q = search
+	textQ, parsedQ, ok := parseDecisionsFilterQ(w, q.Get("q"), schemas.Decisions)
+	if !ok {
+		return projectDecisionsQuery{}, false
 	}
+	out.q = textQ
+	out.parsedQuery = parsedQ
 	out.conversation = strings.TrimSpace(q.Get("conversation"))
 	if len(out.conversation) > maxProjectDecisionsConversationBytes {
 		ValidationError(w, fmt.Sprintf("conversation must be at most %d bytes", maxProjectDecisionsConversationBytes),
@@ -466,6 +545,27 @@ func (s *Server) resolveProjectReadableScope(
 	token *ScopedUserIdentity,
 	wcs WebChatStore,
 ) (*projectReadableScope, error) {
+	scopes, err := s.resolveProfileDecisionScopes(ctx, []*store.Project{project}, user, token, wcs)
+	if err != nil {
+		return nil, err
+	}
+	return scopes[0], nil
+}
+
+// buildProjectReadableScope assembles one project's readable conversation scope
+// from pre-fetched access, topics, asking-agent summaries, and agent rows
+// (design-scale §3.4). It performs no store or web-chat queries.
+func (s *Server) buildProjectReadableScope(
+	ctx context.Context,
+	project *store.Project,
+	viewerID string,
+	token *ScopedUserIdentity,
+	dmTokenCheck *selfScopeCheck,
+	projectChatAccess ChatAccess,
+	topics []WebChatTopic,
+	decAgents []store.ProjectDecisionActor,
+	agentsByID map[string]*store.Agent,
+) *projectReadableScope {
 	scope := &projectReadableScope{
 		project:               project,
 		conversationLabel:     make(map[string]string),
@@ -477,17 +577,11 @@ func (s *Server) resolveProjectReadableScope(
 		agentNames:            make(map[string]string),
 	}
 	seenKeys := make(map[string]bool)
-	projectChatAccess := s.chatUserAccess(ctx, user, project,
-		[]string{ChatActionRead}, chatThreadWriteActions, nil, false, false)
 
 	// 1. Readable topics in the project (including soft-deleted topics so
 	// audit history is never erased; soft-deleted topics report
 	// conversationAvailable=false and userCanPost=false).
-	if wcs != nil && projectChatAccess.Can(ChatActionRead) {
-		topics, err := wcs.ListTopicsIncludingDeleted(ctx, project.ID)
-		if err != nil {
-			return nil, fmt.Errorf("list topics: %w", err)
-		}
+	if projectChatAccess.Can(ChatActionRead) {
 		canPostInActiveTopic := projectChatAccess.Can(ChatActionPost)
 		for _, t := range topics {
 			if !seenKeys[t.ID] {
@@ -506,14 +600,7 @@ func (s *Server) resolveProjectReadableScope(
 	}
 
 	// 2. Collect distinct asking agent UUIDs that actually appear on decisions
-	// in this project (SQL GROUP BY asker_agent_id) and batch-load their agent
-	// rows once via GetAgentsByIDsIncludingDeleted. An agent with zero
-	// decisions in this project can have no DM decision rows, so candidate DM
-	// keys are derived solely from this distinct set.
-	decAgents, err := s.store.ListProjectDecisionAgents(ctx, project.ID)
-	if err != nil {
-		return nil, fmt.Errorf("list project decision agents: %w", err)
-	}
+	// in this project and populate their cached agent rows and display names.
 	candidateAgentIDs := make([]string, 0, len(decAgents))
 	for _, da := range decAgents {
 		if da.Name != "" {
@@ -521,33 +608,19 @@ func (s *Server) resolveProjectReadableScope(
 		}
 		scope.queriedAgentIDs[da.ID] = true
 		candidateAgentIDs = append(candidateAgentIDs, da.ID)
-	}
-	if len(candidateAgentIDs) > 0 {
-		agentsByID, berr := s.store.GetAgentsByIDsIncludingDeleted(ctx, candidateAgentIDs)
-		if berr != nil {
-			return nil, fmt.Errorf("batch get decision agents: %w", berr)
-		}
-		for _, id := range candidateAgentIDs {
-			ag := agentsByID[id]
-			if ag == nil {
-				continue
-			}
-			scope.agentsByID[id] = ag
+		if ag := agentsByID[da.ID]; ag != nil {
+			scope.agentsByID[da.ID] = ag
 			if name := agentDisplayName(ag); name != "" {
-				scope.agentNames[id] = name
+				scope.agentNames[da.ID] = name
 			}
 			if ag.DeletedAt.IsZero() {
-				scope.liveAgents[id] = ag
+				scope.liveAgents[da.ID] = ag
 			}
 		}
 	}
 
-	// Build viewer's canonical DM keys dm:agent:<agentUUID>:user:<viewerID>.
-	viewerID := user.ID()
-	var dmTokenCheck *selfScopeCheck
-	if token != nil {
-		dmTokenCheck = s.newSelfScopeCheck(ctx, token, permInboxRead)
-	}
+	// 3. Build viewer's canonical DM keys dm:agent:<agentUUID>:user:<viewerID>.
+	// Strictly participant-only even for project owners/admins and hub admins.
 	for _, agentID := range candidateAgentIDs {
 		dmKey, err := messages.DMConversationKey("agent", agentID, "user", viewerID)
 		if err != nil {
@@ -569,7 +642,20 @@ func (s *Server) resolveProjectReadableScope(
 		scope.userCanPost[dmKey] = true
 	}
 
-	return scope, nil
+	// 4. Include synthetic project rule-proposals channel for users holding
+	// trigger.create when hub.rule_proposals is enabled (ptone/scion#10465).
+	if s.ruleProposalsEnabled() && s.triggerAccessDecision(ctx, project.ID, ActionCreate, nil).allowed {
+		rpKey := ruleProposalChatKey(project.ID)
+		if !seenKeys[rpKey] {
+			seenKeys[rpKey] = true
+			scope.chatKeys = append(scope.chatKeys, rpKey)
+		}
+		scope.conversationLabel[rpKey] = "Rule proposals"
+		scope.conversationAvailable[rpKey] = true
+		scope.userCanPost[rpKey] = true
+	}
+
+	return scope
 }
 
 func (s *Server) listProjectDecisions(w http.ResponseWriter, r *http.Request, projectID string) {
@@ -603,7 +689,7 @@ func (s *Server) listProjectDecisions(w http.ResponseWriter, r *http.Request, pr
 
 	// A search runs under the chat search time limit (design D9).
 	searchCtx := ctx
-	if pq.q != "" {
+	if pq.q != "" || pq.parsedQuery != nil {
 		var cancel context.CancelFunc
 		searchCtx, cancel = context.WithTimeout(ctx, s.chatSearchTimeout())
 		defer cancel()
@@ -756,25 +842,30 @@ func (s *Server) decisionsCore(
 ) (any, error) {
 	set := newDecisionScopeSet(scopes)
 
-	agentsFacet := []ProjectDecisionActorView{}
-	answerersFacet := []ProjectDecisionActorView{}
-	conversationsFacet := []ProjectDecisionConversationView{}
-	projectsFacet := []ProjectDecisionProjectRef{}
-	if len(set.chatKeys) > 0 && pq.limit > 0 {
-		facetAgents, facetAnswerers, convKeys, err := s.store.ListDecisionFacets(ctx, set.projectIDs, set.chatKeys)
+	facets := decisionFacetsBundle{
+		agents:        []ProjectDecisionActorView{},
+		answerers:     []ProjectDecisionActorView{},
+		conversations: []ProjectDecisionConversationView{},
+		projects:      []ProjectDecisionProjectRef{},
+	}
+	if len(set.chatKeys) > 0 && (pq.limit > 0 || pq.parsedQuery != nil) {
+		kind := decisionFacetAll
+		if pq.limit == 0 {
+			kind = decisionFacetRawOnly
+		}
+		var err error
+		facets, err = s.buildDecisionFacets(ctx, set, kind, true, pq.profile)
 		if err != nil {
 			return nil, err
 		}
-		agentsFacet = decisionAgentFacetViews(set, facetAgents)
-		answerersFacet = make([]ProjectDecisionActorView, 0, len(facetAnswerers))
-		for _, a := range facetAnswerers {
-			answerersFacet = append(answerersFacet, ProjectDecisionActorView{ID: a.ID, Name: a.Name})
-		}
-		conversationsFacet = decisionConversationFacetViews(set, convKeys)
-		if pq.profile {
-			projectsFacet = decisionProjectFacetViews(set, convKeys)
-		}
 	}
+	facetAgents := facets.rawAgents
+	facetAnswerers := facets.rawAnswerers
+	agentsFacet := facets.agents
+	answerersFacet := facets.answerers
+	conversationsFacet := facets.conversations
+	projectsFacet := facets.projects
+	facetsTruncated := facets.truncated
 
 	// The keys and projects the list is narrowed to. An unreadable conversation
 	// or non-member project narrows to nothing, so neither is an existence
@@ -801,6 +892,11 @@ func (s *Server) decisionsCore(
 		listKeys = projKeys
 	}
 
+	resolved := resolveProjectDecisionsFilterQuery(set, user.ID(), pq, facetAgents, facetAnswerers, listKeys)
+	if pq.parsedQuery != nil {
+		listKeys = resolved.listKeys
+	}
+
 	// Live counts and classified prompt cards across all open prompts.
 	var openPrompts []*store.ProjectDecisionPrompt
 	if len(set.chatKeys) > 0 {
@@ -814,60 +910,118 @@ func (s *Server) decisionsCore(
 	if err != nil {
 		return nil, err
 	}
+	if pq.onUnfilteredBellCounts != nil {
+		pq.onUnfilteredBellCounts(counts.WaitingOnYou, countProjectsWithWaiting(classified))
+	}
 
 	if pq.tab == ProjectDecisionsTabPending {
 		var filteredCounts *ProjectDecisionCounts
 		if pq.filtered() {
-			classified = filterClassifiedPrompts(set, classified, listKeys, pq)
+			if resolved.impossible {
+				classified = nil
+			} else {
+				classified = filterClassifiedPrompts(set, classified, listKeys, pq, resolved)
+			}
 			fc := sumClassifiedCounts(classified)
 			filteredCounts = &fc
 		}
 		if pq.profile {
-			return s.finishProfilePendingDecisions(ctx, set, pq, counts, filteredCounts, classified, agentsFacet, answerersFacet, conversationsFacet, projectsFacet)
+			return s.finishProfilePendingDecisions(ctx, set, pq, targetProjectIDs, counts, filteredCounts, classified, agentsFacet, answerersFacet, conversationsFacet, projectsFacet, facetsTruncated)
 		}
 		pagePrompts, nextCursor, err := paginateClassifiedPrompts(classified, pq.pendingCursor, pq.limit)
 		if err != nil {
 			return nil, err
 		}
+		var projectID string
+		if len(set.projectIDs) > 0 {
+			projectID = set.projectIDs[0]
+		}
 		return ProjectPendingDecisionsResponse{
-			Counts:         counts,
-			FilteredCounts: filteredCounts,
-			Prompts:        s.buildProjectDecisionPromptViews(ctx, set, pagePrompts),
-			Agents:         agentsFacet,
-			Answerers:      answerersFacet,
-			Conversations:  conversationsFacet,
-			NextCursor:     nextCursor,
+			Counts:          counts,
+			FilteredCounts:  filteredCounts,
+			Prompts:         s.buildProjectDecisionPromptViews(ctx, set, pagePrompts),
+			Agents:          agentsFacet,
+			Answerers:       answerersFacet,
+			Conversations:   conversationsFacet,
+			FacetsTruncated: facetsTruncated,
+			Retention:       s.projectDecisionRetentionInfo(projectID),
+			NextCursor:      nextCursor,
 		}, nil
 	}
 
 	// tab=made
+	if resolved.impossible || (pq.parsedQuery != nil && len(listKeys) == 0) {
+		if pq.profile {
+			return s.finishProfileMadeDecisions(ctx, wcs, set, pq, nil, nil, pq.madeFilter, counts, agentsFacet, answerersFacet, conversationsFacet, projectsFacet, facetsTruncated)
+		}
+		return ProjectMadeDecisionsResponse{
+			Counts:          counts,
+			Entries:         []ProjectDecisionLogEntryView{},
+			Agents:          agentsFacet,
+			Answerers:       answerersFacet,
+			Conversations:   conversationsFacet,
+			FacetsTruncated: facetsTruncated,
+		}, nil
+	}
 	filter := pq.madeFilter
+	if pq.parsedQuery != nil {
+		if len(resolved.agentIDs) > 0 {
+			filter.AgentID = ""
+			filter.AgentIDs = resolved.agentIDs
+		}
+		filter.ExcludeAgentIDs = resolved.excludeAgentIDs
+		if len(resolved.userIDs) > 0 {
+			filter.UserID = ""
+			filter.UserIDs = resolved.userIDs
+		}
+		filter.ExcludeUserIDs = resolved.excludeUserIDs
+		if len(resolved.provenances) > 0 {
+			filter.Provenance = ""
+			filter.Provenances = resolved.provenances
+		}
+		filter.ExcludeProvenances = resolved.excludeProvenances
+		if len(resolved.excludeTexts) > 0 {
+			filter.ExcludeQueries = make([]store.ProjectDecisionExcludeQuery, 0, len(resolved.excludeTexts))
+			for _, ex := range resolved.excludeTexts {
+				filter.ExcludeQueries = append(filter.ExcludeQueries, store.ProjectDecisionExcludeQuery{
+					Text:     ex,
+					ChatKeys: set.labelMatchKeys(listKeys, strings.ToLower(ex)),
+				})
+			}
+		}
+	}
 	if pq.q != "" {
 		filter.Query = pq.q
 		filter.QueryChatKeys = set.labelMatchKeys(listKeys, strings.ToLower(pq.q))
 	}
 	if pq.profile {
-		return s.finishProfileMadeDecisions(ctx, wcs, set, pq, targetProjectIDs, listKeys, filter, counts, agentsFacet, answerersFacet, conversationsFacet, projectsFacet)
+		return s.finishProfileMadeDecisions(ctx, wcs, set, pq, targetProjectIDs, listKeys, filter, counts, agentsFacet, answerersFacet, conversationsFacet, projectsFacet, facetsTruncated)
 	}
 	rawEntries, nextCursor, err := s.store.ListDecisionAnswers(ctx, targetProjectIDs, listKeys, filter, pq.cursor, pq.limit)
 	if err != nil {
 		return nil, err
 	}
+	var projectID string
+	if len(set.projectIDs) > 0 {
+		projectID = set.projectIDs[0]
+	}
 	return ProjectMadeDecisionsResponse{
-		Counts:        counts,
-		Entries:       s.buildProjectDecisionLogViews(ctx, wcs, set, rawEntries),
-		Agents:        agentsFacet,
-		Answerers:     answerersFacet,
-		Conversations: conversationsFacet,
-		NextCursor:    nextCursor,
+		Counts:          counts,
+		Entries:         s.buildProjectDecisionLogViews(ctx, wcs, set, rawEntries),
+		Agents:          agentsFacet,
+		Answerers:       answerersFacet,
+		Conversations:   conversationsFacet,
+		FacetsTruncated: facetsTruncated,
+		Retention:       s.projectDecisionRetentionInfo(projectID),
+		NextCursor:      nextCursor,
 	}, nil
 }
 
 // decisionAgentFacetViews labels the asking agents (design D5): the live
 // agent's name, else the newest decision's name snapshot. Agents whose labels
 // collide get a hint: "deleted · <id>" for a deleted agent, the short id for
-// one of several live agents. Sorted by label, capped.
-func decisionAgentFacetViews(set *decisionScopeSet, agents []store.ProjectDecisionActor) []ProjectDecisionActorView {
+// one of several live agents. Sorted by label, optionally capped.
+func decisionAgentFacetViews(set *decisionScopeSet, agents []store.ProjectDecisionActor, capped bool) ([]ProjectDecisionActorView, bool) {
 	type option struct {
 		view    ProjectDecisionActorView
 		deleted bool
@@ -939,10 +1093,11 @@ func decisionAgentFacetViews(set *decisionScopeSet, agents []store.ProjectDecisi
 	for _, o := range opts {
 		out = append(out, o.view)
 	}
-	if len(out) > maxProjectDecisionFacetOptions {
+	truncated := len(out) > maxProjectDecisionFacetOptions
+	if capped && truncated {
 		out = out[:maxProjectDecisionFacetOptions]
 	}
-	return out
+	return out, truncated
 }
 
 // shortDecisionAgentID is the first four characters of an agent ID, the
@@ -955,8 +1110,8 @@ func shortDecisionAgentID(id string) string {
 }
 
 // decisionConversationFacetViews builds the conversations facet from the
-// readable keys that have decisions, sorted by label, capped.
-func decisionConversationFacetViews(set *decisionScopeSet, keys []string) []ProjectDecisionConversationView {
+// readable keys that have decisions, sorted by label, optionally capped.
+func decisionConversationFacetViews(set *decisionScopeSet, keys []string, capped bool) ([]ProjectDecisionConversationView, bool) {
 	out := make([]ProjectDecisionConversationView, 0, len(keys))
 	for _, k := range keys {
 		if !set.readable[k] {
@@ -975,22 +1130,52 @@ func decisionConversationFacetViews(set *decisionScopeSet, keys []string) []Proj
 		}
 		return out[i].Key < out[j].Key
 	})
-	if len(out) > maxProjectDecisionFacetOptions {
+	truncated := len(out) > maxProjectDecisionFacetOptions
+	if capped && truncated {
 		out = out[:maxProjectDecisionFacetOptions]
 	}
-	return out
+	return out, truncated
 }
 
 // filterClassifiedPrompts applies the pending filters in memory (design D6):
 // the prompt's conversation is in keys, its asker is pq.agentID, and q
 // matches the conversation label, the asker's name, or any row's question,
 // key or answer label.
-func filterClassifiedPrompts(set *decisionScopeSet, all []classifiedOpenPrompt, keys []string, pq projectDecisionsQuery) []classifiedOpenPrompt {
+func filterClassifiedPrompts(
+	set *decisionScopeSet,
+	all []classifiedOpenPrompt,
+	keys []string,
+	pq projectDecisionsQuery,
+	resolved resolvedDecisionsQuery,
+) []classifiedOpenPrompt {
 	inKeys := make(map[string]bool, len(keys))
 	for _, k := range keys {
 		inKeys[k] = true
 	}
+	var inAgents map[string]bool
+	if len(resolved.agentIDs) > 0 {
+		inAgents = make(map[string]bool, len(resolved.agentIDs))
+		for _, id := range resolved.agentIDs {
+			inAgents[id] = true
+		}
+	}
+	var excAgents map[string]bool
+	if len(resolved.excludeAgentIDs) > 0 {
+		excAgents = make(map[string]bool, len(resolved.excludeAgentIDs))
+		for _, id := range resolved.excludeAgentIDs {
+			excAgents[id] = true
+		}
+	}
 	qFold := strings.ToLower(pq.q)
+	var excFolds []string
+	if len(resolved.excludeTexts) > 0 {
+		excFolds = make([]string, 0, len(resolved.excludeTexts))
+		for _, ex := range resolved.excludeTexts {
+			if ex != "" {
+				excFolds = append(excFolds, strings.ToLower(ex))
+			}
+		}
+	}
 	out := make([]classifiedOpenPrompt, 0, len(all))
 	for _, c := range all {
 		p := c.raw
@@ -1003,7 +1188,23 @@ func filterClassifiedPrompts(set *decisionScopeSet, all []classifiedOpenPrompt, 
 		if pq.agentID != "" && p.AskerAgentID != pq.agentID {
 			continue
 		}
+		if inAgents != nil && !inAgents[p.AskerAgentID] {
+			continue
+		}
+		if excAgents != nil && excAgents[p.AskerAgentID] {
+			continue
+		}
 		if qFold != "" && !pendingPromptMatches(set, p, qFold) {
+			continue
+		}
+		excluded := false
+		for _, exFold := range excFolds {
+			if pendingPromptMatches(set, p, exFold) {
+				excluded = true
+				break
+			}
+		}
+		if excluded {
 			continue
 		}
 		out = append(out, c)
@@ -1023,7 +1224,7 @@ func pendingPromptMatches(set *decisionScopeSet, p *store.ProjectDecisionPrompt,
 		if contains(d.Question) || contains(d.Key) || contains(d.AskerAgentName) {
 			return true
 		}
-		if a := d.EffectiveAnswer(); a != nil && (contains(a.ChoiceLabel) || contains(a.OtherText)) {
+		if a := d.EffectiveAnswer(); a != nil && (contains(a.ChoiceLabel) || contains(a.OtherText) || contains(a.Comment)) {
 			return true
 		}
 	}
@@ -1037,6 +1238,16 @@ func sumClassifiedCounts(all []classifiedOpenPrompt) ProjectDecisionCounts {
 		c.WaitingOnOthers += p.onOthers
 	}
 	return c
+}
+
+func countProjectsWithWaiting(classified []classifiedOpenPrompt) int {
+	projectsWithWaiting := make(map[string]bool)
+	for _, p := range classified {
+		if p.onYou > 0 {
+			projectsWithWaiting[p.raw.ProjectID] = true
+		}
+	}
+	return len(projectsWithWaiting)
 }
 
 type classifiedOpenPrompt struct {
@@ -1298,7 +1509,11 @@ func (s *Server) buildProjectDecisionPromptViews(
 		return []ProjectDecisionPromptView{}
 	}
 	var replacedByIDs []string
+	var promptMsgIDs []string
 	for _, item := range page {
+		if item.promptAvail && item.raw.MessageID != "" {
+			promptMsgIDs = append(promptMsgIDs, item.raw.MessageID)
+		}
 		for _, d := range item.raw.Decisions {
 			if d.ReplacedByID != "" {
 				replacedByIDs = append(replacedByIDs, d.ReplacedByID)
@@ -1306,6 +1521,7 @@ func (s *Server) buildProjectDecisionPromptViews(
 		}
 	}
 	replacedBy := s.decisionRows(ctx, replacedByIDs)
+	artifactViews, artifactsUnavailable := s.messageArtifactViews(ctx, promptMsgIDs)
 
 	out := make([]ProjectDecisionPromptView, 0, len(page))
 	for _, item := range page {
@@ -1333,6 +1549,8 @@ func (s *Server) buildProjectDecisionPromptViews(
 			CanAnswer:             item.canAnswer,
 			DisabledReason:        item.disabledReason,
 			WaitingReasons:        item.waitingReasons,
+			Artifacts:             artifactViews[p.MessageID],
+			ArtifactsUnavailable:  artifactsUnavailable && item.promptAvail,
 			Decisions:             decViews,
 		})
 	}
@@ -1474,6 +1692,7 @@ func (s *Server) buildProjectDecisionLogViews(
 			ChoiceID:               a.ChoiceID,
 			Label:                  a.ChoiceLabel,
 			OtherText:              a.OtherText,
+			Comment:                a.Comment,
 			MatchedDefault:         a.MatchedDefault,
 			PreviousChoiceLabel:    e.PreviousChoiceLabel,
 			PreviousOtherText:      e.PreviousOtherText,

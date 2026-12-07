@@ -34,6 +34,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/authz"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/permissions"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
@@ -87,7 +88,7 @@ func spcEnsureDevUser(t *testing.T, f *spcFixture) {
 		}))
 	}
 	grantProjectRole(t, f.s, DevUserID, f.projectID, store.ProjectRoleMember)
-	f.srv.authzService.setDevLocalAuthorityEnabled(true)
+	f.srv.setDevLocalAuthorityEnabled(true)
 }
 
 func devLocalRow(a *store.AgentServiceAccountAssignment) {
@@ -107,7 +108,7 @@ func TestSAParentCeiling_DevLocalSourceDeniedWhenDevAuthDisabled(t *testing.T) {
 	f := newSPCFixture(t)
 	spcEnsureDevUser(t, f)
 	f.record(t, devLocalRow)
-	f.srv.authzService.setDevLocalAuthorityEnabled(false)
+	f.srv.setDevLocalAuthorityEnabled(false)
 	assertParentCeilingDenied(t, f.eval(t), DenyCauseCeilingSourceNotAllowed)
 }
 
@@ -205,8 +206,7 @@ func TestSAParentCeiling_AgentSourceDeletedDenies(t *testing.T) {
 func markAgentDeleted(t *testing.T, s store.Store, agentID string) {
 	t.Helper()
 	agent := mustGetAgent(t, s, agentID)
-	agent.DeletedAt = time.Now()
-	require.NoError(t, s.UpdateAgent(context.Background(), agent))
+	markAgentSoftDeletedAt(t, context.Background(), s, agent.ID, time.Now())
 	require.False(t, mustGetAgent(t, s, agentID).DeletedAt.IsZero(), "precondition: the row reads as deleted")
 }
 
@@ -314,7 +314,7 @@ func TestSAParentCeiling_UnrecordedAssignmentDenies(t *testing.T) {
 func TestSAParentCeiling_TwoActiveAssignmentsDenies(t *testing.T) {
 	f := newSPCFixture(t)
 	f.record(t, nil)
-	d := f.authzOver(&spcTwoRowsStore{Store: f.s}).EvaluateServiceAccountParentCeiling(context.Background(), f.agent.ID, f.sa.ID)
+	d := f.authzOver(newSPCTwoRowsStore(f.s)).EvaluateServiceAccountParentCeiling(context.Background(), f.agent.ID, f.sa.ID)
 	assertParentCeilingDenied(t, d, DenyCauseCeilingProvenanceAmbiguous)
 }
 
@@ -502,7 +502,7 @@ func TestSAParentCeiling_PreconditionsSharedWithAssignGate(t *testing.T) {
 
 // hubScopeRuleFiles are the two surfaces that apply the service-account
 // rules: the assignment gate and the parent-ceiling evaluator.
-var hubScopeRuleFiles = []string{"sa_assign_gate.go", "authz_resource_parent_ceiling.go"}
+var hubScopeRuleFiles = []string{"sa_assign_gate.go", "internal/authz/authz_resource_parent_ceiling.go"}
 
 // hubScopeRuleSources reads hubScopeRuleFiles from the package directory.
 func hubScopeRuleSources(t *testing.T) map[string]string {
@@ -528,6 +528,9 @@ func hubScopeRuleSources(t *testing.T) map[string]string {
 func hubScopeRuleViolations(t *testing.T, srcs map[string]string) []string {
 	t.Helper()
 	const rulesFunc = "saAssignPolicyPreconditions"
+	isRulesFunc := func(name string) bool {
+		return name == rulesFunc || name == "SaAssignPolicyPreconditions"
+	}
 	isIdent := func(e ast.Expr, name string) bool {
 		switch x := e.(type) {
 		case *ast.Ident:
@@ -563,7 +566,7 @@ func hubScopeRuleViolations(t *testing.T, srcs map[string]string) []string {
 			if !ok || fn.Body == nil {
 				continue
 			}
-			inRules := fn.Name.Name == rulesFunc
+			inRules := isRulesFunc(fn.Name.Name)
 			var stack []ast.Node
 			site := func(kind string, n ast.Node) *ast.IfStmt {
 				var cond *ast.IfStmt
@@ -586,7 +589,7 @@ func hubScopeRuleViolations(t *testing.T, srcs map[string]string) []string {
 				}
 				switch x := n.(type) {
 				case *ast.CallExpr:
-					if isIdent(x.Fun, rulesFunc) && !inRules {
+					if (isIdent(x.Fun, rulesFunc) || isIdent(x.Fun, "SaAssignPolicyPreconditions")) && !inRules {
 						callsRules = true
 					}
 				case *ast.BinaryExpr:
@@ -644,12 +647,12 @@ func hubScopeRuleViolations(t *testing.T, srcs map[string]string) []string {
 func TestSAParentCeiling_HubScopeRuleGuardCatchesCopies(t *testing.T) {
 	const (
 		gate    = "sa_assign_gate.go"
-		ceiling = "authz_resource_parent_ceiling.go"
+		ceiling = "internal/authz/authz_resource_parent_ceiling.go"
 		rule    = "if sa.Scope == store.ScopeHub && iamCheckMode != SAAssignCheckEnforce {"
 		anchor  = "\t// Preconditions: the shared service-account rules.\n"
 	)
 	base := hubScopeRuleSources(t)
-	require.Equal(t, 1, strings.Count(base[gate], rule), "the rule's text in %s", gate)
+	require.Equal(t, 1, strings.Count(base[ceiling], rule), "the rule's text in %s", ceiling)
 	require.Equal(t, 1, strings.Count(base[gate], anchor), "the preconditions call in evaluateSAAssignment")
 	require.Empty(t, hubScopeRuleViolations(t, base), "unedited sources")
 
@@ -664,7 +667,7 @@ func TestSAParentCeiling_HubScopeRuleGuardCatchesCopies(t *testing.T) {
 		}
 	}
 	removeRule := func(m map[string]string) {
-		m[gate] = strings.Replace(m[gate], rule, "if false {", 1)
+		m[ceiling] = strings.Replace(m[ceiling], rule, "if false {", 1)
 	}
 	cases := []struct {
 		name string
@@ -684,7 +687,7 @@ func TestSAParentCeiling_HubScopeRuleGuardCatchesCopies(t *testing.T) {
 		{"move into evaluateSAAssignment", []func(map[string]string){removeRule,
 			inEvaluate("\tif sa.Scope == store.ScopeHub && mode != SAAssignCheckEnforce {\n\t\treturn &saAssignDenial{kind: saAssignDenyForbidden}\n\t}")}},
 		{"ceiling stops calling the rules", []func(map[string]string){func(m map[string]string) {
-			m[ceiling] = strings.ReplaceAll(m[ceiling], "saAssignPolicyPreconditions(", "saAssignPolicyPreconditionsCopy(")
+			m[ceiling] = strings.ReplaceAll(m[ceiling], "SaAssignPolicyPreconditions(", "SaAssignPolicyPreconditionsCopy(")
 		}}},
 	}
 	for _, tc := range cases {
@@ -704,7 +707,7 @@ func TestSAParentCeiling_HubScopeRuleGuardCatchesCopies(t *testing.T) {
 func spcEvalOver(t *testing.T, f *spcFixture, fault *spcFaultStore) ParentCeilingDecision {
 	t.Helper()
 	fault.Store = f.s
-	return f.authzOver(fault).EvaluateServiceAccountParentCeiling(context.Background(), f.agent.ID, f.sa.ID)
+	return f.authzOver(fault.asStore()).EvaluateServiceAccountParentCeiling(context.Background(), f.agent.ID, f.sa.ID)
 }
 
 func TestSAParentCeiling_AgentLookupErrorDenies(t *testing.T) {
@@ -750,7 +753,7 @@ func TestSAParentCeiling_CheckAccessErrorDenies(t *testing.T) {
 // ---- contract shape --------------------------------------------------------
 
 func TestResourceParentCeilingFor_Table(t *testing.T) {
-	require.Len(t, resourceParentCeilings, 1, "the reviewed table has exactly one entry")
+	require.Len(t, authz.ResourceParentCeilings, 1, "the reviewed table has exactly one entry")
 	m, ok := ResourceParentCeilingFor("gcp_service_account.use")
 	require.True(t, ok)
 	assert.Equal(t, ResourceParentCeiling{
@@ -806,7 +809,7 @@ func TestSAParentCeiling_ReachedOnlyThroughDecide(t *testing.T) {
 	for _, e := range entries {
 		name := e.Name()
 		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") ||
-			name == "authz_resource_parent_ceiling.go" {
+			name == "internal/authz/authz_resource_parent_ceiling.go" {
 			continue
 		}
 		src, err := os.ReadFile(name)

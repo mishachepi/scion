@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/scionfs"
 	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/hooks"
 	"gopkg.in/yaml.v3"
 )
@@ -36,6 +37,16 @@ type MappingEntrySpec struct {
 	// Uncounted marks the event as one that model-call accounting does
 	// not count (hooks.EventData.Uncounted).
 	Uncounted bool `yaml:"uncounted,omitempty"`
+	// Failed marks the event as an explicit failure (hooks.EventData.Failed),
+	// even when the payload has an empty error string and no success field
+	// (for example a PostToolUseFailure event).
+	Failed bool `yaml:"failed,omitempty"`
+	// InputTokensInclusive indicates that the harness's input_tokens field
+	// includes cache read and cache write tokens. When true, Parse converts
+	// EventData.InputTokens to canonical exclusive uncached input by
+	// subtracting CachedTokens and CacheWriteTokens (clamped at 0) and marks
+	// EventData.InputTokensDerived.
+	InputTokensInclusive bool `yaml:"input_tokens_inclusive,omitempty"`
 }
 
 // MappingConditionSpec is a test on one payload field, named by a dotted
@@ -165,10 +176,22 @@ func (d *MappingDialect) Parse(data map[string]interface{}) (*hooks.Event, error
 		for field, path := range entry.Fields {
 			applyFieldPath(data, field, path, &event.Data)
 		}
+		if entry.Failed {
+			event.Data.Failed = true
+			event.Data.Success = false
+		}
 	}
 
 	// Run common token and file path extraction (shared with all dialects).
 	extractTokens(data, &event.Data)
+	if entry != nil && entry.InputTokensInclusive && event.Data.HasInputTokens() {
+		uncached := event.Data.InputTokens - event.Data.CachedTokens - event.Data.CacheWriteTokens
+		if uncached < 0 {
+			uncached = 0
+		}
+		event.Data.SetInputTokens(uncached)
+		event.Data.InputTokensDerived = true
+	}
 	extractFilePath(data, &event.Data)
 
 	return event, nil
@@ -243,24 +266,24 @@ func applyFieldPath(data map[string]interface{}, field, path string, ed *hooks.E
 			ed.FilePath = v
 		}
 	case "input_tokens":
-		if v := resolveFieldPathInt64(data, path); v > 0 {
-			ed.InputTokens = v
+		if v, ok := resolveFieldPathInt64(data, path); ok {
+			ed.SetInputTokens(v)
 		}
 	case "output_tokens":
-		if v := resolveFieldPathInt64(data, path); v > 0 {
-			ed.OutputTokens = v
+		if v, ok := resolveFieldPathInt64(data, path); ok {
+			ed.SetOutputTokens(v)
 		}
 	case "cached_tokens":
-		if v := resolveFieldPathInt64(data, path); v > 0 {
-			ed.CachedTokens = v
+		if v, ok := resolveFieldPathInt64(data, path); ok {
+			ed.SetCachedTokens(v)
 		}
 	case "cache_write_tokens":
-		if v := resolveFieldPathInt64(data, path); v > 0 {
-			ed.CacheWriteTokens = v
+		if v, ok := resolveFieldPathInt64(data, path); ok {
+			ed.SetCacheWriteTokens(v)
 		}
 	case "reasoning_tokens":
-		if v := resolveFieldPathInt64(data, path); v > 0 {
-			ed.ReasoningTokens = v
+		if v, ok := resolveFieldPathInt64(data, path); ok {
+			ed.SetReasoningTokens(v)
 		}
 	case "success":
 		if val, found := resolveFieldPathBool(data, path); found {
@@ -321,22 +344,15 @@ func resolveFieldPathBool(data map[string]interface{}, path string) (bool, bool)
 	return false, false
 }
 
-// resolveFieldPathInt64 walks a dotted path and returns an int64 value.
-// JSON numbers arrive as float64, so both float64 and integer types are handled.
-func resolveFieldPathInt64(data map[string]interface{}, path string) int64 {
+// resolveFieldPathInt64 walks a dotted path and returns a non-negative int64
+// value. JSON numbers arrive as float64, so both float64 and integer types are
+// handled. Missing, non-numeric, non-finite, or negative values return (0, false).
+func resolveFieldPathInt64(data map[string]interface{}, path string) (int64, bool) {
 	val := walkPath(data, path)
 	if val == nil {
-		return 0
+		return 0, false
 	}
-	switch v := val.(type) {
-	case float64:
-		return int64(v)
-	case int64:
-		return v
-	case int:
-		return int64(v)
-	}
-	return 0
+	return toNonNegInt64(val)
 }
 
 // walkPath navigates nested maps following a dotted path like ".toolCall.name".
@@ -362,11 +378,23 @@ func walkPath(data map[string]interface{}, path string) interface{} {
 
 // LoadMappingDialect reads a dialect.yaml file and returns a MappingDialect.
 func LoadMappingDialect(path string) (*MappingDialect, error) {
-	data, err := os.ReadFile(path)
+	dir, err := scionfs.Open(filepath.Dir(path), scionfs.Options{
+		Policy: scionfs.PolicyProjectReadOnly,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("reading dialect spec: %w", err)
+	}
+	defer func() { _ = dir.Close() }()
+
+	data, err := dir.ReadFile(filepath.Base(path))
 	if err != nil {
 		return nil, fmt.Errorf("reading dialect spec: %w", err)
 	}
 
+	return parseMappingDialect(data)
+}
+
+func parseMappingDialect(data []byte) (*MappingDialect, error) {
 	var spec MappingDialectSpec
 	if err := yaml.Unmarshal(data, &spec); err != nil {
 		return nil, fmt.Errorf("parsing dialect spec: %w", err)
@@ -398,8 +426,20 @@ func DiscoverMappingDialect(dialectName string) (*MappingDialect, error) {
 		return nil, fmt.Errorf("cannot determine home directory: %w", err)
 	}
 
-	path := filepath.Join(home, ".scion", "harness", "dialect.yaml")
-	md, err := LoadMappingDialect(path)
+	dir, err := scionfs.OpenBelow(home, ".scion/harness", scionfs.Options{
+		Policy: scionfs.PolicyProjectReadOnly,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("reading dialect spec: %w", err)
+	}
+	defer func() { _ = dir.Close() }()
+
+	data, err := dir.ReadFile("dialect.yaml")
+	if err != nil {
+		return nil, fmt.Errorf("reading dialect spec: %w", err)
+	}
+
+	md, err := parseMappingDialect(data)
 	if err != nil {
 		return nil, err
 	}

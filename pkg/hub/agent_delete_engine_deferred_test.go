@@ -51,8 +51,8 @@ func newDeferredDeleteFixture(t *testing.T, suffix string, dispatchEvents EventP
 	t.Cleanup(bus.Close)
 	pub := newDeleteRecordingPublisher(bus)
 	srv.events = pub
-	hooks := &engineHookStore{Store: s}
-	srv.store = hooks
+	hooks := newEngineHookStore(s)
+	srv.store = hooks.asStore()
 	client := &mockRuntimeBrokerClient{returnErr: ErrLifecycleDeferred}
 	d := NewHTTPAgentDispatcherWithClient(s, client, false, slog.Default())
 	if dispatchEvents == nil {
@@ -138,7 +138,7 @@ func TestAgentDeleteEngine_DeferredFailedIntentRollsBack(t *testing.T) {
 
 	r := f.del(t, "")
 	require.Equal(t, http.StatusBadGateway, r.rec.Code, r.rec.Body.String())
-	_, details := errorBody(t, r.rec)
+	details := decodeAPIError(t, r.rec.Body.Bytes()).Error.Details
 	assert.Equal(t, store.DeletionCodeRuntimeError, details["deletionCode"])
 	got := mustGetAgent(t, f.store, f.agent.ID)
 	assert.Equal(t, store.DeletionCodeRuntimeError, got.DeletionCode)
@@ -200,14 +200,14 @@ func TestDeleteWaitTimeoutFn_DefaultAndBudget(t *testing.T) {
 // stop → 200, no expiresAt. A retry DELETE finalizes without re-dispatching.
 func TestAgentDeleteEngine_RevokeFailure(t *testing.T) {
 	srv, s, pub, disp := engineTestServer(t)
-	hooks := &engineHookStore{Store: s}
-	srv.store = hooks
+	hooks := newEngineHookStore(s)
+	srv.store = hooks.asStore()
 	hooks.setRevokeErr(errors.New("credential store down"))
 	agent := setupBrokerAgentInPhase(t, s, "revoke", state.PhaseRunning)
 
 	rec := doRequest(t, srv, http.MethodDelete, "/api/v1/agents/"+agent.ID, nil)
 	require.Equal(t, http.StatusBadGateway, rec.Code, rec.Body.String())
-	_, details := errorBody(t, rec)
+	details := decodeAPIError(t, rec.Body.Bytes()).Error.Details
 	assert.Equal(t, store.DeletionCodeRevokeFailed, details["deletionCode"])
 
 	got := mustGetAgent(t, s, agent.ID)
@@ -242,8 +242,8 @@ func TestAgentDeleteEngine_RevokeFailure(t *testing.T) {
 func TestAgentDeleteEngine_FullDispatchBudgetStillRevokes(t *testing.T) {
 	setDeleteKnob(t, &deleteDispatchBudget, 300*time.Millisecond)
 	srv, s, _, disp := engineTestServer(t)
-	hooks := &engineHookStore{Store: s}
-	srv.store = hooks
+	hooks := newEngineHookStore(s)
+	srv.store = hooks.asStore()
 	disp.setFn(func(ctx context.Context, _ *store.Agent) error {
 		dl, ok := ctx.Deadline()
 		require.True(t, ok)

@@ -325,6 +325,14 @@ func resolveOwnerID(ctx context.Context, client hubclient.Client, ownerRef strin
 	// Try as a direct user ID first.
 	if user, err := client.Users().Get(ctx, ownerRef); err == nil {
 		return user.ID, nil
+	} else if apiclient.IsForbiddenError(err) {
+		if _, uerr := uuid.Parse(ownerRef); uerr == nil {
+			return ownerRef, nil
+		}
+		if resolveMode() == ModeAgent {
+			return "", fmt.Errorf("--owner %q: owner lookup by email or name is not available to agents; use the user ID or --owner me", ownerRef)
+		}
+		return "", fmt.Errorf("failed to resolve --owner %q: %w", ownerRef, err)
 	} else if !apiclient.IsNotFoundError(err) {
 		return "", fmt.Errorf("failed to resolve --owner %q: %w", ownerRef, err)
 	}
@@ -345,6 +353,9 @@ func resolveOwnerID(ctx context.Context, client hubclient.Client, ownerRef strin
 			Page:   apiclient.PageOptions{Cursor: cursor},
 		})
 		if err != nil {
+			if apiclient.IsForbiddenError(err) && resolveMode() == ModeAgent {
+				return "", fmt.Errorf("--owner %q: owner lookup by email or name is not available to agents; use the user ID or --owner me", ownerRef)
+			}
 			return "", fmt.Errorf("failed to search for user %q: %w", ownerRef, err)
 		}
 		for _, u := range resp.Users {
@@ -676,6 +687,7 @@ func hubAgentToAgentInfo(a hubclient.Agent) api.AgentInfo {
 		ContainerStatus:     a.ContainerStatus,
 		Image:               a.Image,
 		Generation:          a.Generation,
+		LastReincarnatedAt:  a.LastReincarnatedAt,
 		Detached:            a.Detached,
 		Runtime:             a.Runtime,
 		RuntimeBrokerID:     a.RuntimeBrokerID,
@@ -696,12 +708,18 @@ func hubAgentToAgentInfo(a hubclient.Agent) api.AgentInfo {
 		ExitCode:            a.ExitCode,
 		ExitReason:          a.ExitReason,
 		SuspendReason:       a.SuspendReason,
+		SuspendPolicy:       a.SuspendPolicy,
 		Authority:           a.Authority,
 		ResolvedHarness:     a.ResolvedHarness,
 		HarnessCapabilities: a.HarnessCapabilities,
 		Launch:              a.Launch,
 
 		StalledFromActivity: a.StalledFromActivity,
+	}
+	if a.Deletion != nil {
+		info.DeletionState = a.Deletion.State
+		info.DeletionCode = a.Deletion.Code
+		info.DeletionError = a.Deletion.Error
 	}
 	if a.Message != "" {
 		info.Detail = &api.AgentDetail{Message: a.Message}
@@ -788,6 +806,27 @@ func suspendedPhaseLabel(phase, reason string) string {
 		return phase + " (" + reason + ")"
 	}
 	return phase
+}
+
+// neverSuspendPhaseLabel appends the never-suspend marker to the phase column
+// when the agent has suspend_policy=never.
+func neverSuspendPhaseLabel(phase, suspendPolicy string) string {
+	if suspendPolicy == "never" {
+		return phase + " ⏻"
+	}
+	return phase
+}
+
+// deletionPhaseLabel annotates the phase column when a Hub deletion custody
+// hold is active on the agent (Tokenomics P6.2, ptone/scion#9254).
+func deletionPhaseLabel(phase, deletionState, deletionCode string) string {
+	if deletionState != hubclient.DeletionStateHeld {
+		return phase
+	}
+	if deletionCode != "" {
+		return phase + " [delete held: " + deletionCode + "]"
+	}
+	return phase + " [delete held]"
 }
 
 // validateListFlags checks that filter and sort flag values are valid.
@@ -946,7 +985,7 @@ func displayAgents(agents []api.AgentInfo, all bool) error {
 	}
 
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	_, _ = fmt.Fprintln(w, "NAME\tTEMPLATE\tHARNESS-CFG\tRUNTIME\tPROJECT\tBROKER\tPHASE\tCONTAINER\tLAST ACTIVITY")
+	_, _ = fmt.Fprintln(w, "NAME\tTEMPLATE\tHARNESS-CFG\tRUNTIME\tPROJECT\tBROKER\tPHASE\tCONTAINER\tLAST ACTIVITY\tLABELS")
 	for _, a := range agents {
 		phase := a.Phase
 		if phase == "" {
@@ -961,6 +1000,8 @@ func displayAgents(agents []api.AgentInfo, all bool) error {
 		phase = suspendedPhaseLabel(phase, a.SuspendReason)
 		phase = provisionedPhaseLabel(phase, a.ProvisionedOnly)
 		phase = authorityPhaseLabel(phase, a.Authority)
+		phase = neverSuspendPhaseLabel(phase, a.SuspendPolicy)
+		phase = deletionPhaseLabel(phase, a.DeletionState, a.DeletionCode)
 		containerStatus := a.ContainerStatus
 		if containerStatus == "created" && a.ID == "" {
 			containerStatus = "none"
@@ -983,7 +1024,8 @@ func displayAgents(agents []api.AgentInfo, all bool) error {
 		if broker == "" {
 			broker = a.RuntimeBrokerID
 		}
-		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", a.Name, a.Template, harnessConfig, a.Runtime, a.Project, broker, phase, containerStatus, lastActivity)
+		labelsCol := formatListLabels(a.Labels)
+		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", a.Name, a.Template, harnessConfig, a.Runtime, a.Project, broker, phase, containerStatus, lastActivity, labelsCol)
 	}
 	_ = w.Flush()
 	if hint := provisionedOnlyListHint(agents, all); hint != "" {
@@ -992,6 +1034,19 @@ func displayAgents(agents []api.AgentInfo, all bool) error {
 		fmt.Fprintln(os.Stderr, hint)
 	}
 	return nil
+}
+
+// listLabelsMaxRunes caps the LABELS column width in scion list table output.
+const listLabelsMaxRunes = 36
+
+// formatListLabels renders an agent's labels for the scion list table: sorted
+// comma-separated key=value pairs truncated to listLabelsMaxRunes, or "-" when
+// empty.
+func formatListLabels(m map[string]string) string {
+	if len(m) == 0 {
+		return "-"
+	}
+	return truncateRunes(formatLabelsSorted(m), listLabelsMaxRunes, true)
 }
 
 // provisionedOnlyHintMaxNames caps the agent names the scion list hint shows.
@@ -1020,9 +1075,9 @@ func provisionedOnlyListHint(agents []api.AgentInfo, all bool) string {
 		a := pending[0]
 		if all && a.Project != "" {
 			return fmt.Sprintf("Agent '%s' is provisioned but not started. Run '%s' in project %s to start it.",
-				label(a), createStartCommand(a.Name), a.Project)
+				label(a), createStartCommand(a.Name, ""), a.Project)
 		}
-		return createNotStartedHint(a.Name)
+		return createNotStartedHint(a.Name, "")
 	default:
 		var names []string
 		for _, a := range pending {
@@ -1036,7 +1091,7 @@ func provisionedOnlyListHint(agents []api.AgentInfo, all bool) string {
 			more = fmt.Sprintf(" and %d more", extra)
 		}
 		return fmt.Sprintf("%d agents are provisioned but not started (%s%s). Run '%s' to start one.",
-			len(pending), strings.Join(names, ", "), more, createStartCommand("NAME"))
+			len(pending), strings.Join(names, ", "), more, createStartCommand("NAME", ""))
 	}
 }
 
@@ -1051,8 +1106,8 @@ const lastActivityReasonMaxRunes = 40
 func formatAgentLastActivity(a api.AgentInfo, t time.Time) string {
 	label := a.Activity
 	switch state.Activity(a.Activity) {
-	case state.ActivityHarnessError:
-		label = state.ActivityHarnessError.DisplayLabel()
+	case state.ActivityHarnessError, state.ActivityQuotaExhausted, state.ActivityDegenerateOutput:
+		label = state.Activity(a.Activity).DisplayLabel()
 		if a.Detail != nil && a.Detail.Message != "" {
 			label += ": " + truncateRunes(safeText(a.Detail.Message), lastActivityReasonMaxRunes, true)
 		}

@@ -89,6 +89,15 @@ var ErrAttachmentNotOwned = errors.New("artifacts: the attachment was uploaded b
 // no longer an unsent upload: it was already sent in a message.
 var ErrAttachmentBound = errors.New("artifacts: the attachment was already sent")
 
+// ErrOwnerChanged is returned by TransferOwner when the artifact's current
+// owner does not match TransferOptions.ExpectOwner (under the row lock).
+var ErrOwnerChanged = errors.New("artifacts: the artifact's owner changed")
+
+// ErrKeyConflict is returned by TransferOwner when the target owner already
+// holds a live artifact with the same key in the same scope and ClearKey is
+// false.
+var ErrKeyConflict = errors.New("artifacts: the target owner already has an artifact with this key")
+
 // Version kinds.
 const (
 	VersionKindPublish = "publish"
@@ -158,17 +167,23 @@ type Artifact struct {
 	// gone, or nil while the owner is live (or was never checked).
 	OrphanedAt *time.Time
 	// SponsorRef is, for an artifact owned by an agent in a project scope,
-	// the id of the user at the root of the agent's recorded delegation
-	// chain when the artifact was created (ptone/scion#6028): the agent's
-	// delegating user, as SponsorRecorder answered at creation or the
-	// sponsor backfill recorded later for an older artifact. It is ""
-	// when nothing was recorded: a user-owned artifact, an attachment, an
-	// artifact created before sponsors were recorded and not backfilled,
-	// or one whose delegating user could not be resolved. The creation-time
-	// value stands: nothing updates a recorded value. It never gives
-	// access by itself; the steward and review clauses check the user
-	// again on every request.
+	// the id of the user at the root of the current owning agent's recorded
+	// delegation chain, recorded when that agent became the owner (creation,
+	// sponsor backfill, or ownership transfer). It is "" when nothing was
+	// recorded: a user-owned artifact, an attachment, an artifact created
+	// before sponsors were recorded and not backfilled, or one whose
+	// delegating user could not be resolved. It never gives access by itself;
+	// the steward and review clauses check the user again on every request.
 	SponsorRef string
+	// FormerOwnerKind, FormerOwnerRef and TransferredAt record the most
+	// recent ownership transfer of the artifact, or are zero when it has
+	// never been transferred. Full transfer history is in artifact_event.
+	FormerOwnerKind string
+	FormerOwnerRef  string
+	TransferredAt   *time.Time
+	// FormerKey holds the artifact's previous key when an ownership transfer
+	// cleared Key to resolve a collision on the target owner.
+	FormerKey string
 	// MessageProjectID is, for an attachment bound to a message, the project
 	// of that message as the hub derived it at bind time (ptone/scion#4596):
 	// nil while unknown (an unbound upload, or a row bound before migration
@@ -176,12 +191,24 @@ type Artifact struct {
 	// "" are distinct values and are never converted into each other. Rows
 	// that are not attachments always read nil.
 	MessageProjectID *string
+	// LegacyAttachmentID is, for a backfilled attachment artifact
+	// (ptone/scion#4600), the id of the legacy webchat_attachment row it
+	// stands for, or "" for an ordinary artifact/attachment.
+	LegacyAttachmentID string
 }
 
 // ArtifactRef names an artifact and its home scope.
 type ArtifactRef struct {
 	ID       string
 	ScopeRef string
+}
+
+// SweptArtifact reports one expired artifact soft-deleted by Store.SweepExpired.
+type SweptArtifact struct {
+	ArtifactRef
+	OwnerKind string
+	OwnerRef  string
+	DeleteResult
 }
 
 // Version is a row of the artifact_version table.
@@ -202,6 +229,12 @@ type Version struct {
 	// FailReason constants), or "" for a version that is not failed or was
 	// failed before reasons were recorded.
 	FailReason string
+	// SourceAttachmentID is the attachment artifact id this version was
+	// published from by reference, or "" for an ordinary publish.
+	SourceAttachmentID string
+	// SourceMessageID is the message id the source attachment was bound to
+	// when published by reference, or "" when none.
+	SourceMessageID string
 }
 
 // Reasons a version stopped being pending without becoming ready
@@ -269,6 +302,13 @@ type Grant struct {
 	CreatedAt    time.Time
 }
 
+// PublishExpiry carries an explicit publish-time expiry change to commit in
+// the same transaction as creating an artifact or appending a version.
+type PublishExpiry struct {
+	ExpiresAt *time.Time
+	Actor     *Actor
+}
+
 // Store is the only access point to the artifact_* tables.
 //
 // The tables are created by Init with CREATE TABLE IF NOT EXISTS, outside
@@ -284,26 +324,48 @@ type Store interface {
 
 	// CreatePublished writes a new artifact together with its first,
 	// ready version, that version's files and the given grants, in one
-	// transaction. The artifact's CurrentSeq is set to v.Seq.
-	CreatePublished(ctx context.Context, a *Artifact, v *Version, files []File, grants []Grant) error
+	// transaction. The artifact's CurrentSeq is set to v.Seq. When an
+	// explicit PublishExpiry is supplied, the expiry, expiry_source, and
+	// expiry_set/expiry_cleared event commit in the same transaction. When
+	// another live artifact already holds a's key for the same owner and
+	// scope, it returns ErrConflict.
+	CreatePublished(ctx context.Context, a *Artifact, v *Version, files []File, grants []Grant, expiry ...*PublishExpiry) error
+
+	// AppendPublishedVersion appends the ready version v and its files to an
+	// existing live non-attachment artifact, assigning v.Seq (one above the
+	// artifact's highest seq) and advancing CurrentSeq to v.Seq, in one
+	// transaction. When an explicit PublishExpiry is supplied, the expiry,
+	// expiry_source, and expiry_set/expiry_cleared event commit in the same
+	// transaction. It returns ErrNotFound when the artifact is absent or
+	// deleted and ErrAttachmentNotShareable when it is an attachment.
+	AppendPublishedVersion(ctx context.Context, v *Version, files []File, expiry ...*PublishExpiry) (*Artifact, error)
 
 	// CreatePending writes a new artifact together with its first version,
 	// which must be pending, that version's manifest and the given grants,
 	// in one transaction. The artifact has no current version until the
-	// version is finalized. When another live artifact already holds a's
+	// version is finalized. When an explicit PublishExpiry is supplied, the
+	// expiry, expiry_source, and expiry_set/expiry_cleared event commit in
+	// the same transaction. When another live artifact already holds a's
 	// key for the same owner and scope, it returns ErrConflict.
-	CreatePending(ctx context.Context, a *Artifact, v *Version, files []File, grants []Grant) error
+	CreatePending(ctx context.Context, a *Artifact, v *Version, files []File, grants []Grant, expiry ...*PublishExpiry) error
 
 	// CreateVersion appends the pending version v and its manifest to an
 	// existing artifact, assigning v.Seq (one above the artifact's highest
-	// seq). It returns ErrTooManyPending when the artifact already has
-	// maxPending pending versions, and ErrNotFound when the artifact is
+	// seq). When an explicit PublishExpiry is supplied, the expiry,
+	// expiry_source, and expiry_set/expiry_cleared event commit in the same
+	// transaction. It returns ErrTooManyPending when the artifact already
+	// has maxPending pending versions, and ErrNotFound when the artifact is
 	// absent or deleted.
-	CreateVersion(ctx context.Context, v *Version, files []File, maxPending int) error
+	CreateVersion(ctx context.Context, v *Version, files []File, maxPending int, expiry ...*PublishExpiry) error
 
 	// GetArtifactByKey returns the live artifact with the given key, owner
 	// and scope, or ErrNotFound.
 	GetArtifactByKey(ctx context.Context, scopeKind, scopeRef, ownerKind, ownerRef, key string) (*Artifact, error)
+
+	// GetArtifacts returns the live (non-deleted) artifacts whose IDs are in
+	// ids, keyed by artifact ID. Missing and deleted IDs are absent from the
+	// map. At most MaxGrantsForIDs ids may be given.
+	GetArtifacts(ctx context.Context, ids []string) (map[string]*Artifact, error)
 
 	// MarkReceived records, in one transaction, that the bytes of file path
 	// of the pending version versionID have arrived, with their media type,
@@ -342,7 +404,15 @@ type Store interface {
 	// advances the current version; on either error nothing changes.
 	// Pending review versions do not count: a review never shadows another
 	// version, because its own base check refuses it.
+	// For kind: review versions, it also fulfils the finalizing reviewer's
+	// open review request and deletes their saved review draft in the same
+	// transaction.
 	FinalizeVersion(ctx context.Context, artifactID string, seq int, claim time.Time, extra []File, base int) (*Artifact, error)
+
+	// FinalizeVersionWithEffects behaves like FinalizeVersion and also
+	// reports review-request and draft side effects committed in the same
+	// transaction.
+	FinalizeVersionWithEffects(ctx context.Context, artifactID string, seq int, claim time.Time, extra []File, base int) (*Artifact, FinalizeEffects, error)
 
 	// DiscardFinalize fails the claimed (finalizing) version seq of an
 	// artifact and drops its manifest, for a finalize that rejected the
@@ -378,7 +448,8 @@ type Store interface {
 	// within ReviewLiveWindow) on the artifact returns
 	// ErrTooManyReviewSessions and records nothing. A beat of an existing
 	// row is never refused, so a row that beats again after leaving the
-	// live window is not counted again.
+	// live window is not counted again. It returns ErrNotFound when the
+	// artifact is absent or deleted.
 	TouchReviewSession(ctx context.Context, rs ReviewSession, edited bool, now time.Time, maxPerPrincipal int) error
 
 	// EndReviewSession deletes the caller's session and reports whether a
@@ -397,17 +468,28 @@ type Store interface {
 	// PutReviewDraft writes d when the stored revision equals expectRev (0
 	// creates a new row with Rev = 1; a positive expectRev updates an
 	// existing row to expectRev + 1), setting UpdatedAt = now, and returns
-	// the stored row. A revision mismatch returns a *DraftConflictError
-	// wrapping ErrDraftConflict with the stored row's revision, save time
-	// and base version (or zero values when expectRev > 0 and no row
-	// exists), never its body or note. An insert when the principal already
-	// holds maxPerPrincipal drafts returns ErrTooManyDrafts and writes
-	// nothing.
-	PutReviewDraft(ctx context.Context, d ReviewDraft, expectRev int, now time.Time, maxPerPrincipal int) (ReviewDraft, error)
+	// the stored row and whether a new row was inserted (created). A revision
+	// mismatch returns a *DraftConflictError wrapping ErrDraftConflict with
+	// the stored row's revision, save time and base version (or zero values
+	// when expectRev > 0 and no row exists), never its body or note. An insert
+	// when the principal already holds maxPerPrincipal drafts returns
+	// ErrTooManyDrafts and writes nothing. It returns ErrNotFound when the
+	// artifact is absent or deleted.
+	PutReviewDraft(ctx context.Context, d ReviewDraft, expectRev int, now time.Time, maxPerPrincipal int) (ReviewDraft, bool, error)
 
 	// GetReviewDraft returns the principal's saved draft of the artifact,
 	// or ErrNotFound.
 	GetReviewDraft(ctx context.Context, artifactID, kind, ref string) (ReviewDraft, error)
+
+	// GetReviewDraftSummary returns the base version and last save time of
+	// the principal's saved draft of the artifact without reading its body or
+	// note, or ErrNotFound.
+	GetReviewDraftSummary(ctx context.Context, artifactID, kind, ref string) (*ReviewDraftSummary, error)
+
+	// CountOpenRequestReviewDrafts returns the number of saved review drafts
+	// on artifactID held by principals who currently have an open review
+	// request on artifactID. It never reads or exposes draft content.
+	CountOpenRequestReviewDrafts(ctx context.Context, artifactID string) (int, error)
 
 	// DeleteReviewDraft deletes the principal's saved draft of the artifact
 	// and reports whether a row was deleted. When expectRev is 0, any
@@ -418,13 +500,19 @@ type Store interface {
 	DeleteReviewDraft(ctx context.Context, artifactID, kind, ref string, expectRev int) (bool, error)
 
 	// ReapReviewDrafts deletes at most limit review drafts last saved
-	// (updated_at) before cutoff and returns how many it deleted.
-	ReapReviewDrafts(ctx context.Context, cutoff time.Time, limit int) (int, error)
+	// (updated_at) before cutoff and returns the keys of the deleted rows.
+	ReapReviewDrafts(ctx context.Context, cutoff time.Time, limit int) ([]ReviewDraftKey, error)
 
 	// ListReviewDraftKeys returns up to limit saved review draft keys ordered
 	// by (artifact_id, principal_kind, principal_ref), strictly after after
 	// when non-nil. It reads only the key columns, never bodies or notes.
 	ListReviewDraftKeys(ctx context.Context, after *ReviewDraftKey, limit int) ([]ReviewDraftKey, error)
+
+	// ListReviewDraftsByPrincipal returns metadata for all saved review drafts
+	// held by (kind, ref), newest save (updated_at) first, with artifact_id
+	// ascending as tie-breaker. It reads only metadata columns and never
+	// selects draft bodies, carried bodies, or notes.
+	ListReviewDraftsByPrincipal(ctx context.Context, kind, ref string) ([]ReviewDraftMeta, error)
 
 	// GetArtifact returns the artifact with id unless it is absent or
 	// soft-deleted, in which case it returns ErrNotFound.
@@ -537,9 +625,9 @@ type Store interface {
 
 	// SweepExpired soft-deletes up to limit live artifacts whose expiry is
 	// at or before now through DeleteArtifact (actor system, authority
-	// retention), and returns those it deleted, each with the home scope
-	// it had when the sweep found it.
-	SweepExpired(ctx context.Context, now time.Time, limit int) ([]ArtifactRef, error)
+	// retention), and returns those it deleted, each with the home scope,
+	// owner, and DeleteResult it had when the sweep deleted it.
+	SweepExpired(ctx context.Context, now time.Time, limit int) ([]SweptArtifact, error)
 
 	// DeleteArtifact is the one soft delete of an artifact. In one
 	// transaction it sets deleted_at, removes every grant and share link of
@@ -557,6 +645,11 @@ type Store interface {
 	// are not marked orphaned. The owner liveness reconciler pages through
 	// them.
 	ListLiveOwners(ctx context.Context, after *Owner, limit int) ([]Owner, error)
+
+	// ListLiveOwnedArtifacts returns up to limit live non-attachment artifacts
+	// owned by owner and homed in (scopeKind, scopeRef), ordered by id,
+	// strictly after afterID ("" = from the start).
+	ListLiveOwnedArtifacts(ctx context.Context, owner Owner, scopeKind, scopeRef, afterID string, limit int) ([]ArtifactRef, error)
 
 	// CountLiveOwners counts the distinct owners ListLiveOwners would
 	// return after after, without a limit.
@@ -653,6 +746,12 @@ type Store interface {
 	// creation. Messages without attachments are absent from the map.
 	ListMessageAttachments(ctx context.Context, messageIDs []string) (map[string][]AttachmentRow, error)
 
+	// ListArtifactsBySourceAttachments returns the distinct live
+	// (deleted_at IS NULL) non-attachment artifacts whose versions record a
+	// source_attachment_id in attIDs, keyed by source_attachment_id and
+	// ordered by artifact.created_at DESC (with artifact.id DESC as tie-breaker).
+	ListArtifactsBySourceAttachments(ctx context.Context, attIDs []string) (map[string][]*Artifact, error)
+
 	// RetireScope soft-deletes, through DeleteArtifact, every live artifact
 	// in the scope (kind, ref), up to limit, recording actor, and returns
 	// how many it deleted.
@@ -678,6 +777,132 @@ type Store interface {
 	// artifacts of scope kind, in ascending order, strictly after after
 	// ("" = from the start).
 	ListLiveScopeRefs(ctx context.Context, kind, after string, limit int) ([]string, error)
+
+	// HasBackfilledAttachment reports whether an artifact row (live or
+	// soft-deleted) already exists with the given deterministic artifactID.
+	// Used for per-(legacyID, messageID) idempotent backfill (ptone/scion#4600)
+	// so soft-deleted backfilled rows are not resurrected.
+	HasBackfilledAttachment(ctx context.Context, artifactID string) (bool, error)
+
+	// BackfillMessageAttachment atomically inserts a message-scoped attachment
+	// artifact (including message_project_id and optional legacy_attachment_id),
+	// its ready version, and its file row when no row already exists for a.ID.
+	// If a.LegacyAttachmentID is already claimed by another row (live or
+	// soft-deleted), it clears legacy_attachment_id to NULL and still inserts
+	// a.ID. It returns created=false, nil when a.ID already exists (idempotent).
+	BackfillMessageAttachment(ctx context.Context, a *Artifact, v *Version, f File) (bool, error)
+
+	// TransferOwner atomically transfers ownership of artifactID to opts.To
+	// under the artifact's row lock, checking opts.ExpectOwner and actor.Expect,
+	// resolving key collisions per opts.ClearKey, clearing orphaned_at,
+	// recording former_owner_*/transferred_at/sponsor_ref, cleaning up any
+	// redundant principal grant on opts.To, optionally creating the new
+	// sponsor's automatic review grant, and appending the owner_transferred
+	// event.
+	TransferOwner(ctx context.Context, artifactID string, opts TransferOptions, actor *Actor, now time.Time) (*Artifact, TransferResult, error)
+
+	// CreateOrRemindReviewRequest creates an open review request for
+	// (req.ArtifactID, req.ReviewerKind, req.ReviewerRef), or reminds an
+	// existing open request if remindCooldown has elapsed since its last
+	// reminder (or if it has never been reminded). Runs under
+	// lockLiveArtifact and sets requested_seq = current_seq at commit.
+	// When grantOpt is non-nil, raises the reviewer's principal grant to
+	// review in the same transaction. Returns the row and the outcome
+	// (created, reminded, unchanged).
+	CreateOrRemindReviewRequest(ctx context.Context, req ReviewRequest, remindCooldown time.Duration, now time.Time, actor *Actor, grantOpt *ReviewRequestGrantOption) (ReviewRequest, string, error)
+
+	// DismissReviewRequest transitions the caller's open review request on
+	// artifactID to dismissed under lockLiveArtifact + CAS on state='open',
+	// deleting any still-role-gated bounded review grant in the same
+	// transaction. Returns ErrNotFound when no open request exists, and
+	// ErrRequestClosed when the CAS loses to a concurrent close.
+	DismissReviewRequest(ctx context.Context, artifactID, reviewerKind, reviewerRef, responseNote string, now time.Time, actor *Actor) (ReviewRequest, error)
+
+	// GetOpenReviewRequest returns the open review request for
+	// (artifactID, reviewerKind, reviewerRef), or ErrNotFound.
+	GetOpenReviewRequest(ctx context.Context, artifactID, reviewerKind, reviewerRef string) (*ReviewRequest, error)
+
+	// GetOpenReviewRequestsFor returns the open review request addressed to
+	// (reviewerKind, reviewerRef) for each artifact ID in artifactIDs, keyed by
+	// artifact ID. At most MaxGrantsForIDs ids may be given.
+	GetOpenReviewRequestsFor(ctx context.Context, artifactIDs []string, reviewerKind, reviewerRef string) (map[string]ReviewRequest, error)
+
+	// GetReviewRequest returns the review request with id requestID on
+	// artifactID, or ErrNotFound.
+	GetReviewRequest(ctx context.Context, artifactID, requestID string) (*ReviewRequest, error)
+
+	// ListReviewRequests returns all open review requests for artifactID
+	// (newest first) followed by up to closedLimit most recent closed rows.
+	ListReviewRequests(ctx context.Context, artifactID string, closedLimit int) ([]ReviewRequest, error)
+
+	// ListReviewRequestsForReviewer returns all open review requests for
+	// (artifactID, reviewerKind, reviewerRef) followed by up to closedLimit
+	// most recent closed rows.
+	ListReviewRequestsForReviewer(ctx context.Context, artifactID, reviewerKind, reviewerRef string, closedLimit int) ([]ReviewRequest, error)
+
+	// WithdrawReviewRequest transitions an open review request to withdrawn
+	// under lockLiveArtifact + CAS on state='open'. Returns ErrNotFound if
+	// missing or ErrRequestClosed if already closed.
+	WithdrawReviewRequest(ctx context.Context, artifactID, requestID string, now time.Time, actor *Actor) (ReviewRequest, error)
+
+	// ListOpenReviewRequests walks open review requests in (artifact_id, id)
+	// order for the maintenance reaper.
+	ListOpenReviewRequests(ctx context.Context, after *ReviewRequestKey, limit int) ([]ReviewRequest, error)
+
+	// ExpireReviewRequest CAS-transitions an open review request to expired
+	// under the artifact row lock only if state is still 'open' and updated_at
+	// matches expectUpdatedAt, deleting any still-role-gated bounded review
+	// grant in the same transaction. When a bounded grant was removed, it is
+	// returned so the caller can emit the grant_removed decision log.
+	ExpireReviewRequest(ctx context.Context, artifactID, requestID string, expectUpdatedAt time.Time, reason string, now time.Time, actor *Actor) (bool, *Grant, error)
+
+	// PurgeClosedReviewRequests deletes up to limit closed review request
+	// rows whose resolved_at is at or before resolvedBefore.
+	PurgeClosedReviewRequests(ctx context.Context, resolvedBefore time.Time, limit int) (int, error)
+
+	// ListReviewDraftPrincipals returns the principal keys of all saved
+	// review drafts on artifactID without reading draft content.
+	ListReviewDraftPrincipals(ctx context.Context, artifactID string) ([]ReviewDraftKey, error)
+}
+
+// FinalizeEffects reports review-request and draft side effects committed
+// inside FinalizeVersion's transaction for a kind: review version.
+type FinalizeEffects struct {
+	FulfilledRequestID string
+	DraftDeleted       bool
+}
+
+// TransferOptions qualifies Store.TransferOwner.
+type TransferOptions struct {
+	// ExpectOwner is the owner the caller observed; required. A mismatch
+	// under the row lock returns ErrOwnerChanged.
+	ExpectOwner Owner
+	// To is the new owner (agent in this phase).
+	To Owner
+	// Sponsor is the new owner's delegating user resolved by the host;
+	// required non-empty for agent targets.
+	Sponsor string
+	// ClearKey, when true, resolves a key collision with a live artifact
+	// owned by To in the same scope by moving Key into FormerKey and
+	// setting Key to NULL. When false, a collision returns ErrKeyConflict.
+	ClearKey bool
+	// SponsorReviewGrant, when true and Sponsor differs from the previous
+	// sponsor and holds no principal grant on the artifact, inserts an
+	// automatic system:sponsor_review review grant for the new sponsor.
+	SponsorReviewGrant bool
+	// FormerOwnerLive records whether the former owner was live at request
+	// time, included in the owner_transferred event detail.
+	FormerOwnerLive bool
+}
+
+// TransferResult reports what TransferOwner changed alongside the owner.
+type TransferResult struct {
+	FromOwner            Owner
+	FormerSponsor        string
+	KeyCleared           bool
+	RemovedGrantID       string
+	RemovedGrantPerm     string
+	SponsorReviewGrantID string
 }
 
 // AttachmentRow is one attachment ListMessageAttachments returns: the
@@ -722,11 +947,23 @@ type CandidateQuery struct {
 	ScopeRefs []string
 	// OwnedOnly keeps only rows the principal owns; grants are ignored.
 	OwnedOnly bool
-	// Search, when set, keeps rows whose title or key contains it,
-	// case-insensitively. It is matched literally (no wildcards).
-	Search string
-	// ReviewPending keeps only rows whose current version is a review.
-	ReviewPending bool
+	// ReviewOnLatest keeps only rows whose current version is a review.
+	ReviewOnLatest bool
+	// RequestedOnly keeps only rows with an open review request addressed to
+	// the caller (when ReviewRequestsEnabled is true; matches nothing when
+	// false).
+	RequestedOnly bool
+	// ReviewRequestsEnabled reports whether hub.artifacts_review_requests is
+	// enabled for this query. When false, RequestedOnly and is:requested match
+	// nothing and Candidate.RequestedByMe is always false.
+	ReviewRequestsEnabled bool
+	// DraftsOnly keeps only rows where the caller has a saved review draft
+	// (when ReviewDraftsEnabled is true; matches nothing when false).
+	DraftsOnly bool
+	// ReviewDraftsEnabled reports whether hub.artifacts_review_drafts is
+	// enabled for this query. When false, DraftsOnly and is:draft match
+	// nothing and Candidate.MyDraft is always false.
+	ReviewDraftsEnabled bool
 	// HomeScope, when set, keeps only rows homed in this project, and
 	// with ScopeShares also those carrying an unexpired read, write or
 	// admin scope grant to it. It narrows the other conditions and never
@@ -739,6 +976,10 @@ type CandidateQuery struct {
 	// SharedOnly, with HomeScope and ScopeShares, keeps only the rows
 	// homed elsewhere and shared with HomeScope.
 	SharedOnly bool
+	// Query, when non-nil, applies validated filter-query predicates (from
+	// pkg/filterquery) to the candidate query. It is always ANDed with every
+	// other field and never widens authorization.
+	Query *QueryTerms
 	// After, when set, keeps rows strictly after this position in the
 	// result order.
 	After *Position
@@ -746,6 +987,22 @@ type CandidateQuery struct {
 	Limit int
 	// Now is the instant expiry is judged at.
 	Now time.Time
+}
+
+// QueryTerm is one validated, reference-resolved predicate clause pushed down
+// into ListCandidates. Values within a term are ORed; terms in QueryTerms are
+// ANDed. Negate inverts the whole term: NOT (v1 OR v2 ...).
+type QueryTerm struct {
+	Field  string
+	Values []string
+	Negate bool
+}
+
+// QueryTerms is the artifact-store representation of a parsed filter query.
+type QueryTerms struct {
+	Terms       []QueryTerm
+	Text        string
+	ExcludeText []string
 }
 
 // Position is a place in ListCandidates' order.
@@ -758,7 +1015,9 @@ type Position struct {
 // current version ("" when it has none).
 type Candidate struct {
 	Artifact
-	CurrentKind string
+	CurrentKind   string
+	RequestedByMe bool
+	MyDraft       bool
 }
 
 // NewStore returns the Store for db. driverName selects the SQL dialect:

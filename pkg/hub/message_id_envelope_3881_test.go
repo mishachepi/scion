@@ -23,7 +23,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -263,7 +262,6 @@ func TestMessageID3881_SchedulerCarriesStoredMessageIDWithConduitDeliver(t *test
 // Status notifications store no message row either.
 func TestMessageID3881_NotificationOmitsMessageID(t *testing.T) {
 	env := setupNotificationTest(t)
-	env.nd.writeDenyEnabled = func() bool { return true }
 	env.nd.Start()
 	defer env.nd.Stop()
 
@@ -297,51 +295,54 @@ func TestMessageID3881_AgentSenderDirect(t *testing.T) {
 	requireStoredFor3881(t, s, id, target.Slug)
 }
 
-// A broadcast recipient whose row could not be stored gets no message_id;
-// the other recipient's envelope names its stored row.
-func TestMessageID3881_BroadcastOmitsMessageIDWhenRowNotStored(t *testing.T) {
-	srv, s, failing, fault := testServerWithStoreFault(t, func(inner store.Store, f *storeFaultSwitch) *failCreateMessageForAgentStore {
-		return &failCreateMessageForAgentStore{Store: inner, fault: f}
-	})
+// TestMessageID3881_HeldRowRedriveCarriesMessageID verifies that redriving a
+// held row (hold_kind=ready) renders an envelope carrying message_id equal to
+// the persisted row ID.
+func TestMessageID3881_HeldRowRedriveCarriesMessageID(t *testing.T) {
+	srv, s := testServer(t)
 	ctx := context.Background()
-	projectID := tid("msgid3881-bcast-project")
-	require.NoError(t, s.CreateProject(ctx, &store.Project{ID: projectID, Name: "msgid3881-bcast", Slug: "msgid3881-bcast"}))
-	stored := store.Agent{ID: tid("msgid3881-bcast-ok"), Name: "msgid3881-bcast-ok", Slug: "msgid3881-bcast-ok", ProjectID: projectID, Phase: "running"}
-	unstored := store.Agent{ID: tid("msgid3881-bcast-fail"), Name: "msgid3881-bcast-fail", Slug: "msgid3881-bcast-fail", ProjectID: projectID, Phase: "running"}
-	for _, a := range []store.Agent{stored, unstored} {
-		a := a
-		require.NoError(t, s.CreateAgent(ctx, &a))
-	}
+	projectID := seed3881AgentProject(t, s, "msgid3881-redrive", "msgid3881-redrive-a")
+	agentID := tid("msgid3881-redrive-a")
+	_, err := s.SetAgentRunID(ctx, agentID, "run-msgid3881-redrive", nil)
+	require.NoError(t, err)
+	require.NoError(t, s.UpdateAgentStatus(ctx, agentID, store.AgentStatusUpdate{
+		Phase:    "running",
+		Activity: "idle",
+	}))
 	dispatcher := &recordingDispatcher{}
 	srv.SetDispatcher(dispatcher)
 	enableReadSwitch(t, srv)
 
-	failing.agentID = unstored.ID
-	fault.Arm()
-
-	msg := &messages.StructuredMessage{
-		Version: messages.Version, Timestamp: time.Now().UTC().Format(time.RFC3339),
-		Sender: "user:dev", SenderID: DevUserID, Msg: "broadcast", Type: messages.TypeInstruction, Broadcasted: true,
+	now := time.Now().UTC()
+	row := &store.Message{
+		ID:            api.NewUUID(),
+		ProjectID:     projectID,
+		Sender:        "user:dev",
+		SenderID:      DevUserID,
+		Recipient:     "agent:msgid3881-redrive-a",
+		RecipientID:   agentID,
+		AgentID:       agentID,
+		Msg:           "held message for redrive",
+		Type:          messages.TypeInstruction,
+		DispatchState: store.MessageDispatchPending,
+		CreatedAt:     now,
 	}
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+projectID+"/broadcast", nil)
-	rr := httptest.NewRecorder()
-	require.True(t, srv.broadcastDirect(rr, req, projectID, msg, false, []store.Agent{stored, unstored}))
+	require.NoError(t, s.CreateMessage(ctx, row))
+	held, err := s.HoldMessageAwaitingSession(ctx, store.HoldMessageParams{
+		MessageID: row.ID,
+		AgentID:   agentID,
+		HoldKind:  store.MessageHoldKindReady,
+		HoldTTL:   5 * time.Minute,
+		MaxHeld:   100,
+	})
+	require.NoError(t, err)
+	require.True(t, held, "row must enter ready hold")
+
+	srv.redriveAgentHeldMessagesOnce(ctx, agentID)
 
 	calls := dispatcher.getCalls()
-	require.Len(t, calls, 2, "both recipients are still dispatched")
-	for _, c := range calls {
-		id, ok := envelopeMessageID3881(t, c.StructuredMessage.DeliveryText)
-		switch c.StructuredMessage.Recipient {
-		case "agent:" + stored.Slug:
-			require.True(t, ok, "stored broadcast row must be named in the envelope")
-			requireStoredFor3881(t, s, id, stored.Slug)
-		case "agent:" + unstored.Slug:
-			assert.False(t, ok, "no row was stored, so message_id must be absent (got %q)", id)
-		default:
-			t.Errorf("unexpected recipient %q", c.StructuredMessage.Recipient)
-		}
-	}
-	rows, err := s.ListMessages(ctx, store.MessageFilter{AgentID: unstored.ID}, store.ListOptions{})
-	require.NoError(t, err)
-	assert.Empty(t, rows.Items, "the injected failure must leave no row for that recipient")
+	require.Len(t, calls, 1, "held row must be redriven once")
+	id, ok := envelopeMessageID3881(t, calls[0].StructuredMessage.DeliveryText)
+	require.True(t, ok, "redriven envelope must carry message_id")
+	assert.Equal(t, row.ID, id, "redriven envelope message_id must match persisted row ID")
 }

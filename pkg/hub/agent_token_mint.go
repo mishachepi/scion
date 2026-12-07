@@ -23,8 +23,10 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"testing"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/authz"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
@@ -56,8 +58,13 @@ const (
 const (
 	mintErrorClassLookup       = "lookup_error"
 	mintErrorClassStanding     = "not_in_standing"
+	mintErrorClassSuspended    = "agent_suspended"
 	mintErrorClassTokenService = "token_service_error"
 )
+
+// errAgentTokenRefreshSuspended is the static error recorded when token
+// refresh refuses a suspended agent.
+var errAgentTokenRefreshSuspended = errors.New("agent is suspended")
 
 // agentTokenIssueError is the error a mint site returns when
 // AuthorizeAgentToken (via authorizeAgentTokenAt) grants no token. It
@@ -71,6 +78,9 @@ type agentTokenIssueError struct {
 	// Standing is set when the agent is held or not in good standing
 	// (ptone/scion#3433): 409 with the suspended message.
 	Standing bool
+	// Suspended is set when token refresh is refused because the agent is
+	// in PhaseSuspended.
+	Suspended bool
 	// OwnEdgeMissing is set with Cause when the chain outcome is the
 	// agent's own missing edge (errOwnEdgeMissing), the one structural cause
 	// a user's reincarnate also repairs.
@@ -90,6 +100,8 @@ func (e *agentTokenIssueError) errorClass() string {
 	switch {
 	case e.Standing:
 		return mintErrorClassStanding
+	case e.Suspended:
+		return mintErrorClassSuspended
 	case e.Cause != "":
 		return string(e.Cause)
 	case e.Lookup:
@@ -115,13 +127,16 @@ var errMintLookup = errors.New("agent token: ceiling lookup failed")
 // known (SignAgentToken).
 func (s *Server) AuthorizeAgentToken(ctx context.Context, agent *store.Agent) (AgentTokenGrant, error) {
 	if agent == nil {
-		return AgentTokenGrant{}, fmt.Errorf("%w: no agent", ErrProvenanceChain)
+		return AgentTokenGrant{}, fmt.Errorf("%w: no agent", authz.ErrProvenanceChain)
 	}
 	if s.authzService == nil {
 		return AgentTokenGrant{}, fmt.Errorf("%w: authorization service not initialized", errMintLookup)
 	}
 
-	candidates := s.authzService.mintCandidateScopes(agent)
+	candidates := s.authzService.MintCandidateScopes(agent)
+	if hook := s.mintCandidatesTestHook; hook != nil && testing.Testing() {
+		candidates = hook(agent, candidates)
+	}
 	// A natively assigned Cloud Run agent gets its GCP tokens from its
 	// instance, so its token carries no GCP token scope. A lookup fault
 	// grants nothing.
@@ -129,17 +144,22 @@ func (s *Server) AuthorizeAgentToken(ctx context.Context, agent *store.Agent) (A
 	if err != nil {
 		return AgentTokenGrant{}, fmt.Errorf("%w: %w", errMintLookup, err)
 	}
-	scopes, err := s.authzService.ceilingFilteredAgentScopes(ctx, agent, candidates)
+	scopes, err := s.authzService.CeilingFilteredAgentScopes(ctx, agent, candidates)
 	if err != nil {
 		if isStructuralProvenanceError(err) {
 			return AgentTokenGrant{}, err
 		}
 		return AgentTokenGrant{}, fmt.Errorf("%w: %w", errMintLookup, err)
 	}
+	// Fail-closed post-condition (ptone/scion#9743): a shell execution
+	// container token must never carry any scope outside shellRuntimeScopes.
+	if isShellAgent(agent) && !scopesSubsetOf(scopes, authz.ShellRuntimeScopes) {
+		return AgentTokenGrant{}, fmt.Errorf("%w: shell agent scope cap violated", errMintLookup)
+	}
 	// No grant for an agent that is held or not in good standing
 	// (ptone/scion#3433). A lookup fault grants nothing either.
 	if err := s.agentStanding(ctx, agent.ID); err != nil {
-		if errors.Is(err, errAgentNotInStanding) {
+		if errors.Is(err, authz.ErrAgentNotInStanding) {
 			return AgentTokenGrant{}, err
 		}
 		return AgentTokenGrant{}, fmt.Errorf("%w: %w", errMintLookup, err)
@@ -159,7 +179,34 @@ func (s *Server) AuthorizeAgentToken(ctx context.Context, agent *store.Agent) (A
 func droppedCeilingOptionalScopes(candidates, issued []AgentTokenScope) []AgentTokenScope {
 	var out []AgentTokenScope
 	for _, scope := range candidates {
-		if ceilingOptionalRoleScopes[scope] && !slices.Contains(issued, scope) && !slices.Contains(out, scope) {
+		if authz.CeilingOptionalRoleScopes[scope] && !slices.Contains(issued, scope) && !slices.Contains(out, scope) {
+			out = append(out, scope)
+		}
+	}
+	return out
+}
+
+// debugOnlyDroppedScopes are ceiling-optional role scopes whose omission from
+// an agent token is logged at Hub debug rather than surfaced as a user-facing
+// dispatch warning (ptone/scion#9452). Minting, grant.DroppedScopes, and the
+// delegation ceiling are unaffected; an agent that later attempts an operation
+// requiring one of these scopes receives a 403 missing_scope error with the
+// reissue hint.
+var debugOnlyDroppedScopes = map[AgentTokenScope]bool{
+	ScopeProjectSkillWrite:            true,
+	ScopeProjectArtifactRequestReview: true,
+	ScopeSystemOneEvaluate:            true,
+}
+
+// debugOnlyDroppedScopesFromGrant returns the dropped scopes on grant that are
+// demoted to Hub debug logging rather than user-facing dispatch warnings.
+func debugOnlyDroppedScopesFromGrant(grant *AgentTokenGrant) []AgentTokenScope {
+	if grant == nil || len(grant.DroppedScopes) == 0 {
+		return nil
+	}
+	var out []AgentTokenScope
+	for _, scope := range grant.DroppedScopes {
+		if debugOnlyDroppedScopes[scope] {
 			out = append(out, scope)
 		}
 	}
@@ -167,13 +214,24 @@ func droppedCeilingOptionalScopes(candidates, issued []AgentTokenScope) []AgentT
 }
 
 // droppedScopesWarning is the create and start warning for a grant whose
-// chain ceiling left out ceiling-optional role scopes, or "" when it left
-// out none (ptone/scion#4569, ptone/scion#8324). An agent created by a parent
-// whose ceiling lacks a ceiling-optional scope still gets its role, while
-// operations requiring that scope fail with missing_scope; this says so up
-// front.
+// chain ceiling left out user-visible ceiling-optional role scopes, or "" when
+// it left out none (ptone/scion#4569, ptone/scion#8324). Scopes listed in
+// debugOnlyDroppedScopes are excluded here and logged at Hub debug instead
+// (ptone/scion#9452). An agent created by a parent whose ceiling lacks a
+// ceiling-optional scope still gets its role, while operations requiring that
+// scope fail with missing_scope; this says so up front for non-demoted scopes.
 func droppedScopesWarning(agent *store.Agent, grant *AgentTokenGrant) string {
 	if grant == nil || len(grant.DroppedScopes) == 0 {
+		return ""
+	}
+	names := make([]string, 0, len(grant.DroppedScopes))
+	for _, scope := range grant.DroppedScopes {
+		if debugOnlyDroppedScopes[scope] {
+			continue
+		}
+		names = append(names, string(scope))
+	}
+	if len(names) == 0 {
 		return ""
 	}
 	// The command names the agent by slug only: a display name may hold
@@ -181,10 +239,6 @@ func droppedScopesWarning(agent *store.Agent, grant *AgentTokenGrant) string {
 	agentName := "<agent>"
 	if agent != nil && agent.Slug != "" {
 		agentName = agent.Slug
-	}
-	names := make([]string, len(grant.DroppedScopes))
-	for i, scope := range grant.DroppedScopes {
-		names[i] = string(scope)
 	}
 	noun, verb := "scope", "it"
 	if len(names) > 1 {
@@ -218,11 +272,11 @@ func authorizeAgentTokenAt(ctx context.Context, gen AgentTokenGenerator, st stor
 		return &grant, nil
 	}
 	issueErr := &agentTokenIssueError{Site: site, Err: err}
-	if errors.Is(err, errAgentNotInStanding) {
+	if errors.Is(err, authz.ErrAgentNotInStanding) {
 		issueErr.Standing = true
 	} else if cause, structural := ceilingDenyCauseForError(err); structural {
 		issueErr.Cause = cause
-		issueErr.OwnEdgeMissing = errors.Is(err, errOwnEdgeMissing)
+		issueErr.OwnEdgeMissing = errors.Is(err, authz.ErrOwnEdgeMissing)
 	} else if errors.Is(err, errMintLookup) {
 		issueErr.Lookup = true
 	}

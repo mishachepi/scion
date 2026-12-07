@@ -22,10 +22,15 @@ locals {
   # external ALB's proxies reaching NEG endpoints.
   health_check_source_ranges = ["35.191.0.0/16", "130.211.0.0/22"]
 
-  # The certificate's name carries a hash of the hostname, so a hostname
-  # change creates the new certificate before the old one is removed (the
-  # target proxy still references the old one until it is updated).
-  cert_name = "${local.prefix}-${substr(sha256(var.hostname), 0, 8)}"
+  public_ingress_enabled = var.public_ingress_hostname != ""
+  cert_domains           = compact(distinct([var.hostname, var.public_ingress_hostname]))
+
+  # The certificate's name carries a hash of its domains, so a hostname or
+  # public_ingress_hostname change creates the new certificate before the old
+  # one is removed (the target proxy still references the old one until it is
+  # updated). When public_ingress_hostname is empty, join(",", local.cert_domains)
+  # equals var.hostname, preserving the existing certificate name unchanged.
+  cert_name = "${local.prefix}-${substr(sha256(join(",", local.cert_domains)), 0, 8)}"
 }
 
 # --- Address ---
@@ -48,7 +53,7 @@ resource "google_compute_managed_ssl_certificate" "this" {
   name    = local.cert_name
 
   managed {
-    domains = [var.hostname]
+    domains = local.cert_domains
   }
 
   lifecycle {
@@ -101,15 +106,19 @@ resource "google_compute_health_check" "this" {
   }
 }
 
-# Health checks and the ALB's proxies both reach the pods from these ranges.
-# No target tags: Autopilot nodes carry no tags Terraform controls, so the
-# rule is scoped by port, source range and destination range instead. The
-# destination is the cluster's pod range, so the rule never opens the port
-# on other VMs or alias IPs in the shared VPC. It does admit these ranges to
-# the port on EVERY pod in the cluster (all hubs and all agents), not only
-# this hub's. That is accepted: Autopilot offers no tighter scope without
-# manual steps.
+# Optional per-hub health-check firewall rule (off by default: shared-infra
+# owns one <prefix>-allow-lb-hc rule for all GKE hubs on the cluster).
+# Preserves an existing per-hub rule in state without destroy-then-create if
+# an operator temporarily sets create_health_check_firewall = true before
+# migrating to shared-infra's rule.
+moved {
+  from = google_compute_firewall.health_check
+  to   = google_compute_firewall.health_check[0]
+}
+
 resource "google_compute_firewall" "health_check" {
+  count = var.create_health_check_firewall ? 1 : 0
+
   project   = var.project_id
   name      = "${local.prefix}-allow-lb-hc"
   network   = var.network
@@ -153,12 +162,66 @@ resource "google_compute_backend_service" "this" {
   }
 }
 
+# Optional non-IAP backend service for public_ingress_hostname. Targets the
+# same Hub NEG (:8080) and health check with IAP explicitly disabled and no
+# IAP IAM bindings; the Hub's host-role guard confines traffic on this host
+# to allowlisted webhook, OIDC, and health endpoints.
+resource "google_compute_backend_service" "public_ingress" {
+  count = local.public_ingress_enabled ? 1 : 0
+
+  project               = var.project_id
+  name                  = "${local.prefix}-public-ingress-backend"
+  load_balancing_scheme = "EXTERNAL_MANAGED"
+  protocol              = "HTTP"
+  timeout_sec           = var.backend_timeout_sec
+  health_checks         = [google_compute_health_check.this.id]
+
+  dynamic "backend" {
+    for_each = data.google_compute_network_endpoint_group.this
+    content {
+      group                 = backend.value.id
+      balancing_mode        = "RATE"
+      max_rate_per_endpoint = var.max_rate_per_endpoint
+    }
+  }
+
+  iap {
+    enabled = false
+  }
+
+  log_config {
+    enable = true
+  }
+}
+
 # --- Frontend ---
 
 resource "google_compute_url_map" "https" {
   project         = var.project_id
   name            = "${local.prefix}-urlmap"
   default_service = google_compute_backend_service.this.id
+
+  dynamic "host_rule" {
+    for_each = local.public_ingress_enabled ? [var.public_ingress_hostname] : []
+    content {
+      hosts        = [host_rule.value]
+      path_matcher = "public-ingress"
+    }
+  }
+
+  dynamic "path_matcher" {
+    for_each = local.public_ingress_enabled ? [var.public_ingress_hostname] : []
+    content {
+      name            = "public-ingress"
+      default_service = google_compute_backend_service.public_ingress[0].id
+
+      default_route_action {
+        url_rewrite {
+          host_rewrite = path_matcher.value
+        }
+      }
+    }
+  }
 }
 
 resource "google_compute_target_https_proxy" "this" {

@@ -35,15 +35,23 @@ import (
 
 const (
 	errMsgInboxExperimentRequired = "Inbox is not enabled on this hub (experiment web.inbox_dashboard)"
+	errHintInboxForbiddenScope    = "a user access token needs the inbox:read scope; agents, visitors and federated users cannot read the inbox"
 	inboxPreviewQuestionMaxRunes  = 100
 )
 
-// inboxCategoryOrder is the canonical display order for the five inbox
-// categories (design §6.3, §6.7).
+const (
+	// inboxMergedSecretsKey is the synthetic display key for the merged
+	// Secrets row (combining agent_secrets and pending_secrets).
+	inboxMergedSecretsKey = "secrets"
+)
+
+// inboxCategoryOrder is the canonical display order for inbox categories
+// (design §6.3, §9, amended 2026-11-26 for the single merged Secrets row).
 var inboxCategoryOrder = []string{
 	hubclient.InboxCategoryDecisions,
+	inboxMergedSecretsKey,
+	hubclient.InboxCategoryAgentExecutions,
 	hubclient.InboxCategoryWaiting,
-	hubclient.InboxCategoryApprovals,
 	hubclient.InboxCategoryReviews,
 	hubclient.InboxCategoryChat,
 }
@@ -83,12 +91,13 @@ func newInboxCmd() *cobra.Command {
 		Use:   "inbox",
 		Short: "Show a summary of items waiting on you across your projects",
 		Long: `Show a read-only summary of items waiting on you across your Hub projects:
-decisions, agents waiting for input, pending approvals, artifact reviews, and
-unread chat conversations.
+decisions, secrets, agent execution requests, agents waiting for input,
+reviews, and unread chat conversations.
 
 Requires the web.inbox_dashboard experiment on the Hub. Under user access token
-(UAT) authentication, the token must carry the inbox:read scope; pending secret
-approvals are session-only and are shown as unavailable with a browser link.
+(UAT) authentication, the token must carry the inbox:read scope; secrets and
+agent execution requests are session-only and are shown as unavailable with a
+browser link.
 
 Examples:
   scion inbox
@@ -169,8 +178,13 @@ func (inboxDisabledError) Error() string { return errMsgInboxExperimentRequired 
 
 func formatInboxAPIError(err error) error {
 	var apiErr *apiclient.APIError
-	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
-		return inboxDisabledError{}
+	if errors.As(err, &apiErr) {
+		switch apiErr.StatusCode {
+		case http.StatusNotFound:
+			return inboxDisabledError{}
+		case http.StatusForbidden:
+			return fmt.Errorf("%w\nhint: %s", err, errHintInboxForbiddenScope)
+		}
 	}
 	return err
 }
@@ -189,6 +203,12 @@ func writeInboxSummary(out io.Writer, summary *hubclient.InboxSummaryResponse, h
 	keys := orderedInboxCategoryKeys(summary.Categories)
 	shown := 0
 	for _, key := range keys {
+		if key == inboxMergedSecretsKey {
+			if writeMergedSecretsCategory(out, summary.Categories, hubBaseURL) {
+				shown++
+			}
+			continue
+		}
 		cat, ok := summary.Categories[key]
 		if !ok || cat.State == hubclient.InboxStateDisabled {
 			continue
@@ -203,9 +223,19 @@ func writeInboxSummary(out io.Writer, summary *hubclient.InboxSummaryResponse, h
 
 func orderedInboxCategoryKeys(categories map[string]hubclient.InboxCategory) []string {
 	keys := make([]string, 0, len(categories))
-	seen := make(map[string]bool, len(inboxCategoryOrder))
+	seen := make(map[string]bool, len(inboxCategoryOrder)+2)
+	_, hasAS := categories[hubclient.InboxCategoryAgentSecrets]
+	_, hasPS := categories[hubclient.InboxCategoryPendingSecrets]
 	for _, k := range inboxCategoryOrder {
 		seen[k] = true
+		if k == inboxMergedSecretsKey {
+			seen[hubclient.InboxCategoryAgentSecrets] = true
+			seen[hubclient.InboxCategoryPendingSecrets] = true
+			if hasAS || hasPS {
+				keys = append(keys, k)
+			}
+			continue
+		}
 		if _, ok := categories[k]; ok {
 			keys = append(keys, k)
 		}
@@ -218,6 +248,145 @@ func orderedInboxCategoryKeys(categories map[string]hubclient.InboxCategory) []s
 	}
 	sort.Strings(extras)
 	return append(keys, extras...)
+}
+
+func writeMergedSecretsCategory(out io.Writer, categories map[string]hubclient.InboxCategory, hubBaseURL string) bool {
+	asCat, hasAS := categories[hubclient.InboxCategoryAgentSecrets]
+	psCat, hasPS := categories[hubclient.InboxCategoryPendingSecrets]
+	if !hasAS && !hasPS {
+		return false
+	}
+
+	asState := hubclient.InboxStateDisabled
+	if hasAS {
+		asState = asCat.State
+	}
+	psState := hubclient.InboxStateDisabled
+	if hasPS {
+		psState = psCat.State
+	}
+
+	// Hidden only when both are disabled.
+	if asState == hubclient.InboxStateDisabled && psState == hubclient.InboxStateDisabled {
+		return false
+	}
+
+	const label = "Secrets"
+
+	// Error takes precedence if either category errored.
+	if asState == hubclient.InboxStateError || psState == hubclient.InboxStateError {
+		code := ""
+		if asState == hubclient.InboxStateError {
+			code = safeText(asCat.ErrorCode)
+		}
+		if code == "" && psState == hubclient.InboxStateError {
+			code = safeText(psCat.ErrorCode)
+		}
+		if code == "" {
+			code = hubclient.InboxErrorInternal
+		}
+		_, _ = fmt.Fprintf(out, "%-16s %4s   error (%s)\n", label, "!", code)
+		return true
+	}
+
+	asOK := asState == hubclient.InboxStateOK
+	psOK := psState == hubclient.InboxStateOK
+
+	// If neither is ok (both unavailable, or one unavailable and one disabled),
+	// show the unavailable note.
+	if !asOK && !psOK {
+		var targets []string
+		if hasAS && asState == hubclient.InboxStateUnavailable {
+			if t := inboxWebTarget(hubBaseURL, asCat.Href); t != "" {
+				targets = append(targets, t)
+			}
+		}
+		if hasPS && psState == hubclient.InboxStateUnavailable {
+			if t := inboxWebTarget(hubBaseURL, psCat.Href); t != "" {
+				targets = append(targets, t)
+			}
+		}
+		if len(targets) > 0 {
+			_, _ = fmt.Fprintf(out, "%-16s %4s   unavailable with token auth (open %s in the browser)\n",
+				label, "–", strings.Join(targets, ", "))
+		} else {
+			_, _ = fmt.Fprintf(out, "%-16s %4s   unavailable with token auth\n", label, "–")
+		}
+		return true
+	}
+
+	totalCount := 0
+	capped := false
+	breakdown := map[string]int{}
+	var targets []string
+
+	if asOK {
+		totalCount += asCat.Count
+		if asCat.Capped {
+			capped = true
+			breakdown["secretRequestsCapped"] = 1
+		}
+		breakdown["secretRequests"] = asCat.Count
+		breakdown[hubclient.InboxBreakdownAgents] = asCat.Breakdown[hubclient.InboxBreakdownAgents]
+		if t := inboxWebTarget(hubBaseURL, asCat.Href); t != "" {
+			targets = append(targets, t)
+		}
+	}
+	if psOK {
+		totalCount += psCat.Count
+		if psCat.Capped {
+			capped = true
+			breakdown["pendingSecretsCapped"] = 1
+		}
+		breakdown["pendingSecrets"] = psCat.Count
+		if t := inboxWebTarget(hubBaseURL, psCat.Href); t != "" {
+			targets = append(targets, t)
+		}
+	}
+
+	// Distinct union of projects: prefer agent_secrets.breakdown.secretsProjects
+	// when agent_secrets is ok; otherwise fall back to pending_secrets.breakdown.projects.
+	projects := 0
+	if asOK {
+		if sp, ok := asCat.Breakdown[hubclient.InboxBreakdownSecretsProjects]; ok {
+			projects = sp
+		} else {
+			projects = asCat.Breakdown[hubclient.InboxBreakdownProjects]
+			if psOK && projects == 0 {
+				projects = psCat.Breakdown[hubclient.InboxBreakdownProjects]
+			}
+		}
+	} else if psOK {
+		projects = psCat.Breakdown[hubclient.InboxBreakdownProjects]
+	}
+	breakdown[hubclient.InboxBreakdownProjects] = projects
+
+	countStr := formatInboxCount(totalCount, capped)
+	detail := strings.Join(targets, "  ")
+	if detail != "" {
+		_, _ = fmt.Fprintf(out, "%-16s %4s   %s\n", label, countStr, detail)
+	} else {
+		_, _ = fmt.Fprintf(out, "%-16s %4s\n", label, countStr)
+	}
+
+	if prose := formatInboxProse(inboxMergedSecretsKey, totalCount, capped, breakdown); prose != "" {
+		_, _ = fmt.Fprintf(out, "  %s\n", prose)
+	}
+	if asOK {
+		for _, raw := range asCat.Previews {
+			if line := formatInboxPreview(hubclient.InboxCategoryAgentSecrets, raw); line != "" {
+				_, _ = fmt.Fprintf(out, "  • %s\n", line)
+			}
+		}
+	}
+	if psOK {
+		for _, raw := range psCat.Previews {
+			if line := formatInboxPreview(hubclient.InboxCategoryPendingSecrets, raw); line != "" {
+				_, _ = fmt.Fprintf(out, "  • %s\n", line)
+			}
+		}
+	}
+	return true
 }
 
 func writeInboxCategory(out io.Writer, key string, cat hubclient.InboxCategory, hubBaseURL string) {
@@ -251,13 +420,16 @@ func writeInboxCategory(out io.Writer, key string, cat hubclient.InboxCategory, 
 	}
 
 	if detail != "" {
-		_, _ = fmt.Fprintf(out, "%-15s %4s   %s\n", label, countStr, detail)
+		_, _ = fmt.Fprintf(out, "%-16s %4s   %s\n", label, countStr, detail)
 	} else {
-		_, _ = fmt.Fprintf(out, "%-15s %4s\n", label, countStr)
+		_, _ = fmt.Fprintf(out, "%-16s %4s\n", label, countStr)
 	}
 
 	if cat.State != hubclient.InboxStateOK {
 		return
+	}
+	if prose := formatInboxProse(key, cat.Count, cat.Capped, cat.Breakdown); prose != "" {
+		_, _ = fmt.Fprintf(out, "  %s\n", prose)
 	}
 	for _, raw := range cat.Previews {
 		if line := formatInboxPreview(key, raw); line != "" {
@@ -270,12 +442,16 @@ func inboxCategoryLabel(key string) string {
 	switch key {
 	case hubclient.InboxCategoryDecisions:
 		return "Decisions"
+	case hubclient.InboxCategoryAgentSecrets:
+		return "Agent Secrets"
+	case hubclient.InboxCategoryAgentExecutions:
+		return "Agent Executions"
 	case hubclient.InboxCategoryWaiting:
-		return "Agents waiting"
-	case hubclient.InboxCategoryApprovals:
-		return "Approvals"
+		return "Agents Waiting"
+	case hubclient.InboxCategoryPendingSecrets:
+		return "Pending Secrets"
 	case hubclient.InboxCategoryReviews:
-		return "Reviews"
+		return "Artifact Reviews"
 	case hubclient.InboxCategoryChat:
 		return "Chat"
 	default:
@@ -290,30 +466,18 @@ func inboxCategoryOKDetail(key string, cat hubclient.InboxCategory, hubBaseURL s
 		parts = append(parts, "scion decisions list")
 	case hubclient.InboxCategoryWaiting:
 		parts = append(parts, "scion look <agent>")
-	case hubclient.InboxCategoryApprovals:
+	case hubclient.InboxCategoryPendingSecrets:
 		if target := inboxWebTarget(hubBaseURL, cat.Href); target != "" {
 			parts = append(parts, target)
 		}
 	case hubclient.InboxCategoryReviews:
-		if len(cat.Breakdown) > 0 {
-			toAddr := cat.Breakdown["toAddress"]
-			req := cat.Breakdown["requested"]
-			parts = append(parts, fmt.Sprintf("(%d to address, %d requested)", toAddr, req))
-			if req > 0 {
-				parts = append(parts, "scion notifications")
-			}
+		if cat.Breakdown[hubclient.InboxBreakdownRequested] > 0 {
+			parts = append(parts, "scion notifications")
 		}
 		if target := inboxWebTarget(hubBaseURL, cat.Href); target != "" {
 			parts = append(parts, target)
 		}
 	case hubclient.InboxCategoryChat:
-		if len(cat.Breakdown) > 0 {
-			dms := cat.Breakdown["dms"]
-			mentions := cat.Breakdown["mentions"]
-			parts = append(parts, fmt.Sprintf("(%s, %s)",
-				pluralizeInbox(dms, "DM", "DMs"),
-				pluralizeInbox(mentions, "mention", "mentions")))
-		}
 		if target := inboxWebTarget(hubBaseURL, cat.Href); target != "" {
 			parts = append(parts, target)
 		}
@@ -378,8 +542,8 @@ func formatInboxPreview(category string, raw json.RawMessage) string {
 				return strings.Join(parts, " · ")
 			}
 		}
-	case hubclient.InboxCategoryApprovals:
-		var p hubclient.InboxApprovalPreview
+	case hubclient.InboxCategoryPendingSecrets:
+		var p hubclient.InboxPendingSecretPreview
 		if err := json.Unmarshal(raw, &p); err == nil {
 			var parts []string
 			if k := collapseSingleLine(p.Key); k != "" {

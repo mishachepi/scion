@@ -16,16 +16,26 @@ package artifacts
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/GoogleCloudPlatform/scion/pkg/filterquery"
+	"github.com/GoogleCloudPlatform/scion/pkg/filterquery/schemas"
+	"github.com/GoogleCloudPlatform/scion/pkg/util/plaintext"
 )
+
+// ErrBackendUnavailable is returned by Service methods called directly in Go
+// when the artifact store or storage backend is not configured.
+var ErrBackendUnavailable = errors.New("artifacts: storage is not configured")
 
 // List endpoint limits.
 const (
@@ -33,8 +43,6 @@ const (
 	DefaultListLimit = 50
 	// MaxListLimit is the largest page size a caller may ask for.
 	MaxListLimit = 100
-	// maxSearchLength bounds ?q= in characters.
-	maxSearchLength = 200
 	// maxScopeLength bounds ?scope= in bytes.
 	maxScopeLength = 256
 )
@@ -51,7 +59,13 @@ var maxListScan = 500
 // whether its current version is a review awaiting the owner.
 type ArtifactListItem struct {
 	ArtifactInfo
-	ReviewPending bool `json:"reviewPending"`
+	ReviewOnLatest bool `json:"reviewOnLatest"`
+	// ReviewRequested is true when hub.artifacts_review_requests is enabled
+	// and the caller has an open review request on this artifact.
+	ReviewRequested bool `json:"reviewRequested,omitempty"`
+	// ReviewInDraft is true when hub.artifacts_review_drafts is enabled and
+	// the caller has a saved review draft on this artifact.
+	ReviewInDraft bool `json:"reviewInDraft,omitempty"`
 	// Access is why the caller sees the artifact: AccessOwned,
 	// AccessProject (it may read artifacts homed in the artifact's
 	// project) or AccessShared (a grant to it or to one of its projects).
@@ -67,6 +81,9 @@ type ArtifactListItem struct {
 	// caller may move the artifact to another project (see canAdministerWith)
 	// and moves are turned on (cross-project sharing).
 	CanManage bool `json:"canManage,omitempty"`
+	// Request is populated only by ReviewStateSummary on Requested.Items
+	// (requester, requestedSeq, note excerpt). It is never set by handleList.
+	Request *ReviewRequestInfo `json:"request,omitempty"`
 
 	// src is the stored artifact of the row.
 	src *Artifact
@@ -92,13 +109,16 @@ type ArtifactListResponse struct {
 
 // listParams is a validated list request.
 type listParams struct {
-	search        string
-	reviewPending bool
-	ownedOnly     bool
-	scope         string
-	sharedOnly    bool
-	limit         int
-	cursor        string
+	rawQuery       string
+	canonicalQ     string
+	reviewOnLatest bool
+	requested      bool
+	drafts         bool
+	ownedOnly      bool
+	scope          string
+	sharedOnly     bool
+	limit          int
+	cursor         string
 }
 
 // invalidCursorMessage is the message of the 400 invalid_cursor answer for
@@ -107,12 +127,24 @@ type listParams struct {
 // (ptone/scion#3062); this package does not import pkg/hub/apierr.
 const invalidCursorMessage = "invalid cursor: restart pagination from the first page"
 
+// impossibleScopeID is substituted when a `project:` slug cannot be resolved
+// within the caller's authorized scope, so unknown and unauthorized slugs are
+// externally indistinguishable (empty 200, never 400 or 403).
+const impossibleScopeID = "00000000-0000-0000-0000-000000000000"
+
 // binding is the normalized query a cursor is bound to. The page size is
-// left out: changing it mid-walk is harmless.
+// left out: changing it mid-walk is harmless. q is bound to the
+// server-computed filterquery.Canonical(ast).
 func (p listParams) binding() string {
 	v := url.Values{}
-	v.Set("q", p.search)
-	v.Set("review_pending", strconv.FormatBool(p.reviewPending))
+	v.Set("q", p.canonicalQ)
+	v.Set("review_on_latest", strconv.FormatBool(p.reviewOnLatest))
+	if p.requested {
+		v.Set("requested", "true")
+	}
+	if p.drafts {
+		v.Set("drafts", "true")
+	}
 	v.Set("owned", strconv.FormatBool(p.ownedOnly))
 	if p.scope != "" {
 		v.Set("scope", p.scope)
@@ -130,19 +162,41 @@ func parseListParams(q url.Values) (listParams, string) {
 	default:
 		return p, "mine=1 is required; only the caller's own and shared artifacts can be listed"
 	}
-	p.search = strings.TrimSpace(q.Get("q"))
-	if !utf8.ValidString(p.search) || strings.ContainsRune(p.search, 0) {
+	rawQ := q.Get("q")
+	if !utf8.ValidString(rawQ) || strings.ContainsRune(rawQ, 0) {
 		return p, "q must be valid text"
 	}
-	if utf8.RuneCountInString(p.search) > maxSearchLength {
-		return p, "q must be at most " + strconv.Itoa(maxSearchLength) + " characters"
+	p.rawQuery = rawQ
+	switch q.Get("review_on_latest") {
+	case "", "0", "false":
+	case "1", "true":
+		p.reviewOnLatest = true
+	default:
+		return p, "review_on_latest must be 1 or 0"
 	}
+	// Hidden alias for older CLIs so review_pending=1 does not silently return all rows.
 	switch q.Get("review_pending") {
 	case "", "0", "false":
 	case "1", "true":
-		p.reviewPending = true
+		if q.Get("review_on_latest") == "" {
+			p.reviewOnLatest = true
+		}
 	default:
 		return p, "review_pending must be 1 or 0"
+	}
+	switch q.Get("requested") {
+	case "", "0", "false":
+	case "1", "true":
+		p.requested = true
+	default:
+		return p, "requested must be 1 or 0"
+	}
+	switch q.Get("drafts") {
+	case "", "0", "false":
+	case "1", "true":
+		p.drafts = true
+	default:
+		return p, "drafts must be 1 or 0"
 	}
 	switch q.Get("owner") {
 	case "":
@@ -173,23 +227,54 @@ func parseListParams(q url.Values) (listParams, string) {
 	return p, ""
 }
 
+func writeInvalidFilterQuery(w http.ResponseWriter, fqErr *filterquery.Error) {
+	writeErrorDetails(w, http.StatusBadRequest, "invalid_filter_query", fqErr.Message, map[string]any{
+		"offset": fqErr.Offset,
+		"length": fqErr.Length,
+	})
+}
+
 // handleList serves GET /api/v1/artifacts?mine=1: the artifacts the caller
 // owns, or that a grant to the caller or to one of its projects lets it
 // read. Each candidate passes the same check a GET of that artifact runs
 // (canReadErr), so the list never shows an artifact the caller could not open,
 // and a caller the host does not serve gets an empty list.
 func (s *Service) handleList(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	p, msg := parseListParams(r.URL.Query())
 	if msg != "" {
 		writeError(w, http.StatusBadRequest, "bad_request", msg)
 		return
 	}
+
+	var parsedQuery filterquery.Query
+	var hasParsedQuery bool
+	if p.rawQuery != "" {
+		schema := schemas.Artifacts
+		if p.scope != "" {
+			schema = schemas.ProjectArtifacts
+		}
+		parsed, fqErr := filterquery.Parse(p.rawQuery, schema.HasKey)
+		if fqErr != nil {
+			writeInvalidFilterQuery(w, fqErr)
+			return
+		}
+		if vErr := schema.Validate(parsed); vErr != nil {
+			writeInvalidFilterQuery(w, vErr)
+			return
+		}
+		p.canonicalQ = filterquery.Canonical(parsed)
+		if !parsed.IsEmpty() {
+			parsedQuery = parsed
+			hasParsedQuery = true
+		}
+	}
+
 	b, ok := s.backend()
 	if !ok {
 		writeBackendUnavailable(w, b, "artifact storage is not configured")
 		return
 	}
-	ctx := r.Context()
 	host := newMemoHost(s.host)
 	kind, ref, _, ok := host.Principal(ctx)
 	if !ok {
@@ -209,8 +294,21 @@ func (s *Service) handleList(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var queryTerms *QueryTerms
+	if hasParsedQuery {
+		var err error
+		queryTerms, err = filterQueryToArtifactStoreTerms(ctx, s.host, parsedQuery)
+		if err != nil {
+			slog.ErrorContext(ctx, "artifacts: resolve filter query failed", "error", err)
+			writeError(w, http.StatusInternalServerError, "internal", "could not list artifacts")
+			return
+		}
+	}
+
+	ownedOnly := p.ownedOnly || queryRequiresOwnedOnly(queryTerms)
+
 	var scopes []string
-	if !p.ownedOnly {
+	if !ownedOnly {
 		var err error
 		scopes, err = host.MemberScopes(ctx)
 		if err != nil {
@@ -225,14 +323,18 @@ func (s *Service) handleList(w http.ResponseWriter, r *http.Request) {
 	// in it. Otherwise scope= narrows to artifacts homed there, and asking
 	// for only the shared ones gives an empty list.
 	scopeShares := p.scope != "" && host.Authorize(ctx, p.scope, PermissionRead)
-	if p.scope != "" && p.sharedOnly && !scopeShares {
+	if p.scope != "" && !scopeShares && (p.sharedOnly || queryRequiresProjectShared(queryTerms)) {
 		writeJSON(w, http.StatusOK, ArtifactListResponse{Artifacts: []ArtifactListItem{}, CanCreate: canCreateIn(ctx, host, p.scope)})
 		return
 	}
+	reviewRequestsEnabled := s.featureEnabled(ctx, FeatureReviewRequests)
+	reviewDraftsEnabled := s.featureEnabled(ctx, FeatureReviewDrafts)
 	items, next, err := s.collect(ctx, host, b, CandidateQuery{
-		PrincipalKind: kind, PrincipalRef: ref, ScopeRefs: scopes, OwnedOnly: p.ownedOnly,
-		Search: p.search, ReviewPending: p.reviewPending, HomeScope: p.scope, ScopeShares: scopeShares,
-		SharedOnly: p.sharedOnly, After: after,
+		PrincipalKind: kind, PrincipalRef: ref, ScopeRefs: scopes, OwnedOnly: ownedOnly,
+		ReviewOnLatest: p.reviewOnLatest, RequestedOnly: p.requested,
+		ReviewRequestsEnabled: reviewRequestsEnabled, DraftsOnly: p.drafts,
+		ReviewDraftsEnabled: reviewDraftsEnabled, HomeScope: p.scope, ScopeShares: scopeShares,
+		SharedOnly: p.sharedOnly, Query: queryTerms, After: after,
 	}, p.limit)
 	if err != nil {
 		slog.ErrorContext(ctx, "artifacts: list failed", "error", err)
@@ -300,9 +402,17 @@ func (s *Service) collect(ctx context.Context, host Host, b backend, q Candidate
 		if q.SharedOnly && q.HomeScope == "" && access != AccessShared {
 			continue
 		}
+		reviewOnLatest := c.CurrentKind == VersionKindReview
+		reviewRequested := q.ReviewRequestsEnabled && c.RequestedByMe
+		reviewInDraft := q.ReviewDraftsEnabled && c.MyDraft
+		if q.Query != nil && q.HomeScope == "" && !matchesQueryIsTerms(q.Query, reviewOnLatest, reviewRequested, reviewInDraft, access) {
+			continue
+		}
 		items = append(items, ArtifactListItem{
 			ArtifactInfo:    artifactInfo(&c.Artifact),
-			ReviewPending:   c.CurrentKind == VersionKindReview,
+			ReviewOnLatest:  reviewOnLatest,
+			ReviewRequested: reviewRequested,
+			ReviewInDraft:   reviewInDraft,
 			Access:          access,
 			SharedWithScope: q.HomeScope != "" && c.ScopeRef != q.HomeScope,
 			src:             &c.Artifact,
@@ -317,6 +427,156 @@ func (s *Service) collect(ctx context.Context, host Host, b backend, q Candidate
 		return items, nil, nil
 	}
 	return items, last, nil
+}
+
+// filterQueryToArtifactStoreTerms translates a validated artifacts filter query
+// into QueryTerms, resolving `project:` referents through ScopeResolver
+// (substituting impossibleScopeID for unknown/unauthorized referents).
+func filterQueryToArtifactStoreTerms(ctx context.Context, host Host, q filterquery.Query) (*QueryTerms, error) {
+	if q.IsEmpty() {
+		return nil, nil
+	}
+	qt := &QueryTerms{
+		Text: q.Text,
+	}
+	if len(q.ExcludeText) > 0 {
+		excl := append([]string(nil), q.ExcludeText...)
+		sort.Strings(excl)
+		qt.ExcludeText = slices.Compact(excl)
+	}
+	resolver, hasResolver := host.(ScopeResolver)
+	var projectCache map[string]string
+	if len(q.Terms) > 0 {
+		terms := make([]QueryTerm, 0, len(q.Terms))
+		for _, t := range q.Terms {
+			key := strings.ToLower(t.Key)
+			vals := make([]string, len(t.Values))
+			for i, v := range t.Values {
+				lower := strings.ToLower(v)
+				if key == "project" {
+					if cached, ok := projectCache[lower]; ok {
+						vals[i] = cached
+						continue
+					}
+					resolved, err := resolveProjectValue(ctx, resolver, hasResolver, lower)
+					if err != nil {
+						return nil, err
+					}
+					if projectCache == nil {
+						projectCache = make(map[string]string)
+					}
+					projectCache[lower] = resolved
+					vals[i] = resolved
+				} else {
+					vals[i] = lower
+				}
+			}
+			sort.Strings(vals)
+			vals = slices.Compact(vals)
+			terms = append(terms, QueryTerm{
+				Field:  key,
+				Values: vals,
+				Negate: t.Negate,
+			})
+		}
+		sort.Slice(terms, func(i, j int) bool {
+			if terms[i].Field != terms[j].Field {
+				return terms[i].Field < terms[j].Field
+			}
+			if terms[i].Negate != terms[j].Negate {
+				return !terms[i].Negate
+			}
+			return strings.Join(terms[i].Values, ",") < strings.Join(terms[j].Values, ",")
+		})
+		qt.Terms = terms
+	}
+	return qt, nil
+}
+
+func resolveProjectValue(ctx context.Context, resolver ScopeResolver, hasResolver bool, val string) (string, error) {
+	if canonicalID(val) {
+		return val, nil
+	}
+	if !hasResolver {
+		return impossibleScopeID, nil
+	}
+	id, err := resolver.ResolveScope(ctx, val)
+	if err != nil {
+		return "", err
+	}
+	if id == "" {
+		return impossibleScopeID, nil
+	}
+	return id, nil
+}
+
+func queryRequiresOwnedOnly(qt *QueryTerms) bool {
+	if qt == nil {
+		return false
+	}
+	for _, t := range qt.Terms {
+		if t.Field == "is" && !t.Negate && len(t.Values) == 1 && t.Values[0] == "mine" {
+			return true
+		}
+	}
+	return false
+}
+
+func queryRequiresProjectShared(qt *QueryTerms) bool {
+	if qt == nil {
+		return false
+	}
+	for _, t := range qt.Terms {
+		if t.Field == "is" && !t.Negate && len(t.Values) == 1 && t.Values[0] == "shared" {
+			return true
+		}
+	}
+	return false
+}
+
+// matchesQueryIsTerms evaluates global-list `is:` terms against a row's
+// resolved ReviewOnLatest and Access classification (required for `is:shared`
+// and `-is:shared`, since AccessShared depends on host.Authorize per home
+// project).
+func matchesQueryIsTerms(qt *QueryTerms, reviewOnLatest, reviewRequested, reviewInDraft bool, access string) bool {
+	for _, t := range qt.Terms {
+		if t.Field != "is" {
+			continue
+		}
+		matched := false
+		for _, v := range t.Values {
+			switch v {
+			case "reviewed":
+				if reviewOnLatest {
+					matched = true
+				}
+			case "requested":
+				if reviewRequested {
+					matched = true
+				}
+			case "draft":
+				if reviewInDraft {
+					matched = true
+				}
+			case "mine":
+				if access == AccessOwned {
+					matched = true
+				}
+			case "shared":
+				if access == AccessShared {
+					matched = true
+				}
+			}
+		}
+		if t.Negate {
+			if matched {
+				return false
+			}
+		} else if !matched {
+			return false
+		}
+	}
+	return true
 }
 
 // grantsWindow loads the grants of candidates on demand. The first row that
@@ -527,4 +787,277 @@ func (s *Service) markDeletedScopes(ctx context.Context, b backend, items []Arti
 		}
 	}
 	return nil
+}
+
+// reviewSummaryNoteMaxRunes caps the request note excerpt carried on
+// ReviewStateSummary.Requested.Items (matches reviewExcerptMaxRunes in hub).
+const reviewSummaryNoteMaxRunes = 240
+
+// ReviewStateCount is one bucket of ReviewStateSummary: the count of matching
+// readable artifacts within the maxListScan candidate budget, whether the scan
+// budget ran out, and up to opts.Previews newest items.
+type ReviewStateCount struct {
+	Count  int
+	Capped bool
+	Items  []ArtifactListItem // newest first, len <= opts.Previews
+}
+
+// ReviewStateSummary returns the caller's three artifact-review numbers for
+// the Inbox (inbox-cleanup design §7.2). Each count walks at most maxListScan
+// candidates through collect (so every row passes canReadWith) and sets Capped
+// when the scan budget ran out.
+type ReviewStateSummary struct {
+	ToAddress ReviewStateCount  // OwnedOnly && reviewOnLatest
+	Requested ReviewStateCount  // open request addressed to me (requests gate on)
+	Drafts    *ReviewStateCount // my saved drafts; nil when opts.Drafts is false
+}
+
+// ReviewSummaryOptions configures Service.ReviewStateSummary.
+type ReviewSummaryOptions struct {
+	Previews int
+	Requests bool // hub passes experimentEnabled(ArtifactsReviewRequests)
+	Drafts   bool // hub passes experimentEnabled(ArtifactsReviewDrafts)
+}
+
+// ReviewStateSummary returns the caller's ToAddress, Requested (when
+// opts.Requests is true), and Drafts (when opts.Drafts is true) counts and
+// previews. Each bucket runs through collect with the maxListScan candidate
+// budget so every counted row passes canReadWith. Requested.Items carry
+// ArtifactListItem.Request with the requester, requestedSeq, and cleaned note
+// excerpt.
+func (s *Service) ReviewStateSummary(ctx context.Context, opts ReviewSummaryOptions) (ReviewStateSummary, error) {
+	if opts.Previews < 0 {
+		opts.Previews = 0
+	}
+	b, ok := s.backend()
+	if !ok {
+		return ReviewStateSummary{}, ErrBackendUnavailable
+	}
+	host := newMemoHost(s.host)
+	kind, ref, _, ok := host.Principal(ctx)
+	if !ok {
+		summary := ReviewStateSummary{
+			ToAddress: ReviewStateCount{Items: []ArtifactListItem{}},
+			Requested: ReviewStateCount{Items: []ArtifactListItem{}},
+		}
+		if opts.Drafts {
+			summary.Drafts = &ReviewStateCount{Items: []ArtifactListItem{}}
+		}
+		return summary, nil
+	}
+
+	collectCount := func(q CandidateQuery) (ReviewStateCount, error) {
+		all, next, err := s.collect(ctx, host, b, q, maxListScan)
+		if err != nil {
+			return ReviewStateCount{}, err
+		}
+		items := []ArtifactListItem{}
+		if opts.Previews > 0 && len(all) > 0 {
+			items = all[:min(len(all), opts.Previews)]
+		}
+		return ReviewStateCount{
+			Count:  len(all),
+			Capped: next != nil,
+			Items:  items,
+		}, nil
+	}
+
+	toAddress, err := collectCount(CandidateQuery{
+		PrincipalKind:  kind,
+		PrincipalRef:   ref,
+		OwnedOnly:      true,
+		ReviewOnLatest: true,
+	})
+	if err != nil {
+		return ReviewStateSummary{}, err
+	}
+
+	var scopes []string
+	if opts.Requests || opts.Drafts {
+		rawScopes, err := host.MemberScopes(ctx)
+		if err != nil {
+			return ReviewStateSummary{}, err
+		}
+		scopes = candidateScopes(ctx, rawScopes)
+	}
+
+	requested := ReviewStateCount{Items: []ArtifactListItem{}}
+	if opts.Requests {
+		requested, err = collectCount(CandidateQuery{
+			PrincipalKind:         kind,
+			PrincipalRef:          ref,
+			ScopeRefs:             scopes,
+			RequestedOnly:         true,
+			ReviewRequestsEnabled: true,
+		})
+		if err != nil {
+			return ReviewStateSummary{}, err
+		}
+		if err := s.populateRequestedItems(ctx, b, kind, ref, requested.Items); err != nil {
+			return ReviewStateSummary{}, err
+		}
+	}
+
+	var drafts *ReviewStateCount
+	if opts.Drafts {
+		dc, err := collectCount(CandidateQuery{
+			PrincipalKind:       kind,
+			PrincipalRef:        ref,
+			ScopeRefs:           scopes,
+			DraftsOnly:          true,
+			ReviewDraftsEnabled: true,
+		})
+		if err != nil {
+			return ReviewStateSummary{}, err
+		}
+		drafts = &dc
+	}
+
+	return ReviewStateSummary{
+		ToAddress: toAddress,
+		Requested: requested,
+		Drafts:    drafts,
+	}, nil
+}
+
+// populateRequestedItems attaches Request metadata (requester, requestedSeq,
+// cleaned note excerpt) to each item in ReviewStateSummary.Requested.Items in
+// a single batched store query and a single display-name lookup.
+func (s *Service) populateRequestedItems(ctx context.Context, b backend, reviewerKind, reviewerRef string, items []ArtifactListItem) error {
+	if len(items) == 0 {
+		return nil
+	}
+	reqByArt := make(map[string]ReviewRequest, len(items))
+	for start := 0; start < len(items); start += MaxGrantsForIDs {
+		end := min(start+MaxGrantsForIDs, len(items))
+		ids := make([]string, 0, end-start)
+		for _, it := range items[start:end] {
+			ids = append(ids, it.ID)
+		}
+		batch, err := b.store.GetOpenReviewRequestsFor(ctx, ids, reviewerKind, reviewerRef)
+		if err != nil {
+			return err
+		}
+		for k, v := range batch {
+			reqByArt[k] = v
+		}
+	}
+	if len(reqByArt) == 0 {
+		return nil
+	}
+	seenRefs := make(map[string]bool, 2*len(reqByArt))
+	refs := make([]string, 0, 2*len(reqByArt))
+	addRef := func(r string) {
+		if r != "" && !seenRefs[r] {
+			seenRefs[r] = true
+			refs = append(refs, r)
+		}
+	}
+	for _, rr := range reqByArt {
+		addRef(PrincipalRef(rr.ReviewerKind, rr.ReviewerRef))
+		addRef(PrincipalRef(rr.RequesterKind, rr.RequesterRef))
+	}
+	names := s.principalDisplayNames(ctx, refs)
+	if names == nil {
+		names = map[string]string{}
+	}
+	for i := range items {
+		rr, ok := reqByArt[items[i].ID]
+		if !ok {
+			continue
+		}
+		info := s.reviewRequestInfo(ctx, rr, names)
+		info.Note = plaintext.Clean(rr.Note, reviewSummaryNoteMaxRunes)
+		items[i].Request = &info
+	}
+	return nil
+}
+
+// ReadableArtifacts returns the ArtifactInfo for each artifact ID in ids that
+// exists, is live, unexpired, not an attachment, and readable by the caller of
+// ctx under the same read check as GET /api/v1/artifacts/{id} (canReadWith).
+// At most maxListScan unique canonical IDs (in caller order) are inspected;
+// capped is true when additional unique canonical IDs were truncated. Both
+// artifact rows (GetArtifacts) and grants (grantsWindow) are loaded in batch
+// and host checks are memoized for the duration of the call.
+func (s *Service) ReadableArtifacts(ctx context.Context, ids []string) (map[string]ArtifactInfo, bool, error) {
+	out := make(map[string]ArtifactInfo)
+	if len(ids) == 0 {
+		return out, false, nil
+	}
+	b, ok := s.backend()
+	if !ok {
+		return nil, false, ErrBackendUnavailable
+	}
+	host := newMemoHost(s.host)
+	if _, _, _, ok := host.Principal(ctx); !ok {
+		return out, false, nil
+	}
+
+	limit := min(maxListScan, MaxGrantsForIDs)
+	seen := make(map[string]bool, min(len(ids), limit))
+	unique := make([]string, 0, min(len(ids), limit))
+	capped := false
+	for _, id := range ids {
+		if seen[id] || !canonicalID(id) {
+			continue
+		}
+		if len(unique) >= limit {
+			capped = true
+			break
+		}
+		seen[id] = true
+		unique = append(unique, id)
+	}
+	if len(unique) == 0 {
+		return out, false, nil
+	}
+
+	byID, err := b.store.GetArtifacts(ctx, unique)
+	if err != nil {
+		return nil, false, err
+	}
+	candidates := make([]Candidate, 0, len(byID))
+	for _, id := range unique {
+		a, found := byID[id]
+		if !found || IsAttachmentScope(a.ScopeKind) {
+			continue
+		}
+		candidates = append(candidates, Candidate{Artifact: *a})
+	}
+	if len(candidates) == 0 {
+		return out, capped, nil
+	}
+
+	grants := newGrantsWindow(ctx, b.store, candidates, min(max(len(candidates), grantWindowMin), MaxGrantsForIDs))
+	for i := range candidates {
+		a := &candidates[i].Artifact
+		readable := canReadWith(ctx, host, a, func() ([]Grant, error) { return grants.forRow(i) })
+		if grants.err != nil {
+			return nil, false, grants.err
+		}
+		if readable {
+			out[a.ID] = artifactInfo(a)
+		}
+	}
+	return out, capped, nil
+}
+
+// inboxHintsActive reports whether the host implements InboxNotifier and
+// currently has inbox invalidation hints enabled.
+func (s *Service) inboxHintsActive(ctx context.Context) bool {
+	n, ok := s.host.(InboxNotifier)
+	return ok && n.InboxHintsActive(ctx)
+}
+
+// notifyInboxChanged tells the host, when it implements InboxNotifier and
+// InboxHintsActive is true, that userID's artifact-reviews inbox may have
+// changed.
+func (s *Service) notifyInboxChanged(ctx context.Context, userID string) {
+	if userID == "" {
+		return
+	}
+	if n, ok := s.host.(InboxNotifier); ok && n.InboxHintsActive(ctx) {
+		n.InboxChanged(ctx, userID)
+	}
 }

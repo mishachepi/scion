@@ -61,6 +61,7 @@ func setLauncherReadPhase(t *testing.T, f *bypassAgentsFixture, id string, phase
 	require.NoError(t, err)
 	a.Phase = string(phase)
 	require.NoError(t, f.store.UpdateAgent(ctx, a))
+	require.NoError(t, f.store.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{Phase: string(phase)}))
 }
 
 // launcherReadPaths returns both single-agent GET routes for a.
@@ -269,11 +270,10 @@ func TestLauncherStatusReadHolds_Refusals(t *testing.T) {
 		"the launcher reads its child")
 
 	t.Run("hub delivery identity", func(t *testing.T) {
-		delivery := &hubDeliveryIdentity{
-			agentID:      launcher.ID(),
-			projectID:    launcher.ProjectID(),
-			boundAgentID: launcher.ID(),
-		}
+		delivery := newTestHubDeliveryIdentity(t, &store.Agent{
+			ID:        launcher.ID(),
+			ProjectID: launcher.ProjectID(),
+		})
 		assert.False(t, descendantStatusReadHolds(delivery, agentStatusReadResource(child), ActionRead, permissionAgentRead))
 	})
 

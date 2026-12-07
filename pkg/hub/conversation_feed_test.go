@@ -17,11 +17,15 @@
 package hub
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,9 +34,12 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
+	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/eventfeed"
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
+	"github.com/GoogleCloudPlatform/scion/pkg/messaging"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/store/entadapter"
 )
@@ -401,7 +408,6 @@ func TestPromoteDM_ReallocatesConversationSeqWithoutCollision(t *testing.T) {
 		ID:             uuid.NewString(),
 		ProjectID:      projID,
 		ConversationID: dm.ID,
-		ThreadID:       dm.ExternalRef,
 		Channel:        "web",
 		Sender:         "user:" + user.Email,
 		SenderID:       user.ID,
@@ -416,7 +422,6 @@ func TestPromoteDM_ReallocatesConversationSeqWithoutCollision(t *testing.T) {
 		ID:             uuid.NewString(),
 		ProjectID:      projID,
 		ConversationID: dm.ID,
-		ThreadID:       dm.ExternalRef,
 		Channel:        "web",
 		Sender:         "agent:" + agent.Slug,
 		SenderID:       agent.ID,
@@ -452,7 +457,6 @@ func TestPromoteDM_ReallocatesConversationSeqWithoutCollision(t *testing.T) {
 		ID:             uuid.NewString(),
 		ProjectID:      projID,
 		ConversationID: topic.ConversationID,
-		ThreadID:       topic.ID,
 		Channel:        "web",
 		Sender:         "user:" + user.Email,
 		SenderID:       user.ID,
@@ -558,12 +562,30 @@ func TestConversationWatch_WithTxCreateMessageWakesPoll(t *testing.T) {
 	}
 }
 
-// Regression test (O2): dev and federated_user identities normalize to "user".
+// Table test covering every Identity.Type() value in the Hub (design §4.3.1,
+// §10 AC6): user-like identities (user, dev, federated_user, visitor) normalize
+// to "user"; federated_agent and federated_service are intentionally NOT mapped.
 func TestNormalizeFeedPrincipalKind(t *testing.T) {
-	assert.Equal(t, "user", normalizeFeedPrincipalKind("user"))
-	assert.Equal(t, "user", normalizeFeedPrincipalKind("dev"))
-	assert.Equal(t, "user", normalizeFeedPrincipalKind("federated_user"))
-	assert.Equal(t, "agent", normalizeFeedPrincipalKind("agent"))
+	cases := []struct {
+		identityType string
+		want         string
+	}{
+		{identityType: "user", want: "user"},
+		{identityType: "dev", want: "user"},
+		{identityType: "federated_user", want: "user"},
+		{identityType: "visitor", want: "user"},
+		{identityType: "agent", want: "agent"},
+		{identityType: "agent_delegated", want: "agent_delegated"},
+		{identityType: "broker", want: "broker"},
+		{identityType: "federated_agent", want: "federated_agent"},
+		{identityType: "federated_service", want: "federated_service"},
+		{identityType: "", want: ""},
+	}
+	for _, tc := range cases {
+		t.Run("type="+tc.identityType, func(t *testing.T) {
+			assert.Equal(t, tc.want, normalizeFeedPrincipalKind(tc.identityType))
+		})
+	}
 }
 
 // Phase 3 item 2: start=beginning replays retained history from seq 1, respects
@@ -652,6 +674,77 @@ func TestConversationWatch_StartBeginning(t *testing.T) {
 	// after_message wins over start=beginning.
 	afterM2 := watchJSON("start=beginning&filter=all&after_message=" + m2.ID + "&wait=0")
 	require.Len(t, afterM2.Events, 2)
+	assert.Equal(t, []string{"msg:" + m3.ID, "msg:" + m4.ID}, []string{afterM2.Events[0].EventID, afterM2.Events[1].EventID})
+}
+
+func TestConversationWatch_StartTail(t *testing.T) {
+	srv, s := testServer(t)
+	ctx := context.Background()
+
+	projID := uuid.NewString()
+	require.NoError(t, s.CreateProject(ctx, &store.Project{ID: projID, Name: "P", Slug: "p-" + projID[:8]}))
+	user := watchTestUser(t, s, projID, store.ProjectRoleMember)
+	agent := &store.Agent{ID: uuid.NewString(), Slug: "a1", Name: "Agent 1", ProjectID: projID, Phase: string(state.PhaseRunning)}
+	require.NoError(t, s.CreateAgent(ctx, agent))
+	group := watchTestGroupConv(t, s, projID)
+
+	createMsg := func(sender, senderID, body string) *store.Message {
+		m := &store.Message{
+			ID:             uuid.NewString(),
+			ProjectID:      projID,
+			ConversationID: group.ID,
+			Sender:         sender,
+			SenderID:       senderID,
+			Recipient:      "group:g",
+			RecipientID:    group.ID,
+			Msg:            body,
+			Type:           "chat",
+			DispatchState:  store.MessageDispatchDispatched,
+		}
+		require.NoError(t, s.CreateMessage(ctx, m))
+		return m
+	}
+
+	m1 := createMsg("agent:"+agent.Slug, agent.ID, "one")
+	m2 := createMsg("agent:"+agent.Slug, agent.ID, "two")
+	m3 := createMsg("user:"+user.Email, user.ID, "three-self")
+	m4 := createMsg("agent:"+agent.Slug, agent.ID, "four")
+	m5 := createMsg("agent:"+agent.Slug, agent.ID, "five")
+
+	watchJSON := func(query string) conversationWatchResponse {
+		t.Helper()
+		rec := doRequestAsUser(t, srv, user, http.MethodGet, "/api/v1/conversations/"+group.ID+"/watch?"+query, nil)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var body conversationWatchResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+		return body
+	}
+
+	// head > limit with filter=all returns the last 2 messages in ascending order.
+	tail2 := watchJSON("start=tail&filter=all&limit=2&wait=0")
+	require.Len(t, tail2.Events, 2)
+	assert.Equal(t, []string{"msg:" + m4.ID, "msg:" + m5.ID}, []string{tail2.Events[0].EventID, tail2.Events[1].EventID})
+	assert.False(t, tail2.HasMore)
+	assert.False(t, tail2.TimedOut)
+	assert.Equal(t, eventfeed.EncodeCursor(group.ID, 5), tail2.NextCursor)
+
+	// head > limit with default filter=others excludes caller's own m3 from the last 3 seqs.
+	tailOthers := watchJSON("start=tail&limit=3&wait=0")
+	require.Len(t, tailOthers.Events, 2)
+	assert.Equal(t, []string{"msg:" + m4.ID, "msg:" + m5.ID}, []string{tailOthers.Events[0].EventID, tailOthers.Events[1].EventID})
+	assert.Equal(t, eventfeed.EncodeCursor(group.ID, 5), tailOthers.NextCursor)
+
+	// head < limit returns all retained messages.
+	tailAll := watchJSON("start=tail&filter=all&limit=10&wait=0")
+	require.Len(t, tailAll.Events, 5)
+	assert.Equal(t, "msg:"+m1.ID, tailAll.Events[0].EventID)
+	assert.Equal(t, "msg:"+m2.ID, tailAll.Events[1].EventID)
+	assert.Equal(t, "msg:"+m5.ID, tailAll.Events[4].EventID)
+
+	// Explicit cursor takes precedence over start=tail.
+	afterM2 := watchJSON("start=tail&filter=all&limit=2&cursor=" + string(eventfeed.EncodeCursor(group.ID, 2)) + "&wait=0")
+	require.Len(t, afterM2.Events, 2)
+	assert.True(t, afterM2.HasMore)
 	assert.Equal(t, []string{"msg:" + m3.ID, "msg:" + m4.ID}, []string{afterM2.Events[0].EventID, afterM2.Events[1].EventID})
 }
 
@@ -1048,4 +1141,807 @@ func TestConversationWatch_DevUserDMAuthzParity(t *testing.T) {
 	// 8. Resolve conv:<uuid>: colliding-UUID agent gets 404 on dmDev.
 	resAgentOwn := callAsCollidingAgent("/api/v1/conversations/resolve?reference=conv:" + dmDev.ID)
 	assert.Equal(t, http.StatusNotFound, resAgentOwn.Code, resAgentOwn.Body.String())
+}
+
+func TestConversationWatch_SSEMode(t *testing.T) {
+	srv, s := testServer(t)
+	ep := NewChannelEventPublisher()
+	t.Cleanup(ep.Close)
+	srv.SetEventPublisher(ep)
+	ctx := context.Background()
+
+	projID := uuid.NewString()
+	require.NoError(t, s.CreateProject(ctx, &store.Project{ID: projID, Name: "SSE Proj", Slug: "sse-proj-" + projID[:8]}))
+	member := watchTestUser(t, s, projID, store.ProjectRoleMember)
+	outsider := watchTestUser(t, s, "", "")
+	conv := watchTestGroupConv(t, s, projID)
+
+	memberTok, _, err := srv.GetUserTokenService().MintAccessToken(UserTokenSubject{
+		UserID: member.ID, Email: member.Email, DisplayName: member.DisplayName, Role: member.Role, ClientType: ClientTypeCLI,
+	})
+	require.NoError(t, err)
+	outsiderTok, _, err := srv.GetUserTokenService().MintAccessToken(UserTokenSubject{
+		UserID: outsider.ID, Email: outsider.Email, DisplayName: outsider.DisplayName, Role: outsider.Role, ClientType: ClientTypeCLI,
+	})
+	require.NoError(t, err)
+
+	// 1. With hub.mcp_server OFF (default), Accept: text/event-stream falls back to JSON long-poll.
+	reqOff := httptest.NewRequest(http.MethodGet, "/api/v1/conversations/"+conv.ID+"/watch?wait=0", nil)
+	reqOff.Header.Set("Authorization", "Bearer "+memberTok)
+	reqOff.Header.Set("Accept", "text/event-stream")
+	recOff := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recOff, reqOff)
+	require.Equal(t, http.StatusOK, recOff.Code, recOff.Body.String())
+	assert.Contains(t, recOff.Header().Get("Content-Type"), "application/json")
+
+	// Enable hub.mcp_server via override.
+	setExperimentOverrides(t, srv, map[string]bool{experiments.MCPServer: true})
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 2. Authz, invalid cursor (400), and expired cursor (410) still return JSON errors before SSE headers.
+	for _, tc := range []struct {
+		name   string
+		token  string
+		query  string
+		status int
+	}{
+		{"forbidden", outsiderTok, "?wait=1s", http.StatusForbidden},
+		{"invalid cursor", memberTok, "?cursor=not-a-valid-cursor", http.StatusBadRequest},
+		{"expired cursor", memberTok, "?cursor=" + string(eventfeed.EncodeCursor(conv.ID, 9999)), http.StatusGone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/conversations/"+conv.ID+"/watch"+tc.query, nil)
+			require.NoError(t, err)
+			req.Header.Set("Authorization", "Bearer "+tc.token)
+			req.Header.Set("Accept", "text/event-stream")
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			assert.Equal(t, tc.status, resp.StatusCode)
+			assert.Contains(t, resp.Header.Get("Content-Type"), "application/json")
+		})
+	}
+
+	// 3. Open SSE stream: expect active, then message within 2s on doorbell, then heartbeat.
+	streamCtx, cancelStream := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelStream()
+
+	sseReq, err := http.NewRequestWithContext(streamCtx, http.MethodGet, ts.URL+"/api/v1/conversations/"+conv.ID+"/watch?wait=500ms&filter=all", nil)
+	require.NoError(t, err)
+	sseReq.Header.Set("Authorization", "Bearer "+memberTok)
+	sseReq.Header.Set("Accept", "text/event-stream")
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	require.NoError(t, err)
+	defer sseResp.Body.Close()
+	require.Equal(t, http.StatusOK, sseResp.StatusCode)
+	assert.Contains(t, sseResp.Header.Get("Content-Type"), "text/event-stream")
+
+	type sseFrame struct {
+		event string
+		id    string
+		data  string
+	}
+	frames := make(chan sseFrame, 16)
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		buf := make([]byte, 4096)
+		var pending string
+		for {
+			n, rErr := sseResp.Body.Read(buf)
+			if n > 0 {
+				pending += string(buf[:n])
+				for {
+					idx := -1
+					for i := 0; i+1 < len(pending); i++ {
+						if pending[i] == '\n' && pending[i+1] == '\n' {
+							idx = i
+							break
+						}
+					}
+					if idx < 0 {
+						break
+					}
+					raw := pending[:idx]
+					pending = pending[idx+2:]
+					var f sseFrame
+					for _, line := range strings.Split(raw, "\n") {
+						switch {
+						case strings.HasPrefix(line, "event:"):
+							f.event = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+						case strings.HasPrefix(line, "id:"):
+							f.id = strings.TrimSpace(strings.TrimPrefix(line, "id:"))
+						case strings.HasPrefix(line, "data:"):
+							f.data = strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+						}
+					}
+					if f.event != "" || f.data != "" {
+						frames <- f
+					}
+				}
+			}
+			if rErr != nil {
+				return
+			}
+		}
+	}()
+
+	// Expect active frame first.
+	var activeFrame sseFrame
+	select {
+	case activeFrame = <-frames:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for SSE active frame")
+	}
+	assert.Equal(t, "active", activeFrame.event)
+	assert.NotEmpty(t, activeFrame.id)
+
+	// Post a message and verify doorbell delivery within 2s.
+	msg1 := &store.Message{
+		ID:             uuid.NewString(),
+		ConversationID: conv.ID,
+		ProjectID:      projID,
+		Sender:         "agent:bot",
+		SenderID:       uuid.NewString(),
+		Recipient:      "user:" + member.Email,
+		RecipientID:    member.ID,
+		Msg:            "hello via sse",
+		Type:           messages.TypeReply,
+		CreatedAt:      time.Now().UTC(),
+	}
+	require.NoError(t, s.CreateMessage(ctx, msg1))
+	require.NoError(t, (&feedNotifier{events: srv.getEventPublisher}).PublishUserMessage(ctx, msg1))
+
+	var msgFrame sseFrame
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case f := <-frames:
+			if f.event == "message" {
+				msgFrame = f
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for SSE message frame")
+		}
+		if msgFrame.event == "message" {
+			break
+		}
+	}
+	assert.NotEmpty(t, msgFrame.id)
+	assert.Contains(t, msgFrame.data, "hello via sse")
+
+	// Expect heartbeat frame after wait (clamped to 1s floor).
+	var hbFrame sseFrame
+	hbDeadline := time.After(3 * time.Second)
+	for {
+		select {
+		case f := <-frames:
+			if f.event == "heartbeat" {
+				hbFrame = f
+			}
+		case <-hbDeadline:
+			t.Fatal("timed out waiting for SSE heartbeat frame")
+		}
+		if hbFrame.event == "heartbeat" {
+			break
+		}
+	}
+	assert.Equal(t, msgFrame.id, hbFrame.id)
+	cancelStream()
+	<-readDone
+
+	// 4. Last-Event-ID resume delivers only messages after msg1.
+	msg2 := &store.Message{
+		ID:             uuid.NewString(),
+		ConversationID: conv.ID,
+		ProjectID:      projID,
+		Sender:         "agent:bot",
+		SenderID:       uuid.NewString(),
+		Recipient:      "user:" + member.Email,
+		RecipientID:    member.ID,
+		Msg:            "second message after resume",
+		Type:           messages.TypeReply,
+		CreatedAt:      time.Now().UTC(),
+	}
+	require.NoError(t, s.CreateMessage(ctx, msg2))
+
+	resumeCtx, cancelResume := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelResume()
+	resumeReq, err := http.NewRequestWithContext(resumeCtx, http.MethodGet, ts.URL+"/api/v1/conversations/"+conv.ID+"/watch?wait=500ms&filter=all", nil)
+	require.NoError(t, err)
+	resumeReq.Header.Set("Authorization", "Bearer "+memberTok)
+	resumeReq.Header.Set("Accept", "text/event-stream")
+	resumeReq.Header.Set("Last-Event-ID", msgFrame.id)
+	resumeResp, err := http.DefaultClient.Do(resumeReq)
+	require.NoError(t, err)
+	defer resumeResp.Body.Close()
+	require.Equal(t, http.StatusOK, resumeResp.StatusCode)
+
+	buf := make([]byte, 8192)
+	var collected string
+	readUntil := time.Now().Add(2 * time.Second)
+	for time.Now().Before(readUntil) && !strings.Contains(collected, "second message after resume") {
+		n, rErr := resumeResp.Body.Read(buf)
+		if n > 0 {
+			collected += string(buf[:n])
+		}
+		if rErr != nil {
+			break
+		}
+	}
+	assert.Contains(t, collected, "second message after resume")
+	assert.NotContains(t, collected, "hello via sse")
+	cancelResume()
+
+	// 4b. Last-Event-ID takes precedence over cursor, after_message, and start query params.
+	precCtx, cancelPrec := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelPrec()
+	precURL := fmt.Sprintf("%s/api/v1/conversations/%s/watch?cursor=%s&after_message=%s&start=head&wait=500ms&filter=all",
+		ts.URL, conv.ID, activeFrame.id, msg1.ID)
+	precReq, err := http.NewRequestWithContext(precCtx, http.MethodGet, precURL, nil)
+	require.NoError(t, err)
+	precReq.Header.Set("Authorization", "Bearer "+memberTok)
+	precReq.Header.Set("Accept", "text/event-stream")
+	precReq.Header.Set("Last-Event-ID", msgFrame.id)
+	precResp, err := http.DefaultClient.Do(precReq)
+	require.NoError(t, err)
+	defer precResp.Body.Close()
+	require.Equal(t, http.StatusOK, precResp.StatusCode)
+
+	var precCollected string
+	precUntil := time.Now().Add(2 * time.Second)
+	for time.Now().Before(precUntil) && !strings.Contains(precCollected, "second message after resume") {
+		n, rErr := precResp.Body.Read(buf)
+		if n > 0 {
+			precCollected += string(buf[:n])
+		}
+		if rErr != nil {
+			break
+		}
+	}
+	assert.Contains(t, precCollected, "second message after resume")
+	assert.NotContains(t, precCollected, "hello via sse")
+	cancelPrec()
+
+	// 4c. Cursor with embedded newline is canonicalized via EncodeCursor before echoing in SSE id:.
+	canonCtx, cancelCanon := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelCanon()
+	mid := len(msgFrame.id) / 2
+	dirtyCursor := msgFrame.id[:mid] + "%0A" + msgFrame.id[mid:]
+	canonURL := fmt.Sprintf("%s/api/v1/conversations/%s/watch?cursor=%s&wait=500ms&filter=all", ts.URL, conv.ID, dirtyCursor)
+	canonReq, err := http.NewRequestWithContext(canonCtx, http.MethodGet, canonURL, nil)
+	require.NoError(t, err)
+	canonReq.Header.Set("Authorization", "Bearer "+memberTok)
+	canonReq.Header.Set("Accept", "text/event-stream")
+	canonResp, err := http.DefaultClient.Do(canonReq)
+	require.NoError(t, err)
+	defer canonResp.Body.Close()
+	require.Equal(t, http.StatusOK, canonResp.StatusCode)
+
+	var canonCollected string
+	canonUntil := time.Now().Add(2 * time.Second)
+	for time.Now().Before(canonUntil) && !strings.Contains(canonCollected, "second message after resume") {
+		n, rErr := canonResp.Body.Read(buf)
+		if n > 0 {
+			canonCollected += string(buf[:n])
+		}
+		if rErr != nil {
+			break
+		}
+	}
+	assert.Contains(t, canonCollected, "id: "+msgFrame.id+"\nevent: active\n")
+	assert.Contains(t, canonCollected, `"cursor":"`+msgFrame.id+`"`)
+	cancelCanon()
+
+	// 5. Membership-change event naming the user closes an active 30s SSE stream promptly (<2s).
+	memCtx, cancelMem := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelMem()
+	memReq, err := http.NewRequestWithContext(memCtx, http.MethodGet, ts.URL+"/api/v1/conversations/"+conv.ID+"/watch?wait=30s&filter=all", nil)
+	require.NoError(t, err)
+	memReq.Header.Set("Authorization", "Bearer "+memberTok)
+	memReq.Header.Set("Accept", "text/event-stream")
+	memResp, err := http.DefaultClient.Do(memReq)
+	require.NoError(t, err)
+	defer memResp.Body.Close()
+	require.Equal(t, http.StatusOK, memResp.StatusCode)
+
+	// Read active frame so the SSE stream is parked in Watch.
+	memBuf := make([]byte, 512)
+	_, err = memResp.Body.Read(memBuf)
+	require.NoError(t, err)
+
+	srv.getEventPublisher().PublishRaw(membershipChangedSubjectFor(member.ID), membershipChangedEvent{UserID: member.ID})
+	memClosed := make(chan struct{})
+	go func() {
+		defer close(memClosed)
+		tmp := make([]byte, 512)
+		for {
+			if _, rErr := memResp.Body.Read(tmp); rErr != nil {
+				return
+			}
+		}
+	}()
+	select {
+	case <-memClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("SSE stream did not close within 2s after membership.changed event")
+	}
+	cancelMem()
+
+	// 5b. Disabling hub.mcp_server mid-stream closes an active SSE stream cleanly
+	// on the next poll/heartbeat iteration with no error frame (P3 audit L3).
+	expCtx, cancelExp := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelExp()
+	expReq, err := http.NewRequestWithContext(expCtx, http.MethodGet, ts.URL+"/api/v1/conversations/"+conv.ID+"/watch?wait=1s&filter=all", nil)
+	require.NoError(t, err)
+	expReq.Header.Set("Authorization", "Bearer "+memberTok)
+	expReq.Header.Set("Accept", "text/event-stream")
+	expResp, err := http.DefaultClient.Do(expReq)
+	require.NoError(t, err)
+	defer expResp.Body.Close()
+	require.Equal(t, http.StatusOK, expResp.StatusCode)
+
+	expBuf := make([]byte, 512)
+	_, err = expResp.Body.Read(expBuf)
+	require.NoError(t, err)
+
+	setExperimentOverrides(t, srv, map[string]bool{experiments.MCPServer: false})
+	var expTail strings.Builder
+	expClosed := make(chan struct{})
+	go func() {
+		defer close(expClosed)
+		tmp := make([]byte, 512)
+		for {
+			n, rErr := expResp.Body.Read(tmp)
+			if n > 0 {
+				expTail.Write(tmp[:n])
+			}
+			if rErr != nil {
+				return
+			}
+		}
+	}()
+	select {
+	case <-expClosed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("SSE stream did not close within 3s after hub.mcp_server was disabled")
+	}
+	assert.NotContains(t, expTail.String(), "event: error")
+	cancelExp()
+	setExperimentOverrides(t, srv, map[string]bool{experiments.MCPServer: true})
+
+	// 6. BeginShutdown closes an active SSE stream cleanly.
+	shutCtx, cancelShut := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelShut()
+	shutReq, err := http.NewRequestWithContext(shutCtx, http.MethodGet, ts.URL+"/api/v1/conversations/"+conv.ID+"/watch?wait=30s&filter=all", nil)
+	require.NoError(t, err)
+	shutReq.Header.Set("Authorization", "Bearer "+memberTok)
+	shutReq.Header.Set("Accept", "text/event-stream")
+	shutResp, err := http.DefaultClient.Do(shutReq)
+	require.NoError(t, err)
+	defer shutResp.Body.Close()
+	require.Equal(t, http.StatusOK, shutResp.StatusCode)
+
+	// Wait for active frame so the stream is blocked in Watch.
+	oneBuf := make([]byte, 512)
+	_, err = shutResp.Body.Read(oneBuf)
+	require.NoError(t, err)
+
+	srv.BeginShutdown()
+	drainDone := make(chan struct{})
+	go func() {
+		defer close(drainDone)
+		tmp := make([]byte, 512)
+		for {
+			_, rErr := shutResp.Body.Read(tmp)
+			if rErr != nil {
+				return
+			}
+		}
+	}()
+	select {
+	case <-drainDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("SSE stream did not close promptly on BeginShutdown")
+	}
+}
+
+// countingFeedStore wraps an eventfeed.Store to count Poll invocations
+// (ConversationHeadSeq is called once per eventfeed.Feed.Poll).
+type countingFeedStore struct {
+	inner     eventfeed.Store
+	headCalls atomic.Int64
+}
+
+func (c *countingFeedStore) ConversationHeadSeq(ctx context.Context, conversationID string) (int64, error) {
+	c.headCalls.Add(1)
+	return c.inner.ConversationHeadSeq(ctx, conversationID)
+}
+
+func (c *countingFeedStore) MessageConversationSeq(ctx context.Context, conversationID, messageID string) (int64, error) {
+	return c.inner.MessageConversationSeq(ctx, conversationID, messageID)
+}
+
+func (c *countingFeedStore) ListConversationFeed(ctx context.Context, q store.ConversationFeedQuery) (store.ConversationFeedPage, error) {
+	return c.inner.ListConversationFeed(ctx, q)
+}
+
+func TestConversationWatch_SSEWaitFloor(t *testing.T) {
+	t.Run("clampSSEWatchWait unit cases", func(t *testing.T) {
+		cases := []struct {
+			name string
+			in   time.Duration
+			want time.Duration
+		}{
+			{"zero defaults to 30s", 0, defaultConversationWatchWait},
+			{"negative defaults to 30s", -5 * time.Second, defaultConversationWatchWait},
+			{"1ms clamped to 1s floor", time.Millisecond, minConversationWatchSSEWait},
+			{"500ms clamped to 1s floor", 500 * time.Millisecond, minConversationWatchSSEWait},
+			{"999ms clamped to 1s floor", 999 * time.Millisecond, minConversationWatchSSEWait},
+			{"1s preserved", time.Second, time.Second},
+			{"2s preserved", 2 * time.Second, 2 * time.Second},
+			{"30s preserved", 30 * time.Second, 30 * time.Second},
+			{"55s preserved", 55 * time.Second, 55 * time.Second},
+			{"120s clamped to 55s ceiling", 120 * time.Second, eventfeed.DefaultMaxWait},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				assert.Equal(t, tc.want, clampSSEWatchWait(tc.in))
+			})
+		}
+	})
+
+	srv, s := testServer(t)
+	ep := NewChannelEventPublisher()
+	t.Cleanup(ep.Close)
+	srv.SetEventPublisher(ep)
+	ctx := context.Background()
+
+	countingStore := &countingFeedStore{inner: s}
+	srv.conversationFeed = eventfeed.NewFeed(countingStore, &feedWaker{events: srv.getEventPublisher})
+
+	projID := uuid.NewString()
+	require.NoError(t, s.CreateProject(ctx, &store.Project{ID: projID, Name: "SSE Floor Proj", Slug: "sse-floor-" + projID[:8]}))
+	member := watchTestUser(t, s, projID, store.ProjectRoleMember)
+	conv := watchTestGroupConv(t, s, projID)
+	memberTok, _, err := srv.GetUserTokenService().MintAccessToken(UserTokenSubject{
+		UserID: member.ID, Email: member.Email, DisplayName: member.DisplayName, Role: member.Role, ClientType: ClientTypeCLI,
+	})
+	require.NoError(t, err)
+
+	setExperimentOverrides(t, srv, map[string]bool{experiments.MCPServer: true})
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	runSSEWindow := func(t *testing.T, query string, window time.Duration) (polls int64, heartbeats int) {
+		t.Helper()
+		countingStore.headCalls.Store(0)
+
+		streamCtx, cancel := context.WithTimeout(ctx, window)
+		defer cancel()
+
+		req, reqErr := http.NewRequestWithContext(streamCtx, http.MethodGet, ts.URL+"/api/v1/conversations/"+conv.ID+"/watch"+query, nil)
+		require.NoError(t, reqErr)
+		req.Header.Set("Authorization", "Bearer "+memberTok)
+		req.Header.Set("Accept", "text/event-stream")
+
+		resp, doErr := http.DefaultClient.Do(req)
+		require.NoError(t, doErr)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Contains(t, resp.Header.Get("Content-Type"), "text/event-stream")
+
+		buf := make([]byte, 4096)
+		var body strings.Builder
+		for {
+			n, rErr := resp.Body.Read(buf)
+			if n > 0 {
+				body.Write(buf[:n])
+			}
+			if rErr != nil {
+				break
+			}
+		}
+		raw := body.String()
+		assert.Contains(t, raw, "event: active\n")
+		return countingStore.headCalls.Load(), strings.Count(raw, "event: heartbeat\n")
+	}
+
+	t.Run("wait=1ms is clamped to 1s floor", func(t *testing.T) {
+		polls, heartbeats := runSSEWindow(t, "?wait=1ms&filter=all", 2500*time.Millisecond)
+		// 1 initial immediate poll + at most 3 Watch iterations in 2.5s (not hundreds).
+		assert.GreaterOrEqual(t, polls, int64(2), "expected initial poll plus at least one Watch poll")
+		assert.LessOrEqual(t, polls, int64(5), "SSE /watch?wait=1ms polled too frequently: %d polls in 2.5s", polls)
+		assert.GreaterOrEqual(t, heartbeats, 1, "expected at least one heartbeat over 2.5s at 1s floor")
+		assert.LessOrEqual(t, heartbeats, 3, "SSE /watch?wait=1ms emitted too many heartbeats: %d in 2.5s", heartbeats)
+	})
+
+	t.Run("wait=0 uses 30s default rather than busy-looping", func(t *testing.T) {
+		polls, heartbeats := runSSEWindow(t, "?wait=0&filter=all", 1500*time.Millisecond)
+		// 1 initial immediate poll + 1 Watch iteration parked on 30s wait.
+		assert.LessOrEqual(t, polls, int64(2), "SSE /watch?wait=0 polled too frequently: %d polls in 1.5s", polls)
+		assert.Equal(t, 0, heartbeats, "SSE /watch?wait=0 should use 30s default and not heartbeat within 1.5s")
+	})
+
+	t.Run("normal wait=3s is unaffected", func(t *testing.T) {
+		// Over 1.5s (1.5s below 3s, 0.5s above the 1s floor), wait=3s should not have heartbeated yet.
+		pollsShort, hbShort := runSSEWindow(t, "?wait=3s&filter=all", 1500*time.Millisecond)
+		assert.LessOrEqual(t, pollsShort, int64(2))
+		assert.Equal(t, 0, hbShort, "wait=3s should not heartbeat within 1.5s")
+
+		// Over 4.5s (1.5s margin above 3s and 1.5s below 6s), wait=3s should emit exactly 1 heartbeat.
+		pollsLong, hbLong := runSSEWindow(t, "?wait=3s&filter=all", 4500*time.Millisecond)
+		assert.LessOrEqual(t, pollsLong, int64(3))
+		assert.Equal(t, 1, hbLong, "wait=3s should emit 1 heartbeat within 4.5s")
+	})
+}
+
+// TestConversationWatch_ExcludesFanoutCopies_RealProducers verifies through the
+// real message producers that GET /api/v1/conversations/{id}/watch hides only
+// fanout_copy=true duplicate rows (group @mention fan-out and default-agent
+// wake copies) while keeping sole-copy TypeMention rows (shell-primary promoted
+// posts, separate-DM fallback mentions, and unpersisted-primary fail-open
+// mentions) visible — matching GET /api/v1/conversations/{id}/messages
+// (ptone/scion#10839).
+func TestConversationWatch_ExcludesFanoutCopies_RealProducers(t *testing.T) {
+	watchConv := func(t *testing.T, srv *Server, reqCtx context.Context, convID, query string) conversationWatchResponse {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/conversations/"+convID+"/watch"+query, nil).WithContext(reqCtx)
+		rr := httptest.NewRecorder()
+		srv.handleConvWatch(rr, req, convID)
+		require.Equal(t, http.StatusOK, rr.Code, "watch body: %s", rr.Body.String())
+		var res conversationWatchResponse
+		require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &res))
+		return res
+	}
+
+	setupWebChat := func(t *testing.T) (*Server, store.Store, *store.Project, *store.Agent, *store.Agent, *store.Agent, UserIdentity) {
+		t.Helper()
+		srv, s := testServer(t)
+		ctx := context.Background()
+		seedRoleDefinitions(ctx, s)
+		srv.SetDispatcher(&recordingDispatcher{})
+
+		project := &store.Project{
+			ID:      api.NewUUID(),
+			Slug:    "watch-fanout-" + api.NewUUID()[:8],
+			Name:    "watch-fanout",
+			Created: time.Now(),
+			Updated: time.Now(),
+		}
+		require.NoError(t, s.CreateProject(ctx, project))
+
+		shell := &store.Agent{
+			ID:            api.NewUUID(),
+			Slug:          "watch-shell",
+			Name:          "watch-shell",
+			ProjectID:     project.ID,
+			Phase:         string(state.PhaseRunning),
+			HarnessConfig: config.ShellHarnessConfigName,
+		}
+		agentA := &store.Agent{
+			ID:        api.NewUUID(),
+			Slug:      "watch-agent-a",
+			Name:      "watch-agent-a",
+			ProjectID: project.ID,
+			Phase:     string(state.PhaseRunning),
+		}
+		agentB := &store.Agent{
+			ID:        api.NewUUID(),
+			Slug:      "watch-agent-b",
+			Name:      "watch-agent-b",
+			ProjectID: project.ID,
+			Phase:     string(state.PhaseRunning),
+		}
+		for _, a := range []*store.Agent{shell, agentA, agentB} {
+			require.NoError(t, s.CreateAgent(ctx, a))
+		}
+
+		userID := api.NewUUID()
+		owner := NewAuthenticatedUser(userID, "watch-owner@test.com", "Owner", "member", "web")
+		require.NoError(t, s.CreateUser(ctx, &store.User{ID: userID, Email: "watch-owner@test.com", DisplayName: "Owner"}))
+		ensureHubMembership(ctx, s, userID)
+		srv.seedProjectCreatorMembership(ctx, project)
+		require.NoError(t, srv.createProjectOwnerRoleBinding(ctx, project.ID, userID))
+		return srv, s, project, shell, agentA, agentB, owner
+	}
+
+	t.Run("group_mention_and_default_wake_hidden_in_watch", func(t *testing.T) {
+		srv, s, project, sender, _, bystander, _, dispatcher := mentionFanoutSetup(t)
+		ctx := context.Background()
+		wireWebBrokerForMentionTests(t, srv, s, project.ID, dispatcher)
+
+		groupConv := &store.Conversation{
+			ID:             api.NewUUID(),
+			Surface:        "native",
+			Kind:           "group",
+			ExternalRef:    "",
+			ProjectID:      &project.ID,
+			DefaultAgentID: &bystander.ID,
+		}
+		require.NoError(t, s.CreateConversation(ctx, groupConv))
+		addConvParticipant(t, s, groupConv.ID, "agent", sender.ID)
+		addConvParticipant(t, s, groupConv.ID, "agent", bystander.ID)
+
+		postOutbound := func(bodyText string) {
+			t.Helper()
+			payload, err := json.Marshal(OutboundMessageRequest{
+				ConversationRef: "conv:" + groupConv.ID,
+				Msg:             bodyText,
+				Type:            messages.TypeInstruction,
+			})
+			require.NoError(t, err)
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/agents/"+sender.ID+"/outbound-message", bytes.NewReader(payload))
+			req.Header.Set("Content-Type", "application/json")
+			req = req.WithContext(agentCtx(ctx, sender))
+			rr := httptest.NewRecorder()
+			srv.handleAgentOutboundMessage(rr, req, sender.ID)
+			require.Equal(t, http.StatusOK, rr.Code, "outbound failed: %s", rr.Body.String())
+		}
+
+		// Post 1: explicit @mention fan-out copy in same group conversation.
+		postOutbound("hello group @" + bystander.Slug)
+		// Post 2: no @mention, triggers default-agent wake copy in same group conversation.
+		postOutbound("group status update for default agent")
+
+		// Raw store has 4 rows: 2 primaries + 1 mention copy + 1 default-agent wake copy.
+		raw, err := s.ListMessages(ctx, store.MessageFilter{ConversationID: groupConv.ID}, store.ListOptions{Limit: 10})
+		require.NoError(t, err)
+		require.Equal(t, 4, raw.TotalCount)
+
+		grantAgentProjectAccess(t, s, bystander.ID, project.ID)
+		bctx := agentContextWithScopes(bystander.ID, project.ID, []AgentTokenScope{ScopeProjectRead})
+
+		// Watch with filter=all returns only the 2 primaries (no fan-out duplicates).
+		allRes := watchConv(t, srv, bctx, groupConv.ID, "?start=beginning&filter=all&wait=0")
+		require.Len(t, allRes.Events, 2)
+		assert.False(t, allRes.Truncated)
+		assert.Equal(t, "hello group @"+bystander.Slug, allRes.Events[0].Data.Msg)
+		assert.Equal(t, "group status update for default agent", allRes.Events[1].Data.Msg)
+		for _, ev := range allRes.Events {
+			assert.NotEqual(t, messages.TypeMention, ev.Data.Type)
+		}
+
+		// Watch with filter=others returns the same 2 primaries for bystander.
+		othersRes := watchConv(t, srv, bctx, groupConv.ID, "?start=beginning&filter=others&wait=0")
+		require.Len(t, othersRes.Events, 2)
+		assert.Equal(t, allRes.Events[0].EventID, othersRes.Events[0].EventID)
+		assert.Equal(t, allRes.Events[1].EventID, othersRes.Events[1].EventID)
+
+		// Watch with filter=addressed returns both fan-out copies addressed to
+		// bystander (the @mention copy and the default-agent wake copy), because
+		// the group primaries are addressed to the conversation, not to bystander.
+		addrRes := watchConv(t, srv, bctx, groupConv.ID, "?start=beginning&filter=addressed&wait=0")
+		require.Len(t, addrRes.Events, 2)
+		assert.False(t, addrRes.Truncated)
+		assert.False(t, addrRes.HasMore)
+		assert.Equal(t, "hello group @"+bystander.Slug, addrRes.Events[0].Data.Msg)
+		assert.Equal(t, "group status update for default agent", addrRes.Events[1].Data.Msg)
+		for i, ev := range addrRes.Events {
+			assert.Equal(t, messages.TypeMention, ev.Data.Type)
+			assert.Equal(t, "agent:"+bystander.Slug, ev.Data.Recipient)
+			assert.NotEqual(t, allRes.Events[i].Data.ID, ev.Data.ID)
+		}
+
+		// Parity check: /messages returns the exact same 2 message IDs (in DESC order).
+		msgReq := httptest.NewRequest(http.MethodGet, "/api/v1/conversations/"+groupConv.ID+"/messages", nil).WithContext(bctx)
+		msgRR := httptest.NewRecorder()
+		srv.handleConvListMessages(msgRR, msgReq, groupConv.ID)
+		require.Equal(t, http.StatusOK, msgRR.Code, msgRR.Body.String())
+		var msgList struct {
+			Items []store.Message `json:"items"`
+		}
+		require.NoError(t, json.Unmarshal(msgRR.Body.Bytes(), &msgList))
+		require.Len(t, msgList.Items, 2)
+		assert.Equal(t, []string{allRes.Events[1].Data.ID, allRes.Events[0].Data.ID},
+			[]string{msgList.Items[0].ID, msgList.Items[1].ID})
+	})
+
+	t.Run("shell_primary_group_post_visible_once_in_watch", func(t *testing.T) {
+		srv, s, project, shell, agentA, agentB, owner := setupWebChat(t)
+		ctx := context.Background()
+		octx := contextWithIdentity(ctx, owner)
+		base := time.Date(2026, 6, 15, 13, 0, 0, 0, time.UTC)
+
+		// Single non-shell agent after shell primary: [shell, agentA] -> sole promoted TypeMention.
+		rr1 := httptest.NewRecorder()
+		msgID1 := writeChatSendOutcome(rr1)(srv.sendAgentRouted(octx, "topic:"+project.ID, project.ID, owner,
+			"hello @watch-shell @watch-agent-a", "watch-owner@test.com", []*store.Agent{shell, agentA}, nil, nil, nil, base, "", nil, chatSendOptions{}))
+		require.NotEmpty(t, msgID1, "send1 failed: %d %s", rr1.Code, rr1.Body.String())
+
+		// Multiple non-shell agents after shell primary: [shell, agentA, agentB] -> promoted primary + fanout copy for agentB.
+		rr2 := httptest.NewRecorder()
+		msgID2 := writeChatSendOutcome(rr2)(srv.sendAgentRouted(octx, "topic:"+project.ID, project.ID, owner,
+			"hello @watch-shell @watch-agent-a @watch-agent-b", "watch-owner@test.com", []*store.Agent{shell, agentA, agentB}, nil, nil, nil, base.Add(time.Second), "", nil, chatSendOptions{}))
+		require.NotEmpty(t, msgID2, "send2 failed: %d %s", rr2.Code, rr2.Body.String())
+
+		row1, err := s.GetMessage(ctx, msgID1)
+		require.NoError(t, err)
+		require.Equal(t, messages.TypeMention, row1.Type)
+		require.False(t, row1.FanoutCopy)
+
+		// Raw store has 3 rows: promoted primary1 + promoted primary2 + fan-out copy for agentB.
+		raw, err := s.ListMessages(ctx, store.MessageFilter{ConversationID: row1.ConversationID}, store.ListOptions{Limit: 10})
+		require.NoError(t, err)
+		require.Equal(t, 3, raw.TotalCount)
+
+		// Watch shows both promoted TypeMention primaries once each (2 events, not 0 and not 3).
+		res := watchConv(t, srv, octx, row1.ConversationID, "?start=beginning&filter=all&wait=0")
+		require.Len(t, res.Events, 2)
+		assert.Equal(t, []string{msgID1, msgID2}, []string{res.Events[0].Data.ID, res.Events[1].Data.ID})
+	})
+
+	t.Run("dm_fallback_sole_copy_visible_in_watch", func(t *testing.T) {
+		srv, s, project, _, agentA, agentB, owner := setupWebChat(t)
+		ctx := context.Background()
+		octx := contextWithIdentity(ctx, owner)
+
+		// Empty key routes primary (agentA) and mention (agentB) into separate DM conversations;
+		// agentB's mention is the sole row in its DM conversation (FanoutCopy=false) and must stay visible.
+		rr := httptest.NewRecorder()
+		msgID := writeChatSendOutcome(rr)(srv.sendAgentRouted(octx, "", project.ID, owner,
+			"direct ping @watch-agent-a and @watch-agent-b", "watch-owner@test.com", []*store.Agent{agentA, agentB}, nil, nil, nil, time.Now(), "", nil, chatSendOptions{}))
+		require.NotEmpty(t, msgID, "send failed: %d %s", rr.Code, rr.Body.String())
+
+		primary, err := s.GetMessage(ctx, msgID)
+		require.NoError(t, err)
+		dmB, err := messaging.ResolveOrCreateDMConversation(ctx, s, s, srv.messageLog, "user", owner.ID(), "agent", agentB.ID)
+		require.NoError(t, err)
+		require.NotEqual(t, primary.ConversationID, dmB.ConversationID)
+
+		grantAgentProjectAccess(t, s, agentB.ID, project.ID)
+		bctx := agentContextWithScopes(agentB.ID, project.ID, []AgentTokenScope{ScopeProjectRead})
+
+		res := watchConv(t, srv, bctx, dmB.ConversationID, "?start=beginning&filter=all&wait=0")
+		require.Len(t, res.Events, 1)
+		assert.Equal(t, messages.TypeMention, res.Events[0].Data.Type)
+		assert.Contains(t, res.Events[0].Data.Msg, "direct ping")
+	})
+
+	t.Run("unpersisted_primary_mention_fails_open_in_watch", func(t *testing.T) {
+		srv, s, project, sender, _, bystander, _, _ := mentionFanoutSetup(t)
+		ctx := context.Background()
+
+		groupConv := &store.Conversation{
+			ID:          api.NewUUID(),
+			Surface:     "native",
+			Kind:        "group",
+			ExternalRef: "native:topic:watch-unpersisted-" + project.ID,
+			ProjectID:   &project.ID,
+		}
+		require.NoError(t, s.CreateConversation(ctx, groupConv))
+		addConvParticipant(t, s, groupConv.ID, "agent", sender.ID)
+		addConvParticipant(t, s, groupConv.ID, "agent", bystander.ID)
+
+		parentConvRes := &messaging.ConversationResult{
+			ConversationID: groupConv.ID,
+			Surface:        groupConv.Surface,
+			Kind:           groupConv.Kind,
+			ExternalRef:    groupConv.ExternalRef,
+		}
+
+		outcomes := srv.fanOutAgentMentions(ctx, agentMentionFanoutInput{
+			Sender:             sender,
+			SenderIdent:        GetAgentIdentityFromContext(agentCtx(ctx, sender)),
+			Msg:                "unpersisted primary @" + bystander.Slug,
+			Type:               messages.TypeInstruction,
+			ParentMessageID:    api.NewUUID(),
+			PrimaryPersisted:   false,
+			ParentConv:         parentConvRes,
+			ParentConvVerified: true,
+		})
+		require.Len(t, outcomes, 1)
+		require.Equal(t, "delivered", outcomes[0].Status)
+
+		grantAgentProjectAccess(t, s, bystander.ID, project.ID)
+		bctx := agentContextWithScopes(bystander.ID, project.ID, []AgentTokenScope{ScopeProjectRead})
+
+		res := watchConv(t, srv, bctx, groupConv.ID, "?start=beginning&filter=all&wait=0")
+		require.Len(t, res.Events, 1)
+		assert.Equal(t, messages.TypeMention, res.Events[0].Data.Type)
+		assert.Equal(t, "unpersisted primary @"+bystander.Slug, res.Events[0].Data.Msg)
+	})
 }

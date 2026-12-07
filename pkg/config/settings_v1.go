@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -39,6 +40,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/projectkeys"
+	"github.com/GoogleCloudPlatform/scion/pkg/scionfs"
 	"github.com/GoogleCloudPlatform/scion/pkg/util/fsutil"
 	"github.com/knadh/koanf/parsers/yaml"
 	"github.com/knadh/koanf/providers/confmap"
@@ -60,6 +62,13 @@ import (
 // applied over the same harness_configs.<hc> base, and profileName is not
 // used.
 func (vs *VersionedSettings) ResolveHarnessConfig(profileName, harnessConfigName string) (HarnessConfigEntry, error) {
+	// The reserved built-in "shell" execution container ignores all settings
+	// and profile overlays (harness_configs.shell.*, profiles.*.harness_overrides.shell.*,
+	// and profile volumes) so nothing can shadow or inject into it
+	// (ptone/scion#8812 §3.2, §14).
+	if harnessConfigName == ShellHarnessConfigName {
+		return HarnessConfigEntry{}, fmt.Errorf("harness-config %q is reserved and ignores settings/profile overlays", ShellHarnessConfigName)
+	}
 	if vs != nil && vs.flat != nil {
 		result := vs.HarnessConfigs[harnessConfigName]
 		d := vs.flat.Defaults
@@ -774,7 +783,7 @@ func readProjectOwnSettings(projectPath string) ([]byte, bool) {
 	if settingsPath == "" {
 		return nil, false
 	}
-	raw, err := os.ReadFile(settingsPath)
+	raw, err := readSettingsFileSafe(effectiveProjectPath, settingsPath)
 	if err != nil {
 		return nil, false
 	}
@@ -1197,7 +1206,10 @@ func (vs *VersionedSettings) TierResources(profileName, harnessConfigName string
 	}
 	if vs.flat != nil {
 		d := vs.flat.Defaults
-		resources, harnessOverrideResources = d.Resources, d.HarnessOverrides[harnessConfigName].Resources
+		resources = d.Resources
+		if harnessConfigName != ShellHarnessConfigName {
+			harnessOverrideResources = d.HarnessOverrides[harnessConfigName].Resources
+		}
 		if resources == nil && harnessOverrideResources == nil {
 			return nil, nil, ""
 		}
@@ -1210,7 +1222,10 @@ func (vs *VersionedSettings) TierResources(profileName, harnessConfigName string
 	if !ok {
 		return nil, nil, ""
 	}
-	return p.Resources, p.HarnessOverrides[harnessConfigName].Resources, "profiles." + profileName
+	if harnessConfigName != ShellHarnessConfigName {
+		harnessOverrideResources = p.HarnessOverrides[harnessConfigName].Resources
+	}
+	return p.Resources, harnessOverrideResources, "profiles." + profileName
 }
 
 // TierSecrets returns the tier's secret declarations (required-env step
@@ -1243,7 +1258,7 @@ func (vs *VersionedSettings) TierSecrets(profileName string) ([]api.RequiredSecr
 // whether it is set, and its settings path. An empty profileName means the
 // active profile.
 func (vs *VersionedSettings) TierHarnessOverride(profileName, harnessConfigName string) (V1HarnessOverride, bool, string) {
-	if vs == nil {
+	if vs == nil || harnessConfigName == ShellHarnessConfigName {
 		return V1HarnessOverride{}, false, ""
 	}
 	if vs.flat != nil {
@@ -1413,6 +1428,11 @@ type VersionedSettings struct {
 	// never reads it. Unknown names are logged once and ignored.
 	LocalExperiments []string `json:"local_experiments,omitempty" yaml:"local_experiments,omitempty" koanf:"local_experiments"`
 
+	// AgentPolicy is the operator's agent policy (V1AgentPolicy). Only the
+	// global settings file's value is ever used (LoadAgentPolicy); a value
+	// in a project's settings is ignored.
+	AgentPolicy *V1AgentPolicy `json:"agent_policy,omitempty" yaml:"agent_policy,omitempty" koanf:"agent_policy"`
+
 	// activeProfileErr is set by the hub settings overlay when it replaced
 	// Profiles, ActiveProfile is not one of them, and there is not exactly
 	// one stored profile to use instead (see resolveOverlaidActiveProfile).
@@ -1459,8 +1479,9 @@ type VersionedSettings struct {
 	DefaultThinkingLevel *int   `json:"default_thinking_level,omitempty" yaml:"default_thinking_level,omitempty" koanf:"default_thinking_level"`
 
 	// Default agent authorization
-	DefaultMaxAgentRole string `json:"default_max_agent_role,omitempty" yaml:"default_max_agent_role,omitempty" koanf:"default_max_agent_role"`
-	DefaultAgentRole    string `json:"default_agent_role,omitempty" yaml:"default_agent_role,omitempty" koanf:"default_agent_role"`
+	DefaultMaxAgentRole          string `json:"default_max_agent_role,omitempty" yaml:"default_max_agent_role,omitempty" koanf:"default_max_agent_role"`
+	DefaultAgentRole             string `json:"default_agent_role,omitempty" yaml:"default_agent_role,omitempty" koanf:"default_agent_role"`
+	DefaultInstallationAgentRole string `json:"default_installation_agent_role,omitempty" yaml:"default_installation_agent_role,omitempty" koanf:"default_installation_agent_role"`
 
 	// Default runtime broker (hub-level)
 	DefaultRuntimeBroker string `json:"default_runtime_broker,omitempty" yaml:"default_runtime_broker,omitempty" koanf:"default_runtime_broker"`
@@ -1615,6 +1636,7 @@ type V1ServerConfig struct {
 	Env      string               `json:"env,omitempty" yaml:"env,omitempty" koanf:"env"`
 	Hub      *V1ServerHubConfig   `json:"hub,omitempty" yaml:"hub,omitempty" koanf:"hub"`
 	Relay    *V1ServerRelayConfig `json:"relay,omitempty" yaml:"relay,omitempty" koanf:"relay"`
+	MCP      *V1ServerMCPConfig   `json:"mcp,omitempty" yaml:"mcp,omitempty" koanf:"mcp"`
 	Broker   *V1BrokerConfig      `json:"broker,omitempty" yaml:"broker,omitempty" koanf:"broker"`
 	Database *V1DatabaseConfig    `json:"database,omitempty" yaml:"database,omitempty" koanf:"database"`
 	Auth     *V1AuthConfig        `json:"auth,omitempty" yaml:"auth,omitempty" koanf:"auth"`
@@ -1678,8 +1700,17 @@ type V1ServerConfig struct {
 	// GitHubApp configures the Hub's GitHub App integration for agent git authentication.
 	GitHubApp *V1GitHubAppConfig `json:"github_app,omitempty" yaml:"github_app,omitempty" koanf:"github_app"`
 
+	// Jira configures the Hub's Jira Cloud site integration.
+	Jira *V1JiraConfig `json:"jira,omitempty" yaml:"jira,omitempty" koanf:"jira"`
+
+	// SCIM configures the Hub's SCIM 2.0 provisioning settings.
+	SCIM *V1SCIMConfig `json:"scim,omitempty" yaml:"scim,omitempty" koanf:"scim"`
+
 	// Scheduler configures the Hub background task scheduler.
 	Scheduler *V1SchedulerConfig `json:"scheduler,omitempty" yaml:"scheduler,omitempty" koanf:"scheduler"`
+
+	// Reincarnate configures Hub-side reincarnation settings (including move_bundle limits).
+	Reincarnate *V1ReincarnateConfig `json:"reincarnate,omitempty" yaml:"reincarnate,omitempty" koanf:"reincarnate"`
 
 	// OIDCLogin configures an external OIDC provider for web login
 	// (the Hub as Relying Party, not as IdP).
@@ -1703,6 +1734,30 @@ type V1GitHubAppConfig struct {
 	InstallationURL       string   `json:"installation_url,omitempty" yaml:"installation_url,omitempty" koanf:"installation_url"`
 	AppSlug               string   `json:"app_slug,omitempty" yaml:"app_slug,omitempty" koanf:"app_slug"`
 	CommandMentionAliases []string `json:"command_mention_aliases,omitempty" yaml:"command_mention_aliases,omitempty" koanf:"command_mention_aliases"`
+	ExtraReposPolicy      string   `json:"extra_repos_policy,omitempty" yaml:"extra_repos_policy,omitempty" koanf:"extra_repos_policy"`
+}
+
+// V1JiraConfig holds the Jira Cloud site configuration in settings.yaml format.
+// Secret material (webhook secret, service account credentials) is never stored here.
+type V1JiraConfig struct {
+	SiteURL                    string `json:"site_url,omitempty" yaml:"site_url,omitempty" koanf:"site_url"`
+	CloudID                    string `json:"cloud_id,omitempty" yaml:"cloud_id,omitempty" koanf:"cloud_id"`
+	WebhooksEnabled            bool   `json:"webhooks_enabled,omitempty" yaml:"webhooks_enabled,omitempty" koanf:"webhooks_enabled"`
+	MCPEnabled                 bool   `json:"mcp_enabled,omitempty" yaml:"mcp_enabled,omitempty" koanf:"mcp_enabled"`
+	MCPURL                     string `json:"mcp_url,omitempty" yaml:"mcp_url,omitempty" koanf:"mcp_url"`
+	APIBaseURL                 string `json:"api_base_url,omitempty" yaml:"api_base_url,omitempty" koanf:"api_base_url"`
+	AuthURL                    string `json:"auth_url,omitempty" yaml:"auth_url,omitempty" koanf:"auth_url"`
+	AllowNonAtlassianEndpoints bool   `json:"allow_non_atlassian_endpoints,omitempty" yaml:"allow_non_atlassian_endpoints,omitempty" koanf:"allow_non_atlassian_endpoints"`
+}
+
+// V1SCIMConfig holds non-secret SCIM 2.0 provisioning configuration in settings.yaml format.
+// Bearer tokens are never stored here — they live in the scim_tokens table as SHA-256 hashes.
+type V1SCIMConfig struct {
+	Enabled            bool   `json:"enabled,omitempty" yaml:"enabled,omitempty" koanf:"enabled"`
+	MaxTokens          *int   `json:"max_tokens,omitempty" yaml:"max_tokens,omitempty" koanf:"max_tokens"`
+	TokenMaxExpiryDays *int   `json:"token_max_expiry_days,omitempty" yaml:"token_max_expiry_days,omitempty" koanf:"token_max_expiry_days"`
+	RateLimitPerMinute *int   `json:"rate_limit_per_minute,omitempty" yaml:"rate_limit_per_minute,omitempty" koanf:"rate_limit_per_minute"`
+	DeleteMode         string `json:"delete_mode,omitempty" yaml:"delete_mode,omitempty" koanf:"delete_mode"`
 }
 
 // V1SchedulerConfig holds configuration for the Hub background task scheduler.
@@ -1719,6 +1774,26 @@ type V1SchedulerConfig struct {
 	// pool saturation) is active out-of-the-box. Set to 0 for unlimited
 	// (pre-fix behavior), or a higher value for larger deployments.
 	MaxConcurrency *int `json:"max_concurrency,omitempty" yaml:"max_concurrency,omitempty" koanf:"max_concurrency"`
+}
+
+// V1ReincarnateConfig holds Hub-side reincarnation settings in settings.yaml format.
+type V1ReincarnateConfig struct {
+	MoveBundle *V1MoveBundleConfig `json:"move_bundle,omitempty" yaml:"move_bundle,omitempty" koanf:"move_bundle"`
+}
+
+// V1MoveBundleConfig holds Hub-configured bounds and timeouts for cross-broker
+// bundle moves (server.reincarnate.move_bundle, design §3.7).
+type V1MoveBundleConfig struct {
+	WorkspaceMaxBytes   int64  `json:"workspace_max_bytes,omitempty" yaml:"workspace_max_bytes,omitempty" koanf:"workspace_max_bytes"`
+	WorkspaceMaxEntries int64  `json:"workspace_max_entries,omitempty" yaml:"workspace_max_entries,omitempty" koanf:"workspace_max_entries"`
+	HomeMaxBytes        int64  `json:"home_max_bytes,omitempty" yaml:"home_max_bytes,omitempty" koanf:"home_max_bytes"`
+	HomeMaxEntries      int64  `json:"home_max_entries,omitempty" yaml:"home_max_entries,omitempty" koanf:"home_max_entries"`
+	MaxDepth            int    `json:"max_depth,omitempty" yaml:"max_depth,omitempty" koanf:"max_depth"`
+	MaxPathLen          int    `json:"max_path_len,omitempty" yaml:"max_path_len,omitempty" koanf:"max_path_len"`
+	PartSize            int64  `json:"part_size,omitempty" yaml:"part_size,omitempty" koanf:"part_size"`
+	ExportTimeout       string `json:"export_timeout,omitempty" yaml:"export_timeout,omitempty" koanf:"export_timeout"`
+	ImportTimeout       string `json:"import_timeout,omitempty" yaml:"import_timeout,omitempty" koanf:"import_timeout"`
+	PartStallTimeout    string `json:"part_stall_timeout,omitempty" yaml:"part_stall_timeout,omitempty" koanf:"part_stall_timeout"`
 }
 
 // V1OIDCLoginConfig holds configuration for an external OIDC login provider
@@ -1853,6 +1928,13 @@ type V1PluginEntry struct {
 	// "google_id_token". For Cloud Run, this is the service URL. For
 	// Kubernetes, this is the bridge's expected audience claim.
 	AuthAudience string `json:"auth_audience,omitempty" yaml:"auth_audience,omitempty" koanf:"auth_audience"`
+
+	// Surface is the optional conversation surface this broker plugin binds to
+	// (e.g. "slack", "discord", "telegram", "gchat", "teams", "native").
+	// When set, channel→surface resolution uses this value for this plugin
+	// instance before falling back to name-based mapping, allowing custom-named
+	// instances (such as "slack-eu") to bind to their surface.
+	Surface string `json:"surface,omitempty" yaml:"surface,omitempty" koanf:"surface"`
 }
 
 // V1TestIdentitiesConfig is server.hub.test_identities in the versioned
@@ -1918,6 +2000,10 @@ type V1ServerHubConfig struct {
 	// public_url stays the public URL of record. File/env only: the
 	// server-config API refuses it in every mode (HubInternalURLKey).
 	InternalURL string `json:"internal_url,omitempty" yaml:"internal_url,omitempty" koanf:"internal_url"`
+	// PublicIngress configures server.hub.public_ingress (ptone/scion#11037).
+	// Operator-only (file/env): the server-config API refuses writes in every
+	// mode and blanks it on GET (HubPublicIngressKey).
+	PublicIngress *V1ServerHubPublicIngressConfig `json:"public_ingress,omitempty" yaml:"public_ingress,omitempty" koanf:"public_ingress"`
 	// MonitoringDashboardURL is an optional absolute http(s) URL of an
 	// external monitoring dashboard; the Health page links to it when set.
 	// See ValidateMonitoringDashboardURL.
@@ -1930,6 +2016,15 @@ type V1ServerHubConfig struct {
 	// HubServerConfig.AllowedImportSources). It is settings-file only (no env):
 	// the server-config API refuses it in every mode (AllowedImportSourcesKey).
 	AllowedImportSources []string `json:"allowed_import_sources,omitempty" yaml:"allowed_import_sources,omitempty" koanf:"allowed_import_sources"`
+	// ImportFetchMaxConcurrent is server.hub.import_fetch_max_concurrent (see
+	// HubServerConfig.ImportFetchMaxConcurrent). Zero or unset uses the hub
+	// default.
+	ImportFetchMaxConcurrent *int `json:"import_fetch_max_concurrent,omitempty" yaml:"import_fetch_max_concurrent,omitempty" koanf:"import_fetch_max_concurrent"`
+	// Experiments seeds initial hub-wide experiment overrides into the Hub
+	// database at startup (server.hub.experiments). Applied only when no
+	// admin-managed overrides exist in the database; persisted admin overrides
+	// always win. Env override: SCION_SEED_SERVER_HUB_EXPERIMENTS.
+	Experiments map[string]bool `json:"experiments,omitempty" yaml:"experiments,omitempty" koanf:"experiments"`
 
 	// SoftDeleteRetention is how long soft-deleted agents are retained (e.g., "72h").
 	SoftDeleteRetention string `json:"soft_delete_retention,omitempty" yaml:"soft_delete_retention,omitempty" koanf:"soft_delete_retention"`
@@ -1940,6 +2035,8 @@ type V1ServerHubConfig struct {
 	AuditRetentionDays *int `json:"audit_retention_days,omitempty" yaml:"audit_retention_days,omitempty" koanf:"audit_retention_days"`
 	// Chat holds web chat server limits (server.hub.chat).
 	Chat *V1ServerHubChatConfig `json:"chat,omitempty" yaml:"chat,omitempty" koanf:"chat"`
+	// Uploads holds web upload limits (server.hub.uploads).
+	Uploads *V1ServerHubUploadsConfig `json:"uploads,omitempty" yaml:"uploads,omitempty" koanf:"uploads"`
 	// GCPIAMCheckMode controls whether IAM actAs permission is checked when
 	// binding a GCP service account to an agent.
 	// "off" (default) or "enforce".
@@ -1955,10 +2052,17 @@ type V1ServerHubConfig struct {
 	AutoSuspendIdle *bool `json:"auto_suspend_idle,omitempty" yaml:"auto_suspend_idle,omitempty" koanf:"auto_suspend_idle"`
 	// IdleSuspendAfter is how long an agent must hold a suspend-eligible activity before idle auto-suspend applies (default "15m", minimum "5m").
 	IdleSuspendAfter string `json:"idle_suspend_after,omitempty" yaml:"idle_suspend_after,omitempty" koanf:"idle_suspend_after"`
+	// BackgroundLivenessCapLocal caps how long a low-CPU background process keeps a local-runtime agent from auto-suspending (default "2h", "0s" disables).
+	BackgroundLivenessCapLocal string `json:"background_liveness_cap_local,omitempty" yaml:"background_liveness_cap_local,omitempty" koanf:"background_liveness_cap_local"`
+	// BackgroundLivenessCapReserved caps how long a low-CPU background process keeps a reserving-runtime agent (kubernetes, cloudrun, substrate) from auto-suspending (default "30m", "0s" disables).
+	BackgroundLivenessCapReserved string `json:"background_liveness_cap_reserved,omitempty" yaml:"background_liveness_cap_reserved,omitempty" koanf:"background_liveness_cap_reserved"`
 	// MissingAgentGrace is how long a running agent must be absent from its
 	// runtime broker's complete heartbeat inventory before the Hub marks it
 	// as having no container (e.g., "3m"; minimum "1m").
 	MissingAgentGrace string `json:"missing_agent_grace,omitempty" yaml:"missing_agent_grace,omitempty" koanf:"missing_agent_grace"`
+	// MessageReadyHold bounds how long a message held awaiting agent harness
+	// readiness (hold_kind=ready) waits before expiring to failed (default "5m").
+	MessageReadyHold string `json:"message_ready_hold,omitempty" yaml:"message_ready_hold,omitempty" koanf:"message_ready_hold"`
 	// StartClaimLeaseTTL is the lease of a start claim; the holder renews it
 	// every third of this (e.g., "90s"; 30s to 5m).
 	StartClaimLeaseTTL string `json:"start_claim_lease_ttl,omitempty" yaml:"start_claim_lease_ttl,omitempty" koanf:"start_claim_lease_ttl"`
@@ -2013,10 +2117,19 @@ type V1ServerHubConfig struct {
 	// Schedules holds the limits on recurring schedules
 	// (server.hub.schedules). Read at startup.
 	Schedules *V1ServerHubSchedulesConfig `json:"schedules,omitempty" yaml:"schedules,omitempty" koanf:"schedules"`
+	// ProjectBundles holds Hub-configurable size, count, and timeout limits
+	// for project template bundle export and import (server.hub.project_bundles).
+	// Read at startup.
+	ProjectBundles *V1ServerHubProjectBundlesConfig `json:"project_bundles,omitempty" yaml:"project_bundles,omitempty" koanf:"project_bundles"`
 	// DefaultMessageMode is the message mode of a new agent when neither the
 	// create request, its template nor its parent agent sets one ("" =
 	// "project"; one of none, lineage, branch, project). Read at startup.
 	DefaultMessageMode string `json:"default_message_mode,omitempty" yaml:"default_message_mode,omitempty" koanf:"default_message_mode"`
+	// InitFirewall configures the hub-wide operator-authoritative egress
+	// firewall policy sent on every broker dispatch and unioned with the
+	// broker's own policy when an agent opts into SCION_INIT_FIREWALL. Read
+	// at startup.
+	InitFirewall *V1InitFirewallConfig `json:"init_firewall,omitempty" yaml:"init_firewall,omitempty" koanf:"init_firewall"`
 }
 
 // V1ServerHubSchedulesConfig holds the limits on recurring schedules
@@ -2030,12 +2143,42 @@ type V1ServerHubSchedulesConfig struct {
 	MaxActivePerProject *int `json:"max_active_per_project,omitempty" yaml:"max_active_per_project,omitempty" koanf:"max_active_per_project"`
 }
 
+// V1ServerHubProjectBundlesConfig holds Hub-configurable limits for project
+// template bundle export and import (server.hub.project_bundles).
+type V1ServerHubProjectBundlesConfig struct {
+	MaxCompressedBytes        int64  `json:"max_compressed_bytes,omitempty" yaml:"max_compressed_bytes,omitempty" koanf:"max_compressed_bytes"`
+	MaxUnpackedBytes          int64  `json:"max_unpacked_bytes,omitempty" yaml:"max_unpacked_bytes,omitempty" koanf:"max_unpacked_bytes"`
+	MaxFiles                  int    `json:"max_files,omitempty" yaml:"max_files,omitempty" koanf:"max_files"`
+	MaxPathBytes              int    `json:"max_path_bytes,omitempty" yaml:"max_path_bytes,omitempty" koanf:"max_path_bytes"`
+	MaxManifestBytes          int64  `json:"max_manifest_bytes,omitempty" yaml:"max_manifest_bytes,omitempty" koanf:"max_manifest_bytes"`
+	MaxYAMLNodes              int    `json:"max_yaml_nodes,omitempty" yaml:"max_yaml_nodes,omitempty" koanf:"max_yaml_nodes"`
+	MaxYAMLDepth              int    `json:"max_yaml_depth,omitempty" yaml:"max_yaml_depth,omitempty" koanf:"max_yaml_depth"`
+	MaxTemplateFileBytes      int64  `json:"max_template_file_bytes,omitempty" yaml:"max_template_file_bytes,omitempty" koanf:"max_template_file_bytes"`
+	MaxHarnessConfigFileBytes int64  `json:"max_harness_config_file_bytes,omitempty" yaml:"max_harness_config_file_bytes,omitempty" koanf:"max_harness_config_file_bytes"`
+	MaxSkillFileBytes         int64  `json:"max_skill_file_bytes,omitempty" yaml:"max_skill_file_bytes,omitempty" koanf:"max_skill_file_bytes"`
+	MaxHookFileBytes          int64  `json:"max_hook_file_bytes,omitempty" yaml:"max_hook_file_bytes,omitempty" koanf:"max_hook_file_bytes"`
+	MaxReadmeBytes            int64  `json:"max_readme_bytes,omitempty" yaml:"max_readme_bytes,omitempty" koanf:"max_readme_bytes"`
+	MaxTemplates              int    `json:"max_templates,omitempty" yaml:"max_templates,omitempty" koanf:"max_templates"`
+	MaxHarnessConfigs         int    `json:"max_harness_configs,omitempty" yaml:"max_harness_configs,omitempty" koanf:"max_harness_configs"`
+	MaxSkills                 int    `json:"max_skills,omitempty" yaml:"max_skills,omitempty" koanf:"max_skills"`
+	MaxEnvVars                int    `json:"max_env_vars,omitempty" yaml:"max_env_vars,omitempty" koanf:"max_env_vars"`
+	ImportTimeout             string `json:"import_timeout,omitempty" yaml:"import_timeout,omitempty" koanf:"import_timeout"`
+}
+
 // V1ServerHubSystemOneConfig holds Hub-wide System One rule evaluation
-// settings (server.hub.system_one).
+// settings (server.hub.system_one). Concurrency and rate limits apply per Hub
+// replica.
 type V1ServerHubSystemOneConfig struct {
 	// MaxEvalTime bounds wall-clock evaluation of System One rules on a
 	// single message (e.g. "3s"; default "3s", hard max "30s").
 	MaxEvalTime string `json:"max_eval_time,omitempty" yaml:"max_eval_time,omitempty" koanf:"max_eval_time"`
+	// MaxInFlightPerProject caps concurrent in-flight System One evaluations
+	// per project per Hub replica (default 4; 0 = unlimited).
+	MaxInFlightPerProject *int `json:"max_in_flight_per_project,omitempty" yaml:"max_in_flight_per_project,omitempty" koanf:"max_in_flight_per_project"`
+	// AdmissionWait bounds how long an evaluation waits for per-project and
+	// per-instance admission permits before returning capacity (e.g. "100ms";
+	// default "100ms", hard max "30s").
+	AdmissionWait string `json:"admission_wait,omitempty" yaml:"admission_wait,omitempty" koanf:"admission_wait"`
 	// SecretNames maps System One adapter IDs to extra permitted named-secret
 	// keys (server.hub.system_one.secret_names). Startup/operator-only: never
 	// writable or echoed through the server-config API.
@@ -2065,6 +2208,9 @@ type V1ServerHubSSEConfig struct {
 	// HeartbeatInterval is the interval between events stream heartbeats
 	// (e.g. "30s"; default "30s", 5s-1m).
 	HeartbeatInterval string `json:"heartbeat_interval,omitempty" yaml:"heartbeat_interval,omitempty" koanf:"heartbeat_interval"`
+	// MaxStreamsPerUser is the maximum concurrent events streams one user
+	// may hold on a single hub instance (default 8, 1-1000).
+	MaxStreamsPerUser int `json:"max_streams_per_user,omitempty" yaml:"max_streams_per_user,omitempty" koanf:"max_streams_per_user"`
 }
 
 // V1ServerHubPortProxyConfig holds the agent port proxy settings of the
@@ -2252,6 +2398,20 @@ type V1ServerRelayConfig struct {
 	Singleton bool `json:"singleton,omitempty" yaml:"singleton,omitempty" koanf:"singleton"`
 }
 
+// V1ServerMCPConfig holds the MCP server listener settings in settings.yaml
+// format (server.mcp; ptone/scion#8137).
+type V1ServerMCPConfig struct {
+	Enabled                bool     `json:"enabled,omitempty" yaml:"enabled,omitempty" koanf:"enabled"`
+	Host                   string   `json:"host,omitempty" yaml:"host,omitempty" koanf:"host"`
+	Port                   int      `json:"port,omitempty" yaml:"port,omitempty" koanf:"port"`
+	Path                   string   `json:"path,omitempty" yaml:"path,omitempty" koanf:"path"`
+	PublicURL              string   `json:"public_url,omitempty" yaml:"public_url,omitempty" koanf:"public_url"`
+	HubEndpoint            string   `json:"hub_endpoint,omitempty" yaml:"hub_endpoint,omitempty" koanf:"hub_endpoint"`
+	AllowedOrigins         []string `json:"allowed_origins,omitempty" yaml:"allowed_origins,omitempty" koanf:"allowed_origins"`
+	MaxStreamsPerPrincipal int      `json:"max_streams_per_principal,omitempty" yaml:"max_streams_per_principal,omitempty" koanf:"max_streams_per_principal"`
+	StreamWait             string   `json:"stream_wait,omitempty" yaml:"stream_wait,omitempty" koanf:"stream_wait"`
+}
+
 // V1ServerHubConduitStreamAuthzMax holds
 // server.hub.conduit.stream_authz_max.
 type V1ServerHubConduitStreamAuthzMax struct {
@@ -2289,6 +2449,13 @@ type V1BrokerConfig struct {
 	// InitFirewall configures the operator-authoritative egress firewall
 	// policy applied when an agent opts into SCION_INIT_FIREWALL.
 	InitFirewall *V1InitFirewallConfig `json:"init_firewall,omitempty" yaml:"init_firewall,omitempty" koanf:"init_firewall"`
+	// ConduitDeliverRuntimes lists the runtime names whose agents may deliver
+	// messages over Conduit when the hub enables hub.conduit_deliver. When
+	// unset (nil), defaults to [cloudrun, kubernetes, docker]; an explicit
+	// empty list (&[]string{}) disables Conduit delivery on all runtimes.
+	// Brokers connected to several hubs always use exec regardless of this
+	// setting.
+	ConduitDeliverRuntimes *[]string `json:"conduit_deliver_runtimes,omitempty" yaml:"conduit_deliver_runtimes,omitempty" koanf:"conduit_deliver_runtimes"`
 	// Instances declares the flat (single-target) Runtime Broker instances
 	// this process hosts (.design/flat-runtime-brokers-contract.md section 2).
 	// Empty or absent means legacy hosting. Each key must be unique; there is
@@ -2300,8 +2467,8 @@ type V1BrokerConfig struct {
 	Instances []V1RuntimeBrokerInstanceConfig `json:"instances,omitempty" yaml:"instances,omitempty" koanf:"instances"`
 }
 
-// V1InitFirewallConfig holds the operator-authoritative egress firewall
-// policy (server.broker.init_firewall).
+// V1InitFirewallConfig holds an operator-authoritative egress firewall
+// policy (server.broker.init_firewall and server.hub.init_firewall).
 type V1InitFirewallConfig struct {
 	AllowDomains []string `json:"allow_domains,omitempty" yaml:"allow_domains,omitempty" koanf:"allow_domains"`
 	AllowSSH     bool     `json:"allow_ssh,omitempty" yaml:"allow_ssh,omitempty" koanf:"allow_ssh"`
@@ -2445,12 +2612,15 @@ func (t *V1RuntimeTargetConfig) KubernetesRuntimeConfig() V1RuntimeConfig {
 
 // V1DatabaseConfig holds database settings.
 type V1DatabaseConfig struct {
-	Driver          string `json:"driver,omitempty" yaml:"driver,omitempty" koanf:"driver"`
-	URL             string `json:"url,omitempty" yaml:"url,omitempty" koanf:"url"`
-	MaxOpenConns    int    `json:"max_open_conns,omitempty" yaml:"max_open_conns,omitempty" koanf:"max_open_conns"`
-	MaxIdleConns    int    `json:"max_idle_conns,omitempty" yaml:"max_idle_conns,omitempty" koanf:"max_idle_conns"`
-	ConnMaxLifetime string `json:"conn_max_lifetime,omitempty" yaml:"conn_max_lifetime,omitempty" koanf:"conn_max_lifetime"`
-	ConnMaxIdleTime string `json:"conn_max_idle_time,omitempty" yaml:"conn_max_idle_time,omitempty" koanf:"conn_max_idle_time"`
+	Driver             string `json:"driver,omitempty" yaml:"driver,omitempty" koanf:"driver"`
+	URL                string `json:"url,omitempty" yaml:"url,omitempty" koanf:"url"`
+	MaxOpenConns       int    `json:"max_open_conns,omitempty" yaml:"max_open_conns,omitempty" koanf:"max_open_conns"`
+	MaxIdleConns       int    `json:"max_idle_conns,omitempty" yaml:"max_idle_conns,omitempty" koanf:"max_idle_conns"`
+	EventPoolMaxConns  int    `json:"event_pool_max_conns,omitempty" yaml:"event_pool_max_conns,omitempty" koanf:"event_pool_max_conns"`
+	CommandBusMaxConns int    `json:"command_bus_max_conns,omitempty" yaml:"command_bus_max_conns,omitempty" koanf:"command_bus_max_conns"`
+	PluginMaxOpenConns int    `json:"plugin_max_open_conns,omitempty" yaml:"plugin_max_open_conns,omitempty" koanf:"plugin_max_open_conns"`
+	ConnMaxLifetime    string `json:"conn_max_lifetime,omitempty" yaml:"conn_max_lifetime,omitempty" koanf:"conn_max_lifetime"`
+	ConnMaxIdleTime    string `json:"conn_max_idle_time,omitempty" yaml:"conn_max_idle_time,omitempty" koanf:"conn_max_idle_time"`
 	// AllowShadowedSchema lets the hub start (and the maintenance commands
 	// that migrate its database run) on PostgreSQL when the migration would
 	// create a new table set that hides existing hub tables
@@ -3041,6 +3211,12 @@ type V1SecretsConfig struct {
 	GCPReplicationLocations []string `json:"gcp_replication_locations,omitempty" yaml:"gcp_replication_locations,omitempty" koanf:"gcp_replication_locations"`
 }
 
+// V1ServerHubPublicIngressConfig represents server.hub.public_ingress in v1 settings.
+type V1ServerHubPublicIngressConfig struct {
+	URL                string   `json:"url,omitempty" yaml:"url,omitempty" koanf:"url"`
+	DisabledCategories []string `json:"disabled_categories,omitempty" yaml:"disabled_categories,omitempty" koanf:"disabled_categories"`
+}
+
 // V1ServerHubChatConfig holds web chat server limits (server.hub.chat).
 type V1ServerHubChatConfig struct {
 	// Search bounds web chat search (server.hub.chat.search).
@@ -3056,6 +3232,29 @@ type V1ServerHubChatSearchConfig struct {
 	// means the default, 2. On Postgres the hub clamps it to a quarter of the
 	// main pool (at least 1).
 	MaxConcurrent *int `json:"max_concurrent,omitempty" yaml:"max_concurrent,omitempty" koanf:"max_concurrent"`
+}
+
+// V1ServerHubUploadsConfig holds web upload limits and resumable chunked-upload
+// settings (server.hub.uploads). Zero or unset means the compiled default.
+type V1ServerHubUploadsConfig struct {
+	// MaxAttachmentSize is the per-file limit of a chat attachment stored by
+	// the hub's attachment store (default 10 MiB).
+	MaxAttachmentSize int64 `json:"max_attachment_size,omitempty" yaml:"max_attachment_size,omitempty" koanf:"max_attachment_size"`
+	// MaxWorkspaceFileSize is the per-file limit of a project workspace or
+	// shared directory upload (default 50 MiB).
+	MaxWorkspaceFileSize int64 `json:"max_workspace_file_size,omitempty" yaml:"max_workspace_file_size,omitempty" koanf:"max_workspace_file_size"`
+	// ChunkBytes is the maximum size of a single resumable upload chunk (1–16 MiB, default 8 MiB).
+	ChunkBytes *int64 `json:"chunk_bytes,omitempty" yaml:"chunk_bytes,omitempty" koanf:"chunk_bytes"`
+	// SessionIdleTTL is the idle expiration duration for upload sessions (5m–24h, default 1h).
+	SessionIdleTTL string `json:"session_idle_ttl,omitempty" yaml:"session_idle_ttl,omitempty" koanf:"session_idle_ttl"`
+	// SessionMaxLifetime is the hard lifetime cap for upload sessions (>= session_idle_ttl, <= 7d, default 24h).
+	SessionMaxLifetime string `json:"session_max_lifetime,omitempty" yaml:"session_max_lifetime,omitempty" koanf:"session_max_lifetime"`
+	// MaxSessionsPerUser caps concurrent active upload sessions per user (1–64, default 4).
+	MaxSessionsPerUser *int `json:"max_sessions_per_user,omitempty" yaml:"max_sessions_per_user,omitempty" koanf:"max_sessions_per_user"`
+	// MaxPendingBytesPerUser caps total declared bytes across a user's active sessions (default 2 GiB).
+	MaxPendingBytesPerUser *int64 `json:"max_pending_bytes_per_user,omitempty" yaml:"max_pending_bytes_per_user,omitempty" koanf:"max_pending_bytes_per_user"`
+	// MaxPendingBytesHub caps total declared bytes across all sessions holding staging on the hub (default 16 GiB).
+	MaxPendingBytesHub *int64 `json:"max_pending_bytes_hub,omitempty" yaml:"max_pending_bytes_hub,omitempty" koanf:"max_pending_bytes_hub"`
 }
 
 // V1CORSConfig holds CORS settings for server endpoints.
@@ -3104,12 +3303,28 @@ type V1CLIConfig struct {
 // Configurable at global or project scope in settings.yaml, and overridable per-template/agent
 // in scion-agent.yaml. See design doc section 10.2 for the full reference.
 type V1TelemetryConfig struct {
-	Enabled  *bool                    `json:"enabled,omitempty" yaml:"enabled,omitempty" koanf:"enabled"`
-	Cloud    *V1TelemetryCloudConfig  `json:"cloud,omitempty" yaml:"cloud,omitempty" koanf:"cloud"`
-	Hub      *V1TelemetryHubConfig    `json:"hub,omitempty" yaml:"hub,omitempty" koanf:"hub"`
-	Local    *V1TelemetryLocalConfig  `json:"local,omitempty" yaml:"local,omitempty" koanf:"local"`
-	Filter   *V1TelemetryFilterConfig `json:"filter,omitempty" yaml:"filter,omitempty" koanf:"filter"`
-	Resource map[string]string        `json:"resource,omitempty" yaml:"resource,omitempty" koanf:"resource"`
+	Enabled   *bool                       `json:"enabled,omitempty" yaml:"enabled,omitempty" koanf:"enabled"`
+	Cloud     *V1TelemetryCloudConfig     `json:"cloud,omitempty" yaml:"cloud,omitempty" koanf:"cloud"`
+	Hub       *V1TelemetryHubConfig       `json:"hub,omitempty" yaml:"hub,omitempty" koanf:"hub"`
+	Local     *V1TelemetryLocalConfig     `json:"local,omitempty" yaml:"local,omitempty" koanf:"local"`
+	Filter    *V1TelemetryFilterConfig    `json:"filter,omitempty" yaml:"filter,omitempty" koanf:"filter"`
+	Retention *V1TelemetryRetentionConfig `json:"retention,omitempty" yaml:"retention,omitempty" koanf:"retention"`
+	Resource  map[string]string           `json:"resource,omitempty" yaml:"resource,omitempty" koanf:"resource"`
+}
+
+// V1TelemetryRetentionConfig holds Hub DB usage-ledger retention settings
+// (Tokenomics design §4.2). Pointer *int fields distinguish unset (use default)
+// from explicit 0 (opt-in unlimited retention). Hub-only.
+type V1TelemetryRetentionConfig struct {
+	UsageEventsDays   *int   `json:"usage_events_days,omitempty" yaml:"usage_events_days,omitempty" koanf:"usage_events_days"`
+	HourlyRollupsDays *int   `json:"hourly_rollups_days,omitempty" yaml:"hourly_rollups_days,omitempty" koanf:"hourly_rollups_days"`
+	DailyRollupsDays  *int   `json:"daily_rollups_days,omitempty" yaml:"daily_rollups_days,omitempty" koanf:"daily_rollups_days"`
+	ScopeCountersDays *int   `json:"scope_counters_days,omitempty" yaml:"scope_counters_days,omitempty" koanf:"scope_counters_days"`
+	GroupRollupsDays  *int   `json:"group_rollups_days,omitempty" yaml:"group_rollups_days,omitempty" koanf:"group_rollups_days"`
+	BudgetStateDays   *int   `json:"budget_state_days,omitempty" yaml:"budget_state_days,omitempty" koanf:"budget_state_days"`
+	MeterHealthDays   *int   `json:"meter_health_days,omitempty" yaml:"meter_health_days,omitempty" koanf:"meter_health_days"`
+	SweepInterval     string `json:"sweep_interval,omitempty" yaml:"sweep_interval,omitempty" koanf:"sweep_interval"`
+	BatchSize         *int   `json:"batch_size,omitempty" yaml:"batch_size,omitempty" koanf:"batch_size"`
 }
 
 // V1TelemetryCloudConfig holds cloud OTLP forwarding settings.
@@ -3242,37 +3457,46 @@ type V1SubstrateConfig struct {
 	// APIEndpoint is the ateapi Control gRPC endpoint, e.g.
 	// "api.ate-system.svc:443".
 	APIEndpoint string `json:"api_endpoint,omitempty" yaml:"api_endpoint,omitempty" koanf:"api_endpoint"`
-	// RouterEndpoint is the atenet-router inbound endpoint the broker uses
-	// to reach an actor's control server, e.g.
-	// "http://atenet-router.ate-system.svc:80". Used as a base URL (scheme
-	// required), not a bare host:port. This hop is plain HTTP: CAFile and
-	// ClusterTrustBundle below apply only to the ateapi Control gRPC dial
-	// (APIEndpoint), not to this one, and there is no separate TLS setting
-	// for it (see substrate-runtime.md §10).
+	// RouterEndpoint is the atenet-router HTTPS endpoint the broker uses to
+	// reach an actor's port 80 (the control server), e.g.
+	// "https://atenet-router.ate-system.svc" (Service port 443). Used as a
+	// base URL (scheme required), not a bare host:port. Substrate v1's
+	// router serves only mTLS: see RouterCAFile, RouterClientCertFile and
+	// RouterServerName. Other actor ports go through RouterConnectEndpoint.
 	RouterEndpoint string `json:"router_endpoint,omitempty" yaml:"router_endpoint,omitempty" koanf:"router_endpoint"`
 	// TokenAudience is the audience requested for the in-cluster
 	// ServiceAccount TokenRequest used to authenticate to the ateapi
 	// Control API. Defaults to "api.ate-system.svc" when empty.
 	TokenAudience string `json:"token_audience,omitempty" yaml:"token_audience,omitempty" koanf:"token_audience"`
 	// CAFile is a path to a PEM CA bundle used to verify the ateapi Control
-	// gRPC server certificate.
+	// gRPC server certificate (re-read when its content changes), and
+	// atenet-router when RouterCAFile is unset. When both this and
+	// ClusterTrustBundle are empty, the dialer pools live
+	// servicedns.podcert.ate.dev/identity ClusterTrustBundles.
 	CAFile string `json:"ca_file,omitempty" yaml:"ca_file,omitempty" koanf:"ca_file"`
 	// ClusterTrustBundle names a Kubernetes ClusterTrustBundle object
-	// holding the CA used to verify the ateapi Control gRPC server
-	// certificate. When both this and CAFile are set, the dialer prefers
-	// ClusterTrustBundle.
+	// (certificates.k8s.io/v1, falling back to v1beta1, refreshed
+	// periodically) holding the CA used to verify ateapi (and atenet-router
+	// when RouterCAFile is unset). When both this and CAFile are set, the
+	// dialer prefers ClusterTrustBundle.
 	ClusterTrustBundle string `json:"cluster_trust_bundle,omitempty" yaml:"cluster_trust_bundle,omitempty" koanf:"cluster_trust_bundle"`
-	// SandboxClass selects the actor sandbox isolation technology
-	// ("gvisor" or "microvm"). Defaults to "gvisor" when empty.
+	// SandboxClass is deprecated and rejected by validation: Substrate v1
+	// takes the sandbox class from the WorkerPool's spec.sandboxClasses,
+	// selected through WorkerSelector. Kept so an old settings file fails
+	// with a message naming the replacement instead of a schema error.
 	SandboxClass string `json:"sandbox_class,omitempty" yaml:"sandbox_class,omitempty" koanf:"sandbox_class"`
-	// SandboxConfigName names the Substrate SandboxConfig CRD instance used
-	// by actor templates.
+	// SandboxConfigName is deprecated and rejected by validation: Substrate
+	// v1 takes the SandboxConfig from the WorkerPool's
+	// spec.sandboxClasses[].configRef, selected through WorkerSelector.
 	SandboxConfigName string `json:"sandbox_config_name,omitempty" yaml:"sandbox_config_name,omitempty" koanf:"sandbox_config_name"`
 	// WorkerSelector is copied into the ActorTemplate's workerSelector, to
 	// pin actors to a labeled WorkerPool.
 	WorkerSelector map[string]string `json:"worker_selector,omitempty" yaml:"worker_selector,omitempty" koanf:"worker_selector"`
-	// SnapshotStorage is the configured bucket/prefix used for the
-	// ActorTemplate's snapshotsConfig storage, e.g. "gs://bucket/prefix/".
+	// SnapshotStorage is the bucket/prefix sent as the ActorTemplate's
+	// snapshot_config.storage_location, e.g. "gs://bucket/prefix/".
+	// Substrate v1 accepts it only with its PerTemplateSnapshotLocation
+	// preview gate on; leave it empty to use the ate-api server's
+	// --snapshot-location.
 	SnapshotStorage string `json:"snapshot_storage,omitempty" yaml:"snapshot_storage,omitempty" koanf:"snapshot_storage"`
 	// EgressAllow lists additional hostnames allowed through the per-actor
 	// EgressPolicy, beyond the hub/git/model/telemetry hosts the runtime
@@ -3308,8 +3532,8 @@ type V1SubstrateConfig struct {
 	EgressAllow []string `json:"egress_allow,omitempty" yaml:"egress_allow,omitempty" koanf:"egress_allow"`
 	// EgressTrustBundle names a Substrate trust bundle to project into every
 	// actor as a system-info volume, so the actor can validate the egress
-	// gateway's own TLS certificate (docs/egress-trust-bundle.md, vendored
-	// Substrate d277088b).
+	// gateway's own TLS certificate (docs/guides/egress-trust-bundle.md in
+	// agent-substrate/substrate).
 	//
 	// Required iff the cluster runs the sdsmint egress gateway
 	// (`hack/install-ate.sh --deploy-atenet --experimental-use-sdsmint`) and
@@ -3324,16 +3548,38 @@ type V1SubstrateConfig struct {
 	// Empty (the default) is off, and off is byte-identical to today: no
 	// system-info volume, no mount, no env. Validated by
 	// pkg/runtime/substrate.Validate: when non-empty it must be exactly
-	// "egress-mitm.ate.dev", the only trust bundle name Substrate d277088b
-	// supports. Kept as a string validated against a one-name allowlist,
-	// not a bool, deliberately: it mirrors Substrate's own
-	// trustBundle.name, and a future additional name needs only an
-	// allowlist entry here, not a schema change.
+	// "egress-mitm.ate.dev", the only egress-MITM trust bundle name
+	// scion/Substrate supports. Kept as a string validated against a one-name
+	// allowlist, not a bool, deliberately: it mirrors Substrate's own
+	// trustBundle.names, and a future additional name needs only an allowlist
+	// entry here, not a schema change.
 	EgressTrustBundle string `json:"egress_trust_bundle,omitempty" yaml:"egress_trust_bundle,omitempty" koanf:"egress_trust_bundle"`
 	// TemplateReadyTimeout bounds how long Run waits for a newly created
 	// ActorTemplate to become ready (a Go duration string, e.g. "10m").
 	// Defaults to 10 minutes when empty.
 	TemplateReadyTimeout string `json:"template_ready_timeout,omitempty" yaml:"template_ready_timeout,omitempty" koanf:"template_ready_timeout"`
+	// RouterCAFile is a PEM CA bundle verifying the atenet-router serving
+	// certificate. Empty uses the ateapi trust source (cluster_trust_bundle,
+	// ca_file, or the servicedns ClusterTrustBundles).
+	RouterCAFile string `json:"router_ca_file,omitempty" yaml:"router_ca_file,omitempty" koanf:"router_ca_file"`
+	// RouterClientCertFile is the PEM credential bundle (certificate chain
+	// and private key) presented to atenet-router for mTLS. Re-read on every
+	// handshake. Defaults to
+	// "/run/podidentity.podcert.ate.dev/credential-bundle.pem".
+	RouterClientCertFile string `json:"router_client_cert_file,omitempty" yaml:"router_client_cert_file,omitempty" koanf:"router_client_cert_file"`
+	// RouterServerName is the TLS server name verified on atenet-router.
+	// Defaults to router_endpoint's host.
+	RouterServerName string `json:"router_server_name,omitempty" yaml:"router_server_name,omitempty" koanf:"router_server_name"`
+	// RouterConnectEndpoint is the atenet-router CONNECT-over-TLS
+	// "host:port" used for actor ports other than 80. Defaults to
+	// router_endpoint's host on port 8444.
+	RouterConnectEndpoint string `json:"router_connect_endpoint,omitempty" yaml:"router_connect_endpoint,omitempty" koanf:"router_connect_endpoint"`
+	// APIClientCertFile is an optional PEM credential bundle presented to
+	// ateapi for mTLS. When ateapi accepts the client certificate, it
+	// authenticates the broker by its SPIFFE pod identity instead of the
+	// bearer token; TokenRequest RBAC remains required because substrate.Dial
+	// still attaches per-RPC ServiceAccount token credentials alongside mTLS.
+	APIClientCertFile string `json:"api_client_cert_file,omitempty" yaml:"api_client_cert_file,omitempty" koanf:"api_client_cert_file"`
 }
 
 // V1RuntimeConfig extends RuntimeConfig with a Type field.
@@ -3539,6 +3785,18 @@ type HarnessConfigEntry struct {
 	// bundle has none. It is not part of config.yaml. Read the effective value
 	// with AgentPluginsCapability.
 	AgentPluginsSidecar *api.CapabilityField `json:"-" yaml:"-" koanf:"-"`
+
+	// UsageSidecar is the usage metering capability read from the bundle's
+	// usage.yaml (UsageSidecarFile), nil when the bundle has none or the file
+	// could not be parsed. It is not part of config.yaml.
+	UsageSidecar *api.HarnessUsageCapabilities `json:"-" yaml:"-" koanf:"-"`
+
+	// ModelAliasThinkingLevels maps canonical size aliases (small, medium,
+	// large, extra-large) to canonical 0-100 thinking levels, read from the
+	// bundle's model-alias-thinking-levels.yaml sidecar
+	// (ModelAliasThinkingLevelsSidecarFile). Nil when the bundle has none or
+	// the file could not be parsed. It is not part of config.yaml.
+	ModelAliasThinkingLevels map[string]int `json:"-" yaml:"-" koanf:"-"`
 }
 
 // HarnessThinkingConfig maps the canonical 0-100 thinking level
@@ -3637,6 +3895,9 @@ type HarnessReadyConfig struct {
 	// Timeout is the deadline from launch for the hook strategy, 10s to
 	// 10m, default 90s. It is rejected for the delay strategy.
 	Timeout string `json:"timeout,omitempty" yaml:"timeout,omitempty" koanf:"timeout"`
+	// PanePattern is an optional Go RE2 regex that `tmux capture-pane` must
+	// match before the harness counts as ready (AND-ed with Strategy).
+	PanePattern string `json:"pane_pattern,omitempty" yaml:"pane_pattern,omitempty" koanf:"pane_pattern"`
 }
 
 // HarnessDeliveryConfig declares how a message is submitted after it is
@@ -3653,6 +3914,26 @@ type HarnessDeliveryConfig struct {
 	// ExtraSubmitDelay is the wait before each extra submit, 0 to 5s,
 	// default 300ms.
 	ExtraSubmitDelay string `json:"extra_submit_delay,omitempty" yaml:"extra_submit_delay,omitempty" koanf:"extra_submit_delay"`
+	// EscapeJSONSlashCommands, when true, escapes whitespace-preceded
+	// slash-plus-letter tokens as "\/" inside JSON message envelopes before
+	// pasting into the harness terminal, preventing TUI inline slash-command
+	// expansion while keeping the JSON valid. A pointer so an explicit false
+	// differs from unset; defaults to true for the "antigravity" harness and
+	// false for all others.
+	EscapeJSONSlashCommands *bool `json:"escape_json_slash_commands,omitempty" yaml:"escape_json_slash_commands,omitempty" koanf:"escape_json_slash_commands"`
+	// Verify controls post-paste delivery confirmation: "none" (default) or
+	// "hook" (confirm via /tmp/scion-prompt-events).
+	Verify string `json:"verify,omitempty" yaml:"verify,omitempty" koanf:"verify"`
+	// VerifyEvents lists the normalised hook events that confirm delivery when
+	// Verify is "hook" ("prompt-submit", "model-start").
+	VerifyEvents []string `json:"verify_events,omitempty" yaml:"verify_events,omitempty" koanf:"verify_events"`
+	// VerifyTimeout bounds the wait for a confirmation hook event, 1s to 60s.
+	// Default 10s.
+	VerifyTimeout string `json:"verify_timeout,omitempty" yaml:"verify_timeout,omitempty" koanf:"verify_timeout"`
+	// Retries is the maximum number of re-paste retries when unconfirmed and
+	// the harness stayed idle, 0 to 3. Default 1. A pointer so an explicit 0
+	// differs from unset.
+	Retries *int `json:"retries,omitempty" yaml:"retries,omitempty" koanf:"retries"`
 }
 
 // DefaultReadySpec returns the ready spec used for strategy when no value is
@@ -3721,8 +4002,22 @@ func (r *HarnessReadyConfig) timeout(strategy string) (time.Duration, error) {
 	return d, nil
 }
 
-// Validate checks the rules the JSON schema cannot express: duration ranges
-// and that timeout is not set for the delay strategy. A nil block is valid.
+func (r *HarnessReadyConfig) panePattern() (string, error) {
+	if r.PanePattern == "" {
+		return "", nil
+	}
+	if len(r.PanePattern) > state.MaxReadyPanePatternBytes {
+		return "", fmt.Errorf("ready.pane_pattern must be at most %d bytes, got %d", state.MaxReadyPanePatternBytes, len(r.PanePattern))
+	}
+	if _, err := regexp.Compile(r.PanePattern); err != nil {
+		return "", fmt.Errorf("ready.pane_pattern is not a valid regex: %w", err)
+	}
+	return r.PanePattern, nil
+}
+
+// Validate checks the rules the JSON schema cannot express: duration ranges,
+// regex syntax for pane_pattern, and that timeout is not set for the delay
+// strategy. A nil block is valid.
 func (r *HarnessReadyConfig) Validate() error {
 	if r == nil {
 		return nil
@@ -3735,6 +4030,9 @@ func (r *HarnessReadyConfig) Validate() error {
 		return err
 	}
 	if _, err := r.timeout(strategy); err != nil {
+		return err
+	}
+	if _, err := r.panePattern(); err != nil {
 		return err
 	}
 	return nil
@@ -3799,6 +4097,58 @@ func (d *HarnessDeliveryConfig) extraSubmitDelay() (time.Duration, error) {
 	return v, nil
 }
 
+func (d *HarnessDeliveryConfig) verify() (string, error) {
+	switch d.Verify {
+	case "":
+		return "", nil
+	case state.DeliveryVerifyNone, state.DeliveryVerifyHook:
+		return d.Verify, nil
+	default:
+		return "", fmt.Errorf("delivery.verify must be %q or %q, got %q", state.DeliveryVerifyNone, state.DeliveryVerifyHook, d.Verify)
+	}
+}
+
+func (d *HarnessDeliveryConfig) verifyEvents() ([]string, error) {
+	if len(d.VerifyEvents) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]bool, len(d.VerifyEvents))
+	out := make([]string, 0, len(d.VerifyEvents))
+	for i, ev := range d.VerifyEvents {
+		switch ev {
+		case state.DeliveryVerifyEventPromptSubmit, state.DeliveryVerifyEventModelStart:
+			if !seen[ev] {
+				seen[ev] = true
+				out = append(out, ev)
+			}
+		default:
+			return nil, fmt.Errorf("delivery.verify_events[%d]: unknown event %q (expected %q or %q)", i, ev, state.DeliveryVerifyEventPromptSubmit, state.DeliveryVerifyEventModelStart)
+		}
+	}
+	return out, nil
+}
+
+func (d *HarnessDeliveryConfig) verifyTimeout() (time.Duration, error) {
+	if d.VerifyTimeout == "" {
+		return state.DefaultDeliveryVerifyTimeout, nil
+	}
+	v, err := parseBoundedDuration("delivery.verify_timeout", d.VerifyTimeout, state.MinDeliveryVerifyTimeout, state.MaxDeliveryVerifyTimeout)
+	if err != nil {
+		return state.DefaultDeliveryVerifyTimeout, err
+	}
+	return v, nil
+}
+
+func (d *HarnessDeliveryConfig) retries() (int, error) {
+	if d.Retries == nil {
+		return state.DefaultDeliveryRetries, nil
+	}
+	if n := *d.Retries; n < 0 || n > state.MaxDeliveryRetries {
+		return state.DefaultDeliveryRetries, fmt.Errorf("delivery.retries must be between 0 and %d, got %d", state.MaxDeliveryRetries, n)
+	}
+	return *d.Retries, nil
+}
+
 // Validate checks the rules the JSON schema cannot express: key contents and
 // duration ranges. A nil block is valid. On load paths the schema runs first
 // and is the stricter gate for an empty submit_keys list and for a bare "0"
@@ -3819,6 +4169,18 @@ func (d *HarnessDeliveryConfig) Validate() error {
 	if _, err := d.extraSubmitDelay(); err != nil {
 		return err
 	}
+	if _, err := d.verify(); err != nil {
+		return err
+	}
+	if _, err := d.verifyEvents(); err != nil {
+		return err
+	}
+	if _, err := d.verifyTimeout(); err != nil {
+		return err
+	}
+	if _, err := d.retries(); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -3835,12 +4197,48 @@ func warnResolveFallback(harness string, err error) {
 	slog.Warn("Invalid harness-config value; using the default", "harness", harness, "error", err)
 }
 
+// AntigravityReadyPanePattern is the built-in ready.pane_pattern for the
+// Antigravity harness (P0 live probe: matches the horizontal-rule-bounded
+// input box on fresh boot, idle, -continue resume, and busy states, while
+// never matching the "Signing in..." splash screen).
+const AntigravityReadyPanePattern = `(?m)^─{10,}\r?\n>[^\n]*\r?\n─{10,}`
+
+// harnessDeliveryDefaults holds built-in per-harness delivery and readiness
+// defaults that live in code rather than bundled config.yaml files so those
+// files stay compatible with the pre-#3698 settings schema
+// (TestHarnessConfigs_ValidateAgainstPre3698Schema).
+type harnessDeliveryDefaults struct {
+	escapeJSONSlashCommands bool
+	verify                  string
+	verifyEvents            []string
+	panePattern             string
+}
+
+var builtinHarnessDeliveryDefaults = map[string]harnessDeliveryDefaults{
+	"claude": {
+		verify:       state.DeliveryVerifyHook,
+		verifyEvents: []string{state.DeliveryVerifyEventPromptSubmit},
+	},
+	"antigravity": {
+		escapeJSONSlashCommands: true,
+		verify:                  state.DeliveryVerifyHook,
+		verifyEvents:            []string{state.DeliveryVerifyEventModelStart},
+		panePattern:             AntigravityReadyPanePattern,
+	},
+}
+
 // ResolvedReady returns the ready spec with defaults applied. It never fails:
 // a field that is invalid (for example from a path that skips Validate) falls
 // back to its default, and a warning is logged once.
 func (e *HarnessConfigEntry) ResolvedReady() ReadySpec {
-	if e == nil || e.Ready == nil {
+	if e == nil {
 		return DefaultReadySpec(ReadyStrategyDelay)
+	}
+	def := builtinHarnessDeliveryDefaults[e.Harness]
+	if e.Ready == nil {
+		spec := DefaultReadySpec(ReadyStrategyDelay)
+		spec.PanePattern = def.panePattern
+		return spec
 	}
 	r := e.Ready
 	strategy, strategyErr := r.strategy()
@@ -3860,15 +4258,30 @@ func (e *HarnessConfigEntry) ResolvedReady() ReadySpec {
 			warnResolveFallback(e.Harness, err)
 		}
 	}
+	if r.PanePattern != "" {
+		if spec.PanePattern, err = r.panePattern(); err != nil {
+			warnResolveFallback(e.Harness, err)
+			spec.PanePattern = def.panePattern
+		}
+	} else {
+		spec.PanePattern = def.panePattern
+	}
 	return spec
 }
 
 // ResolvedDelivery returns the delivery spec with defaults applied. It never
-// fails: a field that is invalid (for example from a path that skips
-// Validate) falls back to its default, and a warning is logged once.
+// fails: a field that is invalid (for example from a path that skips Validate)
+// falls back to its default, and a warning is logged once.
 func (e *HarnessConfigEntry) ResolvedDelivery() DeliverySpec {
-	if e == nil || e.Delivery == nil {
+	if e == nil {
 		return DefaultDeliverySpec()
+	}
+	def := builtinHarnessDeliveryDefaults[e.Harness]
+	if e.Delivery == nil {
+		spec := DefaultDeliverySpec()
+		spec.EscapeJSONSlashCommands = def.escapeJSONSlashCommands
+		applyDefaultDeliveryVerify(def, &spec)
+		return spec
 	}
 	d := e.Delivery
 	var spec DeliverySpec
@@ -3882,7 +4295,52 @@ func (e *HarnessConfigEntry) ResolvedDelivery() DeliverySpec {
 	if spec.ExtraSubmitDelay, err = d.extraSubmitDelay(); err != nil {
 		warnResolveFallback(e.Harness, err)
 	}
+	if d.EscapeJSONSlashCommands != nil {
+		spec.EscapeJSONSlashCommands = *d.EscapeJSONSlashCommands
+	} else {
+		spec.EscapeJSONSlashCommands = def.escapeJSONSlashCommands
+	}
+	verifyVal, verifyErr := d.verify()
+	if verifyErr != nil {
+		warnResolveFallback(e.Harness, verifyErr)
+	}
+	switch verifyVal {
+	case "":
+		applyDefaultDeliveryVerify(def, &spec)
+	case state.DeliveryVerifyHook:
+		spec.Verify = state.DeliveryVerifyHook
+	}
+	if spec.VerifyEvents, err = d.verifyEvents(); err != nil {
+		warnResolveFallback(e.Harness, err)
+	} else if len(spec.VerifyEvents) == 0 && spec.Verify == state.DeliveryVerifyHook && len(def.verifyEvents) > 0 {
+		spec.VerifyEvents = slices.Clone(def.verifyEvents)
+	}
+	if d.VerifyTimeout != "" {
+		if spec.VerifyTimeout, err = d.verifyTimeout(); err != nil {
+			warnResolveFallback(e.Harness, err)
+		}
+	} else if spec.Verify == state.DeliveryVerifyHook {
+		spec.VerifyTimeout = state.DefaultDeliveryVerifyTimeout
+	}
+	if d.Retries != nil {
+		if spec.Retries, err = d.retries(); err != nil {
+			warnResolveFallback(e.Harness, err)
+		}
+	} else if spec.Verify == state.DeliveryVerifyHook {
+		spec.Retries = state.DefaultDeliveryRetries
+	}
 	return spec
+}
+
+// applyDefaultDeliveryVerify applies built-in harness verification defaults
+// from builtinHarnessDeliveryDefaults when delivery.verify is unset.
+func applyDefaultDeliveryVerify(def harnessDeliveryDefaults, spec *DeliverySpec) {
+	if def.verify == state.DeliveryVerifyHook {
+		spec.Verify = state.DeliveryVerifyHook
+		spec.VerifyEvents = slices.Clone(def.verifyEvents)
+		spec.VerifyTimeout = state.DefaultDeliveryVerifyTimeout
+		spec.Retries = state.DefaultDeliveryRetries
+	}
 }
 
 // HarnessProvisionerConfig declares how a harness-config is provisioned.
@@ -4152,11 +4610,14 @@ func loadVersionedLayers(projectPath string, opts versionedLoadOptions) (*versio
 	// A hub-managed workspace root without a .scion entry has no project
 	// settings: its own settings file is workspace content.
 	noProjectLayer := isHubWorkspaceRootWithoutScion(projectPath)
-	// The storage blocks are Layer-0: a project's settings never supply
-	// them. They are taken from the layers loaded so far (defaults and the
-	// global file) and put back after the project layers.
-	storageSnapshot := snapshotLayer0StorageKeys(k)
+	// Project-tier settings files are deny-by-default: only the explicit
+	// allow-list of top-level roots survives project layers. Snapshot every
+	// non-allowed root from defaults+global now and restore them after steps
+	// 3 and 4.
+	projectGuard := guardProjectLayers(k, res.sources)
+	var projectLayerDirs []string
 	if projectPath != "" && projectPath != globalDir && !noProjectLayer {
+		projectLayerDirs = append(projectLayerDirs, projectPath)
 		migratedHub, err := fileLayer("project", projectPath)
 		if err != nil {
 			return nil, err
@@ -4174,6 +4635,7 @@ func loadVersionedLayers(projectPath string, opts versionedLoadOptions) (*versio
 	// -> FindProjectRoot): step 3 above never runs in that case, so the
 	// precedence check must run here too, not only in step 3.
 	if effectiveProjectPath != "" && effectiveProjectPath != globalDir && effectiveProjectPath != projectPath && !noProjectLayer {
+		projectLayerDirs = append(projectLayerDirs, effectiveProjectPath)
 		migratedHub, err := fileLayer("project", effectiveProjectPath)
 		if err != nil {
 			return nil, err
@@ -4183,7 +4645,7 @@ func loadVersionedLayers(projectPath string, opts versionedLoadOptions) (*versio
 		}
 	}
 
-	if err := restoreLayer0StorageKeys(k, storageSnapshot, res.sources); err != nil {
+	if err := projectGuard.restore(k, res.sources, settingsHierarchySources(projectLayerDirs...)); err != nil {
 		return nil, err
 	}
 
@@ -4583,16 +5045,24 @@ var conduitV1EnvListKeys = []string{
 	"server.hub.conduit.deny_ports",
 }
 
-// serverEnvToVersionedKey maps a SCION_SERVER_* name to its VersionedSettings
-// key through the env mapping table: a canonical name or an alias of a
-// server setting lands on the setting's path. A name the table does not
-// hold resolves against V1ServerConfig by koanf tag (serverEnvResidue),
-// else to server. plus its lower-case segments joined with ".".
+// serverEnvToVersionedKey maps a Layer-0 SCION_SERVER_* name to its
+// VersionedSettings key through the env mapping table: a canonical name or an
+// alias of a Layer-0 server setting lands on the setting's path. Layer-1
+// operational settings are skipped (SCION_SERVER_* cannot set Layer-1 keys).
+// A name the table does not hold resolves against V1ServerConfig by koanf tag
+// (serverEnvResidue), else to server. plus its lower-case segments joined with
+// ".", and is likewise dropped if it resolves to a Layer-1 path.
 func serverEnvToVersionedKey(name string) string {
 	if isServerEnvInert(name) {
 		return ""
 	}
-	if e, _, ok := lookupServerEnv(name); ok && strings.HasPrefix(e.Path, "server.") {
+	if e, _, ok := lookupServerEnv(name); ok {
+		if isLayer1KeyForServerEnv(e.Path) {
+			return ""
+		}
+		if !strings.HasPrefix(e.Path, "server.") {
+			return ""
+		}
 		if e, ok := resolveServerEnv(name, false); ok {
 			return e.Path
 		}
@@ -4601,8 +5071,15 @@ func serverEnvToVersionedKey(name string) string {
 	if directServerEnvNames[strings.ToUpper(name)] {
 		return "" // read directly with os.Getenv
 	}
+	if _, ok := lookupLayer1SeedExcludedEnv(strings.ToUpper(name)); ok {
+		return ""
+	}
 	rest := strings.ToLower(name[len(serverEnvPrefix):])
-	return settingsEnvResidue(strings.Split(rest, "_"), true, false)
+	path := settingsEnvResidue(strings.Split(rest, "_"), true, false)
+	if isLayer1KeyForServerEnv(path) {
+		return ""
+	}
+	return path
 }
 
 // knownTelemetryCompoundFields lists multi-word snake_case field names used in telemetry config.
@@ -4763,6 +5240,12 @@ func ConvertV1ServerToGlobalConfig(v1 *V1ServerConfig) *GlobalConfig {
 		if v1.Hub.InternalURL != "" {
 			gc.Hub.InternalURL = v1.Hub.InternalURL
 		}
+		if v1.Hub.PublicIngress != nil {
+			gc.Hub.PublicIngress.URL = v1.Hub.PublicIngress.URL
+			if len(v1.Hub.PublicIngress.DisabledCategories) > 0 {
+				gc.Hub.PublicIngress.DisabledCategories = append([]string(nil), v1.Hub.PublicIngress.DisabledCategories...)
+			}
+		}
 		if v1.Hub.MonitoringDashboardURL != "" {
 			gc.Hub.MonitoringDashboardURL = v1.Hub.MonitoringDashboardURL
 		}
@@ -4813,6 +5296,12 @@ func ConvertV1ServerToGlobalConfig(v1 *V1ServerConfig) *GlobalConfig {
 		if v1.Hub.AllowedImportSources != nil {
 			gc.Hub.AllowedImportSources = v1.Hub.AllowedImportSources
 		}
+		if v1.Hub.ImportFetchMaxConcurrent != nil && *v1.Hub.ImportFetchMaxConcurrent > 0 {
+			gc.Hub.ImportFetchMaxConcurrent = *v1.Hub.ImportFetchMaxConcurrent
+		}
+		if len(v1.Hub.Experiments) > 0 {
+			gc.Hub.Experiments = maps.Clone(v1.Hub.Experiments)
+		}
 		if v1.Hub.SoftDeleteRetention != "" {
 			if d, err := time.ParseDuration(v1.Hub.SoftDeleteRetention); err == nil {
 				gc.Hub.SoftDeleteRetention = d
@@ -4831,6 +5320,27 @@ func ConvertV1ServerToGlobalConfig(v1 *V1ServerConfig) *GlobalConfig {
 			if cs.MaxConcurrent != nil && *cs.MaxConcurrent > 0 {
 				gc.Hub.Chat.Search.MaxConcurrent = *cs.MaxConcurrent
 			}
+		}
+		if u := v1.Hub.Uploads; u != nil {
+			up := HubUploadsConfig{
+				MaxAttachmentSize:    u.MaxAttachmentSize,
+				MaxWorkspaceFileSize: u.MaxWorkspaceFileSize,
+				SessionIdleTTL:       u.SessionIdleTTL,
+				SessionMaxLifetime:   u.SessionMaxLifetime,
+			}
+			if u.ChunkBytes != nil {
+				up.ChunkBytes = *u.ChunkBytes
+			}
+			if u.MaxSessionsPerUser != nil {
+				up.MaxSessionsPerUser = *u.MaxSessionsPerUser
+			}
+			if u.MaxPendingBytesPerUser != nil {
+				up.MaxPendingBytesPerUser = *u.MaxPendingBytesPerUser
+			}
+			if u.MaxPendingBytesHub != nil {
+				up.MaxPendingBytesHub = *u.MaxPendingBytesHub
+			}
+			gc.Hub.Uploads = up
 		}
 		if v1.Hub.GCPIAMCheckMode != "" {
 			gc.Hub.GCPIAMCheckMode = v1.Hub.GCPIAMCheckMode
@@ -4854,6 +5364,16 @@ func ConvertV1ServerToGlobalConfig(v1 *V1ServerConfig) *GlobalConfig {
 				gc.Hub.IdleSuspendAfter = d
 			}
 		}
+		if v1.Hub.BackgroundLivenessCapLocal != "" {
+			if d, err := time.ParseDuration(v1.Hub.BackgroundLivenessCapLocal); err == nil && d >= 0 {
+				gc.Hub.BackgroundLivenessCapLocal = &d
+			}
+		}
+		if v1.Hub.BackgroundLivenessCapReserved != "" {
+			if d, err := time.ParseDuration(v1.Hub.BackgroundLivenessCapReserved); err == nil && d >= 0 {
+				gc.Hub.BackgroundLivenessCapReserved = &d
+			}
+		}
 		if v1.Hub.PerfTrace != nil {
 			gc.Hub.PerfTrace = *v1.Hub.PerfTrace
 		}
@@ -4874,6 +5394,14 @@ func ConvertV1ServerToGlobalConfig(v1 *V1ServerConfig) *GlobalConfig {
 		if v1.Hub.MissingAgentGrace != "" {
 			if d, err := time.ParseDuration(v1.Hub.MissingAgentGrace); err == nil {
 				gc.Hub.MissingAgentGrace = d
+			}
+		}
+		if v1.Hub.MessageReadyHold != "" {
+			if d, err := time.ParseDuration(v1.Hub.MessageReadyHold); err != nil {
+				slog.Warn("ignoring invalid server.hub.message_ready_hold duration",
+					"value", v1.Hub.MessageReadyHold, "error", err)
+			} else {
+				gc.Hub.MessageReadyHold = d
 			}
 		}
 		for _, f := range []struct {
@@ -4932,7 +5460,11 @@ func ConvertV1ServerToGlobalConfig(v1 *V1ServerConfig) *GlobalConfig {
 			gc.Hub.PortProxy = HubPortProxyConfig{ResponseHeaderTimeout: p.ResponseHeaderTimeout, ViewTTL: p.ViewTTL}
 		}
 		if c := v1.Hub.SSE; c != nil {
-			gc.Hub.SSE = HubSSEConfig{MaxConnectionAge: c.MaxConnectionAge, HeartbeatInterval: c.HeartbeatInterval}
+			gc.Hub.SSE = HubSSEConfig{
+				MaxConnectionAge:  c.MaxConnectionAge,
+				HeartbeatInterval: c.HeartbeatInterval,
+				MaxStreamsPerUser: c.MaxStreamsPerUser,
+			}
 		}
 		gc.Hub.PlatformRequestTimeout = v1.Hub.PlatformRequestTimeout
 		if o := v1.Hub.Observability; o != nil {
@@ -4943,8 +5475,13 @@ func ConvertV1ServerToGlobalConfig(v1 *V1ServerConfig) *GlobalConfig {
 		}
 		if so := v1.Hub.SystemOne; so != nil {
 			gc.Hub.SystemOne = HubSystemOneConfig{
-				MaxEvalTime: so.MaxEvalTime,
-				SecretNames: cloneStringSliceMap(so.SecretNames),
+				MaxEvalTime:   so.MaxEvalTime,
+				AdmissionWait: so.AdmissionWait,
+				SecretNames:   cloneStringSliceMap(so.SecretNames),
+			}
+			if so.MaxInFlightPerProject != nil {
+				n := *so.MaxInFlightPerProject
+				gc.Hub.SystemOne.MaxInFlightPerProject = &n
 			}
 		}
 		if b := v1.Hub.Branding; b != nil {
@@ -4957,11 +5494,68 @@ func ConvertV1ServerToGlobalConfig(v1 *V1ServerConfig) *GlobalConfig {
 				gc.Hub.Schedules.MaxActivePerProject = &n
 			}
 		}
+		if pb := v1.Hub.ProjectBundles; pb != nil {
+			gc.Hub.ProjectBundles = HubProjectBundlesConfig{
+				MaxCompressedBytes:        pb.MaxCompressedBytes,
+				MaxUnpackedBytes:          pb.MaxUnpackedBytes,
+				MaxFiles:                  pb.MaxFiles,
+				MaxPathBytes:              pb.MaxPathBytes,
+				MaxManifestBytes:          pb.MaxManifestBytes,
+				MaxYAMLNodes:              pb.MaxYAMLNodes,
+				MaxYAMLDepth:              pb.MaxYAMLDepth,
+				MaxTemplateFileBytes:      pb.MaxTemplateFileBytes,
+				MaxHarnessConfigFileBytes: pb.MaxHarnessConfigFileBytes,
+				MaxSkillFileBytes:         pb.MaxSkillFileBytes,
+				MaxHookFileBytes:          pb.MaxHookFileBytes,
+				MaxReadmeBytes:            pb.MaxReadmeBytes,
+				MaxTemplates:              pb.MaxTemplates,
+				MaxHarnessConfigs:         pb.MaxHarnessConfigs,
+				MaxSkills:                 pb.MaxSkills,
+				MaxEnvVars:                pb.MaxEnvVars,
+				ImportTimeout:             pb.ImportTimeout,
+			}
+		}
 		gc.Hub.DefaultMessageMode = v1.Hub.DefaultMessageMode
+		if v1.Hub.InitFirewall != nil {
+			gc.Hub.InitFirewall = &InitFirewallConfig{
+				AllowDomains: append([]string(nil), v1.Hub.InitFirewall.AllowDomains...),
+				AllowSSH:     v1.Hub.InitFirewall.AllowSSH,
+			}
+		}
 	}
 
 	if r := v1.Relay; r != nil {
 		gc.Relay = RelayServerConfig{HubInternalURL: r.HubInternalURL, PublicURL: r.PublicURL, Singleton: r.Singleton}
+	}
+
+	if m := v1.MCP; m != nil {
+		gc.MCP.Enabled = m.Enabled
+		if m.Host != "" {
+			gc.MCP.Host = m.Host
+		}
+		if m.Port != 0 {
+			gc.MCP.Port = m.Port
+		}
+		if m.Path != "" {
+			gc.MCP.Path = m.Path
+		}
+		if m.PublicURL != "" {
+			gc.MCP.PublicURL = m.PublicURL
+		}
+		if m.HubEndpoint != "" {
+			gc.MCP.HubEndpoint = m.HubEndpoint
+		}
+		if len(m.AllowedOrigins) > 0 {
+			gc.MCP.AllowedOrigins = append([]string(nil), m.AllowedOrigins...)
+		}
+		if m.MaxStreamsPerPrincipal > 0 {
+			gc.MCP.MaxStreamsPerPrincipal = m.MaxStreamsPerPrincipal
+		}
+		if m.StreamWait != "" {
+			if d, err := time.ParseDuration(m.StreamWait); err == nil {
+				gc.MCP.StreamWait = d
+			}
+		}
 	}
 
 	// Broker config
@@ -5027,6 +5621,9 @@ func ConvertV1ServerToGlobalConfig(v1 *V1ServerConfig) *GlobalConfig {
 				AllowSSH:     v1.Broker.InitFirewall.AllowSSH,
 			}
 		}
+		if v1.Broker.ConduitDeliverRuntimes != nil {
+			gc.RuntimeBroker.ConduitDeliverRuntimes = append([]string{}, (*v1.Broker.ConduitDeliverRuntimes)...)
+		}
 		gc.RuntimeBroker.Instances = v1InstancesToGlobal(v1.Broker.Instances)
 	}
 
@@ -5043,6 +5640,15 @@ func ConvertV1ServerToGlobalConfig(v1 *V1ServerConfig) *GlobalConfig {
 		}
 		if v1.Database.MaxIdleConns != 0 {
 			gc.Database.MaxIdleConns = v1.Database.MaxIdleConns
+		}
+		if v1.Database.EventPoolMaxConns != 0 {
+			gc.Database.EventPoolMaxConns = v1.Database.EventPoolMaxConns
+		}
+		if v1.Database.CommandBusMaxConns != 0 {
+			gc.Database.CommandBusMaxConns = v1.Database.CommandBusMaxConns
+		}
+		if v1.Database.PluginMaxOpenConns != 0 {
+			gc.Database.PluginMaxOpenConns = v1.Database.PluginMaxOpenConns
 		}
 		if v1.Database.ConnMaxLifetime != "" {
 			gc.Database.ConnMaxLifetime = v1.Database.ConnMaxLifetime
@@ -5228,12 +5834,67 @@ func ConvertV1ServerToGlobalConfig(v1 *V1ServerConfig) *GlobalConfig {
 		gc.GitHubApp.InstallationURL = v1.GitHubApp.InstallationURL
 		gc.GitHubApp.AppSlug = v1.GitHubApp.AppSlug
 		gc.GitHubApp.CommandMentionAliases = append([]string(nil), v1.GitHubApp.CommandMentionAliases...)
+		gc.GitHubApp.ExtraReposPolicy = v1.GitHubApp.ExtraReposPolicy
+	}
+
+	// Jira
+	if v1.Jira != nil {
+		gc.Jira.SiteURL = v1.Jira.SiteURL
+		gc.Jira.CloudID = v1.Jira.CloudID
+		gc.Jira.WebhooksEnabled = v1.Jira.WebhooksEnabled
+		gc.Jira.MCPEnabled = v1.Jira.MCPEnabled
+		gc.Jira.MCPURL = v1.Jira.MCPURL
+		gc.Jira.APIBaseURL = v1.Jira.APIBaseURL
+		gc.Jira.AuthURL = v1.Jira.AuthURL
+		gc.Jira.AllowNonAtlassianEndpoints = v1.Jira.AllowNonAtlassianEndpoints
+	}
+
+	// SCIM
+	if v1.SCIM != nil {
+		gc.SCIM.Enabled = v1.SCIM.Enabled
+		if v1.SCIM.MaxTokens != nil {
+			gc.SCIM.MaxTokens = *v1.SCIM.MaxTokens
+		}
+		if v1.SCIM.TokenMaxExpiryDays != nil {
+			gc.SCIM.TokenMaxExpiryDays = *v1.SCIM.TokenMaxExpiryDays
+		}
+		if v1.SCIM.RateLimitPerMinute != nil {
+			gc.SCIM.RateLimitPerMinute = *v1.SCIM.RateLimitPerMinute
+		}
+		gc.SCIM.DeleteMode = v1.SCIM.DeleteMode
 	}
 
 	// Scheduler
 	if v1.Scheduler != nil {
 		gc.Scheduler.IntervalSeconds = v1.Scheduler.IntervalSeconds
 		gc.Scheduler.MaxConcurrency = v1.Scheduler.MaxConcurrency // both are *int; nil propagates
+	}
+
+	// Reincarnate
+	if v1.Reincarnate != nil && v1.Reincarnate.MoveBundle != nil {
+		mb := v1.Reincarnate.MoveBundle
+		gc.Reincarnate.MoveBundle.WorkspaceMaxBytes = mb.WorkspaceMaxBytes
+		gc.Reincarnate.MoveBundle.WorkspaceMaxEntries = mb.WorkspaceMaxEntries
+		gc.Reincarnate.MoveBundle.HomeMaxBytes = mb.HomeMaxBytes
+		gc.Reincarnate.MoveBundle.HomeMaxEntries = mb.HomeMaxEntries
+		gc.Reincarnate.MoveBundle.MaxDepth = mb.MaxDepth
+		gc.Reincarnate.MoveBundle.MaxPathLen = mb.MaxPathLen
+		gc.Reincarnate.MoveBundle.PartSize = mb.PartSize
+		if mb.ExportTimeout != "" {
+			if d, err := time.ParseDuration(mb.ExportTimeout); err == nil {
+				gc.Reincarnate.MoveBundle.ExportTimeout = d
+			}
+		}
+		if mb.ImportTimeout != "" {
+			if d, err := time.ParseDuration(mb.ImportTimeout); err == nil {
+				gc.Reincarnate.MoveBundle.ImportTimeout = d
+			}
+		}
+		if mb.PartStallTimeout != "" {
+			if d, err := time.ParseDuration(mb.PartStallTimeout); err == nil {
+				gc.Reincarnate.MoveBundle.PartStallTimeout = d
+			}
+		}
 	}
 
 	// OIDC Identity Provider
@@ -5316,6 +5977,7 @@ func ConvertGlobalToV1ServerConfig(gc *GlobalConfig) *V1ServerConfig {
 		WriteTimeout:           gc.Hub.WriteTimeout.String(),
 		AdminEmails:            gc.Hub.AdminEmails,
 		AllowedImportSources:   gc.Hub.AllowedImportSources,
+		Experiments:            maps.Clone(gc.Hub.Experiments),
 		CORS: &V1CORSConfig{
 			Enabled:        gc.Hub.CORSEnabled,
 			AllowedOrigins: gc.Hub.CORSAllowedOrigins,
@@ -5323,6 +5985,16 @@ func ConvertGlobalToV1ServerConfig(gc *GlobalConfig) *V1ServerConfig {
 			AllowedHeaders: gc.Hub.CORSAllowedHeaders,
 			MaxAge:         gc.Hub.CORSMaxAge,
 		},
+	}
+	if gc.Hub.PublicIngress.URL != "" || len(gc.Hub.PublicIngress.DisabledCategories) > 0 {
+		v1Hub.PublicIngress = &V1ServerHubPublicIngressConfig{
+			URL:                gc.Hub.PublicIngress.URL,
+			DisabledCategories: append([]string(nil), gc.Hub.PublicIngress.DisabledCategories...),
+		}
+	}
+	if gc.Hub.ImportFetchMaxConcurrent > 0 {
+		n := gc.Hub.ImportFetchMaxConcurrent
+		v1Hub.ImportFetchMaxConcurrent = &n
 	}
 	if gc.Hub.TestIdentities != nil {
 		ti := &V1TestIdentitiesConfig{
@@ -5345,6 +6017,31 @@ func ConvertGlobalToV1ServerConfig(gc *GlobalConfig) *V1ServerConfig {
 		}
 		v1Hub.Chat = &V1ServerHubChatConfig{Search: cs}
 	}
+	if u := gc.Hub.Uploads; !u.IsZero() {
+		v1Up := &V1ServerHubUploadsConfig{
+			MaxAttachmentSize:    u.MaxAttachmentSize,
+			MaxWorkspaceFileSize: u.MaxWorkspaceFileSize,
+			SessionIdleTTL:       u.SessionIdleTTL,
+			SessionMaxLifetime:   u.SessionMaxLifetime,
+		}
+		if u.ChunkBytes > 0 {
+			v := u.ChunkBytes
+			v1Up.ChunkBytes = &v
+		}
+		if u.MaxSessionsPerUser > 0 {
+			v := u.MaxSessionsPerUser
+			v1Up.MaxSessionsPerUser = &v
+		}
+		if u.MaxPendingBytesPerUser > 0 {
+			v := u.MaxPendingBytesPerUser
+			v1Up.MaxPendingBytesPerUser = &v
+		}
+		if u.MaxPendingBytesHub > 0 {
+			v := u.MaxPendingBytesHub
+			v1Up.MaxPendingBytesHub = &v
+		}
+		v1Hub.Uploads = v1Up
+	}
 	if gc.Hub.StalledThreshold > 0 {
 		v1Hub.StalledThreshold = gc.Hub.StalledThreshold.String()
 	}
@@ -5355,8 +6052,17 @@ func ConvertGlobalToV1ServerConfig(gc *GlobalConfig) *V1ServerConfig {
 	if gc.Hub.IdleSuspendAfter > 0 {
 		v1Hub.IdleSuspendAfter = gc.Hub.IdleSuspendAfter.String()
 	}
+	if gc.Hub.BackgroundLivenessCapLocal != nil {
+		v1Hub.BackgroundLivenessCapLocal = gc.Hub.BackgroundLivenessCapLocal.String()
+	}
+	if gc.Hub.BackgroundLivenessCapReserved != nil {
+		v1Hub.BackgroundLivenessCapReserved = gc.Hub.BackgroundLivenessCapReserved.String()
+	}
 	if gc.Hub.MissingAgentGrace > 0 {
 		v1Hub.MissingAgentGrace = gc.Hub.MissingAgentGrace.String()
+	}
+	if gc.Hub.MessageReadyHold > 0 {
+		v1Hub.MessageReadyHold = gc.Hub.MessageReadyHold.String()
 	}
 	if c := gc.Hub.Conduit; !c.IsZero() {
 		v1Hub.Conduit = &V1ServerHubConduitConfig{
@@ -5395,7 +6101,11 @@ func ConvertGlobalToV1ServerConfig(gc *GlobalConfig) *V1ServerConfig {
 		v1Hub.PortProxy = &V1ServerHubPortProxyConfig{ResponseHeaderTimeout: p.ResponseHeaderTimeout, ViewTTL: p.ViewTTL}
 	}
 	if c := gc.Hub.SSE; !c.IsZero() {
-		v1Hub.SSE = &V1ServerHubSSEConfig{MaxConnectionAge: c.MaxConnectionAge, HeartbeatInterval: c.HeartbeatInterval}
+		v1Hub.SSE = &V1ServerHubSSEConfig{
+			MaxConnectionAge:  c.MaxConnectionAge,
+			HeartbeatInterval: c.HeartbeatInterval,
+			MaxStreamsPerUser: c.MaxStreamsPerUser,
+		}
 	}
 	v1Hub.PlatformRequestTimeout = gc.Hub.PlatformRequestTimeout
 	if o := gc.Hub.Observability; !o.IsZero() {
@@ -5406,8 +6116,13 @@ func ConvertGlobalToV1ServerConfig(gc *GlobalConfig) *V1ServerConfig {
 	}
 	if so := gc.Hub.SystemOne; !so.IsZero() {
 		v1Hub.SystemOne = &V1ServerHubSystemOneConfig{
-			MaxEvalTime: so.MaxEvalTime,
-			SecretNames: so.CloneSecretNames(),
+			MaxEvalTime:   so.MaxEvalTime,
+			AdmissionWait: so.AdmissionWait,
+			SecretNames:   so.CloneSecretNames(),
+		}
+		if so.MaxInFlightPerProject != nil {
+			n := *so.MaxInFlightPerProject
+			v1Hub.SystemOne.MaxInFlightPerProject = &n
 		}
 	}
 	if b := gc.Hub.Branding; !b.IsZero() {
@@ -5420,7 +6135,34 @@ func ConvertGlobalToV1ServerConfig(gc *GlobalConfig) *V1ServerConfig {
 			v1Hub.Schedules.MaxActivePerProject = &n
 		}
 	}
+	if pb := gc.Hub.ProjectBundles; !pb.IsZero() {
+		v1Hub.ProjectBundles = &V1ServerHubProjectBundlesConfig{
+			MaxCompressedBytes:        pb.MaxCompressedBytes,
+			MaxUnpackedBytes:          pb.MaxUnpackedBytes,
+			MaxFiles:                  pb.MaxFiles,
+			MaxPathBytes:              pb.MaxPathBytes,
+			MaxManifestBytes:          pb.MaxManifestBytes,
+			MaxYAMLNodes:              pb.MaxYAMLNodes,
+			MaxYAMLDepth:              pb.MaxYAMLDepth,
+			MaxTemplateFileBytes:      pb.MaxTemplateFileBytes,
+			MaxHarnessConfigFileBytes: pb.MaxHarnessConfigFileBytes,
+			MaxSkillFileBytes:         pb.MaxSkillFileBytes,
+			MaxHookFileBytes:          pb.MaxHookFileBytes,
+			MaxReadmeBytes:            pb.MaxReadmeBytes,
+			MaxTemplates:              pb.MaxTemplates,
+			MaxHarnessConfigs:         pb.MaxHarnessConfigs,
+			MaxSkills:                 pb.MaxSkills,
+			MaxEnvVars:                pb.MaxEnvVars,
+			ImportTimeout:             pb.ImportTimeout,
+		}
+	}
 	v1Hub.DefaultMessageMode = gc.Hub.DefaultMessageMode
+	if gc.Hub.InitFirewall != nil {
+		v1Hub.InitFirewall = &V1InitFirewallConfig{
+			AllowDomains: append([]string(nil), gc.Hub.InitFirewall.AllowDomains...),
+			AllowSSH:     gc.Hub.InitFirewall.AllowSSH,
+		}
+	}
 	if gc.Hub.StartClaimLeaseTTL > 0 {
 		v1Hub.StartClaimLeaseTTL = gc.Hub.StartClaimLeaseTTL.String()
 	}
@@ -5472,6 +6214,22 @@ func ConvertGlobalToV1ServerConfig(gc *GlobalConfig) *V1ServerConfig {
 	if r := gc.Relay; !r.IsZero() {
 		v1.Relay = &V1ServerRelayConfig{HubInternalURL: r.HubInternalURL, PublicURL: r.PublicURL, Singleton: r.Singleton}
 	}
+	if m := gc.MCP; !m.IsZero() {
+		v1MCP := &V1ServerMCPConfig{
+			Enabled:                m.Enabled,
+			Host:                   m.Host,
+			Port:                   m.Port,
+			Path:                   m.Path,
+			PublicURL:              m.PublicURL,
+			HubEndpoint:            m.HubEndpoint,
+			AllowedOrigins:         append([]string(nil), m.AllowedOrigins...),
+			MaxStreamsPerPrincipal: m.MaxStreamsPerPrincipal,
+		}
+		if m.StreamWait > 0 {
+			v1MCP.StreamWait = m.StreamWait.String()
+		}
+		v1.MCP = v1MCP
+	}
 
 	// Broker config
 	v1.Broker = &V1BrokerConfig{
@@ -5501,15 +6259,22 @@ func ConvertGlobalToV1ServerConfig(gc *GlobalConfig) *V1ServerConfig {
 			AllowSSH:     gc.RuntimeBroker.InitFirewall.AllowSSH,
 		}
 	}
+	if gc.RuntimeBroker.ConduitDeliverRuntimes != nil {
+		list := append([]string{}, gc.RuntimeBroker.ConduitDeliverRuntimes...)
+		v1.Broker.ConduitDeliverRuntimes = &list
+	}
 
 	// Database config
 	v1.Database = &V1DatabaseConfig{
-		Driver:          gc.Database.Driver,
-		URL:             gc.Database.URL,
-		MaxOpenConns:    gc.Database.MaxOpenConns,
-		MaxIdleConns:    gc.Database.MaxIdleConns,
-		ConnMaxLifetime: gc.Database.ConnMaxLifetime,
-		ConnMaxIdleTime: gc.Database.ConnMaxIdleTime,
+		Driver:             gc.Database.Driver,
+		URL:                gc.Database.URL,
+		MaxOpenConns:       gc.Database.MaxOpenConns,
+		MaxIdleConns:       gc.Database.MaxIdleConns,
+		EventPoolMaxConns:  gc.Database.EventPoolMaxConns,
+		CommandBusMaxConns: gc.Database.CommandBusMaxConns,
+		PluginMaxOpenConns: gc.Database.PluginMaxOpenConns,
+		ConnMaxLifetime:    gc.Database.ConnMaxLifetime,
+		ConnMaxIdleTime:    gc.Database.ConnMaxIdleTime,
 
 		AllowShadowedSchema: gc.Database.AllowShadowedSchema,
 		RelayRole:           gc.Database.RelayRole,
@@ -5608,7 +6373,7 @@ func ConvertGlobalToV1ServerConfig(gc *GlobalConfig) *V1ServerConfig {
 	}
 
 	// GitHub App config
-	if gc.GitHubApp.AppID != 0 || gc.GitHubApp.AppSlug != "" || len(gc.GitHubApp.CommandMentionAliases) > 0 {
+	if gc.GitHubApp.AppID != 0 || gc.GitHubApp.AppSlug != "" || len(gc.GitHubApp.CommandMentionAliases) > 0 || gc.GitHubApp.ExtraReposPolicy != "" {
 		v1.GitHubApp = &V1GitHubAppConfig{
 			AppID:                 gc.GitHubApp.AppID,
 			PrivateKeyPath:        gc.GitHubApp.PrivateKeyPath,
@@ -5619,7 +6384,43 @@ func ConvertGlobalToV1ServerConfig(gc *GlobalConfig) *V1ServerConfig {
 			InstallationURL:       gc.GitHubApp.InstallationURL,
 			AppSlug:               gc.GitHubApp.AppSlug,
 			CommandMentionAliases: append([]string(nil), gc.GitHubApp.CommandMentionAliases...),
+			ExtraReposPolicy:      gc.GitHubApp.ExtraReposPolicy,
 		}
+	}
+
+	// Jira config
+	if gc.Jira.SiteURL != "" || gc.Jira.CloudID != "" || gc.Jira.WebhooksEnabled || gc.Jira.MCPEnabled || gc.Jira.MCPURL != "" || gc.Jira.APIBaseURL != "" || gc.Jira.AuthURL != "" || gc.Jira.AllowNonAtlassianEndpoints {
+		v1.Jira = &V1JiraConfig{
+			SiteURL:                    gc.Jira.SiteURL,
+			CloudID:                    gc.Jira.CloudID,
+			WebhooksEnabled:            gc.Jira.WebhooksEnabled,
+			MCPEnabled:                 gc.Jira.MCPEnabled,
+			MCPURL:                     gc.Jira.MCPURL,
+			APIBaseURL:                 gc.Jira.APIBaseURL,
+			AuthURL:                    gc.Jira.AuthURL,
+			AllowNonAtlassianEndpoints: gc.Jira.AllowNonAtlassianEndpoints,
+		}
+	}
+
+	// SCIM config
+	if gc.SCIM.Enabled || gc.SCIM.MaxTokens != 0 || gc.SCIM.TokenMaxExpiryDays != 0 || gc.SCIM.RateLimitPerMinute != 0 || gc.SCIM.DeleteMode != "" {
+		scimCfg := &V1SCIMConfig{
+			Enabled:    gc.SCIM.Enabled,
+			DeleteMode: gc.SCIM.DeleteMode,
+		}
+		if gc.SCIM.MaxTokens != 0 {
+			v := gc.SCIM.MaxTokens
+			scimCfg.MaxTokens = &v
+		}
+		if gc.SCIM.TokenMaxExpiryDays != 0 {
+			v := gc.SCIM.TokenMaxExpiryDays
+			scimCfg.TokenMaxExpiryDays = &v
+		}
+		if gc.SCIM.RateLimitPerMinute != 0 {
+			v := gc.SCIM.RateLimitPerMinute
+			scimCfg.RateLimitPerMinute = &v
+		}
+		v1.SCIM = scimCfg
 	}
 
 	// Scheduler config
@@ -5628,6 +6429,30 @@ func ConvertGlobalToV1ServerConfig(gc *GlobalConfig) *V1ServerConfig {
 			IntervalSeconds: gc.Scheduler.IntervalSeconds,
 			MaxConcurrency:  gc.Scheduler.MaxConcurrency,
 		}
+	}
+
+	// Reincarnate config
+	if !gc.Reincarnate.MoveBundle.IsZero() {
+		mb := gc.Reincarnate.MoveBundle
+		v1mb := &V1MoveBundleConfig{
+			WorkspaceMaxBytes:   mb.WorkspaceMaxBytes,
+			WorkspaceMaxEntries: mb.WorkspaceMaxEntries,
+			HomeMaxBytes:        mb.HomeMaxBytes,
+			HomeMaxEntries:      mb.HomeMaxEntries,
+			MaxDepth:            mb.MaxDepth,
+			MaxPathLen:          mb.MaxPathLen,
+			PartSize:            mb.PartSize,
+		}
+		if mb.ExportTimeout > 0 {
+			v1mb.ExportTimeout = mb.ExportTimeout.String()
+		}
+		if mb.ImportTimeout > 0 {
+			v1mb.ImportTimeout = mb.ImportTimeout.String()
+		}
+		if mb.PartStallTimeout > 0 {
+			v1mb.PartStallTimeout = mb.PartStallTimeout.String()
+		}
+		v1.Reincarnate = &V1ReincarnateConfig{MoveBundle: v1mb}
 	}
 
 	// OIDC Login config (external OIDC provider for web login)
@@ -5643,7 +6468,7 @@ func ConvertGlobalToV1ServerConfig(gc *GlobalConfig) *V1ServerConfig {
 	}
 
 	// OIDC Identity Provider config
-	if gc.OIDC.Enabled || gc.OIDC.IssuerURL != "" || len(gc.OIDC.UserTokenAudiences) > 0 || gc.OIDC.UserTokenLifetime != 0 {
+	if gc.OIDC.Enabled || gc.OIDC.IssuerURL != "" || len(gc.OIDC.UserTokenAudiences) > 0 || gc.OIDC.UserTokenLifetime != 0 || gc.OIDC.AgentIdentityTokens {
 		oidc := gc.OIDC
 		v1.OIDC = &oidc
 	}
@@ -5950,7 +6775,7 @@ func detectDirSettingsFormat(dir string) (hasVersioned bool, missingSchemaVersio
 	if path == "" {
 		return false, false
 	}
-	data, err := os.ReadFile(path)
+	data, err := readSettingsFileSafe(dir, path)
 	if err != nil {
 		return false, false
 	}
@@ -6057,7 +6882,7 @@ func unrecognizedSettingsFormatWarnings(projectPath string) []string {
 		if path == "" {
 			continue
 		}
-		data, err := os.ReadFile(path)
+		data, err := readSettingsFileSafe(dir, path)
 		if err != nil || len(data) == 0 {
 			continue
 		}
@@ -6293,7 +7118,6 @@ type MigrationResult struct {
 	BackupPath       string   `json:"backup_path"`        // path of backup file created
 	Format           string   `json:"format"`             // "legacy" or "versioned" (already up-to-date)
 	Warnings         []string `json:"warnings"`           // deprecation warnings from AdaptLegacySettings
-	StateMigrated    bool     `json:"state_migrated"`     // true if hub.lastSyncedAt was moved to state.yaml
 	ServerMigrated   bool     `json:"server_migrated"`    // true if server.yaml was merged into settings
 	ServerBackupPath string   `json:"server_backup_path"` // path of server.yaml backup created
 	WasJSON          bool     `json:"was_json"`           // true if source was .json format
@@ -6313,6 +7137,9 @@ func LoadSingleFileVersioned(dir string) (*VersionedSettings, error) {
 // lock for dir when the caller holds it (the legacy-key migration then
 // writes under it), else nil.
 func loadSingleFileVersioned(held *SettingsLock, dir string) (*VersionedSettings, error) {
+	if err := checkProjectSettingsNoSymlink(dir); err != nil {
+		return nil, err
+	}
 	settingsPath := GetSettingsPath(dir)
 	if settingsPath == "" {
 		// No file exists yet — return empty versioned settings
@@ -6325,7 +7152,7 @@ func loadSingleFileVersioned(held *SettingsLock, dir string) (*VersionedSettings
 	// filesystem, not owner): the value to use in memory for this call.
 	_, override := migrateProjectSettingsFileHeld(settingsPath, held)
 
-	data, err := os.ReadFile(settingsPath)
+	data, err := readSettingsFileSafe(dir, settingsPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read %s: %w", settingsPath, err)
 	}
@@ -6479,11 +7306,20 @@ func versionedSettingEditFor(key, value string) (versionedSettingEdit, error) {
 // updateVersionedSettingYAML applies edit to the YAML settings file at
 // settingsPath (or creates dir/settings.yaml when settingsPath is empty).
 func updateVersionedSettingYAML(lock *SettingsLock, dir, settingsPath string, edit versionedSettingEdit) error {
+	if err := checkProjectSettingsNoSymlink(dir); err != nil {
+		return err
+	}
 	targetPath := settingsPath
 	var orig []byte
 	var override string
 	if targetPath == "" {
-		if err := os.MkdirAll(dir, 0755); err != nil {
+		if !isGlobalDirEntry(dir) {
+			d, err := openCreateScionDir(dir, 0o755, scionfs.Options{Policy: scionfs.PolicyProjectReadOnly})
+			if err != nil {
+				return fmt.Errorf("failed to create directory %s: %w", dir, err)
+			}
+			_ = d.Close()
+		} else if err := os.MkdirAll(dir, 0755); err != nil {
 			return fmt.Errorf("failed to create directory %s: %w", dir, err)
 		}
 		targetPath = newSettingsFilePath(dir)
@@ -6492,7 +7328,7 @@ func updateVersionedSettingYAML(lock *SettingsLock, dir, settingsPath string, ed
 		// under the lock this write holds.
 		_, override = migrateProjectSettingsFileHeld(targetPath, lock)
 		var err error
-		if orig, err = os.ReadFile(targetPath); err != nil {
+		if orig, err = readSettingsFileSafe(dir, targetPath); err != nil {
 			return fmt.Errorf("failed to read %s: %w", targetPath, err)
 		}
 	}
@@ -6644,6 +7480,44 @@ func writeSettingsFileAtomic(lock *SettingsLock, path string, data []byte) error
 	if err := lock.checkFor(path); err != nil {
 		return err
 	}
+	dir := filepath.Dir(path)
+	if !isGlobalDirEntry(dir) {
+		d, err := openCreateScionDir(dir, 0o755, scionfs.Options{Policy: scionfs.PolicyProjectReadOnly, ExplicitMode: true})
+		if err != nil {
+			return err
+		}
+		defer func() { _ = d.Close() }()
+
+		leaf := filepath.Base(path)
+		mode := fs.FileMode(0o644)
+		if info, statErr := d.Lstat(leaf); statErr == nil {
+			if scionfs.IsSymlinkOrReparse(info.Mode()) {
+				return fmt.Errorf("%w: %s", scionfs.ErrSymlink, path)
+			}
+			if info.Mode().IsRegular() {
+				mode = info.Mode().Perm()
+			}
+		}
+		if beforeAtomicRename != nil {
+			if err := beforeAtomicRename(path, path); err != nil {
+				return fmt.Errorf("replace %s: %w", path, err)
+			}
+		}
+		err = d.WriteFileAtomic(leaf, data, mode)
+		if err != nil && (errors.Is(err, fs.ErrPermission) || errors.Is(err, syscall.EROFS)) {
+			// Preserve in-place write fallback for a writable regular single-link
+			// settings file inside a read-only directory (never following links).
+			if f, _, openErr := d.OpenRead(leaf); openErr == nil {
+				_ = f.Close()
+				if werr := os.WriteFile(path, data, mode); werr != nil {
+					return fmt.Errorf("%w; in-place write also failed: %w", err, werr)
+				}
+				return nil
+			}
+		}
+		return err
+	}
+
 	target, err := resolveSettingsWriteTarget(path)
 	if err != nil {
 		return err
@@ -7286,7 +8160,16 @@ func saveVersionedSettingsInPlace(lock *SettingsLock, dir string, vs *VersionedS
 
 // writeVersionedSettingsFile marshals vs to targetPath in dir.
 func writeVersionedSettingsFile(lock *SettingsLock, dir, targetPath string, vs *VersionedSettings) error {
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := checkProjectSettingsNoSymlink(dir); err != nil {
+		return err
+	}
+	if !isGlobalDirEntry(dir) {
+		d, err := openCreateScionDir(dir, 0o755, scionfs.Options{Policy: scionfs.PolicyProjectReadOnly})
+		if err != nil {
+			return fmt.Errorf("failed to create directory %s: %w", dir, err)
+		}
+		_ = d.Close()
+	} else if err := os.MkdirAll(dir, 0755); err != nil {
 		return fmt.Errorf("failed to create directory %s: %w", dir, err)
 	}
 
@@ -7295,8 +8178,12 @@ func writeVersionedSettingsFile(lock *SettingsLock, dir, targetPath string, vs *
 		return fmt.Errorf("failed to marshal versioned settings: %w", err)
 	}
 
-	if existing, err := os.ReadFile(targetPath); err == nil && bytes.Equal(existing, data) {
+	existing, err := readSettingsFileSafe(dir, targetPath)
+	if err == nil && bytes.Equal(existing, data) {
 		return nil
+	}
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
 	}
 	return writeSettingsFileAtomic(lock, targetPath, data)
 }
@@ -7342,6 +8229,9 @@ var migrateStepHook func(step string)
 // atomically replaces the original or is written beside it, and only then
 // is an original under another name removed.
 func migrateSettingsFileLocked(lock *SettingsLock, dir string, dryRun bool) (*MigrationResult, error) {
+	if err := checkProjectSettingsNoSymlink(dir); err != nil {
+		return nil, err
+	}
 	result := &MigrationResult{}
 
 	// 1. Find settings file
@@ -7354,7 +8244,7 @@ func migrateSettingsFileLocked(lock *SettingsLock, dir string, dryRun bool) (*Mi
 	result.Path = settingsPath
 
 	// 2. Read and detect format
-	data, err := os.ReadFile(settingsPath)
+	data, err := readSettingsFileSafe(dir, settingsPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read %s: %w", settingsPath, err)
 	}
@@ -7433,13 +8323,6 @@ func migrateSettingsFileLocked(lock *SettingsLock, dir string, dryRun bool) (*Mi
 		}
 	}
 
-	// 5. Handle hub.lastSyncedAt: migrate to state.yaml (written in step 7b,
-	// once the output has passed every check, so a failed migration leaves
-	// nothing changed).
-	if legacy.Hub != nil && legacy.Hub.LastSyncedAt != "" {
-		result.StateMigrated = true
-	}
-
 	// 6. Validate the output
 	outputData, err := yamlv3.Marshal(vs)
 	if err != nil {
@@ -7498,18 +8381,6 @@ func migrateSettingsFileLocked(lock *SettingsLock, dir string, dryRun bool) (*Mi
 	// 7. If dryRun, return result without writing
 	if dryRun {
 		return result, nil
-	}
-
-	// 7b. Write hub.lastSyncedAt to state.yaml (see step 5).
-	if result.StateMigrated {
-		state, err := LoadProjectState(dir)
-		if err != nil {
-			return nil, fmt.Errorf("failed to load project state: %w", err)
-		}
-		state.LastSyncedAt = legacy.Hub.LastSyncedAt
-		if err := saveProjectStateLocked(lock, dir, state); err != nil {
-			return nil, fmt.Errorf("failed to save project state: %w", err)
-		}
 	}
 
 	// 8. Back up the original settings file, leaving it in place.
@@ -7614,7 +8485,8 @@ func loadServerConfigOnly(path string) (*GlobalConfig, error) {
 	}
 	// trustedProxies: [] is an explicit choice (trust no proxy), so the
 	// migrated settings.yaml keeps it (ConvertGlobalToV1ServerConfig).
-	gc.TrustedProxiesSet = k.Exists("trustedProxies")
+	// A YAML null is treated as unset, matching settings.yaml.
+	gc.TrustedProxiesSet = k.Exists("trustedProxies") && k.Get("trustedProxies") != nil
 	return &gc, nil
 }
 

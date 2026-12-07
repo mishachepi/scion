@@ -291,13 +291,24 @@ func (s *ScheduleStore) CreateScheduledExecRun(ctx context.Context, run *store.S
 			return err
 		}
 		if fid != nil {
-			if _, err := c.TriggerFire.Update().
-				Where(triggerfire.IDEQ(*fid), triggerfire.StatusEQ(store.TriggerFireStatusFiring)).
+			firePreds := []predicate.TriggerFire{
+				triggerfire.IDEQ(*fid),
+				triggerfire.StatusEQ(store.TriggerFireStatusFiring),
+			}
+			if run.ExpectedFireAttempts != nil {
+				firePreds = append(firePreds, triggerfire.AttemptsEQ(*run.ExpectedFireAttempts))
+			}
+			affected, err := c.TriggerFire.Update().
+				Where(firePreds...).
 				SetStatus(store.TriggerFireStatusFired).
 				SetResultRef(run.FireID).
 				SetTargetAgentID(aid).
-				Save(ctx); err != nil {
+				Save(ctx)
+			if err != nil {
 				return mapError(err)
+			}
+			if affected != 1 {
+				return store.ErrScheduledExecEventClosed
 			}
 			// Bind any active unbound subject claim held by this fire so
 			// skip-mode claims stay held for the lifetime of the exec run.
@@ -504,8 +515,13 @@ func (s *ScheduleStore) FinishScheduledExecRun(ctx context.Context, fin store.Sc
 		finishedAt = time.Now()
 	}
 	finishedUTC := finishedAt.UTC().Truncate(time.Microsecond)
-	var won bool
+	var (
+		won            bool
+		releasedClaims int
+	)
 	err := runInEntTx(ctx, s.client, s.inTx, func(c *ent.Client) error {
+		won = false
+		releasedClaims = 0
 		runRow, err := c.ScheduledExecRun.Query().
 			Where(ownerPred, scheduledexecrun.FinishedAtIsNil()).
 			Only(ctx)
@@ -571,6 +587,18 @@ func (s *ScheduleStore) FinishScheduledExecRun(ctx context.Context, fin store.Sc
 				}
 			}
 		} else if runRow.FireID != nil {
+			// Lock order (I-1): always lock the triggers row before updating
+			// trigger_fires, matching FlushTriggerEventCounters and
+			// DeleteTriggersByProject to prevent PG 40P01 deadlocks.
+			tf, tfGetErr := c.TriggerFire.Get(ctx, *runRow.FireID)
+			if tfGetErr != nil && !ent.IsNotFound(tfGetErr) {
+				return mapError(tfGetErr)
+			}
+			if tfGetErr == nil {
+				if lErr := c.Trigger.UpdateOneID(tf.TriggerID).SetUpdated(time.Now().UTC()).Exec(ctx); lErr != nil && !ent.IsNotFound(lErr) {
+					return mapError(lErr)
+				}
+			}
 			fireStatus := triggerFireStatusForFinish(fin)
 			fireErr := fin.FireError
 			if fireErr == "" {
@@ -593,26 +621,31 @@ func (s *ScheduleStore) FinishScheduledExecRun(ctx context.Context, fin store.Sc
 			if _, err := upd.Save(ctx); err != nil {
 				return mapError(err)
 			}
-			if tf, getErr := c.TriggerFire.Get(ctx, *runRow.FireID); getErr == nil {
+			if tfGetErr == nil {
 				if err := recordTriggerFireOnClient(ctx, c, tf.TriggerID, finishedUTC, fireStatus, fireErr); err != nil && !errors.Is(err, store.ErrNotFound) {
 					return err
 				}
 			}
-			if _, err := c.TriggerSubjectClaim.Update().
+			released, err := c.TriggerSubjectClaim.Update().
 				Where(
 					triggersubjectclaim.FireIDEQ(*runRow.FireID),
 					triggersubjectclaim.StateEQ(store.TriggerSubjectClaimStateActive),
 				).
 				SetState(store.TriggerSubjectClaimStateReleased).
 				SetReleasedAt(finishedUTC).
-				Save(ctx); err != nil {
+				Save(ctx)
+			if err != nil {
 				return mapError(err)
 			}
+			releasedClaims = released
 		}
 		return nil
 	})
 	if err != nil {
 		return false, err
+	}
+	if won && fin.ReleasedClaims != nil {
+		*fin.ReleasedClaims = releasedClaims
 	}
 	return won, nil
 }

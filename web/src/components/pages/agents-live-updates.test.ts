@@ -128,6 +128,7 @@ describe('scion-page-agents live updates (agents-changed -> mergeChanged)', () =
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     localStorage.clear();
+    window.history.replaceState(null, '', '/agents');
   });
 
   it('merges a status delta in place, preserving identity for every untouched agent, and adds an SSE-created agent under scope all with no extra request', async () => {
@@ -355,7 +356,7 @@ describe('scion-page-agents live updates (agents-changed -> mergeChanged)', () =
       'fetch',
       vi.fn((input: string | URL | Request) => {
         const url = requestUrl(input);
-        if (url.includes('scope=mine')) {
+        if (url.includes('q=is%3Amine')) {
           return Promise.resolve(jsonResponse({ agents: initial, _capabilities: { actions: [] } }));
         }
         return Promise.resolve(jsonResponse({ agents: [], _capabilities: { actions: [] } }));
@@ -620,7 +621,6 @@ describe('scion-page-agents live updates (agents-changed -> mergeChanged)', () =
 
     type Internals = {
       handleAgentAction(id: string, action: string, event?: MouseEvent): Promise<void>;
-      setPhaseFilter(p: string): void;
     };
     const actionable = (id: string, o: Partial<Agent> = {}): Agent =>
       agent(id, { _capabilities: { actions: ['read', 'lifecycle', 'delete'] }, ...o });
@@ -757,6 +757,58 @@ describe('scion-page-agents live updates (agents-changed -> mergeChanged)', () =
       expect(await banners(el)).toEqual([]);
     });
 
+    it('Force on a held row survives SSE held republishes and held -> deleting -> held retry ticks with no project seeded (ptone/scion#10611)', async () => {
+      const heldRest = {
+        ...base,
+        state: 'held' as const,
+        code: 'capture_pending',
+        error: 'transcript capture pending',
+        canForceDelete: true,
+      };
+      stub([actionable('a1', { deletion: heldRest })]);
+      const el = await mount();
+      expect(stateManager.getProject('p1')).toBeUndefined();
+
+      let [banner] = await banners(el);
+      expect(banner.shadowRoot?.querySelector('.force')).not.toBeNull();
+
+      // SSE held status delta omits canForceDelete.
+      handleUpdate('agent.a1.status', {
+        deletion: {
+          ...base,
+          state: 'held',
+          code: 'capture_pending',
+          error: 'still capturing',
+        },
+      });
+      await flush();
+      await el.updateComplete;
+      [banner] = await banners(el);
+      expect(banner.shadowRoot?.querySelector('.force')).not.toBeNull();
+
+      // Retry tick transitions held -> deleting -> held without canForceDelete.
+      handleUpdate('agent.a1.status', {
+        deletion: { ...liveDeleting, claim: 2 },
+      });
+      await flush();
+      await el.updateComplete;
+      expect(await banners(el)).toEqual([]);
+
+      handleUpdate('agent.a1.status', {
+        deletion: {
+          ...base,
+          claim: 2,
+          state: 'held',
+          code: 'capture_pending',
+          error: 'retry 2 still capturing',
+        },
+      });
+      await flush();
+      await el.updateComplete;
+      [banner] = await banners(el);
+      expect(banner.shadowRoot?.querySelector('.force')).not.toBeNull();
+    });
+
     it('Retry runs a normal DELETE without a confirm; Force asks and sends ?force=true', async () => {
       const mutations = stub([actionable('a1')], () => new Response(null, { status: 502 }));
       const el = await mount();
@@ -887,7 +939,7 @@ describe('scion-page-agents live updates (agents-changed -> mergeChanged)', () =
       expect(button).toBeDefined();
       button!.click();
       await el.updateComplete;
-      expect(localStorage.getItem('scion-filter-agents-phase')).toBe('stopping');
+      expect(new URLSearchParams(window.location.search).get('q')).toBe('phase:stopping');
       expect(shown()).toEqual(['a1']);
 
       handleUpdate('agent.a2.status', { phase: 'stopping' }); // enters
@@ -933,7 +985,7 @@ describe('scion-page-agents live updates (agents-changed -> mergeChanged)', () =
       const agentsRequests = urls.filter((u) => u.startsWith('/api/v1/agents'));
       expect(agentsRequests.length).toBeGreaterThan(0);
       for (const u of agentsRequests) {
-        expect(new URL(u, 'http://x').searchParams.get('phase')).toBe('stopping');
+        expect(new URL(u, 'http://x').searchParams.get('q')).toBe('phase:stopping');
       }
       await vi.waitFor(() =>
         expect(el.shadowRoot?.querySelector('.filter-bar button.active')?.textContent?.trim()).toBe(

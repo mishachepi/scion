@@ -370,10 +370,12 @@ func TestHubInstanceSnapshot_Features(t *testing.T) {
 
 	stats := api.HubInstanceStats{Features: hubInstanceFeatures()}
 	snap := hubInstanceSnapshotFromChecks("hub-a", "v1", map[string]string{"database": "healthy"}, stats)
-	assert.Equal(t, []string{api.HubInstanceFeatureAsyncStartV1}, snap.Stats.Features)
+	assert.Equal(t, hubInstanceFeatures(), snap.Stats.Features)
+	assert.Contains(t, snap.Stats.Features, api.HubInstanceFeatureAsyncStartV1)
 	var stored api.HubInstanceStats
 	require.NoError(t, json.Unmarshal(snap.statsJSON(), &stored))
-	assert.Equal(t, []string{api.HubInstanceFeatureAsyncStartV1}, stored.Features)
+	assert.Equal(t, hubInstanceFeatures(), stored.Features)
+	assert.Contains(t, stored.Features, api.HubInstanceFeatureAsyncStartV1)
 
 	without := hubInstanceSnapshotFromChecks("hub-a", "v1", map[string]string{"database": "healthy"}, api.HubInstanceStats{})
 	assert.NotEqual(t, string(snap.material()), string(without.material()), "Features is material")
@@ -409,11 +411,11 @@ var asyncStartPhaseReadAllowlist = map[string]int{
 	"handlers_agent_lifecycle.go:handleStopAllAgents: if agent.Phase != string(state.PhaseRunning) && !wasIdleSuspending {":                            1,
 	"handlers_agent_lifecycle.go:handleStopAllAgents: if startInFlightPhase(agent.Phase) {":                                                            1,
 	"handlers_agent_lifecycle.go:updateAgentStatus: oldPhase := agent.Phase":                                                                           1,
-	// Pre-action snapshots for third-party notice dedup (ptone/scion#8695);
-	// not start-path selectors.
-	"handlers_agent_lifecycle.go:handleAgentLifecycle: preActionPhase, preActionSuspendReason := agent.Phase, agent.SuspendReason": 1,
-	"handlers_agent_lifecycle.go:queueOfflineStop: preActionPhase, preActionSuspendReason := agent.Phase, agent.SuspendReason":     1,
-	"handlers_agent_lifecycle.go:suspendAgent: preActionPhase, preActionSuspendReason := agent.Phase, agent.SuspendReason":         1,
+	// Pre-action snapshots for third-party notice dedup (ptone/scion#8695)
+	// and forced-suspend audit; not start-path selectors.
+	"handlers_agent_lifecycle.go:handleAgentLifecycle: preActionPhase, preActionSuspendReason := agent.Phase, agent.SuspendReason":                            1,
+	"handlers_agent_lifecycle.go:queueOfflineStop: preActionPhase, preActionSuspendReason := agent.Phase, agent.SuspendReason":                                1,
+	"handlers_agent_lifecycle.go:suspendAgent: preActionPhase, preActionSuspendReason, preActionActivity := agent.Phase, agent.SuspendReason, agent.Activity": 1,
 	// A write guard, not a branch selector: the message reapply after a
 	// refined report writes only while the row is still in the phase it read.
 	"start_claim.go:reapplyStartLaunchFailureMessage: err := s.store.UpdateAgentStatus(wctx, a.ID, store.AgentStatusUpdate{Message: msg, IfPhase: a.Phase})": 1,

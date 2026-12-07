@@ -39,6 +39,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/authz"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/permissions"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/google/uuid"
@@ -235,6 +236,47 @@ func TestProjectUAT_AttachDeniedForOtherMembersAgents(t *testing.T) {
 				"%s must not attach to another member's agent: %s", tc.name, rec.Body.String())
 		})
 	}
+}
+
+// TestProjectUAT_AttachBindingAuthorizedForOtherMembersAgent confirms that
+// while the built-in project roles restrict agent:attach UATs to the holder's
+// own agents and their descendants (TestProjectUAT_AttachDeniedForOtherMembersAgents),
+// authorization is binding-based: a system-scope super-admin binding or a
+// custom project role granting agent.attach also authorizes an agent:attach
+// UAT against another member's agent (ptone/scion#2741).
+func TestProjectUAT_AttachBindingAuthorizedForOtherMembersAgent(t *testing.T) {
+	srv, s := testServer(t)
+	projectID := tid("uatp-binding-attach-project")
+	ownerID := tid("uatp-binding-attach-owner")
+	otherID := tid("uatp-binding-attach-other")
+	createRS1Project(t, s, projectID, ownerID)
+	uatpMember(t, s, projectID, otherID)
+	otherAgent := uatpAgent(t, s, projectID, otherID, t.Name(), otherID)
+
+	t.Run("super-admin system binding attaches to another member's agent", func(t *testing.T) {
+		superAdminID := tid("uatp-binding-attach-superadmin")
+		createTestUserWithRole(t, s, superAdminID, superAdminID+"@test.com", "admin", store.SystemRoleSuperAdmin)
+
+		uatKey, _, err := srv.uatService.CreateToken(rs4MintContext(superAdminID), superAdminID, "superadmin-attach-other",
+			projectID, []string{"agent:attach"}, nil)
+		require.NoError(t, err, "super-admin should be able to mint agent:attach UAT")
+
+		rec := doRequestWithUAT(t, srv, uatKey, http.MethodGet, "/api/v1/agents/"+otherAgent.ID+"/pty", nil)
+		assertAuthorizedPTY(t, rec, "super-admin system binding should authorize agent:attach UAT on another member's agent: %s", rec.Body.String())
+	})
+
+	t.Run("custom project role granting agent.attach attaches to another member's agent", func(t *testing.T) {
+		customUserID := tid("uatp-binding-attach-custom")
+		uatpMember(t, s, projectID, customUserID)
+		grantPermissionViaRoleBinding(t, s, customUserID, "agent.attach", store.RoleScopeProject, projectID)
+
+		uatKey, _, err := srv.uatService.CreateToken(rs4MintContext(customUserID), customUserID, "custom-attach-other",
+			projectID, []string{"agent:attach"}, nil)
+		require.NoError(t, err, "user with custom project role granting agent.attach should be able to mint agent:attach UAT")
+
+		rec := doRequestWithUAT(t, srv, uatKey, http.MethodGet, "/api/v1/agents/"+otherAgent.ID+"/pty", nil)
+		assertAuthorizedPTY(t, rec, "custom project role granting agent.attach should authorize agent:attach UAT on another member's agent: %s", rec.Body.String())
+	})
 }
 
 // TestProjectUAT_OwnerAdminPortAccessOnMembersAgent pins use-time behaviour
@@ -978,11 +1020,18 @@ func TestProjectRoles_AttachAndPortAccessLockIn(t *testing.T) {
 	// project.manage_visitors; owner R10 added artifact.steward;
 	// R11/R9/R6 added project.chat_post; R12/R10/R7 added github_trigger.{comment,configure};
 	// R13/R11/R8 added trigger.* and webhook_endpoint.* (ptone/scion#8028);
-	// R14/R12/R9 added message policy permissions (ptone/scion#8047).
+	// R14/R12/R9 added message policy permissions (ptone/scion#8047);
+	// R15/R13 added webhook_endpoint.update (ptone/scion#8060);
+	// R16/R14/R10 added webhook_endpoint.send (ptone/scion#8061);
+	// R17/R15 added project.manage_system_one_instances (ptone/scion#8045);
+	// R18/R16/R11 added artifact.request_review (ptone/scion#9296);
+	// R19/R17 added project.trajectory.read (ptone/scion#9250);
+	// R20/R18/R12 added system_one.evaluate (ptone/scion#10138);
+	// R21/R19 added project.trajectory.force_delete (ptone/scion#9254).
 	revisions := map[string]int{
-		store.ProjectRoleOwner:  14,
-		store.ProjectRoleAdmin:  12,
-		store.ProjectRoleMember: 9,
+		store.ProjectRoleOwner:  21,
+		store.ProjectRoleAdmin:  19,
+		store.ProjectRoleMember: 12,
 	}
 	portAccess := map[string]bool{
 		store.ProjectRoleOwner: true,
@@ -1454,7 +1503,7 @@ func TestProjectUAT_EnforceUATConstraintsFailsClosedOnUnsupportedPrincipal(t *te
 	scoped := NewScopedUserIdentity(NewAuthenticatedUser(ownerID, ownerID+"@test.com", "Owner", "member", "api"), projectID, []string{"agent:read"})
 	principal := PrincipalContext{Kind: PrincipalKindAgent, ID: ownerID}
 
-	decision := srv.authzService.enforceUATConstraints(ctx, principal, scoped, agentResource(agent), ActionRead, "agent.read")
+	decision := srv.authzService.EnforceUATConstraints(ctx, principal, scoped, agentResource(agent), ActionRead, "agent.read")
 	require.NotNil(t, decision, "an unsupported principal kind must deny, not pass through as nil")
 	assert.False(t, decision.Allowed)
 	assert.Equal(t, "token holder lacks active access to the target project", decision.Reason)
@@ -1511,7 +1560,7 @@ func TestProjectUAT_EnforceUATConstraintsFailsClosedOnConstraintLoadError(t *tes
 	// that specific branch: it denies, and because the error is a store
 	// fault the deny is tagged as a resolution error (IsIndeterminate).
 	scoped := NewScopedUserIdentity(NewAuthenticatedUser(superAdminID, superAdminID+"@test.com", "Admin", "admin", "api"), projectID, []string{"agent:attach"})
-	decision := srv.authzService.enforceUATConstraints(context.Background(), principalContextForIdentity(scoped), scoped, agentResource(agent), ActionAttach, "agent.attach")
+	decision := srv.authzService.EnforceUATConstraints(context.Background(), principalContextForIdentity(scoped), scoped, agentResource(agent), ActionAttach, "agent.attach")
 	require.NotNil(t, decision, "step-1 gate must deny on a ProjectTargetAdmission error")
 	assert.False(t, decision.Allowed)
 	assert.Equal(t, "token holder lacks active access to the target project", decision.Reason)
@@ -1534,14 +1583,14 @@ func TestProjectUAT_EnforceUATConstraintsBindingLookupErrorIsIndeterminate(t *te
 	principal := principalContextForIdentity(scoped)
 
 	// Sanity: without an injected failure the gate admits.
-	require.Nil(t, srv.authzService.enforceUATConstraints(context.Background(), principal, scoped, agentResource(agent), ActionAttach, "agent.attach"),
+	require.Nil(t, srv.authzService.EnforceUATConstraints(context.Background(), principal, scoped, agentResource(agent), ActionAttach, "agent.attach"),
 		"sanity: a project owner's attach-scoped UAT should pass the gate")
 
 	failing := &r2FailingStore{failListBindings: fmt.Errorf("injected: binding lookup failure")}
 	restore := installFailStore(srv, failing)
 	defer restore()
 
-	decision := srv.authzService.enforceUATConstraints(context.Background(), principal, scoped, agentResource(agent), ActionAttach, "agent.attach")
+	decision := srv.authzService.EnforceUATConstraints(context.Background(), principal, scoped, agentResource(agent), ActionAttach, "agent.attach")
 	require.NotNil(t, decision, "a binding lookup failure must deny")
 	assert.False(t, decision.Allowed)
 	assert.Equal(t, DenyCauseResolutionError, decision.DenyCause)
@@ -1568,10 +1617,10 @@ func TestProjectUAT_EnforceUATConstraintsMissingUserIsPolicyDeny(t *testing.T) {
 	principal := principalContextForIdentity(scoped)
 
 	_, _, evidenceErr := srv.authzService.ProjectMembershipEvidence(context.Background(), principal, projectID)
-	require.ErrorIs(t, evidenceErr, ErrProjectAccessDenied)
+	require.ErrorIs(t, evidenceErr, authz.ErrProjectAccessDenied)
 	assert.False(t, isProjectAccessLookupFault(evidenceErr), "a missing user must not be classified as a lookup fault")
 
-	decision := srv.authzService.enforceUATConstraints(context.Background(), principal, scoped, agentResource(agent), ActionAttach, "agent.attach")
+	decision := srv.authzService.EnforceUATConstraints(context.Background(), principal, scoped, agentResource(agent), ActionAttach, "agent.attach")
 	require.NotNil(t, decision, "a missing holder must deny")
 	assert.False(t, decision.Allowed)
 	assert.Equal(t, "token holder lacks active access to the target project", decision.Reason)

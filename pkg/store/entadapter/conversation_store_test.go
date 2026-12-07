@@ -313,19 +313,23 @@ func TestUpsertConversationByExternalRef_UpdateIfExists(t *testing.T) {
 	r1, err := s.UpsertConversationByExternalRef(ctx, conv1)
 	require.NoError(t, err)
 
-	// Second upsert with same (surface, external_ref) updates
+	// Second upsert with same (surface, external_ref) updates activity/parent_ref
+	// but preserves the existing display_name (create-only, protecting user
+	// renames and P2's webchat_topic mirror).
 	conv2 := &store.Conversation{
 		Kind:        "group",
 		Surface:     "slack",
 		ExternalRef: "C99999",
+		ParentRef:   "parent-chan-1",
 		DisplayName: "updated-name",
 	}
 	r2, err := s.UpsertConversationByExternalRef(ctx, conv2)
 	require.NoError(t, err)
 
-	// Same conversation
+	// Same conversation; ParentRef updated, DisplayName preserved.
 	assert.Equal(t, r1.ID, r2.ID)
-	assert.Equal(t, "updated-name", r2.DisplayName)
+	assert.Equal(t, "parent-chan-1", r2.ParentRef)
+	assert.Equal(t, "original-name", r2.DisplayName)
 }
 
 func TestUpsertConversationByExternalRef_EmptyDisplayNamePreservesExisting(t *testing.T) {
@@ -673,9 +677,10 @@ func TestUpsertConversationByExternalRef_FieldClassification(t *testing.T) {
 	r3, err := s.UpsertConversationByExternalRef(ctx, overwrite)
 	require.NoError(t, err)
 
-	// Bucket C — non-empty input DOES overwrite.
+	// Bucket C — non-empty input DOES overwrite (DisplayName is create-only so
+	// inbound upserts never overwrite user renames or drift from webchat_topic).
 	t.Run("C_overwrite_when_nonempty", func(t *testing.T) {
-		assert.Equal(t, "Updated Name", r3.DisplayName, "DisplayName must update when non-empty")
+		assert.Equal(t, "Original Name", r3.DisplayName, "DisplayName is create-only and must not be overwritten on upsert")
 		assert.Equal(t, "orphaned", r3.DriftState, "DriftState must update when non-empty")
 		require.NotNil(t, r3.ProjectID)
 		assert.Equal(t, projectID, *r3.ProjectID, "ProjectID must stay the same")
@@ -692,6 +697,7 @@ func TestUpsertConversationByExternalRef_FieldClassification(t *testing.T) {
 			Kind:        "group",
 			Surface:     "native",
 			ExternalRef: initial.ExternalRef,
+			ParentRef:   "other-parent",
 			DisplayName: "Other Name",
 			ProjectID:   &otherProjectID,
 		})
@@ -700,7 +706,8 @@ func TestUpsertConversationByExternalRef_FieldClassification(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, got.ProjectID)
 		assert.Equal(t, projectID, *got.ProjectID)
-		assert.Equal(t, "Updated Name", got.DisplayName, "a refused upsert writes nothing")
+		assert.Equal(t, "parent-updated", got.ParentRef, "a refused upsert writes nothing")
+		assert.Equal(t, "Original Name", got.DisplayName, "a refused upsert writes nothing")
 
 		projectless := &store.Conversation{
 			Kind:        "group",
@@ -764,20 +771,22 @@ func TestUpsertConversationByExternalRef_KeepsOwningProject(t *testing.T) {
 	assert.Equal(t, agentA, *after.DefaultAgentID, "default agent")
 	assert.True(t, before.LastActivityAt.Equal(after.LastActivityAt), "last activity")
 
-	// The owning project (and no project) still update the row.
+	// The owning project (and no project) still update mutable fields; DisplayName stays create-only.
 	same, err := s.UpsertConversationByExternalRef(ctx, &store.Conversation{
-		Kind: "group", Surface: "slack", ExternalRef: ref, DisplayName: "Thread A2", ProjectID: &projectA,
+		Kind: "group", Surface: "slack", ExternalRef: ref, ParentRef: "parent-a2", DisplayName: "Thread A2", ProjectID: &projectA,
 	})
 	require.NoError(t, err)
 	assert.Equal(t, created.ID, same.ID)
-	assert.Equal(t, "Thread A2", same.DisplayName)
+	assert.Equal(t, "parent-a2", same.ParentRef)
+	assert.Equal(t, "Thread A", same.DisplayName)
 
 	none, err := s.UpsertConversationByExternalRef(ctx, &store.Conversation{
-		Kind: "group", Surface: "slack", ExternalRef: ref, DisplayName: "Thread A3",
+		Kind: "group", Surface: "slack", ExternalRef: ref, ParentRef: "parent-a3", DisplayName: "Thread A3",
 	})
 	require.NoError(t, err)
 	assert.Equal(t, created.ID, none.ID)
-	assert.Equal(t, "Thread A3", none.DisplayName)
+	assert.Equal(t, "parent-a3", none.ParentRef)
+	assert.Equal(t, "Thread A", none.DisplayName)
 	require.NotNil(t, none.ProjectID)
 	assert.Equal(t, projectA, *none.ProjectID, "no project in the request keeps the stored one")
 }
@@ -813,7 +822,7 @@ func TestUpsertConversationByExternalRef_ProjectlessRowStaysProjectless(t *testi
 	stored, err := s.GetConversation(ctx, created.ID)
 	require.NoError(t, err)
 	assert.Nil(t, stored.ProjectID, "stored row has no project")
-	assert.Equal(t, "After", stored.DisplayName)
+	assert.Equal(t, "Before", stored.DisplayName, "DisplayName is create-only")
 	assert.Equal(t, "parent-a", stored.ParentRef)
 	require.NotNil(t, stored.DefaultAgentID)
 	assert.Equal(t, agentA, *stored.DefaultAgentID)
@@ -957,6 +966,51 @@ func TestUpdateConversation_ValidInput(t *testing.T) {
 	conv.DisplayName = "updated"
 	err := s.UpdateConversation(ctx, conv)
 	require.NoError(t, err, "valid input must succeed")
+}
+
+// TestUpdateConversation_PreservesConcurrentLifecycleColumns is the regression
+// test for design §3.2 / criterion 5: a generic UpdateConversation with a stale
+// Conversation snapshot (e.g. changing defaultAgentID or displayName) must not
+// clear archived_at or deleted_at set concurrently.
+func TestUpdateConversation_PreservesConcurrentLifecycleColumns(t *testing.T) {
+	s := newTestConversationStore(t)
+	ctx := context.Background()
+
+	// 1. Concurrent archive is preserved when a stale copy is saved.
+	convA := newTestConversation()
+	require.NoError(t, s.CreateConversation(ctx, convA))
+	staleA, err := s.GetConversation(ctx, convA.ID)
+	require.NoError(t, err)
+	assert.Nil(t, staleA.ArchivedAt)
+
+	archivedAt := time.Now().UTC().Truncate(time.Microsecond)
+	require.NoError(t, s.client.Conversation.UpdateOneID(uuid.MustParse(convA.ID)).
+		SetArchivedAt(archivedAt).
+		Exec(ctx))
+
+	staleA.DisplayName = "renamed-after-archive"
+	require.NoError(t, s.UpdateConversation(ctx, staleA))
+
+	gotA, err := s.GetConversation(ctx, convA.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "renamed-after-archive", gotA.DisplayName)
+	require.NotNil(t, gotA.ArchivedAt, "UpdateConversation must not clear concurrent archived_at")
+	assert.True(t, gotA.ArchivedAt.UTC().Equal(archivedAt))
+
+	// 2. Concurrent soft-delete is preserved (never resurrected) when a stale copy is saved.
+	convB := newTestConversation()
+	require.NoError(t, s.CreateConversation(ctx, convB))
+	staleB, err := s.GetConversation(ctx, convB.ID)
+	require.NoError(t, err)
+	assert.Nil(t, staleB.DeletedAt)
+
+	require.NoError(t, s.DeleteConversation(ctx, convB.ID))
+
+	staleB.DisplayName = "renamed-after-delete"
+	require.NoError(t, s.UpdateConversation(ctx, staleB))
+
+	_, err = s.GetConversation(ctx, convB.ID)
+	assert.ErrorIs(t, err, store.ErrNotFound, "UpdateConversation must not resurrect a soft-deleted conversation")
 }
 
 func TestUpsertConversationByExternalRef_NilInput(t *testing.T) {
@@ -2026,4 +2080,170 @@ func TestUpsertConversationByExternalRef_PrimaryKeyClashFails(t *testing.T) {
 
 	_, err = s.GetConversationByExternalRef(ctx, "telegram", "pk-second")
 	assert.ErrorIs(t, err, store.ErrNotFound)
+}
+
+func TestSetConversationArchived(t *testing.T) {
+	s := newTestConversationStore(t)
+	ctx := context.Background()
+
+	oldActivity := time.Now().UTC().Add(-24 * time.Hour).Truncate(time.Microsecond)
+	conv := &store.Conversation{
+		ID:             uuid.NewString(),
+		Kind:           "direct",
+		Surface:        "native",
+		ExternalRef:    "dm:user:a:user:b",
+		LastActivityAt: oldActivity,
+	}
+	require.NoError(t, s.CreateConversation(ctx, conv))
+
+	// 1. Predicate mismatch (cutoff older than last_activity_at) -> ErrNotFound, untouched.
+	tooOld := oldActivity.Add(-time.Hour)
+	t1 := time.Now().UTC().Add(-10 * time.Minute).Truncate(time.Microsecond)
+	_, err := s.SetConversationArchived(ctx, conv.ID, &t1, store.ArchivePredicate{InactiveBefore: &tooOld})
+	require.ErrorIs(t, err, store.ErrNotFound)
+	got, err := s.GetConversation(ctx, conv.ID)
+	require.NoError(t, err)
+	assert.Nil(t, got.ArchivedAt)
+
+	// 2. Archive with matching predicate -> sets ArchivedAt.
+	cutoff := oldActivity.Add(time.Hour)
+	archived, err := s.SetConversationArchived(ctx, conv.ID, &t1, store.ArchivePredicate{InactiveBefore: &cutoff})
+	require.NoError(t, err)
+	require.NotNil(t, archived.ArchivedAt)
+	assert.True(t, archived.ArchivedAt.Equal(t1))
+
+	// 3. Idempotent archive preserves original ArchivedAt.
+	t2 := time.Now().UTC().Truncate(time.Microsecond)
+	archivedAgain, err := s.SetConversationArchived(ctx, conv.ID, &t2, store.ArchivePredicate{})
+	require.NoError(t, err)
+	require.NotNil(t, archivedAgain.ArchivedAt)
+	assert.True(t, archivedAgain.ArchivedAt.Equal(t1), "idempotent archive must preserve original archivedAt")
+
+	// 4. Unarchive clears ArchivedAt (and is idempotent).
+	unarchived, err := s.SetConversationArchived(ctx, conv.ID, nil, store.ArchivePredicate{})
+	require.NoError(t, err)
+	assert.Nil(t, unarchived.ArchivedAt)
+
+	unarchivedAgain, err := s.SetConversationArchived(ctx, conv.ID, nil, store.ArchivePredicate{})
+	require.NoError(t, err)
+	assert.Nil(t, unarchivedAgain.ArchivedAt)
+
+	// 5. Soft-deleted conversation -> ErrNotFound.
+	require.NoError(t, s.DeleteConversation(ctx, conv.ID))
+	_, err = s.SetConversationArchived(ctx, conv.ID, &t2, store.ArchivePredicate{})
+	assert.ErrorIs(t, err, store.ErrNotFound)
+}
+
+func TestConversationFilter_Archived(t *testing.T) {
+	s := newTestConversationStore(t)
+	ctx := context.Background()
+
+	aliceID := uuid.NewString()
+	peer1 := uuid.NewString()
+	peer2 := uuid.NewString()
+
+	activeConv := &store.Conversation{
+		ID:          uuid.NewString(),
+		Kind:        "direct",
+		Surface:     "native",
+		ExternalRef: "dm:user:" + aliceID + ":user:" + peer1,
+	}
+	archivedConv := &store.Conversation{
+		ID:          uuid.NewString(),
+		Kind:        "direct",
+		Surface:     "native",
+		ExternalRef: "dm:user:" + aliceID + ":user:" + peer2,
+	}
+	require.NoError(t, s.CreateConversation(ctx, activeConv))
+	require.NoError(t, s.CreateConversation(ctx, archivedConv))
+	require.NoError(t, s.AddParticipant(ctx, &store.ConversationParticipant{
+		ConversationID: activeConv.ID, PrincipalKind: "user", PrincipalID: aliceID, Role: "member",
+	}))
+	require.NoError(t, s.AddParticipant(ctx, &store.ConversationParticipant{
+		ConversationID: archivedConv.ID, PrincipalKind: "user", PrincipalID: aliceID, Role: "member",
+	}))
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	_, err := s.SetConversationArchived(ctx, archivedConv.ID, &now, store.ArchivePredicate{})
+	require.NoError(t, err)
+
+	// ListConversations default ("") -> exclude archived.
+	res, err := s.ListConversations(ctx, store.ConversationFilter{}, store.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, res.Items, 1)
+	assert.Equal(t, activeConv.ID, res.Items[0].ID)
+
+	// ListConversations ArchivedOnly -> only archived.
+	res, err = s.ListConversations(ctx, store.ConversationFilter{Archived: store.ArchivedOnly}, store.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, res.Items, 1)
+	assert.Equal(t, archivedConv.ID, res.Items[0].ID)
+
+	// ListConversations ArchivedInclude -> both.
+	res, err = s.ListConversations(ctx, store.ConversationFilter{Archived: store.ArchivedInclude}, store.ListOptions{})
+	require.NoError(t, err)
+	assert.Len(t, res.Items, 2)
+
+	// GetConversationsForPrincipalFiltered honours exclude / only / include.
+	ex, err := s.GetConversationsForPrincipalFiltered(ctx, "user", aliceID, store.ConversationFilter{Archived: store.ArchivedExclude})
+	require.NoError(t, err)
+	require.Len(t, ex, 1)
+	assert.Equal(t, activeConv.ID, ex[0].ID)
+
+	only, err := s.GetConversationsForPrincipalFiltered(ctx, "user", aliceID, store.ConversationFilter{Archived: store.ArchivedOnly})
+	require.NoError(t, err)
+	require.Len(t, only, 1)
+	assert.Equal(t, archivedConv.ID, only[0].ID)
+
+	inc, err := s.GetConversationsForPrincipalFiltered(ctx, "user", aliceID, store.ConversationFilter{Archived: store.ArchivedInclude})
+	require.NoError(t, err)
+	assert.Len(t, inc, 2)
+}
+
+func TestCreateMessage_AutoUnarchive(t *testing.T) {
+	client := enttest.NewClient(t)
+	cs := NewConversationStore(client)
+	ms := NewMessageStore(client)
+	ctx := context.Background()
+
+	userA := uuid.NewString()
+	userB := uuid.NewString()
+	conv := &store.Conversation{
+		ID:          uuid.NewString(),
+		Kind:        "direct",
+		Surface:     "native",
+		ExternalRef: "dm:user:" + userA + ":user:" + userB,
+	}
+	require.NoError(t, cs.CreateConversation(ctx, conv))
+
+	archTime := time.Now().UTC().Add(-5 * time.Minute).Truncate(time.Microsecond)
+	_, err := cs.SetConversationArchived(ctx, conv.ID, &archTime, store.ArchivePredicate{})
+	require.NoError(t, err)
+
+	// New message with non-zero timestamp clears archived_at (auto-unarchive).
+	msg1 := &store.Message{
+		ID:             uuid.NewString(),
+		ProjectID:      uuid.NewString(),
+		ConversationID: conv.ID,
+		Sender:         "user:" + userA,
+		SenderID:       userA,
+		Recipient:      "user:" + userB,
+		RecipientID:    userB,
+		Msg:            "wake up",
+		Type:           "chat",
+		CreatedAt:      time.Now().UTC(),
+	}
+	require.NoError(t, ms.CreateMessage(ctx, msg1))
+
+	got, err := cs.GetConversation(ctx, conv.ID)
+	require.NoError(t, err)
+	assert.Nil(t, got.ArchivedAt, "new message must clear archived_at")
+
+	// Archive committing after a message stays archived (last-commit-wins).
+	archAfter := time.Now().UTC().Truncate(time.Microsecond)
+	_, err = cs.SetConversationArchived(ctx, conv.ID, &archAfter, store.ArchivePredicate{})
+	require.NoError(t, err)
+	gotAfter, err := cs.GetConversation(ctx, conv.ID)
+	require.NoError(t, err)
+	require.NotNil(t, gotAfter.ArchivedAt, "archive committing after a message must stay archived")
 }

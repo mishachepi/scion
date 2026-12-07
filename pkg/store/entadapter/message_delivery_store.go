@@ -59,6 +59,11 @@ func parseDeliveryUUIDs(ids []string) ([]uuid.UUID, error) {
 // this call reads and decides.
 var bindBeforeTxHook func()
 
+// bindAfterLockHook, when set by a test, runs inside bindOnce's transaction
+// right after SELECT ... FOR UPDATE acquires the row locks and before the
+// bind decision, update, and commit.
+var bindAfterLockHook func()
+
 // bindAttempts bounds BindMessageDelivery's transactions when its
 // conditional update loses to a concurrent writer (which the row lock
 // should prevent; kept as a safety net).
@@ -106,6 +111,9 @@ func (s *BrokerDispatchStore) bindOnce(ctx context.Context, recipientID, deliver
 	rows, err := q.Select(message.FieldRecipientID, message.FieldDispatchState, message.FieldDeliveryID, message.FieldDeliveryOutcome).All(ctx)
 	if err != nil {
 		return store.DeliveryBind{}, false, mapError(err)
+	}
+	if bindAfterLockHook != nil {
+		bindAfterLockHook()
 	}
 	if len(rows) != len(uids) {
 		return store.DeliveryBind{}, false, store.ErrNotFound
@@ -228,31 +236,64 @@ func (s *BrokerDispatchStore) FinishMessageDelivery(ctx context.Context, deliver
 	if err != nil {
 		return 0, err
 	}
-	n, err := s.client.Message.Update().
+	upd := s.client.Message.Update().
 		Where(
 			message.IDIn(uids...),
 			message.DispatchStateEQ(store.MessageDispatchDelivering),
 			message.DeliveryIDEQ(deliveryID),
 		).
 		SetDispatchState(state).
-		SetDeliveryOutcome(outcome).
-		Save(ctx)
+		SetDeliveryOutcome(outcome)
+	if state == store.MessageDispatchDelivered {
+		upd = upd.SetDeliveredAt(time.Now().UTC().Truncate(time.Microsecond))
+	}
+	n, err := upd.Save(ctx)
 	return n, mapError(err)
 }
 
 // MarkMessageDelivered implements store.BrokerDispatchStore.
-func (s *BrokerDispatchStore) MarkMessageDelivered(ctx context.Context, id string) (bool, error) {
+func (s *BrokerDispatchStore) MarkMessageDelivered(ctx context.Context, id string, outcome string) (bool, error) {
 	uid, err := parseUUID(id)
 	if err != nil {
 		return false, err
 	}
-	n, err := s.client.Message.Update().
+	upd := s.client.Message.Update().
 		Where(
 			message.IDEQ(uid),
 			message.DispatchStateIn(store.MessageDispatchPending, store.MessageDispatchDispatched),
 		).
 		SetDispatchState(store.MessageDispatchDelivered).
-		Save(ctx)
+		SetDeliveredAt(time.Now().UTC().Truncate(time.Microsecond))
+	if outcome != "" {
+		upd = upd.SetDeliveryOutcome(outcome)
+	} else {
+		upd = upd.ClearDeliveryOutcome()
+	}
+	n, err := upd.Save(ctx)
+	if err != nil {
+		return false, mapError(err)
+	}
+	return n > 0, nil
+}
+
+// MarkMessageUnconfirmed implements store.BrokerDispatchStore.
+func (s *BrokerDispatchStore) MarkMessageUnconfirmed(ctx context.Context, id string, outcome string) (bool, error) {
+	uid, err := parseUUID(id)
+	if err != nil {
+		return false, err
+	}
+	upd := s.client.Message.Update().
+		Where(
+			message.IDEQ(uid),
+			message.DispatchStateIn(store.MessageDispatchPending, store.MessageDispatchDispatched),
+		).
+		SetDispatchState(store.MessageDispatchPartial)
+	if outcome != "" {
+		upd = upd.SetDeliveryOutcome(outcome)
+	} else {
+		upd = upd.ClearDeliveryOutcome()
+	}
+	n, err := upd.Save(ctx)
 	if err != nil {
 		return false, mapError(err)
 	}

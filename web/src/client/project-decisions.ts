@@ -21,6 +21,7 @@
  */
 
 import { apiFetch, parseApiError } from './api.js';
+import type { MessageArtifactRef } from './artifacts.js';
 import type {
   AnswerView,
   ChoiceOption,
@@ -32,9 +33,11 @@ import type {
 /** Error code returned by the Hub when bounded decisions search times out (D9). */
 export const DECISIONS_SEARCH_TIMEOUT_CODE = 'SEARCH_TIMEOUT';
 
-/** Minimum and maximum rune counts accepted for `q` by `pkg/hub/decisions_project.go` (D1). */
+/** Minimum and maximum pure-text rune counts accepted for `q` by `pkg/hub/decisions_filter_query.go`. */
 export const MIN_DECISIONS_SEARCH_RUNES = 2;
-export const MAX_DECISIONS_SEARCH_RUNES = 256;
+export const MAX_DECISIONS_TEXT_RUNES = 200;
+/** Maximum UTF-8 byte length accepted for filter queries (`filterquery.MaxInputBytes`). */
+export const MAX_DECISIONS_FILTER_QUERY_BYTES = 512;
 
 /** Maximum UTF-8 byte length accepted for `conversation` by `pkg/hub/decisions_project.go`. */
 export const MAX_DECISIONS_CONVERSATION_BYTES = 256;
@@ -98,6 +101,8 @@ export interface ProjectDecisionPromptView {
   canAnswer: boolean;
   disabledReason?: string;
   waitingReasons?: Record<string, ProjectDecisionWaitingReason>;
+  artifacts?: MessageArtifactRef[];
+  artifactsUnavailable?: boolean;
   decisions: DecisionView[];
 }
 
@@ -136,6 +141,7 @@ export interface ProjectDecisionLogEntryView {
   choiceId: string;
   label: string;
   otherText?: string;
+  comment?: string;
   matchedDefault: boolean;
   previousChoiceLabel?: string;
   previousOtherText?: string;
@@ -162,6 +168,33 @@ export interface ProjectDecisionLogEntryView {
   project?: ProjectDecisionProjectRef;
 }
 
+/** Effective settled-decision retention policy for one project (design-8984 §3.5). */
+export interface DecisionRetentionInfo {
+  active: boolean;
+  days: number;
+}
+
+/** Reports which filter facets were truncated at the hub's 500-item cap (design-8985 §3.3). */
+export interface ProjectDecisionFacetsTruncated {
+  agents?: boolean;
+  answerers?: boolean;
+  conversations?: boolean;
+}
+
+/** One suggestion option returned by `/decisions/suggestions`. */
+export interface DecisionSuggestionValue {
+  value: string;
+  help?: string;
+}
+
+/** Response of `GET /api/v1/projects/{id}/decisions/suggestions`. */
+export interface DecisionSuggestionsResponse {
+  key: string;
+  values: DecisionSuggestionValue[];
+  total: number;
+  nextCursor?: string;
+}
+
 /** Response of `GET /api/v1/projects/{id}/decisions?tab=pending`. */
 export interface ProjectPendingDecisionsResponse {
   counts: ProjectDecisionCounts;
@@ -170,6 +203,8 @@ export interface ProjectPendingDecisionsResponse {
   agents: ProjectDecisionActorView[];
   answerers: ProjectDecisionActorView[];
   conversations?: ProjectDecisionConversationView[];
+  retention?: DecisionRetentionInfo | undefined;
+  facetsTruncated?: ProjectDecisionFacetsTruncated;
   nextCursor?: string;
 }
 
@@ -180,6 +215,8 @@ export interface ProjectMadeDecisionsResponse {
   agents: ProjectDecisionActorView[];
   answerers: ProjectDecisionActorView[];
   conversations?: ProjectDecisionConversationView[];
+  retention?: DecisionRetentionInfo | undefined;
+  facetsTruncated?: ProjectDecisionFacetsTruncated;
   nextCursor?: string;
 }
 
@@ -212,6 +249,7 @@ export interface ProjectDecisionsQueryOptions {
   cursor?: string | undefined;
   limit?: number | undefined;
   filter?: MadeDecisionsFilter | undefined;
+  validateQuery?: ((q: string) => boolean) | undefined;
 }
 
 /** Validated URL filter/tab state for the project Decisions page (D10, D11). */
@@ -262,17 +300,41 @@ function trimEdgeSpace(raw: string | undefined | null): string {
 }
 
 /**
- * Normalizes a `q` search query: trims edge whitespace (matching both Go `strings.TrimSpace`
- * and JS `.trim()`), rejects control characters, and requires 2..256 Unicode code points
- * (matching Go's `utf8.RuneCountInString`), returning `''` otherwise.
+ * Normalizes a `q` parameter for the Decisions filter query dialect: trims
+ * edge whitespace, rejects control characters, enforces the 512-byte
+ * `filterquery.MaxInputBytes` bound, and runs an optional caller-supplied
+ * `validateQuery` predicate (kept injected so this module does not pull
+ * `shared/filter-query` into profile-shell/profile-nav closures).
  */
-export function normalizeDecisionsSearchQuery(raw: string | undefined | null): string {
+export function normalizeDecisionsFilterQuery(
+  raw: string | undefined | null,
+  validateQuery?: (q: string) => boolean
+): string {
   const trimmed = trimEdgeSpace(raw);
   if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) return '';
   const runeCount = [...trimmed].length;
-  if (runeCount < MIN_DECISIONS_SEARCH_RUNES || runeCount > MAX_DECISIONS_SEARCH_RUNES) {
+  if (runeCount < MIN_DECISIONS_SEARCH_RUNES) return '';
+  if (new TextEncoder().encode(trimmed).length > MAX_DECISIONS_FILTER_QUERY_BYTES) {
     return '';
   }
+  if (validateQuery) {
+    return validateQuery(trimmed) ? trimmed : '';
+  }
+  if (!trimmed.includes(':') && runeCount > MAX_DECISIONS_TEXT_RUNES) {
+    return '';
+  }
+  return trimmed;
+}
+
+/**
+ * Returns the trimmed raw `q` query parameter (without control chars) for
+ * displaying an invalid URL query in `<scion-filter-box>` with its inline error
+ * while loading the unfiltered list.
+ */
+export function extractRawDecisionsQueryParam(search: string | URLSearchParams): string {
+  const params = typeof search === 'string' ? new URLSearchParams(search) : search;
+  const trimmed = trimEdgeSpace(params.get('q'));
+  if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) return '';
   return trimmed;
 }
 
@@ -331,15 +393,23 @@ function cleanProvenanceValue(raw: string | undefined | null): MadeDecisionsProv
 }
 
 /**
- * Parses URL query parameters on load for `/projects/{id}/decisions`, silently
- * dropping invalid values so malformed or stale links never fail with HTTP 400 (D10, D11).
+ * Parses URL query parameters on load for `/projects/{id}/decisions`.
+ * Invalid values are dropped from the committed filter state so malformed or
+ * stale links never fail with HTTP 400 (D10, D11). Under the decisions query dialect,
+ * `q` is validated with the `decisions` schema parser/validator and the
+ * text-mode 2-rune minimum (200-rune text cap); callers may still read the raw
+ * `q` via `extractRawDecisionsQueryParam()` to show it with its inline error
+ * in `<scion-filter-box>` while loading the unfiltered list.
  */
-export function parseDecisionsUrlState(search: string | URLSearchParams): DecisionsUrlState {
+export function parseDecisionsUrlState(
+  search: string | URLSearchParams,
+  opts?: { validateQuery?: (q: string) => boolean }
+): DecisionsUrlState {
   const params = typeof search === 'string' ? new URLSearchParams(search) : search;
   const rawTab = (params.get('tab') ?? '').trim();
   const tab: 'pending' | 'made' = rawTab === 'made' ? 'made' : 'pending';
 
-  const q = normalizeDecisionsSearchQuery(params.get('q'));
+  const q = normalizeDecisionsFilterQuery(params.get('q'), opts?.validateQuery);
   const conversation = cleanConversationValue(params.get('conversation'));
   const rawAgent = cleanFilterValue(params.get('agent'));
   const agent = isValidDecisionAgentId(rawAgent) ? rawAgent : '';
@@ -385,14 +455,17 @@ export function parseDecisionsUrlState(search: string | URLSearchParams): Decisi
  * leading `?`) suitable for `replaceSearch()` (`history.replaceState`, D10).
  * Default `tab=pending` and empty filters are omitted.
  */
-export function buildDecisionsUrlSearch(state: Partial<DecisionsUrlState>): string {
+export function buildDecisionsUrlSearch(
+  state: Partial<DecisionsUrlState>,
+  opts?: { validateQuery?: (q: string) => boolean }
+): string {
   const params = new URLSearchParams();
   const tab = state.tab === 'made' ? 'made' : 'pending';
   if (tab === 'made') {
     params.set('tab', 'made');
   }
 
-  const q = normalizeDecisionsSearchQuery(state.q);
+  const q = normalizeDecisionsFilterQuery(state.q, opts?.validateQuery);
   if (q) params.set('q', q);
 
   const conversation = cleanConversationValue(state.conversation);
@@ -436,7 +509,7 @@ export function buildProjectDecisionsQuery(options: ProjectDecisionsQueryOptions
   }
 
   if (options.filter) {
-    const q = normalizeDecisionsSearchQuery(options.filter.q);
+    const q = normalizeDecisionsFilterQuery(options.filter.q, options.validateQuery);
     if (q) params.set('q', q);
 
     const conversation = cleanConversationValue(options.filter.conversation);
@@ -472,6 +545,15 @@ async function throwDecisionsApiError(res: Response): Promise<never> {
   throw new DecisionsApiError(info.message, res.status, info.code);
 }
 
+export function parseDecisionRetentionInfo(raw: unknown): DecisionRetentionInfo | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const { active, days } = raw as { active?: unknown; days?: unknown };
+  if (typeof active !== 'boolean' || typeof days !== 'number' || !Number.isFinite(days)) {
+    return undefined;
+  }
+  return { active, days };
+}
+
 /** Fetches `GET /api/v1/projects/{id}/decisions?tab=pending`. */
 export async function fetchProjectPendingDecisions(
   projectId: string,
@@ -480,6 +562,7 @@ export async function fetchProjectPendingDecisions(
     limit?: number | undefined;
     filter?: SharedDecisionsFilter | undefined;
     signal?: AbortSignal | undefined;
+    validateQuery?: ((q: string) => boolean) | undefined;
   } = {}
 ): Promise<ProjectPendingDecisionsResponse> {
   const url = projectDecisionsUrl(projectId, {
@@ -487,6 +570,7 @@ export async function fetchProjectPendingDecisions(
     cursor: options.cursor,
     limit: options.limit,
     filter: options.filter,
+    validateQuery: options.validateQuery,
   });
   const res = await apiFetch(url, options.signal ? { signal: options.signal } : undefined);
   if (!res.ok) {
@@ -510,6 +594,10 @@ export async function fetchProjectPendingDecisions(
     agents: Array.isArray(data?.agents) ? data.agents : [],
     answerers: Array.isArray(data?.answerers) ? data.answerers : [],
     ...(Array.isArray(data?.conversations) ? { conversations: data.conversations } : {}),
+    ...(parseDecisionRetentionInfo(data?.retention)
+      ? { retention: parseDecisionRetentionInfo(data?.retention) }
+      : {}),
+    ...(data?.facetsTruncated ? { facetsTruncated: data.facetsTruncated } : {}),
     ...(data?.nextCursor ? { nextCursor: data.nextCursor } : {}),
   };
 }
@@ -522,6 +610,7 @@ export async function fetchProjectMadeDecisions(
     cursor?: string | undefined;
     limit?: number | undefined;
     signal?: AbortSignal | undefined;
+    validateQuery?: ((q: string) => boolean) | undefined;
   } = {}
 ): Promise<ProjectMadeDecisionsResponse> {
   const url = projectDecisionsUrl(projectId, {
@@ -529,6 +618,7 @@ export async function fetchProjectMadeDecisions(
     cursor: options.cursor,
     limit: options.limit,
     filter,
+    validateQuery: options.validateQuery,
   });
   const res = await apiFetch(url, options.signal ? { signal: options.signal } : undefined);
   if (!res.ok) {
@@ -544,6 +634,46 @@ export async function fetchProjectMadeDecisions(
     agents: Array.isArray(data?.agents) ? data.agents : [],
     answerers: Array.isArray(data?.answerers) ? data.answerers : [],
     ...(Array.isArray(data?.conversations) ? { conversations: data.conversations } : {}),
+    ...(parseDecisionRetentionInfo(data?.retention)
+      ? { retention: parseDecisionRetentionInfo(data?.retention) }
+      : {}),
+    ...(data?.facetsTruncated ? { facetsTruncated: data.facetsTruncated } : {}),
+    ...(data?.nextCursor ? { nextCursor: data.nextCursor } : {}),
+  };
+}
+
+/** Fetches `GET /api/v1/projects/{id}/decisions/suggestions`. */
+export async function fetchProjectDecisionSuggestions(
+  projectId: string,
+  options: {
+    key: string;
+    prefix?: string | undefined;
+    limit?: number | undefined;
+    cursor?: string | undefined;
+    signal?: AbortSignal | undefined;
+  }
+): Promise<DecisionSuggestionsResponse> {
+  const params = new URLSearchParams();
+  params.set('key', options.key);
+  if (options.prefix !== undefined && options.prefix !== '') {
+    params.set('prefix', options.prefix);
+  }
+  if (options.limit !== undefined) {
+    params.set('limit', String(options.limit));
+  }
+  if (options.cursor) {
+    params.set('cursor', options.cursor);
+  }
+  const url = `/api/v1/projects/${encodeURIComponent(projectId)}/decisions/suggestions?${params.toString()}`;
+  const res = await apiFetch(url, options.signal ? { signal: options.signal } : undefined);
+  if (!res.ok) {
+    return throwDecisionsApiError(res);
+  }
+  const data = (await res.json()) as Partial<DecisionSuggestionsResponse> | null;
+  return {
+    key: data?.key ?? options.key,
+    values: Array.isArray(data?.values) ? data.values : [],
+    total: typeof data?.total === 'number' ? data.total : 0,
     ...(data?.nextCursor ? { nextCursor: data.nextCursor } : {}),
   };
 }

@@ -59,7 +59,7 @@ type AgentSecretInput struct {
 	Key           string `json:"key"`
 	Value         string `json:"value"` // base64-encoded when Encoding == "base64"; raw UTF-8 otherwise
 	Encoding      string `json:"encoding,omitempty"`
-	Type          string `json:"type,omitempty"` // environment (default) | file | variable
+	Type          string `json:"type,omitempty"` // environment (default) | file | on_demand
 	Target        string `json:"target,omitempty"`
 	InjectionMode string `json:"injectionMode,omitempty"`
 	Description   string `json:"description,omitempty"`
@@ -190,6 +190,14 @@ func (s *Server) validateCreateAgentSecrets(inputs []AgentSecretInput) ([]valida
 				details: map[string]interface{}{"field": fmt.Sprintf("secrets[%d].key", i), "key": in.Key},
 			}
 		}
+		if isJiraReservedSecretKey(in.Key) {
+			return nil, &secretValidationError{
+				status:  http.StatusBadRequest,
+				code:    ErrCodeValidationError,
+				message: fmt.Sprintf("secret key prefix %q is reserved for Jira Atlassian service account secrets", jiraReservedSecretPrefix),
+				details: map[string]interface{}{"field": fmt.Sprintf("secrets[%d].key", i), "key": in.Key},
+			}
+		}
 		if in.Value == "" {
 			return nil, &secretValidationError{
 				status:  http.StatusBadRequest,
@@ -236,13 +244,11 @@ func (s *Server) validateCreateAgentSecrets(inputs []AgentSecretInput) ([]valida
 		if secretType == "" {
 			secretType = store.SecretTypeEnvironment
 		}
-		switch secretType {
-		case store.SecretTypeEnvironment, store.SecretTypeVariable, store.SecretTypeFile:
-		default:
+		if msg, ok := validateSecretTypeInput(secretType); !ok {
 			return nil, &secretValidationError{
 				status:  http.StatusBadRequest,
 				code:    ErrCodeValidationError,
-				message: "type must be one of: environment, variable, file",
+				message: msg,
 				details: map[string]interface{}{"field": fmt.Sprintf("secrets[%d].type", i), "key": in.Key, "value": secretType},
 			}
 		}
@@ -251,12 +257,56 @@ func (s *Server) validateCreateAgentSecrets(inputs []AgentSecretInput) ([]valida
 		if target == "" {
 			target = in.Key
 		}
+		injectionMode := in.InjectionMode
+		if injectionMode != "" && injectionMode != store.InjectionModeAsNeeded && injectionMode != store.InjectionModeAlways {
+			return nil, &secretValidationError{
+				status:  http.StatusBadRequest,
+				code:    ErrCodeValidationError,
+				message: "injectionMode must be \"always\" or \"as_needed\"",
+				details: map[string]interface{}{"field": fmt.Sprintf("secrets[%d].injectionMode", i), "key": in.Key, "value": injectionMode},
+			}
+		}
+		if secretType == store.SecretTypeOnDemand {
+			var fErr *onDemandFieldError
+			target, injectionMode, fErr = validateOnDemandFields(store.ScopeAgent, in.Key, in.Target, injectionMode, false)
+			if fErr != nil {
+				details := map[string]interface{}{
+					"field": fmt.Sprintf("secrets[%d].%s", i, fErr.field),
+					"key":   in.Key,
+				}
+				if v, ok := fErr.details["value"]; ok {
+					details["value"] = v
+				}
+				return nil, &secretValidationError{
+					status:  http.StatusBadRequest,
+					code:    ErrCodeValidationError,
+					message: fErr.message,
+					details: details,
+				}
+			}
+		}
 		if secretType == store.SecretTypeEnvironment && secret.IsReservedEnvTarget(target) {
 			return nil, &secretValidationError{
 				status:  http.StatusBadRequest,
 				code:    ErrCodeValidationError,
 				message: "target is reserved for scion's own control-plane environment variables",
 				details: map[string]interface{}{"field": fmt.Sprintf("secrets[%d].target", i), "key": in.Key, "value": target},
+			}
+		}
+		if !s.config.Workstation && secret.IsReservedNonHubSecret(store.ScopeAgent, in.Key, secretType, target) {
+			field := fmt.Sprintf("secrets[%d].target", i)
+			val := target
+			msg := "target path is reserved for hub-scoped telemetry credentials in hosted mode"
+			if secret.IsReservedTelemetryCredentialSecretName(in.Key) {
+				field = fmt.Sprintf("secrets[%d].key", i)
+				val = in.Key
+				msg = "secret name scion-telemetry-gcp-credentials is reserved for hub-scoped telemetry credentials in hosted mode"
+			}
+			return nil, &secretValidationError{
+				status:  http.StatusBadRequest,
+				code:    ErrCodeReservedTarget,
+				message: msg,
+				details: map[string]interface{}{"field": field, "key": in.Key, "value": val},
 			}
 		}
 		if secretType == store.SecretTypeFile {
@@ -275,16 +325,6 @@ func (s *Server) validateCreateAgentSecrets(inputs []AgentSecretInput) ([]valida
 					message: "file secret target must be an absolute path (or start with ~/)",
 					details: map[string]interface{}{"field": fmt.Sprintf("secrets[%d].target", i), "key": in.Key, "value": target},
 				}
-			}
-		}
-
-		injectionMode := in.InjectionMode
-		if injectionMode != "" && injectionMode != store.InjectionModeAsNeeded && injectionMode != store.InjectionModeAlways {
-			return nil, &secretValidationError{
-				status:  http.StatusBadRequest,
-				code:    ErrCodeValidationError,
-				message: "injectionMode must be \"always\" or \"as_needed\"",
-				details: map[string]interface{}{"field": fmt.Sprintf("secrets[%d].injectionMode", i), "key": in.Key, "value": injectionMode},
 			}
 		}
 

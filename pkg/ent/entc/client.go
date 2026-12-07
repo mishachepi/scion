@@ -438,7 +438,7 @@ func openSQLiteDiag(dsn string, cfg txdiag.Config) (*sql.DB, *txdiag.Monitor, er
 	}
 	cfg.Dialect = dialect.SQLite
 	mon := txdiag.NewMonitor(cfg)
-	return sql.OpenDB(txdiag.WrapConnector(conn, mon)), mon, nil
+	return txdiag.OpenDB(conn, mon), mon, nil
 }
 
 // diagDriver returns drv wrapped with lock-wait probes when mon is set, and
@@ -692,7 +692,7 @@ func openPostgres(dsn string, pool PoolConfig, readOnly bool, opts ...ent.Option
 		cfg := *pool.Diag
 		cfg.Dialect = dialect.Postgres
 		mon = txdiag.NewMonitor(cfg)
-		db = sql.OpenDB(txdiag.WrapConnector(stdlib.GetConnector(*connConfig, afterConnect), mon))
+		db = txdiag.OpenDB(stdlib.GetConnector(*connConfig, afterConnect), mon)
 	} else {
 		db = stdlib.OpenDB(*connConfig, afterConnect)
 	}
@@ -762,16 +762,7 @@ func AutoMigrate(ctx context.Context, client *ent.Client, opts ...AutoMigrateOpt
 	}
 	defer func() { <-autoMigrateSem }()
 
-	migrateOpts := []entschema.MigrateOption{
-		migrate.WithDropColumn(false),
-		migrate.WithDropIndex(false),
-	}
-	if client.Driver().Dialect() == dialect.Postgres {
-		migrateOpts = append(migrateOpts,
-			entschema.WithApplyHook(normalizeBrokerLabels),
-			entschema.WithApplyHook(skipExistingRelations),
-		)
-	}
+	migrateOpts := autoMigrateOptions(client.Driver().Dialect())
 	// On SQLite, apply the declared ON DELETE action to rows orphaned while
 	// foreign keys were not enforced; see reconcileSQLiteForeignKeys.
 	var fkResult fkReconcileResult
@@ -786,10 +777,20 @@ func AutoMigrate(ctx context.Context, client *ent.Client, opts ...AutoMigrateOpt
 			}
 		}
 	}
+	if err := deleteLegacyMessagePoliciesBeforeSchemaCreate(ctx, client); err != nil {
+		return err
+	}
+	if err := runMPRDHook(ctx, func() func(context.Context) error { return afterMPLegacyDeleteBeforeCreateHook }); err != nil {
+		return err
+	}
 	if err := client.Schema.Create(ctx, migrateOpts...); err != nil {
+		err = wrapMessagePolicyNotNullRaceError(ctx, client, err)
 		if d := fkResult.diagnostic(); d != "" {
 			return fmt.Errorf("%w\nthe migration may have failed because of %s", err, d)
 		}
+		return err
+	}
+	if err := runMPRDHook(ctx, func() func(context.Context) error { return afterMPSchemaCreateBeforeDropHook }); err != nil {
 		return err
 	}
 	// Downgrade floor rule: a change here that drops a table or column, or
@@ -805,7 +806,46 @@ func AutoMigrate(ctx context.Context, client *ent.Client, opts ...AutoMigrateOpt
 	if err := dropTemplateLegacyColumns(ctx, client); err != nil {
 		return err
 	}
-	return MigrateSkillCoreScope(ctx, client)
+	if err := dropMessagePolicyLegacyColumns(ctx, client); err != nil {
+		return err
+	}
+	if err := dropMessagesLegacyColumns(ctx, client); err != nil {
+		return err
+	}
+	if err := runMPRDHook(ctx, func() func(context.Context) error { return afterMPDropBeforeStripHook }); err != nil {
+		return err
+	}
+	if err := MigrateStripMessagePolicyChainDisabled(ctx, client); err != nil {
+		return err
+	}
+	if err := dropLegacyTriggerUniqueIndexes(ctx, client); err != nil {
+		return err
+	}
+	if err := MigrateSkillCoreScope(ctx, client); err != nil {
+		return err
+	}
+	if err := MigrateRetireVariableSecretType(ctx, client); err != nil {
+		return err
+	}
+	return MigrateMessageModeRename(ctx, client)
+}
+
+// autoMigrateOptions returns the Ent schema MigrateOptions used by AutoMigrate
+// for the given SQL dialect. Factored out so integration tests can inspect the
+// exact migration plan AutoMigrate produces without duplicating options.
+func autoMigrateOptions(dialectName string) []entschema.MigrateOption {
+	opts := []entschema.MigrateOption{
+		migrate.WithDropColumn(false),
+		migrate.WithDropIndex(false),
+	}
+	if dialectName == dialect.Postgres {
+		opts = append(opts,
+			entschema.WithDiffHook(normalizePostgresIndexPredicates),
+			entschema.WithApplyHook(normalizeBrokerLabels),
+			entschema.WithApplyHook(skipExistingRelations),
+		)
+	}
+	return opts
 }
 
 // AutoMigrateOption configures AutoMigrate.

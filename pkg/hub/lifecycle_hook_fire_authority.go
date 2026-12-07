@@ -19,7 +19,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"sync"
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/lifecyclehooks"
@@ -146,13 +145,13 @@ func (s *Server) authorizeHookFire(ctx context.Context, hook *store.LifecycleHoo
 	}
 
 	// 3. The writer is live.
-	if user.Status != store.UserStatusActive {
+	if !userAccountActive(user) {
 		return hookFireDeny(HookFireWriterInactive, "hook writer is not active (status "+user.Status+")")
 	}
 	if testFixtureRejection(user, s.testIdentities.enabled, s.testIdentities.clock()) != "" {
 		return hookFireDeny(HookFireWriterInactive, "hook writer can no longer authenticate")
 	}
-	if user.ID == DevUserID && !s.authzService.devLocalAuthorityEnabled() {
+	if user.ID == DevUserID && !s.authzService.DevLocalAuthorityEnabled() {
 		return hookFireDeny(HookFireWriterInactive, reasonDevLocalDisabled)
 	}
 
@@ -170,7 +169,11 @@ func (s *Server) authorizeHookFire(ctx context.Context, hook *store.LifecycleHoo
 	}
 
 	// 5. The account is still admissible as this hook's identity.
-	if _, msg, refused := s.gcpServiceAccountEmailRefusal(sa.Email); refused {
+	_, msg, refused, err := s.gcpServiceAccountRefusal(ctx, sa)
+	if err != nil {
+		return hookFireDeny(HookFireIdentityNotAdmissible, fmt.Sprintf("check reserved service account: %v", err))
+	}
+	if refused {
 		return hookFireDeny(HookFireIdentityNotAdmissible, msg)
 	}
 	if errs := lifecyclehooks.ExecutionIdentityAdmissible(hook, sa); len(errs) > 0 {
@@ -227,7 +230,7 @@ func (r *rateLimitedActAsAuditSink) RecordSAAssignment(ctx context.Context, even
 	if event == nil || event.Decision == nil || *event.Decision == store.ActAsAllowed {
 		return r.inner.RecordSAAssignment(ctx, event)
 	}
-	record, suppressed := r.limiter.admit(r.hookID, "actas:"+event.Decision.String())
+	record, suppressed := r.limiter.Admit(r.hookID, "actas:"+event.Decision.String())
 	if !record {
 		return nil
 	}
@@ -243,63 +246,3 @@ func (r *rateLimitedActAsAuditSink) RecordSAAssignment(ctx context.Context, even
 // the same refusal cause for the same hook. A refusal with a different
 // cause than the last recorded one is recorded at once.
 const hookRefusalAuditInterval = 10 * time.Minute
-
-// hookRefusalLimiterMaxEntries bounds the limiter's memory; past it, entries
-// older than the interval are pruned. The prune scans the whole map, so it
-// runs at most once per interval (an entry cannot expire sooner). A scan
-// keeps the entries recorded within the interval before it, and the next
-// scan is an interval later, so at worst the map holds the hooks first
-// refused within about two intervals.
-const hookRefusalLimiterMaxEntries = 1024
-
-// hookRefusalLimiter rate limits refusal audit records per hook. It is safe
-// for concurrent use.
-type hookRefusalLimiter struct {
-	interval time.Duration
-	now      func() time.Time
-
-	mu      sync.Mutex
-	entries map[string]*hookRefusalEntry
-	// lastPrune is when the last prune scan ran (zero: never).
-	lastPrune time.Time
-}
-
-type hookRefusalEntry struct {
-	cause      string
-	recorded   time.Time
-	suppressed int
-}
-
-func newHookRefusalLimiter(interval time.Duration, now func() time.Time) *hookRefusalLimiter {
-	if now == nil {
-		now = time.Now
-	}
-	return &hookRefusalLimiter{interval: interval, now: now, entries: make(map[string]*hookRefusalEntry)}
-}
-
-// admit reports whether a refusal of hookID with cause should be recorded
-// now, and how many refusals of that hook were suppressed since the last
-// record (meaningful only when record is true).
-func (l *hookRefusalLimiter) admit(hookID, cause string) (record bool, suppressed int) {
-	now := l.now()
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	e, ok := l.entries[hookID]
-	if ok && e.cause == cause && now.Sub(e.recorded) < l.interval {
-		e.suppressed++
-		return false, 0
-	}
-	if ok {
-		suppressed = e.suppressed
-	}
-	if !ok && len(l.entries) >= hookRefusalLimiterMaxEntries && now.Sub(l.lastPrune) >= l.interval {
-		l.lastPrune = now
-		for id, old := range l.entries {
-			if now.Sub(old.recorded) >= l.interval {
-				delete(l.entries, id)
-			}
-		}
-	}
-	l.entries[hookID] = &hookRefusalEntry{cause: cause, recorded: now}
-	return true, suppressed
-}

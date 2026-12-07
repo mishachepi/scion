@@ -12,8 +12,8 @@ package telemetry
 
 import (
 	"errors"
+	"math"
 	"os"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +23,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/projectkeys"
 	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/log"
 	"github.com/GoogleCloudPlatform/scion/pkg/telemetrycontract"
+	"github.com/GoogleCloudPlatform/scion/pkg/util"
 	"github.com/GoogleCloudPlatform/scion/pkg/version"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
@@ -58,22 +59,38 @@ type UsageObservation struct {
 	HarnessVersion     string
 }
 
-// UsageAnalytics appends usage observations to the outbox. A nil
-// *UsageAnalytics is a valid no-op (analytics disabled).
+// UsageAnalytics appends usage observations to one or more outboxes (teeing
+// to both the GCP and Hub outboxes in dual-run mode). A nil *UsageAnalytics is
+// a valid no-op (analytics disabled).
 type UsageAnalytics struct {
 	outbox      *AnalyticsOutbox
 	usageSource string
 	now         func() time.Time
 
-	// openOnce/open defer opening the outbox to the first Record (hook
+	// openOnce/open defer opening the primary outbox to the first Record (hook
 	// processes: only a model-end event pays for the open and flock).
-	// failDir is the outbox directory, used to persist append_failed
+	// failDir is the primary outbox directory, used to persist append_failed
 	// lock-free when the open itself fails.
 	openOnce  sync.Once
 	open      func() (*AnalyticsOutbox, error)
 	failDir   string
 	failOwner *OutboxOwner
 
+	// metaMu guards hubOutbox, hubDir, hubOwner, hubOnly, runID, and onRecord.
+	// In in-process dual-run, hubOutbox is attached directly (and cleared on
+	// 404 revocation). In hook subprocesses, hubDir is set and checked via
+	// isHubOutboxActiveDir so hooks discover Hub activation and revocation
+	// from disk without creating the Hub outbox when inactive.
+	metaMu       sync.RWMutex
+	hubOutbox    *AnalyticsOutbox
+	hubDir       string
+	hubOwner     *OutboxOwner
+	hubOnly      bool
+	runID        string
+	onRecord     func(time.Time)
+	isSuppressed func() bool
+
+	disabled                   atomic.Bool
 	droppedNoIdentity, invalid atomic.Int64
 }
 
@@ -87,6 +104,24 @@ func NewUsageAnalytics(outbox *AnalyticsOutbox, usageSource string) *UsageAnalyt
 	return &UsageAnalytics{outbox: outbox, usageSource: usageSource, now: time.Now}
 }
 
+// NewDualUsageAnalytics returns a producer that tees every observation to both
+// gcpOutbox (primary) and hubOutbox (secondary, independent cap/counters).
+// If either outbox is nil, it falls back to the non-nil one.
+func NewDualUsageAnalytics(gcpOutbox, hubOutbox *AnalyticsOutbox, usageSource string) *UsageAnalytics {
+	if gcpOutbox == nil {
+		return NewUsageAnalytics(hubOutbox, usageSource)
+	}
+	if hubOutbox == nil {
+		return NewUsageAnalytics(gcpOutbox, usageSource)
+	}
+	return &UsageAnalytics{
+		outbox:      gcpOutbox,
+		hubOutbox:   hubOutbox,
+		usageSource: usageSource,
+		now:         time.Now,
+	}
+}
+
 // NewLazyUsageAnalytics returns a producer that opens the outbox at dir
 // (owned by owner, see OpenAnalyticsOutboxOwned) only on the first Record.
 // If the open fails (for example a lock timeout while another process
@@ -97,6 +132,48 @@ func NewLazyUsageAnalytics(dir string, owner *OutboxOwner, usageSource string) *
 		open:        func() (*AnalyticsOutbox, error) { return OpenAnalyticsOutboxOwned(dir, owner) },
 		failDir:     dir,
 		failOwner:   owner,
+		usageSource: usageSource,
+		now:         time.Now,
+	}
+}
+
+// NewLazyHookUsageAnalytics returns a hook-path producer for agentHome that
+// performs no I/O until the first Record. When gcpEnabled is true, it writes
+// to the GCP outbox (<agentHome>/.scion/analytics-outbox) and tees to the Hub
+// outbox (<agentHome>/.scion/analytics-outbox-hub) whenever the Hub outbox is
+// marked active on disk. When gcpEnabled is false (Hub-only mode), it writes
+// only to the Hub outbox while it is marked active on disk.
+func NewLazyHookUsageAnalytics(agentHome string, gcpEnabled bool, owner *OutboxOwner) *UsageAnalytics {
+	return NewLazyHookUsageAnalyticsForSource(agentHome, gcpEnabled, owner, telemetrycontract.UsageSourceHooks)
+}
+
+// NewLazyHookUsageAnalyticsForSource is like NewLazyHookUsageAnalytics but
+// stamps events with the caller-supplied usageSource (for example
+// UsageSourceSQLiteNative when PostInvocation hooks own calls alongside the
+// SQLite token tailer).
+func NewLazyHookUsageAnalyticsForSource(agentHome string, gcpEnabled bool, owner *OutboxOwner, usageSource string) *UsageAnalytics {
+	if usageSource == "" {
+		usageSource = telemetrycontract.UsageSourceHooks
+	}
+	gcpDir := AnalyticsOutboxDirFor(agentHome)
+	hubDir := HubAnalyticsOutboxDirFor(agentHome)
+	if !gcpEnabled {
+		return &UsageAnalytics{
+			failDir:     hubDir,
+			failOwner:   owner,
+			hubDir:      hubDir,
+			hubOwner:    owner,
+			hubOnly:     true,
+			usageSource: usageSource,
+			now:         time.Now,
+		}
+	}
+	return &UsageAnalytics{
+		open:        func() (*AnalyticsOutbox, error) { return OpenAnalyticsOutboxOwned(gcpDir, owner) },
+		failDir:     gcpDir,
+		failOwner:   owner,
+		hubDir:      hubDir,
+		hubOwner:    owner,
 		usageSource: usageSource,
 		now:         time.Now,
 	}
@@ -161,21 +238,194 @@ func (a *UsageAnalytics) ensureOpen() error {
 }
 
 // AnalyticsEnabledForHooks reports whether a hook process should write
-// analytics events: only when the pipeline's GCP exporter (and so the
+// analytics events: when the Hub usage ingest sink is active
+// (SCION_USAGE_HUB_INGEST=1) or when the pipeline's GCP exporter (and so the
 // drainer) is configured. Otherwise analytics is disabled
 // (AnalyticsDisabledNoGCPExporter) and nothing is written.
 func AnalyticsEnabledForHooks(cfg *Config) bool {
-	return cfg != nil && cfg.Enabled && cfg.IsCloudConfigured() && cfg.IsGCP()
+	if cfg == nil || !cfg.Enabled {
+		return false
+	}
+	if util.ParseBoolEnv(EnvUsageHubIngest, false) {
+		return true
+	}
+	return cfg.IsCloudConfigured() && cfg.IsGCP()
 }
 
 // errNoAgentIdentity is returned when SCION_AGENT_ID is unset: the event
 // would have no stable producer namespace, so it is not written.
 var errNoAgentIdentity = errors.New("analytics: SCION_AGENT_ID is unset; usage event not written")
 
-// Record builds the event for obs and appends it. Safe on nil.
-func (a *UsageAnalytics) Record(obs UsageObservation) (AppendOutcome, error) {
+// Retryable refusal errors returned by RecordUnique when an outbox cannot
+// accept an event temporarily (overflow or relocated hold) so replayable
+// producers withhold cursor commits and retry once space or relocation clears.
+// AppendOversize is deliberately NOT mapped here: a single line over the cap
+// can never succeed and is skipped terminally.
+var (
+	ErrAnalyticsOutboxOverflow         = errors.New("analytics outbox: overflow (retryable)")
+	ErrAnalyticsOutboxRelocatedRefused = errors.New("analytics outbox: refused while relocated (retryable)")
+)
+
+func retryableOutcomeError(outcome AppendOutcome) error {
+	switch outcome {
+	case AppendOverflow:
+		return ErrAnalyticsOutboxOverflow
+	case AppendRefusedRelocated:
+		return ErrAnalyticsOutboxRelocatedRefused
+	default:
+		return nil
+	}
+}
+
+func (a *UsageAnalytics) setRunAndActivity(runID string, onRecord func(time.Time)) {
 	if a == nil {
-		return 0, nil
+		return
+	}
+	a.metaMu.Lock()
+	a.runID = runID
+	a.onRecord = onRecord
+	a.metaMu.Unlock()
+}
+
+func (a *UsageAnalytics) setHubOutbox(hubOutbox *AnalyticsOutbox, runID string, onRecord func(time.Time)) {
+	if a == nil {
+		return
+	}
+	a.metaMu.Lock()
+	a.hubOutbox = hubOutbox
+	a.runID = runID
+	a.onRecord = onRecord
+	a.metaMu.Unlock()
+}
+
+func (a *UsageAnalytics) clearHubOutbox() {
+	if a == nil {
+		return
+	}
+	a.metaMu.Lock()
+	a.hubOutbox = nil
+	a.onRecord = nil
+	a.metaMu.Unlock()
+}
+
+// detach disables further Record appends on this producer (used in Hub-only
+// mode after a 404 capability revocation) while keeping the underlying outbox
+// handle readable for diagnostics and ledger snapshots.
+func (a *UsageAnalytics) detach() {
+	if a == nil {
+		return
+	}
+	a.disabled.Store(true)
+	a.metaMu.Lock()
+	a.hubOutbox = nil
+	a.onRecord = nil
+	a.metaMu.Unlock()
+}
+
+// IsDisabled reports whether this producer is nil or has been detached
+// (for example after a Hub 404 capability revocation in Hub-only mode).
+func (a *UsageAnalytics) IsDisabled() bool {
+	return a == nil || a.disabled.Load()
+}
+
+// HubOutbox returns the tee Hub outbox when attached, or nil.
+func (a *UsageAnalytics) HubOutbox() *AnalyticsOutbox {
+	if a == nil {
+		return nil
+	}
+	a.metaMu.RLock()
+	defer a.metaMu.RUnlock()
+	return a.hubOutbox
+}
+
+// resolveHubOutbox returns the active Hub outbox for teeing (or as sole target
+// in Hub-only lazy hook mode). For lazy hook handles (hubDir != ""), it checks
+// the on-disk active marker so activation and 404 revocation are discovered
+// across processes without creating the Hub outbox when inactive.
+func (a *UsageAnalytics) resolveHubOutbox() (*AnalyticsOutbox, bool, error) {
+	a.metaMu.RLock()
+	hubDir := a.hubDir
+	hubOutbox := a.hubOutbox
+	a.metaMu.RUnlock()
+
+	if hubDir == "" {
+		return hubOutbox, hubOutbox != nil, nil
+	}
+	if !isHubOutboxActiveDir(hubDir) {
+		if hubOutbox != nil {
+			a.metaMu.Lock()
+			if !isHubOutboxActiveDir(a.hubDir) {
+				a.hubOutbox = nil
+			}
+			a.metaMu.Unlock()
+		}
+		return nil, false, nil
+	}
+	if hubOutbox != nil {
+		return hubOutbox, true, nil
+	}
+	a.metaMu.Lock()
+	defer a.metaMu.Unlock()
+	if !isHubOutboxActiveDir(a.hubDir) {
+		a.hubOutbox = nil
+		return nil, false, nil
+	}
+	if a.hubOutbox != nil {
+		return a.hubOutbox, true, nil
+	}
+	o, err := OpenAnalyticsOutboxOwned(a.hubDir, a.hubOwner)
+	if err != nil {
+		log.Debug("Hub usage analytics outbox unavailable: %v", err)
+		return nil, true, err
+	}
+	a.hubOutbox = o
+	return o, true, nil
+}
+
+// Record builds the event for obs and appends it to every active outbox.
+// Safe on nil. In dual-run mode, a clone of the event is teed to the Hub
+// outbox independently so a Hub outbox overflow or I/O error never affects
+// the primary GCP outbox outcome or counters.
+func (a *UsageAnalytics) Record(obs UsageObservation) (AppendOutcome, error) {
+	return a.record(obs, false)
+}
+
+// RecordUnique is like Record, except:
+//  1. Appends use AppendUsageUnique so any replay carrying an already-indexed
+//     (namespace, source_kind, source_event_id) is skipped atomically as
+//     AppendCertainDuplicate without minting a second event_id.
+//  2. Policy for dual-sink (GCP + Hub) replayable producers: unlike Record
+//     (used by non-replayable native/hook producers where Hub tee errors are
+//     swallowed so GCP is unaffected), RecordUnique surfaces any active-sink
+//     open or append error via errors.Join(primaryErr, hubErr). Callers then
+//     withhold cursor/dedupe commit and replay on the next poll; whichever
+//     sink already succeeded skips the replay as AppendCertainDuplicate while
+//     the failed sink appends the event once. When both sinks succeed, the
+//     returned outcome is AppendWritten if either sink wrote a new line.
+func (a *UsageAnalytics) RecordUnique(obs UsageObservation) (AppendOutcome, error) {
+	return a.record(obs, true)
+}
+
+func (a *UsageAnalytics) record(obs UsageObservation, uniqueByEventID bool) (AppendOutcome, error) {
+	if a == nil || a.disabled.Load() {
+		return AppendDisabled, nil
+	}
+	appendFn := func(o *AnalyticsOutbox, ev *telemetrycontract.UsageEvent) (AppendOutcome, error) {
+		if uniqueByEventID {
+			return o.AppendUsageUnique(ev)
+		}
+		return o.AppendUsage(ev)
+	}
+	a.metaMu.RLock()
+	onRecord := a.onRecord
+	hubOnly := a.hubOnly
+	a.metaMu.RUnlock()
+	if onRecord != nil {
+		t := obs.EventTime
+		if t.IsZero() {
+			t = a.now()
+		}
+		onRecord(t)
 	}
 	ev, err := a.build(obs)
 	if err != nil {
@@ -184,21 +434,111 @@ func (a *UsageAnalytics) Record(obs UsageObservation) (AppendOutcome, error) {
 		} else {
 			a.invalid.Add(1)
 		}
-		return 0, err
+		return AppendDisabled, err
 	}
-	if err := a.ensureOpen(); err != nil {
+	if hubOnly {
+		hubOutbox, active, herr := a.resolveHubOutbox()
+		if !active {
+			return AppendDisabled, nil
+		}
+		if herr != nil {
+			a.invalid.Add(1)
+			a.recordOpenFailure()
+			return AppendDisabled, herr
+		}
+		outcome, err := appendFn(hubOutbox, ev)
+		if err != nil {
+			a.invalid.Add(1)
+		} else if uniqueByEventID {
+			if rerr := retryableOutcomeError(outcome); rerr != nil {
+				return outcome, rerr
+			}
+		}
+		return outcome, err
+	}
+
+	// Clone before primary AppendUsage mutates ledger fields in place so the
+	// Hub outbox assigns its own independent epoch, seq, and occurrence state.
+	hubEv := *ev
+
+	outcome := AppendDisabled
+	var primaryErr error
+	if oerr := a.ensureOpen(); oerr != nil {
 		a.invalid.Add(1)
 		a.recordOpenFailure()
-		return 0, err
+		primaryErr = oerr
+	} else {
+		outcome, primaryErr = appendFn(a.outbox, ev)
+		if primaryErr != nil {
+			a.invalid.Add(1)
+		} else if uniqueByEventID {
+			primaryErr = retryableOutcomeError(outcome)
+		}
 	}
-	outcome, err := a.outbox.AppendUsage(ev)
-	if err != nil {
-		a.invalid.Add(1)
+
+	hubOutcome := AppendDisabled
+	var hubErr error
+	hubAppended := false
+	if hubOutbox, active, herr := a.resolveHubOutbox(); active {
+		if herr != nil {
+			hubErr = herr
+			a.metaMu.RLock()
+			hDir, hOwner := a.hubDir, a.hubOwner
+			a.metaMu.RUnlock()
+			if hDir != "" {
+				if info, serr := os.Stat(hDir); serr == nil && info.IsDir() {
+					newOutboxHandle(hDir, hOwner).bumpAppendFailed()
+				}
+			}
+		} else if hubOutbox != nil {
+			hubAppended = true
+			hubOutcome, hubErr = appendFn(hubOutbox, &hubEv)
+			if hubErr == nil && uniqueByEventID {
+				hubErr = retryableOutcomeError(hubOutcome)
+			}
+		}
 	}
-	return outcome, err
+
+	if uniqueByEventID {
+		if primaryErr != nil || hubErr != nil {
+			return outcome, errors.Join(primaryErr, hubErr)
+		}
+		if hubAppended && outcome != AppendWritten && hubOutcome == AppendWritten {
+			outcome = AppendWritten
+		}
+		return outcome, nil
+	}
+
+	return outcome, primaryErr
 }
 
 // DroppedNoIdentity and Invalid are per-process counters for diagnostics.
+func (a *UsageAnalytics) setDirectOTelSuppressedFn(fn func() bool) {
+	if a == nil {
+		return
+	}
+	a.metaMu.Lock()
+	a.isSuppressed = fn
+	a.metaMu.Unlock()
+}
+
+func (a *UsageAnalytics) directOTelSuppressed() bool {
+	if a == nil {
+		return false
+	}
+	a.metaMu.RLock()
+	fn := a.isSuppressed
+	hubDir := a.hubDir
+	a.metaMu.RUnlock()
+	if fn != nil {
+		return fn()
+	}
+	if hubDir != "" {
+		return isHubOutboxSuppressDir(hubDir)
+	}
+	return false
+}
+
 func (a *UsageAnalytics) DroppedNoIdentity() int64 {
 	if a == nil {
 		return 0
@@ -215,10 +555,23 @@ func (a *UsageAnalytics) Invalid() int64 {
 	return a.invalid.Load()
 }
 
-// Outbox returns the producer's outbox, opening it if lazy; nil if it
+// Outbox returns the producer's primary outbox, opening it if lazy; nil if it
 // cannot be opened.
 func (a *UsageAnalytics) Outbox() *AnalyticsOutbox {
-	if a == nil || a.ensureOpen() != nil {
+	if a == nil {
+		return nil
+	}
+	a.metaMu.RLock()
+	hubOnly := a.hubOnly
+	a.metaMu.RUnlock()
+	if hubOnly {
+		o, active, err := a.resolveHubOutbox()
+		if !active || err != nil {
+			return nil
+		}
+		return o
+	}
+	if a.ensureOpen() != nil {
 		return nil
 	}
 	return a.outbox
@@ -245,6 +598,17 @@ func (a *UsageAnalytics) build(obs UsageObservation) (*telemetrycontract.UsageEv
 	env.ProducerBuild = version.Short()
 	env.HarnessVersion = obs.HarnessVersion
 
+	// Prefer SCION_LAUNCH_ID (the container's own run_id, shared with hook
+	// subprocesses and the X-Scion-Run-Id header); fall back to a.runID only
+	// when SCION_LAUNCH_ID is unset. Using one source prevents epoch
+	// oscillation between native and hook appenders.
+	runID := strings.TrimSpace(os.Getenv("SCION_LAUNCH_ID"))
+	if runID == "" {
+		a.metaMu.RLock()
+		runID = strings.TrimSpace(a.runID)
+		a.metaMu.RUnlock()
+	}
+
 	model, modelSource := resolveModelWithSource(obs.Model)
 	ev := &telemetrycontract.UsageEvent{
 		Envelope:            env,
@@ -253,6 +617,7 @@ func (a *UsageAnalytics) build(obs UsageObservation) (*telemetrycontract.UsageEv
 		SourceSchemaVersion: UsageRuleSchemaVersion,
 		SourceEventID:       obs.SourceEventID,
 		SourceIdentity:      obs.Identity,
+		RunID:               runID,
 		Harness:             os.Getenv("SCION_HARNESS"),
 		Model:               model,
 		ModelSource:         modelSource,
@@ -267,6 +632,10 @@ func (a *UsageAnalytics) build(obs UsageObservation) (*telemetrycontract.UsageEv
 		TokenStatus:         obs.TokenStatus,
 		MalformedFields:     append([]string{}, obs.MalformedFields...), // always written
 		ReportedCostMicros:  obs.ReportedCostMicros,
+	}
+	if a.directOTelSuppressed() {
+		sup := true
+		ev.DirectOTelSuppressed = &sup
 	}
 	if ev.Harness == "" {
 		ev.Harness = "unknown"
@@ -322,18 +691,13 @@ func resolveModelWithSource(native string) (model, source string) {
 	return telemetrycontract.UnknownModel, telemetrycontract.ModelSourceUnknown
 }
 
-// anthropicRequestID is the documented Anthropic request ID shape. Only an
-// ID of this shape is trusted as a unique source identity; any other value
-// (empty, redacted, a placeholder) is folded into the composite identity.
-var anthropicRequestID = regexp.MustCompile(`^req_[A-Za-z0-9]{16,}$`)
-
 // trustedRequestID returns the record's request_id if it passes the
 // source-specific shape check for scope, else "".
 func trustedRequestID(scopeName string, attrs []*commonpb.KeyValue) string {
 	if scopeName != claudeUsageScope {
 		return ""
 	}
-	if id := logAttrString(attrs, "request_id"); anthropicRequestID.MatchString(id) {
+	if id := logAttrString(attrs, "request_id"); telemetrycontract.IsTrustedClaudeRequestID(id) {
 		return id
 	}
 	return ""
@@ -345,7 +709,7 @@ func trustedRequestID(scopeName string, attrs []*commonpb.KeyValue) string {
 // and the canonical attribute key, else none.
 func logRecordIdentity(scopeName, eventName string, record *logspb.LogRecord) (identity, sourceEventID string) {
 	if id := trustedRequestID(scopeName, record.GetAttributes()); id != "" {
-		return telemetrycontract.SourceIdentityRequestID, "rid1:" + lengthPrefixedHash(scopeName, eventName, id)
+		return telemetrycontract.SourceIdentityRequestID, telemetrycontract.NativeRequestIDHash(scopeName, eventName, id)
 	}
 	recordTime := record.GetTimeUnixNano()
 	if recordTime == 0 {
@@ -561,9 +925,57 @@ func geminiObservation(eventName string, attrs []*commonpb.KeyValue) UsageObserv
 	return obs
 }
 
+// grokBuildObservation: input_tokens is inclusive of cache_read_tokens (and
+// assumed inclusive of cache_creation_tokens; unverified live since only 0 was
+// observed on Vertex AI xai/grok-4.6), so input is derived only when all three
+// are present and consistent. output_tokens is exclusive of reasoning_tokens,
+// so canonical output is output_tokens + reasoning_tokens when both are present
+// (canonical output includes reasoning).
+func grokBuildObservation(eventName string, attrs []*commonpb.KeyValue) UsageObservation {
+	if eventName == grokBuildAPIErrorEvent {
+		obs := errorObservation("grok-build.api_error")
+		obs.SessionID = logAttrString(attrs, "session.id")
+		return obs
+	}
+	keys := []string{"input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens", "reasoning_tokens"}
+	fields := make([]tokenField, len(keys))
+	for i, k := range keys {
+		fields[i] = readTokenField(attrs, k)
+	}
+	input, output, cached, cacheWrite, reasoning := fields[0], fields[1], fields[2], fields[3], fields[4]
+	if input.ok() && cached.ok() && cacheWrite.ok() && (cached.n > input.n || cacheWrite.n > input.n-cached.n) {
+		input.malformed, cached.malformed, cacheWrite.malformed = true, true, true
+		fields[0], fields[2], fields[3] = input, cached, cacheWrite
+	}
+	if output.ok() && reasoning.ok() && reasoning.n > math.MaxInt64-output.n {
+		output.malformed, reasoning.malformed = true, true
+		fields[1], fields[4] = output, reasoning
+	}
+	obs := UsageObservation{
+		SourceKind:              "grok-build.api_request",
+		SessionID:               logAttrString(attrs, "session.id"),
+		Status:                  telemetrycontract.StatusSuccess,
+		Calls:                   1,
+		CacheRead:               cached.ptr(),
+		CacheWrite:              cacheWrite.ptr(),
+		Reasoning:               reasoning.ptr(),
+		ReasoningOverlapsOutput: true,
+		TokenStatus:             tokenStatusOf(fields...),
+		MalformedFields:         malformedNames(keys, fields),
+	}
+	if input.ok() && cached.ok() && cacheWrite.ok() {
+		obs.Input = int64Ptr(input.n - cached.n - cacheWrite.n)
+		obs.InputDerivation = telemetrycontract.InputDerivationDerived
+	}
+	if output.ok() && reasoning.ok() {
+		obs.Output = int64Ptr(output.n + reasoning.n)
+	}
+	return obs
+}
+
 // harnessVersionFromAttrs reads the harness version a native source
 // reports: codex's app.version attribute, else the resource's
-// service.version (Claude Code).
+// service.version (Claude Code, Grok Build).
 func harnessVersionFromAttrs(recordAttrs, resourceAttrs []*commonpb.KeyValue) string {
 	if v := logAttrString(recordAttrs, "app.version"); v != "" {
 		return v
@@ -591,6 +1003,8 @@ func logObservation(harness, scopeName, eventName string, record *logspb.LogReco
 		obs.SessionID = logAttrString(attrs, "conversation.id")
 	case "gemini-cli":
 		obs = geminiObservation(eventName, attrs)
+	case "grok-build":
+		obs = grokBuildObservation(eventName, attrs)
 	default:
 		obs = UsageObservation{SourceKind: harness + "." + eventName, Status: inc.Status, Calls: inc.Calls, TokenStatus: telemetrycontract.TokenStatusNotReported}
 	}

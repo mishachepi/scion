@@ -781,7 +781,7 @@ func TestBackfillRoleBindings_ClearRunsWhenEarlierStepFails(t *testing.T) {
 		g.OwnerID = f.creator.ID
 		require.NoError(t, f.s.UpdateGroup(ctx, g))
 
-		err := BackfillRoleBindings(ctx, &backfillFailingStore{Store: f.s, failListUsers: true})
+		err := BackfillRoleBindings(ctx, (&backfillFailingStore{Store: f.s, failListUsers: true}).asStore())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "backfill user role bindings")
 		assert.Contains(t, err.Error(), "injected ListUsers failure")
@@ -794,7 +794,7 @@ func TestBackfillRoleBindings_ClearRunsWhenEarlierStepFails(t *testing.T) {
 	t.Run("both fail, both errors reported", func(t *testing.T) {
 		f, _, _ := setupStaleOwnerMembersGroup(t)
 		err := BackfillRoleBindings(context.Background(),
-			&backfillFailingStore{Store: f.s, failListUsers: true, failListGroups: true})
+			(&backfillFailingStore{Store: f.s, failListUsers: true, failListGroups: true}).asStore())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "injected ListUsers failure")
 		assert.Contains(t, err.Error(), "injected ListGroups failure")
@@ -870,9 +870,8 @@ func TestProjectMembersGroup_LegacyMarkerAdoptedAfterMigration(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, groupBindings, "adoption must not create a role binding naming the members group as principal")
 
-	// As for any canonical members group, re-ensure re-adds the creator as a
-	// group owner member (no project authority under PM1).
-	membership, err := s.GetGroupMembership(ctx, legacy.ID, store.GroupMemberTypeUser, creator.ID)
-	require.NoError(t, err)
-	assert.Equal(t, store.GroupMemberRoleOwner, membership.Role)
+	// Adopting an existing members group must not re-add a creator who holds
+	// no project role binding (ptone/scion#2723).
+	_, err = s.GetGroupMembership(ctx, legacy.ID, store.GroupMemberTypeUser, creator.ID)
+	assert.ErrorIs(t, err, store.ErrNotFound)
 }

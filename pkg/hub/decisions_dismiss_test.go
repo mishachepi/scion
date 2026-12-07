@@ -58,7 +58,7 @@ func TestDecisionPromptDismiss_Authorization(t *testing.T) {
 		require.NoError(t, err)
 		msg := &store.Message{
 			ID: api.NewUUID(), ProjectID: f.projA, Sender: "agent:" + f.agentA.Slug, SenderID: f.agentA.ID,
-			Recipient: "chat", ThreadID: f.topicA, Channel: "web", CreatedAt: createdAt,
+			Recipient: "chat", ConversationID: testEnsureConvForKey(t, f.s, f.projA, f.topicA), Channel: "web", CreatedAt: createdAt,
 		}
 		_, err = f.s.CreateDecisionPrompt(ctx, &store.DecisionPromptInput{
 			Message: msg, Intro: "Topic intro", AskerAgentID: f.agentA.ID, AskerAgentName: f.agentA.Slug, Decisions: decs,
@@ -73,7 +73,7 @@ func TestDecisionPromptDismiss_Authorization(t *testing.T) {
 		require.NoError(t, err)
 		msg := &store.Message{
 			ID: api.NewUUID(), ProjectID: f.projA, Sender: "agent:" + f.agentA.Slug, SenderID: f.agentA.ID,
-			Recipient: "user:" + f.owner, ThreadID: dmKey, Channel: "web", CreatedAt: createdAt,
+			Recipient: "user:" + f.owner, ConversationID: testEnsureConvForKey(t, f.s, f.projA, dmKey), Channel: "web", CreatedAt: createdAt,
 		}
 		_, err = f.s.CreateDecisionPrompt(ctx, &store.DecisionPromptInput{
 			Message: msg, Intro: "DM intro", AskerAgentID: f.agentA.ID, AskerAgentName: f.agentA.Slug, Decisions: decs,
@@ -393,8 +393,7 @@ func TestDecisionPromptDismiss_GoneAsker(t *testing.T) {
 	before := len(f.dispatcher.getMessages())
 
 	// 1. Soft-deleted asking agent -> 200 delivered=false, stored, NOT marked failed, NOT dispatched.
-	f.agent.DeletedAt = time.Now().UTC()
-	require.NoError(t, f.store.UpdateAgent(ctx, f.agent))
+	markAgentSoftDeletedAt(t, ctx, f.store, f.agent.ID, time.Now().UTC())
 
 	softOut := decodeDismissResponse(t, doRequestAsUser(t, f.srv, f.bob, http.MethodPost, "/api/v1/decision-prompts/"+softMsg.ID+"/dismiss", map[string]interface{}{
 		"reason": "Agent was soft-deleted",
@@ -459,24 +458,24 @@ func TestDecisionPromptDismiss_DeliveryStatus(t *testing.T) {
 	assert.Equal(t, DismissDeliveryNone, bobOut.DeliveryStatus)
 	assert.Len(t, f.dispatcher.getMessages(), beforeRace)
 
-	// 2. Suspended asker -> stored failed with the unreachable reason, not
-	//    dispatched, deliveryStatus unreachable.
+	// 2. Suspended asker -> held for resume (ptone/scion#8363), not dispatched
+	//    while suspended, deliveryStatus held.
 	f.agent.Phase = string(state.PhaseSuspended)
 	require.NoError(t, f.store.UpdateAgent(ctx, f.agent))
+	require.NoError(t, f.store.UpdateAgentStatus(ctx, f.agent.ID, store.AgentStatusUpdate{Phase: string(state.PhaseSuspended)}))
 	before := len(f.dispatcher.getMessages())
 	suspOut := decodeDismissResponse(t, doRequestAsUser(t, f.srv, f.bob, http.MethodPost, "/api/v1/decision-prompts/"+suspMsg.ID+"/dismiss", map[string]interface{}{
 		"reason":         "Stale",
 		"idempotencyKey": "susp-idem-1",
 	}))
 	require.Len(t, suspOut.Dismissed, 1)
-	assert.False(t, suspOut.Delivered)
-	assert.Equal(t, DismissDeliveryUnreachable, suspOut.DeliveryStatus)
+	assert.True(t, suspOut.Delivered)
+	assert.Equal(t, DismissDeliveryHeld, suspOut.DeliveryStatus)
 	assert.Len(t, f.dispatcher.getMessages(), before, "nothing dispatched to a suspended asker")
 	stored, err := f.store.GetMessage(ctx, suspOut.ResponseMessageID)
 	require.NoError(t, err)
-	assert.Equal(t, store.MessageDispatchFailed, stored.DispatchState)
-	require.NotNil(t, stored.DispatchFailureReason)
-	assert.Equal(t, agentUnreachableReason(string(state.PhaseSuspended)), *stored.DispatchFailureReason)
+	assert.Equal(t, store.MessageDispatchAwaitingSession, stored.DispatchState)
+	assert.Equal(t, store.MessageHoldKindSuspended, stored.HoldKind)
 
 	// 3. Replay returns the original status.
 	replayOut := decodeDismissResponse(t, doRequestAsUser(t, f.srv, f.bob, http.MethodPost, "/api/v1/decision-prompts/"+suspMsg.ID+"/dismiss", map[string]interface{}{
@@ -484,8 +483,8 @@ func TestDecisionPromptDismiss_DeliveryStatus(t *testing.T) {
 		"idempotencyKey": "susp-idem-1",
 	}))
 	assert.Equal(t, suspOut.ResponseMessageID, replayOut.ResponseMessageID)
-	assert.Equal(t, DismissDeliveryUnreachable, replayOut.DeliveryStatus)
-	assert.False(t, replayOut.Delivered)
+	assert.Equal(t, DismissDeliveryHeld, replayOut.DeliveryStatus)
+	assert.True(t, replayOut.Delivered)
 }
 
 func TestDismissReplayDeliveryStatus(t *testing.T) {
@@ -809,7 +808,7 @@ func TestDecisionPromptDismiss_TestModeMinAge(t *testing.T) {
 		require.NoError(t, err)
 		msg := &store.Message{
 			ID: api.NewUUID(), ProjectID: f.projA, Sender: "agent:" + f.agentA.Slug, SenderID: f.agentA.ID,
-			Recipient: "chat", ThreadID: f.topicA, Channel: "web",
+			Recipient: "chat", ConversationID: testEnsureConvForKey(t, f.s, f.projA, f.topicA), Channel: "web",
 		}
 		res, err := f.s.CreateDecisionPrompt(ctx, &store.DecisionPromptInput{
 			Message: msg, Intro: "Pick", AskerAgentID: f.agentA.ID, AskerAgentName: f.agentA.Slug, Decisions: decs,

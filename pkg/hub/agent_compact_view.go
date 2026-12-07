@@ -16,6 +16,8 @@ package hub
 
 import (
 	"context"
+	"errors"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -90,6 +92,7 @@ type AgentCompactItem struct {
 	Phase           string            `json:"phase,omitempty"`
 	Activity        string            `json:"activity,omitempty"`
 	SuspendReason   string            `json:"suspendReason,omitempty"`
+	SuspendPolicy   string            `json:"suspendPolicy,omitempty"`
 	ContainerStatus string            `json:"containerStatus,omitempty"`
 	Message         string            `json:"message,omitempty"`
 	MessageMode     string            `json:"messageMode"`
@@ -112,9 +115,10 @@ type AgentCompactItem struct {
 	// copied as is, so a graph loaded from the compact view shows the
 	// same deletion state as one loaded from the full view.
 	Deletion *store.DeletionInfo `json:"deletion"`
-	// HarnessVendor and ModelSize have the same types and tags as the full
-	// item's fields and are copied from it, so compact emits exactly what
-	// full emits, including omitting them when empty.
+	// HarnessConfig, HarnessVendor and ModelSize have the same types and tags
+	// as the full item's fields and are copied from it, so compact emits
+	// exactly what full emits, including omitting them when empty.
+	HarnessConfig string `json:"harnessConfig,omitempty"`
 	HarnessVendor string `json:"harnessVendor,omitempty"`
 	ModelSize     string `json:"modelSize,omitempty"`
 }
@@ -150,6 +154,7 @@ func toCompact(a AgentWithCapabilities) AgentCompactItem {
 		Phase:             a.Phase,
 		Activity:          a.Activity,
 		SuspendReason:     a.SuspendReason,
+		SuspendPolicy:     a.SuspendPolicy,
 		ContainerStatus:   a.ContainerStatus,
 		Message:           a.Message,
 		MessageMode:       a.MessageMode,
@@ -161,6 +166,7 @@ func toCompact(a AgentWithCapabilities) AgentCompactItem {
 		Cap:               a.Cap,
 		Messageability:    a.Messageability,
 		Deletion:          a.Deletion,
+		HarnessConfig:     a.HarnessConfig,
 		HarnessVendor:     a.HarnessVendor,
 		ModelSize:         a.ModelSize,
 	}
@@ -196,6 +202,39 @@ func legacyAgentListView(query url.Values) string {
 	return agentListViewFull
 }
 
+// setAgentListLastReincarnatedAt populates LastReincarnatedAt for a page of
+// agents with a single batched store query. Errors are logged at warn level
+// unless the request context has already ended, and never fail the list
+// response.
+func (s *Server) setAgentListLastReincarnatedAt(ctx context.Context, agents []AgentWithCapabilities) {
+	if s == nil || s.store == nil || len(agents) == 0 || ctx.Err() != nil {
+		return
+	}
+	ids := make([]string, 0, len(agents))
+	for i := range agents {
+		if agents[i].ID != "" {
+			ids = append(ids, agents[i].ID)
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	latest, err := s.store.LatestCompletedAgentReincarnationsAt(ctx, ids)
+	if err != nil {
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			slog.WarnContext(ctx, "agent list: reading latest completed reincarnations failed; omitting lastReincarnatedAt",
+				"error", err)
+		}
+		return
+	}
+	for i := range agents {
+		if ts, ok := latest[agents[i].ID]; ok {
+			t := ts.UTC()
+			agents[i].LastReincarnatedAt = &t
+		}
+	}
+}
+
 // writeAgentList writes a fully built agent list response in the requested
 // view. It is the last step of every agent list response on both
 // endpoints: everything that decides membership, order, cursors, counts,
@@ -209,6 +248,7 @@ func legacyAgentListView(query url.Values) string {
 func (s *Server) writeAgentList(ctx context.Context, w http.ResponseWriter, view string, inc agentListIncludes, resp ListAgentsResponse) {
 	memo := s.setAgentListBadges(ctx, resp.Agents)
 	if view != agentListViewCompact {
+		s.setAgentListLastReincarnatedAt(ctx, resp.Agents)
 		if inc.capabilities {
 			s.populateAgentListCapabilities(ctx, resp.Agents, memo)
 		}

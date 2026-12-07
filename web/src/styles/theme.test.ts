@@ -1298,7 +1298,7 @@ describe('web/src bare border-radius literal guard (ptone/scion#8601)', () => {
       ['components/pages/admin-group-detail.ts', '.group-icon', 'border-radius', [8]],
       ['components/pages/admin-groups.ts', '.group-icon', 'border-radius', [8]],
       ['components/pages/admin-groups.ts', '.group-name-link:focus-visible', 'border-radius', [2]],
-      ['components/pages/admin-integrations.ts', '.required-tag', 'border-radius', [4]],
+      ['components/pages/admin-integrations-chat.ts', '.required-tag', 'border-radius', [4]],
       [
         'components/pages/admin-maintenance.ts',
         '.maintenance-mode-toggle .toggle-track',
@@ -1316,12 +1316,6 @@ describe('web/src bare border-radius literal guard (ptone/scion#8601)', () => {
       [
         'components/pages/admin-server-config.ts',
         '.superseded-panel-list code',
-        'border-radius',
-        [4],
-      ],
-      [
-        'components/pages/admin-server-config.ts',
-        '.deprecated-notice-list code',
         'border-radius',
         [4],
       ],
@@ -1353,12 +1347,18 @@ describe('web/src bare border-radius literal guard (ptone/scion#8601)', () => {
       ['components/pages/health-dashboard.ts', '.refresh-btn', 'border-radius', [6]],
       ['components/pages/health-dashboard.ts', '.error-banner', 'border-radius', [6]],
       ['components/pages/profile-discord.ts', '.settings-card', 'border-radius', [12]],
+      ['components/pages/profile-discord.ts', '.confirm-notice', 'border-radius', [6]],
       ['components/pages/profile-discord.ts', '.result-message', 'border-radius', [6]],
       ['components/pages/profile-settings.ts', '.settings-card', 'border-radius', [12]],
       ['components/pages/profile-settings.ts', '.permission-status', 'border-radius', [6]],
+      ['components/pages/profile-slack.ts', '.settings-card', 'border-radius', [12]],
+      ['components/pages/profile-slack.ts', '.confirm-notice', 'border-radius', [6]],
+      ['components/pages/profile-slack.ts', '.result-message', 'border-radius', [6]],
       ['components/pages/profile-teams.ts', '.settings-card', 'border-radius', [12]],
+      ['components/pages/profile-teams.ts', '.confirm-notice', 'border-radius', [6]],
       ['components/pages/profile-teams.ts', '.result-message', 'border-radius', [6]],
       ['components/pages/profile-telegram.ts', '.settings-card', 'border-radius', [12]],
+      ['components/pages/profile-telegram.ts', '.confirm-notice', 'border-radius', [6]],
       ['components/pages/profile-telegram.ts', '.result-message', 'border-radius', [6]],
       ['components/pages/profile-telegram.ts', '.qr-code', 'border-radius', [8]],
       ['components/pages/profile-telegram.ts', '.registration-link', 'border-radius', [6]],
@@ -1479,12 +1479,6 @@ describe('web/src bare border-radius literal guard (ptone/scion#8601)', () => {
         'border-radius',
         [8],
       ],
-      [
-        'components/shared/chat/chat-space-rail.ts',
-        '.space-header .mention-badge',
-        'border-radius',
-        [8],
-      ],
       ['components/shared/chat/chat-space-rail.ts', '.context-menu', 'border-radius', [8]],
       ['components/shared/chat/chat-space-rail.ts', '.filter-toggle', 'border-radius', [6]],
       ['components/shared/chat/chat-space-rail.ts', '.emoji-grid button', 'border-radius', [4]],
@@ -1498,9 +1492,7 @@ describe('web/src bare border-radius literal guard (ptone/scion#8601)', () => {
       ['components/shared/chat/chat-starred-list.ts', 'a.entry', 'border-radius', [6]],
       ['components/shared/chat/chat-thread.ts', '.jump-btn', 'border-radius', [9999]],
       ['components/shared/chat/chat-thread.ts', '.context-menu', 'border-radius', [8]],
-      ['components/shared/chat/chat-thread.ts', '.system-info-message', 'border-radius', [6]],
       ['components/shared/chat/mention-autocomplete.ts', '.dropdown', 'border-radius', [8]],
-      ['components/shared/chat/slash-autocomplete.ts', '.dropdown', 'border-radius', [8]],
       ['components/shared/decisions-filter-panel.ts', '.kbd', 'border-radius', [4]],
       ['components/shared/decisions-views.ts', '.key', 'border-radius', [4]],
       ['components/shared/dir-browser.ts', '.breadcrumb-segment', 'border-radius', [4]],
@@ -1624,7 +1616,7 @@ describe('web/src bare border-radius literal guard (ptone/scion#8601)', () => {
     // mobile while scaling cleanly under square (0) and rounded (12px).
     const railSrc = fileCache.get('components/shared/chat/chat-space-rail.ts')!;
     const coarseMatch =
-      /@media\s*\(pointer:\s*coarse\)\s*\{[\s\S]*?\.space-header\s+\.unread-badge,\s*\.space-header\s+\.mention-badge\s*\{([^{}]*)\}/.exec(
+      /@media\s*\(pointer:\s*coarse\)\s*\{[\s\S]*?\.space-header\s+\.unread-badge\s*\{([^{}]*)\}/.exec(
         railSrc
       );
     expect(coarseMatch, 'chat-space-rail.ts missing coarse-pointer badge rule').not.toBeNull();

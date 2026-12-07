@@ -59,9 +59,12 @@ import {
   ARTIFACT_REVIEW_EDITOR_FLAG,
   ARTIFACTS_OPEN_REVIEW_CHECK_FLAG,
   ARTIFACTS_REVIEW_DRAFTS_FLAG,
+  ARTIFACTS_REVIEW_REQUESTS_FLAG,
   isFeatureEnabled,
 } from '../../utils/feature-flags.js';
 import { formatInstant, formatRelative } from '../../utils/time.js';
+import { DialogKeyboardController, keyboardSafeDialogStyles } from '../shared/dialog-keyboard.js';
+import { touchMenuItemStyles } from '../shared/touch-styles.js';
 import { ReviewHeartbeat } from '../../client/review-heartbeat.js';
 import {
   ReviewDraftController,
@@ -73,8 +76,10 @@ import { showToast } from '../../utils/toast.js';
 import { copyToClipboard, copyWithToast, showCopyFailedToast } from '../../utils/clipboard.js';
 import {
   ARTIFACTS_FLAG,
+  countRunes,
   DraftConflictError,
   MAX_INLINE_TEXT_BYTES,
+  MAX_REVIEW_REQUEST_NOTE_RUNES,
   artifactArchiveUrl,
   artifactDownloadUrl,
   artifactFileUrl,
@@ -83,12 +88,15 @@ import {
   baseName,
   deleteReviewDraft,
   discardReasonText,
+  dismissReviewRequest,
+  DismissReviewRequestError,
   downloadTextFile,
   formatBytes,
   getReviewDraft,
   isInlineType,
   isRemoteFile,
   listGrants,
+  listReviewRequests,
   listVersions,
   mintView,
   parseArtifactPagePath,
@@ -99,6 +107,8 @@ import {
   ReviewOpenError,
   ReviewWakeOfferError,
   safeReviewDownloadName,
+  withdrawReviewRequest,
+  WithdrawReviewRequestError,
 } from '../../client/artifacts.js';
 import type {
   Artifact,
@@ -114,10 +124,12 @@ import type {
   ReviewDeliveryInfo,
   ReviewDraft,
   ReviewOpenEntry,
+  ReviewRequestInfo,
   ViewResponse,
 } from '../../client/artifacts.js';
 import type { WakeOffer } from '../../client/wake-offer.js';
 import { principalLabel, principalName, shortId } from '../../client/principal-names.js';
+import { chatConversationPath } from '../../client/chat-routes.js';
 import { getLanguageFromPath } from '../shared/code-editor.js';
 import type { ScionCodeEditor } from '../shared/code-editor.js';
 import type { CriticView } from '../shared/artifact-markdown-frame.js';
@@ -125,10 +137,15 @@ import {
   countCritic,
   criticToolBlocked,
   criticToolEdit,
-  onlyMarksChanged,
   projectCritic,
 } from '../../utils/critic.js';
 import type { CriticCounts, CriticTool } from '../../utils/critic.js';
+import {
+  findOutOfMarkEdits,
+  revertAllOutOfMarkEdits,
+  revertOutOfMarkEdit,
+} from '../../utils/critic-unmarked.js';
+import type { OutOfMarkEdit } from '../../utils/critic-unmarked.js';
 import '../shared/artifact-markdown-frame.js';
 import {
   renderUntrustedViewFrame,
@@ -137,7 +154,9 @@ import {
 import '../shared/detail-header.js';
 import '../shared/artifact-publish-dialog.js';
 import '../shared/artifact-move-dialog.js';
+import '../shared/artifact-transfer-dialog.js';
 import '../shared/artifact-share-dialog.js';
+import '../shared/artifact-request-review-dialog.js';
 import { capabilitiesFrom, showManageAccess } from '../shared/artifact-access-sections.js';
 import type { AccessCapabilities } from '../shared/artifact-access-sections.js';
 import '../shared/artifact-delete-dialog.js';
@@ -395,8 +414,7 @@ export type ReviewHint =
   | 'paste-multi'
   | 'earlier'
   | 'moved'
-  | 'source-own'
-  | 'resumed-draft'
+  | 'unmarked-source'
   | 'composing'
   | 'code-run'
   | 'generic'
@@ -435,13 +453,9 @@ export const REVIEW_HINT_TEXT: Record<ReviewHint, { title: string; body: string 
     title: 'This edit would move an earlier comment.',
     body: 'Edit around it, or use the Source view.',
   },
-  'source-own': {
+  'unmarked-source': {
     title:
-      "Suggestions you've made so far become read-only in the graphical view after you switch to Source.",
-    body: 'You can still change them there.',
-  },
-  'resumed-draft': {
-    title: 'Suggestions from before you left are read-only in the graphical view.',
+      'Existing marks are read-only in the graphical view while text outside marks has changed.',
     body: 'You can change them in Source.',
   },
   composing: {
@@ -534,6 +548,8 @@ const MAX_EXTRA_VERSION_PAGES = 5;
 
 @customElement('scion-page-artifact-detail')
 export class ScionPageArtifactDetail extends LitElement {
+  readonly _dialogKeyboard = new DialogKeyboardController(this);
+
   @property({ type: Object })
   pageData: PageData | null = null;
 
@@ -612,6 +628,10 @@ export class ScionPageArtifactDetail extends LitElement {
   @state() private draftDiscardBusy = false;
   @state() private draftDiscardConflict = false;
   @state() private draftDiscardError: string | null = null;
+  @state() private draftAbandonOpen = false;
+  @state() private draftAbandonBusy = false;
+  @state() private draftAbandonConflict = false;
+  @state() private draftAbandonError: string | null = null;
   @state() private staleDraft: { draft: ReviewDraft; currentSeq: number } | null = null;
   @state() private staleDraftBusy = false;
   @state() private staleDraftError: string | null = null;
@@ -623,12 +643,26 @@ export class ScionPageArtifactDetail extends LitElement {
   @state() private shareOpen = false;
   /** The Move dialog is open (ptone/scion#4583). */
   @state() private moveOpen = false;
+  /** The Transfer ownership dialog is open (experiment hub.artifacts_transfer). */
+  @state() private transferOpen = false;
   /** The Retention and access dialog is open. */
   @state() private retentionOpen = false;
   /** The Manage access dialog is open (experiment web.artifact_manage_access). */
   @state() private accessOpen = false;
   /** The Delete artifact confirmation is open. */
   @state() private deleteOpen = false;
+  /** The Request review dialog is open. */
+  @state() private requestReviewOpen = false;
+  /** Review requests for the publisher panel (experiment hub.artifacts_review_requests). */
+  @state() private reviewRequests: ReviewRequestInfo[] = [];
+  @state() private reviewRequestsError: string | null = null;
+  @state() private withdrawingRequestIds = new Set<string>();
+  private reviewRequestsGen = 0;
+  /** The Dismiss review request dialog state. */
+  @state() private dismissRequestOpen = false;
+  @state() private dismissRequestNote = '';
+  @state() private dismissRequestBusy = false;
+  @state() private dismissRequestError: string | null = null;
   /** The file currently open in the shared file viewer from the Files tab. */
   @state() private previewFile: ArtifactPreviewTarget | null = null;
   private previewOpenGen = 0;
@@ -709,10 +743,16 @@ export class ScionPageArtifactDetail extends LitElement {
   private tooLargeByBlocks = false;
   /** The hint shown under the toolbar of the graphical review page. */
   @state() private graphicalHint: ReviewHint | null = null;
+  /** The base version seq of the current review draft (used to guard baseContent). */
+  @state() private reviewBaseSeq: number | null = null;
+  /** 0-based index of the active out-of-mark edit in the warning bar (ptone/scion#7506). */
+  @state() private activeOutOfMarkIndex = 0;
   private hintTimer: ReturnType<typeof setTimeout> | null = null;
   private preloaded = false;
 
   static override styles = [
+    keyboardSafeDialogStyles,
+    touchMenuItemStyles,
     untrustedViewFrameStyles,
     ownerDeletedStyles,
     css`
@@ -729,6 +769,40 @@ export class ScionPageArtifactDetail extends LitElement {
         gap: 0.5rem 1.25rem;
         font-size: 0.8125rem;
         color: var(--sl-color-neutral-600);
+      }
+      .owner-meta {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.25rem;
+      }
+      .owner-agent-link {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.25rem;
+        color: var(--scion-primary);
+        text-decoration: none;
+      }
+      .owner-agent-link:hover,
+      .owner-agent-link:focus-visible {
+        text-decoration: underline;
+      }
+      .owner-agent-name {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.25rem;
+      }
+      .owner-agent-icon {
+        font-size: 0.875rem;
+        flex-shrink: 0;
+      }
+      .attachment-provenance {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.25rem;
+      }
+      .attachment-provenance .provenance-link {
+        color: var(--scion-primary);
+        text-decoration: underline;
       }
       .meta code,
       .ref code {
@@ -854,18 +928,131 @@ export class ScionPageArtifactDetail extends LitElement {
       }
       .edit-footer {
         display: flex;
+        flex-wrap: wrap;
         gap: 0.5rem;
         align-items: flex-end;
         margin-top: 0.75rem;
       }
       .edit-footer sl-input {
         flex: 1;
+        min-width: 12rem;
       }
       sl-tab-group {
         margin-bottom: 0.5rem;
       }
       .review-banner::part(base) {
         align-items: center;
+      }
+      .reviewer-request-banner {
+        margin-bottom: 0.75rem;
+      }
+      .reviewer-request-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+      }
+      .reviewer-request-text {
+        flex: 1;
+        min-width: 12rem;
+      }
+      .reviewer-request-note {
+        margin-top: 0.25rem;
+        font-size: 0.8125rem;
+        color: var(--scion-text-secondary);
+      }
+      .reviewer-request-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.5rem;
+      }
+      .dismiss-note-meta {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        margin-top: 0.35rem;
+        font-size: 0.75rem;
+        color: var(--scion-text-muted);
+      }
+      .dismiss-note-over {
+        color: var(--scion-status-danger);
+        font-weight: 500;
+      }
+      .review-requests-panel {
+        margin-bottom: 0.75rem;
+        border: 1px solid var(--scion-border);
+        border-radius: var(--scion-radius);
+        background: var(--scion-surface);
+        overflow: hidden;
+      }
+      .review-requests-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.5rem;
+        padding: 0.55rem 0.85rem;
+        border-bottom: 1px solid var(--scion-border);
+        background: var(--scion-bg-subtle);
+      }
+      .review-requests-title {
+        display: flex;
+        align-items: center;
+        gap: 0.5rem;
+        margin: 0;
+        font-size: 0.875rem;
+        font-weight: 600;
+        color: var(--scion-text);
+      }
+      .review-requests-error {
+        margin: 0.5rem 0.85rem;
+      }
+      .review-requests-list {
+        list-style: none;
+        margin: 0;
+        padding: 0;
+      }
+      .review-request-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 0.5rem 0.75rem;
+        padding: 0.6rem 0.85rem;
+        border-bottom: 1px solid var(--scion-border);
+        font-size: 0.8125rem;
+      }
+      .review-request-row:last-child {
+        border-bottom: none;
+      }
+      .rr-main {
+        flex: 1;
+        min-width: 14rem;
+      }
+      .rr-top {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.375rem;
+      }
+      .rr-reviewer {
+        font-weight: 600;
+        color: var(--scion-text);
+      }
+      .rr-meta {
+        margin-top: 0.2rem;
+        font-size: 0.75rem;
+        color: var(--scion-text-muted);
+      }
+      .rr-dismiss-note {
+        margin-top: 0.25rem;
+        font-size: 0.8125rem;
+        color: var(--scion-text-secondary);
+      }
+      .rr-actions {
+        display: flex;
+        align-items: center;
+        gap: 0.5rem;
       }
       .review-toolbar {
         display: flex;
@@ -1000,6 +1187,30 @@ export class ScionPageArtifactDetail extends LitElement {
       .draft-status-wrap.warning {
         color: var(--sl-color-warning-700, #b45309);
       }
+      .oom-alert-body {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.5rem 0.75rem;
+      }
+      .oom-alert-actions {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.4rem;
+      }
+      .oom-nav {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.25rem;
+      }
+      .oom-counter {
+        font-size: 0.8125rem;
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+        padding: 0 0.2rem;
+      }
       .draft-status-wrap.danger {
         color: var(--sl-color-danger-700, #b91c1c);
       }
@@ -1132,13 +1343,103 @@ export class ScionPageArtifactDetail extends LitElement {
         border-radius: var(--scion-radius-sm);
         padding: 0 0.3rem;
       }
+      .draft-status-icon {
+        display: none;
+      }
+      .g-review-actions {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.35rem;
+        flex-shrink: 0;
+      }
+      @media (max-width: 900px) {
+        .g-review-actions .lbl {
+          position: absolute;
+          width: 1px;
+          height: 1px;
+          overflow: hidden;
+          clip: rect(0 0 0 0);
+          white-space: nowrap;
+        }
+        .g-review-actions sl-button::part(base) {
+          padding-inline: 0.45rem;
+        }
+        .g-review-actions sl-button::part(prefix) {
+          padding-inline-end: 0;
+        }
+        .g-review-actions sl-button::part(label) {
+          padding: 0;
+        }
+      }
       @media (max-width: 640px) {
+        :host {
+          padding-inline: 0.25rem;
+        }
         .g-sticky {
           top: -1rem;
         }
         .g-toolbar {
-          gap: 0.3rem;
-          padding: 0.4rem;
+          flex-wrap: wrap;
+          gap: 0.375rem;
+          padding: 0.375rem 0.5rem;
+        }
+        .g-toolbar .sep,
+        .g-toolbar .spacer,
+        .g-toolbar .help-dropdown {
+          display: none;
+        }
+        .g-toolbar .track-wrap .narrow {
+          display: none;
+        }
+        .g-toolbar sl-switch.track::part(label) {
+          margin-inline-start: 0;
+        }
+        .g-toolbar .draft-status-wrap.empty {
+          display: none;
+        }
+        .g-toolbar .draft-status-icon {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          min-width: 2.75rem;
+          min-height: 2.75rem;
+          font-size: 1rem;
+        }
+        /* Visually hidden, still announced by screen readers via aria-live. */
+        .g-toolbar .draft-status {
+          position: absolute;
+          width: 1px;
+          height: 1px;
+          overflow: hidden;
+          clip: rect(0 0 0 0);
+          white-space: nowrap;
+        }
+        .g-toolbar sl-button::part(base) {
+          padding-inline: 0.5rem;
+          justify-content: center;
+        }
+        .g-toolbar sl-button::part(prefix) {
+          padding-inline-end: 0;
+        }
+        .g-toolbar sl-button::part(label) {
+          padding: 0;
+        }
+        .g-toolbar sl-radio-button::part(button) {
+          padding-inline: 0.5rem;
+          justify-content: center;
+        }
+        .g-toolbar sl-radio-button::part(prefix) {
+          padding-inline-end: 0;
+        }
+        .g-toolbar sl-radio-button::part(label) {
+          padding: 0;
+        }
+        .g-review-actions {
+          gap: 0.375rem;
+          margin-left: auto;
+        }
+        .g-review-actions sl-icon-button::part(base) {
+          padding: 0;
         }
         /* Visually hidden, still the buttons' accessible names. */
         .g-toolbar .lbl {
@@ -1149,15 +1450,22 @@ export class ScionPageArtifactDetail extends LitElement {
           clip: rect(0 0 0 0);
           white-space: nowrap;
         }
-        .g-toolbar .narrow {
-          display: inline;
-        }
       }
-      /* Comment is the only way to comment by touch: a tap target of at
-         least 44px on phones and touch screens. */
+      /* Review toolbar controls share a consistent 44x44px minimum touch
+         target on narrow viewports and touch screens (ptone/scion#11079). */
       @media (max-width: 640px), (pointer: coarse) {
-        .g-toolbar sl-button.comment {
+        .g-toolbar sl-button,
+        .g-toolbar sl-radio-button {
           --sl-input-height-small: 2.75rem;
+        }
+        .g-toolbar sl-button::part(base),
+        .g-toolbar sl-radio-button::part(button),
+        .g-toolbar sl-icon-button::part(base) {
+          min-width: 2.75rem;
+          min-height: 2.75rem;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
         }
       }
       .download-state,
@@ -1171,6 +1479,55 @@ export class ScionPageArtifactDetail extends LitElement {
         font-size: 2rem;
         color: var(--sl-color-danger-500);
         margin-bottom: 0.5rem;
+      }
+      sl-dialog::part(panel) {
+        width: min(34rem, calc(100vw - 2rem));
+      }
+      sl-dialog.stale-draft-dialog::part(panel) {
+        width: min(38rem, calc(100vw - 2rem));
+      }
+      sl-dialog p {
+        margin: 0 0 0.75rem;
+        font-size: 0.875rem;
+        line-height: 1.5;
+      }
+      sl-dialog p:last-of-type {
+        margin-bottom: 0;
+      }
+      .dialog-footer {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 0.5rem;
+        width: 100%;
+      }
+      .dialog-footer-start {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.5rem;
+        margin-inline-end: auto;
+      }
+      .dialog-footer-actions {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 0.5rem;
+        margin-inline-start: auto;
+      }
+      @media (max-width: 480px) {
+        .dialog-footer {
+          flex-direction: column-reverse;
+          align-items: stretch;
+        }
+        .dialog-footer-start,
+        .dialog-footer-actions {
+          flex-direction: column-reverse;
+          align-items: stretch;
+          margin-inline: 0;
+        }
       }
     `,
   ];
@@ -1283,6 +1640,12 @@ export class ScionPageArtifactDetail extends LitElement {
       } else {
         this.savedDraft = null;
       }
+      if (this.reviewRequestsEnabled && data.canPublish) {
+        void this.loadReviewRequests(gen);
+      } else {
+        this.reviewRequests = [];
+        this.reviewRequestsError = null;
+      }
       const kind = this.entry ? rendererFor(this.entry.mediaType) : 'download';
       if ((kind === 'markdown' || kind === 'text') && this.entry) {
         if (this.entry.size <= MAX_INLINE_TEXT_BYTES) {
@@ -1364,6 +1727,12 @@ export class ScionPageArtifactDetail extends LitElement {
       } else {
         this.savedDraft = null;
       }
+      if (this.reviewRequestsEnabled && data.canPublish) {
+        void this.loadReviewRequests(gen);
+      } else {
+        this.reviewRequests = [];
+        this.reviewRequestsError = null;
+      }
       if (kind === 'html' && version) {
         void this.loadView(version.seq);
       } else {
@@ -1387,7 +1756,7 @@ export class ScionPageArtifactDetail extends LitElement {
 
   /**
    * A return to the tab re-reads the version list (at most every 30 s), so
-   * a version published meanwhile shows in the list and the Review pending
+   * a version published meanwhile shows in the list and the Review on latest
    * badge (ptone/scion#6851) without reloading the page. Nothing is re-read
    * while editing or reviewing.
    */
@@ -1399,6 +1768,9 @@ export class ScionPageArtifactDetail extends LitElement {
     void this.loadVersions(0, this.loadGen);
     if (this.reviewDraftsEnabled && (this.canPublish || this.canReviewOnly)) {
       void this.loadSavedDraft(this.loadGen);
+    }
+    if (this.reviewRequestsEnabled && this.canPublish) {
+      void this.loadReviewRequests(this.loadGen);
     }
   };
 
@@ -1568,11 +1940,16 @@ export class ScionPageArtifactDetail extends LitElement {
     }
   }
 
-  /** Looks up the names of the owner and of the versions' publishers. */
+  /** Looks up the names of the owner, former owner, and the versions' publishers. */
   private resolveNames(): void {
     const refs: [string, string][] = [];
     const a = this.data?.artifact;
-    if (a) refs.push([a.ownerKind, a.ownerRef]);
+    if (a) {
+      refs.push([a.ownerKind, a.ownerRef]);
+      if (a.formerOwnerKind && a.formerOwnerRef) {
+        refs.push([a.formerOwnerKind, a.formerOwnerRef]);
+      }
+    }
     for (const v of this.versions) {
       if (v.createdByKind && v.createdByRef) refs.push([v.createdByKind, v.createdByRef]);
     }
@@ -1663,9 +2040,61 @@ export class ScionPageArtifactDetail extends LitElement {
     return html`<span class="owner-gone">${name}</span>${kind === 'agent' ? ' (agent)' : ''}`;
   }
 
+  /**
+   * Renders the artifact owner in the header metadata strip:
+   * - deleted owner: struck-through non-link display (ptone/scion#4529);
+   * - live agent owner: robot icon before the agent name, linked to the agent
+   *   detail page when ownerRef is present (ptone/scion#10981);
+   * - human / other owner: plain principal label.
+   */
+  private renderOwner(a: Artifact): TemplateResult {
+    if (a.ownerDeleted) return this.goneOwner(a.ownerKind, a.ownerRef);
+    if (a.ownerKind === 'agent') {
+      const ref = (a.ownerRef ?? '').trim();
+      const icon = html`<sl-icon
+        class="owner-agent-icon"
+        name="robot"
+        aria-hidden="true"
+      ></sl-icon>`;
+      if (!ref) {
+        return html`<span class="owner-agent-name">${icon}Unknown</span> (agent)`;
+      }
+      const name = this.names.get(`agent:${a.ownerRef}`) || shortId(ref);
+      return html`<a
+          class="owner-agent-link"
+          href=${`/agents/${encodeURIComponent(ref)}`}
+          aria-label=${`${name} (agent)`}
+          >${icon}${name}</a
+        >${' (agent)'}`;
+    }
+    return html`${this.label(a.ownerKind, a.ownerRef)}`;
+  }
+
   /** Delete… is offered exactly when the hub reports canRetire. */
   private get canRetire(): boolean {
     return this.data?.canRetire === true;
+  }
+
+  /** Transfer… is offered exactly when the hub reports canTransfer. */
+  private get canTransfer(): boolean {
+    return this.data?.canTransfer === true;
+  }
+
+  /** Display label for the artifact's home project. */
+  private get currentProjectName(): string {
+    const id = this.homeProject.trim();
+    if (!id) return '';
+    const resolved = this.projectNamed?.id === id ? this.projectNamed : projectLabelNow(id);
+    return resolved.label || id;
+  }
+
+  /** Formats the former owner in the header's "Transferred from …" meta item. */
+  private formerOwnerLabel(kind: string, ref: string): string {
+    if (kind === 'agent') {
+      const name = this.names.get(`${kind}:${ref}`) || shortId(ref);
+      return `agent ${name}`;
+    }
+    return this.label(kind, ref);
   }
 
   /**
@@ -1795,7 +2224,7 @@ export class ScionPageArtifactDetail extends LitElement {
   }
 
   /** The current version is a review the owner has not answered yet. */
-  private get reviewPendingNow(): boolean {
+  private get reviewOnLatestNow(): boolean {
     return this.isReview && this.showsCurrent && this.data!.version!.seq === this.latestSeq;
   }
 
@@ -1811,6 +2240,180 @@ export class ScionPageArtifactDetail extends LitElement {
   /** Durable review drafts are on (experiment hub.artifacts_review_drafts). */
   private get reviewDraftsEnabled(): boolean {
     return isFeatureEnabled(ARTIFACTS_REVIEW_DRAFTS_FLAG);
+  }
+
+  /** Artifact review requests are on (experiment hub.artifacts_review_requests). */
+  private get reviewRequestsEnabled(): boolean {
+    return isFeatureEnabled(ARTIFACTS_REVIEW_REQUESTS_FLAG);
+  }
+
+  /** Open review request addressed to the signed-in viewer, when the gate is on. */
+  private get requestedOfMe(): ReviewRequestInfo | null {
+    if (!this.reviewRequestsEnabled) return null;
+    return this.data?.reviewState?.requestedOfMe ?? null;
+  }
+
+  /** Whether the signed-in viewer has a saved review draft on this artifact. */
+  private get hasMyDraft(): boolean {
+    if (!this.reviewDraftsEnabled) return false;
+    return this.savedDraft !== null || (this.data?.reviewState?.myDraft ?? null) !== null;
+  }
+
+  /**
+   * Number of open-request reviewers who currently hold a saved draft on this
+   * artifact (publishers only, per [D: draft-author-visibility] = (b)).
+   */
+  private get draftsInProgressCount(): number {
+    if (!this.reviewDraftsEnabled || !this.canPublish) return 0;
+    return this.data?.reviewState?.draftsInProgress ?? 0;
+  }
+
+  private clearMyDraftState(): void {
+    this.savedDraft = null;
+    if (this.data?.reviewState?.myDraft) {
+      this.data = {
+        ...this.data,
+        reviewState: {
+          ...this.data.reviewState,
+          myDraft: null,
+        },
+      };
+    }
+  }
+
+  /** Whether the viewer may open the Request review dialog on this artifact. */
+  private get canRequestReview(): boolean {
+    return (
+      this.reviewRequestsEnabled && this.canPublish && (this.data?.artifact.currentSeq ?? 0) > 0
+    );
+  }
+
+  /** Loads review requests for the publisher panel (ptone/scion#9307). */
+  private async loadReviewRequests(gen = this.loadGen): Promise<void> {
+    if (!this.reviewRequestsEnabled || !this.canPublish || !this.artifactId) {
+      this.reviewRequests = [];
+      this.reviewRequestsError = null;
+      return;
+    }
+    const reqGen = ++this.reviewRequestsGen;
+    this.reviewRequestsError = null;
+    try {
+      const res = await listReviewRequests(this.artifactId);
+      if (gen !== this.loadGen || reqGen !== this.reviewRequestsGen) return;
+      this.reviewRequests = res.requests;
+    } catch (err) {
+      if (gen !== this.loadGen || reqGen !== this.reviewRequestsGen) return;
+      this.reviewRequestsError =
+        err instanceof Error ? err.message : 'Could not load review requests';
+    }
+  }
+
+  /** Whether the signed-in user may withdraw this open review request (matches hub withdrawAuthority). */
+  private canWithdrawRequest(rr: ReviewRequestInfo): boolean {
+    if (rr.state !== 'open') return false;
+    if (this.data?.canManage || this.data?.canShare) return true;
+    const uid = this.pageData?.user?.id ?? '';
+    const a = this.data?.artifact;
+    if (uid && a && a.ownerKind === 'user' && a.ownerRef === uid) return true;
+    if (uid && rr.requester.kind === 'user' && rr.requester.ref === uid) return true;
+    return false;
+  }
+
+  private async withdrawRequest(rr: ReviewRequestInfo): Promise<void> {
+    if (!this.artifactId || this.withdrawingRequestIds.has(rr.id)) return;
+    const nextBusy = new Set(this.withdrawingRequestIds);
+    nextBusy.add(rr.id);
+    this.withdrawingRequestIds = nextBusy;
+    this.reviewRequestsError = null;
+    try {
+      await withdrawReviewRequest(this.artifactId, rr.id);
+      if (this.data?.reviewState?.requestedOfMe?.id === rr.id) {
+        this.data = {
+          ...this.data,
+          reviewState: {
+            ...this.data.reviewState,
+            requestedOfMe: null,
+          },
+        };
+      }
+      await this.loadReviewRequests();
+    } catch (err) {
+      const alreadyClosed =
+        err instanceof WithdrawReviewRequestError &&
+        (err.status === 404 || err.status === 409 || err.code === 'request_closed');
+      if (alreadyClosed) {
+        showToast('This review request was already closed.', 'primary');
+        await this.loadReviewRequests();
+        return;
+      }
+      this.reviewRequestsError =
+        err instanceof Error ? err.message : 'Could not withdraw review request';
+    } finally {
+      const cleared = new Set(this.withdrawingRequestIds);
+      cleared.delete(rr.id);
+      this.withdrawingRequestIds = cleared;
+    }
+  }
+
+  private openDismissRequestDialog = (): void => {
+    this.dismissRequestNote = '';
+    this.dismissRequestError = null;
+    this.dismissRequestBusy = false;
+    this.dismissRequestOpen = true;
+  };
+
+  private closeDismissRequestDialog(): void {
+    if (this.dismissRequestBusy) return;
+    this.dismissRequestOpen = false;
+    this.dismissRequestError = null;
+  }
+
+  private async confirmDismissRequest(): Promise<void> {
+    if (!this.artifactId || this.dismissRequestBusy) return;
+    if (countRunes(this.dismissRequestNote) > MAX_REVIEW_REQUEST_NOTE_RUNES) return;
+    this.dismissRequestBusy = true;
+    this.dismissRequestError = null;
+    try {
+      await dismissReviewRequest(this.artifactId, this.dismissRequestNote.trim() || undefined);
+      this.dismissRequestOpen = false;
+      this.dismissRequestNote = '';
+      if (this.data) {
+        this.data = {
+          ...this.data,
+          reviewState: {
+            ...(this.data.reviewState ?? { requestedOfMe: null }),
+            requestedOfMe: null,
+          },
+        };
+      }
+      if (this.canPublish) void this.loadReviewRequests();
+    } catch (err) {
+      const alreadyClosed =
+        err instanceof DismissReviewRequestError &&
+        (err.status === 404 || err.status === 409 || err.code === 'request_closed');
+      if (alreadyClosed) {
+        this.dismissRequestOpen = false;
+        this.dismissRequestNote = '';
+        this.dismissRequestError = null;
+        if (this.data) {
+          this.data = {
+            ...this.data,
+            reviewState: {
+              ...(this.data.reviewState ?? { requestedOfMe: null }),
+              requestedOfMe: null,
+            },
+          };
+        }
+        this.reviewNotice = 'This review request was already closed.';
+        this.reviewNoticeVariant = 'primary';
+        if (this.canPublish) void this.loadReviewRequests();
+        return;
+      }
+      this.dismissRequestError =
+        err instanceof Error ? err.message : 'Could not dismiss review request';
+    } finally {
+      this.dismissRequestBusy = false;
+    }
   }
 
   private disposeDraftController(): void {
@@ -1834,8 +2437,20 @@ export class ScionPageArtifactDetail extends LitElement {
     this.draftCancelOpen = false;
     this.draftDiscardTarget = null;
     this.draftDiscardConflict = false;
+    this.draftAbandonOpen = false;
+    this.draftAbandonBusy = false;
+    this.draftAbandonConflict = false;
+    this.draftAbandonError = null;
     this.staleDraft = null;
     this.staleReviewError = false;
+    this.requestReviewOpen = false;
+    this.reviewRequestsGen++;
+    this.reviewRequests = [];
+    this.reviewRequestsError = null;
+    this.withdrawingRequestIds = new Set();
+    this.dismissRequestOpen = false;
+    this.dismissRequestNote = '';
+    this.dismissRequestError = null;
   };
 
   private onLeaveGuard(): boolean {
@@ -1950,6 +2565,7 @@ export class ScionPageArtifactDetail extends LitElement {
     this.staleDraft = null;
     this.criticView = 'marks';
     this.reviewing = true;
+    this.reviewBaseSeq = v?.seq ?? null;
     this.reviewGraphical = this.graphicalReview;
     if (this.reviewDraftsEnabled && v && this.artifactId) {
       this.draftController = new ReviewDraftController({
@@ -1989,12 +2605,6 @@ export class ScionPageArtifactDetail extends LitElement {
       this.largeConfirmed = false;
       this.releaseChoice();
       void this.sizeReview(this.reviewText, ++this.reviewRuns);
-      if (init.rev > 0 && init.savedAt) {
-        const counts = countCritic(init.body);
-        if (counts.suggestions + counts.comments + counts.highlights > 0) {
-          this.showHint('resumed-draft');
-        }
-      }
     }
   }
 
@@ -2174,11 +2784,7 @@ export class ScionPageArtifactDetail extends LitElement {
   /** Switches between the graphical and source views, remembering the choice. */
   private setReviewView(next: ReviewView): void {
     if (next === this.reviewView) return;
-    // Own suggestions are the reviewer's only until the text returns from
-    // the Source view, where it is opened again (every mark then earlier).
-    let ownMarks = false;
     if (next === 'source') {
-      ownMarks = this.graphicalEditor?.hasOwnMarks() ?? false;
       if (!this.takeGraphicalText()) return;
     } else {
       void this.ensureEditor();
@@ -2186,7 +2792,6 @@ export class ScionPageArtifactDetail extends LitElement {
     if (this.graphicalHint !== 'load-failed' || next === 'graphical') this.clearHint();
     this.reviewView = next;
     storeReviewView(next);
-    if (ownMarks) this.showHint('source-own');
   }
 
   /** Ctrl+Alt+M (and Cmd+Alt+M) comments in the source view too. */
@@ -2294,6 +2899,18 @@ export class ScionPageArtifactDetail extends LitElement {
         this.reviewNotice = nextNotice;
         this.reviewNoticeVariant = nextVariant;
       }
+      // Fulfilment is server-side in FinalizeVersion (which does not return
+      // reviewState); clear the reviewer banner immediately before
+      // showCurrentVersion() refetches the artifact without a page reload.
+      if (this.data?.reviewState?.requestedOfMe) {
+        this.data = {
+          ...this.data,
+          reviewState: {
+            ...this.data.reviewState,
+            requestedOfMe: null,
+          },
+        };
+      }
       this.reviewPending = null;
       this.reviewing = false;
       this.carriedReview = null;
@@ -2400,6 +3017,10 @@ export class ScionPageArtifactDetail extends LitElement {
     this.releaseChoice();
     this.disposeDraftController();
     this.draftCancelOpen = false;
+    this.draftAbandonOpen = false;
+    this.draftAbandonBusy = false;
+    this.draftAbandonConflict = false;
+    this.draftAbandonError = null;
     this.reviewing = false;
     this.discardedReview = null;
     this.carriedReview = null;
@@ -2466,6 +3087,7 @@ export class ScionPageArtifactDetail extends LitElement {
         this.reviewText = loaded.body;
         this.reviewNote = loaded.note;
         this.reviewPreview = loaded.body;
+        this.reviewBaseSeq = loaded.base;
         this.carriedReview = loaded.carried
           ? { base: loaded.carried.base, body: loaded.carried.body, entry: loaded.entry }
           : null;
@@ -2496,8 +3118,63 @@ export class ScionPageArtifactDetail extends LitElement {
   };
 
   private draftChipTooltip(d: ReviewDraft): string {
-    const hhmm = formatDraftTime(d.savedAt);
-    return hhmm ? `Your saved review draft, saved ${hhmm}` : 'Your saved review draft';
+    const formatted = formatDraftTime(d.savedAt);
+    return formatted ? `Your saved review draft, saved ${formatted}` : 'Your saved review draft';
+  }
+
+  private openAbandonReviewDialog = (): void => {
+    if (this.reviewBusy || this.draftAbandonOpen) return;
+    this.draftAbandonError = null;
+    this.draftAbandonConflict = false;
+    this.draftAbandonOpen = true;
+  };
+
+  private closeAbandonReviewDialog(): void {
+    this.draftAbandonOpen = false;
+    this.draftAbandonConflict = false;
+    this.draftAbandonError = null;
+    this.draftController?.resumeFromQuiesce();
+  }
+
+  private async confirmAbandonReview(): Promise<void> {
+    if (!this.draftAbandonOpen || this.draftAbandonBusy || this.draftAbandonConflict) return;
+    this.draftAbandonBusy = true;
+    this.draftAbandonError = null;
+    const draftCtrl = this.draftController;
+    const abandonGen = this.draftLoadGen;
+    try {
+      if (draftCtrl) {
+        await draftCtrl.quiesce();
+        if (
+          !this.reviewing ||
+          this.draftController !== draftCtrl ||
+          this.draftLoadGen !== abandonGen
+        ) {
+          return;
+        }
+      }
+      const rev = draftCtrl ? draftCtrl.currentRev : (this.savedDraft?.rev ?? 0);
+      if (rev > 0) {
+        await deleteReviewDraft(this.artifactId, { rev });
+        if (!this.reviewing || this.draftLoadGen !== abandonGen) return;
+        this.clearMyDraftState();
+      }
+      this.closeReviewMode();
+    } catch (err) {
+      if (!this.reviewing || this.draftLoadGen !== abandonGen) return;
+      if (err instanceof DraftConflictError) {
+        this.draftAbandonConflict = true;
+        this.draftAbandonError =
+          'This draft was updated on another device or tab. Close this dialog to choose whether to load the newer draft or keep yours before abandoning.';
+        draftCtrl?.noteConflict(err);
+        void this.loadSavedDraft(this.loadGen);
+      } else {
+        this.draftAbandonError =
+          err instanceof Error ? err.message : 'Could not abandon the review';
+      }
+    } finally {
+      this.draftAbandonBusy = false;
+    }
   }
 
   private openDiscardDraftDialog(): void {
@@ -2520,7 +3197,7 @@ export class ScionPageArtifactDetail extends LitElement {
     this.draftDiscardError = null;
     try {
       await deleteReviewDraft(this.artifactId, { rev: target.rev });
-      this.savedDraft = null;
+      this.clearMyDraftState();
       this.closeDiscardDraftDialog();
     } catch (err) {
       if (err instanceof DraftConflictError) {
@@ -2650,7 +3327,7 @@ export class ScionPageArtifactDetail extends LitElement {
     this.staleDraftError = null;
     try {
       await deleteReviewDraft(this.artifactId, { rev: stale.draft.rev });
-      this.savedDraft = null;
+      this.clearMyDraftState();
       this.staleDraft = null;
       if (
         !this.showsCurrent ||
@@ -2826,7 +3503,7 @@ export class ScionPageArtifactDetail extends LitElement {
           ? this.reviewGraphical
             ? this.renderGraphicalReview()
             : this.renderReview()
-          : html`${this.renderReviewNotice()}${this.renderReviewBanner()}${this.renderTabs()}`}
+          : html`${this.renderReviewNotice()}${this.renderReviewerRequestBanner()}${this.renderReviewBanner()}${this.renderReviewRequestsPanel()}${this.renderTabs()}`}
       <scion-artifact-publish-dialog
         .artifactId=${this.artifactId}
         ?open=${this.publishOpen}
@@ -2904,7 +3581,39 @@ export class ScionPageArtifactDetail extends LitElement {
             }}
           ></scion-artifact-move-dialog>`
         : nothing}
-      ${this.renderDraftDialogs()}
+      ${this.canTransfer || this.transferOpen
+        ? html`<scion-artifact-transfer-dialog
+            .artifact=${this.data.artifact}
+            .ownerName=${this.names.get(
+              `${this.data.artifact.ownerKind}:${this.data.artifact.ownerRef}`
+            ) || shortId(this.data.artifact.ownerRef)}
+            .projectName=${this.currentProjectName}
+            .shareAuthority=${this.data.shareAuthority ?? ''}
+            ?open=${this.transferOpen}
+            @artifact-changed=${(e: CustomEvent<ArtifactResponse>): void =>
+              this.onTransferred(e.detail)}
+            @artifact-reloaded=${(e: CustomEvent<ArtifactResponse>): void =>
+              this.onTransferReloaded(e.detail)}
+            @artifact-transfer-closed=${(): void => {
+              this.transferOpen = false;
+            }}
+          ></scion-artifact-transfer-dialog>`
+        : nothing}
+      ${this.canRequestReview
+        ? html`<scion-artifact-request-review-dialog
+            .artifact=${this.data.artifact}
+            .currentUserId=${this.pageData?.user?.id ?? ''}
+            .canAdminister=${!!(this.data.canManage || this.data.canShare)}
+            ?open=${this.requestReviewOpen}
+            @artifact-review-requested=${(): void => {
+              void this.loadReviewRequests();
+            }}
+            @artifact-request-review-closed=${(): void => {
+              this.requestReviewOpen = false;
+            }}
+          ></scion-artifact-request-review-dialog>`
+        : nothing}
+      ${this.renderDraftDialogs()} ${this.renderDismissRequestDialog()}
       <scion-chat-file-preview
         .target=${this.previewFile}
         .currentUserId=${this.pageData?.user?.id ?? ''}
@@ -2932,6 +3641,24 @@ export class ScionPageArtifactDetail extends LitElement {
     navigateTo(artifactPagePath(moved, 0, this.origin));
   }
 
+  /** Applies the hub's recomputed ArtifactResponse after ownership transfer. */
+  private onTransferred(updated: ArtifactResponse): void {
+    this.transferOpen = false;
+    this.applyTransferResponse(updated);
+    showToast(`Transferred ownership of “${updated.artifact.title}”.`, 'success');
+  }
+
+  /** Applies a reloaded ArtifactResponse (e.g. after 409 owner_changed). */
+  private onTransferReloaded(updated: ArtifactResponse): void {
+    this.applyTransferResponse(updated);
+  }
+
+  private applyTransferResponse(updated: ArtifactResponse): void {
+    const version = this.showsCurrent ? updated.version : (this.data?.version ?? updated.version);
+    this.data = version ? { ...updated, version } : { ...updated };
+    this.resolveNames();
+  }
+
   private versionLabel(v: ArtifactVersion | undefined): string {
     if (!v) return 'none';
     return v.seq === this.latestSeq ? `v${v.seq} (current)` : `v${v.seq}`;
@@ -2941,6 +3668,35 @@ export class ScionPageArtifactDetail extends LitElement {
   private kindAndAuthor(v: ArtifactVersion): string {
     const by = this.createdBy(v);
     return by ? `${versionKindLabel(v.kind)} by ${by}` : versionKindLabel(v.kind);
+  }
+
+  /**
+   * Provenance line for a version published from a chat attachment by
+   * reference (ptone/scion#4598, #4599). The link to the conversation is
+   * shown only when `sourceMessageId` and a routable `sourceConversationKey`
+   * are present (already viewer-scoped by the backend).
+   */
+  private renderAttachmentProvenance(v: ArtifactVersion): TemplateResult | typeof nothing {
+    if (!v.sourceAttachmentId) return nothing;
+    const convPath =
+      v.sourceMessageId && v.sourceConversationKey
+        ? chatConversationPath({
+            conversationKey: v.sourceConversationKey,
+            ...(v.sourceProjectId ? { projectId: v.sourceProjectId } : {}),
+          })
+        : null;
+    if (convPath && v.sourceMessageId) {
+      const href = `${convPath}#msg-${encodeURIComponent(v.sourceMessageId)}`;
+      return html`<span class="attachment-provenance">
+        <sl-icon name="paperclip"></sl-icon>
+        Published from an attachment in
+        <a class="provenance-link" href=${href}>a conversation</a>
+      </span>`;
+    }
+    return html`<span class="attachment-provenance">
+      <sl-icon name="paperclip"></sl-icon>
+      Published from an attachment in a conversation
+    </span>`;
   }
 
   /**
@@ -3010,7 +3766,6 @@ export class ScionPageArtifactDetail extends LitElement {
 
   private renderHeader(): TemplateResult {
     const { artifact: a, version: v } = this.data!;
-    const owner = this.label(a.ownerKind, a.ownerRef);
     const f = this.entry;
     const ownFiles = v ? v.files.filter((x) => !isRemoteFile(x)) : [];
     // Every action needs a version, edit rights or (for Share) the right
@@ -3021,7 +3776,13 @@ export class ScionPageArtifactDetail extends LitElement {
     const hasActions =
       !this.editing &&
       !this.reviewing &&
-      (!!v || this.canEdit || this.canReview || accessActions || this.canRetire);
+      (!!v ||
+        this.canEdit ||
+        this.canReview ||
+        this.canRequestReview ||
+        accessActions ||
+        this.canTransfer ||
+        this.canRetire);
     // A deleted home project has no page: go back to the artifacts list
     // instead (ptone/scion#4588).
     return html`
@@ -3030,7 +3791,24 @@ export class ScionPageArtifactDetail extends LitElement {
         <sl-icon slot="icon" name="file-earmark-richtext"></sl-icon>
         ${this.currentIsReview
           ? html`<sl-badge variant="warning" pill>
-              <sl-icon name="chat-dots"></sl-icon>&nbsp;Review pending
+              <sl-icon name="chat-dots"></sl-icon>&nbsp;Review on latest
+            </sl-badge>`
+          : nothing}
+        ${this.requestedOfMe
+          ? html`<sl-badge class="review-requested-badge" variant="primary" pill>
+              <sl-icon name="person-check"></sl-icon>&nbsp;Review requested
+            </sl-badge>`
+          : nothing}
+        ${this.hasMyDraft
+          ? html`<sl-badge class="review-in-draft-badge" variant="neutral" pill>
+              <sl-icon name="pencil"></sl-icon>&nbsp;Review in draft
+            </sl-badge>`
+          : nothing}
+        ${this.draftsInProgressCount > 0
+          ? html`<sl-badge class="drafts-in-progress-badge" variant="neutral" pill>
+              <sl-icon name="pencil-square"></sl-icon>&nbsp;${this.draftsInProgressCount === 1
+                ? '1 review in draft'
+                : `${this.draftsInProgressCount} reviews in draft`}
             </sl-badge>`
           : nothing}
         ${a.ownerDeleted ? ownerDeletedBadge(a.ownerKind) : nothing}
@@ -3040,8 +3818,15 @@ export class ScionPageArtifactDetail extends LitElement {
             </sl-badge>`
           : nothing}
         <div slot="meta" class="meta">
-          <span>Owner: ${a.ownerDeleted ? this.goneOwner(a.ownerKind, a.ownerRef) : owner}</span>
+          <span class="owner-meta">Owner: ${this.renderOwner(a)}</span>
+          ${a.formerOwnerKind && a.formerOwnerRef && a.transferredAt
+            ? html`<span class="transferred-from">
+                Transferred from ${this.formerOwnerLabel(a.formerOwnerKind, a.formerOwnerRef)} ·
+                ${formatInstant(a.transferredAt)}
+              </span>`
+            : nothing}
           ${v ? this.renderVersionInfo(v) : nothing}
+          ${v?.sourceAttachmentId ? this.renderAttachmentProvenance(v) : nothing}
           ${a.key ? html`<span>Key: <code>${a.key}</code></span>` : nothing}
           <span>Updated: ${formatInstant(a.updatedAt)}</span>
           <span class="expires"
@@ -3112,6 +3897,19 @@ export class ScionPageArtifactDetail extends LitElement {
                         Review
                       </sl-button>`
                   : nothing}
+                ${this.canRequestReview
+                  ? html`<sl-button
+                      size="small"
+                      class="request-review-btn"
+                      ?disabled=${this.refreshing}
+                      @click=${(): void => {
+                        this.requestReviewOpen = true;
+                      }}
+                    >
+                      <sl-icon slot="prefix" name="person-check"></sl-icon>
+                      Request review
+                    </sl-button>`
+                  : nothing}
                 ${this.manageAccess && showManageAccess(this.accessCaps)
                   ? html`<sl-button
                       size="small"
@@ -3158,6 +3956,18 @@ export class ScionPageArtifactDetail extends LitElement {
                     >
                       <sl-icon slot="prefix" name="folder-symlink"></sl-icon>
                       Move…
+                    </sl-button>`
+                  : nothing}
+                ${this.canTransfer
+                  ? html`<sl-button
+                      size="small"
+                      class="transfer"
+                      @click=${(): void => {
+                        this.transferOpen = true;
+                      }}
+                    >
+                      <sl-icon slot="prefix" name="arrow-left-right"></sl-icon>
+                      Transfer…
                     </sl-button>`
                   : nothing}
                 ${this.canRetire
@@ -3746,10 +4556,224 @@ export class ScionPageArtifactDetail extends LitElement {
     </sl-radio-group>`;
   }
 
+  /** Banner shown when the signed-in viewer has an open review request (ptone/scion#9306). */
+  private renderReviewerRequestBanner(): TemplateResult | typeof nothing {
+    const req = this.requestedOfMe;
+    if (!req) return nothing;
+    const requester =
+      req.requester.displayName || this.label(req.requester.kind || 'user', req.requester.ref);
+    const latest = this.latestSeq;
+    const versionContext =
+      latest > req.requestedSeq
+        ? `requested on v${req.requestedSeq} · latest v${latest}`
+        : `v${req.requestedSeq}`;
+    return html`<sl-alert class="reviewer-request-banner" variant="primary" open>
+      <sl-icon slot="icon" name="person-check"></sl-icon>
+      <div class="reviewer-request-row">
+        <div class="reviewer-request-text">
+          <strong>${requester}</strong> asked you to review this (${versionContext}).
+          ${req.note ? html`<div class="reviewer-request-note">“${req.note}”</div>` : nothing}
+        </div>
+        <div class="reviewer-request-actions">
+          ${this.canReview
+            ? html`<sl-button
+                size="small"
+                variant="primary"
+                class="banner-start-review-btn"
+                ?disabled=${this.refreshing || this.reviewLoadingDraft}
+                @click=${this.startReview}
+              >
+                Start review
+              </sl-button>`
+            : nothing}
+          <sl-button
+            size="small"
+            class="banner-dismiss-request-btn"
+            @click=${this.openDismissRequestDialog}
+          >
+            Dismiss…
+          </sl-button>
+        </div>
+      </div>
+    </sl-alert>`;
+  }
+
+  private reviewRequestStateBadge(state: string): {
+    label: string;
+    variant: 'primary' | 'success' | 'neutral';
+  } {
+    switch (state) {
+      case 'open':
+        return { label: 'Open', variant: 'primary' };
+      case 'fulfilled':
+        return { label: 'Fulfilled', variant: 'success' };
+      case 'dismissed':
+        return { label: 'Dismissed', variant: 'neutral' };
+      case 'withdrawn':
+        return { label: 'Withdrawn', variant: 'neutral' };
+      case 'expired':
+        return { label: 'Expired', variant: 'neutral' };
+      default:
+        return { label: state, variant: 'neutral' };
+    }
+  }
+
+  /** Publisher panel listing open and recent closed review requests (ptone/scion#9307). */
+  private renderReviewRequestsPanel(): TemplateResult | typeof nothing {
+    if (!this.reviewRequestsEnabled || !this.canPublish) return nothing;
+    if (this.reviewRequests.length === 0 && !this.reviewRequestsError) return nothing;
+    const openCount = this.reviewRequests.filter((r) => r.state === 'open').length;
+    const latest = this.latestSeq;
+    return html`<section class="review-requests-panel" aria-label="Review requests">
+      <div class="review-requests-header">
+        <h3 class="review-requests-title">
+          <sl-icon name="person-check"></sl-icon>
+          Review requests
+          ${openCount > 0
+            ? html`<sl-badge class="rr-open-count" variant="primary" pill
+                >${openCount} open</sl-badge
+              >`
+            : nothing}
+        </h3>
+      </div>
+      ${this.reviewRequestsError
+        ? html`<sl-alert class="review-requests-error" variant="danger" open role="alert">
+            <sl-icon slot="icon" name="exclamation-triangle"></sl-icon>
+            ${this.reviewRequestsError}
+          </sl-alert>`
+        : nothing}
+      ${this.reviewRequests.length > 0
+        ? html`<ul class="review-requests-list">
+            ${this.reviewRequests.map((rr) => {
+              const reviewer = rr.reviewer.displayName || this.label('user', rr.reviewer.ref);
+              const badge = this.reviewRequestStateBadge(rr.state);
+              const versionText =
+                latest > rr.requestedSeq
+                  ? `requested on v${rr.requestedSeq} · latest v${latest}`
+                  : `requested on v${rr.requestedSeq}`;
+              const fulfilledText =
+                rr.state === 'fulfilled' && rr.resolvedSeq
+                  ? ` · reviewed in v${rr.resolvedSeq}`
+                  : '';
+              return html`<li
+                class="review-request-row"
+                data-request-id=${rr.id}
+                data-state=${rr.state}
+              >
+                <div class="rr-main">
+                  <div class="rr-top">
+                    <span class="rr-reviewer">${reviewer}</span>
+                    <sl-badge class="rr-state-badge" variant=${badge.variant} pill
+                      >${badge.label}</sl-badge
+                    >
+                    ${rr.state === 'open' && rr.inDraft
+                      ? html`<sl-badge class="rr-in-draft" variant="neutral" pill
+                          >in draft</sl-badge
+                        >`
+                      : nothing}
+                    ${rr.state === 'open' && rr.reviewerCanReview === false
+                      ? html`<sl-badge class="rr-no-access" variant="warning" pill
+                          >no access</sl-badge
+                        >`
+                      : nothing}
+                  </div>
+                  <div class="rr-meta">
+                    <span class="rr-version">${versionText}${fulfilledText}</span>
+                  </div>
+                  ${rr.responseNote
+                    ? html`<div class="rr-dismiss-note">“${rr.responseNote}”</div>`
+                    : nothing}
+                </div>
+                ${this.canWithdrawRequest(rr)
+                  ? html`<div class="rr-actions">
+                      <sl-button
+                        size="small"
+                        class="rr-withdraw-btn"
+                        ?loading=${this.withdrawingRequestIds.has(rr.id)}
+                        @click=${(): void => void this.withdrawRequest(rr)}
+                      >
+                        Withdraw
+                      </sl-button>
+                    </div>`
+                  : nothing}
+              </li>`;
+            })}
+          </ul>`
+        : nothing}
+    </section>`;
+  }
+
+  /** Dialog for dismissing the viewer's open review request with an optional note. */
+  private renderDismissRequestDialog(): TemplateResult | typeof nothing {
+    if (!this.dismissRequestOpen) return nothing;
+    const runes = countRunes(this.dismissRequestNote);
+    const tooLong = runes > MAX_REVIEW_REQUEST_NOTE_RUNES;
+    return html`<sl-dialog
+      class="dismiss-request-dialog"
+      label="Dismiss review request"
+      open
+      @sl-request-close=${(e: Event): void => {
+        if (e.target !== e.currentTarget) return;
+        if (this.dismissRequestBusy) e.preventDefault();
+        else this.closeDismissRequestDialog();
+      }}
+      @sl-after-hide=${(e: Event): void => {
+        if (e.target === e.currentTarget && this.dismissRequestOpen) {
+          this.closeDismissRequestDialog();
+        }
+      }}
+    >
+      ${this.dismissRequestError
+        ? html`<sl-alert variant="danger" open role="alert">
+            <sl-icon slot="icon" name="exclamation-triangle"></sl-icon>
+            ${this.dismissRequestError}
+          </sl-alert>`
+        : nothing}
+      <sl-textarea
+        class="dismiss-request-note"
+        size="small"
+        rows="3"
+        label="Note (optional)"
+        placeholder="Add an optional note…"
+        .value=${this.dismissRequestNote}
+        ?disabled=${this.dismissRequestBusy}
+        @sl-input=${(e: Event): void => {
+          this.dismissRequestNote = (e.target as HTMLTextAreaElement).value;
+        }}
+      ></sl-textarea>
+      <div class="dismiss-note-meta">
+        <span>The author will see your note.</span>
+        <span class=${tooLong ? 'dismiss-note-over' : ''}>
+          ${runes} / ${MAX_REVIEW_REQUEST_NOTE_RUNES}
+        </span>
+      </div>
+      <div slot="footer" class="dialog-footer">
+        <sl-button
+          size="small"
+          class="dismiss-request-cancel"
+          ?disabled=${this.dismissRequestBusy}
+          @click=${(): void => this.closeDismissRequestDialog()}
+        >
+          Cancel
+        </sl-button>
+        <sl-button
+          size="small"
+          variant="primary"
+          class="dismiss-request-confirm"
+          ?disabled=${tooLong}
+          ?loading=${this.dismissRequestBusy}
+          @click=${(): void => void this.confirmDismissRequest()}
+        >
+          Dismiss
+        </sl-button>
+      </div>
+    </sl-dialog>`;
+  }
+
   /** Says who reviewed and what, while the current version is a review. */
   private renderReviewBanner(): TemplateResult | typeof nothing {
     const v = this.data?.version;
-    if (!v || !this.reviewPendingNow) return nothing;
+    if (!v || !this.reviewOnLatestNow) return nothing;
     const a = this.data!.artifact;
     const counts = this.text !== null ? countCritic(this.text) : null;
     const base = this.versions.find((x) => x.seq < v.seq);
@@ -3761,7 +4785,7 @@ export class ScionPageArtifactDetail extends LitElement {
       !(v.createdByKind === a.ownerKind && v.createdByRef === a.ownerRef);
     return html`<sl-alert class="review-banner" variant="warning" open>
       <sl-icon slot="icon" name="chat-dots"></sl-icon>
-      <strong>Review pending.</strong>
+      <strong>Review on latest version.</strong>
       ${this.createdBy(v) || 'A reviewer'} left ${what}${base ? ` on v${base.seq}` : ''}.
       ${notified ? `${owner} was notified; ` : ''}the badge clears when a new version is published.
     </sl-alert>`;
@@ -3843,25 +4867,35 @@ export class ScionPageArtifactDetail extends LitElement {
   /** The current hint, inside the live region. */
   private renderHintStrip(): TemplateResult | typeof nothing {
     const hint = this.graphicalHint;
-    if (!hint) return nothing;
+    if (!hint) {
+      if (this.reviewView === 'source' && this.reviewHint) {
+        return html`<div class="hint-strip warning">
+          <sl-icon class="hint-icon" name="exclamation-triangle"></sl-icon>
+          <div class="hint-text">${this.reviewHint}</div>
+          <sl-icon-button
+            name="x-lg"
+            label="Close"
+            @click=${(): void => {
+              this.reviewHint = null;
+            }}
+          ></sl-icon-button>
+        </div>`;
+      }
+      return nothing;
+    }
     const t = REVIEW_HINT_TEXT[hint];
     const icon =
       hint === 'image'
         ? 'image'
         : hint === 'load-failed'
           ? 'exclamation-triangle'
-          : hint === 'source-own' ||
-              hint === 'resumed-draft' ||
-              hint === 'large' ||
-              hint === 'too-large'
+          : hint === 'unmarked-source' || hint === 'large' || hint === 'too-large'
             ? 'info-circle'
             : 'slash-circle';
     const action =
       hint === 'image' ||
       hint === 'load-failed' ||
       hint === 'earlier' ||
-      hint === 'source-own' ||
-      hint === 'resumed-draft' ||
       hint === 'large' ||
       hint === 'too-large'
         ? nothing
@@ -3882,6 +4916,139 @@ export class ScionPageArtifactDetail extends LitElement {
     </div>`;
   }
 
+  /** Jumps to and highlights the i-th out-of-mark edit (ptone/scion#7506). */
+  private jumpToOutOfMarkEdit(index: number, edits: readonly OutOfMarkEdit[]): void {
+    if (edits.length === 0) return;
+    const idx = ((index % edits.length) + edits.length) % edits.length;
+    this.activeOutOfMarkIndex = idx;
+    const edit = edits[idx];
+    if (this.reviewGraphical && this.reviewView === 'graphical') {
+      this.graphicalEditor?.revealOutOfMarkEdit(idx);
+    } else {
+      this.reviewEditor?.revealRange(edit.sourceFrom, edit.sourceTo, idx);
+    }
+  }
+
+  /** Reverts a single out-of-mark edit while preserving all marks and comments. */
+  private revertSingleOutOfMarkEdit(edit: OutOfMarkEdit): void {
+    const before = this.reviewText;
+    if (this.reviewGraphical && this.reviewView === 'graphical' && !this.takeGraphicalText())
+      return;
+    let target: OutOfMarkEdit | undefined = edit;
+    if (this.reviewText !== before) {
+      const freshEdits = findOutOfMarkEdits(this.reviewText, this.reviewBaseline);
+      target =
+        freshEdits.find(
+          (e) =>
+            e.cleanFrom === edit.cleanFrom &&
+            e.cleanTo === edit.cleanTo &&
+            e.kind === edit.kind &&
+            e.expected === edit.expected &&
+            e.actual === edit.actual
+        ) ??
+        freshEdits.find(
+          (e) => e.kind === edit.kind && e.expected === edit.expected && e.actual === edit.actual
+        );
+      if (!target) {
+        this.reviewPreview = this.reviewText;
+        if (this.reviewGraphical) this.refreshReviewSize(this.reviewText);
+        this.draftController?.notifyChange();
+        if (freshEdits.length === 0) {
+          this.activeOutOfMarkIndex = 0;
+        } else if (this.activeOutOfMarkIndex >= freshEdits.length) {
+          this.activeOutOfMarkIndex = freshEdits.length - 1;
+        }
+        return;
+      }
+    }
+    const next = revertOutOfMarkEdit(this.reviewText, target);
+    this.reviewText = next;
+    this.reviewPreview = next;
+    if (this.reviewGraphical) this.refreshReviewSize(next);
+    this.draftController?.notifyChange();
+    const remaining = findOutOfMarkEdits(next, this.reviewBaseline);
+    if (remaining.length === 0) {
+      this.activeOutOfMarkIndex = 0;
+    } else if (this.activeOutOfMarkIndex >= remaining.length) {
+      this.activeOutOfMarkIndex = remaining.length - 1;
+    }
+  }
+
+  /** Reverts all out-of-mark edits at once while preserving all marks and comments. */
+  private revertAllOutOfMark(edits: readonly OutOfMarkEdit[]): void {
+    if (edits.length === 0) return;
+    const before = this.reviewText;
+    if (this.reviewGraphical && this.reviewView === 'graphical' && !this.takeGraphicalText())
+      return;
+    const freshEdits =
+      this.reviewText !== before ? findOutOfMarkEdits(this.reviewText, this.reviewBaseline) : edits;
+    const next =
+      freshEdits.length > 0
+        ? revertAllOutOfMarkEdits(this.reviewText, freshEdits)
+        : this.reviewText;
+    this.reviewText = next;
+    this.reviewPreview = next;
+    if (this.reviewGraphical) this.refreshReviewSize(next);
+    this.activeOutOfMarkIndex = 0;
+    this.draftController?.notifyChange();
+  }
+
+  /** Warning bar shown when text outside CriticMarkup marks differs from baseline (#7506). */
+  private renderOutOfMarkAlert(edits: readonly OutOfMarkEdit[]): TemplateResult | typeof nothing {
+    if (edits.length === 0) return nothing;
+    const activeIdx = Math.max(0, Math.min(this.activeOutOfMarkIndex, edits.length - 1));
+    const current = edits[activeIdx];
+    return html`<sl-alert variant="warning" open class="oom-alert">
+      <sl-icon slot="icon" name="exclamation-triangle"></sl-icon>
+      <div class="oom-alert-body">
+        <span>
+          Text outside marks has changed. Undo those edits: a review may only add marks.
+        </span>
+        <div class="oom-alert-actions">
+          <div class="oom-nav">
+            <sl-button
+              size="small"
+              class="oom-jump-btn"
+              @click=${(): void => this.jumpToOutOfMarkEdit(activeIdx, edits)}
+            >
+              <sl-icon slot="prefix" name="flag-fill"></sl-icon>
+              Line ${current.line}
+            </sl-button>
+            <span class="oom-counter" aria-live="polite">${activeIdx + 1} of ${edits.length}</span>
+            ${edits.length > 1
+              ? html`<sl-button
+                    size="small"
+                    class="oom-prev-btn"
+                    title="Previous out-of-mark edit"
+                    @click=${(): void => this.jumpToOutOfMarkEdit(activeIdx - 1, edits)}
+                  >
+                    <sl-icon name="chevron-up" label="Previous out-of-mark edit"></sl-icon>
+                  </sl-button>
+                  <sl-button
+                    size="small"
+                    class="oom-next-btn"
+                    title="Next out-of-mark edit"
+                    @click=${(): void => this.jumpToOutOfMarkEdit(activeIdx + 1, edits)}
+                  >
+                    <sl-icon name="chevron-down" label="Next out-of-mark edit"></sl-icon>
+                  </sl-button>`
+              : nothing}
+          </div>
+          <sl-button
+            size="small"
+            variant="danger"
+            outline
+            class="oom-revert-all-btn"
+            @click=${(): void => this.revertAllOutOfMark(edits)}
+          >
+            <sl-icon slot="prefix" name="arrow-counterclockwise"></sl-icon>
+            Revert all out-of-mark edits
+          </sl-button>
+        </div>
+      </div>
+    </sl-alert>`;
+  }
+
   /**
    * Review on the graphical review page (experiment
    * web.artifact_review_editor): one wide editor with a Graphical and
@@ -3894,7 +5061,12 @@ export class ScionPageArtifactDetail extends LitElement {
     if (!v || !f) return nothing;
     const counts = countCritic(this.reviewText);
     const marks = counts.suggestions + counts.comments + counts.highlights;
-    const marksOnly = onlyMarksChanged(this.reviewText, this.reviewBaseline);
+    const outOfMarkEdits = findOutOfMarkEdits(this.reviewText, this.reviewBaseline);
+    const marksOnly = outOfMarkEdits.length === 0;
+    const activeOomIdx =
+      outOfMarkEdits.length === 0
+        ? -1
+        : Math.max(0, Math.min(this.activeOutOfMarkIndex, outOfMarkEdits.length - 1));
     const graphical = this.reviewView === 'graphical';
     return html`
       <div class="edit-bar">
@@ -3959,8 +5131,7 @@ export class ScionPageArtifactDetail extends LitElement {
                       <sl-icon slot="prefix" name="dash-circle"></sl-icon>
                       <span class="lbl">Delete</span>
                     </sl-button>
-                  </sl-tooltip>
-                  ${this.reviewHint ? html`<span class="hint">${this.reviewHint}</span>` : nothing}`}
+                  </sl-tooltip>`}
             <span class="spacer"></span>
             ${this.renderDraftStatus()}
             <sl-tooltip
@@ -3997,7 +5168,7 @@ export class ScionPageArtifactDetail extends LitElement {
                 </sl-radio-button>
               </sl-radio-group>
             </sl-tooltip>
-            <sl-dropdown placement="bottom-end" distance="4">
+            <sl-dropdown class="help-dropdown" placement="bottom-end" distance="4">
               <sl-icon-button
                 slot="trigger"
                 name="question-circle"
@@ -4019,6 +5190,14 @@ export class ScionPageArtifactDetail extends LitElement {
                     <td>Edit the selected comment</td>
                     <td><kbd>Enter</kbd></td>
                   </tr>
+                  <tr>
+                    <td>Open the link at the cursor</td>
+                    <td><kbd>Ctrl+Enter</kbd> / <kbd>Cmd+Enter</kbd></td>
+                  </tr>
+                  <tr>
+                    <td>Focus the link card’s Open button</td>
+                    <td><kbd>Tab</kbd></td>
+                  </tr>
                 </table>
                 <div class="help-sub">Changes that need the Source view</div>
                 <p>
@@ -4027,6 +5206,7 @@ export class ScionPageArtifactDetail extends LitElement {
                 </p>
               </div>
             </sl-dropdown>
+            ${this.renderStickyReviewActions(marks, marksOnly)}
           </div>
           ${this.renderGraphicalHint()}
         </div>
@@ -4035,12 +5215,26 @@ export class ScionPageArtifactDetail extends LitElement {
             ? this.editorLoad === 'ready' && this.reviewSize !== null
               ? html`<scion-review-editor
                   .content=${this.reviewText}
+                  .baseContent=${this.text !== null &&
+                  (this.reviewBaseSeq === null || this.reviewBaseSeq === v.seq)
+                    ? lfText(this.text)
+                    : undefined}
                   .artifactId=${this.artifactId}
                   .seq=${v.seq}
                   .entryPath=${f.path}
                   .files=${v.files}
                   .noteAuthor=${this.createdBy(v)}
                   .scrollInset=${this.stickyInset}
+                  .outOfMarkEdits=${outOfMarkEdits}
+                  .activeOutOfMarkIndex=${activeOomIdx}
+                  @review-select-unmarked=${(e: CustomEvent<{ index: number }>): void => {
+                    this.activeOutOfMarkIndex = e.detail.index;
+                  }}
+                  @review-revert-unmarked=${(
+                    e: CustomEvent<{ edit: OutOfMarkEdit; index: number }>
+                  ): void => {
+                    this.revertSingleOutOfMarkEdit(e.detail.edit);
+                  }}
                   @review-change=${(e: CustomEvent<ReviewChangeDetail>): void => {
                     this.reviewText = e.detail.text;
                     this.draftController?.notifyChange();
@@ -4076,17 +5270,22 @@ export class ScionPageArtifactDetail extends LitElement {
                 class="review-editor"
                 .content=${this.reviewText}
                 .language=${getLanguageFromPath(f.path)}
+                .outOfMarkEdits=${outOfMarkEdits}
+                .activeOutOfMarkIndex=${activeOomIdx}
+                @review-select-unmarked=${(e: CustomEvent<{ index: number }>): void => {
+                  this.activeOutOfMarkIndex = e.detail.index;
+                }}
+                @review-revert-unmarked=${(
+                  e: CustomEvent<{ edit: OutOfMarkEdit; index: number }>
+                ): void => {
+                  this.revertSingleOutOfMarkEdit(e.detail.edit);
+                }}
                 @content-changed=${(e: CustomEvent<{ content: string }>): void =>
                   this.onReviewInput(e.detail.content)}
               ></scion-code-editor>`}
         </div>
       </div>
-      ${!marksOnly
-        ? html`<sl-alert variant="warning" open>
-            <sl-icon slot="icon" name="exclamation-triangle"></sl-icon>
-            Text outside marks has changed. Undo those edits: a review may only add marks.
-          </sl-alert>`
-        : nothing}
+      ${this.renderOutOfMarkAlert(outOfMarkEdits)}
       ${this.reviewError
         ? html`<sl-alert variant="danger" open>
             <sl-icon slot="icon" name="exclamation-triangle"></sl-icon>
@@ -4117,7 +5316,12 @@ export class ScionPageArtifactDetail extends LitElement {
     if (!v || !f) return nothing;
     const counts = countCritic(this.reviewText);
     const marks = counts.suggestions + counts.comments + counts.highlights;
-    const marksOnly = onlyMarksChanged(this.reviewText, this.reviewBaseline);
+    const outOfMarkEdits = findOutOfMarkEdits(this.reviewText, this.reviewBaseline);
+    const marksOnly = outOfMarkEdits.length === 0;
+    const activeOomIdx =
+      outOfMarkEdits.length === 0
+        ? -1
+        : Math.max(0, Math.min(this.activeOutOfMarkIndex, outOfMarkEdits.length - 1));
     const p = countCritic(this.reviewPreview);
     const previewMarks = p.suggestions + p.comments + p.highlights;
     const ref = this.data!.artifact.ref;
@@ -4185,12 +5389,7 @@ export class ScionPageArtifactDetail extends LitElement {
           </div>
         </sl-dropdown>
       </div>
-      ${!marksOnly
-        ? html`<sl-alert variant="warning" open>
-            <sl-icon slot="icon" name="exclamation-triangle"></sl-icon>
-            Text outside marks has changed. Undo those edits: a review may only add marks.
-          </sl-alert>`
-        : nothing}
+      ${this.renderOutOfMarkAlert(outOfMarkEdits)}
       ${this.reviewError
         ? html`<sl-alert variant="danger" open>
             <sl-icon slot="icon" name="exclamation-triangle"></sl-icon>
@@ -4216,6 +5415,16 @@ export class ScionPageArtifactDetail extends LitElement {
           class="review-editor"
           .content=${this.reviewText}
           .language=${getLanguageFromPath(f.path)}
+          .outOfMarkEdits=${outOfMarkEdits}
+          .activeOutOfMarkIndex=${activeOomIdx}
+          @review-select-unmarked=${(e: CustomEvent<{ index: number }>): void => {
+            this.activeOutOfMarkIndex = e.detail.index;
+          }}
+          @review-revert-unmarked=${(
+            e: CustomEvent<{ edit: OutOfMarkEdit; index: number }>
+          ): void => {
+            this.revertSingleOutOfMarkEdit(e.detail.edit);
+          }}
           @content-changed=${(e: CustomEvent<{ content: string }>): void =>
             this.onReviewInput(e.detail.content)}
         ></scion-code-editor>
@@ -4248,32 +5457,146 @@ export class ScionPageArtifactDetail extends LitElement {
         : st === 'retrying' || st === 'conflict' || st === 'too_many_drafts'
           ? 'warning'
           : '';
+    const icon =
+      st === 'no_access' || st === 'too_large'
+        ? 'exclamation-octagon'
+        : st === 'retrying' || st === 'conflict' || st === 'too_many_drafts'
+          ? 'exclamation-triangle'
+          : st === 'saving'
+            ? 'arrow-repeat'
+            : st === 'saved'
+              ? 'check-circle'
+              : st === 'unsaved'
+                ? 'clock'
+                : null;
     const showDownload = st === 'too_large' || st === 'no_access';
+    const emptyClass = !text && !showDownload ? 'empty' : '';
     return html`
-      <span class="draft-status-wrap ${tone}">
+      <span class="draft-status-wrap ${tone} ${emptyClass}">
+        ${text && icon
+          ? html`<sl-tooltip content=${text}>
+              <span class="draft-status-icon" tabindex="0" aria-label=${text}>
+                <sl-icon name=${icon}></sl-icon>
+              </span>
+            </sl-tooltip>`
+          : nothing}
         <span class="draft-status" role="status" aria-live="polite">${text}</span>
         ${showDownload
-          ? html`<sl-button
-              size="small"
-              variant="text"
-              class="draft-download-btn"
-              @click=${this.downloadCurrentReview}
-            >
-              <sl-icon slot="prefix" name="download"></sl-icon>
-              Download
-            </sl-button>`
+          ? html`<sl-tooltip content="Download">
+              <sl-button
+                size="small"
+                variant="text"
+                class="draft-download-btn"
+                @click=${this.downloadCurrentReview}
+              >
+                <sl-icon slot="prefix" name="download"></sl-icon>
+                <span class="lbl">Download</span>
+              </sl-button>
+            </sl-tooltip>`
           : nothing}
       </span>
     `;
   }
 
-  private renderReviewFooter(marks: number, marksOnly: boolean): TemplateResult {
+  private reviewActionState(
+    marks: number,
+    marksOnly: boolean
+  ): { submitDisabled: boolean; saveDraftDisabled: boolean } {
     const submitDisabled =
       marks === 0 ||
       !marksOnly ||
       this.reviewText === lfText(this.text) ||
       (this.reviewDraftsEnabled && (this.draftSnapshot?.inFlight ?? false));
     const saveDraftDisabled = this.reviewBusy || !(this.draftController?.canSaveNow ?? false);
+    return { submitDisabled, saveDraftDisabled };
+  }
+
+  private renderStickyReviewActions(marks: number, marksOnly: boolean): TemplateResult {
+    const { submitDisabled, saveDraftDisabled } = this.reviewActionState(marks, marksOnly);
+    return html`
+      <span class="sep"></span>
+      <div class="g-review-actions">
+        <sl-tooltip content="Cancel">
+          <sl-button
+            size="small"
+            class="cancel-review-btn"
+            ?disabled=${this.reviewBusy}
+            @click=${this.cancelReview}
+          >
+            <sl-icon slot="prefix" name="x-lg"></sl-icon>
+            <span class="lbl">Cancel</span>
+          </sl-button>
+        </sl-tooltip>
+        ${this.reviewDraftsEnabled
+          ? html`<sl-tooltip content="Save Draft">
+                <sl-button
+                  size="small"
+                  class="save-draft-btn"
+                  ?loading=${this.draftSnapshot?.inFlight ?? false}
+                  ?disabled=${saveDraftDisabled}
+                  @click=${(): void => void this.saveDraftNow()}
+                >
+                  <sl-icon slot="prefix" name="floppy"></sl-icon>
+                  <span class="lbl">Save Draft</span>
+                </sl-button>
+              </sl-tooltip>
+              <sl-tooltip content="Submit Review">
+                <sl-button
+                  size="small"
+                  variant="primary"
+                  class="submit-review-btn"
+                  ?loading=${this.reviewBusy}
+                  ?disabled=${submitDisabled}
+                  @click=${(): void => void this.saveReview()}
+                >
+                  <sl-icon slot="prefix" name="send"></sl-icon>
+                  <span class="lbl">Submit Review</span>
+                </sl-button>
+              </sl-tooltip>
+              <sl-dropdown class="review-actions-overflow" placement="bottom-end" distance="4">
+                <sl-icon-button
+                  slot="trigger"
+                  class="review-actions-overflow-btn"
+                  name="three-dots-vertical"
+                  label="More review actions"
+                  ?disabled=${this.reviewBusy}
+                ></sl-icon-button>
+                <sl-menu
+                  @sl-select=${(e: CustomEvent<{ item: { value: string } }>): void => {
+                    if (e.detail.item.value === 'abandon') {
+                      this.openAbandonReviewDialog();
+                    }
+                  }}
+                >
+                  <sl-menu-item
+                    class="abandon-review-menu-item"
+                    value="abandon"
+                    ?disabled=${this.reviewBusy}
+                  >
+                    <sl-icon slot="prefix" name="trash"></sl-icon>
+                    Abandon review
+                  </sl-menu-item>
+                </sl-menu>
+              </sl-dropdown>`
+          : html`<sl-tooltip content="Save review">
+              <sl-button
+                size="small"
+                variant="primary"
+                class="submit-review-btn"
+                ?loading=${this.reviewBusy}
+                ?disabled=${submitDisabled}
+                @click=${(): void => void this.saveReview()}
+              >
+                <sl-icon slot="prefix" name="floppy"></sl-icon>
+                <span class="lbl">Save review</span>
+              </sl-button>
+            </sl-tooltip>`}
+      </div>
+    `;
+  }
+
+  private renderReviewFooter(marks: number, marksOnly: boolean): TemplateResult {
+    const { submitDisabled, saveDraftDisabled } = this.reviewActionState(marks, marksOnly);
     return html`
       <div class="edit-footer">
         <sl-input
@@ -4285,11 +5608,26 @@ export class ScionPageArtifactDetail extends LitElement {
             this.draftController?.notifyChange();
           }}
         ></sl-input>
-        <sl-button size="small" ?disabled=${this.reviewBusy} @click=${this.cancelReview}
+        <sl-button
+          size="small"
+          class="cancel-review-btn"
+          ?disabled=${this.reviewBusy}
+          @click=${this.cancelReview}
           >Cancel</sl-button
         >
         ${this.reviewDraftsEnabled
           ? html`<sl-button
+                size="small"
+                variant="danger"
+                outline
+                class="abandon-review-btn"
+                ?disabled=${this.reviewBusy}
+                @click=${this.openAbandonReviewDialog}
+              >
+                <sl-icon slot="prefix" name="trash"></sl-icon>
+                Abandon review
+              </sl-button>
+              <sl-button
                 size="small"
                 class="save-draft-btn"
                 ?loading=${this.draftSnapshot?.inFlight ?? false}
@@ -4313,6 +5651,7 @@ export class ScionPageArtifactDetail extends LitElement {
           : html`<sl-button
               size="small"
               variant="primary"
+              class="submit-review-btn"
               ?loading=${this.reviewBusy}
               ?disabled=${submitDisabled}
               @click=${(): void => void this.saveReview()}
@@ -4343,35 +5682,42 @@ export class ScionPageArtifactDetail extends LitElement {
               Save your changes to your draft before closing, or discard them? Discarding reverts to
               your last saved draft and does not delete it.
             </p>
-            <sl-button
-              slot="footer"
-              class="draft-cancel-back"
-              ?disabled=${this.draftCancelBusy}
-              @click=${(): void => {
-                this.draftCancelOpen = false;
-              }}
-              >Back to review</sl-button
-            >
-            <sl-button
-              slot="footer"
-              class="draft-cancel-discard"
-              variant="danger"
-              ?disabled=${this.draftCancelBusy}
-              @click=${this.cancelDiscardChanges}
-              >Discard changes</sl-button
-            >
-            <sl-button
-              slot="footer"
-              class="draft-cancel-save"
-              variant="primary"
-              autofocus
-              ?loading=${this.draftCancelBusy}
-              @click=${(): void => void this.cancelSaveAndClose()}
-              >Save draft and close</sl-button
-            >
+            <div slot="footer" class="dialog-footer">
+              <div class="dialog-footer-start">
+                <sl-button
+                  size="small"
+                  class="draft-cancel-discard"
+                  variant="danger"
+                  outline
+                  ?disabled=${this.draftCancelBusy}
+                  @click=${this.cancelDiscardChanges}
+                  >Discard changes</sl-button
+                >
+              </div>
+              <div class="dialog-footer-actions">
+                <sl-button
+                  size="small"
+                  class="draft-cancel-back"
+                  ?disabled=${this.draftCancelBusy}
+                  @click=${(): void => {
+                    this.draftCancelOpen = false;
+                  }}
+                  >Back to review</sl-button
+                >
+                <sl-button
+                  size="small"
+                  class="draft-cancel-save"
+                  variant="primary"
+                  autofocus
+                  ?loading=${this.draftCancelBusy}
+                  @click=${(): void => void this.cancelSaveAndClose()}
+                  >Save draft and close</sl-button
+                >
+              </div>
+            </div>
           </sl-dialog>`
         : nothing}
-      ${conflict
+      ${conflict && !this.draftAbandonOpen
         ? html`<sl-dialog
             class="draft-conflict-dialog"
             label="This review was changed on another device or tab"
@@ -4387,31 +5733,37 @@ export class ScionPageArtifactDetail extends LitElement {
                 : nothing}.
               Autosave is paused until you choose how to continue.
             </p>
-            <sl-button
-              slot="footer"
-              class="draft-conflict-download"
-              ?disabled=${this.draftConflictBusy}
-              @click=${this.downloadCurrentReview}
-            >
-              <sl-icon slot="prefix" name="download"></sl-icon>
-              Download this one
-            </sl-button>
-            <sl-button
-              slot="footer"
-              class="draft-conflict-keep"
-              variant="warning"
-              ?loading=${this.draftConflictBusy}
-              @click=${(): void => void this.resolveConflictKeep()}
-              >Keep this one</sl-button
-            >
-            <sl-button
-              slot="footer"
-              class="draft-conflict-load"
-              variant="primary"
-              ?loading=${this.draftConflictBusy}
-              @click=${(): void => void this.resolveConflictLoad()}
-              >Load the newer draft</sl-button
-            >
+            <div slot="footer" class="dialog-footer">
+              <div class="dialog-footer-start">
+                <sl-button
+                  size="small"
+                  class="draft-conflict-download"
+                  ?disabled=${this.draftConflictBusy}
+                  @click=${this.downloadCurrentReview}
+                >
+                  <sl-icon slot="prefix" name="download"></sl-icon>
+                  Download this one
+                </sl-button>
+              </div>
+              <div class="dialog-footer-actions">
+                <sl-button
+                  size="small"
+                  class="draft-conflict-keep"
+                  variant="warning"
+                  ?loading=${this.draftConflictBusy}
+                  @click=${(): void => void this.resolveConflictKeep()}
+                  >Keep this one</sl-button
+                >
+                <sl-button
+                  size="small"
+                  class="draft-conflict-load"
+                  variant="primary"
+                  ?loading=${this.draftConflictBusy}
+                  @click=${(): void => void this.resolveConflictLoad()}
+                  >Load the newer draft</sl-button
+                >
+              </div>
+            </div>
           </sl-dialog>`
         : nothing}
       ${stale
@@ -4436,45 +5788,52 @@ export class ScionPageArtifactDetail extends LitElement {
                   ${this.staleDraftError}
                 </sl-alert>`
               : nothing}
-            <sl-button
-              slot="footer"
-              class="stale-draft-cancel"
-              ?disabled=${this.staleDraftBusy}
-              @click=${(): void => {
-                this.staleDraft = null;
-              }}
-              >Cancel</sl-button
-            >
-            <sl-button
-              slot="footer"
-              class="stale-draft-download"
-              ?disabled=${this.staleDraftBusy}
-              @click=${(): void =>
-                downloadTextFile(
-                  safeReviewDownloadName(stale.draft.entry, stale.draft.base),
-                  stale.draft.body
-                )}
-            >
-              <sl-icon slot="prefix" name="download"></sl-icon>
-              Download draft
-            </sl-button>
-            <sl-button
-              slot="footer"
-              class="stale-draft-discard"
-              variant="danger"
-              ?loading=${this.staleDraftBusy}
-              @click=${(): void => void this.discardStaleDraft()}
-              >Discard draft</sl-button
-            >
-            <sl-button
-              slot="footer"
-              class="stale-draft-move"
-              variant="primary"
-              autofocus
-              ?loading=${this.staleDraftBusy}
-              @click=${(): void => void this.moveStaleDraftToCurrent()}
-              >Move my review to v${stale.currentSeq}</sl-button
-            >
+            <div slot="footer" class="dialog-footer">
+              <div class="dialog-footer-start">
+                <sl-button
+                  size="small"
+                  class="stale-draft-download"
+                  ?disabled=${this.staleDraftBusy}
+                  @click=${(): void =>
+                    downloadTextFile(
+                      safeReviewDownloadName(stale.draft.entry, stale.draft.base),
+                      stale.draft.body
+                    )}
+                >
+                  <sl-icon slot="prefix" name="download"></sl-icon>
+                  Download draft
+                </sl-button>
+                <sl-button
+                  size="small"
+                  class="stale-draft-discard"
+                  variant="danger"
+                  outline
+                  ?loading=${this.staleDraftBusy}
+                  @click=${(): void => void this.discardStaleDraft()}
+                  >Discard draft</sl-button
+                >
+              </div>
+              <div class="dialog-footer-actions">
+                <sl-button
+                  size="small"
+                  class="stale-draft-cancel"
+                  ?disabled=${this.staleDraftBusy}
+                  @click=${(): void => {
+                    this.staleDraft = null;
+                  }}
+                  >Cancel</sl-button
+                >
+                <sl-button
+                  size="small"
+                  class="stale-draft-move"
+                  variant="primary"
+                  autofocus
+                  ?loading=${this.staleDraftBusy}
+                  @click=${(): void => void this.moveStaleDraftToCurrent()}
+                  >Move my review to v${stale.currentSeq}</sl-button
+                >
+              </div>
+            </div>
           </sl-dialog>`
         : nothing}
       ${this.draftDiscardTarget
@@ -4497,24 +5856,72 @@ export class ScionPageArtifactDetail extends LitElement {
                   ${this.draftDiscardError}
                 </sl-alert>`
               : nothing}
-            <sl-button
-              slot="footer"
-              class="draft-discard-cancel"
-              ?disabled=${this.draftDiscardBusy}
-              @click=${(): void => {
-                this.closeDiscardDraftDialog();
-              }}
-              >${this.draftDiscardConflict ? 'Close' : 'Cancel'}</sl-button
-            >
-            <sl-button
-              slot="footer"
-              class="draft-discard-confirm"
-              variant="danger"
-              ?disabled=${this.draftDiscardConflict}
-              ?loading=${this.draftDiscardBusy}
-              @click=${(): void => void this.confirmDiscardDraft()}
-              >Discard draft</sl-button
-            >
+            <div slot="footer" class="dialog-footer">
+              <sl-button
+                size="small"
+                class="draft-discard-cancel"
+                ?disabled=${this.draftDiscardBusy}
+                @click=${(): void => {
+                  this.closeDiscardDraftDialog();
+                }}
+                >${this.draftDiscardConflict ? 'Close' : 'Cancel'}</sl-button
+              >
+              <sl-button
+                size="small"
+                class="draft-discard-confirm"
+                variant="danger"
+                ?disabled=${this.draftDiscardConflict}
+                ?loading=${this.draftDiscardBusy}
+                @click=${(): void => void this.confirmDiscardDraft()}
+                >Discard draft</sl-button
+              >
+            </div>
+          </sl-dialog>`
+        : nothing}
+      ${this.draftAbandonOpen
+        ? html`<sl-dialog
+            class="draft-abandon-dialog"
+            label="Abandon review?"
+            open
+            @sl-request-close=${(e: Event): void => {
+              if (e.target !== e.currentTarget) return;
+              if (this.draftAbandonBusy) e.preventDefault();
+              else this.closeAbandonReviewDialog();
+            }}
+          >
+            <p>
+              ${(this.draftController
+                ? (this.draftSnapshot?.rev ?? this.draftController.currentRev)
+                : (this.savedDraft?.rev ?? 0)) > 0
+                ? "Delete your saved review draft and discard any unsaved changes without submitting? This can't be undone."
+                : "Discard your review edits and exit Review mode without submitting? This can't be undone."}
+            </p>
+            ${this.draftAbandonError
+              ? html`<sl-alert variant="danger" open>
+                  <sl-icon slot="icon" name="exclamation-triangle"></sl-icon>
+                  ${this.draftAbandonError}
+                </sl-alert>`
+              : nothing}
+            <div slot="footer" class="dialog-footer">
+              <sl-button
+                size="small"
+                class="draft-abandon-cancel"
+                ?disabled=${this.draftAbandonBusy}
+                @click=${(): void => {
+                  this.closeAbandonReviewDialog();
+                }}
+                >${this.draftAbandonConflict ? 'Close' : 'Cancel'}</sl-button
+              >
+              <sl-button
+                size="small"
+                class="draft-abandon-confirm"
+                variant="danger"
+                ?disabled=${this.draftAbandonConflict}
+                ?loading=${this.draftAbandonBusy}
+                @click=${(): void => void this.confirmAbandonReview()}
+                >Abandon review</sl-button
+              >
+            </div>
           </sl-dialog>`
         : nothing}
     `;
@@ -4619,17 +6026,24 @@ export class ScionPageArtifactDetail extends LitElement {
           If you publish now, their review can't be saved on this version. They keep their text.
           Your edit stays in the editor if you wait.
         </p>
-        <sl-button slot="footer" class="review-open-wait" variant="primary" autofocus @click=${wait}
-          >Wait</sl-button
-        >
-        <sl-button
-          slot="footer"
-          class="review-open-force"
-          variant="warning"
-          ?loading=${this.editBusy}
-          @click=${(): void => void this.publishEdit(true)}
-          >Publish anyway</sl-button
-        >
+        <div slot="footer" class="dialog-footer">
+          <sl-button
+            size="small"
+            class="review-open-force"
+            variant="warning"
+            ?loading=${this.editBusy}
+            @click=${(): void => void this.publishEdit(true)}
+            >Publish anyway</sl-button
+          >
+          <sl-button
+            size="small"
+            class="review-open-wait"
+            variant="primary"
+            autofocus
+            @click=${wait}
+            >Wait</sl-button
+          >
+        </div>
       </sl-dialog>
     `;
   }

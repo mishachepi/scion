@@ -30,6 +30,7 @@ import { customElement, property, state } from 'lit/decorators.js';
 import type { Project } from '../../shared/types.js';
 import { apiFetch, extractApiError, parseApiError } from '../../client/api.js';
 import { resourceStyles } from './resource-styles.js';
+import { DialogKeyboardController } from './dialog-keyboard.js';
 import { showToast } from '../../utils/toast.js';
 import { copyToClipboard, showCopyFailedToast } from '../../utils/clipboard.js';
 import { showConfirm } from './confirm-dialog.js';
@@ -189,7 +190,7 @@ export function relationshipBadgeText(scope: string): string {
   if (scope === 'agent:port_access') {
     return 'Own agents & descendants, or any agent in the project if your role grants port access — checked per agent';
   }
-  return 'Own agents & descendants — checked per agent';
+  return 'Own agents & descendants (with built-in project roles; bindings granting agent.attach also apply) — checked per agent';
 }
 
 /**
@@ -353,6 +354,13 @@ const FALLBACK_SCOPES: ScopeOption[] = [
     value: 'artifact:read',
     label: 'artifact:read',
     description: 'Read artifacts',
+    resource: 'artifact',
+    isAlias: false,
+  },
+  {
+    value: 'artifact:request_review',
+    label: 'artifact:request_review',
+    description: 'Request reviews on artifacts',
     resource: 'artifact',
     isAlias: false,
   },
@@ -730,6 +738,21 @@ const FALLBACK_SCOPES: ScopeOption[] = [
     isAlias: false,
   },
   {
+    value: 'hub_jira:read',
+    label: 'hub_jira:read',
+    description: 'Read Jira Cloud site configuration and readiness',
+    resource: 'hub',
+    isAlias: false,
+  },
+  {
+    value: 'hub_scim:read',
+    label: 'hub_scim:read',
+    description:
+      'Read SCIM 2.0 provisioning configuration and bearer token metadata (super-admin only)',
+    resource: 'hub',
+    isAlias: false,
+  },
+  {
     value: 'inbox:read',
     label: 'inbox:read',
     description: 'Read your own inbox, notifications and direct messages',
@@ -755,6 +778,20 @@ const FALLBACK_SCOPES: ScopeOption[] = [
     value: 'project:clone',
     label: 'project:clone',
     description: 'Clone projects',
+    resource: 'project',
+    isAlias: false,
+  },
+  {
+    value: 'project:export',
+    label: 'project:export',
+    description: 'Export projects as portable template bundles',
+    resource: 'project',
+    isAlias: false,
+  },
+  {
+    value: 'project:import',
+    label: 'project:import',
+    description: 'Import portable project template bundles',
     resource: 'project',
     isAlias: false,
   },
@@ -863,6 +900,30 @@ const FALLBACK_SCOPES: ScopeOption[] = [
     value: 'project:read_message_policies',
     label: 'project:read_message_policies',
     description: "List and read a project's message policies and surface coverage",
+    resource: 'project',
+    isAlias: false,
+  },
+  {
+    value: 'project:manage_system_one_instances',
+    label: 'project:manage_system_one_instances',
+    description:
+      "Manage a project's System One provider instance allowlist (project owner/admin or hub admin)",
+    resource: 'project',
+    isAlias: false,
+  },
+  {
+    value: 'project_trajectory:read',
+    label: 'project_trajectory:read',
+    description:
+      'List and download unredacted Track 2 agent trajectory segments and converted ATIF sessions for a project (audit-logged; project owner/admin or hub admin)',
+    resource: 'project',
+    isAlias: false,
+  },
+  {
+    value: 'system_one:evaluate',
+    label: 'system_one:evaluate',
+    description:
+      "Run standalone System One evaluations against an opted-in project's hub-credentialed instances",
     resource: 'project',
     isAlias: false,
   },
@@ -1196,6 +1257,20 @@ const FALLBACK_SCOPES: ScopeOption[] = [
     resource: 'webhook_endpoint',
     isAlias: false,
   },
+  {
+    value: 'webhook_endpoint:send',
+    label: 'webhook_endpoint:send',
+    description: 'Send events to hub-token webhook endpoints',
+    resource: 'webhook_endpoint',
+    isAlias: false,
+  },
+  {
+    value: 'webhook_endpoint:update',
+    label: 'webhook_endpoint:update',
+    description: 'Update webhook endpoints',
+    resource: 'webhook_endpoint',
+    isAlias: false,
+  },
 ];
 
 /** Groups scope options by resource type, preserving order. Returns [resourceType, scopes][] */
@@ -1234,6 +1309,7 @@ function filterScopesForBoundary(scopes: ScopeOption[], kind: TokenBoundaryKind)
 
 @customElement('scion-token-list')
 export class ScionTokenList extends LitElement {
+  readonly _dialogKeyboard = new DialogKeyboardController(this);
   /** Re-renders absolute times when the display timezone changes. */
   readonly _zone = new DisplayZoneController(this);
 

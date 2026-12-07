@@ -48,6 +48,7 @@ Auth type can be explicitly set via `auth_selectedType` in your Scion settings p
 - **Model Aliases**: Supports both traditional alias sizes and single-letter model alias mappings (`S` / `M` / `L` for Small / Medium / Large). The `provision.py` script automatically maps and handles fallback alias resolution during startup.
 - **Default model**: the harness-config declares `model: medium`, so an agent started without a model runs on the model that the `medium` alias maps to in `model_aliases` (see `harnesses/gemini-cli/config.yaml`). The broker resolves that tier before it sets `SCION_MODEL`. The container image does not pin a model in `settings.json`.
 - **Model selection**: the model is resolved in this order: the agent's resolved model (`SCION_MODEL`, which also reaches the CLI as `--model`: the request's `--model`, the project default, the template's `model:` or the Hub default, in that order), then `harness_config.model`. Tier aliases (`small`, `medium`, `large`, `extra-large`, and `S` / `M` / `L` / `XL`) are resolved through the harness's `model_aliases` table. The provisioner writes the resolved model to `model.name` in `~/.gemini/settings.json` on every provision. If neither source gives a model, it removes any existing `model.name`, so a stale value is never kept and the Gemini CLI uses its own built-in default.
+- **MCP**: Universal `mcp_servers` entries are merged into `~/.gemini/settings.json` under `mcpServers`, preserving existing settings and user-defined servers (`stdio` via `command`/`args`/`env`, `sse` via `url`/`headers`, and `streamable-http` via `httpUrl`/`headers`). Project-scoped servers are demoted to global `~/.gemini/settings.json` to avoid dirtying the workspace.
 
 ### Known Limitations
 - The `gemini` CLI tool must be installed in the container image (included in default images).
@@ -86,6 +87,10 @@ Auth type can be explicitly set via `auth_selectedType` in your Scion settings p
 - **Claude Code version guard:** Claude Code versions older than 2.1.280 reject Opus 5.5 (`claude-opus-5-5*`, and the `opus` alias) with a `400 claude_code_version_too_old` error. If the container's `claude` binary is older than 2.1.280 and the resolved model is Opus 5.5, `provision.py` falls back to `claude-opus-4-8` and logs a warning. Rebuild the `scion-claude` image with Claude Code 2.1.280 or later to use Opus 5.5.
 - **Failed-tool hook:** the bundled settings register the `PostToolUseFailure` hook, which reports failed tool calls. The image installs the latest Claude Code. A custom image needs Claude Code 2.0.56 or later for this hook: the published package contains the event from that version on, although the Claude Code changelog does not name the version that added it. Claude Code 2.1.101 and later also tolerate hook event names they do not recognize in `settings.json`.
 - **Auto-updater disabled:** Scion sets `DISABLE_AUTOUPDATER=1` in the container, so Claude Code does not try to update itself in the background. To upgrade Claude Code, rebuild the harness image.
+- **Critical-path `rm` prompts suppressed (`CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS=1`):** Scion launches Claude Code with `--dangerously-skip-permissions`, and by default also sets `CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS=1` in the `claude` process environment. In `bypassPermissions` mode Claude Code still asks for confirmation before some critical-path `rm`/`rmdir` commands, such as dynamic or globbed `/tmp` cleanups, and an unattended agent then stalls in `WAITING_FOR_INPUT`. The variable suppresses those prompts. Claude Code ignores it in `settings.json`, so it must be set in the process environment.
+    - **Blast radius:** This removes Claude Code's last guardrail against destructive `rm`/`rmdir` commands, for example `rm -rf` against `~`, `/workspace`, or a mounted shared volume under `/scion-volumes/`. Weigh that before mounting shared volumes or using the `shared-plain` or `worktree-per-agent` [sharing modes](/scion/local/workspace/), where other agents' files are within reach.
+    - **Opting out:** Set `CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS` to `"0"` in `profiles.<profile>.harness_overrides.claude.env`, `harness_configs.claude.env`, or a template's `env:` block. The provisioner adds its default only when the variable is not already in the container environment. Do not use an empty string: in those blocks an empty value means "pass through from the host" or "required", so under a Runtime Broker it is dropped (leaving the default `1` active) and a local start fails.
+    - **Other prompts:** The variable targets only the `rm`/`rmdir` checks. The image sets `SHELL=/bin/zsh`, and zsh expansion flags such as `${(P)...}` can still trigger other confirmation prompts. If they do, set `CLAUDE_CODE_SHELL=/bin/bash` in the harness-config or template `env:`.
 
 ### Effort (Thinking Level)
 When `SCION_THINKING_LEVEL` is set (0–100, from `--thinking-level` on `scion start` or Hub agent defaults), the provisioner sets `CLAUDE_CODE_EFFORT_LEVEL` in the environment of the `claude` process. The table comes from the `thinking:` block in the bundle's `config.yaml` (see [Thinking Level Map](/scion/reference/harness-settings/#thinking-level-map-thinking)):
@@ -106,7 +111,7 @@ When the level is unset or blank, the variable is not set, so Claude Code keeps 
 
 ---
 
-## 3. OpenCode (`opencode`) [Experimental]
+## 3. OpenCode (`opencode`)
 
 The OpenCode TUI.
 
@@ -185,10 +190,13 @@ The token must be a **fine-grained Personal Access Token** with the "Copilot Req
 permission; classic (`ghp_...`) tokens are not supported. Scion re-exports the resolved token as
 `COPILOT_GITHUB_TOKEN` for the CLI. For `auth-file`, `~/.copilot/config.json` must contain a
 real sign-in (`copilot_tokens`, `copilot_hmac_key`, or `capi_hmac_key`), not
-settings only. If neither credential is present and no-auth mode is allowed, the agent drops to
-an interactive shell with `no-auth-env.yaml` (which sets `DBUS_SESSION_BUS_ADDRESS` to
-`unix:path=/home/scion/.scion/harness/no-session-bus` so `copilot login` writes its sign-in to
-`~/.copilot/config.json` instead of a desktop keyring) — run `copilot login` interactively, then
+settings only. By default Copilot runs with no D-Bus session bus in every auth mode
+(`DBUS_SESSION_BUS_ADDRESS: "disabled:"` in the harness config's `env`), so it keeps its sign-in in
+`~/.copilot/config.json`, not in a desktop keyring. To give it a real keyring, run a session bus in
+the image and set the variable for the `copilot` harness, for example in
+`profiles.<profile>.harness_overrides.copilot.env` (see `harnesses/copilot/README.md`). If neither
+credential is present and no-auth
+mode is allowed, the agent drops to an interactive shell — run `copilot login` interactively, then
 capture the credential with `capture_auth.py` (see [Harness Authentication](/scion/local/agent-credentials/#capturing-credentials-from-a-running-agent)).
 
 An active GitHub Copilot subscription is required at runtime.
@@ -199,7 +207,7 @@ An active GitHub Copilot subscription is required at runtime.
 - **Instructions**: `agent_instructions` and `system_prompt` are projected into `.github/copilot-instructions.md`. Copilot has no native system-prompt flag, so the system prompt is *prepended to the instructions file*.
 - **MCP**: `~/.copilot/mcp-config.json`. Project-scoped MCP servers are not supported (they are demoted to global).
 - **Hooks**: Copilot lifecycle hooks (`sessionStart`, `userPromptSubmitted`, `preToolUse`, `postToolUse` and others) are wired to `sciontool hook --dialect=copilot`, mapped by the harness's `dialect.yaml`.
-- **Model aliases**: `small` → `claude-haiku-4.5`, `medium` → `claude-sonnet-4.5`, `large` → `claude-opus-4.8`.
+- **Model aliases**: `small` → `claude-haiku-5.5`, `medium` → `claude-sonnet-5.5`, `large` and `extra-large` → `claude-opus-5.5`. These are Copilot CLI model IDs; GitHub retires older models from Copilot, so check them against the [Copilot CLI supported models](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference).
 - **OpenTelemetry**: When telemetry is enabled, Scion sets `COPILOT_OTEL_ENABLED`, `COPILOT_OTEL_EXPORTER_TYPE=otlp-http`, and standard `OTEL_*` env vars that always point at sciontool's local OTLP/HTTP receiver (port `4318`), so Copilot's logs are redacted and identity-stamped like any other harness's. For local debugging only, `SCION_COPILOT_OTEL_ENDPOINT` overrides the endpoint. It bypasses sciontool's redaction and identity stamping, so never point it at anything but a local collector.
 
 ### Known Limitations
@@ -234,6 +242,7 @@ with `capture_auth.py`.
 - **Model Resolution**: Integrates with the `SCION_MODEL` environment variable for fallback model alias resolution. The `provision.py` script resolves it with `scion_harness.resolve_model`, which maps size aliases to the provider/model strings above.
 
 ### Known Limitations
+- **Initial / Resume Prompts**: `hermes-agent` `0.19.0` (`hermes chat`) has no interactive initial-prompt CLI flag or positional prompt argument (`-q`/`--query` is non-interactive single-query mode, and `-c` treats a trailing positional argument as a session name). Scion refuses starting or resuming a Hermes agent with a prompt; start or resume without a task and send prompts with `scion message`.
 - **System Prompt**: approximated via `AGENTS.md` (no native override).
 - **No hooks / no OpenTelemetry**: Hermes has a Langfuse integration but no native OTEL, and no Scion hook dialect is wired.
 - **No project-scoped MCP**.
@@ -270,18 +279,19 @@ the Antigravity bundle's `capture_auth.py` (which can also extract the token fro
 - **MCP**: `~/.gemini/config/mcp_config.json`.
 - **Hooks**: Antigravity ships a hook dialect (`dialect.yaml`) mapping `agy` events to Scion lifecycle events. Hooks fire **project-locally** (wired via `/workspace/.agents/hooks.json`).
 - **Runtime**: requires gnome-keyring and D-Bus in the container (provided by the base image); a generated wrapper script bootstraps the keyring and injects the token before launching `agy`.
-- **Model selection**: the model is resolved in this order: the agent's model (`--model` / `SCION_MODEL`), then `harness_config.model`, then the operator-set `AGY_MODEL` env var, then the default `Gemini 3.8 Flash (Medium)`. Tier aliases are resolved through the harness's `model_aliases` table: `small` → `Gemini 3.1 Flash Lite`, `medium` → `Gemini 3.8 Flash (Medium)`, `large` → `Gemini 4 Argon (Medium)`, `extra-large` → `Gemini 4 Argon (High)`. The resolved model is written into `settings.json` on every provision, including into an existing `settings.json`, so changing the model takes effect on the next start.
+- **Model selection**: the harness-config declares `model: medium` in `config.yaml`, resolved through `model_aliases` (`small` / `medium` → `gemini-4-hydrogen`; `large` / `extra-large` → `gemini-4-neon`), paired with per-alias thinking levels in `model-alias-thinking-levels.yaml` (`small: 25`, `medium: 50`, `large: 50`, `extra-large: 75`). Precedence is explicit `--model` (passed on `agy` argv or via `SCION_MODEL`) > template/profile model > harness default (`model: medium` in `config.yaml`, falling back to `model_aliases.medium` and then `Gemini 3.8 Flash (Medium)` if absent). The resolved model is passed to `agy` via `--model` on argv (by the Runtime Broker, with `agy-wrapper.sh` injecting `--model` as a fallback when caller argv omits it). `settings.json` is not given a `"model"` key, leaving any display label in `settings.json` untouched. The legacy `AGY_MODEL` environment variable is no longer read.
 
 ### Effort (Thinking Level)
-When `SCION_THINKING_LEVEL` is set (0–100, from `--thinking-level` on `scion start` or Hub agent defaults), the provisioner adds `--effort <tier>` to the `agy` command in the generated wrapper script (`~/.scion/harness/agy-wrapper.sh`). The table comes from the `thinking:` block in the bundle's `config.yaml` (see [Thinking Level Map](/scion/reference/harness-settings/#thinking-level-map-thinking)):
+When `SCION_THINKING_LEVEL` is set (0–100), the provisioner adds `--effort <tier>` to the `agy` command in the generated wrapper script (`~/.scion/harness/agy-wrapper.sh`). Effective thinking-level precedence is: **explicit request `--thinking-level` > size-alias level (`model-alias-thinking-levels.yaml`) > project / template / Hub default thinking level > harness CLI default**. When `--effort` is passed alongside an explicit concrete suffixed model ID (such as `--model gemini-4-neon-medium --thinking-level low`), `provision.py` and `agy-wrapper.sh` strip the trailing effort suffix (`-low`, `-medium`, `-high`, `-xhigh`, `-max`) so `agy` does not reject the combination. The table comes from the `thinking:` block in the bundle's `config.yaml` (see [Thinking Level Map](/scion/reference/harness-settings/#thinking-level-map-thinking)):
 
 | Thinking Level | `--effort` |
 | :--- | :--- |
 | 0–25 | `low` |
 | 26–50 | `medium` |
-| 51–100 | `high` |
+| 51–75 | `high` |
+| 76–100 | `xhigh` (`gemini-4-neon` and `gemini-4-hydrogen` families; falls back to `high` on other or unknown models) |
 
-Values outside the 0–100 range are clamped, so `-5` maps to `low` and `150` to `high`. When the level is unset or blank, no `--effort` flag is passed and AGY's own default applies. A value that is not an integer (`abc`, `1.5`) also passes no flag, and logs a warning.
+Values outside the 0–100 range are clamped, so `-5` maps to `low` and `150` to `xhigh` (or `high` on models that do not support `xhigh`). When the level is unset or blank, no `--effort` flag is passed and AGY's own default applies. A value that is not an integer (`abc`, `1.5`) also passes no flag, and logs a warning.
 
 :::note[Changed cut points]
 Before ptone/scion#2673 the cut points were 50 and 75 (0–49 `low`, 50–74 `medium`, 75–100 `high`), negative values were silently ignored, and non-integer values were dropped without a warning. Levels 26–49 now map to `medium` and 51–74 to `high`.
@@ -292,6 +302,8 @@ Before ptone/scion#2673 the cut points were 50 and 75 (0–49 `low`, 50–74 `me
 - **No OpenTelemetry**: `agy` has no native OTLP export; enterprise mode explicitly disables telemetry.
 - **Hooks fire project-locally only**.
 - **Runtime dependencies**: requires gnome-keyring/D-Bus and the `jq` tool inside the container.
+- **Large `read_file` outputs can stall a turn**: reading a very large file or step output in a single `read_file` call can stall the active turn while the agent remains `running`. Read large files in parts using line-range parameters (`StartLine`/`EndLine`) or shell slicing (`head`, `tail`, `sed -n`) rather than loading the entire file in one call.
+- **Degenerate repeated-token output**: `agy` sessions can occasionally collapse into repeated sentinel tokens (such as `<end_of_image>`), and sending `"continue"` rarely recovers the session. `sciontool init` detects sustained repeated-token output in the harness pane, transitions the agent to `degenerate_output`, and notifies subscribed creators/leads via `DEGENERATE_OUTPUT` so they can stop or run `scion reincarnate <agent>`.
 
 ---
 
@@ -391,7 +403,7 @@ A harness for the [pi](https://pi.dev) multi-provider terminal coding agent. Opt
 With no credentials the agent drops to a shell — run `pi` and use `/login`.
 
 ### Configuration
-- **Config directory**: `~/.pi/agent/` (`settings.json`, `AGENTS.md`, `APPEND_SYSTEM.md`), staged by the container-script harness bundle (pinned to pi `1.3.0`).
+- **Config directory**: `~/.pi/agent/` (`settings.json`, `AGENTS.md`, `APPEND_SYSTEM.md`), staged by the container-script harness bundle (pinned to pi `1.6.1`).
 - **Model selection**: `SCION_MODEL` (and `SCION_PI_PROVIDER`) populate `defaultProvider` and `defaultModel` in `~/.pi/agent/settings.json`. Model IDs containing colons (such as Ollama tags like `ollama/qwen3:8b`, Bedrock `-v2:0` versions, or OpenRouter `:free` variants) are preserved intact; only a trailing pi thinking-level suffix (`:off`, `:minimal`, `:low`, `:medium`, `:high`, `:xhigh`, `:max`) is stripped from `defaultModel`.
 - **System prompt**: written to `~/.pi/agent/APPEND_SYSTEM.md`, which pi appends to its default system prompt (it does not replace it). With `SCION_PI_PROJECT_TRUST=always`, a repository's `.pi/APPEND_SYSTEM.md` can override Scion's prompt.
 - **Project trust**: defaults to `never` (`SCION_PI_PROJECT_TRUST=never|ask|always`).
@@ -408,7 +420,7 @@ The following table summarizes the capabilities supported by each agent harness 
 | Capability | Gemini | Claude | OpenCode | Codex | Copilot | Hermes | Antigravity | Grok Build | Muse Code | Pi³ |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **Resume** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ◐ | ✅ |
-| With Prompt | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ | ❌ | ? |
+| With Prompt | ✅ | ✅ | ✅ | ❌ | ✅ | ❌ | ✅ | ✅ | ❌ | ? |
 | Custom Session ID | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | **Interject** | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ? |
 | Interrupt Key | C-c | C-c | Esc / C-c | C-c | C-c | C-c | C-c | C-c | Esc | Esc |
@@ -416,6 +428,7 @@ The following table summarizes the capabilities supported by each agent harness 
 | **Hooks** | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ |
 | Support | ✅ | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ | ✅ | ✅ | ? |
 | **OpenTelemetry** | ✅ | ✅  | ❌ | ✅  | ✅ | ❌ | ❌ | ✅ | ❌ | ❌ |
+| **MCP** | ✅ | ✅ | ✅ | ◐ | ✅ | ✅ | ✅ | ✅ | ◐ | ◐ |
 | **System Prompt Override** | ✅ | ✅ | ❌ | ❌ | ◐ | ◐ | ◐ | ✅ | ◐ | ◐ |
 | **Auth: API Key** | ✅ | ✅ | ✅ | ✅ | ✅¹ | ✅ | ❌ | ✅ | ✅ | ✅ |
 | **Auth: OAuth Token** | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
@@ -427,6 +440,7 @@ The following table summarizes the capabilities supported by each agent harness 
 * **Enqueue**: Ability to send messages to the agent while it's running (supported via the built-in Tmux session).
 * **Hooks**: Support for lifecycle hooks (e.g., `SessionStart`, `AfterTool`).
 * **OpenTelemetry**: Specific events vary by harness and native emitter schema.
+* **MCP**: Universal `mcp_servers` provisioning via each harness's `provision.py`. Only Claude Code (`claude`) supports project-scoped MCP (`~/.claude.json`); all other MCP-capable harnesses merge project-scoped entries into their user-level global MCP config. ◐ = *partial*: Codex and Muse Code map `sse` onto their HTTP / `streamable_http` transport, and pi supports `stdio` and `streamable-http` only (skipping legacy `sse`).
 * **System Prompt Override**: Support for providing a custom system prompt to the agent (e.g. via `system_prompt.md`). The `gemini-cli` harness has full support via `~/.gemini/system_prompt.md`. ◐ = *partial* — the harness has no native system-prompt flag, so Scion prepends the system prompt to the harness's instructions file: `AGENTS.md` for Hermes and Muse Code, `GEMINI.md` for Antigravity, and `copilot-instructions.md` for Copilot. pi is also ◐ for a different reason: it reads the system prompt natively from `~/.pi/agent/APPEND_SYSTEM.md`, which pi *appends to its own default system prompt* rather than replacing it.
 * **Auth types**: The universal auth types (`api-key`, `oauth-token`, `auth-file`, `vertex-ai`) each harness accepts. Set an explicit type with `--harness-auth` or `auth_selectedType`; otherwise Scion auto-detects. See [Harness Authentication](/scion/local/agent-credentials/).
     * ¹ **Copilot** authenticates with a **GitHub token** (`COPILOT_GITHUB_TOKEN` / `GH_TOKEN` / `GITHUB_TOKEN`) under the `api-key` type, not an LLM-provider key.

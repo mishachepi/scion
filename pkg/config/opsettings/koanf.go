@@ -17,7 +17,6 @@ package opsettings
 import (
 	"encoding/json"
 	"fmt"
-	"log/slog"
 	"strings"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
@@ -25,128 +24,18 @@ import (
 	"github.com/knadh/koanf/v2"
 )
 
-// layer0Prefixes defines the Layer-0 bootstrap key prefixes from design §3.1.
-// These are settings that require a restart and MUST NOT be written to the DB.
-// The classification logic matches any key that equals or is nested under these
-// prefixes (e.g. "server.database" matches "server.database.driver").
-//
-// See design §3.1 "Two tiers" table for the full rationale.
-var layer0Prefixes = []string{
-	// Server keyring file path (ptone/scion#1530): read once at startup.
-	"server.keyring_file",
-	// Operator override for a world-readable keyring file: restart-bound.
-	"server.keyring_file_allow_world_readable",
-	// TLS-terminating proxy allowlist for the hub-broker transport check:
-	// operator-only and read once at startup.
-	"server.trusted_proxies",
-	// Database
-	"server.database",
-	// Listeners
-	"server.hub.port",
-	"server.hub.host",
-	"server.hub.read_timeout",
-	"server.hub.write_timeout",
-	"server.broker",
-	// Auth stack
-	"server.auth.mode",
-	"server.auth.dev_mode",
-	"server.auth.dev_token",
-	// N4: dev_token_file was missing — added per design §3.1 "auth.dev_*".
-	"server.auth.dev_token_file",
-	"server.auth.proxy",
-	"server.auth.transport",
-	"server.oauth",
-	// Secrets/storage
-	"server.secrets",
-	"server.storage",
-	"server.project_storage",
-	"server.workspace_storage",
-	"server.shared_dir_storage",
-	"server.home_storage",
-	// Identity/mode
-	"server.mode",
-	"server.env",
-	"server.hub.hub_id",
-	"server.hub.gcp_project_id",
-	// Plugin hub_url (ptone/scion#555): read once at startup and handed to
-	// broker plugins; the server-config API refuses it in every mode.
-	"server.hub.internal_url",
-	// Hosted Hub import source allowlist (ptone/scion#8651): read once at
-	// startup from the settings file only (no env); the server-config API
-	// refuses it in every mode.
-	"server.hub.allowed_import_sources",
-	// Hub class (test admin tier gate input). Layer-0 so no DB section can
-	// hold it; the server-config API additionally refuses it in every mode,
-	// including workstation hubs where other Layer-0 keys are writable.
-	"server.hub.class",
-	// Test identity workload issuers (ptone/scion#4240, phase X2): the
-	// startup allowlist of workload subjects that may hold an issuer
-	// delegation. Layer-0 so no DB section can hold it; the server-config
-	// API additionally refuses it in every mode.
-	"server.hub.test_identities",
-	// Logging
-	"server.log_level",
-	"server.log_format",
-	// CORS
-	"server.hub.cors",
-	// Messaging/plugins
-	"server.message_broker",
-	"server.plugins",
-	// Native chat — routes are registered at startup, so toggling it needs a restart.
-	"server.native_chat",
-	// Async agent create (design §3.7) — the reaper's dedicated scheduler
-	// ticker and the clamp on LaunchTimeout are both established at startup.
-	"server.hub.launch_timeout",
-	"server.hub.launch_keepalive_seconds",
-	// Audit record retention — read into ServerConfig at startup (ptone/scion#2232).
-	"server.hub.audit_retention_days",
-	// Request performance tracing — the middleware and the authorization
-	// store and audit-emitter decorators are installed at startup.
-	"server.hub.perf_trace",
-	// Browser policy report samples — the report handler is built at
-	// startup.
-	"server.hub.csp_report_raw_samples",
-	// Membership-standing sweep report-only mode — the sweep reads it from
-	// ServerConfig, set at startup.
-	"server.hub.membership_sweep_report_only",
-	// Missing-container reconcile grace — read into ServerConfig at startup.
-	"server.hub.missing_agent_grace",
-	// Conduit relay and grant settings — the relay, its internal listener and
-	// peer auth are built at startup.
-	"server.hub.conduit",
-	// Agent port proxy settings — the response header bound is read into
-	// ServerConfig at startup.
-	"server.hub.port_proxy",
-	// Events stream bounds and the declared platform request timeout — the
-	// web server and the conduit relay read them at startup.
-	"server.hub.sse",
-	"server.hub.platform_request_timeout",
-	// Web chat search limits (timeout, hub-wide cap) — read into
-	// ServerConfig at startup (ptone/scion#7586).
-	"server.hub.chat",
-	// System One rule evaluation ceiling (max_eval_time) and operator-only
-	// provider named-secret extras (secret_names) — read into ServerConfig at
-	// startup (ptone/scion#8044, ptone/scion#8414).
-	"server.hub.system_one",
-	config.SystemOneSecretNamesKey,
-	// Recurring schedule limits — read into ServerConfig at startup.
-	"server.hub.schedules",
-	// Default message mode of new agents — read into ServerConfig at startup.
-	"server.hub.default_message_mode",
-	// Separate relay process settings (scion server --role relay) — read
-	// at startup.
-	"server.relay",
-}
+// Layer0Prefixes re-exports config.Layer0Prefixes so both pkg/config and
+// pkg/config/opsettings share one source of truth for Layer-0 classification.
+var Layer0Prefixes = config.Layer0Prefixes
+
+// layer0Prefixes aliases config.Layer0Prefixes for package-internal callers
+// and tests.
+var layer0Prefixes = config.Layer0Prefixes
 
 // isLayer0Key reports whether the given koanf key belongs to the Layer-0
-// bootstrap set (design §3.1). Matches exact keys and any nested children.
+// bootstrap set. Matches exact keys and any nested children.
 func isLayer0Key(key string) bool {
-	for _, prefix := range layer0Prefixes {
-		if key == prefix || strings.HasPrefix(key, prefix+".") {
-			return true
-		}
-	}
-	return false
+	return config.IsLayer0Key(key)
 }
 
 // koanfPathToJSONField maps a koanf path to the JSON field name used in the
@@ -161,16 +50,18 @@ var koanfPathToJSONField = map[string]map[string]string{
 		"server.auth.authorized_domains": "authorized_domains",
 	},
 	"lifecycle": {
-		"server.hub.auto_suspend_stalled":          "auto_suspend_stalled",
-		"server.hub.stalled_threshold":             "stalled_threshold",
-		"server.hub.auto_suspend_idle":             "auto_suspend_idle",
-		"server.hub.idle_suspend_after":            "idle_suspend_after",
-		"server.hub.soft_delete_retention":         "soft_delete_retention",
-		"server.hub.soft_delete_retain_files":      "soft_delete_retain_files",
-		"server.hub.start_claim_lease_ttl":         "start_claim_lease_ttl",
-		"server.hub.start_max_duration":            "start_max_duration",
-		"server.hub.start_unconfirmed_hold":        "start_unconfirmed_hold",
-		"server.hub.start_create_unconfirmed_hold": "start_create_unconfirmed_hold",
+		"server.hub.auto_suspend_stalled":             "auto_suspend_stalled",
+		"server.hub.stalled_threshold":                "stalled_threshold",
+		"server.hub.auto_suspend_idle":                "auto_suspend_idle",
+		"server.hub.idle_suspend_after":               "idle_suspend_after",
+		"server.hub.background_liveness_cap_local":    "background_liveness_cap_local",
+		"server.hub.background_liveness_cap_reserved": "background_liveness_cap_reserved",
+		"server.hub.soft_delete_retention":            "soft_delete_retention",
+		"server.hub.soft_delete_retain_files":         "soft_delete_retain_files",
+		"server.hub.start_claim_lease_ttl":            "start_claim_lease_ttl",
+		"server.hub.start_max_duration":               "start_max_duration",
+		"server.hub.start_unconfirmed_hold":           "start_unconfirmed_hold",
+		"server.hub.start_create_unconfirmed_hold":    "start_create_unconfirmed_hold",
 	},
 	"endpoints": {
 		"server.hub.public_url":                  "public_url",
@@ -188,6 +79,23 @@ var koanfPathToJSONField = map[string]map[string]string{
 		"server.github_app.private_key_path":        "private_key_path",
 		"server.github_app.app_slug":                "app_slug",
 		"server.github_app.command_mention_aliases": "command_mention_aliases",
+		"server.github_app.extra_repos_policy":      "extra_repos_policy",
+	},
+	"jira": {
+		"server.jira.site_url":         "site_url",
+		"server.jira.cloud_id":         "cloud_id",
+		"server.jira.webhooks_enabled": "webhooks_enabled",
+		"server.jira.mcp_enabled":      "mcp_enabled",
+		"server.jira.mcp_url":          "mcp_url",
+		"server.jira.api_base_url":     "api_base_url",
+		"server.jira.auth_url":         "auth_url",
+	},
+	SCIMSectionName: {
+		"server.scim.enabled":               "enabled",
+		"server.scim.max_tokens":            "max_tokens",
+		"server.scim.token_max_expiry_days": "token_max_expiry_days",
+		"server.scim.rate_limit_per_minute": "rate_limit_per_minute",
+		"server.scim.delete_mode":           "delete_mode",
 	},
 	"auto_expose_ports": {
 		"auto_expose_ports.enabled": "enabled",
@@ -202,6 +110,16 @@ var koanfPathToJSONField = map[string]map[string]string{
 	"hub_observability": {
 		config.HubMetricsEnabledKey: "metrics_enabled",
 		config.HubTracingEnabledKey: "tracing_enabled",
+	},
+	UploadsSectionName: {
+		config.HubUploadsMaxAttachmentSizeKey:      "max_attachment_size",
+		config.HubUploadsMaxWorkspaceFileSizeKey:   "max_workspace_file_size",
+		config.HubUploadsChunkBytesKey:             "chunk_bytes",
+		config.HubUploadsSessionIdleTTLKey:         "session_idle_ttl",
+		config.HubUploadsSessionMaxLifetimeKey:     "session_max_lifetime",
+		config.HubUploadsMaxSessionsPerUserKey:     "max_sessions_per_user",
+		config.HubUploadsMaxPendingBytesPerUserKey: "max_pending_bytes_per_user",
+		config.HubUploadsMaxPendingBytesHubKey:     "max_pending_bytes_hub",
 	},
 	"agent_secrets": {
 		"agent_secrets.user_scope_only": "user_scope_only",
@@ -234,16 +152,18 @@ var jsonFieldToKoanfPaths = map[string]map[string]string{
 		"authorized_domains": "server.auth.authorized_domains",
 	},
 	"lifecycle": {
-		"auto_suspend_stalled":          "server.hub.auto_suspend_stalled",
-		"stalled_threshold":             "server.hub.stalled_threshold",
-		"auto_suspend_idle":             "server.hub.auto_suspend_idle",
-		"idle_suspend_after":            "server.hub.idle_suspend_after",
-		"soft_delete_retention":         "server.hub.soft_delete_retention",
-		"soft_delete_retain_files":      "server.hub.soft_delete_retain_files",
-		"start_claim_lease_ttl":         "server.hub.start_claim_lease_ttl",
-		"start_max_duration":            "server.hub.start_max_duration",
-		"start_unconfirmed_hold":        "server.hub.start_unconfirmed_hold",
-		"start_create_unconfirmed_hold": "server.hub.start_create_unconfirmed_hold",
+		"auto_suspend_stalled":             "server.hub.auto_suspend_stalled",
+		"stalled_threshold":                "server.hub.stalled_threshold",
+		"auto_suspend_idle":                "server.hub.auto_suspend_idle",
+		"idle_suspend_after":               "server.hub.idle_suspend_after",
+		"background_liveness_cap_local":    "server.hub.background_liveness_cap_local",
+		"background_liveness_cap_reserved": "server.hub.background_liveness_cap_reserved",
+		"soft_delete_retention":            "server.hub.soft_delete_retention",
+		"soft_delete_retain_files":         "server.hub.soft_delete_retain_files",
+		"start_claim_lease_ttl":            "server.hub.start_claim_lease_ttl",
+		"start_max_duration":               "server.hub.start_max_duration",
+		"start_unconfirmed_hold":           "server.hub.start_unconfirmed_hold",
+		"start_create_unconfirmed_hold":    "server.hub.start_create_unconfirmed_hold",
 	},
 	"endpoints": {
 		"public_url":                  "server.hub.public_url",
@@ -261,6 +181,23 @@ var jsonFieldToKoanfPaths = map[string]map[string]string{
 		"private_key_path":        "server.github_app.private_key_path",
 		"app_slug":                "server.github_app.app_slug",
 		"command_mention_aliases": "server.github_app.command_mention_aliases",
+		"extra_repos_policy":      "server.github_app.extra_repos_policy",
+	},
+	"jira": {
+		"site_url":         "server.jira.site_url",
+		"cloud_id":         "server.jira.cloud_id",
+		"webhooks_enabled": "server.jira.webhooks_enabled",
+		"mcp_enabled":      "server.jira.mcp_enabled",
+		"mcp_url":          "server.jira.mcp_url",
+		"api_base_url":     "server.jira.api_base_url",
+		"auth_url":         "server.jira.auth_url",
+	},
+	SCIMSectionName: {
+		"enabled":               "server.scim.enabled",
+		"max_tokens":            "server.scim.max_tokens",
+		"token_max_expiry_days": "server.scim.token_max_expiry_days",
+		"rate_limit_per_minute": "server.scim.rate_limit_per_minute",
+		"delete_mode":           "server.scim.delete_mode",
 	},
 	"auto_expose_ports": {
 		"enabled": "auto_expose_ports.enabled",
@@ -275,6 +212,16 @@ var jsonFieldToKoanfPaths = map[string]map[string]string{
 	"hub_observability": {
 		"metrics_enabled": config.HubMetricsEnabledKey,
 		"tracing_enabled": config.HubTracingEnabledKey,
+	},
+	UploadsSectionName: {
+		"max_attachment_size":        config.HubUploadsMaxAttachmentSizeKey,
+		"max_workspace_file_size":    config.HubUploadsMaxWorkspaceFileSizeKey,
+		"chunk_bytes":                config.HubUploadsChunkBytesKey,
+		"session_idle_ttl":           config.HubUploadsSessionIdleTTLKey,
+		"session_max_lifetime":       config.HubUploadsSessionMaxLifetimeKey,
+		"max_sessions_per_user":      config.HubUploadsMaxSessionsPerUserKey,
+		"max_pending_bytes_per_user": config.HubUploadsMaxPendingBytesPerUserKey,
+		"max_pending_bytes_hub":      config.HubUploadsMaxPendingBytesHubKey,
 	},
 	"agent_secrets": {
 		"user_scope_only": "agent_secrets.user_scope_only",
@@ -312,7 +259,7 @@ func ExtractSectionFromKoanf(k *koanf.Koanf, sectionName string) (json.RawMessag
 
 	switch sectionName {
 	case "telemetry":
-		return extractSubtree(k, "telemetry")
+		return extractSubtreeExcluding(k, "telemetry", sec.SeedExcludedKeys)
 	case BrandingSectionName:
 		return extractSubtree(k, config.BrandingSectionKey)
 	case "runtimes":
@@ -331,11 +278,32 @@ func ExtractSectionFromKoanf(k *koanf.Koanf, sectionName string) (json.RawMessag
 }
 
 func extractSubtree(k *koanf.Koanf, prefix string) (json.RawMessage, error) {
+	return extractSubtreeExcluding(k, prefix, nil)
+}
+
+// extractSubtreeExcluding extracts the koanf subtree under prefix as JSON,
+// omitting any top-level keys of that subtree listed in excludePaths (DB-only
+// keys are flat today).
+func extractSubtreeExcluding(k *koanf.Koanf, prefix string, excludePaths []string) (json.RawMessage, error) {
 	sub := k.Cut(prefix)
-	if sub.Raw() == nil || len(sub.Keys()) == 0 {
+	raw := sub.Raw()
+	if raw == nil || len(sub.Keys()) == 0 {
 		return json.Marshal(map[string]interface{}{})
 	}
-	data, err := json.Marshal(sub.Raw())
+	if len(excludePaths) > 0 {
+		cleaned := make(map[string]interface{}, len(raw))
+		for key, val := range raw {
+			cleaned[key] = val
+		}
+		dotPrefix := prefix + "."
+		for _, ep := range excludePaths {
+			if rel, ok := strings.CutPrefix(ep, dotPrefix); ok {
+				delete(cleaned, rel)
+			}
+		}
+		raw = cleaned
+	}
+	data, err := json.Marshal(raw)
 	if err != nil {
 		return nil, err
 	}
@@ -347,7 +315,7 @@ func extractAgentDefaults(k *koanf.Koanf) (json.RawMessage, error) {
 	fields := []string{"default_template", "default_harness_config", "default_max_turns",
 		"default_max_model_calls", "default_max_duration", "default_resources",
 		"default_model", "default_thinking_level",
-		"default_max_agent_role", "default_agent_role",
+		"default_max_agent_role", "default_agent_role", "default_installation_agent_role",
 		"default_runtime_broker", "default_timezone",
 		"default_gcp_identity_mode", "default_gcp_identity_service_account_id"}
 	for _, f := range fields {
@@ -479,25 +447,22 @@ func loadMappedSection(k *koanf.Koanf, sectionName string, raw map[string]interf
 	return k.Load(confmap.Provider(flat, "."), nil)
 }
 
-// EnvOverriddenLayer1Keys returns the set of Layer-1 koanf keys that are
-// present in the env provider's keyspace. These keys indicate per-node drift
-// from the shared DB values.
-func EnvOverriddenLayer1Keys(envKeys []string) []string {
-	var overridden []string
-	for _, ek := range envKeys {
-		if IsLayer1Key(ek) {
-			overridden = append(overridden, ek)
-		}
+// DetectLayer0EnvOverrides returns the Layer-0 koanf keys present in the
+// SCION_SERVER_* env koanf. Only keys matching a known Layer-0 prefix are
+// returned; Layer-1 and unrecognized keys are excluded.
+func DetectLayer0EnvOverrides(envKoanf *koanf.Koanf) []string {
+	if envKoanf == nil {
+		return nil
 	}
-	return overridden
-}
-
-// DetectEnvOverrides returns all koanf keys present in the SCION_SERVER_*
-// env koanf. This includes Layer-0 and Layer-1 keys alike — the caller
-// uses the list to show which fields are env-pinned in the admin UI
-// (both file-mode and DB-mode).
-func DetectEnvOverrides(envKoanf *koanf.Koanf) []string {
-	return envKoanf.Keys()
+	keys := envKoanf.Keys()
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if !isLayer0Key(k) {
+			continue
+		}
+		out = append(out, k)
+	}
+	return out
 }
 
 // ExtractAllSections extracts all registered section documents from a fully
@@ -604,99 +569,4 @@ func KoanfPathFromSectionKey(sectionName, jsonKey string) string {
 		}
 	}
 	return ""
-}
-
-// DeprecatedEnvVar describes a SCION_SERVER_* environment variable that targets
-// a Layer-1 key and should be migrated to SCION_SEED_*.
-type DeprecatedEnvVar struct {
-	EnvVar         string // e.g. "SCION_SERVER_HUB_ADMINEMAILS"
-	KoanfKey       string // e.g. "server.hub.admin_emails"
-	SeedEquivalent string // e.g. "SCION_SEED_SERVER_HUB_ADMINEMAILS"
-}
-
-// DetectDeprecatedServerEnv inspects a koanf instance loaded from SCION_SERVER_*
-// env vars and returns entries for any that resolve to Layer-1 keys. These vars
-// should be migrated to SCION_SEED_*. The caller is responsible for logging
-// the returned entries (typically once at startup).
-//
-// envVarPrefix is the raw env prefix used (e.g. "SCION_SERVER_").
-func DetectDeprecatedServerEnv(serverEnvKoanf *koanf.Koanf) []DeprecatedEnvVar {
-	var deprecated []DeprecatedEnvVar
-	for _, key := range serverEnvKoanf.Keys() {
-		if !IsLayer1Key(key) || envPinnedLayer1Keys[key] {
-			continue
-		}
-		// koanfKeyToEnvSuffix strips the "server." prefix, so the suffix
-		// is e.g. "HUB_ADMINEMAILS" for key "server.hub.admin_emails".
-		envSuffix := koanfKeyToEnvSuffix(key)
-
-		// SEED prefix depends on whether the key lives under server.*:
-		// - server.hub.admin_emails → SCION_SEED_SERVER_HUB_ADMINEMAILS
-		//   (strips SCION_SEED_ → SERVER_HUB_ADMINEMAILS → server.hub.admin_emails)
-		// - telemetry.enabled → SCION_SEED_TELEMETRY_ENABLED
-		//   (strips SCION_SEED_ → TELEMETRY_ENABLED → telemetry.enabled)
-		var seedPrefix string
-		if strings.HasPrefix(key, "server.") {
-			seedPrefix = "SCION_SEED_SERVER_"
-		} else {
-			seedPrefix = "SCION_SEED_"
-		}
-		deprecated = append(deprecated, DeprecatedEnvVar{
-			EnvVar:         "SCION_SERVER_" + envSuffix,
-			KoanfKey:       key,
-			SeedEquivalent: seedPrefix + envSuffix,
-		})
-	}
-	return deprecated
-}
-
-// envPinnedLayer1Keys lists the Layer-1 keys for which a SCION_SERVER_*
-// variable is the supported way to pin the value on a node, not a
-// deprecated seed input. server.hub.public_url resolves env first, then the
-// database, then settings.yaml (ptone/scion#3905).
-// server.auth.authorized_domains resolves the same way (ptone/scion#6000):
-// a node that restricts sign-in through SCION_SERVER_* keeps that list
-// whatever is saved. This differs on purpose from the other access keys,
-// where a saved value wins over SCION_SERVER_*.
-var envPinnedLayer1Keys = map[string]bool{
-	"server.hub.public_url":          true,
-	"server.auth.authorized_domains": true,
-}
-
-// IsEnvPinnedLayer1Key reports whether a SCION_SERVER_* variable pins the
-// Layer-1 key on a node (envPinnedLayer1Keys), so the saved value does not
-// apply where the variable is set.
-func IsEnvPinnedLayer1Key(key string) bool {
-	return envPinnedLayer1Keys[key]
-}
-
-// koanfKeyToEnvSuffix converts a koanf key back to the env var suffix form:
-// the canonical name from the env mapping table (config.ServerEnvKey), else
-// the derived spelling, e.g. "server.hub.admin_emails" → "HUB_ADMINEMAILS".
-// The "server." prefix is stripped because it corresponds to the SCION_SERVER_
-// env prefix that was already removed during key mapping. Without stripping,
-// the output would produce double-SERVER var names (SCION_SERVER_SERVER_HUB_...).
-func koanfKeyToEnvSuffix(key string) string {
-	if name, ok := config.ServerEnvKey(key); ok {
-		return strings.TrimPrefix(name, "SCION_SERVER_")
-	}
-	key = strings.TrimPrefix(key, "server.")
-	parts := strings.Split(key, ".")
-	for i, part := range parts {
-		parts[i] = strings.ToUpper(strings.ReplaceAll(part, "_", ""))
-	}
-	return strings.Join(parts, "_")
-}
-
-// LogDeprecatedServerEnv logs a warning for each deprecated SCION_SERVER_* var
-// targeting a Layer-1 key. Call once at startup.
-func LogDeprecatedServerEnv(serverEnvKoanf *koanf.Koanf, logger *slog.Logger) {
-	deprecated := DetectDeprecatedServerEnv(serverEnvKoanf)
-	for _, d := range deprecated {
-		logger.Warn("SCION_SERVER_* is deprecated for operational settings; use SCION_SEED_*",
-			"env_var", d.EnvVar,
-			"koanf_key", d.KoanfKey,
-			"seed_equivalent", d.SeedEquivalent,
-		)
-	}
 }

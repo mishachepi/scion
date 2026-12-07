@@ -17,6 +17,7 @@
 package hub
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"log/slog"
@@ -31,6 +32,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/artifacts"
 	"github.com/GoogleCloudPlatform/scion/pkg/eventbus"
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
+	"github.com/GoogleCloudPlatform/scion/pkg/messaging"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/store/entadapter"
 	"github.com/stretchr/testify/assert"
@@ -256,87 +258,6 @@ func TestMessageBrokerProxy_InterruptPrefixPersistence(t *testing.T) {
 	}
 	if !result.Items[0].Urgent {
 		t.Error("expected persisted message Urgent=true")
-	}
-}
-
-func TestMessageBrokerProxy_ProjectBroadcast(t *testing.T) {
-	s := newBrokerTestStore(t)
-	projectID := setupBrokerTestProject(t, s)
-	setupBrokerTestAgent(t, s, projectID, "agent-a", "running")
-	setupBrokerTestAgent(t, s, projectID, "agent-b", "running")
-
-	events := NewChannelEventPublisher()
-	defer events.Close()
-
-	b := eventbus.NewInProcessEventBus(slog.Default())
-	defer func() { _ = b.Close() }()
-
-	dispatcher := &brokerMockDispatcher{}
-
-	proxy := NewMessageBrokerProxy(b, s, events, func() AgentDispatcher { return dispatcher }, slog.Default())
-	proxy.Start()
-	defer proxy.Stop()
-
-	proxy.subscribeProjectBroadcast(projectID)
-
-	msg := messages.NewInstruction("user:alice", "project:test-project", "hello everyone")
-	msg.Broadcasted = true
-	if err := proxy.PublishBroadcast(context.Background(), projectID, msg); err != nil {
-		t.Fatal(err)
-	}
-
-	time.Sleep(100 * time.Millisecond)
-
-	dispatched := dispatcher.getMessages()
-	if len(dispatched) != 2 {
-		t.Fatalf("expected 2 dispatched messages (fan-out), got %d", len(dispatched))
-	}
-
-	slugs := map[string]bool{}
-	for _, d := range dispatched {
-		slugs[d.agentSlug] = true
-	}
-	if !slugs["agent-a"] || !slugs["agent-b"] {
-		t.Errorf("expected both agent-a and agent-b to receive broadcast, got %v", slugs)
-	}
-}
-
-func TestMessageBrokerProxy_BroadcastSkipsSender(t *testing.T) {
-	s := newBrokerTestStore(t)
-	projectID := setupBrokerTestProject(t, s)
-	senderAgent := setupBrokerTestAgent(t, s, projectID, "sender-agent", "running")
-	setupBrokerTestAgent(t, s, projectID, tid("other-agent"), "running")
-
-	events := NewChannelEventPublisher()
-	defer events.Close()
-
-	b := eventbus.NewInProcessEventBus(slog.Default())
-	defer func() { _ = b.Close() }()
-
-	dispatcher := &brokerMockDispatcher{}
-
-	proxy := NewMessageBrokerProxy(b, s, events, func() AgentDispatcher { return dispatcher }, slog.Default())
-	proxy.Start()
-	defer proxy.Stop()
-
-	proxy.subscribeProjectBroadcast(projectID)
-
-	msg := messages.NewInstruction("agent:sender-agent", "project:test-project", "any updates?")
-	msg.Broadcasted = true
-	// R3: production now always sets SenderID from auth (B5 override at
-	// handleProjectBroadcast:1261-1270). The fan-out self-skip relies on
-	// SenderID, not the display-label Sender field.
-	msg.SenderID = senderAgent.ID
-	_ = proxy.PublishBroadcast(context.Background(), projectID, msg)
-
-	time.Sleep(100 * time.Millisecond)
-
-	dispatched := dispatcher.getMessages()
-	if len(dispatched) != 1 {
-		t.Fatalf("expected 1 message (sender excluded), got %d", len(dispatched))
-	}
-	if dispatched[0].agentSlug != tid("other-agent") {
-		t.Errorf("expected message delivered to 'other-agent', got %q", dispatched[0].agentSlug)
 	}
 }
 
@@ -1017,12 +938,12 @@ func TestDEF20_NativeTopicUsesTopicConversation(t *testing.T) {
 	defer proxy.Stop()
 	proxy.subscribeAgent(projectID, "test-agent")
 
-	// 5. Send a message with ThreadID = topicID. The proxy's deliverToAgent
-	// should resolve the topic's conversation_id via WithTopicLookup.
+	// 5. Send a message with ConversationID = convID. The proxy's deliverToAgent
+	// should carry the topic's conversation_id.
 	msg := messages.NewInstruction("user:alice", "agent:test-agent", "hello via topic")
 	msg.SenderID = tid("user-alice")
 	msg.RecipientID = agent.ID
-	msg.ThreadID = topicID
+	msg.ConversationID = convID
 	if err := proxy.PublishMessage(ctx, projectID, msg); err != nil {
 		t.Fatal(err)
 	}
@@ -1295,7 +1216,6 @@ func TestDeliverToUser_MentionExcludedFromDMActivity(t *testing.T) {
 	mention := messages.NewMention("user:alice", "user:bob", "you were mentioned", "agent:primary-dev")
 	mention.SenderID = senderID
 	mention.RecipientID = recipientID
-	mention.ThreadID = "space-thread-1" // non-dm ThreadID
 
 	proxy.deliverToUser(ctx, projectID, topic, mention)
 
@@ -1313,7 +1233,6 @@ func TestDeliverToUser_MentionExcludedFromDMActivity(t *testing.T) {
 	instruction := messages.NewInstruction("user:alice", "user:bob", "direct message")
 	instruction.SenderID = senderID
 	instruction.RecipientID = recipientID
-	instruction.ThreadID = "space-thread-2" // non-dm ThreadID
 
 	proxy.deliverToUser(ctx, projectID, topic, instruction)
 
@@ -1360,7 +1279,7 @@ func TestMessageBrokerProxy_SubscribesAgentResumedAfterStart(t *testing.T) {
 	}
 
 	agent.Phase = "running"
-	if err := s.UpdateAgent(context.Background(), agent); err != nil {
+	if err := s.UpdateAgentStatus(context.Background(), agent.ID, store.AgentStatusUpdate{Phase: "running"}); err != nil {
 		t.Fatal(err)
 	}
 	events.PublishAgentStatus(context.Background(), agent)
@@ -1389,8 +1308,7 @@ func TestMessageBrokerProxy_CreatedForDeletedAgentDoesNotSubscribe(t *testing.T)
 			require.NoError(t, s.DeleteAgent(context.Background(), a.ID))
 		}, false},
 		{"soft-deleted", func(t *testing.T, s store.Store, a *store.Agent) {
-			a.DeletedAt = time.Now()
-			require.NoError(t, s.UpdateAgent(context.Background(), a))
+			markAgentSoftDeletedAt(t, context.Background(), s, a.ID, time.Now())
 		}, false},
 		{"delete-claimed", func(t *testing.T, s store.Store, a *store.Agent) {
 			lease := time.Now().Add(time.Minute)
@@ -1428,4 +1346,537 @@ func TestMessageBrokerProxy_CreatedForDeletedAgentDoesNotSubscribe(t *testing.T)
 			assert.Equal(t, tc.subscribe, got)
 		})
 	}
+}
+
+type captureEventBus struct {
+	mu        sync.Mutex
+	published []*messages.StructuredMessage
+}
+
+func (c *captureEventBus) Publish(_ context.Context, _ string, msg *messages.StructuredMessage) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.published = append(c.published, msg)
+	return nil
+}
+
+func (c *captureEventBus) Subscribe(string, eventbus.EventHandler) (eventbus.Subscription, error) {
+	return &noopBrokerSub{}, nil
+}
+
+func (c *captureEventBus) Close() error { return nil }
+
+type noopBrokerSub struct{}
+
+func (*noopBrokerSub) Unsubscribe() error { return nil }
+
+func TestMessageBrokerProxy_EnrichConversationDualPopulatesLegacyFields(t *testing.T) {
+	s := newBrokerTestStore(t)
+	ctx := context.Background()
+	projectID := setupBrokerTestProject(t, s)
+
+	conv, err := s.UpsertConversationByExternalRef(ctx, &store.Conversation{
+		ProjectID:   &projectID,
+		Kind:        "group",
+		Surface:     "slack",
+		ExternalRef: "C0123ABC:1700000000.000100",
+		ParentRef:   "C0123ABC",
+		DisplayName: "#engineering",
+		DriftState:  "active",
+	})
+	require.NoError(t, err)
+
+	capBus := &captureEventBus{}
+	events := NewChannelEventPublisher()
+	defer events.Close()
+	proxy := NewMessageBrokerProxy(capBus, s, events, func() AgentDispatcher { return &brokerMockDispatcher{} }, slog.Default())
+
+	orig := &messages.StructuredMessage{
+		Version:        messages.Version,
+		Timestamp:      time.Now().UTC().Format(time.RFC3339),
+		Sender:         "agent:coder",
+		SenderID:       "agent-1",
+		Recipient:      "user:alice",
+		RecipientID:    "user-1",
+		Msg:            "build succeeded",
+		Type:           messages.TypeInstruction,
+		Channel:        "slack",
+		ConversationID: conv.ID,
+	}
+
+	require.NoError(t, proxy.PublishUserMessage(ctx, projectID, "user-1", orig))
+	require.NoError(t, proxy.PublishMessage(ctx, projectID, orig))
+
+	// Defense-in-depth: even if a caller passes a pre-populated/spoofed
+	// Conversation alongside ConversationID, enrichConversation must overwrite
+	// it from the authoritative conversations row.
+	spoofed := *orig
+	spoofed.Conversation = &messages.Conversation{
+		Surface:     "discord",
+		ExternalRef: "spoofed-ref",
+	}
+	require.NoError(t, proxy.PublishUserMessage(ctx, projectID, "user-1", &spoofed))
+
+	// Caller's struct must not be mutated.
+	assert.Nil(t, orig.Conversation)
+
+	capBus.mu.Lock()
+	defer capBus.mu.Unlock()
+	require.Len(t, capBus.published, 3)
+	for i, got := range capBus.published[:2] {
+		require.NotNil(t, got.Conversation, "publish %d must carry Conversation", i)
+		assert.Equal(t, "slack", got.Conversation.Surface)
+		assert.Equal(t, "C0123ABC:1700000000.000100", got.Conversation.ExternalRef)
+		assert.Equal(t, "C0123ABC", got.Conversation.ParentRef)
+		assert.Equal(t, "#engineering", got.Conversation.DisplayName)
+		assert.Equal(t, "group", got.Conversation.Kind)
+		// Hub-set Channel and ConversationID remain populated alongside Conversation.
+		assert.Equal(t, "slack", got.Channel)
+		assert.Equal(t, conv.ID, got.ConversationID)
+	}
+	gotSpoofed := capBus.published[2]
+	require.NotNil(t, gotSpoofed.Conversation)
+	assert.Equal(t, "slack", gotSpoofed.Conversation.Surface)
+	assert.Equal(t, "C0123ABC:1700000000.000100", gotSpoofed.Conversation.ExternalRef)
+	assert.Equal(t, "C0123ABC", gotSpoofed.Conversation.ParentRef)
+	assert.Equal(t, "#engineering", gotSpoofed.Conversation.DisplayName)
+	assert.Equal(t, "group", gotSpoofed.Conversation.Kind)
+}
+
+func TestTranslateConversationForBroker(t *testing.T) {
+	tests := []struct {
+		name string
+		conv *store.Conversation
+		want *messages.Conversation
+	}{
+		{
+			name: "nil conversation",
+			conv: nil,
+			want: nil,
+		},
+		{
+			name: "slack thread key translated to native channel:ts",
+			conv: &store.Conversation{
+				Kind:        "group",
+				Surface:     "slack",
+				ExternalRef: "thread:proj-1:C0123ABC:1700000000.000100",
+				ParentRef:   "C0123ABC",
+				DisplayName: "#engineering",
+			},
+			want: &messages.Conversation{
+				Surface:     "slack",
+				ExternalRef: "C0123ABC:1700000000.000100",
+				ParentRef:   "C0123ABC",
+				DisplayName: "#engineering",
+				Kind:        "group",
+			},
+		},
+		{
+			name: "discord thread key translated to native snowflake",
+			conv: &store.Conversation{
+				Kind:        "group",
+				Surface:     "discord",
+				ExternalRef: "thread:proj-1:777777777777777777",
+				ParentRef:   "200000000000000001",
+			},
+			want: &messages.Conversation{
+				Surface:     "discord",
+				ExternalRef: "777777777777777777",
+				ParentRef:   "200000000000000001",
+				Kind:        "group",
+			},
+		},
+		{
+			name: "telegram forum topic key translated to native chat:thread",
+			conv: &store.Conversation{
+				Kind:        "group",
+				Surface:     "telegram",
+				ExternalRef: "thread:proj-1:-100123456:42",
+				ParentRef:   "-100123456",
+			},
+			want: &messages.Conversation{
+				Surface:     "telegram",
+				ExternalRef: "-100123456:42",
+				ParentRef:   "-100123456",
+				Kind:        "group",
+			},
+		},
+		{
+			name: "teams thread key translated to native conversation id",
+			conv: &store.Conversation{
+				Kind:        "group",
+				Surface:     "teams",
+				ExternalRef: "thread:proj-1:19:chan-1@thread.tacv2;messageid=100",
+				ParentRef:   "19:chan-1@thread.tacv2",
+			},
+			want: &messages.Conversation{
+				Surface:     "teams",
+				ExternalRef: "19:chan-1@thread.tacv2;messageid=100",
+				ParentRef:   "19:chan-1@thread.tacv2",
+				Kind:        "group",
+			},
+		},
+		{
+			name: "gchat thread key translated to native thread resource",
+			conv: &store.Conversation{
+				Kind:        "group",
+				Surface:     "gchat",
+				ExternalRef: "thread:proj-1:spaces/AAQAx/threads/t1",
+				ParentRef:   "spaces/AAQAx",
+			},
+			want: &messages.Conversation{
+				Surface:     "gchat",
+				ExternalRef: "spaces/AAQAx/threads/t1",
+				ParentRef:   "spaces/AAQAx",
+				Kind:        "group",
+			},
+		},
+		{
+			name: "native surface emits native with empty refs",
+			conv: &store.Conversation{
+				Kind:        "group",
+				Surface:     "native",
+				ExternalRef: "thread:proj-1:topic-1",
+				DisplayName: "Design Discussion",
+			},
+			want: &messages.Conversation{
+				Surface:     "native",
+				DisplayName: "Design Discussion",
+				Kind:        "group",
+			},
+		},
+		{
+			name: "empty surface emits native with empty refs",
+			conv: &store.Conversation{
+				Kind:        "group",
+				Surface:     "",
+				ExternalRef: "thread:proj-1:topic-1",
+			},
+			want: &messages.Conversation{
+				Surface: "native",
+				Kind:    "group",
+			},
+		},
+		{
+			name: "direct DM on native surface emits native direct with empty refs",
+			conv: &store.Conversation{
+				Kind:        "direct",
+				Surface:     "native",
+				ExternalRef: "dm:agent:a1:user:u1",
+				DisplayName: "Direct Message",
+			},
+			want: &messages.Conversation{
+				Surface:     "native",
+				DisplayName: "Direct Message",
+				Kind:        "direct",
+			},
+		},
+		{
+			name: "direct kind emits native direct even on external surface",
+			conv: &store.Conversation{
+				Kind:        "direct",
+				Surface:     "slack",
+				ExternalRef: "D0123ABC",
+			},
+			want: &messages.Conversation{
+				Surface: "native",
+				Kind:    "direct",
+			},
+		},
+		{
+			name: "dm-prefixed ref emits native with empty refs even if kind is group",
+			conv: &store.Conversation{
+				Kind:        "group",
+				Surface:     "slack",
+				ExternalRef: "dm:agent:a1:user:u1",
+			},
+			want: &messages.Conversation{
+				Surface: "native",
+				Kind:    "group",
+			},
+		},
+		{
+			name: "empty external_ref emits native with empty refs",
+			conv: &store.Conversation{
+				Kind:        "group",
+				Surface:     "slack",
+				ExternalRef: "",
+			},
+			want: &messages.Conversation{
+				Surface: "native",
+				Kind:    "group",
+			},
+		},
+		{
+			name: "malformed thread ref without project emits native with empty refs",
+			conv: &store.Conversation{
+				Kind:        "group",
+				Surface:     "slack",
+				ExternalRef: "thread::C0123ABC",
+			},
+			want: &messages.Conversation{
+				Surface: "native",
+				Kind:    "group",
+			},
+		},
+		{
+			name: "malformed thread ref without native id emits native with empty refs",
+			conv: &store.Conversation{
+				Kind:        "group",
+				Surface:     "slack",
+				ExternalRef: "thread:proj-1:",
+			},
+			want: &messages.Conversation{
+				Surface: "native",
+				Kind:    "group",
+			},
+		},
+		{
+			name: "malformed thread ref wrapping dm key emits native with empty refs",
+			conv: &store.Conversation{
+				Kind:        "group",
+				Surface:     "slack",
+				ExternalRef: "thread:proj-1:dm:agent:a1:user:u1",
+			},
+			want: &messages.Conversation{
+				Surface: "native",
+				Kind:    "group",
+			},
+		},
+		{
+			name: "already surface-native ref on external surface passed through",
+			conv: &store.Conversation{
+				Kind:        "group",
+				Surface:     "slack",
+				ExternalRef: "C0123ABC:1700000000.000100",
+				ParentRef:   "C0123ABC",
+			},
+			want: &messages.Conversation{
+				Surface:     "slack",
+				ExternalRef: "C0123ABC:1700000000.000100",
+				ParentRef:   "C0123ABC",
+				Kind:        "group",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := translateConversationForBroker(tt.conv)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestMessageBrokerProxy_EnrichConversation_RealOutboundAndDMRows(t *testing.T) {
+	s := newBrokerTestStore(t)
+	ctx := context.Background()
+	projectID := setupBrokerTestProject(t, s)
+	agent := setupBrokerTestAgent(t, s, projectID, "coder", "running")
+	userID := api.NewUUID()
+
+	capBus := &captureEventBus{}
+	events := NewChannelEventPublisher()
+	defer events.Close()
+	proxy := NewMessageBrokerProxy(capBus, s, events, func() AgentDispatcher { return &brokerMockDispatcher{} }, slog.Default())
+
+	// 1. Real outbound thread rows for all 5 external channels, created via the
+	// same DeriveConversationKey + outboundThreadSurface + ResolveOrCreateConversationByKey
+	// path as `scion message --channel <ch> --thread-id <native id>`.
+	threadCases := []struct {
+		channel  string
+		surface  string
+		threadID string
+	}{
+		{"slack", "slack", "C0123ABC:1700000000.000100"},
+		{"discord", "discord", "777777777777777777"},
+		{"telegram", "telegram", "-100123456:42"},
+		{"teams", "teams", "19:chan-1@thread.tacv2;messageid=100"},
+		{"gchat", "gchat", "spaces/AAQAx/threads/thread-1"},
+	}
+
+	for _, tc := range threadCases {
+		extRef, kind, projID, err := messaging.DeriveConversationKey(messaging.KeyInputs{
+			ThreadID:  tc.threadID,
+			ProjectID: projectID,
+		})
+		require.NoError(t, err)
+		require.Equal(t, "group", kind)
+
+		convRes, err := messaging.ResolveOrCreateConversationByKey(
+			ctx, s, slog.Default(), extRef, kind, projID, messaging.WithSurface(tc.surface))
+		require.NoError(t, err)
+
+		msg := &messages.StructuredMessage{
+			Version:        messages.Version,
+			Timestamp:      time.Now().UTC().Format(time.RFC3339),
+			Sender:         "agent:coder",
+			SenderID:       agent.ID,
+			Recipient:      "user:alice",
+			RecipientID:    userID,
+			Msg:            "reply on " + tc.channel,
+			Type:           messages.TypeInstruction,
+			Channel:        tc.channel,
+			ConversationID: convRes.ConversationID,
+		}
+		require.NoError(t, proxy.PublishUserMessage(ctx, projectID, userID, msg))
+	}
+
+	// 2. Real DM row created via DeriveConversationKey (empty ThreadID -> direct dm:).
+	dmRef, dmKind, dmProjID, err := messaging.DeriveConversationKey(messaging.KeyInputs{
+		SenderKind:    "agent",
+		SenderID:      agent.ID,
+		RecipientKind: "user",
+		RecipientID:   userID,
+	})
+	require.NoError(t, err)
+	require.Equal(t, "direct", dmKind)
+	dmConvRes, err := messaging.ResolveOrCreateConversationByKey(ctx, s, slog.Default(), dmRef, dmKind, dmProjID)
+	require.NoError(t, err)
+
+	dmMsg := &messages.StructuredMessage{
+		Version:        messages.Version,
+		Timestamp:      time.Now().UTC().Format(time.RFC3339),
+		Sender:         "agent:coder",
+		SenderID:       agent.ID,
+		Recipient:      "user:alice",
+		RecipientID:    userID,
+		Msg:            "dm reply with affinity",
+		Type:           messages.TypeInstruction,
+		Channel:        "discord",
+		ConversationID: dmConvRes.ConversationID,
+		// Even a pre-existing Conversation must be cleared to nil for DM rows.
+		Conversation: &messages.Conversation{Surface: "discord", ExternalRef: "spoofed"},
+	}
+	require.NoError(t, proxy.PublishUserMessage(ctx, projectID, userID, dmMsg))
+
+	// 3. Real native thread row (surface="native", kind="group").
+	nativeConv, err := s.UpsertConversationByExternalRef(ctx, &store.Conversation{
+		ProjectID:   &projectID,
+		Kind:        "group",
+		Surface:     "native",
+		ExternalRef: "thread:" + projectID + ":native-topic-1",
+		DisplayName: "Architecture",
+		DriftState:  "active",
+	})
+	require.NoError(t, err)
+	nativeMsg := &messages.StructuredMessage{
+		Version:        messages.Version,
+		Timestamp:      time.Now().UTC().Format(time.RFC3339),
+		Sender:         "agent:coder",
+		SenderID:       agent.ID,
+		Recipient:      "user:alice",
+		RecipientID:    userID,
+		Msg:            "native thread reply",
+		Type:           messages.TypeInstruction,
+		Channel:        "web",
+		ConversationID: nativeConv.ID,
+	}
+	require.NoError(t, proxy.PublishUserMessage(ctx, projectID, userID, nativeMsg))
+
+	// 4. Empty ConversationID with a pre-set Conversation must clear it (item 6).
+	emptyIDMsg := &messages.StructuredMessage{
+		Version:      messages.Version,
+		Timestamp:    time.Now().UTC().Format(time.RFC3339),
+		Sender:       "agent:coder",
+		Recipient:    "user:alice",
+		Msg:          "no conversation id",
+		Type:         messages.TypeInstruction,
+		Conversation: &messages.Conversation{Surface: "slack", ExternalRef: "C_STALE:1.0", Kind: "group"},
+	}
+	require.NoError(t, proxy.PublishUserMessage(ctx, projectID, userID, emptyIDMsg))
+	// Caller's struct must not be mutated.
+	require.NotNil(t, emptyIDMsg.Conversation)
+
+	// 5. Missing/unknown ConversationID with a pre-set Conversation must clear it (item 6).
+	missingIDMsg := &messages.StructuredMessage{
+		Version:        messages.Version,
+		Timestamp:      time.Now().UTC().Format(time.RFC3339),
+		Sender:         "agent:coder",
+		Recipient:      "user:alice",
+		Msg:            "unknown conversation id",
+		Type:           messages.TypeInstruction,
+		ConversationID: "conv-does-not-exist",
+		Conversation:   &messages.Conversation{Surface: "discord", ExternalRef: "12345", Kind: "group"},
+	}
+	require.NoError(t, proxy.PublishUserMessage(ctx, projectID, userID, missingIDMsg))
+	require.NotNil(t, missingIDMsg.Conversation)
+
+	capBus.mu.Lock()
+	defer capBus.mu.Unlock()
+	require.Len(t, capBus.published, len(threadCases)+4)
+
+	for i, tc := range threadCases {
+		got := capBus.published[i]
+		require.NotNil(t, got.Conversation, "channel %s must emit translated Conversation", tc.channel)
+		assert.Equal(t, tc.surface, got.Conversation.Surface)
+		assert.Equal(t, tc.threadID, got.Conversation.ExternalRef, "channel %s must strip thread:<proj>: prefix", tc.channel)
+		assert.Equal(t, "group", got.Conversation.Kind)
+		assert.Equal(t, tc.channel, got.Channel)
+		assert.NotEmpty(t, got.ConversationID)
+	}
+
+	gotDM := capBus.published[len(threadCases)]
+	require.NotNil(t, gotDM.Conversation, "DM conversation must emit native Conversation with kind=direct")
+	assert.Equal(t, "native", gotDM.Conversation.Surface)
+	assert.Equal(t, "direct", gotDM.Conversation.Kind)
+	assert.Empty(t, gotDM.Conversation.ExternalRef, "DM conversation must never emit hub key as ExternalRef")
+	assert.Empty(t, gotDM.Conversation.ParentRef)
+	assert.Equal(t, dmConvRes.ConversationID, gotDM.ConversationID)
+	assert.Equal(t, "discord", gotDM.Channel)
+
+	gotNative := capBus.published[len(threadCases)+1]
+	require.NotNil(t, gotNative.Conversation)
+	assert.Equal(t, "native", gotNative.Conversation.Surface)
+	assert.Equal(t, "group", gotNative.Conversation.Kind)
+	assert.Equal(t, "Architecture", gotNative.Conversation.DisplayName)
+	assert.Empty(t, gotNative.Conversation.ExternalRef)
+	assert.Empty(t, gotNative.Conversation.ParentRef)
+
+	gotEmptyID := capBus.published[len(threadCases)+2]
+	assert.Nil(t, gotEmptyID.Conversation, "empty ConversationID must clear pre-set Conversation")
+
+	gotMissingID := capBus.published[len(threadCases)+3]
+	assert.Nil(t, gotMissingID.Conversation, "failed lookup must clear pre-set Conversation")
+}
+
+// TestDeliverToAgent_DoesNotMutateSharedMessageConversationID guards
+// deliverToAgent's entry-copy invariant: deliverToAgent copies msg on entry so
+// setting ConversationID on the private copy for the delivery log never
+// mutates the caller's or event bus's shared *messages.StructuredMessage
+// (ptone/scion#5509).
+func TestDeliverToAgent_DoesNotMutateSharedMessageConversationID(t *testing.T) {
+	s := newBrokerTestStore(t)
+	projectID := setupBrokerTestProject(t, s)
+	setupBrokerTestAgent(t, s, projectID, "test-agent", "running")
+
+	events := NewChannelEventPublisher()
+	defer events.Close()
+
+	b := eventbus.NewInProcessEventBus(slog.Default())
+	defer func() { _ = b.Close() }()
+
+	dispatcher := &brokerMockDispatcher{}
+	var logBuf bytes.Buffer
+	msgLogger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	proxy := NewMessageBrokerProxy(b, s, events, func() AgentDispatcher { return dispatcher }, slog.Default())
+	proxy.messageLog = msgLogger
+
+	msg := messages.NewInstruction("user:alice", "agent:test-agent", "hello agent")
+	msg.SenderID = tid("user-alice")
+	require.Empty(t, msg.ConversationID, "precondition: shared message starts without ConversationID")
+
+	proxy.deliverToAgent(context.Background(), projectID, "test-agent", msg)
+
+	assert.Empty(t, msg.ConversationID, "deliverToAgent must not mutate ConversationID on the shared message")
+
+	var deliveredLine string
+	for _, line := range strings.Split(logBuf.String(), "\n") {
+		if strings.Contains(line, "broker message delivered") {
+			deliveredLine = line
+		}
+	}
+	require.NotEmpty(t, deliveredLine, "expected 'broker message delivered' log line, got:\n%s", logBuf.String())
+	assert.Contains(t, deliveredLine, "conversation_id=", "delivery log line must still record the resolved conversation_id")
 }

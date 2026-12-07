@@ -56,7 +56,8 @@ var errFederatedVisitorIssuerNotAccepted = errors.New("hub does not accept visit
 // federated account linked to the token's (issuer, subject) when all of
 // these hold:
 //   - the federation.project_visitors experiment is enabled now;
-//   - the verified identity is a *FederatedUserIdentity;
+//   - the verified identity is a *FederatedUserIdentity, a
+//     *FederatedServiceIdentity, or a *FederatedAgentIdentity;
 //   - the pair is linked (store.Store.GetFederatedUserBySubject) to a
 //     federated account whose status is active, or it is not linked and
 //     first contact (linkPendingVisitor) links it to a pending account or
@@ -79,13 +80,31 @@ var errFederatedVisitorIssuerNotAccepted = errors.New("hub does not accept visit
 // a rule added after the account's first contact binds it on its next
 // request.
 func (s *Server) resolveFederatedVisitor(ctx context.Context, identity FederatedIdentity) (*VisitorIdentity, error) {
-	fu, ok := identity.(*FederatedUserIdentity)
-	if !ok || fu == nil || s.store == nil {
+	if s.store == nil || !s.experimentEnabled(experiments.FederationProjectVisitors) {
 		return nil, nil
 	}
-	if !s.experimentEnabled(experiments.FederationProjectVisitors) {
+	switch id := identity.(type) {
+	case *FederatedUserIdentity:
+		if id == nil {
+			return nil, nil
+		}
+		return s.resolvePersonVisitor(ctx, id)
+	case *FederatedServiceIdentity:
+		if id == nil {
+			return nil, nil
+		}
+		return s.resolveWorkloadVisitor(ctx, id.IssuerURL(), id.Subject(), workloadClassService)
+	case *FederatedAgentIdentity:
+		if id == nil {
+			return nil, nil
+		}
+		return s.resolveWorkloadVisitor(ctx, id.IssuerURL(), id.RemoteAgentID(), workloadClassAgent)
+	default:
 		return nil, nil
 	}
+}
+
+func (s *Server) resolvePersonVisitor(ctx context.Context, fu *FederatedUserIdentity) (*VisitorIdentity, error) {
 	linkedNow := false
 	u, err := s.store.GetFederatedUserBySubject(ctx, fu.IssuerURL(), fu.Subject())
 	if errors.Is(err, store.ErrNotFound) {
@@ -98,15 +117,22 @@ func (s *Server) resolveFederatedVisitor(ctx context.Context, identity Federated
 	if u == nil || !u.IsFederated() {
 		return nil, nil
 	}
-	switch u.Status {
-	case store.UserStatusActive:
+	// Guard G-U: a workload account is never resolved via a user-type token
+	// (e.g. if an issuer's type was changed to "user" after registration),
+	// and never reaches applyVisitorRules.
+	if u.IsFederatedWorkload() {
+		slog.Warn("workload account presented by a user-type token", "issuer", fu.IssuerURL(), "user_id", u.ID)
+		return nil, errFederatedVisitorRefused
+	}
+	switch {
+	case userAccountActive(u):
 		if _, ok := s.visitorGrantIssuer(store.NormalizeFederatedIssuer(fu.IssuerURL())); !ok {
 			return nil, errFederatedVisitorIssuerNotAccepted
 		}
 		if !linkedNow {
 			s.applyVisitorRules(ctx, fu, u)
 		}
-	case store.UserStatusSuspended:
+	case u.Status == store.UserStatusSuspended:
 		return nil, errFederatedVisitorRefused
 	default:
 		return nil, nil
@@ -116,6 +142,36 @@ func (s *Server) resolveFederatedVisitor(ctx context.Context, identity Federated
 		email = *u.FederatedEmail
 	}
 	return NewVisitorIdentity(u.ID, fu.IssuerURL(), fu.Subject(), email, fu.DisplayName()), nil
+}
+
+// resolveWorkloadVisitor resolves a verified federated workload identity to
+// its registered VisitorIdentity. It is strictly read-only: it never creates,
+// links, activates, or binds any account or role.
+func (s *Server) resolveWorkloadVisitor(ctx context.Context, issuer, subject string, class workloadClass) (*VisitorIdentity, error) {
+	u, err := s.store.GetFederatedUserBySubject(ctx, issuer, subject)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if u == nil || !u.IsFederatedWorkload() {
+		return nil, nil
+	}
+	switch {
+	case userAccountActive(u):
+		// Re-check that the issuer is currently trusted for this workload class
+		// (defense in depth alongside the authenticator, matching the person
+		// path's visitorGrantIssuer re-check and IssuerAccepted).
+		if _, c, ok := s.federatedWorkloadIssuer(store.NormalizeFederatedIssuer(issuer)); !ok || c != class {
+			return nil, errFederatedVisitorIssuerNotAccepted
+		}
+	case u.Status == store.UserStatusSuspended:
+		return nil, errFederatedVisitorRefused
+	default:
+		return nil, nil
+	}
+	return NewWorkloadVisitorIdentity(u.ID, issuer, subject, u.DisplayName, class), nil
 }
 
 // federationHubUserTokensEnabled is the auth middleware's per-request gate
@@ -198,6 +254,8 @@ func (s *Server) linkPendingVisitor(ctx context.Context, fu *FederatedUserIdenti
 		pending = nil
 	case err != nil:
 		return nil, err
+	case pending.IsFederatedWorkload():
+		return nil, nil
 	case pending.Status != store.UserStatusPending:
 		return nil, nil
 	}
@@ -297,6 +355,9 @@ func (s *Server) linkPendingVisitor(ctx context.Context, fu *FederatedUserIdenti
 // bindings it has, and the next request tries again (a concurrent request
 // that created the same binding first is the usual cause).
 func (s *Server) applyVisitorRules(ctx context.Context, fu *FederatedUserIdentity, u *store.User) {
+	if u == nil || u.IsFederatedWorkload() {
+		return
+	}
 	issuer, email, ok := s.visitorTokenEmail(fu)
 	if !ok || u.HomeIssuer == nil || *u.HomeIssuer != issuer {
 		return
@@ -408,6 +469,9 @@ func missingVisitorRules(ctx context.Context, st store.Store, userID string, rul
 // transaction keeps the grant. A binding the account already has,
 // whatever its source, is otherwise left as it is.
 func bindVisitorRules(ctx context.Context, tx store.Store, u *store.User, subject string, rules []*store.ProjectVisitorRule) (int, error) {
+	if u == nil || u.IsFederatedWorkload() {
+		return 0, nil
+	}
 	now := time.Now()
 	missing, err := missingVisitorRules(ctx, tx, u.ID, rules, now)
 	if err != nil {

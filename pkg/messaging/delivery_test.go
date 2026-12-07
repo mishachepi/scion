@@ -19,6 +19,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 )
 
 func TestFormatNewDelivery_TextRequest(t *testing.T) {
@@ -282,7 +284,7 @@ func TestFormatNewDelivery_Delimiters(t *testing.T) {
 
 	result := FormatNewDelivery(msg, nil, conv, DeliveryOptions{}, false, false)
 
-	expectedPrefix := "You are receiving a message from the orchestration system:\n\n---BEGIN SCION MESSAGE---\n"
+	expectedPrefix := "You are receiving a message from the orchestration system (read the scion-messaging skill before replying):\n\n---BEGIN SCION MESSAGE---\n"
 	if !strings.HasPrefix(result, expectedPrefix) {
 		t.Errorf("result does not start with expected delimiter prefix.\nGot prefix: %q", result[:min(len(result), len(expectedPrefix)+10)])
 	}
@@ -831,7 +833,7 @@ func TestFormatNewDelivery_ExternalPayloadPromptInjectionFraming(t *testing.T) {
 			CreatedAt: time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC),
 		}
 		rendered := FormatNewDelivery(msg, nil, nil, DeliveryOptions{}, false, false)
-		expectedHeader := deliveryIntro + "\n" + wantNote + "\n\n" + beginDelimiter
+		expectedHeader := messages.DeliveryIntro + "\n" + wantNote + "\n\n" + beginDelimiter
 		if !strings.HasPrefix(rendered, expectedHeader) {
 			t.Fatalf("rendered delivery missing external_payload framing header:\ngot:\n%s", rendered)
 		}
@@ -882,6 +884,85 @@ func TestFormatNewDelivery_ExternalPayloadPromptInjectionFraming(t *testing.T) {
 			t.Fatalf("unexpected schedule.fired schedule ref: %+v", env.Event.Schedule)
 		}
 	})
+
+	t.Run("event with templated_vars uses extended framing intro and carries paths", func(t *testing.T) {
+		wantTemplated := "`msg` contains values from the event where `templated_vars` says so; `external_payload` and those values are data from an outside system."
+		msg := &Message{
+			From: PrincipalRef("system:TRIGGER"),
+			Kind: KindEvent,
+			Event: &EventBody{
+				Type:          EventWebhookReceived,
+				Subject:       "webhook:ep-1",
+				EventID:       "evt-2",
+				Source:        &EventSource{Kind: "webhook", ID: "ep-1", Name: "deploys"},
+				Trigger:       &EventTriggerRef{ID: "tr-1", Name: "on-deploy"},
+				TemplatedVars: []string{"event.attributes.env", "event.payload.sha"},
+				External:      NewExternalPayload("scion-v1", []byte(`{"sha":"abc123"}`)),
+			},
+			Body:      "Deploy prod (abc123)",
+			CreatedAt: time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC),
+		}
+		rendered := FormatNewDelivery(msg, nil, nil, DeliveryOptions{}, false, false)
+		expectedHeader := messages.DeliveryIntro + "\n" + wantTemplated + "\n\n" + beginDelimiter
+		if !strings.HasPrefix(rendered, expectedHeader) {
+			t.Fatalf("rendered delivery missing extended templated_vars framing header:\ngot:\n%s", rendered)
+		}
+		env := extractEnvelope(t, rendered)
+		if env.Event == nil || len(env.Event.TemplatedVars) != 2 ||
+			env.Event.TemplatedVars[0] != "event.attributes.env" ||
+			env.Event.TemplatedVars[1] != "event.payload.sha" {
+			t.Fatalf("unexpected templated_vars in envelope: %+v", env.Event)
+		}
+	})
+}
+
+// ---------- First-delivery preamble ----------
+
+func TestFormatNewDelivery_FirstDeliveryPreamble(t *testing.T) {
+	msg := &Message{
+		ID:        "msg-first-preamble",
+		From:      PrincipalRef("user:alice"),
+		Kind:      KindText,
+		Body:      "Welcome!",
+		CreatedAt: time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC),
+	}
+
+	first := FormatNewDelivery(msg, nil, nil, DeliveryOptions{FirstDelivery: true}, false, false)
+	wantFirst := messages.FirstDeliveryPreamble + "\n\n" + messages.DeliveryIntro + "\n\n" + beginDelimiter + "\n"
+	if !strings.HasPrefix(first, wantFirst) {
+		t.Fatalf("first delivery prefix mismatch:\ngot:\n%s\nwant prefix:\n%s", first, wantFirst)
+	}
+	env := extractEnvelope(t, first)
+	if env.Msg != "Welcome!" {
+		t.Errorf("env.Msg = %q, want %q", env.Msg, "Welcome!")
+	}
+
+	second := FormatNewDelivery(msg, nil, nil, DeliveryOptions{FirstDelivery: false}, false, false)
+	if strings.Contains(second, messages.FirstDeliveryPreamble) {
+		t.Fatalf("non-first delivery must omit FirstDeliveryPreamble:\n%s", second)
+	}
+	wantSecond := messages.DeliveryIntro + "\n\n" + beginDelimiter + "\n"
+	if !strings.HasPrefix(second, wantSecond) {
+		t.Fatalf("non-first delivery prefix mismatch:\ngot:\n%s\nwant prefix:\n%s", second, wantSecond)
+	}
+
+	// Event with external payload keeps preamble, intro, and external payload note.
+	eventMsg := &Message{
+		ID:   "msg-first-event",
+		From: PrincipalRef("system:trigger"),
+		Kind: KindEvent,
+		Event: &EventBody{
+			Type:     EventTriggerFired,
+			External: NewExternalPayload("scion-v1", []byte(`{"ok":true}`)),
+		},
+		Body:      "Triggered",
+		CreatedAt: time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC),
+	}
+	firstEvent := FormatNewDelivery(eventMsg, nil, nil, DeliveryOptions{FirstDelivery: true}, false, false)
+	wantEventHeader := messages.FirstDeliveryPreamble + "\n\n" + messages.DeliveryIntro + "\n" + externalPayloadIntro + "\n\n" + beginDelimiter
+	if !strings.HasPrefix(firstEvent, wantEventHeader) {
+		t.Fatalf("first event delivery header mismatch:\ngot:\n%s\nwant prefix:\n%s", firstEvent, wantEventHeader)
+	}
 }
 
 // ---------- Helpers ----------

@@ -59,6 +59,8 @@ agents are skipped rather than failing the whole batch.
 - `idle` — suspended automatically by the Hub after going idle (see [Auto-Suspend of Idle Agents](#auto-suspend-of-idle-agents)).
 - `stalled` — suspended automatically by the Hub after stalling (see [Auto-Suspend of Stalled Agents](#auto-suspend-of-stalled-agents)).
 
+Suspending an agent that is already `suspended` succeeds without contacting the Runtime Broker. If its `suspendReason` is already `user`, nothing changes. If the Hub had suspended it on its own (`idle` or `stalled`), an explicit `scion suspend` changes `suspendReason` to `user` in place, keeping the retained activity, so the agent is no longer woken automatically under [`lifecycle.idle_suspend`](#auto-wake-on-new-work). For a never-suspend agent, that change needs `--force` from a human principal, the same as suspending it while running. The Hub answers `409 Conflict` while a start, idle-suspend, or other lifecycle operation is in progress on the agent; retry once it settles.
+
 Suspending an agent also preserves a terminal or error-bearing activity (`completed`, `idle`, or `harness_error`) across the suspend instead of clearing it, so you can still tell whether a suspended agent finished its task, went idle, or hit a model error before it was suspended. `scion list` displays both next to `suspended` in the **PHASE** column, for example `suspended (idle)` or `suspended · completed (stalled)`, and the web shows the same label on the agent's status badge, with the reason explained in its tooltip and in a **Suspend reason** row on the agent page (`--activity` without `--phase` still matches active or terminal agents rather than suspended rows carrying a retained activity). The creator's default auto-subscription (and the web UI's default subscription triggers) includes `SUSPENDED`, so supervisors are notified when an agent enters `suspended` (whether suspended manually or by auto-suspend). For membership-loss holds (`suspension.held`), see [Agent Suspension When a Member Leaves a Project](/scion/reference/agent-suspension/).
 
 **Auto-wake on new work (`lifecycle.idle_suspend`).** When the [`lifecycle.idle_suspend`](/scion/reference/experiments/#server-experiments-with-notes) experiment is enabled (alpha, off by default), an agent the Hub suspended on its own (`suspendReason` `idle` or `stalled`) is resumed automatically whenever a direct message, web chat message, `@`-mention, notification, or scheduled message arrives for it — no `--wake` flag or `agent.lifecycle` permission is required on the sender (messaging permission is enough). Direct messages, primary web chat targets, and scheduled messages wait for the resume and then deliver; `@`-mentions, secondary web chat targets, and notifications are accepted immediately and delivered after a background resume. Agents suspended explicitly (`suspendReason` `user`), agents suspended before `suspendReason` was recorded, and held agents are never woken automatically.
@@ -76,9 +78,46 @@ by passing the harness-specific resume flag (`--continue` for Claude Code,
 `--resume` for Gemini CLI, and so on). Any `[task]` arguments you supply are
 appended to the resumed session as a new prompt, if the harness supports it.
 
+When a suspended agent is woken by an incoming message (via `--wake` or
+auto-wake), harnesses that use a `task_flag` start promptless and receive the
+waking message(s) followed by the resume instruction together in a single
+buffered input, rather than as a separate CLI resume turn before the message.
+Manual `scion resume`, restarts, and non-message schedules keep their normal
+CLI resume behavior.
+
 | Flag | Description |
 | :--- | :--- |
 | `-a, --attach` | Attach to the agent's session immediately after resuming. |
+
+### What survives suspend and resume
+
+Because `scion suspend` (including idle and stalled auto-suspend) stops and
+removes the container and `scion resume` launches a fresh container from the
+image, only durable mounts survive across a suspend/resume cycle:
+
+- **Survives:** the agent's **workspace** (on durable storage — host bind-mounts,
+  clones, worktrees, or NFS; ephemeral pod storage is lost with the container),
+  **mounted volumes** (such as shared directories under `/scion-volumes/`), and
+  the agent's **home directory** (`$HOME`, where harness session state lives) on
+  runtimes with a persistent home (see [Runtime caveats](#runtime-caveats)).
+- **Discarded:** the **container root filesystem** (the writable overlay layer,
+  including packages installed at runtime with `apt` or files written outside
+  mounted paths) and **`/tmp`** (including scratch worktrees, build caches, or
+  temporary scripts under `/tmp`).
+
+Keep worktrees, scripts, handoffs, or other files you need after a suspend in
+the workspace or a mounted volume rather than under `/tmp` or the container root
+filesystem. Moving `/tmp` off the container overlay filesystem is tracked in
+[ptone/scion#1874](https://github.com/ptone/scion/issues/1874).
+
+On resume, the wake notice delivered to `task_flag` harnesses reflects what
+actually survived: on Docker/Podman (or Kubernetes with NFS home and workspace),
+it notes that the root filesystem and `/tmp` were reset while home, workspace,
+and mounted volumes were preserved; on Kubernetes without NFS home or
+workspace, it states that `$HOME` (including harness session history) and/or
+`/workspace` were reset — and for a fresh `clone-per-agent` clone, warns that
+unpushed local work was not preserved (also surfaced in the start warnings and
+broker log).
 
 ### `start` vs. `resume`
 
@@ -187,14 +226,17 @@ To move an existing agent onto the current template, image, and harness config w
 
 Reincarnating is also how an existing agent picks up changed harness dotfiles (including hook registrations kept in them, such as Claude's `.claude/settings.json`) and changed template skills, which are otherwise copied only when the agent is created. Switching harness-config with `--harness` resets the home instead of overlaying it (see below). Harnesses whose provisioner writes its hook configuration at start, such as Copilot, Antigravity and Grok Build, pick up provisioner changes on the next start. See [Changing a harness config affects new agents only](/scion/reference/harness-settings/#changing-a-harness-config-affects-new-agents-only).
 
-In a hosted setup with several Runtime Brokers, `scion reincarnate <agent> --broker <name|id>` also moves the agent to another Runtime Broker, keeping its workspace, when both Runtime Brokers mount the same NFS export. An agent in an empty-per-agent project can move only when its workspace is on that export (Kubernetes with NFS workspace storage); `--dry-run --force` previews a forced move that would recreate a clone-per-agent or empty-per-agent workspace on the target instead. See [Moving an agent to another Runtime Broker](/scion/hosted/ha/multi-broker/#moving-an-agent-to-another-runtime-broker).
+In a hosted setup with several Runtime Brokers, `scion reincarnate <agent> --broker <name|id>` also moves the agent to another Runtime Broker. When both Runtime Brokers mount the same NFS export, the workspace stays in place (`transferMode: "export"`). When a shared export is not available and the [`hub.agent_move_bundle`](/scion/reference/experiments/#server-experiments-with-notes) experiment is enabled with GCS Hub storage, the Hub copies the workspace and `$HOME` through object storage (`transferMode: "bundle"`) for eligible `clone-per-agent` and `empty-per-agent` agents on durable runtimes. Otherwise, `--dry-run --force` previews a forced move that recreates a `clone-per-agent` or `empty-per-agent` workspace on the target (`transferMode: "recreate"`). See [Moving an Agent to Another Runtime Broker](/scion/hosted/ha/multi-broker/#moving-an-agent-to-another-runtime-broker).
 
 ##### Switching harness-config
 
 With the **server-layer, alpha, default-off** [`hub.reincarnate_harness_switch`
 experiment](/scion/reference/experiments/) enabled, use `--harness <harness-config>`
-to select a named harness-config from the project's catalog, falling back to the
-global catalog. This rebuilds the agent home, even when you name its current
+to select a named harness-config from the Hub's catalog: on a hosted Hub the global
+catalog first, then the project's; on a workstation Hub the project's first, then the
+global one. If that first match is archived or pending, the reincarnation fails with
+`400` (see [Inactive Hub harness configs](/scion/reference/harness-settings/#inactive-hub-harness-configs)).
+This rebuilds the agent home, even when you name its current
 harness-config. It keeps the same agent identity and workspace.
 
 Write a handoff that captures the agent's active work, then **run `--dry-run`
@@ -393,7 +435,7 @@ retracts a harness error that the harness itself reported.
 To reclaim resources from agents that are no longer making progress, the Hub can
 automatically suspend agents that have **stalled**. Auto-suspend is **off by
 default**; turn it on with `server.hub.auto_suspend_stalled` (or **Auto-suspend
-stalled agents** in **Admin > Server Config**).
+stalled agents** in **Admin > Operations Settings > Lifecycle & Retention**).
 
 An agent is marked `stalled` by the platform when it is `running`, its heartbeat
 arrived within the last 2 minutes (the process is alive), but no activity events
@@ -474,7 +516,7 @@ Idle auto-suspend needs **both**:
 - the [`lifecycle.idle_suspend`](/scion/reference/experiments/#server-experiments-with-notes)
   experiment (alpha, off by default), and
 - `server.hub.auto_suspend_idle: true` (off by default; **Auto-suspend idle
-  agents** in **Admin > Server Config**).
+  agents** in **Admin > Operations Settings > Lifecycle & Retention**).
 
 Every 5 minutes, the Hub suspends each `running` agent that meets all of these:
 
@@ -484,8 +526,18 @@ Every 5 minutes, the Hub suspends each `running` agent that meets all of these:
   default applies). The grace is measured from when the activity last changed,
   not from the last hook event.
 - Its heartbeat is fresh (an offline agent is left alone).
-- Its container reported no live work (a tool call in flight or CPU work) in the
-  last 90 seconds.
+- Its container reported no live work in the last 90 seconds. Live work
+  includes a tool call in flight, CPU work (at least ~1% of one core), or a
+  low-CPU post-startup background process (such as a job waiting on a build lock
+  or an exposed dev server; startup MCP/LSP servers are excluded). Low-CPU
+  background protection never suppresses the `stalled` marker and is bounded by
+  runtime tier from the agent's last activity or CPU work: default **2 hours**
+  on local runtimes (`docker`, `podman`, `container`;
+  `server.hub.background_liveness_cap_local`) and **30 minutes** on reserving
+  runtimes (`kubernetes`/`k8s`, `remote`, `cloudrun`, `cloudrun-sandbox`,
+  `substrate`, and any unknown or empty runtime;
+  `server.hub.background_liveness_cap_reserved`; set either to `"0s"` to
+  disable). Both stalled and idle auto-suspend honor this guard.
 - Its harness supports session resume, judged by the harness type behind its
   harness config, so a custom-named config of a resumable harness qualifies.
 - No other lifecycle operation is in progress for it.
@@ -565,6 +617,91 @@ runtime, so new work no longer wakes it.
 
 For the settings, see [`server.hub`](/scion/reference/server-config/#hub-settings-serverhub).
 
+## Never-Suspend Agents
+
+Standing leads, listeners, and service agents may need to stay running through
+idle and stalled auto-suspend sweeps and routine bulk suspends. When the
+[`lifecycle.never_suspend`](/scion/reference/experiments/#server-experiments-with-notes)
+experiment is enabled (alpha, off by default; independent of
+`lifecycle.idle_suspend`), you can mark an agent with `suspendPolicy: "never"`.
+
+### What Never-Suspend Does and Does Not Do
+
+| Path | Behavior for a `never`-policy agent |
+| :--- | :--- |
+| **Idle auto-suspend sweep** | Skipped — the agent stays `running`. |
+| **Stalled auto-suspend** | Skipped — the agent is still marked `stalled` and stall notifications still fire, but the Hub does not suspend it. |
+| **Bulk suspend (`scion suspend --all`)** | Skipped and reported as `skipped (never-suspend)` unless `--force` is passed. |
+| **Manual single suspend** | Refused with `409 agent_never_suspend` unless `force: true` (`--force`) is sent by an allowlisted human user or dev principal with `agent.lifecycle`. Applies equally when converting an `idle`- or `stalled`-suspended agent to `user`. |
+| **Membership-loss hold** | **Still applies** — security revocation is never weakened or overridable. |
+| **`stop`, `stop --all`, `delete`, `limits_exceeded` stops, `reincarnate`** | **Unaffected** — `stop` remains the explicit escape hatch. |
+
+A forced suspend is audited (`agent.suspend.forced`), notifies the agent's
+creator when performed by another user, records `suspendReason: "user"` (so it
+does not auto-wake), and keeps `suspendPolicy: "never"` across resume.
+
+Agents whose harness does not support session resume are never auto-suspended
+anyway; setting `suspendPolicy: "never"` on one is allowed and returns an
+advisory warning that the flag has no effect.
+
+Turning `lifecycle.never_suspend` off keeps stored `suspendPolicy` values in the
+database but ignores them (flagged agents behave like `auto`), and refuses
+create or `PATCH` requests that set `suspendPolicy` with `400 experiment_disabled`.
+
+### Setting and Changing the Policy
+
+- **CLI at create or start** (human and agent modes):
+
+  ```bash
+  scion create standing-lead --never-suspend
+  scion start standing-lead --never-suspend "Monitor incoming requests"
+  ```
+
+  `scion list` shows a marker next to the phase for flagged agents, and
+  `scion look <agent>` reports `Suspend policy: never`. Re-running `scion create`
+  or `scion start` on an existing agent with a different `suspendPolicy` returns
+  `409 suspend_policy_create_only`.
+
+- **Manual and bulk suspend override** (human principals with `agent.lifecycle`):
+
+  ```bash
+  scion suspend standing-lead --force
+  scion suspend --all --force
+  ```
+
+- **Changing after creation (API and Web UI):** send `PATCH /api/v1/agents/{id}`
+  with `{"suspendPolicy": "never"}` or `{"suspendPolicy": "auto"}`, or toggle
+  **Never suspend** on the agent's **Edit** page in the Web UI. The field is T0
+  metadata and takes effect immediately in any phase (emitting an
+  `agent.suspend_policy.set` audit record). Setting `suspendPolicy: "never"`
+  after an auto-suspend claim or stop intent was already taken does not cancel
+  that in-flight suspend; the `PATCH` response sets `suspensionInFlight: true`
+  and the Web UI shows a hint explaining that the policy will apply once the
+  agent is running again.
+
+- **Web UI:** while `lifecycle.never_suspend` is enabled, the **Create Agent**
+  form offers a **Never suspend** checkbox, agent lists and detail pages show a
+  **Never suspend** badge, the hub-wide **Agents** page supports filtering by
+  `suspendPolicy:never` / `suspendPolicy:auto` in the filter box and surfaces
+  non-default lifecycle and messaging settings in the **Traits** column, and
+  clicking **Suspend** on a flagged agent opens a confirmation dialog that sends
+  `force: true`.
+
+### Current Limits (v1)
+
+- **Per-project quota (`max_never_suspend_agents_per_project`):** an optional
+  fairness limit (unlimited by default) that counts flagged non-deleted agents
+  in the project; creating or `PATCH`ing over the cap returns `429`, and
+  restoring a soft-deleted flagged agent over the cap returns `409`.
+- **Agent principals can set the flag only at creation.** Calling
+  `scion create --never-suspend` or `scion start --never-suspend` from an agent
+  works under the existing `agent.create` rules, but `PATCH /api/v1/agents/{id}`
+  from an agent principal returns `403`.
+- **Users from a federated hub cannot use `force`.** Only allowlisted human
+  user and dev principals on the local Hub with `agent.lifecycle` may
+  force-suspend a flagged agent; federated and agent principals receive
+  `403 force_suspend_forbidden`.
+
 ---
 
 ## Troubleshooting & Diagnostics
@@ -635,11 +772,18 @@ capability, with this caveat for other runtimes:
   survives the container being reclaimed, so suspend/resume and auto-suspend
   continue the harness session with no additional configuration. The same holds
   for any setup with a persistent or NFS-backed home.
-- **Kubernetes / Cloud Run** — these runtimes can have an ephemeral home. Without
-  durable home persistence, resume restarts the container but the harness session
-  **may not continue**. Durable home persistence (for example, object storage
-  such as GCS) is future work, and these runtimes are gated on NFS-style
-  persistence regardless — so do not assume full suspend/resume parity here yet.
+- **Kubernetes / Cloud Run** — these runtimes can have an ephemeral home and
+  workspace. On Kubernetes without NFS home storage, resume launches the harness
+  with a fresh session (`RunConfig.Resume = false`) and delivers a wake notice
+  stating what was reset vs. preserved. If the Runtime Broker's own local agent
+  state directory is also gone (for example after a stateless broker pod
+  restarts), Kubernetes resume re-provisions from the Hub template for
+  `clone-per-agent` (performing a fresh git clone with an explicit warning in
+  both the wake notice and broker/Hub start warnings that unpushed local work
+  was lost) and `empty-per-agent`. `shared` and `worktree-per-agent` fail closed
+  (`409 Conflict`) when broker state is missing unless NFS workspace storage is
+  configured, in which case broker metadata re-provisions against the surviving
+  NFS workspace. See [Kubernetes](/scion/hosted/ha/kubernetes/#preempted-and-evicted-status).
 
 ## See also
 

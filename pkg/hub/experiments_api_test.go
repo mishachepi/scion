@@ -231,6 +231,35 @@ func TestHandleExperiments_FullChain(t *testing.T) {
 		if v, ok := body.Experiments[fixtureWebDefaultOn]; !ok || !v {
 			t.Errorf("expected web.fixture_default_on=true, got %v (present=%v)", v, ok)
 		}
+		if _, present := body.Experiments[experiments.MCPServer]; present {
+			t.Errorf("default GET /api/v1/experiments must omit server-only %s", experiments.MCPServer)
+		}
+	})
+
+	t.Run("name=hub.mcp_server returns only that single flag", func(t *testing.T) {
+		rec := doRequest(t, srv, http.MethodGet, "/api/v1/experiments?name="+experiments.MCPServer, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var body experimentsResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if len(body.Experiments) != 1 {
+			t.Fatalf("expected exactly 1 experiment in response, got %v", body.Experiments)
+		}
+		if v, ok := body.Experiments[experiments.MCPServer]; !ok || v {
+			t.Errorf("expected %s=false (present=true), got %v (present=%v)", experiments.MCPServer, v, ok)
+		}
+	})
+
+	t.Run("unknown or unlisted name is refused with 400", func(t *testing.T) {
+		for _, bad := range []string{"hub.conduit", "hub.nonexistent", "web.fixture_default_on"} {
+			rec := doRequest(t, srv, http.MethodGet, "/api/v1/experiments?name="+bad, nil)
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("?name=%s: expected 400, got %d: %s", bad, rec.Code, rec.Body.String())
+			}
+		}
 	})
 
 	t.Run("no credential is unauthorized", func(t *testing.T) {
@@ -1259,7 +1288,7 @@ func TestHandleAdminServerConfigSectionReset_RejectsExperiments(t *testing.T) {
 
 	// A different section still resets through the same route: the rejection
 	// is specific to "experiments", not a blanket change to the route.
-	msgStore := json.RawMessage(`{"conversation_envelope_switch":true}`)
+	msgStore := json.RawMessage(`{"offload_threshold_runes":0}`)
 	if _, err := s.UpsertHubSetting(context.Background(), "messaging", msgStore, "seed", 0, "managed"); err != nil {
 		t.Fatalf("UpsertHubSetting: %v", err)
 	}

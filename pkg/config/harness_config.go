@@ -23,7 +23,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
-	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -31,6 +31,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
 	"github.com/GoogleCloudPlatform/scion/pkg/agenthome"
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/scionfs"
 	"gopkg.in/yaml.v3"
 )
 
@@ -196,16 +197,19 @@ func LoadHarnessConfigDir(dirPath string) (*HarnessConfigDir, error) {
 		return nil, fmt.Errorf("failed to resolve path: %w", err)
 	}
 
-	info, err := os.Stat(absPath)
+	d, err := scionfs.Open(absPath, scionfs.Options{
+		Policy:       scionfs.PolicyProjectReadOnly,
+		MaxReadBytes: maxHarnessConfigFileBytes,
+	})
 	if err != nil {
+		if errors.Is(err, scionfs.ErrNotDirectory) {
+			return nil, fmt.Errorf("harness-config path is not a directory: %s: %w", absPath, err)
+		}
 		return nil, fmt.Errorf("harness-config directory not found: %w", err)
 	}
-	if !info.IsDir() {
-		return nil, fmt.Errorf("harness-config path is not a directory: %s", absPath)
-	}
+	defer func() { _ = d.Close() }()
 
-	configPath := filepath.Join(absPath, "config.yaml")
-	data, err := os.ReadFile(configPath)
+	data, err := d.ReadFile("config.yaml")
 	if err != nil {
 		return nil, fmt.Errorf("failed to read config.yaml: %w", err)
 	}
@@ -220,9 +224,11 @@ func LoadHarnessConfigDir(dirPath string) (*HarnessConfigDir, error) {
 	// load.
 	ApplyAgentPluginsSidecarDir(&entry, absPath)
 	// The no-auth env comes only from its bundle sidecar.
-	applyNoAuthEnvSidecar(&entry, func(name string) ([]byte, error) {
-		return os.ReadFile(filepath.Join(absPath, name))
-	}, filepath.Join(absPath, NoAuthEnvSidecarFile))
+	applyNoAuthEnvSidecar(&entry, d.ReadFile, filepath.Join(absPath, NoAuthEnvSidecarFile))
+	// Usage metering capabilities come only from usage.yaml.
+	ApplyUsageSidecarDir(&entry, absPath)
+	// Per-alias thinking levels come only from model-alias-thinking-levels.yaml.
+	ApplyModelAliasThinkingLevelsSidecarDir(&entry, absPath)
 
 	name, err := harnessConfigDirName(entry, filepath.Base(absPath))
 	if err != nil {
@@ -267,6 +273,8 @@ func LoadHarnessConfigFromFiles(dirName, where string, read func(name string) ([
 		applyAgentPluginsSidecar(&entry, sidecar, sidecarPath)
 	}
 	applyNoAuthEnvSidecar(&entry, read, filepath.Join(where, NoAuthEnvSidecarFile))
+	applyUsageSidecarFromReader(&entry, read, filepath.Join(where, UsageSidecarFile))
+	applyModelAliasThinkingLevelsSidecarFromReader(&entry, read, filepath.Join(where, ModelAliasThinkingLevelsSidecarFile))
 
 	name, err := harnessConfigDirName(entry, dirName)
 	if err != nil {
@@ -483,12 +491,18 @@ func ListHarnessConfigDirs(projectPath string) ([]*HarnessConfigDir, error) {
 
 // loadHarnessConfigsFromDir loads all harness-config directories from a parent dir.
 func loadHarnessConfigsFromDir(parentDir string, into map[string]*HarnessConfigDir) {
-	entries, err := os.ReadDir(parentDir)
+	d, err := scionfs.Open(parentDir, scionfs.Options{Policy: scionfs.PolicyProjectReadOnly})
+	if err != nil {
+		return
+	}
+	defer func() { _ = d.Close() }()
+
+	entries, err := d.ReadDir(".")
 	if err != nil {
 		return
 	}
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		if !entry.IsDir() || scionfs.IsSymlinkOrReparse(entry.Type()) {
 			continue
 		}
 		if entry.Name() == ShellHarnessConfigName {
@@ -520,40 +534,43 @@ func SeedHarnessConfig(targetDir string, h api.Harness, force bool) error {
 
 	homeDir := filepath.Join(targetDir, "home")
 
-	// Create target directories
-	if err := os.MkdirAll(targetDir, 0755); err != nil {
+	// Create target directories safely via scionfs
+	hcDir, err := openCreateScionDir(targetDir, 0o755, scionfs.Options{Policy: scionfs.PolicyProjectReadOnly})
+	if err != nil {
 		return fmt.Errorf("failed to create harness-config directory: %w", err)
 	}
-	if err := os.MkdirAll(homeDir, 0755); err != nil {
+	defer func() { _ = hcDir.Close() }()
+
+	if err := hcDir.MkdirAll("home", 0o755); err != nil {
 		return fmt.Errorf("failed to create harness-config home directory: %w", err)
 	}
 
 	// Create config dir inside home if the harness specifies one
 	configDir := h.DefaultConfigDir()
 	if configDir != "" {
-		if err := os.MkdirAll(filepath.Join(homeDir, configDir), 0755); err != nil {
+		if err := hcDir.MkdirAll(path.Join("home", filepath.ToSlash(configDir)), 0o755); err != nil {
 			return fmt.Errorf("failed to create config directory: %w", err)
 		}
 	}
 
 	// Seed config.yaml (always write to keep in sync with embedded defaults)
-	if err := SeedFileFromFS(embedsFS, basePath, "config.yaml", filepath.Join(targetDir, "config.yaml"), force, true); err != nil {
+	if err := seedFileFromGenericFS(embedsFS, basePath, "config.yaml", filepath.Join(targetDir, "config.yaml"), force, true); err != nil {
 		return fmt.Errorf("failed to seed config.yaml: %w", err)
 	}
 
 	// Seed home directory files from the harness embeds
 	// Walk all files in the embed FS and place them under home/
 	// except config.yaml and scion-agent.yaml which go at the top level
-	err := fs.WalkDir(embedsFS, basePath, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
+	err = fs.WalkDir(embedsFS, basePath, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
 		}
 		if d.IsDir() {
 			return nil
 		}
 
 		// Get filename relative to the base path
-		relPath, err := filepath.Rel(basePath, path)
+		relPath, err := filepath.Rel(basePath, p)
 		if err != nil {
 			return err
 		}
@@ -569,8 +586,10 @@ func SeedHarnessConfig(targetDir string, h api.Harness, force bool) error {
 		}
 
 		// Ensure parent directory exists
-		if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
-			return err
+		if parentRel, relErr := filepath.Rel(targetDir, filepath.Dir(targetPath)); relErr == nil && parentRel != "." {
+			if err := hcDir.MkdirAll(filepath.ToSlash(parentRel), 0o755); err != nil {
+				return err
+			}
 		}
 
 		return seedHarnessConfigFile(embedsFS, basePath, relPath, targetPath, force)
@@ -603,7 +622,7 @@ func mapEmbedFileToHarnessConfigPath(targetDir, homeDir, configDir, fileName str
 }
 
 func isHarnessConfigRootSupportFile(relPath string) bool {
-	if relPath == "provision.py" || relPath == "dialect.yaml" || relPath == "capture_auth.py" || relPath == "scion_harness.py" || relPath == AgentPluginsSidecarFile || relPath == NoAuthEnvSidecarFile {
+	if relPath == "provision.py" || relPath == "dialect.yaml" || relPath == "capture_auth.py" || relPath == "scion_harness.py" || relPath == AgentPluginsSidecarFile || relPath == NoAuthEnvSidecarFile || relPath == UsageSidecarFile || relPath == ModelAliasThinkingLevelsSidecarFile {
 		return true
 	}
 	for _, prefix := range []string{"schema/", "schemas/", "examples/", "tests/fixtures/"} {
@@ -671,7 +690,13 @@ func ComputeHarnessConfigRevision(dirPath string) string {
 	if dirPath == "" {
 		return ""
 	}
-	files, err := os.ReadDir(dirPath)
+	rootDir, err := scionfs.Open(dirPath, scionfs.Options{Policy: scionfs.PolicyProjectReadOnly})
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = rootDir.Close() }()
+
+	files, err := rootDir.ReadDir(".")
 	if err != nil || len(files) == 0 {
 		return ""
 	}
@@ -685,26 +710,25 @@ func ComputeHarnessConfigRevision(dirPath string) string {
 		"README.md":       true,
 		".gitkeep":        true,
 	}
-	walk := func(path string, d fs.DirEntry, walkErr error) error {
+	walk := func(rel string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
+			return nil
+		}
+		if scionfs.IsSymlinkOrReparse(d.Type()) {
 			return nil
 		}
 		if d.IsDir() {
 			// Prune transient directories like transfer.CollectFiles does,
 			// so sync and revision see the same file set.
-			if path != dirPath && IsHarnessConfigTransientFile(d.Name()) {
-				return filepath.SkipDir
+			if rel != "." && IsHarnessConfigTransientFile(d.Name()) {
+				return fs.SkipDir
 			}
 			return nil
 		}
 		if skipBasenames[d.Name()] || IsHarnessConfigTransientFile(d.Name()) {
 			return nil
 		}
-		rel, relErr := filepath.Rel(dirPath, path)
-		if relErr != nil {
-			return nil
-		}
-		f, openErr := os.Open(path)
+		f, _, openErr := rootDir.OpenRead(rel)
 		if openErr != nil {
 			return nil
 		}
@@ -719,7 +743,7 @@ func ComputeHarnessConfigRevision(dirPath string) string {
 		})
 		return nil
 	}
-	if err := filepath.WalkDir(dirPath, walk); err != nil {
+	if err := rootDir.WalkDir(".", scionfs.WalkOptions{}, walk); err != nil {
 		return ""
 	}
 	if len(hashes) == 0 {
@@ -737,12 +761,38 @@ func ComputeHarnessConfigRevision(dirPath string) string {
 }
 
 var seedSkipFiles = map[string]bool{
-	"Dockerfile":        true,
-	"cloudbuild.yaml":   true,
-	"README.md":         true,
-	"provision_test.py": true,
-	".gitkeep":          true,
-	"init-firewall.sh":  true,
+	"Dockerfile":         true,
+	"cloudbuild.yaml":    true,
+	"README.md":          true,
+	"provision_test.py":  true,
+	".gitkeep":           true,
+	"init-firewall.sh":   true,
+	"package.json":       true,
+	"package-lock.json":  true,
+	"__init__.py":        true,
+	"check_cli_flags.py": true,
+}
+
+var seedSkipPatterns = []string{
+	"*.test.mjs",
+	"*_test.py",
+}
+
+// shouldSkipSeedFile reports whether a bundled harness file should be omitted
+// when seeding or upgrading a harness-config directory. It checks the file's
+// basename against exact names in seedSkipFiles and glob patterns in
+// seedSkipPatterns.
+func shouldSkipSeedFile(relPath string) bool {
+	base := path.Base(filepath.ToSlash(relPath))
+	if seedSkipFiles[base] {
+		return true
+	}
+	for _, pattern := range seedSkipPatterns {
+		if matched, err := path.Match(pattern, base); err == nil && matched {
+			return true
+		}
+	}
+	return false
 }
 
 // SeedHarnessConfigFromDir populates a harness-config directory from an
@@ -767,14 +817,17 @@ func SeedHarnessConfigFromDir(targetDir string, sourceFS fs.FS, sourcePath strin
 	configDir := entry.ConfigDir
 	homeDir := filepath.Join(targetDir, "home")
 
-	if err := os.MkdirAll(targetDir, 0755); err != nil {
+	hcDir, err := openCreateScionDir(targetDir, 0o755, scionfs.Options{Policy: scionfs.PolicyProjectReadOnly})
+	if err != nil {
 		return fmt.Errorf("failed to create harness-config directory: %w", err)
 	}
-	if err := os.MkdirAll(homeDir, 0755); err != nil {
+	defer func() { _ = hcDir.Close() }()
+
+	if err := hcDir.MkdirAll("home", 0o755); err != nil {
 		return fmt.Errorf("failed to create harness-config home directory: %w", err)
 	}
 	if configDir != "" {
-		if err := os.MkdirAll(filepath.Join(homeDir, configDir), 0755); err != nil {
+		if err := hcDir.MkdirAll(path.Join("home", filepath.ToSlash(configDir)), 0o755); err != nil {
 			return fmt.Errorf("failed to create config directory: %w", err)
 		}
 	}
@@ -787,7 +840,7 @@ func SeedHarnessConfigFromDir(targetDir string, sourceFS fs.FS, sourcePath strin
 		return fmt.Errorf("failed to seed config.yaml: %w", err)
 	}
 
-	return fs.WalkDir(sourceFS, sourcePath, func(path string, d fs.DirEntry, walkErr error) error {
+	return fs.WalkDir(sourceFS, sourcePath, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -795,7 +848,7 @@ func SeedHarnessConfigFromDir(targetDir string, sourceFS fs.FS, sourcePath strin
 			return nil
 		}
 
-		relPath, err := filepath.Rel(sourcePath, path)
+		relPath, err := filepath.Rel(sourcePath, p)
 		if err != nil {
 			return err
 		}
@@ -805,7 +858,7 @@ func SeedHarnessConfigFromDir(targetDir string, sourceFS fs.FS, sourcePath strin
 			return nil
 		}
 
-		if seedSkipFiles[filepath.Base(relPath)] {
+		if shouldSkipSeedFile(relPath) {
 			return nil
 		}
 
@@ -814,8 +867,10 @@ func SeedHarnessConfigFromDir(targetDir string, sourceFS fs.FS, sourcePath strin
 			return nil
 		}
 
-		if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
-			return err
+		if parentRel, relErr := filepath.Rel(targetDir, filepath.Dir(targetPath)); relErr == nil && parentRel != "." {
+			if err := hcDir.MkdirAll(filepath.ToSlash(parentRel), 0o755); err != nil {
+				return err
+			}
 		}
 
 		return seedHarnessConfigFile(sourceFS, sourcePath, relPath, targetPath, force)
@@ -843,23 +898,35 @@ func SeedAllHarnessConfigsFromEmbed(harnessConfigsDir string, rootFS fs.FS, forc
 	return nil
 }
 
-// seedFileFromGenericFS reads a file from an fs.FS and writes it to targetPath.
-// Like SeedFileFromFS but works with any fs.FS, not just embed.FS.
+// seedFileFromGenericFS reads a file from an fs.FS and writes it to targetPath
+// safely via scionfs without following symlinks.
 func seedFileFromGenericFS(srcFS fs.FS, basePath, fileName, targetPath string, force, alwaysOverwrite bool) error {
 	data, err := fs.ReadFile(srcFS, filepath.ToSlash(filepath.Join(basePath, fileName)))
 	if err != nil {
 		return nil
 	}
 
+	parentDir := filepath.Dir(targetPath)
+	leaf := filepath.Base(targetPath)
+	d, err := openCreateScionDir(parentDir, 0o755, scionfs.Options{Policy: scionfs.PolicyProjectReadOnly})
+	if err != nil {
+		return fmt.Errorf("failed to open target directory for %s: %w", targetPath, err)
+	}
+	defer func() { _ = d.Close() }()
+
 	if force || alwaysOverwrite {
-		if err := os.WriteFile(targetPath, data, 0644); err != nil {
+		if err := d.WriteFileAtomic(leaf, data, 0o644); err != nil {
 			return fmt.Errorf("failed to write file %s: %w", targetPath, err)
 		}
 		return nil
 	}
 
-	if _, err := os.Stat(targetPath); os.IsNotExist(err) {
-		if err := os.WriteFile(targetPath, data, 0644); err != nil {
+	exists, err := d.Exists(leaf)
+	if err != nil {
+		return fmt.Errorf("failed to check file %s: %w", targetPath, err)
+	}
+	if !exists {
+		if err := d.WriteFileAtomic(leaf, data, 0o644); err != nil {
 			return fmt.Errorf("failed to write file %s: %w", targetPath, err)
 		}
 	}
@@ -871,34 +938,37 @@ func seedFileFromGenericFS(srcFS fs.FS, basePath, fileName, targetPath string, f
 func SeedHarnessConfigFromFS(targetDir string, embedsFS embed.FS, basePath, configDir string, force bool) error {
 	homeDir := filepath.Join(targetDir, "home")
 
-	if err := os.MkdirAll(targetDir, 0755); err != nil {
+	hcDir, err := openCreateScionDir(targetDir, 0o755, scionfs.Options{Policy: scionfs.PolicyProjectReadOnly})
+	if err != nil {
 		return fmt.Errorf("failed to create harness-config directory: %w", err)
 	}
-	if err := os.MkdirAll(homeDir, 0755); err != nil {
+	defer func() { _ = hcDir.Close() }()
+
+	if err := hcDir.MkdirAll("home", 0o755); err != nil {
 		return fmt.Errorf("failed to create harness-config home directory: %w", err)
 	}
 
 	if configDir != "" {
-		if err := os.MkdirAll(filepath.Join(homeDir, configDir), 0755); err != nil {
+		if err := hcDir.MkdirAll(path.Join("home", filepath.ToSlash(configDir)), 0o755); err != nil {
 			return fmt.Errorf("failed to create config directory: %w", err)
 		}
 	}
 
 	// Seed config.yaml
-	if err := SeedFileFromFS(embedsFS, basePath, "config.yaml", filepath.Join(targetDir, "config.yaml"), force, true); err != nil {
+	if err := seedFileFromGenericFS(embedsFS, basePath, "config.yaml", filepath.Join(targetDir, "config.yaml"), force, true); err != nil {
 		return err
 	}
 
 	// Walk and seed home files
-	return fs.WalkDir(embedsFS, basePath, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
+	return fs.WalkDir(embedsFS, basePath, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
 		}
 		if d.IsDir() {
 			return nil
 		}
 
-		relPath, err := filepath.Rel(basePath, path)
+		relPath, err := filepath.Rel(basePath, p)
 		if err != nil {
 			return err
 		}
@@ -913,8 +983,10 @@ func SeedHarnessConfigFromFS(targetDir string, embedsFS embed.FS, basePath, conf
 			return nil
 		}
 
-		if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
-			return err
+		if parentRel, relErr := filepath.Rel(targetDir, filepath.Dir(targetPath)); relErr == nil && parentRel != "." {
+			if err := hcDir.MkdirAll(filepath.ToSlash(parentRel), 0o755); err != nil {
+				return err
+			}
 		}
 
 		return seedHarnessConfigFile(embedsFS, basePath, relPath, targetPath, force)

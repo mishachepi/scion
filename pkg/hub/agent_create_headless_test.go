@@ -39,6 +39,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/labels"
 	"github.com/GoogleCloudPlatform/scion/pkg/secret"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -295,7 +296,7 @@ func TestEnvGather_HeadlessDefaultGathers(t *testing.T) {
 
 		assert.True(t, req.NoAuth)
 		assert.Empty(t, req.ResolvedSecrets)
-		assert.NotContains(t, req.ResolvedEnv, "USER_API_KEY")
+		testutil.AssertEnvMapNotContainsKey(t, req.ResolvedEnv, "USER_API_KEY")
 	})
 }
 
@@ -316,7 +317,7 @@ func TestHeadlessCreate_UserAndProgenySecrets(t *testing.T) {
 	f := newSchedFire(t, "hc-secrets")
 	// Disable test-server dev-auth full-role override so role caps (e.g.
 	// AgentRoleBaseline) mint their real production scopes.
-	f.srv.authzService.mintDevAuthOverride = false
+	f.srv.setTestMintDevAuthOverride(false)
 	client := installHeadlessGatherDispatcher(t, f)
 
 	ownerUser := hubMemberUser(t, f.store, "hc-secrets-owner")
@@ -546,8 +547,8 @@ func TestHeadlessCreate_EventAttributesNeverSelectMaterial(t *testing.T) {
 
 	req := client.lastCreateReq
 	require.NotNil(t, req)
-	assert.NotContains(t, req.ResolvedEnv, "UNREFERENCED_AS_NEEDED_SECRET")
-	assert.NotContains(t, req.ResolvedEnv, "UNREFERENCED_AS_NEEDED_ENV")
+	testutil.AssertEnvMapNotContainsKey(t, req.ResolvedEnv, "UNREFERENCED_AS_NEEDED_SECRET")
+	testutil.AssertEnvMapNotContainsKey(t, req.ResolvedEnv, "UNREFERENCED_AS_NEEDED_ENV")
 	assert.NotContains(t, resolvedSecretMap(req.ResolvedSecrets), "UNREFERENCED_AS_NEEDED_SECRET")
 }
 
@@ -591,8 +592,8 @@ func TestHeadlessCreate_InternalSecretsNeverDelivered(t *testing.T) {
 		require.Equal(t, hubfire.FireStatusFired, out.Status, out.Error)
 
 		req := client.lastCreateReq
-		assert.NotContains(t, req.ResolvedEnv, "TRIGGER_HMAC_SECRET_HUB")
-		assert.NotContains(t, req.ResolvedEnv, "TRIGGER_HMAC_SECRET_PROJ")
+		testutil.AssertEnvMapNotContainsKey(t, req.ResolvedEnv, "TRIGGER_HMAC_SECRET_HUB")
+		testutil.AssertEnvMapNotContainsKey(t, req.ResolvedEnv, "TRIGGER_HMAC_SECRET_PROJ")
 		byName := resolvedSecretMap(req.ResolvedSecrets)
 		assert.NotContains(t, byName, "TRIGGER_HMAC_SECRET_HUB")
 		assert.NotContains(t, byName, "TRIGGER_HMAC_SECRET_PROJ")
@@ -767,10 +768,10 @@ func TestHeadlessCreate_LabelsAndDataChannels(t *testing.T) {
 		require.ErrorIs(t, err, ErrBrokerLacksHomeFiles)
 		f.assertNoChild(t, hcNoCap.Name)
 
-		// Enable HomeFiles capability on the Runtime Broker and verify transient delivery.
+		// Enable HomeFiles and GitHubTokenInstallationOnly capabilities on the Runtime Broker.
 		broker, err := f.store.GetRuntimeBroker(ctx, f.broker.ID)
 		require.NoError(t, err)
-		broker.Capabilities = &store.BrokerCapabilities{HomeFiles: true}
+		broker.Capabilities = &store.BrokerCapabilities{HomeFiles: true, GitHubTokenInstallationOnly: true}
 		require.NoError(t, f.store.UpdateRuntimeBroker(ctx, broker))
 
 		payload := []byte(`{"id":"evt-1","secret":"USER_PRIVATE_SECRET"}`)
@@ -969,25 +970,31 @@ func TestHeadlessCreate_ProjectDefaultsParityTable(t *testing.T) {
 		require.NoError(t, err)
 
 		assertParity(t, f, "flat", map[string]string{
-			projectSettingDefaultTemplate:                tmpl.Slug,
-			projectSettingDefaultHarnessConfig:           "parity-hc",
-			projectSettingDefaultHarnessAuth:             "api-key",
-			projectSettingDefaultModel:                   "claude-sonnet-4-5",
-			projectSettingDefaultThinkingLevel:           "medium",
-			projectSettingTelemetryEnabled:               "true",
-			projectSettingAutoExposePortsEnabled:         "true",
-			projectSettingActiveProfile:                  "k8s-standard",
-			projectSettingDefaultMaxTurns:                "42",
-			projectSettingDefaultMaxModelCalls:           "84",
-			projectSettingDefaultMaxDuration:             "45m",
-			projectSettingDefaultResourcesCPUReq:         "500m",
-			projectSettingDefaultResourcesMemReq:         "1Gi",
-			projectSettingDefaultResourcesCPULim:         "2",
-			projectSettingDefaultResourcesMemLim:         "4Gi",
-			projectSettingDefaultResourcesDisk:           "20Gi",
-			projectSettingMaxAgentRole:                   string(AgentRoleFull),
-			projectSettingDefaultAgentRole:               string(AgentRoleBaseline),
-			projectSettingDefaultGCPIdentitySAIDByBroker: string(byBrokerJSON),
+			projectSettingDefaultTemplate:                    tmpl.Slug,
+			projectSettingDefaultHarnessConfig:               "parity-hc",
+			projectSettingDefaultHarnessAuth:                 "api-key",
+			projectSettingDefaultModel:                       "claude-sonnet-4-5",
+			projectSettingDefaultThinkingLevel:               "medium",
+			projectSettingTelemetryEnabled:                   "true",
+			projectSettingTrajectoryCapture:                  "metadata_only",
+			projectSettingAutoExposePortsEnabled:             "true",
+			projectSettingActiveProfile:                      "k8s-standard",
+			projectSettingDefaultMaxTurns:                    "42",
+			projectSettingDefaultMaxModelCalls:               "84",
+			projectSettingDefaultMaxDuration:                 "45m",
+			projectSettingDefaultResourcesCPUReq:             "500m",
+			projectSettingDefaultResourcesMemReq:             "1Gi",
+			projectSettingDefaultResourcesCPULim:             "2",
+			projectSettingDefaultResourcesMemLim:             "4Gi",
+			projectSettingDefaultResourcesDisk:               "20Gi",
+			projectSettingMaxAgentRole:                       string(AgentRoleFull),
+			projectSettingDefaultAgentRole:                   string(AgentRoleBaseline),
+			projectSettingDefaultInstallationAgentRole:       string(AgentRoleReadOnly),
+			projectSettingUsageUnmeasuredPolicy:              UsageUnmeasuredPolicyAllow,
+			projectSettingDefaultGCPIdentitySAIDByBroker:     string(byBrokerJSON),
+			projectSettingSystemOneEvaluation:                SystemOneEvaluationModeOff,
+			projectSettingSystemOneEvaluationInstances:       `["inst-a"]`,
+			projectSettingSystemOneEvaluationDefaultInstance: "inst-a",
 		})
 	})
 
@@ -1620,8 +1627,8 @@ func TestHeadlessCreate_NoAuthOwnerGitTokenFallback(t *testing.T) {
 	assert.Empty(t, req.ResolvedSecrets)
 	assert.Equal(t, ownerGitToken, req.ResolvedEnv[noAuthGitTokenKey])
 	assert.Equal(t, api.EnvKindSecretFetchable, req.EnvClassifications[noAuthGitTokenKey])
-	assert.NotContains(t, req.ResolvedEnv, "ANTHROPIC_API_KEY")
-	assert.NotContains(t, req.ResolvedEnv, "OPENAI_API_KEY")
+	testutil.AssertEnvMapNotContainsKey(t, req.ResolvedEnv, "ANTHROPIC_API_KEY")
+	testutil.AssertEnvMapNotContainsKey(t, req.ResolvedEnv, "OPENAI_API_KEY")
 }
 
 var errInjectedGetAgentBySlugFault = errors.New("injected get-agent-by-slug store fault")
@@ -1733,7 +1740,7 @@ func TestHeadlessCreate_HubDefaultMessageMode(t *testing.T) {
 	}{
 		{name: "unset hub default: project", wantMode: store.MessageModeProject},
 		{name: "hub default applies", hubDefault: store.MessageModeNone, wantMode: store.MessageModeNone},
-		{name: "template wins over hub default", hubDefault: store.MessageModeNone, tmplMode: store.MessageModeBranch, wantMode: store.MessageModeBranch},
+		{name: "template wins over hub default", hubDefault: store.MessageModeNone, tmplMode: store.MessageModeDirect, wantMode: store.MessageModeDirect},
 		{name: "hub value never applies as a default", hubDefault: store.MessageModeHub, wantMode: store.MessageModeProject},
 	}
 
@@ -1941,15 +1948,15 @@ func TestHeadlessCreate_HomeFilesPendingBlocksConcurrentStart(t *testing.T) {
 		require.NoError(t, err)
 		assert.False(t, agentHomeFilesPending(row), "persistAcceptedLaunch must preserve cleared HomeFilesPending")
 
-		// mergeDispatchedAgent must also preserve cleared HomeFilesPending.
+		// mergeDispatchedAgentConfig must also preserve cleared HomeFilesPending.
 		staleSrc := &store.Agent{
 			AppliedConfig: &store.AgentAppliedConfig{
 				CreateInputs: &store.AgentCreateInputs{HomeFilesPending: true},
 			},
 		}
-		mergeDispatchedAgent(row, staleSrc)
-		assert.False(t, agentHomeFilesPending(row), "mergeDispatchedAgent must not resurrect HomeFilesPending")
-		assert.True(t, agentHomeFilesPending(staleSrc), "mergeDispatchedAgent must not mutate src")
+		mergeDispatchedAgentConfig(row, staleSrc)
+		assert.False(t, agentHomeFilesPending(row), "mergeDispatchedAgentConfig must not resurrect HomeFilesPending")
+		assert.True(t, agentHomeFilesPending(staleSrc), "mergeDispatchedAgentConfig must not mutate src")
 
 		// Agent is startable (not blocked by errHomeFilesNotDelivered).
 		startErr := f.srv.startAgentCore(ctx, row, StartOpts{Kind: store.StartClaimUser})
@@ -1961,7 +1968,7 @@ func TestHeadlessCreate_HomeFilesPendingBlocksConcurrentStart(t *testing.T) {
 		evID := api.NewUUID()
 		fireID := api.NewUUID()
 		now := time.Now().UTC()
-		claimed, existing, err := f.store.ClaimTriggerSubject(ctx, trigID, "pr-held-1", evID, fireID, now, now.Add(-5*time.Minute))
+		claimed, existing, err := f.store.ClaimTriggerSubject(ctx, trigID, 0, "pr-held-1", evID, fireID, now, now.Add(-5*time.Minute))
 		require.NoError(t, err)
 		require.Nil(t, existing)
 		require.NotNil(t, claimed)
@@ -2019,10 +2026,10 @@ func TestHeadlessCreate_HomeFilesPendingBlocksConcurrentStart(t *testing.T) {
 		// agent and lazily releases the bound subject claim so later events are
 		// not stuck busy (preserving P1c-2's post-commit claim invariant).
 		claims := trigger.NewSubjectClaims(f.store, f.store, time.Now)
-		live, liveErr := claims.Live(ctx, trigID, "pr-held-1")
+		live, liveErr := claims.Live(ctx, trigID, 0, "pr-held-1")
 		require.NoError(t, liveErr)
 		assert.Nil(t, live, "Live must see rolled-back agent is gone and release the claim")
-		_, claimErr := f.store.GetActiveTriggerSubjectClaim(ctx, trigID, "pr-held-1")
+		_, claimErr := f.store.GetActiveTriggerSubjectClaim(ctx, trigID, 0, "pr-held-1")
 		assert.ErrorIs(t, claimErr, store.ErrNotFound, "bound subject claim must be lazily released after rollback")
 	})
 

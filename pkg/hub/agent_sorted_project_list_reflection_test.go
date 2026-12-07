@@ -71,9 +71,11 @@ func TestResourceEqual_MutationCoversEveryField(t *testing.T) {
 				// directly by name.
 				switch field.Name {
 				case "launchedTarget":
-					mutated.launchedTarget = &store.Agent{ID: "x"}
+					mutated = mutated.WithLaunchedTarget(&store.Agent{ID: "x"})
+				case "labelEditTarget":
+					mutated = mutated.WithLabelEditTarget(&store.Agent{ID: "x"})
 				case "deliveryItem":
-					mutated.deliveryItem = &materialDeliveryItem{Key: "x"}
+					mutated = mutated.WithDeliveryItem(&MaterialDeliveryItem{Key: "x"})
 				default:
 					t.Fatalf("unhandled unexported Resource field %s; extend this test", field.Name)
 				}
@@ -185,6 +187,7 @@ var reflectFillStoreAgentSkipFields = map[string]bool{
 	"DeletionState": true, "DeletionClaim": true, "DeletionLeaseAt": true,
 	"DeletionStartedAt": true, "DeletionFailedAt": true, "DeletionCode": true,
 	"DeletionError": true, "DeletionPrior": true, "DeletionRequest": true,
+	"DeletionRetryCount": true, "DeletionNextRetryAt": true,
 	"Deletion": true,
 	// run_id is written only through SetAgentRunID and the run-ID swaps
 	// (ptone/scion#2550): CreateAgent and UpdateAgent never write it, so it
@@ -228,14 +231,14 @@ var reflectFillStoreAgentSkipFields = map[string]bool{
 	// Suspension is computed by the hub at response time from the agent's
 	// active holds (ptone/scion#3433); it is not stored.
 	"Suspension": true,
-	// Start claim and idle-suspend claim columns (and IdleSuspendClaimActive,
+	// Start claim and idle/auto-suspend claim columns (and IdleSuspendClaimActive,
 	// derived at read time from IdleSuspendClaimUntil against the store clock)
 	// are written only through the claim store methods (never by
 	// CreateAgent/UpdateAgent). All are json:"-" and not authz inputs.
 	"StartClaimID": true, "StartClaimKind": true, "StartClaimState": true,
 	"StartClaimOwner": true, "StartClaimTarget": true, "StartClaimAt": true,
 	"StartClaimLeaseUntil": true, "StartClaimUnconfirmedAt": true,
-	"LastDeliveryAt": true, "IdleSuspendClaimUntil": true, "IdleSuspendClaimActive": true, "IdleSuspendClaimLeaseActive": true,
+	"LastDeliveryAt": true, "LastAttachedAt": true, "IdleSuspendClaimUntil": true, "AutoSuspendClaimReason": true, "IdleSuspendClaimActive": true, "IdleSuspendClaimLeaseActive": true,
 	"StartClaimHoldUntil": true, "StartClaimLaunchID": true,
 	// soft_delete_op_id is written only through SetAgentSoftDeleteOpID
 	// (never by CreateAgent/UpdateAgent) and is set only alongside
@@ -263,11 +266,13 @@ func reflectFillStoreAgent(t *testing.T, projectID string) *store.Agent {
 
 	skip := reflectFillStoreAgentSkipFields
 	special := map[string]func(reflect.Value){
-		"ID":          func(f reflect.Value) { f.SetString(uuid.New().String()) },
-		"ProjectID":   func(f reflect.Value) { f.SetString(projectID) },
-		"OwnerID":     func(f reflect.Value) { f.SetString(uuid.New().String()) },
-		"CreatedBy":   func(f reflect.Value) { f.SetString(uuid.New().String()) },
-		"MessageMode": func(f reflect.Value) { f.SetString("project") },
+		"ID":            func(f reflect.Value) { f.SetString(uuid.New().String()) },
+		"ProjectID":     func(f reflect.Value) { f.SetString(projectID) },
+		"OwnerID":       func(f reflect.Value) { f.SetString(uuid.New().String()) },
+		"CreatedBy":     func(f reflect.Value) { f.SetString(uuid.New().String()) },
+		"MessageMode":   func(f reflect.Value) { f.SetString("project") },
+		"SuspendPolicy": func(f reflect.Value) { f.SetString(store.SuspendPolicyNever) },
+		"ExitReason":    func(f reflect.Value) { f.SetString(string(state.ExitReasonPreempted)) },
 		"AppliedConfig": func(f reflect.Value) {
 			f.Set(reflect.ValueOf(&store.AgentAppliedConfig{Image: "reflect-image", Task: "reflect-task"}))
 		},
@@ -404,10 +409,15 @@ func TestListProjectAgentsSorted_MemberProjectionEquality(t *testing.T) {
 
 	full := reflectFillStoreAgent(t, f.project.ID)
 	require.NoError(t, f.store.CreateAgent(ctx, full))
-	// CreateAgent does not persist ExitCode/ExitReason/ReincarnationState/
-	// ReincarnationUpdatedAt; one UpdateAgent call (same struct, now with
-	// Create's assigned StateVersion) applies those too.
+	// CreateAgent does not persist ReincarnationState/ReincarnationUpdatedAt
+	// (applied by UpdateAgent) or ExitCode/ExitReason (runtime status columns
+	// applied by UpdateAgentStatus).
 	require.NoError(t, f.store.UpdateAgent(ctx, full))
+	require.NoError(t, f.store.UpdateAgentStatus(ctx, full.ID, store.AgentStatusUpdate{
+		ExitCode:     full.ExitCode,
+		ExitReason:   full.ExitReason,
+		ReportSource: store.StatusReportSourceRuntime,
+	}))
 
 	members, err := f.store.ListAgentMembers(ctx, store.AgentFilter{ProjectID: f.project.ID, IDs: []string{full.ID}}, "updated", "desc", 10)
 	require.NoError(t, err)
@@ -424,6 +434,7 @@ func TestListProjectAgentsSorted_MemberProjectionEquality(t *testing.T) {
 	// must actually have round-tripped non-zero, or this test's deep-equal
 	// below would be silently blind to it.
 	assertNonSkippedFieldsNonZero(t, rereadFull)
+	require.Equal(t, store.SuspendPolicyNever, rereadFull.SuspendPolicy)
 
 	// The creation-time provenance stamp is not an authorization input:
 	// the member projection deliberately does not carry it, and the full

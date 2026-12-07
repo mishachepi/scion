@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/authz"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/permissions"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/stretchr/testify/assert"
@@ -183,7 +184,7 @@ func TestSchedAgentPrincipalCarriesStoredAncestry(t *testing.T) {
 	agentIdent, ok := identity.(*agentIdentityWrapper)
 	require.True(t, ok)
 	assert.Equal(t, parent.Ancestry, agentIdent.AgentTokenClaims.Ancestry)
-	want, err := f.srv.authzService.ceilingFilteredAgentScopes(context.Background(), parent, f.srv.authzService.mintCandidateScopes(parent))
+	want, err := f.srv.authzService.CeilingFilteredAgentScopes(context.Background(), parent, f.srv.authzService.MintCandidateScopes(parent))
 	require.NoError(t, err)
 	assert.Equal(t, want, agentIdent.AgentTokenClaims.Scopes)
 }
@@ -721,12 +722,12 @@ func TestSchedAgentDeliverIDsIntersect(t *testing.T) {
 	ctx := context.Background()
 	parent := f.sessionAgent(t, "sched-deliver-p")
 	evt := withAgentRevision(t, f.srv, f.event("sched-deliver-c1"), parent.ID)
-	for _, d := range hubDeliveryPermissionList {
+	for _, d := range authz.HubDeliveryPermissionList {
 		require.Contains(t, evt.AuthorityCeiling.PermissionIDs, d)
 	}
 	require.NoError(t, f.fire(t, evt))
 	_, edge := f.child(t, "sched-deliver-c1")
-	for _, d := range hubDeliveryPermissionList {
+	for _, d := range authz.HubDeliveryPermissionList {
 		assert.Contains(t, edge.PermissionIDs, d)
 	}
 
@@ -734,7 +735,7 @@ func TestSchedAgentDeliverIDsIntersect(t *testing.T) {
 	// role otherwise (store-seeded).
 	var noDeliver []string
 	for _, p := range permissions.Registry {
-		if !slices.Contains(hubDeliveryPermissionList, p.ID) {
+		if !slices.Contains(authz.HubDeliveryPermissionList, p.ID) {
 			noDeliver = append(noDeliver, p.ID)
 		}
 	}
@@ -764,7 +765,7 @@ func TestSchedAgentDeliverIDsIntersect(t *testing.T) {
 	evt2.Payload = `{"agentName":"sched-deliver-c2"}`
 	require.NoError(t, f.fire(t, evt2), "guard: the fire creates the child")
 	_, edge2 := f.child(t, "sched-deliver-c2")
-	for _, d := range hubDeliveryPermissionList {
+	for _, d := range authz.HubDeliveryPermissionList {
 		assert.NotContains(t, edge2.PermissionIDs, d)
 	}
 	assert.Contains(t, edge2.PermissionIDs, "agent.create")
@@ -777,7 +778,7 @@ func TestSchedAgentDeliverIDsIntersect(t *testing.T) {
 	evt3.Payload = `{"agentName":"sched-deliver-c3"}`
 	require.NoError(t, f.fire(t, evt3), "guard: the fire creates the child")
 	_, edge3 := f.child(t, "sched-deliver-c3")
-	for _, d := range hubDeliveryPermissionList {
+	for _, d := range authz.HubDeliveryPermissionList {
 		assert.Contains(t, edge3.PermissionIDs, d)
 	}
 	assert.Contains(t, edge3.PermissionIDs, "agent.create")
@@ -868,17 +869,12 @@ func (d *softDeletingScheduledDispatcher) DispatchAgentCreateWithGather(ctx cont
 }
 
 func (d *softDeletingScheduledDispatcher) softDelete(agent *store.Agent) {
-	d.err = d.srv.store.WithTx(context.Background(), func(tx store.Store) error {
-		row, gerr := tx.GetAgent(context.Background(), agent.ID)
-		if gerr != nil {
-			return gerr
-		}
-		row.DeletedAt = time.Now()
-		if uerr := tx.UpdateAgent(context.Background(), row); uerr != nil {
-			return uerr
-		}
-		return d.srv.softDeleteAgentTx(context.Background(), tx, row, AuditActor{})
-	})
+	now := time.Now()
+	_, d.err = d.srv.store.FinalizeAgentDeletion(context.Background(), agent.ID, store.DeletionPredicate{}, store.DeletionFinalizeSoft,
+		store.DeletionFields{DeletedAt: &now},
+		func(ctx context.Context, tx store.Store, row *store.Agent, _ store.DeletionFinalizeMode) error {
+			return d.srv.softDeleteAgentTx(ctx, tx, row, AuditActor{})
+		})
 }
 
 // A scheduled child deleted while its synchronous dispatch was in flight
@@ -963,7 +959,7 @@ func TestSchedStartClaimOutcomes(t *testing.T) {
 				f.srv.SetDispatcher(&createHookDispatcher{AgentDispatcher: f.srv.GetDispatcher(), after: tc.after(f, &run)})
 			}
 			if tc.claimErr != nil {
-				f.srv.store = claimRefusingStore{Store: f.srv.store, err: tc.claimErr}
+				f.srv.store = newClaimRefusingStore(f.srv.store, tc.claimErr)
 			}
 			slug := name + "-c"
 

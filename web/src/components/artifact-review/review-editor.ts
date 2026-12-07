@@ -39,8 +39,10 @@ import { customElement, property, query, state } from 'lit/decorators.js';
 import { styleMap } from 'lit/directives/style-map.js';
 
 import type { ArtifactFile } from '../../client/artifacts.js';
-import { ReviewController } from './editor/controller.js';
-import type { NoteRequest } from './editor/controller.js';
+import type { OutOfMarkEdit } from '../../utils/critic-unmarked.js';
+import { ReviewController, followsLink } from './editor/controller.js';
+import type { ActiveLink, NoteRequest } from './editor/controller.js';
+import { isMacPlatform } from '../../utils/platform.js';
 import type { HintKind } from './editor/policy.js';
 import { commentNumber } from './editor/review.js';
 import type { ReviewChangeDetail } from './review-editor-loader.js';
@@ -59,6 +61,11 @@ interface CardState {
   hint: string;
 }
 
+interface LinkCardState {
+  anchor: Element;
+  href: string;
+}
+
 /** Space kept between the pinned toolbar and a caret scrolled into view. */
 const SCROLL_GAP_PX = 8;
 /** ProseMirror's default scroll margin, kept on every other side. */
@@ -72,6 +79,12 @@ export const EARLIER_COMMENT_HINT = 'Earlier comment: read-only';
 export class ScionReviewEditor extends LitElement {
   /** The review text to open (Markdown with CriticMarkup, LF line ends). */
   @property({ type: String }) content = '';
+  /**
+   * The unmodified base version text (LF line ends). When provided, marks
+   * absent from baseContent are restored as this reviewer's own (editable)
+   * while marks present in baseContent stay earlier (read-only).
+   */
+  @property({ type: String }) baseContent?: string;
   @property({ type: String }) artifactId = '';
   /** Version whose files links and images resolve in. */
   @property({ type: Number }) seq = 0;
@@ -85,17 +98,30 @@ export class ScionReviewEditor extends LitElement {
    * below it when it scrolls them into view.
    */
   @property({ attribute: false }) scrollInset = 0;
+  /** Out-of-mark edits to highlight and flag in the right margin (ptone/scion#7506). */
+  @property({ attribute: false }) outOfMarkEdits: OutOfMarkEdit[] = [];
+  /** 0-based index of the currently focused out-of-mark edit, or -1. */
+  @property({ type: Number }) activeOutOfMarkIndex = -1;
 
   @state() private card: CardState | null = null;
+  @state() private linkCard: LinkCardState | null = null;
+  @state() private flagTops: number[] = [];
+  @state() private openOomIndex: number | null = null;
 
   @query('.editor-root') private root?: HTMLElement;
+  @query('.link-card') private linkCardEl?: HTMLElement;
+  @query('.link-card-open') private linkCardOpenBtn?: HTMLButtonElement;
   @query('scion-review-note-dialog') private dialog?: ScionReviewNoteDialog;
 
   private controller: ReviewController | null = null;
-  /** The text last loaded or reported, to tell outside changes from echoes. */
+  /** The text last loaded or flushed, to tell outside changes from echoes. */
   private known = '';
+  /** The text last loaded or emitted in review-change. */
+  private lastReported = '';
   private changeTimer: ReturnType<typeof setTimeout> | null = null;
   private starting: Promise<void> | null = null;
+  /** Prevents focus returning after Escape from immediately re-opening the link card. */
+  private suppressLinkCardOnFocus = false;
 
   static override styles = [
     reviewEditorStyles,
@@ -124,10 +150,20 @@ export class ScionReviewEditor extends LitElement {
   }
 
   override updated(changed: PropertyValues<this>): void {
-    if (changed.has('content') && this.controller && this.content !== this.known) {
+    if (
+      (changed.has('content') || changed.has('baseContent')) &&
+      this.controller &&
+      (this.content !== this.known || changed.has('baseContent'))
+    ) {
       this.open(this.content);
     }
     if (changed.has('scrollInset')) this.applyScrollInset();
+    if ((changed.has('outOfMarkEdits') || changed.has('activeOutOfMarkIndex')) && this.controller) {
+      if (this.openOomIndex !== null && this.openOomIndex >= this.outOfMarkEdits.length) {
+        this.openOomIndex = null;
+      }
+      this.syncOutOfMarkEdits();
+    }
   }
 
   /**
@@ -176,6 +212,7 @@ export class ScionReviewEditor extends LitElement {
         askNote: (req) => this.askNote(req),
         onHint: (kind) => this.emit('review-hint', { kind }),
         onChange: () => this.scheduleChange(),
+        onLinkChange: (link) => this.setLinkCard(link),
       });
     } catch (err) {
       console.error('review editor: could not start', err);
@@ -195,9 +232,11 @@ export class ScionReviewEditor extends LitElement {
     view.dom.setAttribute('aria-describedby', 'mode-note');
     view.dom.addEventListener('blur', () => this.flushChange(true));
     view.dom.addEventListener('mouseover', this.onPointer);
-    view.dom.addEventListener('focusin', this.onPointer);
+    view.dom.addEventListener('focusin', this.onEditorFocusIn);
     view.dom.addEventListener('mouseleave', this.hideCard);
-    view.dom.addEventListener('focusout', this.hideCard);
+    view.dom.addEventListener('focusout', this.onEditorFocusOut);
+    view.dom.addEventListener('click', this.onEditorClick);
+    view.dom.addEventListener('keydown', this.onEditorKeyDown);
     this.applyScrollInset();
     this.open(this.content);
   }
@@ -206,8 +245,13 @@ export class ScionReviewEditor extends LitElement {
     if (!this.controller) return;
     this.clearTimer();
     this.known = text;
-    if (this.controller.load(text)) {
+    this.lastReported = text;
+    if (this.controller.load(text, this.baseContent)) {
+      this.syncOutOfMarkEdits();
       this.emit('review-ready', {});
+      if (this.controller.baseFailClosed) {
+        this.emit('review-hint', { kind: 'unmarked-source' });
+      }
     } else {
       this.emit('review-load-failed', {});
     }
@@ -247,6 +291,90 @@ export class ScionReviewEditor extends LitElement {
     this.controller?.focus();
   }
 
+  /**
+   * Scrolls the i-th out-of-mark edit into view, highlights it, and opens its
+   * per-flag revert popover (ptone/scion#7506).
+   */
+  revealOutOfMarkEdit(index: number): void {
+    if (index < 0 || index >= this.outOfMarkEdits.length) return;
+    this.activeOutOfMarkIndex = index;
+    this.openOomIndex = index;
+    if (this.controller) {
+      this.syncOutOfMarkEdits();
+      this.controller.revealOutOfMarkEdit(index);
+    }
+  }
+
+  private syncOutOfMarkEdits(): void {
+    if (!this.controller) return;
+    const source = this.known || this.content;
+    this.controller.setOutOfMarkEdits(this.outOfMarkEdits, source, this.activeOutOfMarkIndex);
+    this.measureFlagTops();
+  }
+
+  private measureFlagTops(): void {
+    const count = this.outOfMarkEdits.length;
+    if (count === 0) {
+      if (this.flagTops.length > 0) this.flagTops = [];
+      return;
+    }
+    const rootRect = this.root?.getBoundingClientRect();
+    const tops: number[] = [];
+    let prevBottom = -Infinity;
+    for (let i = 0; i < count; i++) {
+      const marker = this.root?.querySelector(`[data-oom-index="${i}"]`) as HTMLElement | null;
+      let y = i * 32 + 12;
+      if (marker && rootRect && rootRect.height > 0) {
+        const r = marker.getBoundingClientRect();
+        if (r.height > 0 || r.top > 0) {
+          y = Math.max(4, Math.round(r.top - rootRect.top));
+        }
+      }
+      if (y < prevBottom + 4) y = prevBottom + 4;
+      tops.push(y);
+      prevBottom = y + 28;
+    }
+    this.flagTops = tops;
+  }
+
+  private onFlagClick(index: number): void {
+    this.openOomIndex = this.openOomIndex === index ? null : index;
+    this.emit('review-select-unmarked', { index });
+    if (this.openOomIndex !== null) {
+      this.controller?.revealOutOfMarkEdit(index);
+    }
+  }
+
+  private onRevertFlag(index: number): void {
+    const edit = this.outOfMarkEdits[index];
+    if (!edit) return;
+    this.openOomIndex = null;
+    this.emit('review-revert-unmarked', { edit, index });
+  }
+
+  private oomSummary(edit: OutOfMarkEdit): { title: string; detail: string } {
+    const clip = (s: string): string => {
+      const oneLine = s.replace(/\n/g, '↵');
+      return oneLine.length > 48 ? `${oneLine.slice(0, 47)}…` : oneLine;
+    };
+    if (edit.kind === 'deleted') {
+      return {
+        title: `Deleted text outside marks (line ${edit.line})`,
+        detail: `Removed: "${clip(edit.expected)}"`,
+      };
+    }
+    if (edit.kind === 'inserted') {
+      return {
+        title: `Added text outside marks (line ${edit.line})`,
+        detail: `Added: "${clip(edit.actual)}"`,
+      };
+    }
+    return {
+      title: `Changed text outside marks (line ${edit.line})`,
+      detail: `"${clip(edit.expected)}" → "${clip(edit.actual)}"`,
+    };
+  }
+
   private emit(name: string, detail: object): void {
     this.dispatchEvent(new CustomEvent(name, { detail, bubbles: true, composed: true }));
   }
@@ -265,15 +393,112 @@ export class ScionReviewEditor extends LitElement {
   private flushChange(blur = false): void {
     if (!this.controller?.dirty) return;
     const text = this.flush();
-    if (text === null) return;
+    if (text === null || text === this.lastReported) return;
+    this.lastReported = text;
     const detail: ReviewChangeDetail = { text, blur };
     this.emit('review-change', detail);
   }
 
   private askNote(req: NoteRequest): Promise<string | null> {
     this.card = null;
+    this.linkCard = null;
     return this.dialog ? this.dialog.ask(req) : Promise.resolve(null);
   }
+
+  private setLinkCard(link: ActiveLink | null): void {
+    if (!link) {
+      if (this.linkCard) this.linkCard = null;
+      return;
+    }
+    if (this.linkCard?.anchor === link.anchor && this.linkCard.href === link.target.href) return;
+    this.linkCard = { anchor: link.anchor, href: link.target.href };
+  }
+
+  private syncLinkCard(target?: EventTarget | null): void {
+    if (!this.controller) return;
+    const elLink = target ? this.controller.activeLinkForElement(target) : null;
+    this.setLinkCard(elLink ?? this.controller.activeLink());
+  }
+
+  private onEditorClick = (e: Event): void => {
+    if (e instanceof MouseEvent && followsLink(e, isMacPlatform())) return;
+    this.syncLinkCard(e.target);
+  };
+
+  private onEditorFocusIn = (e: Event): void => {
+    this.onPointer(e);
+    if (this.suppressLinkCardOnFocus) return;
+    this.syncLinkCard(e.target);
+  };
+
+  private onEditorFocusOut = (e: FocusEvent): void => {
+    this.hideCard();
+    const next = e.relatedTarget as Node | null;
+    if (next && (this.linkCardEl?.contains(next) || this.controller?.view.dom.contains(next))) {
+      return;
+    }
+    this.linkCard = null;
+  };
+
+  /**
+   * Keyboard reachability for the link card (ptone/scion#6874): while the
+   * link card is visible and ProseMirror did not claim the key (tables and
+   * lists handle Tab first), unmodified Tab moves focus directly to the
+   * Open button and Escape dismisses the card.
+   */
+  private onEditorKeyDown = (e: KeyboardEvent): void => {
+    if (e.defaultPrevented || !this.linkCard) return;
+    if (e.key === 'Tab' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const btn = this.linkCardOpenBtn;
+      if (btn) {
+        e.preventDefault();
+        btn.focus();
+      }
+      return;
+    }
+    if (e.key === 'Escape' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      this.linkCard = null;
+    }
+  };
+
+  private onLinkCardMouseDown = (e: MouseEvent): void => {
+    // Keep focus and selection in the editor on mouse press so browsers that
+    // do not focus <button> on click (Safari/Firefox on macOS) do not blur the
+    // editor with relatedTarget === null and unmount the card before click fires.
+    e.preventDefault();
+  };
+
+  private onOpenLink = (): void => {
+    if (!this.controller || !this.linkCard) return;
+    this.controller.openActiveLink(this.linkCard.anchor);
+  };
+
+  private onLinkCardKeyDown = (e: KeyboardEvent): void => {
+    if (e.key === 'Escape' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      this.linkCard = null;
+      this.suppressLinkCardOnFocus = true;
+      try {
+        this.focusEditor();
+      } finally {
+        this.suppressLinkCardOnFocus = false;
+      }
+      return;
+    }
+    if (e.key === 'Tab' && e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      this.focusEditor();
+    }
+  };
+
+  private onLinkCardFocusOut = (e: FocusEvent): void => {
+    const next = e.relatedTarget as Node | null;
+    if (next && (this.linkCardEl?.contains(next) || this.controller?.view.dom.contains(next))) {
+      return;
+    }
+    this.linkCard = null;
+  };
 
   /** Shows the comment card for a comment badge under the pointer or focus. */
   private onPointer = (e: Event): void => {
@@ -308,16 +533,75 @@ export class ScionReviewEditor extends LitElement {
   };
 
   override render(): TemplateResult {
+    const hasOom = this.outOfMarkEdits.length > 0;
+    const openEdit =
+      this.openOomIndex !== null ? (this.outOfMarkEdits[this.openOomIndex] ?? null) : null;
+    const openFlagAnchor =
+      this.openOomIndex !== null
+        ? this.renderRoot.querySelector(`.oom-flag[data-flag-index="${this.openOomIndex}"]`)
+        : null;
+    const openSummary = openEdit ? this.oomSummary(openEdit) : null;
     return html`
       <span id="mode-note" class="visually-hidden"
         >Suggest mode: your edits are recorded as suggestions.</span
       >
-      <div
-        class="editor-root"
-        style=${styleMap({ '--review-scroll-inset': `${this.insetTop}px` })}
-      ></div>
+      <div class="editor-shell ${hasOom ? 'has-oom' : ''}">
+        <div
+          class="editor-root"
+          style=${styleMap({ '--review-scroll-inset': `${this.insetTop}px` })}
+        ></div>
+        ${hasOom
+          ? html`<div class="oom-margin" role="region" aria-label="Out-of-mark edit flags">
+              ${this.outOfMarkEdits.map((edit, idx) => {
+                const top = this.flagTops[idx] ?? idx * 32 + 12;
+                const active = idx === this.activeOutOfMarkIndex;
+                return html`<button
+                  type="button"
+                  class="oom-flag ${active ? 'active' : ''}"
+                  data-flag-index=${idx}
+                  style=${styleMap({ top: `${top}px` })}
+                  aria-label=${`Out-of-mark edit ${idx + 1} of ${this.outOfMarkEdits.length} on line ${edit.line}`}
+                  aria-current=${active ? 'location' : nothing}
+                  @click=${(): void => this.onFlagClick(idx)}
+                >
+                  <sl-icon name="flag-fill" aria-hidden="true"></sl-icon>
+                </button>`;
+              })}
+            </div>`
+          : nothing}
+      </div>
+      ${openEdit && openSummary
+        ? html`<sl-popup
+            class="oom-popup"
+            active
+            placement="left-start"
+            distance="6"
+            flip
+            shift
+            .anchor=${openFlagAnchor ?? undefined}
+          >
+            <div class="oom-card" role="dialog" aria-label="Out-of-mark edit">
+              <div class="oom-card-title">
+                <sl-icon name="flag-fill" aria-hidden="true"></sl-icon>
+                ${openSummary.title}
+              </div>
+              <div class="oom-card-detail">${openSummary.detail}</div>
+              <div class="oom-card-actions">
+                <button
+                  type="button"
+                  class="oom-revert-btn"
+                  @click=${(): void => this.onRevertFlag(this.openOomIndex!)}
+                >
+                  <sl-icon name="arrow-counterclockwise" aria-hidden="true"></sl-icon>
+                  Revert
+                </button>
+              </div>
+            </div>
+          </sl-popup>`
+        : nothing}
       ${this.card
         ? html`<sl-popup
+            class="comment-popup"
             active
             placement="bottom-start"
             distance="6"
@@ -330,6 +614,32 @@ export class ScionReviewEditor extends LitElement {
               </div>
               <div class="card-note">${this.card.note}</div>
               <div class="card-hint">${this.card.hint}</div>
+            </div>
+          </sl-popup>`
+        : nothing}
+      ${this.linkCard
+        ? html`<sl-popup
+            class="link-popup"
+            active
+            placement="bottom-start"
+            distance="6"
+            flip
+            shift
+            .anchor=${this.linkCard.anchor}
+          >
+            <div
+              class="link-card"
+              role="group"
+              aria-label="Link"
+              @mousedown=${this.onLinkCardMouseDown}
+              @keydown=${this.onLinkCardKeyDown}
+              @focusout=${this.onLinkCardFocusOut}
+            >
+              <span class="link-card-url">${this.linkCard.href}</span>
+              <button type="button" class="link-card-open" @click=${this.onOpenLink}>
+                Open
+                <sl-icon name="box-arrow-up-right" aria-hidden="true"></sl-icon>
+              </button>
             </div>
           </sl-popup>`
         : nothing}

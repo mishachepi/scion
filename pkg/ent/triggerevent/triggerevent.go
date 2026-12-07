@@ -40,8 +40,14 @@ const (
 	FieldHeaders = "headers"
 	// FieldPayload holds the string denoting the payload field in the database.
 	FieldPayload = "payload"
+	// FieldPayloadRef holds the string denoting the payload_ref field in the database.
+	FieldPayloadRef = "payload_ref"
 	// FieldPayloadBytes holds the string denoting the payload_bytes field in the database.
 	FieldPayloadBytes = "payload_bytes"
+	// FieldFacts holds the string denoting the facts field in the database.
+	FieldFacts = "facts"
+	// FieldOrigin holds the string denoting the origin field in the database.
+	FieldOrigin = "origin"
 	// FieldStatus holds the string denoting the status field in the database.
 	FieldStatus = "status"
 	// FieldMatchCount holds the string denoting the match_count field in the database.
@@ -74,7 +80,10 @@ var Columns = []string{
 	FieldLists,
 	FieldHeaders,
 	FieldPayload,
+	FieldPayloadRef,
 	FieldPayloadBytes,
+	FieldFacts,
+	FieldOrigin,
 	FieldStatus,
 	FieldMatchCount,
 	FieldFireCount,
@@ -114,8 +123,14 @@ var (
 	DefaultHeaders string
 	// DefaultPayload holds the default value on creation for the "payload" field.
 	DefaultPayload string
+	// DefaultPayloadRef holds the default value on creation for the "payload_ref" field.
+	DefaultPayloadRef string
 	// DefaultPayloadBytes holds the default value on creation for the "payload_bytes" field.
 	DefaultPayloadBytes int
+	// DefaultFacts holds the default value on creation for the "facts" field.
+	DefaultFacts string
+	// DefaultOrigin holds the default value on creation for the "origin" field.
+	DefaultOrigin string
 	// DefaultStatus holds the default value on creation for the "status" field.
 	DefaultStatus string
 	// DefaultMatchCount holds the default value on creation for the "match_count" field.
@@ -201,9 +216,24 @@ func ByPayload(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldPayload, opts...).ToFunc()
 }
 
+// ByPayloadRef orders the results by the payload_ref field.
+func ByPayloadRef(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldPayloadRef, opts...).ToFunc()
+}
+
 // ByPayloadBytes orders the results by the payload_bytes field.
 func ByPayloadBytes(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldPayloadBytes, opts...).ToFunc()
+}
+
+// ByFacts orders the results by the facts field.
+func ByFacts(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldFacts, opts...).ToFunc()
+}
+
+// ByOrigin orders the results by the origin field.
+func ByOrigin(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldOrigin, opts...).ToFunc()
 }
 
 // ByStatus orders the results by the status field.

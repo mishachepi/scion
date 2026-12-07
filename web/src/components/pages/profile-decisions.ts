@@ -25,10 +25,12 @@
  */
 
 import { LitElement, css, html, nothing, type TemplateResult } from 'lit';
-import { customElement, property } from 'lit/decorators.js';
+import { customElement, property, state } from 'lit/decorators.js';
 import { repeat } from 'lit/directives/repeat.js';
 
 import type { PageData } from '../../shared/types.js';
+import type { PreviewTarget } from '../shared/chat/chat-file-preview.js';
+import type { DecisionArtifactOpenDetail } from '../shared/chat/chat-decisions.js';
 import { dispatchPageTitle } from '../../client/page-title.js';
 import type {
   ProjectDecisionActorView,
@@ -37,20 +39,21 @@ import type {
   ProjectDecisionPromptView,
 } from '../../client/project-decisions.js';
 import {
-  buildProfileDecisionsUrlSearch,
   dispatchProfileDecisionsCountChanged,
   dispatchProfileDecisionsNotFound,
+  fetchProfileDecisionSuggestions,
   fetchProfileMadeDecisions,
   fetchProfilePendingDecisions,
   type ProfileDecisionMadeGroupView,
   type ProfileMadeDecisionsResponse,
   type ProfilePendingDecisionsResponse,
 } from '../../client/profile-decisions.js';
+import type { RemoteValueSuggestionProvider } from '../../shared/filter-query/suggest.js';
 import { stateManager } from '../../client/state.js';
 import { DisplayZoneController } from '../../utils/display-zone-controller.js';
+import { DialogKeyboardController } from '../shared/dialog-keyboard.js';
 import type {
   DecisionsFilterPatch,
-  DecisionsFilterTag,
   DecisionsSearchInputDetail,
 } from '../shared/decisions-filter-panel.js';
 import '../shared/decisions-filter-panel.js';
@@ -61,6 +64,7 @@ import {
 import { DecisionsPageController } from '../shared/decisions-page-controller.js';
 import {
   decisionsPageSharedStyles,
+  madeRetentionNoticeText,
   renderBulkDismissDialog,
   renderDateRangeError,
   renderDecisionsErrorState,
@@ -68,6 +72,7 @@ import {
   renderLoadMoreFooter,
   renderMadeEmptyState,
   renderMadeItem,
+  renderMadeRetentionNotice,
   renderMadeTableAndMobileList,
   renderNoMatchState,
   renderPendingEmptyState,
@@ -77,7 +82,6 @@ import {
   renderWaitingOnOthersSection,
   renderWaitingTabBadge,
 } from '../shared/decisions-views.js';
-import type { FacetChangeDetail, FacetComboboxOption } from '../shared/facet-combobox.js';
 import { inboxTabStripStyles, renderInboxTabStrip } from '../shared/inbox-tabs.js';
 import './not-found.js';
 
@@ -90,6 +94,7 @@ interface PendingProjectGroup {
 @customElement('scion-page-profile-decisions')
 export class ScionPageProfileDecisions extends LitElement {
   readonly _zone = new DisplayZoneController(this);
+  readonly _dialogKeyboard = new DialogKeyboardController(this);
 
   @property({ type: Object })
   pageData: PageData | null = null;
@@ -126,6 +131,7 @@ export class ScionPageProfileDecisions extends LitElement {
         limit,
         filter,
         signal,
+        validateQuery: this.ctrl.validateDialectQuery,
       }),
     fetchMade: ({ sort, cursor, limit, filter, signal }): Promise<ProfileMadeDecisionsResponse> =>
       fetchProfileMadeDecisions(filter, {
@@ -133,6 +139,7 @@ export class ScionPageProfileDecisions extends LitElement {
         cursor,
         limit,
         signal,
+        validateQuery: this.ctrl.validateDialectQuery,
       }),
   });
 
@@ -146,6 +153,11 @@ export class ScionPageProfileDecisions extends LitElement {
         gap: 0.6rem;
         flex-wrap: wrap;
         margin: 0 0 0.25rem;
+      }
+
+      .sort-bar[slot='dialect-leading'] {
+        margin: 0;
+        flex-shrink: 0;
       }
 
       .sort-bar sl-radio-group::part(form-control-label) {
@@ -171,11 +183,6 @@ export class ScionPageProfileDecisions extends LitElement {
         background: var(--scion-primary, #3b82f6);
         color: var(--scion-primary-text, #ffffff);
         border-color: var(--scion-primary, #3b82f6);
-      }
-
-      scion-decisions-filter-panel > scion-facet-combobox[slot='leading-controls'] {
-        flex: 1 1 11rem;
-        min-width: 10rem;
       }
 
       sl-alert[data-truncated-projects] {
@@ -208,32 +215,11 @@ export class ScionPageProfileDecisions extends LitElement {
         margin-left: auto;
         font-size: 0.8125rem;
       }
-
-      @media (max-width: 760px) {
-        scion-decisions-filter-panel > scion-facet-combobox[slot='leading-controls'] {
-          flex: 1 1 auto;
-          width: 100%;
-          min-width: 0;
-        }
-      }
     `,
   ];
 
   private readonly resolveProjectName = (ref: ProjectDecisionProjectRef | undefined): string =>
     this.ctrl.projectDisplayName(ref);
-
-  private get projectFacetOptions(): FacetComboboxOption[] {
-    return this.ctrl.facetsProjects.map((p) => ({
-      value: p.id,
-      label: p.name || p.slug || p.id,
-    }));
-  }
-
-  private get projectExtraTags(): DecisionsFilterTag[] {
-    if (!this.ctrl.filterProject) return [];
-    const name = this.ctrl.projectDisplayName(undefined, this.ctrl.filterProject);
-    return [{ key: 'project', label: `Project: ${name}` }];
-  }
 
   /** D5: Conversation facet options show their project as the muted combobox suffix. */
   private get profileConversationFacets(): ProjectDecisionConversationView[] {
@@ -294,9 +280,9 @@ export class ScionPageProfileDecisions extends LitElement {
     }
   }
 
-  private renderSortBar(): TemplateResult {
+  private renderSortBar(slotName?: string): TemplateResult {
     return html`
-      <div class="sort-bar" data-sort-bar>
+      <div class="sort-bar" data-sort-bar slot=${slotName ?? nothing}>
         <sl-radio-group
           size="small"
           data-sort-switch
@@ -325,51 +311,74 @@ export class ScionPageProfileDecisions extends LitElement {
     `;
   }
 
+  private readonly provideRemoteValueSuggestions: RemoteValueSuggestionProvider = (
+    key,
+    prefix,
+    signal
+  ) => {
+    const trunc = this.ctrl.facetsTruncated;
+    const isTruncated =
+      (key === 'agent' && Boolean(trunc.agents)) ||
+      (key === 'conversation' && Boolean(trunc.conversations)) ||
+      (key === 'by' && Boolean(trunc.answerers));
+    if (!isTruncated) return null;
+    return fetchProfileDecisionSuggestions({
+      key,
+      prefix,
+      signal,
+    }).then((res) => ({
+      values: res.values,
+      total: res.total,
+      emptyLabel: key === 'agent' ? 'agents' : key === 'by' ? 'answerers' : 'conversations',
+    }));
+  };
+
   private renderFilterPanel(): TemplateResult {
     return html`
       <scion-decisions-filter-panel
         scope="profile"
         .supportsSearch=${this.ctrl.supportsSearch}
+        .remoteValueSuggestions=${this.provideRemoteValueSuggestions}
         .tab=${this.ctrl.activeTab}
         .q=${this.ctrl.filterQ}
         .searchText=${this.ctrl.searchDraft}
+        .project=${this.ctrl.filterProject}
         .conversation=${this.ctrl.filterConversation}
         .agent=${this.ctrl.filterAgent}
         .user=${this.ctrl.filterUser}
         .provenance=${this.ctrl.filterProvenance}
         .from=${this.ctrl.filterFrom}
         .to=${this.ctrl.filterTo}
-        .extraTags=${this.projectExtraTags}
         .currentUserId=${this.ctrl.currentUserId}
+        .projects=${this.ctrl.facetsProjects}
         .conversations=${this.profileConversationFacets}
         .agents=${this.profileAgentFacets}
         .answerers=${this.ctrl.facetsAnswerers}
         @decisions-search-input=${(e: CustomEvent<DecisionsSearchInputDetail>): void =>
           this.ctrl.onSearchInput(e.detail)}
+        @decisions-query-commit=${(e: CustomEvent<{ q: string }>): void =>
+          this.ctrl.applyDialectQueryCommit(e.detail.q)}
         @decisions-filter-change=${(e: CustomEvent<DecisionsFilterPatch>): void =>
           this.ctrl.applyFilterPatch(e.detail)}
         @decisions-filters-clear=${this.ctrl.clearFilters}
       >
-        <scion-facet-combobox
-          slot="leading-controls"
-          data-filter="project"
-          label="Project"
-          placeholder="Any"
-          .options=${this.projectFacetOptions}
-          .value=${this.ctrl.filterProject}
-          @facet-change=${(e: CustomEvent<FacetChangeDetail>): void =>
-            this.ctrl.applyFilterPatch({ project: e.detail.value })}
-        ></scion-facet-combobox>
+        ${this.renderSortBar('dialect-leading')}
       </scion-decisions-filter-panel>
     `;
   }
 
   private renderTruncatedBanner(): TemplateResult | typeof nothing {
-    if (!this.ctrl.truncatedProjects || this.ctrl.filterProject) return nothing;
+    if (
+      !this.ctrl.truncatedProjects ||
+      this.ctrl.filterProject ||
+      this.ctrl.hasPositiveProjectDialectFilter
+    ) {
+      return nothing;
+    }
     return html`
       <sl-alert variant="primary" open data-truncated-projects>
         <sl-icon slot="icon" name="info-circle"></sl-icon>
-        Showing your 200 most recently active projects; pick a project to see others
+        Showing your 200 most recently active projects; only those 200 projects are searched.
       </sl-alert>
     `;
   }
@@ -429,15 +438,11 @@ export class ScionPageProfileDecisions extends LitElement {
         </sl-tab>
 
         <sl-tab-panel name="pending" ?active=${this.ctrl.activeTab === 'pending'}>
-          ${this.ctrl.activeTab === 'pending'
-            ? html`${this.renderSortBar()}${this.renderFilterPanel()}`
-            : nothing}
+          ${this.ctrl.activeTab === 'pending' ? this.renderFilterPanel() : nothing}
           ${this.renderPendingPanel()}
         </sl-tab-panel>
         <sl-tab-panel name="made" ?active=${this.ctrl.activeTab === 'made'}>
-          ${this.ctrl.activeTab === 'made'
-            ? html`${this.renderSortBar()}${this.renderFilterPanel()}`
-            : nothing}
+          ${this.ctrl.activeTab === 'made' ? this.renderFilterPanel() : nothing}
           ${this.renderMadePanel()}
         </sl-tab-panel>
       </sl-tab-group>
@@ -452,8 +457,30 @@ export class ScionPageProfileDecisions extends LitElement {
         onCancel: this.ctrl.closeBulkDismissDialog,
         onConfirm: () => void this.ctrl.confirmBulkDismiss(),
       })}
+      ${this.previewTarget
+        ? html`<scion-chat-file-preview
+            .target=${this.previewTarget}
+            .currentUserId=${this.ctrl.currentUserId}
+            @chat-file-preview-close=${(): void => {
+              this.previewTarget = null;
+            }}
+          ></scion-chat-file-preview>`
+        : nothing}
     `;
   }
+
+  @state()
+  private previewTarget: PreviewTarget | null = null;
+
+  private readonly onArtifactOpen = (e: CustomEvent<DecisionArtifactOpenDetail>): void => {
+    void import('../shared/chat/chat-file-preview.js');
+    this.previewTarget = {
+      kind: 'artifact',
+      id: e.detail.id,
+      seq: e.detail.seq,
+      name: e.detail.title || 'Artifact',
+    };
+  };
 
   private renderPendingPanel(): TemplateResult {
     if (this.ctrl.pendingLoading) {
@@ -508,6 +535,7 @@ export class ScionPageProfileDecisions extends LitElement {
                       onDismissTooRecent: this.ctrl.onPromptDismissTooRecent,
                       onAnswered: this.ctrl.onPromptDecisionAnswered,
                       onJump: this.ctrl.onPromptMessageJump,
+                      onArtifactOpen: this.onArtifactOpen,
                     })
                 )}
           `}
@@ -561,6 +589,7 @@ export class ScionPageProfileDecisions extends LitElement {
               onDismissTooRecent: this.ctrl.onPromptDismissTooRecent,
               onAnswered: this.ctrl.onPromptDecisionAnswered,
               onJump: this.ctrl.onPromptMessageJump,
+              onArtifactOpen: this.onArtifactOpen,
             })
         )}
       </section>
@@ -573,6 +602,13 @@ export class ScionPageProfileDecisions extends LitElement {
     const isEmpty = isByProject
       ? this.ctrl.madeGroups.length === 0
       : this.ctrl.madeEntries.length === 0;
+    const retentionNotice = madeRetentionNoticeText({
+      scope: 'profile',
+      flagEnabled: this.ctrl.decisionRetentionEnabled,
+      profileRetention: this.ctrl.profileRetention,
+      filteredProject: this.ctrl.filterProject,
+      projects: this.ctrl.facetsProjects,
+    });
 
     return html`
       ${this.ctrl.hasDateRangeError ? renderDateRangeError() : nothing}
@@ -587,48 +623,40 @@ export class ScionPageProfileDecisions extends LitElement {
                 retryAttr: 'data-retry-made',
                 onRetry: () => void this.ctrl.loadMadePage({ mode: 'reset' }),
               })
-            : isEmpty
-              ? isFiltered
-                ? renderNoMatchState('made', this.ctrl.clearFilters)
-                : renderMadeEmptyState('profile')
-              : isByProject
-                ? repeat(
-                    this.ctrl.madeGroups,
-                    (g) => g.project.id,
-                    (g) => this.renderMadeProjectGroup(g)
-                  )
-                : html`
-                    ${renderMadeTableAndMobileList(this.ctrl.madeEntries, {
-                      currentUserId: this.ctrl.currentUserId,
-                      showProjectColumn: true,
-                      resolveProjectName: this.resolveProjectName,
-                      disclosure: this.ctrl.madeDisclosure,
-                    })}
-                    ${renderLoadMoreFooter({
-                      tab: 'made',
-                      nextCursor: this.ctrl.madeNextCursor,
-                      loadingMore: this.ctrl.madeLoadingMore,
-                      showEndFilteredNotice: isFiltered,
-                      onLoadMore: () => void this.ctrl.loadMadePage({ mode: 'append' }),
-                    })}
-                  `}
+            : html`
+                ${renderMadeRetentionNotice(retentionNotice)}
+                ${isEmpty
+                  ? isFiltered
+                    ? renderNoMatchState('made', this.ctrl.clearFilters)
+                    : renderMadeEmptyState('profile')
+                  : isByProject
+                    ? repeat(
+                        this.ctrl.madeGroups,
+                        (g) => g.project.id,
+                        (g) => this.renderMadeProjectGroup(g)
+                      )
+                    : html`
+                        ${renderMadeTableAndMobileList(this.ctrl.madeEntries, {
+                          currentUserId: this.ctrl.currentUserId,
+                          showProjectColumn: true,
+                          resolveProjectName: this.resolveProjectName,
+                          disclosure: this.ctrl.madeDisclosure,
+                        })}
+                        ${renderLoadMoreFooter({
+                          tab: 'made',
+                          nextCursor: this.ctrl.madeNextCursor,
+                          loadingMore: this.ctrl.madeLoadingMore,
+                          showEndFilteredNotice: isFiltered,
+                          onLoadMore: () => void this.ctrl.loadMadePage({ mode: 'append' }),
+                        })}
+                      `}
+              `}
     `;
   }
 
   private renderMadeProjectGroup(g: ProfileDecisionMadeGroupView): TemplateResult {
     const projectName = this.ctrl.projectDisplayName(g.project);
-    const drillSearch = buildProfileDecisionsUrlSearch({
-      tab: 'made',
-      sort: 'recent',
-      project: g.project.id,
-      q: this.ctrl.filterQ,
-      conversation: this.ctrl.filterConversation,
-      agent: this.ctrl.filterAgent,
-      user: this.ctrl.filterUser,
-      provenance: this.ctrl.filterProvenance,
-      from: this.ctrl.filterFrom,
-      to: this.ctrl.filterTo,
-    });
+    const drillSearch = this.ctrl.buildDrillDownMadeProjectSearch(g.project.id);
 
     return html`
       <section class="made-project-group" data-made-group=${g.project.id}>

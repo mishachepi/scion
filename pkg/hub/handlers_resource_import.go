@@ -23,6 +23,7 @@ import (
 	"sync"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
+	"github.com/GoogleCloudPlatform/scion/pkg/githubfetch"
 	"github.com/GoogleCloudPlatform/scion/pkg/hostedguard"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/permissions"
 	"github.com/GoogleCloudPlatform/scion/pkg/storage"
@@ -58,11 +59,20 @@ func allFailuresHaveCode(failures []ImportFailure, code string) bool {
 	return true
 }
 
+// ReimportStatusNotRefreshed is returned in ImportTemplatesResponse.Status
+// (and ResourceImportEvent.Status on the NDJSON done event) when a transient
+// rate limit prevents refreshing a template and its prior commit is kept.
+const ReimportStatusNotRefreshed = "not_refreshed"
+
 // ImportTemplatesResponse is returned after a direct template import completes.
 type ImportTemplatesResponse struct {
-	Templates []string        `json:"templates"`
-	Count     int             `json:"count"`
-	Failed    []ImportFailure `json:"failed,omitempty"`
+	Templates         []string        `json:"templates"`
+	Count             int             `json:"count"`
+	Failed            []ImportFailure `json:"failed,omitempty"`
+	Status            string          `json:"status,omitempty"`
+	Reason            string          `json:"reason,omitempty"`
+	KeptCommit        string          `json:"keptCommit,omitempty"`
+	RetryAfterSeconds int64           `json:"retryAfterSeconds,omitempty"`
 }
 
 // handleProjectImportTemplates imports templates directly from a remote URL into
@@ -201,7 +211,13 @@ func (s *Server) handleProjectImportResources(
 		if writeImportContentRefusal(w, err) {
 			return
 		}
-		writeError(w, http.StatusBadRequest, "import_failed", err.Error(), nil)
+		if writeImportRateLimitError(w, err) {
+			return
+		}
+		if writeImportBusyError(w, err) {
+			return
+		}
+		writeError(w, http.StatusBadRequest, "import_failed", importFetchErrorMessage(err), nil)
 		return
 	}
 
@@ -213,6 +229,10 @@ func (s *Server) handleProjectImportResources(
 		if allFailuresHaveCode(failures, ErrCodeInvalidAgentConfig) {
 			writeError(w, http.StatusUnprocessableEntity, ErrCodeInvalidAgentConfig,
 				strings.Join(reasons, "; "), nil)
+			return
+		}
+		if allFailuresHaveCode(failures, ErrCodeAppManaged) {
+			writeError(w, http.StatusConflict, ErrCodeAppManaged, strings.Join(reasons, "; "), nil)
 			return
 		}
 		writeError(w, http.StatusBadRequest, "import_failed",
@@ -406,7 +426,13 @@ func (s *Server) handleResourcesImport(w http.ResponseWriter, r *http.Request) {
 		if writeImportContentRefusal(w, err) {
 			return
 		}
-		writeError(w, http.StatusBadRequest, "import_failed", err.Error(), nil)
+		if writeImportRateLimitError(w, err) {
+			return
+		}
+		if writeImportBusyError(w, err) {
+			return
+		}
+		writeError(w, http.StatusBadRequest, "import_failed", importFetchErrorMessage(err), nil)
 		return
 	}
 
@@ -418,6 +444,10 @@ func (s *Server) handleResourcesImport(w http.ResponseWriter, r *http.Request) {
 		if allFailuresHaveCode(failures, ErrCodeInvalidAgentConfig) {
 			writeError(w, http.StatusUnprocessableEntity, ErrCodeInvalidAgentConfig,
 				strings.Join(reasons, "; "), nil)
+			return
+		}
+		if allFailuresHaveCode(failures, ErrCodeAppManaged) {
+			writeError(w, http.StatusConflict, ErrCodeAppManaged, strings.Join(reasons, "; "), nil)
 			return
 		}
 		writeError(w, http.StatusBadRequest, "import_failed",
@@ -505,6 +535,31 @@ func importErrorEvent(err error) ResourceImportEvent {
 	var invalidCfg *invalidAgentConfigError
 	if errors.As(err, &invalidCfg) {
 		return ResourceImportEvent{Type: ImportEventError, Code: ErrCodeInvalidAgentConfig, Reason: invalidCfg.PublicMessage()}
+	}
+	var ibe *importFetchBusyError
+	if errors.As(err, &ibe) {
+		return ResourceImportEvent{
+			Type:              ImportEventError,
+			Code:              ErrCodeImportFetchBusy,
+			Reason:            ibe.Error(),
+			RetryAfterSeconds: importFetchBusyRetryAfterSecs(ibe.RetryAfter),
+		}
+	}
+	var ife *importFetchError
+	if errors.As(err, &ife) {
+		code := ""
+		if ife.Kind == githubfetch.KindRateLimited {
+			code = "rate_limited"
+		}
+		return ResourceImportEvent{Type: ImportEventError, Code: code, Reason: ife.Message}
+	}
+	var rfe *reimportFetchError
+	if errors.As(err, &rfe) {
+		code := ""
+		if rfe.Kind == githubfetch.KindRateLimited {
+			code = "rate_limited"
+		}
+		return ResourceImportEvent{Type: ImportEventError, Code: code, Reason: rfe.Message}
 	}
 	return ResourceImportEvent{Type: ImportEventError, Reason: err.Error()}
 }
@@ -678,7 +733,13 @@ func (s *Server) handleProjectDiscoverResources(
 		if writeWorkspaceStorageUnavailable(w, err) {
 			return
 		}
-		writeError(w, http.StatusBadRequest, ErrCodeDiscoverFailed, err.Error(), nil)
+		if writeImportRateLimitError(w, err) {
+			return
+		}
+		if writeImportBusyError(w, err) {
+			return
+		}
+		writeError(w, http.StatusBadRequest, ErrCodeDiscoverFailed, importFetchErrorMessage(err), nil)
 		return
 	}
 
@@ -812,7 +873,13 @@ func (s *Server) handleResourcesDiscover(w http.ResponseWriter, r *http.Request)
 		if writeWorkspaceStorageUnavailable(w, err) {
 			return
 		}
-		writeError(w, http.StatusBadRequest, ErrCodeDiscoverFailed, err.Error(), nil)
+		if writeImportRateLimitError(w, err) {
+			return
+		}
+		if writeImportBusyError(w, err) {
+			return
+		}
+		writeError(w, http.StatusBadRequest, ErrCodeDiscoverFailed, importFetchErrorMessage(err), nil)
 		return
 	}
 

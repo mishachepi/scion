@@ -34,29 +34,39 @@ import { current, projectTrail, projectsRoot, type Named } from '../../client/cr
 import { dispatchPageTitle } from '../../client/page-title.js';
 import { projectDisplayName, projectLabelNow } from '../../client/project-label.js';
 import '../shared/breadcrumb.js';
+import type { PreviewTarget } from '../shared/chat/chat-file-preview.js';
+import type { DecisionArtifactOpenDetail } from '../shared/chat/chat-decisions.js';
 import {
+  fetchProjectDecisionSuggestions,
   fetchProjectMadeDecisions,
   fetchProjectPendingDecisions,
   type ProjectMadeDecisionsResponse,
   type ProjectPendingDecisionsResponse,
 } from '../../client/project-decisions.js';
+import type { RemoteValueSuggestionProvider } from '../../shared/filter-query/index.js';
 import { stateManager } from '../../client/state.js';
 import { DisplayZoneController } from '../../utils/display-zone-controller.js';
+import { DialogKeyboardController } from '../shared/dialog-keyboard.js';
 import type {
   DecisionsFilterPatch,
   DecisionsSearchInputDetail,
 } from '../shared/decisions-filter-panel.js';
 import '../shared/decisions-filter-panel.js';
 import { collectWaitingOnOthersItems } from '../shared/decisions-format.js';
-import { DecisionsPageController } from '../shared/decisions-page-controller.js';
+import {
+  DecisionsPageController,
+  isValidDecisionsDialectQuery,
+} from '../shared/decisions-page-controller.js';
 import {
   decisionsPageSharedStyles,
+  madeRetentionNoticeText,
   renderBulkDismissDialog,
   renderDateRangeError,
   renderDecisionsErrorState,
   renderDecisionsLoadingState,
   renderLoadMoreFooter,
   renderMadeEmptyState,
+  renderMadeRetentionNotice,
   renderMadeTableAndMobileList,
   renderNoMatchState,
   renderPendingEmptyState,
@@ -77,6 +87,7 @@ interface ProjectSummary {
 @customElement('scion-page-project-decisions')
 export class ScionPageProjectDecisions extends LitElement {
   readonly _zone = new DisplayZoneController(this);
+  readonly _dialogKeyboard = new DialogKeyboardController(this);
 
   @property({ type: Object })
   pageData: PageData | null = null;
@@ -116,12 +127,14 @@ export class ScionPageProjectDecisions extends LitElement {
         limit,
         filter,
         signal,
+        validateQuery: isValidDecisionsDialectQuery,
       }),
     fetchMade: ({ cursor, limit, filter, signal }): Promise<ProjectMadeDecisionsResponse> =>
       fetchProjectMadeDecisions(this.projectId, filter, {
         cursor,
         limit,
         signal,
+        validateQuery: isValidDecisionsDialectQuery,
       }),
   });
 
@@ -143,11 +156,35 @@ export class ScionPageProjectDecisions extends LitElement {
     }
   }
 
+  private readonly provideRemoteValueSuggestions: RemoteValueSuggestionProvider = (
+    key,
+    prefix,
+    signal
+  ) => {
+    if (!this.projectId) return null;
+    const trunc = this.ctrl.facetsTruncated;
+    const isTruncated =
+      (key === 'agent' && Boolean(trunc.agents)) ||
+      (key === 'conversation' && Boolean(trunc.conversations)) ||
+      (key === 'by' && Boolean(trunc.answerers));
+    if (!isTruncated) return null;
+    return fetchProjectDecisionSuggestions(this.projectId, {
+      key,
+      prefix,
+      signal,
+    }).then((res) => ({
+      values: res.values,
+      total: res.total,
+      emptyLabel: key === 'agent' ? 'agents' : key === 'by' ? 'answerers' : 'conversations',
+    }));
+  };
+
   private renderFilterPanel(): TemplateResult {
     return html`
       <scion-decisions-filter-panel
         scope="project"
         .supportsSearch=${this.ctrl.supportsSearch}
+        .remoteValueSuggestions=${this.provideRemoteValueSuggestions}
         .tab=${this.ctrl.activeTab}
         .q=${this.ctrl.filterQ}
         .searchText=${this.ctrl.searchDraft}
@@ -163,6 +200,8 @@ export class ScionPageProjectDecisions extends LitElement {
         .answerers=${this.ctrl.facetsAnswerers}
         @decisions-search-input=${(e: CustomEvent<DecisionsSearchInputDetail>): void =>
           this.ctrl.onSearchInput(e.detail)}
+        @decisions-query-commit=${(e: CustomEvent<{ q: string }>): void =>
+          this.ctrl.applyDialectQueryCommit(e.detail.q)}
         @decisions-filter-change=${(e: CustomEvent<DecisionsFilterPatch>): void =>
           this.ctrl.applyFilterPatch(e.detail)}
         @decisions-filters-clear=${this.ctrl.clearFilters}
@@ -268,8 +307,30 @@ export class ScionPageProjectDecisions extends LitElement {
         onCancel: this.ctrl.closeBulkDismissDialog,
         onConfirm: () => void this.ctrl.confirmBulkDismiss(),
       })}
+      ${this.previewTarget
+        ? html`<scion-chat-file-preview
+            .target=${this.previewTarget}
+            .currentUserId=${this.ctrl.currentUserId}
+            @chat-file-preview-close=${(): void => {
+              this.previewTarget = null;
+            }}
+          ></scion-chat-file-preview>`
+        : nothing}
     `;
   }
+
+  @state()
+  private previewTarget: PreviewTarget | null = null;
+
+  private readonly onArtifactOpen = (e: CustomEvent<DecisionArtifactOpenDetail>): void => {
+    void import('../shared/chat/chat-file-preview.js');
+    this.previewTarget = {
+      kind: 'artifact',
+      id: e.detail.id,
+      seq: e.detail.seq,
+      name: e.detail.title || 'Artifact',
+    };
+  };
 
   private renderPendingPanel(): TemplateResult {
     if (this.ctrl.pendingSearchTimeout) {
@@ -315,6 +376,7 @@ export class ScionPageProjectDecisions extends LitElement {
                   onDismissTooRecent: this.ctrl.onPromptDismissTooRecent,
                   onAnswered: this.ctrl.onPromptDecisionAnswered,
                   onJump: this.ctrl.onPromptMessageJump,
+                  onArtifactOpen: this.onArtifactOpen,
                 })
             )}
           `}
@@ -337,6 +399,11 @@ export class ScionPageProjectDecisions extends LitElement {
 
   private renderMadePanel(): TemplateResult {
     const isFiltered = this.ctrl.isMadeFiltered;
+    const retentionNotice = madeRetentionNoticeText({
+      scope: 'project',
+      flagEnabled: this.ctrl.decisionRetentionEnabled,
+      projectRetention: this.ctrl.projectRetention,
+    });
 
     return html`
       ${this.ctrl.hasDateRangeError ? renderDateRangeError() : nothing}
@@ -351,25 +418,28 @@ export class ScionPageProjectDecisions extends LitElement {
                 retryAttr: 'data-retry-made',
                 onRetry: () => void this.ctrl.loadMadePage({ mode: 'reset' }),
               })
-            : this.ctrl.madeEntries.length === 0
-              ? isFiltered
-                ? renderNoMatchState('made', this.ctrl.clearFilters)
-                : renderMadeEmptyState('project')
-              : html`
-                  ${renderMadeTableAndMobileList(this.ctrl.madeEntries, {
-                    currentUserId: this.ctrl.currentUserId,
-                    showProjectColumn: false,
-                    defaultProjectId: this.projectId,
-                    disclosure: this.ctrl.madeDisclosure,
-                  })}
-                  ${renderLoadMoreFooter({
-                    tab: 'made',
-                    nextCursor: this.ctrl.madeNextCursor,
-                    loadingMore: this.ctrl.madeLoadingMore,
-                    showEndFilteredNotice: isFiltered,
-                    onLoadMore: () => void this.ctrl.loadMadePage({ mode: 'append' }),
-                  })}
-                `}
+            : html`
+                ${renderMadeRetentionNotice(retentionNotice)}
+                ${this.ctrl.madeEntries.length === 0
+                  ? isFiltered
+                    ? renderNoMatchState('made', this.ctrl.clearFilters)
+                    : renderMadeEmptyState('project')
+                  : html`
+                      ${renderMadeTableAndMobileList(this.ctrl.madeEntries, {
+                        currentUserId: this.ctrl.currentUserId,
+                        showProjectColumn: false,
+                        defaultProjectId: this.projectId,
+                        disclosure: this.ctrl.madeDisclosure,
+                      })}
+                      ${renderLoadMoreFooter({
+                        tab: 'made',
+                        nextCursor: this.ctrl.madeNextCursor,
+                        loadingMore: this.ctrl.madeLoadingMore,
+                        showEndFilteredNotice: isFiltered,
+                        onLoadMore: () => void this.ctrl.loadMadePage({ mode: 'append' }),
+                      })}
+                    `}
+              `}
     `;
   }
 }

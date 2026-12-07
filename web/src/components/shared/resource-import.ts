@@ -35,8 +35,11 @@
 
 import { LitElement, html, css } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
+import { DialogKeyboardController, keyboardSafeDialogStyles } from './dialog-keyboard.js';
 
 import { apiFetch, extractApiError } from '../../client/api.js';
+import { detectScmProvider, scmProviderIcon } from '../../shared/scm.js';
+import { FEATURE_FLAGS_CHANGED_EVENT, scmMultiProviderEnabled } from '../../utils/feature-flags.js';
 
 export type ResourceImportKind = 'template' | 'harness-config';
 
@@ -71,6 +74,7 @@ interface ImportSummary {
 
 @customElement('scion-resource-import')
 export class ScionResourceImport extends LitElement {
+  readonly _dialogKeyboard = new DialogKeyboardController(this);
   /** Which resource type to import. */
   @property({ type: String })
   kind: ResourceImportKind = 'template';
@@ -107,6 +111,8 @@ export class ScionResourceImport extends LitElement {
   @state() private selectedNames: Set<string> = new Set();
 
   static override styles = css`
+    ${keyboardSafeDialogStyles}
+
     :host {
       display: block;
       margin-bottom: 1rem;
@@ -211,13 +217,35 @@ export class ScionResourceImport extends LitElement {
 
   private get placeholder(): string {
     if (this.mode === 'workspace') return this.defaultWorkspacePath;
+    if (scmMultiProviderEnabled()) {
+      return `https://host/org/repo/tree/main/${this.defaultWorkspacePath.replace(/^\//, '')}`;
+    }
     return `https://github.com/org/repo/tree/main/${this.defaultWorkspacePath.replace(/^\//, '')}`;
   }
 
+  private get urlPrefixIcon(): string {
+    if (!scmMultiProviderEnabled()) return 'github';
+    return scmProviderIcon(detectScmProvider(this.source)?.provider);
+  }
+
+  private boundOnFeatureFlagsChanged = (): void => {
+    this.requestUpdate();
+  };
+
   override connectedCallback(): void {
     super.connectedCallback();
+    if (typeof window !== 'undefined') {
+      window.addEventListener(FEATURE_FLAGS_CHANGED_EVENT, this.boundOnFeatureFlagsChanged);
+    }
     if (this.scope === 'project' && this.gitRemote && !this.source) {
       this.source = this.gitRemote;
+    }
+  }
+
+  override disconnectedCallback(): void {
+    super.disconnectedCallback();
+    if (typeof window !== 'undefined') {
+      window.removeEventListener(FEATURE_FLAGS_CHANGED_EVENT, this.boundOnFeatureFlagsChanged);
     }
   }
 
@@ -481,12 +509,17 @@ export class ScionResourceImport extends LitElement {
             this.source = '';
           }}
         >
-          <sl-icon slot="prefix" name=${this.mode === 'workspace' ? 'folder' : 'github'}></sl-icon>
+          <sl-icon
+            slot="prefix"
+            name=${this.mode === 'workspace' ? 'folder' : this.urlPrefixIcon}
+          ></sl-icon>
         </sl-input>
         <div class="hint">
           ${this.mode === 'workspace'
             ? 'Path within the project workspace — the default will be used if no path is provided'
-            : `GitHub URL to a ${this.kind} or ${this.noun} directory — supports arbitrary deep paths`}
+            : scmMultiProviderEnabled()
+              ? `Repository URL (GitHub, GitLab, Azure DevOps, or Bitbucket) to a ${this.kind} or ${this.noun} directory — supports arbitrary deep paths`
+              : `GitHub URL to a ${this.kind} or ${this.noun} directory — supports arbitrary deep paths`}
         </div>
       </div>
 

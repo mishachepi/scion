@@ -30,6 +30,7 @@ import (
 // Request kinds of a lock_wait line.
 const (
 	reqTx    = "tx"
+	reqConn  = "conn"
 	reqExec  = "exec"
 	reqQuery = "query"
 )
@@ -41,15 +42,19 @@ type probeKey struct{}
 type probe struct {
 	requested time.Time
 	acquired  atomic.Int64 // UnixNano; 0 until stamped
-	waiting   atomic.Bool  // still counted in Monitor.pending
 	mon       *Monitor
+	op        string      // resolved from the checkout stack when a recorder is attached
+	waiting   atomic.Bool // still counted in Monitor.pending
 }
 
-// stamp marks the probe acquired at now. Only the first call has effect.
-func (p *probe) stamp(now time.Time) {
+// stamp marks the probe acquired at now. Only the first call has effect and
+// returns true.
+func (p *probe) stamp(now time.Time) bool {
 	if p.acquired.CompareAndSwap(0, now.UnixNano()) {
 		p.stopWaiting()
+		return true
 	}
+	return false
 }
 
 func (p *probe) stopWaiting() {
@@ -58,14 +63,18 @@ func (p *probe) stopWaiting() {
 	}
 }
 
-// stampProbe stamps the probe carried by ctx, if any.
-func stampProbe(ctx context.Context, now time.Time) {
+// stampProbe stamps the probe carried by ctx, if any, and returns it along
+// with whether this call performed the first stamp.
+func stampProbe(ctx context.Context, now time.Time) (*probe, bool) {
 	if ctx == nil {
-		return
+		return nil, false
 	}
 	if p, ok := ctx.Value(probeKey{}).(*probe); ok && p.acquired.Load() == 0 {
-		p.stamp(now)
+		if p.stamp(now) {
+			return p, true
+		}
 	}
+	return nil, false
 }
 
 // EntDriver wraps an ent SQL driver so each request records how long it
@@ -102,15 +111,15 @@ func (d *EntDriver) Close() error { return d.inner.Close() }
 // The probe is finished in a defer, so a panic in the inner driver still
 // releases its pending count.
 func (d *EntDriver) Exec(ctx context.Context, query string, args, v any) (err error) {
-	ctx, p := d.start(ctx)
-	defer func() { d.finish(p, err, reqExec) }()
+	ctx, p := d.mon.startProbe(ctx)
+	defer func() { d.mon.finishProbe(p, err, reqExec) }()
 	return d.inner.Exec(ctx, query, args, v)
 }
 
 // Query implements dialect.ExecQuerier.
 func (d *EntDriver) Query(ctx context.Context, query string, args, v any) (err error) {
-	ctx, p := d.start(ctx)
-	defer func() { d.finish(p, err, reqQuery) }()
+	ctx, p := d.mon.startProbe(ctx)
+	defer func() { d.mon.finishProbe(p, err, reqQuery) }()
 	return d.inner.Query(ctx, query, args, v)
 }
 
@@ -121,31 +130,30 @@ func (d *EntDriver) Tx(ctx context.Context) (dialect.Tx, error) {
 
 // BeginTx starts a transaction with options, as *entsql.Driver does.
 func (d *EntDriver) BeginTx(ctx context.Context, opts *entsql.TxOptions) (tx dialect.Tx, err error) {
-	ctx, p := d.start(ctx)
-	defer func() { d.finish(p, err, reqTx) }()
+	ctx, p := d.mon.startProbe(ctx)
+	defer func() { d.mon.finishProbe(p, err, reqTx) }()
 	return d.inner.BeginTx(ctx, opts)
 }
 
-// start attaches a probe to ctx. A ctx that already carries one (defence in
-// depth; the wrapper's own child ctx never reaches caller code) is passed
+// startProbe attaches a probe to ctx. A ctx that already carries one (defence
+// in depth; the wrapper's own child ctx never reaches caller code) is passed
 // through, so one request yields one measurement.
-func (d *EntDriver) start(ctx context.Context) (context.Context, *probe) {
+func (m *Monitor) startProbe(ctx context.Context) (context.Context, *probe) {
 	if _, ok := ctx.Value(probeKey{}).(*probe); ok {
 		return ctx, nil
 	}
-	p := &probe{requested: d.mon.now(), mon: d.mon}
+	p := &probe{requested: m.now(), mon: m}
 	p.waiting.Store(true)
-	d.mon.pendingInc()
+	m.pendingInc()
 	return context.WithValue(ctx, probeKey{}, p), p
 }
 
-// finish computes the wait and records it.
-func (d *EntDriver) finish(p *probe, err error, req string) {
+// finishProbe computes the wait and records it.
+func (m *Monitor) finishProbe(p *probe, err error, req string) {
 	if p == nil {
 		return
 	}
 	p.stopWaiting()
-	m := d.mon
 	var end time.Time // when the wait ended: acquisition, or giving up
 	outcome := OutcomeAcquired
 	if at := p.acquired.Load(); at != 0 {
@@ -174,9 +182,17 @@ func (d *EntDriver) finish(p *probe, err error, req string) {
 	if rec == nil && !over {
 		return // nothing to record: skip the stack capture and op resolution
 	}
-	var pcs [stackDepth]uintptr
-	n := runtime.Callers(3, pcs[:])
-	op := m.op(pcs[:n])
+	var (
+		pcs [stackDepth]uintptr
+		n   int
+		op  string
+	)
+	if !over && p.op != "" {
+		op = p.op
+	} else {
+		n = runtime.Callers(3, pcs[:])
+		op = m.op(pcs[:n])
+	}
 	if rec != nil {
 		rec.RecordLockWait(context.Background(), ms(wait), op, outcome)
 	}

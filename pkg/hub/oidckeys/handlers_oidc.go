@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/apierr"
@@ -47,10 +48,14 @@ func (h *OIDCHandlers) HandleOIDCDiscovery(w http.ResponseWriter, r *http.Reques
 	}
 
 	issuer := h.d.IssuerURL()
+	jwksBase := strings.TrimRight(strings.TrimSpace(h.d.JWKSBaseURL()), "/")
+	if jwksBase == "" {
+		jwksBase = issuer
+	}
 
 	doc := OIDCDiscoveryDocument{
 		Issuer:                           issuer,
-		JWKSURI:                          issuer + "/.well-known/jwks.json",
+		JWKSURI:                          jwksBase + "/.well-known/jwks.json",
 		ResponseTypesSupported:           []string{"id_token"},
 		SubjectTypesSupported:            []string{"public"},
 		IDTokenSigningAlgValuesSupported: []string{"RS256"},
@@ -132,13 +137,33 @@ func (h *OIDCHandlers) HandleAgentIdentityToken(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	// 2. Rate limit (per-agent).
+	// 2. Rate limit (per-agent) — runs before standing check.
 	if rl := h.d.TokenRateLimiter(); rl != nil && !rl.Allow(agent.Subject) {
 		apierr.WriteError(w, http.StatusTooManyRequests, apierr.ErrCodeRateLimited, "rate limit exceeded for identity token requests", nil)
 		return
 	}
 
-	// 3. Parse and validate request body.
+	// 3. Check scope: agent must have agent:identity:token scope.
+	if !agent.CanRequestIdentityToken {
+		apierr.WriteError(w, http.StatusForbidden, apierr.ErrCodeForbidden, "agent not authorized to request identity tokens", nil)
+		return
+	}
+
+	// 4. Look up agent record from store.
+	agentRecord, err := h.d.Agents().GetAgent(r.Context(), agent.Subject)
+	if err != nil {
+		apierr.NotFound(w, "Agent")
+		return
+	}
+
+	// 5. Enforce delegation standing: refuse external tokens when the
+	// agent or its delegation chain is not in good standing, or when
+	// standing cannot be evaluated.
+	if h.d.AgentStandingForbidden(r.Context(), w, agentRecord.ID) {
+		return
+	}
+
+	// 6. Parse and validate request body (after authorization and standing).
 	var req IdentityTokenRequest
 	if err := apierr.ReadJSON(r, &req); err != nil {
 		apierr.WriteError(w, http.StatusBadRequest, apierr.ErrCodeInvalidRequest, "invalid request body: "+err.Error(), nil)
@@ -146,26 +171,6 @@ func (h *OIDCHandlers) HandleAgentIdentityToken(w http.ResponseWriter, r *http.R
 	}
 	if req.Audience == "" {
 		apierr.WriteError(w, http.StatusBadRequest, apierr.ErrCodeInvalidRequest, "audience is required", nil)
-		return
-	}
-
-	// 4. Check scope: agent must have agent:identity:token scope.
-	if !agent.CanRequestIdentityToken {
-		apierr.WriteError(w, http.StatusForbidden, apierr.ErrCodeForbidden, "agent not authorized to request identity tokens", nil)
-		return
-	}
-
-	// 5. Look up agent record from store.
-	agentRecord, err := h.d.Agents().GetAgent(r.Context(), agent.Subject)
-	if err != nil {
-		apierr.NotFound(w, "Agent")
-		return
-	}
-
-	// 6. Enforce delegation standing: refuse external tokens when the
-	// agent or its delegation chain is not in good standing, or when
-	// standing cannot be evaluated.
-	if h.d.AgentStandingForbidden(r.Context(), w, agentRecord.ID) {
 		return
 	}
 

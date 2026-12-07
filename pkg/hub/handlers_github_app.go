@@ -30,6 +30,7 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/config/opsettings"
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/githubapp"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/util"
@@ -38,8 +39,8 @@ import (
 
 // Well-known secret keys for GitHub App credentials stored via the secrets system.
 const (
-	GitHubAppSecretPrivateKey    = "GITHUB_APP_PRIVATE_KEY"
-	GitHubAppSecretWebhookSecret = "GITHUB_APP_WEBHOOK_SECRET"
+	GitHubAppSecretPrivateKey    = config.SecretGitHubAppPrivateKey
+	GitHubAppSecretWebhookSecret = config.SecretGitHubAppWebhookSecret
 )
 
 // GitHubAppConfigResponse is the API response for GitHub App configuration.
@@ -57,6 +58,9 @@ type GitHubAppConfigResponse struct {
 	PrivateKeyOverridesSecret bool                     `json:"private_key_overrides_secret,omitempty"`
 	HasWebhookSecret          bool                     `json:"has_webhook_secret"`
 	InstallationURL           string                   `json:"installation_url,omitempty"`
+	WebhookURL                string                   `json:"webhook_url,omitempty"`
+	SetupURL                  string                   `json:"setup_url,omitempty"`
+	ExtraReposPolicy          string                   `json:"extra_repos_policy,omitempty"`
 	RateLimit                 *githubapp.RateLimitInfo `json:"rate_limit,omitempty"`
 	Triggers                  *GitHubTriggersReadiness `json:"triggers,omitempty"`
 }
@@ -96,12 +100,13 @@ func (s *Server) syncGitHubAppHealthCheckSchedule() {
 
 // GitHubAppConfigUpdateRequest is the API request to update GitHub App configuration.
 type GitHubAppConfigUpdateRequest struct {
-	AppID           *int64  `json:"app_id,omitempty"`
-	PrivateKey      *string `json:"private_key,omitempty"`
-	WebhookSecret   *string `json:"webhook_secret,omitempty"`
-	APIBaseURL      *string `json:"api_base_url,omitempty"`
-	WebhooksEnabled *bool   `json:"webhooks_enabled,omitempty"`
-	InstallationURL *string `json:"installation_url,omitempty"`
+	AppID            *int64  `json:"app_id,omitempty"`
+	PrivateKey       *string `json:"private_key,omitempty"`
+	WebhookSecret    *string `json:"webhook_secret,omitempty"`
+	APIBaseURL       *string `json:"api_base_url,omitempty"`
+	WebhooksEnabled  *bool   `json:"webhooks_enabled,omitempty"`
+	InstallationURL  *string `json:"installation_url,omitempty"`
+	ExtraReposPolicy *string `json:"extra_repos_policy,omitempty"`
 }
 
 func (s *Server) handleGetGitHubApp(w http.ResponseWriter, r *http.Request) {
@@ -133,6 +138,9 @@ func (s *Server) handleGetGitHubApp(w http.ResponseWriter, r *http.Request) {
 		PrivateKeyOverridesSecret: keyStatus.overridesSecret,
 		HasWebhookSecret:          hasWebhookSecret,
 		InstallationURL:           cfg.InstallationURL,
+		WebhookURL:                githubAppWebhookURL(s.HubEndpointFor(HubEndpointForWebhooks)),
+		SetupURL:                  githubAppSetupURL(s.HubEndpoints()),
+		ExtraReposPolicy:          config.NormalizeGitHubExtraReposPolicy(cfg.ExtraReposPolicy),
 		RateLimit:                 rateLimit,
 		Triggers:                  triggers,
 	})
@@ -142,6 +150,11 @@ func (s *Server) handleUpdateGitHubApp(w http.ResponseWriter, r *http.Request) {
 	var req GitHubAppConfigUpdateRequest
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, "invalid request body", nil)
+		return
+	}
+	if req.ExtraReposPolicy != nil && !config.ValidGitHubExtraReposPolicy(*req.ExtraReposPolicy) {
+		writeError(w, http.StatusBadRequest, ErrCodeValidationError,
+			"extra_repos_policy must be one of \"project_admin\", \"hub_admin\", or \"off\"", nil)
 		return
 	}
 
@@ -204,6 +217,9 @@ func (s *Server) handleUpdateGitHubApp(w http.ResponseWriter, r *http.Request) {
 	if req.InstallationURL != nil {
 		s.config.GitHubAppConfig.InstallationURL = *req.InstallationURL
 	}
+	if req.ExtraReposPolicy != nil {
+		s.config.GitHubAppConfig.ExtraReposPolicy = *req.ExtraReposPolicy
+	}
 	if req.AppID != nil || req.APIBaseURL != nil {
 		s.githubAppIdentity.reset()
 	}
@@ -255,7 +271,37 @@ func (s *Server) handleUpdateGitHubApp(w http.ResponseWriter, r *http.Request) {
 		PrivateKeyOverridesSecret: keyStatus.overridesSecret,
 		HasWebhookSecret:          hasWebhookSecret,
 		InstallationURL:           cfg.InstallationURL,
+		WebhookURL:                githubAppWebhookURL(s.HubEndpointFor(HubEndpointForWebhooks)),
+		SetupURL:                  githubAppSetupURL(s.HubEndpoints()),
+		ExtraReposPolicy:          config.NormalizeGitHubExtraReposPolicy(cfg.ExtraReposPolicy),
 	})
+}
+
+// githubAppWebhookURL returns the externally reachable GitHub App webhook URL
+// (/api/v1/webhooks/github). base is resolved via HubEndpointForWebhooks
+// (PublicIngress when active, falling back to Public).
+func githubAppWebhookURL(base string) string {
+	base = strings.TrimRight(strings.TrimSpace(base), "/")
+	if base == "" {
+		return "/api/v1/webhooks/github"
+	}
+	return base + "/api/v1/webhooks/github"
+}
+
+// githubAppSetupURL returns the GitHub App post-installation Setup URL
+// (/github-app/setup). Setup is an interactive browser redirect and always
+// stays on the authenticated Hub origin (Public, falling back to Operator),
+// never PublicIngress.
+func githubAppSetupURL(eps HubEndpoints) string {
+	base := eps.Public
+	if base == "" {
+		base = eps.Operator
+	}
+	base = strings.TrimRight(strings.TrimSpace(base), "/")
+	if base == "" {
+		return "/github-app/setup"
+	}
+	return base + "/github-app/setup"
 }
 
 // setGitHubAppSecret stores a GitHub App secret via the secrets backend,
@@ -312,6 +358,10 @@ func (s *Server) persistGitHubAppConfigToDB(ctx context.Context, ops *Operationa
 	if len(aliases) == 0 {
 		aliases = slices.Clone(snap.GitHubCommandMentionAliases)
 	}
+	extraReposPolicy := cfg.ExtraReposPolicy
+	if extraReposPolicy == "" {
+		extraReposPolicy = snap.GitHubExtraReposPolicy
+	}
 
 	doc := &opsettings.GitHubAppSettings{
 		AppID:                 cfg.AppID,
@@ -321,6 +371,7 @@ func (s *Server) persistGitHubAppConfigToDB(ctx context.Context, ops *Operationa
 		PrivateKeyPath:        privateKeyPath,
 		AppSlug:               appSlug,
 		CommandMentionAliases: aliases,
+		ExtraReposPolicy:      extraReposPolicy,
 	}
 
 	docBytes, err := json.Marshal(doc)
@@ -388,6 +439,9 @@ func (s *Server) persistGitHubAppConfig(cfg GitHubAppServerConfig) error {
 	}
 	if len(cfg.CommandMentionAliases) > 0 {
 		ghApp["command_mention_aliases"] = slices.Clone(cfg.CommandMentionAliases)
+	}
+	if cfg.ExtraReposPolicy != "" {
+		ghApp["extra_repos_policy"] = cfg.ExtraReposPolicy
 	}
 
 	if len(ghApp) > 0 {
@@ -607,6 +661,20 @@ func (s *Server) handleGitHubAppInstallationByID(w http.ResponseWriter, r *http.
 // git-identity). The project is loaded and authorized once here; the leaf
 // handlers receive the authorized project.
 func (s *Server) handleProjectGitHubRoutes(w http.ResponseWriter, r *http.Request, projectID, subPath string) {
+	// Preset field options route has its own experiment gate (requireGitHubTriggers)
+	// and authorization (trigger.create, not project.read; agents refused).
+	if subPath == "github/options" {
+		s.handleProjectGitHubOptions(w, r, projectID)
+		return
+	}
+
+	// Experiment gate runs before project lookup and authorization so a
+	// disabled route always answers 404 without revealing existence.
+	if subPath == "github-extra-repos" && !s.experimentEnabled(experiments.GitHubExtraRepos) {
+		NotFound(w, "route")
+		return
+	}
+
 	project, err := s.store.GetProject(r.Context(), projectID)
 	if err != nil {
 		if err == store.ErrNotFound {
@@ -625,12 +693,16 @@ func (s *Server) handleProjectGitHubRoutes(w http.ResponseWriter, r *http.Reques
 	}
 
 	switch subPath {
+	case "github":
+		s.handleProjectGitHub(w, r, project)
 	case "github-installation":
 		s.handleProjectGitHubInstallation(w, r, project)
 	case "github-status":
 		s.handleProjectGitHubStatus(w, r, project)
 	case "github-permissions":
 		s.handleProjectGitHubPermissions(w, r, project)
+	case "github-extra-repos":
+		s.handleProjectGitHubExtraRepos(w, r, project)
 	case "git-identity":
 		s.handleProjectGitIdentity(w, r, project)
 	default:
@@ -676,6 +748,14 @@ func (s *Server) handleProjectGitHubInstallation(w http.ResponseWriter, r *http.
 		if !s.enforceRoutePermission(w, r, githubInstallationBindPermission) {
 			return
 		}
+		boundBy := ""
+		if user := GetUserIdentityFromContext(r.Context()); user != nil {
+			boundBy = user.ID()
+		}
+		if boundBy == "" {
+			Forbidden(w)
+			return
+		}
 		var req struct {
 			InstallationID int64 `json:"installation_id"`
 		}
@@ -718,14 +798,6 @@ func (s *Server) handleProjectGitHubInstallation(w http.ResponseWriter, r *http.
 			return
 		}
 
-		boundBy := ""
-		if user := GetUserIdentityFromContext(r.Context()); user != nil {
-			boundBy = user.ID()
-		}
-		if boundBy == "" {
-			Forbidden(w)
-			return
-		}
 		binding, err := json.Marshal(githubInstallationBinding{
 			InstallationID: req.InstallationID,
 			Remote:         util.NormalizeGitRemote(project.GitRemote),
@@ -860,7 +932,7 @@ func (s *Server) handleProjectGitHubPermissions(w http.ResponseWriter, r *http.R
 		// Only the known fields, each "", "read" or "write", with at least one
 		// non-empty permission. Use DELETE to reset to default permissions.
 		var perms store.GitHubTokenPermissions
-		if err := readJSONStrict(r, &perms); err != nil {
+		if err := readJSONStrict(w, r, &perms); err != nil {
 			writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, "invalid request body: only contents, pull_requests, issues, metadata, checks and actions are accepted", nil)
 			return
 		}

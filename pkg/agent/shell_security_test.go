@@ -16,6 +16,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -24,6 +25,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/harness"
 	"github.com/GoogleCloudPlatform/scion/pkg/runtime"
+	"github.com/GoogleCloudPlatform/scion/pkg/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -220,13 +222,161 @@ func TestShellAgent_ResolveAuthEnvOverlay_IgnoresSettingsHarnessConfigEnv(t *tes
 	}
 	overlay, _ := resolveAuthEnvOverlay(&shellOpts, settings, "", config.ShellHarnessConfigName)
 	assert.Equal(t, "keep-me", shellOpts.Env["OWNER_ENV"])
-	assert.NotContains(t, shellOpts.Env, "PROMPT_COMMAND", "shell agent must not receive settings harness_configs.shell.env")
-	assert.NotContains(t, shellOpts.Env, "BASH_ENV", "shell agent must not receive settings harness_configs.shell.env")
-	assert.NotContains(t, overlay, "PROMPT_COMMAND")
+	testutil.AssertEnvMapNotContainsKey(t, shellOpts.Env, "PROMPT_COMMAND", "shell agent must not receive settings harness_configs.shell.env")
+	testutil.AssertEnvMapNotContainsKey(t, shellOpts.Env, "BASH_ENV", "shell agent must not receive settings harness_configs.shell.env")
+	testutil.AssertEnvMapNotContainsKey(t, overlay, "PROMPT_COMMAND")
 
 	// Control: LLM harness config still receives its settings env.
 	llmOpts := api.StartOptions{BrokerMode: true}
 	llmOverlay, _ := resolveAuthEnvOverlay(&llmOpts, settings, "", "claude")
 	assert.Equal(t, "allowed-for-llm", llmOpts.Env["CLAUDE_SETTINGS_ENV"])
 	assert.Equal(t, "allowed-for-llm", llmOverlay["CLAUDE_SETTINGS_ENV"])
+}
+
+type shellTestSkillResolver struct {
+	calls int
+}
+
+func (r *shellTestSkillResolver) Resolve(_ context.Context, _ []api.SkillReference, _ ResolveOpts) (*ResolveResult, error) {
+	r.calls++
+	return &ResolveResult{
+		Resolved: []ResolvedSkill{
+			{
+				URI:  "gh://org/repo/skills/example",
+				Name: "example",
+			},
+		},
+	}, nil
+}
+
+// TestProvisionAgent_ShellSkipsSkillsResolutionAndInstallation verifies that
+// provisioning a shell execution container succeeds without fetching or
+// installing skills when project/default template skills, platform skills, or
+// inline skill references are present.
+func TestProvisionAgent_ShellSkipsSkillsResolutionAndInstallation(t *testing.T) {
+	scionDir, _ := reprovisionSetup(t)
+
+	// Populate project-local "default" template with a skill directory.
+	tplSkillDir := filepath.Join(scionDir, "templates", "default", "skills", "tpl-skill")
+	require.NoError(t, os.MkdirAll(tplSkillDir, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(tplSkillDir, "SKILL.md"), []byte("# tpl-skill\n"), 0644))
+
+	resolver := &shellTestSkillResolver{}
+	gc := &api.GitCloneConfig{URL: "https://example.com/repo.git"}
+	ctx := api.ContextWithGitClone(context.Background(), gc)
+	ctx = ContextWithSkillResolver(ctx, resolver)
+
+	inlineCfg := &api.ScionConfig{
+		Skills: []api.SkillReference{
+			{URI: "gh://org/repo/skills/example", Scope: "project"},
+			{URI: "scion-platform://git-operations", Optional: true, Scope: "hub"},
+		},
+	}
+
+	agentName := "shell-skips-skills"
+	_, _, _, err := ProvisionAgent(ctx, agentName, "", "", config.ShellHarnessConfigName, scionDir, "", "created", "", "", inlineCfg)
+	require.NoError(t, err)
+	assert.Equal(t, 0, resolver.calls, "skill resolver must not be called for shell harness")
+
+	agentHome := config.GetAgentHomePath(scionDir, agentName)
+	_, err = os.Stat(filepath.Join(agentHome, ".scion", resolvedSkillsInputName))
+	assert.True(t, os.IsNotExist(err), "resolved-skills.json must not be written for shell harness")
+	_, err = os.Stat(filepath.Join(agentHome, ".scion", "skills"))
+	assert.True(t, os.IsNotExist(err), "no skills directory should be created for shell harness")
+}
+
+// TestInstallSkillsIntoHome_EmptySkillsDir verifies empty skills_dir handling:
+//   - a non-shell harness with no skills_dir fails closed with a
+//     *SkillResolutionError when any required skill is declared;
+//   - optional skills (or no skills) are skipped cleanly without calling the
+//     resolver;
+//   - the reserved shell harness skips even required skills without failing or
+//     calling the resolver.
+func TestInstallSkillsIntoHome_EmptySkillsDir(t *testing.T) {
+	hcDir := t.TempDir()
+	nonShell, err := harness.NewContainerScriptHarness(hcDir, config.HarnessConfigEntry{
+		Harness: "custom-no-skills",
+		Provisioner: &config.HarnessProvisionerConfig{
+			Type:             "container-script",
+			InterfaceVersion: 1,
+			Command:          []string{"python3", "/home/scion/.scion/harness/provision.py"},
+		},
+	})
+	require.NoError(t, err)
+	require.Empty(t, nonShell.SkillsDir())
+
+	t.Run("non-shell required skill fails closed", func(t *testing.T) {
+		resolver := &shellTestSkillResolver{}
+		ctx := ContextWithSkillResolver(context.Background(), resolver)
+
+		rec, err := installSkillsIntoHome(ctx, "no-skills-agent", "", nonShell, t.TempDir(), []api.SkillReference{
+			{URI: "gh://org/repo/skills/example", Scope: "project"},
+		})
+		require.Error(t, err)
+		assert.Nil(t, rec)
+		assert.Equal(t, 0, resolver.calls, "skill resolver must not be called when harness has no skills_dir")
+
+		var skillErr *SkillResolutionError
+		require.True(t, errors.As(err, &skillErr), "expected *SkillResolutionError, got %T: %v", err, err)
+		assert.Equal(t, "gh://org/repo/skills/example", skillErr.URI)
+		assert.Equal(t, SkillErrCodeInstallFailed, skillErr.Code)
+		assert.Contains(t, skillErr.Message, "no skills_dir configured")
+		assert.Contains(t, skillErr.Message, "set skills_dir in the harness config or mark the skill optional")
+	})
+
+	t.Run("non-shell mixed optional and required fails closed on required", func(t *testing.T) {
+		resolver := &shellTestSkillResolver{}
+		ctx := ContextWithSkillResolver(context.Background(), resolver)
+
+		rec, err := installSkillsIntoHome(ctx, "no-skills-agent", "", nonShell, t.TempDir(), []api.SkillReference{
+			{URI: "gh://org/repo/skills/opt", Optional: true, Scope: "project"},
+			{URI: "gh://org/repo/skills/req", Scope: "project"},
+		})
+		require.Error(t, err)
+		assert.Nil(t, rec)
+		assert.Equal(t, 0, resolver.calls)
+
+		var skillErr *SkillResolutionError
+		require.True(t, errors.As(err, &skillErr), "expected *SkillResolutionError, got %T: %v", err, err)
+		assert.Equal(t, "gh://org/repo/skills/req", skillErr.URI)
+		assert.Equal(t, SkillErrCodeInstallFailed, skillErr.Code)
+	})
+
+	t.Run("non-shell optional skills only skips cleanly", func(t *testing.T) {
+		resolver := &shellTestSkillResolver{}
+		ctx := ContextWithSkillResolver(context.Background(), resolver)
+
+		rec, err := installSkillsIntoHome(ctx, "no-skills-agent", "", nonShell, t.TempDir(), []api.SkillReference{
+			{URI: "gh://org/repo/skills/opt", Optional: true, Scope: "project"},
+			{URI: "scion-platform://git-operations", Optional: true, Scope: "hub"},
+		})
+		require.NoError(t, err)
+		assert.Nil(t, rec)
+		assert.Equal(t, 0, resolver.calls, "skill resolver must not be called when harness has no skills_dir")
+	})
+
+	t.Run("non-shell no skills skips cleanly", func(t *testing.T) {
+		resolver := &shellTestSkillResolver{}
+		ctx := ContextWithSkillResolver(context.Background(), resolver)
+
+		rec, err := installSkillsIntoHome(ctx, "no-skills-agent", "", nonShell, t.TempDir(), nil)
+		require.NoError(t, err)
+		assert.Nil(t, rec)
+		assert.Equal(t, 0, resolver.calls)
+	})
+
+	t.Run("shell harness skips even required skills", func(t *testing.T) {
+		shellH := &harness.Shell{}
+		require.Empty(t, shellH.SkillsDir())
+
+		resolver := &shellTestSkillResolver{}
+		ctx := ContextWithSkillResolver(context.Background(), resolver)
+
+		rec, err := installSkillsIntoHome(ctx, "shell-agent", "", shellH, t.TempDir(), []api.SkillReference{
+			{URI: "gh://org/repo/skills/example", Scope: "project"},
+		})
+		require.NoError(t, err)
+		assert.Nil(t, rec)
+		assert.Equal(t, 0, resolver.calls, "skill resolver must not be called for shell harness")
+	})
 }

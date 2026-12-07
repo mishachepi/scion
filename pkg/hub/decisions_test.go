@@ -25,7 +25,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -34,6 +33,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/authzop"
@@ -75,7 +75,7 @@ func newDecisionsFixtureOn(t *testing.T, srv *Server, s store.Store, alice, bob 
 
 func setDecisionsExperiment(t *testing.T, srv *Server, enabled bool) {
 	t.Helper()
-	setExperimentOverrides(t, srv, map[string]bool{experiments.ChatScheduledSend: true, experiments.Decisions: enabled})
+	setExperimentOverrides(t, srv, map[string]bool{experiments.Decisions: enabled})
 	require.Equal(t, enabled, srv.experimentEnabled(experiments.Decisions))
 }
 
@@ -142,7 +142,7 @@ func (f *decisionsFixture) topicPrompt(t *testing.T, raw string, update bool) (*
 	msg := &store.Message{
 		ID: api.NewUUID(), ProjectID: f.project.ID, Sender: "agent:" + f.agent.Slug, SenderID: f.agent.ID,
 		Recipient: "user:" + f.alice.Email, RecipientID: f.alice.ID, ConversationID: conv.ID,
-		AgentID: f.agent.ID, Channel: "web", ThreadID: f.topicID, CreatedAt: time.Now().UTC(),
+		AgentID: f.agent.ID, Channel: "web", CreatedAt: time.Now().UTC(),
 		DispatchState: store.MessageDispatchDispatched,
 	}
 	res, err := f.store.CreateDecisionPrompt(context.Background(), &store.DecisionPromptInput{
@@ -199,9 +199,6 @@ func TestDecisionsSend_UserDM(t *testing.T) {
 	assert.Equal(t, messages.TypeDecisionPrompt, msg.Type)
 	assert.True(t, strings.HasPrefix(msg.Msg, "Two calls\n\n"))
 	assert.Contains(t, msg.Msg, "**2 decisions needed. Answer all of them together.**")
-	dmKey, err := messages.DMConversationKey("agent", f.agent.ID, "user", f.bob.ID)
-	require.NoError(t, err)
-	assert.Equal(t, dmKey, msg.ThreadID)
 
 	rows, err := f.store.GetDecisionsByMessageIDs(ctx, []string{resp.MessageID})
 	require.NoError(t, err)
@@ -226,7 +223,7 @@ func TestDecisionsSend_UserDM(t *testing.T) {
 }
 
 // Acceptance 3 (send-side fields): agent recipients, --update without
-// decisions, attachments and invalid decisions are refused field by field.
+// decisions, and invalid decisions are refused field by field.
 func TestDecisionsSend_Refusals(t *testing.T) {
 	f := newDecisionsFixture(t)
 	cases := []struct {
@@ -237,7 +234,6 @@ func TestDecisionsSend_Refusals(t *testing.T) {
 		{"agent recipient", OutboundMessageRequest{Recipient: "agent:other", Decisions: decisionInputs(t, twoDecisions)}, ErrCodeValidationError},
 		{"broadcast recipient", OutboundMessageRequest{Recipient: "broadcast", Decisions: decisionInputs(t, twoDecisions)}, ErrCodeValidationError},
 		{"update without decisions", OutboundMessageRequest{Recipient: "user:" + f.bob.Email, Msg: "x", DecisionsUpdate: true}, ErrCodeValidationError},
-		{"attachments", OutboundMessageRequest{Recipient: "user:" + f.bob.Email, Decisions: decisionInputs(t, twoDecisions), Attachments: []string{"/workspace/a"}}, ErrCodeValidationError},
 		{"no choices", OutboundMessageRequest{Recipient: "user:" + f.bob.Email, Decisions: decisionInputs(t, `[{"question":"q","choices":[]}]`)}, ErrCodeValidationError},
 		{"never issued number", OutboundMessageRequest{Recipient: "user:" + f.bob.Email, Decisions: decisionInputs(t, `[{"id":"99","question":"q","choices":["a","b"]}]`)}, ErrCodeDecisionKeyNotIssue},
 	}
@@ -353,22 +349,10 @@ func TestHubMintedTypes_RefusedOnClientPaths(t *testing.T) {
 				assert.Equal(t, ErrCodeHubMintedType, errorCode(t, rr))
 			})
 
-			t.Run("broadcast", func(t *testing.T) {
-				body, _ := json.Marshal(map[string]interface{}{"structured_message": &messages.StructuredMessage{
-					Sender: "user:" + f.alice.Email, Msg: "x", Type: typ,
-				}})
-				r := httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+f.project.ID+"/broadcast", bytes.NewReader(body))
-				r.Header.Set("Content-Type", "application/json")
-				r = r.WithContext(contextWithIdentity(r.Context(), userIdentityOf(f.alice)))
-				rr := httptest.NewRecorder()
-				f.srv.handleProjectBroadcast(rr, r, f.project.ID)
-				require.Equal(t, http.StatusBadRequest, rr.Code, "body: %s", rr.Body.String())
-				assert.Equal(t, ErrCodeHubMintedType, errorCode(t, rr))
-			})
-
 			t.Run("broker inbound", func(t *testing.T) {
 				body, _ := json.Marshal(inboundMessageRequest{
-					Topic: "scion.project." + f.project.ID + ".agent." + f.agent.Slug + ".messages",
+					Surface: "discord",
+					Topic:   "scion.project." + f.project.ID + ".agent." + f.agent.Slug + ".messages",
 					Message: &messages.StructuredMessage{
 						Version: messages.Version, Timestamp: time.Now().UTC().Format(time.RFC3339),
 						Channel: "discord", Sender: "user:" + f.bob.Email, Recipient: "agent:" + f.agent.Slug,
@@ -377,7 +361,7 @@ func TestHubMintedTypes_RefusedOnClientPaths(t *testing.T) {
 				})
 				r := httptest.NewRequest(http.MethodPost, "/api/v1/broker/inbound", bytes.NewReader(body))
 				r.Header.Set("Content-Type", "application/json")
-				r = r.WithContext(contextWithBrokerIdentity(r.Context(), NewBrokerIdentity("test-broker")))
+				r = r.WithContext(contextWithBrokerIdentity(r.Context(), testPluginBrokerIdentity(t, f.srv, "discord")))
 				rr := httptest.NewRecorder()
 				f.srv.mux.ServeHTTP(rr, r)
 				require.Equal(t, http.StatusBadRequest, rr.Code, "body: %s", rr.Body.String())
@@ -879,7 +863,7 @@ func (f *decisionsFixture) recordInterpreted(t *testing.T, u *store.User, row, c
 		ResponseMessage: &store.Message{
 			ID: api.NewUUID(), ProjectID: f.project.ID, Sender: "agent:" + f.agent.Slug, SenderID: f.agent.ID,
 			Recipient: "user:" + u.Email, RecipientID: u.ID,
-			AgentID: f.agent.ID, Channel: "web", ThreadID: f.topicID, Msg: "interpreted", CreatedAt: time.Now().UTC(),
+			AgentID: f.agent.ID, Channel: "web", Msg: "interpreted", CreatedAt: time.Now().UTC(),
 			DispatchState: store.MessageDispatchDispatched,
 		},
 	})
@@ -1096,7 +1080,7 @@ func TestDecisionResponseView_AttributionAndOutcomes(t *testing.T) {
 			ResponseMessage: &store.Message{
 				ID: respID, ProjectID: f.project.ID, Sender: "agent:" + f.agent.Slug, SenderID: f.agent.ID,
 				Recipient: "user:" + u.Email, RecipientID: u.ID, ConversationID: conv.ID,
-				AgentID: f.agent.ID, Channel: "web", ThreadID: f.topicID, Msg: "interpreted", CreatedAt: time.Now().UTC(),
+				AgentID: f.agent.ID, Channel: "web", Msg: "interpreted", CreatedAt: time.Now().UTC(),
 				DispatchState: store.MessageDispatchDispatched,
 			},
 		})
@@ -1245,79 +1229,119 @@ func TestDecisionResponseView_AttributionAndOutcomes(t *testing.T) {
 	assert.Contains(t, string(setItemJSON), `"answeredByName":"Old User"`)
 }
 
-// ptone/scion#8224 (plan §6): POST /api/v1/agents/{id}/outbound-message accepts
-// legacy choices / choices_update when decisions / decisions_update are absent
-// (logging at debug level with agent_id), and rejects requests carrying both
-// choices and decisions with 400 invalid_request.
-func TestDecisionsSend_LegacyChoicesFallbackAndConflict(t *testing.T) {
+// ptone/scion#8249: POST /api/v1/agents/{id}/outbound-message explicitly
+// rejects the removed legacy "choices" and "choices_update" request keys with
+// 400 validation_error (even when empty, false, or null, and whether or not
+// msg is present), directing callers to "decisions" and an updated CLI.
+func TestDecisionsSend_RejectsLegacyChoicesFields(t *testing.T) {
 	f := newDecisionsFixture(t)
-	var logBuf bytes.Buffer
-	var logMu sync.Mutex
-	f.srv.messageLog = slog.New(slog.NewJSONHandler(&syncWriter{mu: &logMu, w: &logBuf}, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
-	takeLog := func() string {
-		logMu.Lock()
-		defer logMu.Unlock()
-		out := logBuf.String()
-		logBuf.Reset()
-		return out
-	}
-
-	// 1. Primary decisions field succeeds without firing the legacy debug log.
+	// Primary decisions field continues to succeed.
 	rrPrimary := f.sendRawAsAgent(t, []byte(`{"recipient":"user:`+f.bob.Email+`","msg":"Primary","decisions":[{"id":"D-leg","question":"Ship v1?","choices":["yes","no"]}]}`))
 	require.Equal(t, http.StatusOK, rrPrimary.Code, rrPrimary.Body.String())
-	assert.NotContains(t, takeLog(), "legacy choices request field used")
 
-	// 2. Legacy choices + choices_update falls back cleanly, mints decision-prompt,
-	//    and logs at debug level with the agent ID.
-	rrFallback := f.sendRawAsAgent(t, []byte(`{"recipient":"user:`+f.bob.Email+`","msg":"Fallback","choices":[{"id":"D-leg","question":"Ship v2?","choices":["yes","no"]}],"choices_update":true}`))
-	require.Equal(t, http.StatusOK, rrFallback.Code, rrFallback.Body.String())
-	var fbResp decisionSendResponse
-	require.NoError(t, json.Unmarshal(rrFallback.Body.Bytes(), &fbResp))
-	require.Len(t, fbResp.Decisions, 1)
-	assert.Equal(t, 2, fbResp.Decisions[0].Version)
-	fbMsg, err := f.store.GetMessage(context.Background(), fbResp.MessageID)
-	require.NoError(t, err)
-	assert.Equal(t, messages.TypeDecisionPrompt, fbMsg.Type)
+	cases := []struct {
+		name      string
+		payload   string
+		wantField string
+	}{
+		{
+			name:      "choices populated with msg",
+			payload:   `{"recipient":"user:` + f.bob.Email + `","msg":"Pick one","choices":[{"id":"D-old","question":"Ship?","choices":["yes","no"]}]}`,
+			wantField: "choices",
+		},
+		{
+			name:      "choices populated without msg",
+			payload:   `{"recipient":"user:` + f.bob.Email + `","choices":[{"id":"D-old","question":"Ship?","choices":["yes","no"]}]}`,
+			wantField: "choices",
+		},
+		{
+			name:      "choices empty array with msg",
+			payload:   `{"recipient":"user:` + f.bob.Email + `","msg":"Pick one","choices":[]}`,
+			wantField: "choices",
+		},
+		{
+			name:      "choices empty array without msg",
+			payload:   `{"recipient":"user:` + f.bob.Email + `","choices":[]}`,
+			wantField: "choices",
+		},
+		{
+			name:      "choices null with msg",
+			payload:   `{"recipient":"user:` + f.bob.Email + `","msg":"Pick one","choices":null}`,
+			wantField: "choices",
+		},
+		{
+			name:      "choices null without msg",
+			payload:   `{"recipient":"user:` + f.bob.Email + `","choices":null}`,
+			wantField: "choices",
+		},
+		{
+			name:      "choices_update true with msg",
+			payload:   `{"recipient":"user:` + f.bob.Email + `","msg":"Update","choices_update":true}`,
+			wantField: "choices_update",
+		},
+		{
+			name:      "choices_update true without msg",
+			payload:   `{"recipient":"user:` + f.bob.Email + `","choices_update":true}`,
+			wantField: "choices_update",
+		},
+		{
+			name:      "choices_update false with msg",
+			payload:   `{"recipient":"user:` + f.bob.Email + `","msg":"Update","choices_update":false}`,
+			wantField: "choices_update",
+		},
+		{
+			name:      "choices_update false without msg",
+			payload:   `{"recipient":"user:` + f.bob.Email + `","choices_update":false}`,
+			wantField: "choices_update",
+		},
+		{
+			name:      "choices_update null with msg",
+			payload:   `{"recipient":"user:` + f.bob.Email + `","msg":"Update","choices_update":null}`,
+			wantField: "choices_update",
+		},
+		{
+			name:      "choices_update null without msg",
+			payload:   `{"recipient":"user:` + f.bob.Email + `","choices_update":null}`,
+			wantField: "choices_update",
+		},
+		{
+			name:      "both decisions and choices",
+			payload:   `{"recipient":"user:` + f.bob.Email + `","decisions":[{"question":"A?","choices":["y","n"]}],"choices":[{"question":"B?","choices":["y","n"]}]}`,
+			wantField: "choices",
+		},
+		{
+			name:      "choices and choices_update together",
+			payload:   `{"recipient":"user:` + f.bob.Email + `","msg":"Fallback","choices":[{"id":"D-leg","question":"Ship v2?","choices":["yes","no"]}],"choices_update":true}`,
+			wantField: "choices",
+		},
+	}
 
-	logged := takeLog()
-	assert.Contains(t, logged, "legacy choices request field used")
-	assert.Contains(t, logged, f.agent.ID)
-
-	// 3. Validation errors on fallback still report the primary decisions[i] root.
-	rrBadFallback := f.sendRawAsAgent(t, []byte(`{"recipient":"user:`+f.bob.Email+`","choices":[{"question":"No choices?","choices":[]}]}`))
-	require.Equal(t, http.StatusBadRequest, rrBadFallback.Code, rrBadFallback.Body.String())
-	assert.Equal(t, ErrCodeValidationError, errorCode(t, rrBadFallback))
-	assert.Contains(t, rrBadFallback.Body.String(), "decisions[0].choices")
-	_ = takeLog()
-
-	// 4. Sending both choices and decisions (even an empty decisions slice) is 400 invalid_request.
-	for name, payload := range map[string]string{
-		"both populated":               `{"recipient":"user:` + f.bob.Email + `","decisions":[{"question":"A?","choices":["y","n"]}],"choices":[{"question":"B?","choices":["y","n"]}]}`,
-		"empty decisions with choices": `{"recipient":"user:` + f.bob.Email + `","decisions":[],"choices":[{"question":"B?","choices":["y","n"]}]}`,
-	} {
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
 			before, lerr := f.store.ListMessages(context.Background(), store.MessageFilter{SenderID: f.agent.ID}, store.ListOptions{Limit: 20})
 			require.NoError(t, lerr)
-			rr := f.sendRawAsAgent(t, []byte(payload))
+
+			rr := f.sendRawAsAgent(t, []byte(tc.payload))
 			require.Equal(t, http.StatusBadRequest, rr.Code, rr.Body.String())
-			assert.Equal(t, ErrCodeInvalidRequest, errorCode(t, rr))
+			assert.Equal(t, ErrCodeValidationError, errorCode(t, rr))
+			body := rr.Body.String()
+			assert.Contains(t, body, "decisions")
+			assert.Contains(t, body, "update your scion CLI")
+
+			var env struct {
+				Error struct {
+					Details map[string]interface{} `json:"details"`
+				} `json:"error"`
+			}
+			require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &env))
+			assert.Equal(t, tc.wantField, env.Error.Details["field"])
+
 			after, lerr := f.store.ListMessages(context.Background(), store.MessageFilter{SenderID: f.agent.ID}, store.ListOptions{Limit: 20})
 			require.NoError(t, lerr)
-			assert.Equal(t, before.TotalCount, after.TotalCount, "conflict stores nothing")
+			assert.Equal(t, before.TotalCount, after.TotalCount, "rejected request must store nothing")
 		})
 	}
-}
-
-type syncWriter struct {
-	mu *sync.Mutex
-	w  *bytes.Buffer
-}
-
-func (s *syncWriter) Write(p []byte) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.w.Write(p)
 }
 
 // ptone/scion#8224 (plan §5.2 & §12 item 3): clean break for legacy message
@@ -1458,9 +1482,28 @@ func TestDecisionResponseAgentLine_OtherGolden(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, decisionResponseAgentLine(tc.answer, tc.overridden))
+			assert.Equal(t, tc.want, decisionResponseAgentLine(tc.answer, tc.overridden, nil))
 		})
 	}
+	t.Run("routed to supervisor with DM note", func(t *testing.T) {
+		ans := &store.DecisionAnswer{
+			Key:             "D1",
+			Version:         1,
+			QuestionText:    "Ship it?",
+			ChoiceID:        "1",
+			ChoiceLabel:     "Yes",
+			AnsweredByEmail: "alice@example.com",
+		}
+		got := decisionResponseAgentLine(ans, nil, &decisionRouteContext{
+			OriginalAskerID:   "child-1",
+			OriginalAskerName: "worker-1",
+			IsDM:              true,
+		})
+		assert.Equal(t,
+			`[decision-response] (for deleted child agent "worker-1") D1 v1 ("Ship it?") answer=Yes (choice 1) by alice@example.com`+"\n"+
+				`(originally asked in a DM with alice@example.com; reply to alice@example.com directly if follow-up is needed)`,
+			got)
+	})
 }
 
 func TestDecisions_AllowOther_SingleEndToEndValidationAndAskerOnlyDelivery(t *testing.T) {
@@ -1716,4 +1759,757 @@ func TestDecisions_AllowOther_SingleEndToEndValidationAndAskerOnlyDelivery(t *te
 	})
 	require.Equal(t, http.StatusBadRequest, mbOver.Code, mbOver.Body.String())
 	assert.Equal(t, ErrCodeValidationError, errorCode(t, mbOver))
+}
+
+// Regression test for ptone/scion#9543: delivery-state SSE re-publishes
+// (delivered, failed, unconfirmed) for decision-response rows must keep
+// decisionResponse / decisionResponseSet attached when web.decisions is on,
+// and omit them when the experiment is off.
+func TestDecisionResponse_DeliveryStateUpdatesCarryDecisionViews(t *testing.T) {
+	f := newDecisionsFixture(t)
+	ctx := context.Background()
+
+	// 1. Single decision response.
+	_, singleRes := f.topicPrompt(t, oneDecision, false)
+	singleRR := f.answer(t, f.bob, singleRes.Decisions[0].RowID, map[string]interface{}{"choice_id": "1"})
+	require.Equal(t, http.StatusOK, singleRR.Code, singleRR.Body.String())
+	var singleAns DecisionAnswerResponse
+	require.NoError(t, json.Unmarshal(singleRR.Body.Bytes(), &singleAns))
+	singleMsg, err := f.store.GetMessage(ctx, singleAns.ResponseMessageID)
+	require.NoError(t, err)
+
+	// 2. Set decision response.
+	setPrompt, setRes := f.topicPrompt(t, `[
+		{"id":"D9543A","question":"Which region?","choices":["us-central1","europe-west4"]},
+		{"id":"D9543B","question":"Auto-rollback?","choices":["yes","no"]}
+	]`, false)
+	setRR := doRequestAsUser(t, f.srv, f.bob, http.MethodPost, "/api/v1/decision-prompts/"+setPrompt.ID+"/answers", map[string]interface{}{
+		"answers": []map[string]string{
+			{"decision_row_id": setRes.Decisions[0].RowID, "choice_id": "1"},
+			{"decision_row_id": setRes.Decisions[1].RowID, "choice_id": "2"},
+		},
+	})
+	require.Equal(t, http.StatusOK, setRR.Code, setRR.Body.String())
+	var setAns DecisionSetAnswerResponse
+	require.NoError(t, json.Unmarshal(setRR.Body.Bytes(), &setAns))
+	setMsg, err := f.store.GetMessage(ctx, setAns.ResponseMessageID)
+	require.NoError(t, err)
+
+	events, unsub := f.srv.events.Subscribe("project." + f.project.ID + ".chat.message")
+	defer unsub()
+
+	// Delivered / failed / unconfirmed on single response all carry decisionResponse.
+	f.srv.notifyStoredMessageSenderDelivered(ctx, singleMsg)
+	f.srv.notifyStoredMessageSenderFailed(ctx, f.agent, singleMsg, "broker unreachable")
+	f.srv.notifyStoredMessageSenderUnconfirmed(ctx, f.agent, singleMsg)
+	// Delivered on set response carries decisionResponseSet.
+	f.srv.notifyStoredMessageSenderDelivered(ctx, setMsg)
+
+	evts := collectEvents(events)
+	require.Len(t, evts, 4)
+
+	var deliveredSingle, failedSingle, unconfirmedSingle, deliveredSet UserMessageEvent
+	require.NoError(t, json.Unmarshal(evts[0].Data, &deliveredSingle))
+	require.NoError(t, json.Unmarshal(evts[1].Data, &failedSingle))
+	require.NoError(t, json.Unmarshal(evts[2].Data, &unconfirmedSingle))
+	require.NoError(t, json.Unmarshal(evts[3].Data, &deliveredSet))
+
+	assert.Equal(t, store.MessageDispatchDelivered, deliveredSingle.DispatchState)
+	require.NotNil(t, deliveredSingle.DecisionResponse)
+	assert.Equal(t, singleRes.Decisions[0].Key, deliveredSingle.DecisionResponse.Key)
+	assert.Nil(t, deliveredSingle.DecisionResponseSet)
+
+	assert.Equal(t, store.MessageDispatchFailed, failedSingle.DispatchState)
+	require.NotNil(t, failedSingle.DecisionResponse)
+	assert.Equal(t, singleRes.Decisions[0].Key, failedSingle.DecisionResponse.Key)
+
+	assert.Equal(t, store.MessageDispatchFailed, unconfirmedSingle.DispatchState)
+	require.NotNil(t, unconfirmedSingle.DecisionResponse)
+	assert.Equal(t, singleRes.Decisions[0].Key, unconfirmedSingle.DecisionResponse.Key)
+
+	assert.Equal(t, store.MessageDispatchDelivered, deliveredSet.DispatchState)
+	assert.Nil(t, deliveredSet.DecisionResponse)
+	require.NotNil(t, deliveredSet.DecisionResponseSet)
+	assert.Len(t, deliveredSet.DecisionResponseSet.Answers, 2)
+
+	// With web.decisions disabled, delivery-state re-publishes omit decision views.
+	setDecisionsExperiment(t, f.srv, false)
+	f.srv.notifyStoredMessageSenderDelivered(ctx, singleMsg)
+	f.srv.notifyStoredMessageSenderDelivered(ctx, setMsg)
+	offEvts := collectEvents(events)
+	require.Len(t, offEvts, 2)
+	var offSingle, offSet UserMessageEvent
+	require.NoError(t, json.Unmarshal(offEvts[0].Data, &offSingle))
+	require.NoError(t, json.Unmarshal(offEvts[1].Data, &offSet))
+	assert.Nil(t, offSingle.DecisionResponse)
+	assert.Nil(t, offSingle.DecisionResponseSet)
+	assert.Nil(t, offSet.DecisionResponse)
+	assert.Nil(t, offSet.DecisionResponseSet)
+}
+
+func TestDecisions_Comment_NoCommentGoldenEquality(t *testing.T) {
+	// Golden check (ptone/scion#9834): absent, empty, and whitespace-only
+	// comment must produce byte-identical stored row, stored chat body,
+	// delivered agent text, metadata, and view JSON to today's main.
+	for _, tc := range []struct {
+		name string
+		body map[string]interface{}
+	}{
+		{"absent", map[string]interface{}{"choice_id": "staging"}},
+		{"empty", map[string]interface{}{"choice_id": "staging", "comment": ""}},
+		{"whitespace", map[string]interface{}{"choice_id": "staging", "comment": "   "}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newDecisionsFixture(t)
+			ctx := context.Background()
+			_, promptRes := f.topicPrompt(t, `[{
+				"id": "deploy-target",
+				"question": "Where should the release candidate go first?",
+				"choices": [{"id":"staging","label":"Staging"},{"id":"canary","label":"Canary"}],
+				"default": "staging"
+			}]`, false)
+			rowID := promptRes.Decisions[0].RowID
+
+			before := len(f.dispatcher.getMessages())
+			rr := f.answer(t, f.bob, rowID, tc.body)
+			require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+
+			// View JSON must omit "comment" key entirely.
+			var raw map[string]interface{}
+			require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &raw))
+			decMap, ok := raw["decision"].(map[string]interface{})
+			require.True(t, ok)
+			ansMap, ok := decMap["decision"].(map[string]interface{})
+			require.True(t, ok)
+			_, hasCommentKey := ansMap["comment"]
+			assert.False(t, hasCommentKey, "AnswerView JSON must omit comment when empty")
+
+			var ans DecisionAnswerResponse
+			require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &ans))
+
+			// Stored chat message body is byte-identical to main.
+			storedMsg, err := f.store.GetMessage(ctx, ans.ResponseMessageID)
+			require.NoError(t, err)
+			who := userDisplay(authUser(f.bob))
+			assert.Equal(t,
+				fmt.Sprintf(`%s chose "Staging" for deploy-target "Where should the release candidate go first?"`, who),
+				storedMsg.Msg)
+
+			// Stored DecisionAnswer has empty Comment.
+			d, err := f.store.GetDecision(ctx, rowID)
+			require.NoError(t, err)
+			require.NotNil(t, d.EffectiveAnswer())
+			assert.Empty(t, d.EffectiveAnswer().Comment)
+
+			// DecisionResponseView JSON omits "comment".
+			respView := decisionResponseViewOf(d.EffectiveAnswer(), d)
+			respJSON, err := json.Marshal(respView)
+			require.NoError(t, err)
+			var respMap map[string]interface{}
+			require.NoError(t, json.Unmarshal(respJSON, &respMap))
+			_, hasRespComment := respMap["comment"]
+			assert.False(t, hasRespComment, "DecisionResponseView JSON must omit comment when empty")
+
+			// Delivered agent text and metadata are byte-identical to main.
+			dispatched := f.dispatcher.getMessages()[before:]
+			require.Len(t, dispatched, 1)
+			require.NotNil(t, dispatched[0].structured)
+			assert.Equal(t,
+				fmt.Sprintf(`[decision-response] deploy-target v1 ("Where should the release candidate go first?") answer=Staging (choice staging) by %s`, f.bob.Email),
+				dispatched[0].structured.Msg)
+			assert.Equal(t, map[string]string{
+				messages.MetadataDecisionKey:        "deploy-target",
+				messages.MetadataDecisionVersion:    "1",
+				messages.MetadataChoiceID:           "staging",
+				messages.MetadataDecisionProvenance: store.DecisionProvenanceDirect,
+			}, dispatched[0].structured.Metadata)
+		})
+	}
+}
+
+func TestDecisions_Comment_Validation400AfterAuth(t *testing.T) {
+	f := newDecisionsFixture(t)
+	ctx := context.Background()
+	_, promptRes := f.topicPrompt(t, `[{"id":"d1","question":"Pick one","choices":["yes","no"]}]`, false)
+	realRowID := promptRes.Decisions[0].RowID
+	missingRowID := api.NewUUID()
+
+	cases := []struct {
+		name     string
+		comment  string
+		wantCode string
+	}{
+		{"too long", strings.Repeat("é", messages.MaxDecisionCommentLen+1), messages.DecisionErrTooLong},
+		{"newline", "line1\nline2", messages.DecisionErrInvalid},
+		{"tab", "col1\tcol2", messages.DecisionErrInvalid},
+		{"control NUL", "hi\x00there", messages.DecisionErrInvalid},
+		{"bidi override", "hi\u202ethere", messages.DecisionErrInvalid},
+	}
+
+	// Authorize-before-read: a nonexistent row returns 404 before body decode/validation.
+	rrMissing := f.answer(t, f.bob, missingRowID, map[string]interface{}{
+		"choice_id": "1",
+		"comment":   cases[0].comment,
+	})
+	require.Equal(t, http.StatusNotFound, rrMissing.Code, rrMissing.Body.String())
+
+	for _, tc := range cases {
+		t.Run(tc.name+"/real-row-nothing-recorded", func(t *testing.T) {
+			rr := f.answer(t, f.bob, realRowID, map[string]interface{}{
+				"choice_id": "1",
+				"comment":   tc.comment,
+			})
+			require.Equal(t, http.StatusBadRequest, rr.Code, rr.Body.String())
+			errCode, det := errorCodeAndDetails(t, rr)
+			assert.Equal(t, ErrCodeValidationError, errCode)
+			assert.Equal(t, "comment", det["field"])
+			assert.Equal(t, tc.wantCode, det["code"])
+		})
+	}
+
+	d, err := f.store.GetDecision(ctx, realRowID)
+	require.NoError(t, err)
+	assert.Equal(t, store.DecisionStatusPending, d.Status)
+	assert.Empty(t, d.Answers)
+}
+
+func TestDecisions_Comment_SingleDeliveredOtherAndReplay(t *testing.T) {
+	f := newDecisionsFixture(t)
+	ctx := context.Background()
+
+	// Bystander agent to verify @mentions in comments never fan out.
+	bystander := &store.Agent{
+		ID:              api.NewUUID(),
+		Slug:            "bystander-bot",
+		Name:            "Bystander Bot",
+		ProjectID:       f.project.ID,
+		RuntimeBrokerID: f.agent.RuntimeBrokerID,
+		OwnerID:         f.agent.OwnerID,
+		Phase:           "running",
+		Activity:        "idle",
+		MessageMode:     f.agent.MessageMode,
+	}
+	require.NoError(t, f.store.CreateAgent(ctx, bystander))
+
+	// 1. Fixed choice + comment.
+	_, p1 := f.topicPrompt(t, `[{
+		"id": "deploy-target",
+		"question": "Where should the release candidate go first?",
+		"choices": [{"id":"staging","label":"Staging"},{"id":"canary","label":"Canary"}],
+		"default": "staging"
+	}]`, false)
+	row1 := p1.Decisions[0].RowID
+	rawComment := `  Staging, skip "load" *test* <b>now</b> @bystander-bot  `
+	trimmedComment := strings.TrimSpace(rawComment)
+
+	before := len(f.dispatcher.getMessages())
+	rr := f.answer(t, f.bob, row1, map[string]interface{}{
+		"choice_id":       "staging",
+		"comment":         rawComment,
+		"idempotency_key": "idem-single-cmt",
+	})
+	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+	var ans DecisionAnswerResponse
+	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &ans))
+	require.NotNil(t, ans.Decision.Decision)
+	assert.Equal(t, trimmedComment, ans.Decision.Decision.Comment)
+
+	// Stored chat copy escapes Markdown and neutralizes @mentions.
+	storedMsg, err := f.store.GetMessage(ctx, ans.ResponseMessageID)
+	require.NoError(t, err)
+	who := userDisplay(authUser(f.bob))
+	assert.Equal(t,
+		fmt.Sprintf(`%s chose "Staging" for deploy-target "Where should the release candidate go first?" — comment: "%s"`, who, messages.EscapeMarkdownPlain(trimmedComment)),
+		storedMsg.Msg)
+
+	// Delivered only to the asking agent, with trailing comment= line and decision_comment metadata.
+	dispatched := f.dispatcher.getMessages()[before:]
+	require.Len(t, dispatched, 1)
+	assert.Equal(t, f.agent.Slug, dispatched[0].agentSlug)
+	require.NotNil(t, dispatched[0].structured)
+	assert.Equal(t,
+		fmt.Sprintf(`[decision-response] deploy-target v1 ("Where should the release candidate go first?") answer=Staging (choice staging) by %s`, f.bob.Email)+"\ncomment="+strconv.Quote(trimmedComment),
+		dispatched[0].structured.Msg)
+	assert.Equal(t, trimmedComment, dispatched[0].structured.Metadata[messages.MetadataDecisionComment])
+
+	// Replay with same key + same comment -> 200 replayed.
+	rrReplay := f.answer(t, f.bob, row1, map[string]interface{}{
+		"choice_id":       "staging",
+		"comment":         trimmedComment,
+		"idempotency_key": "idem-single-cmt",
+	})
+	require.Equal(t, http.StatusOK, rrReplay.Code, rrReplay.Body.String())
+	var replayOut DecisionAnswerResponse
+	require.NoError(t, json.Unmarshal(rrReplay.Body.Bytes(), &replayOut))
+	assert.True(t, replayOut.Replayed)
+	assert.Equal(t, ans.ResponseMessageID, replayOut.ResponseMessageID)
+
+	// Replay with same key + original RAW untrimmed comment -> 200 replayed
+	// (pins normalization before idempotency replay comparison).
+	rrReplayRaw := f.answer(t, f.bob, row1, map[string]interface{}{
+		"choice_id":       "staging",
+		"comment":         rawComment,
+		"idempotency_key": "idem-single-cmt",
+	})
+	if assert.Equal(t, http.StatusOK, rrReplayRaw.Code, "raw untrimmed comment replay: %s", rrReplayRaw.Body.String()) {
+		var replayRawOut DecisionAnswerResponse
+		require.NoError(t, json.Unmarshal(rrReplayRaw.Body.Bytes(), &replayRawOut))
+		assert.True(t, replayRawOut.Replayed)
+		assert.Equal(t, ans.ResponseMessageID, replayRawOut.ResponseMessageID)
+	}
+
+	// Replay with same key + invalid comment -> 400 validation_error (field=comment),
+	// not 409 already_answered (pins comment validation before idempotency replay).
+	rrReplayBad := f.answer(t, f.bob, row1, map[string]interface{}{
+		"choice_id":       "staging",
+		"comment":         "hi\nthere",
+		"idempotency_key": "idem-single-cmt",
+	})
+	if assert.Equal(t, http.StatusBadRequest, rrReplayBad.Code, "invalid comment replay: %s", rrReplayBad.Body.String()) {
+		badCode, badDet := errorCodeAndDetails(t, rrReplayBad)
+		assert.Equal(t, ErrCodeValidationError, badCode)
+		assert.Equal(t, "comment", badDet["field"])
+		assert.Equal(t, messages.DecisionErrInvalid, badDet["code"])
+	}
+	dAfterBadReplay, err := f.store.GetDecision(ctx, row1)
+	require.NoError(t, err)
+	assert.Len(t, dAfterBadReplay.Answers, 1)
+	assert.Equal(t, trimmedComment, dAfterBadReplay.EffectiveAnswer().Comment)
+
+	// Replay with same key + different comment -> 409 already_answered.
+	rrDiff := f.answer(t, f.bob, row1, map[string]interface{}{
+		"choice_id":       "staging",
+		"comment":         "changed my mind",
+		"idempotency_key": "idem-single-cmt",
+	})
+	require.Equal(t, http.StatusConflict, rrDiff.Code, rrDiff.Body.String())
+	errCode, _ := errorCodeAndDetails(t, rrDiff)
+	assert.Equal(t, ErrCodeDecisionAnswered, errCode)
+
+	// 2. Other choice + comment.
+	_, p2 := f.topicPrompt(t, `[{
+		"id": "region",
+		"question": "Which region?",
+		"choices": ["us-central1"],
+		"allow_other": true
+	}]`, false)
+	row2 := p2.Decisions[0].RowID
+	before = len(f.dispatcher.getMessages())
+	rrOther := f.answer(t, f.bob, row2, map[string]interface{}{
+		"choice_id":  messages.ChoiceIDOther,
+		"other_text": "europe-west4",
+		"comment":    "lowest latency for EU users",
+	})
+	require.Equal(t, http.StatusOK, rrOther.Code, rrOther.Body.String())
+	var otherAns DecisionAnswerResponse
+	require.NoError(t, json.Unmarshal(rrOther.Body.Bytes(), &otherAns))
+	assert.Equal(t, "lowest latency for EU users", otherAns.Decision.Decision.Comment)
+
+	storedOther, err := f.store.GetMessage(ctx, otherAns.ResponseMessageID)
+	require.NoError(t, err)
+	assert.Equal(t,
+		fmt.Sprintf(`%s answered "europe-west4" (Other) for region "Which region?" — comment: "lowest latency for EU users"`, who),
+		storedOther.Msg)
+
+	dispatched = f.dispatcher.getMessages()[before:]
+	require.Len(t, dispatched, 1)
+	require.NotNil(t, dispatched[0].structured)
+	assert.Equal(t,
+		fmt.Sprintf(`[decision-response] region v1 ("Which region?") answer=Other (choice $other) text="europe-west4" by %s`, f.bob.Email)+"\n"+`comment="lowest latency for EU users"`,
+		dispatched[0].structured.Msg)
+	assert.Equal(t, "europe-west4", dispatched[0].structured.Metadata[messages.MetadataDecisionOtherText])
+	assert.Equal(t, "lowest latency for EU users", dispatched[0].structured.Metadata[messages.MetadataDecisionComment])
+}
+
+func TestDecisions_Comment_ConfirmWithAndWithoutComment(t *testing.T) {
+	f := newDecisionsFixture(t)
+	ctx := context.Background()
+
+	// Helper to create a prompt with an interpreted answer recorded for f.bob.
+	makeInterpreted := func(key string) string {
+		t.Helper()
+		promptMsg, p := f.topicPrompt(t, fmt.Sprintf(`[{
+			"id": %q,
+			"question": "Where should the release candidate go first?",
+			"choices": [{"id":"staging","label":"Staging"},{"id":"canary","label":"Canary"}]
+		}]`, key), false)
+		rowID := p.Decisions[0].RowID
+		srcMsg := &store.Message{
+			ID:             api.NewUUID(),
+			ProjectID:      f.project.ID,
+			ConversationID: promptMsg.ConversationID,
+			Sender:         "user:" + f.bob.Email,
+			SenderID:       f.bob.ID,
+			Recipient:      "agent:" + f.agent.Slug,
+			RecipientID:    f.agent.ID,
+			Msg:            "go with staging",
+			Type:           messages.TypeInstruction,
+			DispatchState:  store.MessageDispatchDispatched,
+		}
+		require.NoError(t, f.store.CreateMessage(ctx, srcMsg))
+		_, _, err := f.store.RecordAnswer(ctx, &store.RecordAnswerInput{
+			DecisionRowID:        rowID,
+			ChoiceID:             "staging",
+			AnsweredByUserID:     f.bob.ID,
+			AnsweredByName:       f.bob.DisplayName,
+			AnsweredByEmail:      f.bob.Email,
+			Provenance:           store.DecisionProvenanceAgentInterpreted,
+			Outcome:              store.DecisionOutcomeAnswer,
+			InterpretedByAgentID: f.agent.ID,
+			SourceMessageID:      srcMsg.ID,
+			Surface:              store.DecisionSurfaceNative,
+			ResponseMessage: &store.Message{
+				ID:             api.NewUUID(),
+				ProjectID:      f.project.ID,
+				ConversationID: promptMsg.ConversationID,
+				Sender:         "agent:" + f.agent.Slug,
+				SenderID:       f.agent.ID,
+				Recipient:      "user:" + f.bob.Email,
+				RecipientID:    f.bob.ID,
+				Msg:            "recorded staging",
+				Type:           messages.TypeDecisionResponse,
+				DispatchState:  store.MessageDispatchDispatched,
+			},
+		})
+		require.NoError(t, err)
+		return rowID
+	}
+
+	// 1. Confirm WITHOUT comment -> outcome=confirm, NOT delivered.
+	rowNoCmt := makeInterpreted("confirm-no-cmt")
+	before := len(f.dispatcher.getMessages())
+	rr := f.answer(t, f.bob, rowNoCmt, map[string]interface{}{"choice_id": "staging"})
+	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+	var outNoCmt DecisionAnswerResponse
+	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &outNoCmt))
+	assert.Equal(t, store.DecisionOutcomeConfirm, outNoCmt.Decision.Decision.Outcome)
+	assert.Empty(t, outNoCmt.Decision.Decision.Comment)
+	assert.Empty(t, f.dispatcher.getMessages()[before:], "confirm without comment must not deliver")
+	storedNoCmt, err := f.store.GetMessage(ctx, outNoCmt.ResponseMessageID)
+	require.NoError(t, err)
+	assert.Equal(t, store.MessageDispatchNotApplicable, storedNoCmt.DispatchState)
+	assert.Equal(t, store.DeliveryStatusNotApplicable, storedNoCmt.DeliveryStatus)
+	assert.Nil(t, storedNoCmt.DispatchFailureReason)
+
+	// 2. Confirm WITH comment -> outcome=confirm (not override), DELIVERED with confirmed note + comment.
+	rowWithCmt := makeInterpreted("confirm-with-cmt")
+	before = len(f.dispatcher.getMessages())
+	rr = f.answer(t, f.bob, rowWithCmt, map[string]interface{}{
+		"choice_id": "staging",
+		"comment":   "Yes, and page me when staging is green.",
+	})
+	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+	var outWithCmt DecisionAnswerResponse
+	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &outWithCmt))
+	assert.Equal(t, store.DecisionOutcomeConfirm, outWithCmt.Decision.Decision.Outcome)
+	assert.Equal(t, "Yes, and page me when staging is green.", outWithCmt.Decision.Decision.Comment)
+
+	dispatched := f.dispatcher.getMessages()[before:]
+	require.Len(t, dispatched, 1, "confirm with comment must deliver")
+	require.NotNil(t, dispatched[0].structured)
+	assert.Equal(t,
+		fmt.Sprintf(`[decision-response] confirm-with-cmt v1 ("Where should the release candidate go first?") answer=Staging (choice staging, confirmed) by %s`, f.bob.Email)+"\n"+`comment="Yes, and page me when staging is green."`,
+		dispatched[0].structured.Msg)
+	assert.Equal(t, "Yes, and page me when staging is green.", dispatched[0].structured.Metadata[messages.MetadataDecisionComment])
+	storedWithCmt, err := f.store.GetMessage(ctx, outWithCmt.ResponseMessageID)
+	require.NoError(t, err)
+	assert.NotEqual(t, store.MessageDispatchNotApplicable, storedWithCmt.DispatchState, "confirm with comment must not be not_applicable")
+	assert.NotEqual(t, store.DeliveryStatusNotApplicable, storedWithCmt.DeliveryStatus)
+
+	// 3. Confirm WITH comment when user may not message agent -> 403 message_denied
+	//    with details.commentOnly=true before recording; removing the comment lets confirm succeed.
+	rowDenied := makeInterpreted("confirm-denied-cmt")
+	f.agent.MessageMode = store.MessageModeNone
+	require.NoError(t, f.store.UpdateAgent(ctx, f.agent))
+	rrDenied := f.answer(t, f.bob, rowDenied, map[string]interface{}{
+		"choice_id": "staging",
+		"comment":   "blocked comment",
+	})
+	require.Equal(t, http.StatusForbidden, rrDenied.Code, rrDenied.Body.String())
+	errCode, errDetails := errorCodeAndDetails(t, rrDenied)
+	assert.Equal(t, ErrCodeMessageDenied, errCode)
+	assert.Equal(t, true, errDetails["commentOnly"])
+	// Still interpreted, no direct answer recorded.
+	dDenied, err := f.store.GetDecision(ctx, rowDenied)
+	require.NoError(t, err)
+	assert.Equal(t, store.DecisionProvenanceAgentInterpreted, dDenied.EffectiveAnswer().Provenance)
+
+	// Override WITH comment when user may not message agent -> 403 message_denied WITHOUT commentOnly.
+	rrOverrideDenied := f.answer(t, f.bob, rowDenied, map[string]interface{}{
+		"choice_id": "canary",
+		"comment":   "blocked override comment",
+	})
+	require.Equal(t, http.StatusForbidden, rrOverrideDenied.Code, rrOverrideDenied.Body.String())
+	overrideCode, overrideDetails := errorCodeAndDetails(t, rrOverrideDenied)
+	assert.Equal(t, ErrCodeMessageDenied, overrideCode)
+	assert.NotContains(t, overrideDetails, "commentOnly")
+
+	// Pending answer WITH comment when user may not message agent -> 403 message_denied WITHOUT commentOnly.
+	_, pendingRes := f.topicPrompt(t, `[{"id":"pending-denied-cmt","question":"Ship?","choices":["Yes","No"]}]`, false)
+	rrPendingDenied := f.answer(t, f.bob, pendingRes.Decisions[0].RowID, map[string]interface{}{
+		"choice_id": "1",
+		"comment":   "blocked pending comment",
+	})
+	require.Equal(t, http.StatusForbidden, rrPendingDenied.Code, rrPendingDenied.Body.String())
+	pendingCode, pendingDetails := errorCodeAndDetails(t, rrPendingDenied)
+	assert.Equal(t, ErrCodeMessageDenied, pendingCode)
+	assert.NotContains(t, pendingDetails, "commentOnly")
+
+	// Confirm WITHOUT comment succeeds with zero delivery.
+	beforeNoCmt := len(f.dispatcher.getMessages())
+	rrConfirmOK := f.answer(t, f.bob, rowDenied, map[string]interface{}{
+		"choice_id": "staging",
+	})
+	require.Equal(t, http.StatusOK, rrConfirmOK.Code, rrConfirmOK.Body.String())
+	assert.Len(t, f.dispatcher.getMessages()[beforeNoCmt:], 0)
+}
+
+func TestDecisions_DeletedAskerRoutesToSupervisor(t *testing.T) {
+	f := newDecisionsFixture(t)
+	ctx := context.Background()
+
+	conv, err := f.store.GetConversationByExternalRef(ctx, "native", "thread:"+f.project.ID+":"+f.topicID)
+	require.NoError(t, err)
+
+	makeAgent := func(slug, name, phase, msgMode, createdBy string, ancestry []string) *store.Agent {
+		ag := &store.Agent{
+			ID:              api.NewUUID(),
+			Slug:            slug,
+			Name:            name,
+			ProjectID:       f.project.ID,
+			RuntimeBrokerID: f.agent.RuntimeBrokerID,
+			OwnerID:         f.bob.ID,
+			CreatedBy:       createdBy,
+			Ancestry:        ancestry,
+			Phase:           phase,
+			Activity:        "idle",
+			MessageMode:     msgMode,
+		}
+		require.NoError(t, f.store.CreateAgent(ctx, ag))
+		return ag
+	}
+
+	softDelete := func(agentID string) {
+		now := time.Now().UTC()
+		n, err := f.store.UpdateAgentDeletion(ctx, agentID, store.DeletionPredicate{}, store.DeletionFields{DeletedAt: &now})
+		require.NoError(t, err)
+		require.Equal(t, 1, n)
+	}
+
+	seedTopicDecision := func(asker *store.Agent, key, question string) string {
+		decs, err := messages.NormalizeDecisions("decisions", decisionInputs(t, fmt.Sprintf(`[{"id":%q,"question":%q,"choices":["yes","no"]}]`, key, question)))
+		require.NoError(t, err)
+		res, err := f.store.CreateDecisionPrompt(ctx, &store.DecisionPromptInput{
+			Message: &store.Message{
+				ID: api.NewUUID(), ProjectID: f.project.ID,
+				Sender: "agent:" + asker.Slug, SenderID: asker.ID,
+				Recipient: "chat", ConversationID: conv.ID,
+				Channel: "web", CreatedAt: time.Now().UTC(),
+			},
+			Intro: "prompt", AskerAgentID: asker.ID, AskerAgentName: asker.Name,
+			ChatKey: f.topicID, Decisions: decs,
+		})
+		require.NoError(t, err)
+		return res.Decisions[0].RowID
+	}
+
+	// 1. Soft-deleted child with running direct creator routes to creator with
+	//    deleted-child prefix & metadata; decisions row preserves original asker;
+	//    held-message redrive preserves the same prefix & metadata.
+	t.Run("routes to running direct creator and preserves redrive context", func(t *testing.T) {
+		supervisor := makeAgent("sup-direct", "Supervisor Direct", string(state.PhaseRunning), store.MessageModeProject, f.bob.ID, []string{f.bob.ID})
+		child := makeAgent("child-direct", "Child Worker", string(state.PhaseRunning), store.MessageModeProject, supervisor.ID, []string{f.bob.ID, supervisor.ID})
+		rowID := seedTopicDecision(child, "del-direct-1", "Deploy to prod?")
+		softDelete(child.ID)
+
+		before := len(f.dispatcher.getMessages())
+		rr := f.answer(t, f.bob, rowID, map[string]interface{}{"choice_id": "1"})
+		require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+
+		var out DecisionAnswerResponse
+		require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &out))
+		assert.Equal(t, child.ID, out.Decision.AskerAgentID, "decision row keeps original asker ID")
+		assert.Equal(t, child.Name, out.Decision.AskerAgentName, "decision row keeps original asker name")
+
+		respMsg, err := f.store.GetMessage(ctx, out.ResponseMessageID)
+		require.NoError(t, err)
+		assert.Equal(t, store.MessageDispatchDispatched, respMsg.DispatchState)
+		assert.Equal(t, supervisor.ID, respMsg.AgentID)
+		assert.Equal(t, supervisor.ID, respMsg.RecipientID)
+		assert.Equal(t, "agent:"+supervisor.Slug, respMsg.Recipient)
+
+		dispatched := f.dispatcher.getMessages()[before:]
+		require.Len(t, dispatched, 1)
+		assert.Equal(t, supervisor.Slug, dispatched[0].agentSlug)
+		require.NotNil(t, dispatched[0].structured)
+		wantMsg := fmt.Sprintf(`[decision-response] (for deleted child agent %q) del-direct-1 v1 ("Deploy to prod?") answer=yes (choice 1) by %s`, child.Name, f.bob.Email)
+		assert.Equal(t, wantMsg, dispatched[0].structured.Msg)
+		assert.Equal(t, child.ID, dispatched[0].structured.Metadata[messages.MetadataDecisionOriginalAskerID])
+		assert.Equal(t, child.Name, dispatched[0].structured.Metadata[messages.MetadataDecisionOriginalAskerName])
+
+		// Held-message redrive enrichment preserves deleted-child prefix & metadata.
+		sm := &messages.StructuredMessage{
+			Metadata: map[string]string{messages.MetadataDecisionOriginalAskerID: "spoofed"},
+		}
+		failReason, enrichErr := f.srv.enrichHeldDecisionResponse(ctx, respMsg, sm)
+		require.NoError(t, enrichErr)
+		assert.Empty(t, failReason)
+		assert.Equal(t, wantMsg, sm.Msg)
+		assert.Equal(t, child.ID, sm.Metadata[messages.MetadataDecisionOriginalAskerID])
+		assert.Equal(t, child.Name, sm.Metadata[messages.MetadataDecisionOriginalAskerName])
+	})
+
+	// 2. Soft-deleted child whose direct parent is stopped/deleted and another
+	//    intermediate parent is unauthorized (MessageModeNone) walks up to running grandparent.
+	t.Run("walks past deleted, stopped, and unauthorized parents to running grandparent", func(t *testing.T) {
+		grandparent := makeAgent("gp-run", "Grandparent", string(state.PhaseRunning), store.MessageModeProject, f.bob.ID, []string{f.bob.ID})
+		unauthParent := makeAgent("p-unauth", "Unauth Parent", string(state.PhaseRunning), store.MessageModeNone, grandparent.ID, []string{f.bob.ID, grandparent.ID})
+		stoppedParent := makeAgent("p-stopped", "Stopped Parent", string(state.PhaseStopped), store.MessageModeProject, unauthParent.ID, []string{f.bob.ID, grandparent.ID, unauthParent.ID})
+		deletedParent := makeAgent("p-deleted", "Deleted Parent", string(state.PhaseRunning), store.MessageModeProject, stoppedParent.ID, []string{f.bob.ID, grandparent.ID, unauthParent.ID, stoppedParent.ID})
+		child := makeAgent("child-deep", "Deep Worker", string(state.PhaseRunning), store.MessageModeProject, deletedParent.ID, []string{f.bob.ID, grandparent.ID, unauthParent.ID, stoppedParent.ID, deletedParent.ID})
+		rowID := seedTopicDecision(child, "del-walk-1", "Approve migration?")
+		softDelete(deletedParent.ID)
+		softDelete(child.ID)
+
+		before := len(f.dispatcher.getMessages())
+		rr := f.answer(t, f.alice, rowID, map[string]interface{}{"choice_id": "2"})
+		require.Equal(t, http.StatusOK, rr.Code, "unauthorized intermediate ancestor must be skipped, not 403: %s", rr.Body.String())
+
+		dispatched := f.dispatcher.getMessages()[before:]
+		require.Len(t, dispatched, 1)
+		assert.Equal(t, grandparent.Slug, dispatched[0].agentSlug)
+		assert.Contains(t, dispatched[0].structured.Msg, fmt.Sprintf(`(for deleted child agent %q)`, child.Name))
+		assert.Equal(t, child.ID, dispatched[0].structured.Metadata[messages.MetadataDecisionOriginalAskerID])
+	})
+
+	// 3. No deliverable ancestor (user-created root agent, or all ancestors stopped/deleted)
+	//    records answer (200 OK), stores failed row, and does not deliver.
+	t.Run("no deliverable ancestor records failed without delivery", func(t *testing.T) {
+		rootChild := makeAgent("root-child", "Root Worker", string(state.PhaseRunning), store.MessageModeProject, f.bob.ID, []string{f.bob.ID})
+		rowID := seedTopicDecision(rootChild, "del-none-1", "Continue?")
+		softDelete(rootChild.ID)
+
+		before := len(f.dispatcher.getMessages())
+		rr := f.answer(t, f.bob, rowID, map[string]interface{}{"choice_id": "1"})
+		require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+
+		var out DecisionAnswerResponse
+		require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &out))
+		respMsg, err := f.store.GetMessage(ctx, out.ResponseMessageID)
+		require.NoError(t, err)
+		assert.Equal(t, store.MessageDispatchFailed, respMsg.DispatchState)
+		require.NotNil(t, respMsg.DispatchFailureReason)
+		assert.Equal(t, agentDeletedNoSupervisorReason, *respMsg.DispatchFailureReason)
+		assert.Empty(t, f.dispatcher.getMessages()[before:])
+	})
+
+	// 4. Hard-deleted asker (ErrNotFound) falls back gracefully to failed/no-delivery.
+	t.Run("hard-deleted asker records failed without delivery", func(t *testing.T) {
+		hardChild := makeAgent("hard-child", "Hard Worker", string(state.PhaseRunning), store.MessageModeProject, f.bob.ID, []string{f.bob.ID})
+		rowID := seedTopicDecision(hardChild, "del-hard-1", "Archive?")
+		require.NoError(t, f.store.DeleteAgent(ctx, hardChild.ID))
+
+		before := len(f.dispatcher.getMessages())
+		rr := f.answer(t, f.bob, rowID, map[string]interface{}{"choice_id": "1"})
+		require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+
+		var out DecisionAnswerResponse
+		require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &out))
+		respMsg, err := f.store.GetMessage(ctx, out.ResponseMessageID)
+		require.NoError(t, err)
+		assert.Equal(t, store.MessageDispatchFailed, respMsg.DispatchState)
+		require.NotNil(t, respMsg.DispatchFailureReason)
+		assert.Equal(t, agentDeletedNoSupervisorReason, *respMsg.DispatchFailureReason)
+		assert.Empty(t, f.dispatcher.getMessages()[before:])
+	})
+
+	// 5. Comment-free confirm on deleted asker does NOT deliver even when supervisor is running.
+	t.Run("comment-free confirm on deleted asker does not deliver to supervisor", func(t *testing.T) {
+		supervisor := makeAgent("sup-confirm", "Sup Confirm", string(state.PhaseRunning), store.MessageModeProject, f.bob.ID, []string{f.bob.ID})
+		child := makeAgent("child-confirm", "Child Confirm", string(state.PhaseRunning), store.MessageModeProject, supervisor.ID, []string{f.bob.ID, supervisor.ID})
+		rowID := seedTopicDecision(child, "del-confirm-1", "Confirm?")
+
+		// Seed an agent-interpreted answer from Bob.
+		replyMsg := &store.Message{
+			ID: api.NewUUID(), ProjectID: f.project.ID,
+			Sender: "user:" + f.bob.Email, SenderID: f.bob.ID,
+			Recipient: "chat", ConversationID: conv.ID,
+			Msg: "yes", Type: messages.TypeInstruction, Channel: "web",
+			DispatchState: store.MessageDispatchDispatched, CreatedAt: time.Now().UTC(),
+		}
+		require.NoError(t, f.store.CreateMessage(ctx, replyMsg))
+		_, _, err := f.store.RecordAnswer(ctx, &store.RecordAnswerInput{
+			DecisionRowID: rowID, ChoiceID: "1",
+			AnsweredByUserID: f.bob.ID, AnsweredByName: f.bob.DisplayName, AnsweredByEmail: f.bob.Email,
+			Provenance: store.DecisionProvenanceAgentInterpreted, Outcome: store.DecisionOutcomeAnswer,
+			InterpretedByAgentID: child.ID,
+			Surface:              store.DecisionSurfaceNative, SourceMessageID: replyMsg.ID,
+			ResponseMessage: &store.Message{
+				ID: api.NewUUID(), ProjectID: f.project.ID, ConversationID: conv.ID,
+				Sender: "agent:" + child.Slug, SenderID: child.ID,
+				Recipient: "user:" + f.bob.Email, RecipientID: f.bob.ID,
+				Msg: "recorded yes", Type: messages.TypeDecisionResponse,
+				Channel: "web", DispatchState: store.MessageDispatchDispatched,
+				CreatedAt: time.Now().UTC(),
+			},
+		})
+		require.NoError(t, err)
+		softDelete(child.ID)
+
+		before := len(f.dispatcher.getMessages())
+		rr := f.answer(t, f.bob, rowID, map[string]interface{}{"choice_id": "1"})
+		require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+		assert.Empty(t, f.dispatcher.getMessages()[before:], "comment-free confirm must not deliver to supervisor")
+	})
+
+	// 6. DM prompt from deleted child routes to supervisor with DM follow-up note.
+	t.Run("DM prompt routes to supervisor with DM follow-up note", func(t *testing.T) {
+		supervisor := makeAgent("sup-dm", "Sup DM", string(state.PhaseRunning), store.MessageModeProject, f.bob.ID, []string{f.bob.ID})
+		child := makeAgent("child-dm", "Child DM", string(state.PhaseRunning), store.MessageModeProject, supervisor.ID, []string{f.bob.ID, supervisor.ID})
+		dmKey, err := messages.DMConversationKey("agent", child.ID, "user", f.bob.ID)
+		require.NoError(t, err)
+		dmConv := &store.Conversation{
+			ID: api.NewUUID(), ProjectID: &f.project.ID, Kind: "direct",
+			Surface: "native", ExternalRef: dmKey, CreatedAt: time.Now().UTC(),
+		}
+		require.NoError(t, f.store.CreateConversation(ctx, dmConv))
+		decs, err := messages.NormalizeDecisions("decisions", decisionInputs(t, `[{"id":"del-dm-1","question":"Merge PR?","choices":["yes","no"]}]`))
+		require.NoError(t, err)
+		dmRes, err := f.store.CreateDecisionPrompt(ctx, &store.DecisionPromptInput{
+			Message: &store.Message{
+				ID: api.NewUUID(), ProjectID: f.project.ID,
+				Sender: "agent:" + child.Slug, SenderID: child.ID,
+				Recipient: "user:" + f.bob.Email, RecipientID: f.bob.ID,
+				ConversationID: dmConv.ID, Channel: "web", CreatedAt: time.Now().UTC(),
+			},
+			Intro: "dm prompt", AskerAgentID: child.ID, AskerAgentName: child.Name,
+			ChatKey: dmKey, Decisions: decs,
+		})
+		require.NoError(t, err)
+		softDelete(child.ID)
+
+		before := len(f.dispatcher.getMessages())
+		rr := f.answer(t, f.bob, dmRes.Decisions[0].RowID, map[string]interface{}{"choice_id": "1"})
+		require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+
+		var out DecisionAnswerResponse
+		require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &out))
+		respMsg, err := f.store.GetMessage(ctx, out.ResponseMessageID)
+		require.NoError(t, err)
+
+		dispatched := f.dispatcher.getMessages()[before:]
+		require.Len(t, dispatched, 1)
+		assert.Equal(t, supervisor.Slug, dispatched[0].agentSlug)
+		assert.Contains(t, dispatched[0].structured.Msg, fmt.Sprintf(`(for deleted child agent %q)`, child.Name))
+		assert.Contains(t, dispatched[0].structured.Msg, fmt.Sprintf("(originally asked in a DM with %s; reply to %s directly if follow-up is needed)", f.bob.Email, f.bob.Email))
+
+		// Redrive also includes the DM follow-up note.
+		sm := &messages.StructuredMessage{}
+		failReason, enrichErr := f.srv.enrichHeldDecisionResponse(ctx, respMsg, sm)
+		require.NoError(t, enrichErr)
+		assert.Empty(t, failReason)
+		assert.Equal(t, dispatched[0].structured.Msg, sm.Msg)
+		assert.Equal(t, child.ID, sm.Metadata[messages.MetadataDecisionOriginalAskerID])
+		assert.Equal(t, child.Name, sm.Metadata[messages.MetadataDecisionOriginalAskerName])
+	})
 }

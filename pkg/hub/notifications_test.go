@@ -504,10 +504,10 @@ func TestFormatNotificationMessage(t *testing.T) {
 			expected: "lead is IDLE",
 		},
 		{
-			name:     "IDLE with message",
+			name:     "IDLE ignores message",
 			agent:    &store.Agent{Slug: "lead", Message: "Between assignments"},
 			status:   "idle",
-			expected: "lead is IDLE: Between assignments",
+			expected: "lead is IDLE",
 		},
 		{
 			name:     "LIMITS_EXCEEDED without message",
@@ -532,6 +532,18 @@ func TestFormatNotificationMessage(t *testing.T) {
 			agent:    &store.Agent{Slug: "bot", Message: "Container OOM killed"},
 			status:   "ERROR",
 			expected: "bot has reached a state of ERROR: Container OOM killed",
+		},
+		{
+			name:     "DEGENERATE_OUTPUT without message",
+			agent:    &store.Agent{Slug: "bot"},
+			status:   NotificationStatusDegenerateOutput,
+			expected: "bot emitted degenerate repeated-token output (DEGENERATE_OUTPUT; harness alive; sending \"continue\" rarely recovers — stop or run `scion reincarnate bot`)",
+		},
+		{
+			name:     "DEGENERATE_OUTPUT with message",
+			agent:    &store.Agent{Slug: "bot", Message: "degenerate output: repeated token \"<end_of_image>\" (20x in tail)"},
+			status:   NotificationStatusDegenerateOutput,
+			expected: "bot emitted degenerate repeated-token output (DEGENERATE_OUTPUT; harness alive; sending \"continue\" rarely recovers — stop or run `scion reincarnate bot`): degenerate output: repeated token \"<end_of_image>\" (20x in tail)",
 		},
 		{
 			name:     "STALLED without context",
@@ -568,6 +580,18 @@ func TestFormatNotificationMessage(t *testing.T) {
 			agent:    &store.Agent{Slug: "bot", Message: "model API: APIError (status 400)"},
 			status:   "harness_error",
 			expected: "bot has a HARNESS_ERROR (harness alive; a new message retries): model API: APIError (status 400)",
+		},
+		{
+			name:     "QUOTA_EXHAUSTED without message",
+			agent:    &store.Agent{Slug: "bot"},
+			status:   "QUOTA_EXHAUSTED",
+			expected: "bot hit model quota/rate limit (QUOTA_EXHAUSTED; harness alive; retry later or run `scion reincarnate bot --harness <other>`)",
+		},
+		{
+			name:     "QUOTA_EXHAUSTED from the activity value",
+			agent:    &store.Agent{Slug: "bot", Message: "model API: RESOURCE_EXHAUSTED (code 429): TPM quota exhausted (retry after 5m)"},
+			status:   "quota_exhausted",
+			expected: "bot hit model quota/rate limit (QUOTA_EXHAUSTED; harness alive; retry later or run `scion reincarnate bot --harness <other>`): model API: RESOURCE_EXHAUSTED (code 429): TPM quota exhausted (retry after 5m)",
 		},
 		{
 			name:     "Unknown status",
@@ -607,6 +631,24 @@ func TestFormatNotificationMessage_StalledAge(t *testing.T) {
 		LastActivityEvent:   time.Now().Add(-6*time.Minute - 10*time.Second),
 	}
 	assert.Equal(t, "bot has STALLED (was working): no activity for 6m ("+state.StalledNoHookActivityHint+")", formatNotificationMessage(noHookAgent, "STALLED"))
+
+	// Defensive floor: if LastActivityEvent predates StartedAt (e.g. a
+	// pre-suspension timestamp on a resumed agent), anchor stall age at StartedAt.
+	resumedAgent := &store.Agent{
+		Slug:              "bot",
+		StartedAt:         time.Now().Add(-6*time.Minute - 10*time.Second),
+		LastActivityEvent: time.Now().Add(-6 * time.Hour),
+	}
+	assert.Equal(t, "bot has STALLED: no activity for 6m", formatNotificationMessage(resumedAgent, "STALLED"))
+
+	// Normal case: LastActivityEvent after StartedAt uses LastActivityEvent.
+	normalAgent := &store.Agent{
+		Slug:                "bot",
+		StalledFromActivity: "executing",
+		StartedAt:           time.Now().Add(-2 * time.Hour),
+		LastActivityEvent:   time.Now().Add(-6*time.Minute - 10*time.Second),
+	}
+	assert.Equal(t, "bot has STALLED (was executing): no activity for 6m", formatNotificationMessage(normalAgent, "STALLED"))
 }
 
 func TestFormatStallAge(t *testing.T) {
@@ -628,8 +670,10 @@ func TestFormatStallAge(t *testing.T) {
 func TestNewNotifySubscription_DefaultTriggersIncludeHarnessError(t *testing.T) {
 	sub := newNotifySubscription("p1", store.SubscriberTypeAgent, "parent", "test")
 	require.NotNil(t, sub)
-	assert.Equal(t, []string{"COMPLETED", "IDLE", "WAITING_FOR_INPUT", "LIMITS_EXCEEDED", "STALLED", "ERROR", "HARNESS_ERROR", "HALTED", "SUSPENDED"}, sub.TriggerActivities)
+	assert.Equal(t, []string{"COMPLETED", "IDLE", "WAITING_FOR_INPUT", "LIMITS_EXCEEDED", "STALLED", "ERROR", "HARNESS_ERROR", "QUOTA_EXHAUSTED", "DEGENERATE_OUTPUT", "HALTED", "SUSPENDED"}, sub.TriggerActivities)
 	assert.True(t, sub.MatchesActivity("harness_error"))
+	assert.True(t, sub.MatchesActivity("quota_exhausted"))
+	assert.True(t, sub.MatchesActivity("degenerate_output"))
 	assert.True(t, sub.MatchesActivity("suspended"))
 }
 
@@ -785,6 +829,7 @@ func TestNotificationDispatcher_WaitingForInputWithMessage(t *testing.T) {
 	// Update the watched agent with a message
 	env.watched.Message = "Please approve the PR"
 	require.NoError(t, env.store.UpdateAgent(context.Background(), env.watched))
+	require.NoError(t, env.store.UpdateAgentStatus(context.Background(), env.watched.ID, store.AgentStatusUpdate{Message: "Please approve the PR"}))
 
 	env.nd.Start()
 	defer env.nd.Stop()
@@ -833,8 +878,7 @@ func TestNotificationDispatcher_StalledActivity(t *testing.T) {
 	require.NoError(t, env.store.CreateNotificationSubscription(ctx, stalledSub))
 
 	// Set stalled context on the watched agent
-	env.watched.StalledFromActivity = "thinking"
-	require.NoError(t, env.store.UpdateAgent(ctx, env.watched))
+	setRawAgentColumn(t, env.store, env.watched.ID, "stalled_from_activity", "thinking")
 
 	env.nd.Start()
 	defer env.nd.Stop()
@@ -919,6 +963,7 @@ func TestNotificationDispatcher_HarnessError(t *testing.T) {
 			}))
 			env.watched.Message = "model API: APIError (status 400)"
 			require.NoError(t, env.store.UpdateAgent(ctx, env.watched))
+			require.NoError(t, env.store.UpdateAgentStatus(ctx, env.watched.ID, store.AgentStatusUpdate{Message: "model API: APIError (status 400)"}))
 
 			env.nd.Start()
 			defer env.nd.Stop()

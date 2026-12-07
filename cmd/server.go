@@ -58,6 +58,9 @@ var (
 	webSessionSecret string
 	webBaseURL       string
 
+	// MCP server flag
+	enableMCP bool
+
 	// serverKeyringFile is --keyring-file (server.keyring_file).
 	serverKeyringFile string
 	// serverKeyringAllowWorldReadable is --keyring-file-allow-world-readable
@@ -196,8 +199,6 @@ Examples:
 	RunE: runServerStatus,
 }
 
-var serverStatusJSON bool
-
 // serverInstallCmd generates a service file for the current platform
 var serverInstallCmd = &cobra.Command{
 	Use:   "install",
@@ -280,6 +281,7 @@ func init() {
 
 	// Web Frontend flags
 	serverStartCmd.Flags().BoolVar(&enableWeb, "enable-web", false, "Enable the web frontend")
+	serverStartCmd.Flags().BoolVar(&enableMCP, "enable-mcp", false, "Enable the MCP server listener (experimental; runs standalone against server.mcp.hub_endpoint with --hosted or --enable-hub=false)")
 	serverStartCmd.Flags().IntVar(&webPort, "web-port", 8080, "Web frontend port")
 	serverStartCmd.Flags().StringVar(&webAssetsDir, "web-assets-dir", "", "Path to client assets directory (overrides embedded)")
 	serverStartCmd.Flags().StringVar(&webSessionSecret, "session-secret", "", "Session cookie signing secret (auto-generated if empty)")
@@ -293,9 +295,6 @@ func init() {
 
 	// Stop flags
 	serverStopCmd.Flags().BoolVar(&stopForce, "force", false, "Kill any process listening on the server ports, even without a PID file")
-
-	// Status flags
-	serverStatusCmd.Flags().BoolVar(&serverStatusJSON, "json", false, "Output in JSON format")
 
 	// Install flags
 	serverInstallCmd.Flags().BoolVar(&serverInstallHosted, "hosted", false, "Generate service file for hosted mode")

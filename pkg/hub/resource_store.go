@@ -69,6 +69,26 @@ type ResourceRecord struct {
 	Status       string
 	SourceURL    string
 	SourceCommit string
+	// ManagedBy is store.ManagedByApp when the row is owned by a bound Scion
+	// Application; imports and syncs must not overwrite such a row.
+	ManagedBy string
+}
+
+// appManagedResourceError reports an import that targets a resource owned by a
+// bound Scion Application.
+type appManagedResourceError struct{ name string }
+
+func (e *appManagedResourceError) Error() string {
+	return "resource " + e.name + " is managed by a bound application; detach the application to edit"
+}
+
+// refuseIfAppManaged returns an appManagedResourceError when existing is owned
+// by a bound Scion Application.
+func refuseIfAppManaged(existing *ResourceRecord) error {
+	if existing != nil && existing.ManagedBy == store.ManagedByApp {
+		return &appManagedResourceError{name: existing.Name}
+	}
+	return nil
 }
 
 // Resource lifecycle states. Templates and harness-configs use identical string
@@ -417,6 +437,10 @@ func (rs *ResourceStore) Bootstrap(ctx context.Context, name, dir, scope, scopeI
 		return false, err
 	}
 
+	if err := refuseIfAppManaged(existing); err != nil {
+		return false, err
+	}
+
 	// Pre-upload content check: runs after GetBySlug so templatePersistence
 	// sees the existing row's manifest (change-only validation per D1/D3) and
 	// before Create/upload so a refusal writes nothing.
@@ -545,6 +569,11 @@ func (p *templatePersistence) GetBySlug(ctx context.Context, slug, scope, scopeI
 }
 
 func (p *templatePersistence) Create(ctx context.Context, rec *ResourceRecord, _ *collectedDir) error {
+	// Import and sync may not create a project template that shadows a
+	// global or built-in template (checkTemplateNotGlobal).
+	if err := p.s.checkTemplateNotGlobal(ctx, rec.Scope, rec.Name, rec.Slug); err != nil {
+		return err
+	}
 	t := &store.Template{
 		ID:            rec.ID,
 		Name:          rec.Name,
@@ -900,6 +929,7 @@ func templateToRecord(t *store.Template) *ResourceRecord {
 		Status:        t.Status,
 		SourceURL:     t.SourceURL,
 		SourceCommit:  t.SourceCommit,
+		ManagedBy:     t.ManagedBy,
 	}
 }
 
@@ -940,13 +970,13 @@ func (p *harnessConfigPersistence) GetBySlug(ctx context.Context, slug, scope, s
 }
 
 // Create writes the pending row. On a hosted hub a project-scope row cannot
-// take the slug of a global harness config (checkHarnessConfigSlugNotGlobal).
+// take the slug or name of a global harness config (checkHarnessConfigNotGlobal).
 // It carries no files and no derived Config:
 // the Update that follows the upload commits both through
 // commitHarnessConfigFiles. Harness is set because the column is non-empty;
 // the commit replaces it with the derived value.
 func (p *harnessConfigPersistence) Create(ctx context.Context, rec *ResourceRecord, cd *collectedDir) error {
-	if err := p.s.checkHarnessConfigSlugNotGlobal(ctx, rec.Scope, rec.Slug); err != nil {
+	if err := p.s.checkHarnessConfigNotGlobal(ctx, rec.Scope, rec.Name, rec.Slug); err != nil {
 		return err
 	}
 	harnessType := p.harness
@@ -963,6 +993,7 @@ func (p *harnessConfigPersistence) Create(ctx context.Context, rec *ResourceReco
 		Status:        rec.Status,
 		StorageBucket: rec.StorageBucket,
 		SourceURL:     rec.SourceURL,
+		SourceCommit:  rec.SourceCommit,
 	}
 	// New harness-configs are created in the blob layout, with a row-unique
 	// storage path (ptone/scion#4219).
@@ -995,7 +1026,12 @@ func (p *harnessConfigPersistence) Update(ctx context.Context, rec *ResourceReco
 	// A retry against a re-read row finds the uploaded blobs again (they
 	// are idempotent), and writes from the collected directory any blob
 	// missing under the fresh row's content base.
-	opts := harnessConfigCommitOpts{collected: cd, written: p.written}
+	opts := harnessConfigCommitOpts{
+		collected:       cd,
+		written:         p.written,
+		sourceCommit:    rec.SourceCommit,
+		setSourceCommit: true,
+	}
 
 	work := *hc
 	apply(&work)
@@ -1035,10 +1071,16 @@ func (p *harnessConfigPersistence) rereadAfterConflict(ctx context.Context, hc *
 // skipped.
 func (p *harnessConfigPersistence) OnHashMatch(ctx context.Context, rec *ResourceRecord, cd *collectedDir) (bool, error) {
 	hc := p.model
-	if harnessConfigIndexMatches(hc, deriveHarnessConfigIndexFromCollected(cd, hc.Name)) {
+	indexMatches := harnessConfigIndexMatches(hc, deriveHarnessConfigIndexFromCollected(cd, hc.Name))
+	commitMatches := hc.SourceCommit == rec.SourceCommit
+	if indexMatches && commitMatches {
 		return false, nil
 	}
-	opts := harnessConfigCommitOpts{collected: cd}
+	opts := harnessConfigCommitOpts{
+		collected:       cd,
+		sourceCommit:    rec.SourceCommit,
+		setSourceCommit: true,
+	}
 	work := *hc
 	err := p.s.commitHarnessConfigFiles(ctx, &work, work.Files, opts)
 	if errors.Is(err, store.ErrHarnessConfigConflict) {
@@ -1058,9 +1100,11 @@ func (p *harnessConfigPersistence) OnHashMatch(ctx context.Context, rec *Resourc
 		return false, fmt.Errorf("%s: failed to re-derive harness config %q: %w", p.Label(), hc.Name, err)
 	}
 	*hc = work
-	p.s.resourceLog.Info(p.Label()+": re-derived harness config index",
-		"harness_config", hc.Name, "harness", hc.Harness)
-	return false, nil
+	if !indexMatches {
+		p.s.resourceLog.Info(p.Label()+": re-derived harness config index",
+			"harness_config", hc.Name, "harness", hc.Harness)
+	}
+	return !commitMatches, nil
 }
 
 // PostFinalize starts an image status check for the committed image. It
@@ -1187,5 +1231,7 @@ func harnessConfigToRecord(hc *store.HarnessConfig) *ResourceRecord {
 		Files:         hc.Files,
 		Status:        hc.Status,
 		SourceURL:     hc.SourceURL,
+		SourceCommit:  hc.SourceCommit,
+		ManagedBy:     hc.ManagedBy,
 	}
 }

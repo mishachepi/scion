@@ -85,10 +85,16 @@ const shardTag = "hubshard"
 // defaultShards is the -n default. The CI matrix (.github/workflows/ci.yml,
 // job hub-shard-plan), the make targets and the nightly loops take the
 // shard list from -shards, so this is the one place the count lives.
-const defaultShards = 6
+const defaultShards = 10
 
 // defaultMaxGroupDiv is the -maxgroupdiv default.
 const defaultMaxGroupDiv = 16
+
+// storeEmbedLineWeight is the synthetic line weight added per struct type that
+// embeds store.Store. store.Store has ~900 methods, so each struct embedding
+// it generates ~1,800 wrapper methods costing ~50 MB of cmd/compile RSS —
+// roughly equivalent to 10,000 lines of ordinary test code.
+const storeEmbedLineWeight = 10000
 
 // maxGroupDiv bounds the size of a group of files that must share a shard:
 // at most (total test lines)/maxGroupDiv. Every run sets it from
@@ -104,6 +110,7 @@ type method struct {
 type fileInfo struct {
 	name         string // base name, e.g. agents_test.go
 	lines        int
+	storeEmbeds  int             // top-level struct types embedding store.Store
 	decls        []string        // top-level non-method names (functions, types, vars, consts)
 	methods      []method        // methods declared in this file
 	idents       map[string]bool // unresolved identifiers (possible package-level references)
@@ -138,7 +145,8 @@ func run(args []string, stdout io.Writer) error {
 	parity := flags.Bool("parity", false, "check that every test runs in exactly one shard and that every shard build compiles (see parity.go); writes nothing")
 	list := flags.Int("list", 0, "print the tests (one per line, sorted) that shard K's test binary compiles under -tags")
 	skip := flags.Int("skip", 0, "print the go test -skip pattern for shard K under -tags: the anchored names of the common files' tests, which every shard compiles and only shard 1 runs (empty for shard 1)")
-	locate := flags.Bool("locate", false, "for each test name argument print \"<name> <K>\": the shard that runs it under -tags (a common file's tests run in shard 1); fail if a name is in no shard")
+	locate := flags.Bool("locate", false, "for each test name argument print \"<name> <K>\": the shard that runs it under -tags (a common file's tests run in shard 1); prints known names before failing if any name is in no shard")
+	match := flags.String("match", "", "for each test matching the go test -run regex under -tags, print \"<name> <K>\": the shard that runs it (sorted by name; empty output if none match)")
 	shards := flags.Bool("shards", false, "print the shard numbers 1..N (one per line), for scripts that loop over every shard")
 	untag := flags.Bool("untag", false, "remove every hubshard clause and generated imports file from -dir in place (for files tagged by an older generator)")
 	verbose := flags.Bool("v", false, "list common files and groups")
@@ -148,16 +156,30 @@ func run(args []string, stdout io.Writer) error {
 		return err
 	}
 	modes := 0
-	for _, on := range []bool{*overlay != "", *parity, *list != 0, *skip != 0, *locate, *shards, *untag, *dump != ""} {
+	for _, on := range []bool{*overlay != "", *parity, *list != 0, *skip != 0, *locate, *match != "", *shards, *untag, *dump != ""} {
 		if on {
 			modes++
 		}
 	}
 	if modes > 1 {
-		return fmt.Errorf("-overlay, -parity, -list, -skip, -locate, -shards, -untag and -dumpgraph are exclusive")
+		return fmt.Errorf("-overlay, -parity, -list, -skip, -locate, -match, -shards, -untag and -dumpgraph are exclusive")
 	}
 	if *locate != (flags.NArg() > 0) {
 		return fmt.Errorf("test name arguments go with -locate, and -locate needs at least one")
+	}
+	if *locate {
+		nonEmpty := 0
+		for _, arg := range flags.Args() {
+			if strings.TrimSpace(arg) != "" {
+				nonEmpty++
+			}
+		}
+		if nonEmpty == 0 {
+			return fmt.Errorf("test name arguments go with -locate, and -locate needs at least one")
+		}
+		if nonEmpty < flags.NArg() {
+			return fmt.Errorf("-locate: empty test name argument")
+		}
 	}
 	if *n < 1 {
 		return fmt.Errorf("-n must be at least 1")
@@ -204,7 +226,11 @@ func run(args []string, stdout io.Writer) error {
 		return fmt.Errorf("no _test.go files in %s other than generated ones", *dir)
 	}
 	an := analyze(files)
-	assign := assignShards(an, files, *n)
+	splits, err := splitCommonFiles(*dir, files, an)
+	if err != nil {
+		return err
+	}
+	assign := assignShards(an, files, splits, *n)
 	if *dump != "" {
 		var b bytes.Buffer
 		for _, name := range sortedNames(files) {
@@ -215,7 +241,7 @@ func run(args []string, stdout io.Writer) error {
 		}
 		return os.WriteFile(*dump, b.Bytes(), 0o644)
 	}
-	sh, err := newSharding(*dir, files, an, assign, *n)
+	sh, err := newSharding(*dir, files, an, splits, assign, *n)
 	if err != nil {
 		return err
 	}
@@ -235,9 +261,11 @@ func run(args []string, stdout io.Writer) error {
 		return printLines(stdout, []string{pattern})
 	case *locate:
 		return sh.locate(stdout, tags, flags.Args())
+	case *match != "":
+		return sh.matchRun(stdout, tags, *match)
 	}
 
-	if err := report(stdout, an, files, assign, *n, *verbose); err != nil {
+	if err := report(stdout, an, files, splits, assign, *n, *verbose); err != nil {
 		return err
 	}
 	switch {
@@ -350,17 +378,41 @@ func parseFile(p string, src []byte) (*fileInfo, error) {
 	return f, nil
 }
 
-// splitGenerated removes the generated imports files (see imports.go) from
-// files and returns them.
+// splitGenerated removes the generated overlay files (imports and split files)
+// from files and returns them.
 func splitGenerated(files map[string]*fileInfo) map[string]*fileInfo {
 	gen := map[string]*fileInfo{}
 	for n, f := range files {
-		if isImportsFile(n) {
+		if isImportsFile(n) || isSplitFile(n) {
 			gen[n] = f
 			delete(files, n)
 		}
 	}
 	return gen
+}
+
+// weight returns the compile-memory weight of f, combining line count with a
+// heavy penalty for each struct type embedding store.Store.
+func (f *fileInfo) weight() int {
+	return f.lines + f.storeEmbeds*storeEmbedLineWeight
+}
+
+// embedsStore reports whether st directly embeds store.Store.
+func embedsStore(st *ast.StructType) bool {
+	if st == nil || st.Fields == nil {
+		return false
+	}
+	for _, field := range st.Fields.List {
+		if len(field.Names) != 0 {
+			continue
+		}
+		if sel, ok := field.Type.(*ast.SelectorExpr); ok {
+			if id, ok := sel.X.(*ast.Ident); ok && id.Name == "store" && sel.Sel.Name == "Store" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // collect records the file's top-level declarations and the identifiers it
@@ -410,6 +462,9 @@ func collect(f *fileInfo, af *ast.File) {
 				switch s := s.(type) {
 				case *ast.TypeSpec:
 					f.decls = append(f.decls, s.Name.Name)
+					if st, ok := s.Type.(*ast.StructType); ok && embedsStore(st) {
+						f.storeEmbeds++
+					}
 				case *ast.ValueSpec:
 					for _, id := range s.Names {
 						if id.Name != "_" {
@@ -1187,28 +1242,47 @@ func components(an *analysis, names []string) [][]string {
 // ---------------------------------------------------------------------------
 // Shard assignment
 
-// assignShards places the groups, largest first, onto the lightest shard by
-// lines (ties: lowest K; groups of equal size: by first member name). The
-// result depends only on the files, so every run on the same tree gives
-// the same shards.
-func assignShards(an *analysis, files map[string]*fileInfo, shards int) map[string]int {
+// assignShards places the groups (and split-out pieces of common files),
+// largest compile-weight first, onto the lightest shard (ties: lowest K;
+// equal weight: by first member name). The result depends only on the files,
+// so every run on the same tree gives the same shards.
+func assignShards(an *analysis, files map[string]*fileInfo, splits map[string]*splitResult, shards int) map[string]int {
 	assign := map[string]int{}
 	load := make([]int, shards+1)
 	type pending struct {
 		members []string
-		lines   int
+		weight  int
+	}
+	groupSplits := map[int][]*splitPiece{}
+	var freeSplits []*splitPiece
+	for _, name := range sortedKeys(splits) {
+		for _, p := range splits[name].pieces {
+			if p.groupIdx >= 0 {
+				groupSplits[p.groupIdx] = append(groupSplits[p.groupIdx], p)
+			} else {
+				freeSplits = append(freeSplits, p)
+			}
+		}
 	}
 	var todo []pending
-	for _, g := range an.groups {
-		lines := 0
+	for gi, g := range an.groups {
+		members := append([]string(nil), g...)
+		w := 0
 		for _, n := range g {
-			lines += files[n].lines
+			w += files[n].weight()
 		}
-		todo = append(todo, pending{g, lines})
+		for _, p := range groupSplits[gi] {
+			members = append(members, p.splitName)
+			w += p.splitInfo.weight()
+		}
+		todo = append(todo, pending{members, w})
+	}
+	for _, p := range freeSplits {
+		todo = append(todo, pending{[]string{p.splitName}, p.splitInfo.weight()})
 	}
 	sort.SliceStable(todo, func(i, j int) bool {
-		if todo[i].lines != todo[j].lines {
-			return todo[i].lines > todo[j].lines
+		if todo[i].weight != todo[j].weight {
+			return todo[i].weight > todo[j].weight
 		}
 		return todo[i].members[0] < todo[j].members[0]
 	})
@@ -1222,7 +1296,7 @@ func assignShards(an *analysis, files map[string]*fileInfo, shards int) map[stri
 		for _, n := range p.members {
 			assign[n] = k
 		}
-		load[k] += p.lines
+		load[k] += p.weight
 	}
 	return assign
 }
@@ -1232,25 +1306,42 @@ func assignShards(an *analysis, files map[string]*fileInfo, shards int) map[stri
 
 // report writes the summary (and with verbose the common files and groups)
 // to w.
-func report(w io.Writer, an *analysis, files map[string]*fileInfo, assign map[string]int, shards int, verbose bool) error {
+func report(w io.Writer, an *analysis, files map[string]*fileInfo, splits map[string]*splitResult, assign map[string]int, shards int, verbose bool) error {
 	var b bytes.Buffer
 	names := sortedNames(files)
-	var totalLines, commonLines, commonFiles, commonTests int
+	var totalLines, commonLines, commonFiles, commonTests, commonEmbeds int
 	shardLines := make([]int, shards+1)
 	shardFiles := make([]int, shards+1)
 	shardTests := make([]int, shards+1)
+	shardEmbeds := make([]int, shards+1)
 	for _, n := range names {
 		f := files[n]
 		totalLines += f.lines
 		if an.common[n] {
 			commonFiles++
-			commonLines += f.lines
-			commonTests += len(f.tests)
+			if sp, ok := splits[n]; ok {
+				commonLines += sp.commonInfo.lines
+				commonTests += len(sp.commonInfo.tests)
+				commonEmbeds += sp.commonInfo.storeEmbeds
+				for _, p := range sp.pieces {
+					k := assign[p.splitName]
+					shardLines[k] += p.splitInfo.lines
+					shardFiles[k]++
+					shardTests[k] += len(p.splitInfo.tests)
+					shardEmbeds[k] += p.splitInfo.storeEmbeds
+				}
+			} else {
+				commonLines += f.lines
+				commonTests += len(f.tests)
+				commonEmbeds += f.storeEmbeds
+			}
 			continue
 		}
-		shardLines[assign[n]] += f.lines
-		shardFiles[assign[n]]++
-		shardTests[assign[n]] += len(f.tests)
+		k := assign[n]
+		shardLines[k] += f.lines
+		shardFiles[k]++
+		shardTests[k] += len(f.tests)
+		shardEmbeds[k] += f.storeEmbeds
 	}
 	largest := 0
 	for _, g := range an.groups {
@@ -1264,11 +1355,12 @@ func report(w io.Writer, an *analysis, files map[string]*fileInfo, assign map[st
 	}
 	fmt.Fprintf(&b, "test files: %d (%d lines)\n", len(names), totalLines)
 	fmt.Fprintf(&b, "referenced by another test file (simple rule): %d files\n", an.directUsed)
-	fmt.Fprintf(&b, "common: %d files, %d lines (%.1f%%), %d test funcs\n",
-		commonFiles, commonLines, 100*float64(commonLines)/float64(totalLines), commonTests)
+	fmt.Fprintf(&b, "common: %d files (%d split), %d lines (%.1f%%), %d store.Store embeds, %d test funcs\n",
+		commonFiles, len(splits), commonLines, 100*float64(commonLines)/float64(totalLines), commonEmbeds, commonTests)
 	fmt.Fprintf(&b, "groups: %d (largest %d lines)\n", len(an.groups), largest)
 	for k := 1; k <= shards; k++ {
-		fmt.Fprintf(&b, "shard %d: %d files, %d lines, %d test funcs (plus the common files)\n", k, shardFiles[k], shardLines[k], shardTests[k])
+		fmt.Fprintf(&b, "shard %d: %d files, %d lines, %d store.Store embeds, %d test funcs (plus the common files)\n",
+			k, shardFiles[k], shardLines[k], shardEmbeds[k], shardTests[k])
 	}
 	if verbose {
 		reportVerbose(&b, an, files, assign, names)

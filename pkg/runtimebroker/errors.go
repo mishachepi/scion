@@ -29,6 +29,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/agent"
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
+	"github.com/GoogleCloudPlatform/scion/pkg/gcp/gcperrors"
 	scionrt "github.com/GoogleCloudPlatform/scion/pkg/runtime"
 	"github.com/GoogleCloudPlatform/scion/pkg/templatecache"
 	"github.com/GoogleCloudPlatform/scion/pkg/util"
@@ -165,6 +166,12 @@ const (
 	ErrCodeRuntimeTargetMismatch     = api.ErrCodeRuntimeTargetMismatch
 	ErrCodeRuntimeProfileUnsupported = api.ErrCodeRuntimeProfileUnsupported
 	ErrCodeRuntimeTargetRequired     = api.ErrCodeRuntimeTargetRequired
+
+	// ErrCodeAgentMountsUnverified marks a lifecycle or interactive request
+	// refused because the agent's running container is held unverified after
+	// a startup/sweep volume check found a missing host bind source
+	// (ptone/scion#7171).
+	ErrCodeAgentMountsUnverified = "agent_mounts_unverified"
 )
 
 // writeError writes a JSON error response.
@@ -325,6 +332,29 @@ func Conflict(w http.ResponseWriter, message string) {
 	writeError(w, http.StatusConflict, ErrCodeConflict, message, nil)
 }
 
+// AgentMountsUnverified writes a 409 Conflict response with the stable
+// ErrCodeAgentMountsUnverified code when a lifecycle or interactive operation
+// is refused because the agent's container is held unverified due to a missing
+// host bind mount source (ptone/scion#7171). The response names only the agent
+// identifier and 0-based volume index(es), never any host filesystem path.
+func AgentMountsUnverified(w http.ResponseWriter, agentLabel string, missingIndices []int) {
+	volumeIndex := 0
+	if len(missingIndices) > 0 {
+		volumeIndex = missingIndices[0]
+	}
+	indicesCopy := make([]int, len(missingIndices))
+	copy(indicesCopy, missingIndices)
+	msg := fmt.Sprintf(
+		"Agent %q is held unverified because bind mount at volume_index %d is missing on the broker host; an administrator must run 'scion agent acknowledge-mounts %s' to clear the hold",
+		agentLabel, volumeIndex, agentLabel,
+	)
+	writeError(w, http.StatusConflict, ErrCodeAgentMountsUnverified, msg, map[string]interface{}{
+		"agent":           agentLabel,
+		"volume_index":    volumeIndex,
+		"missing_indices": indicesCopy,
+	})
+}
+
 // RetainedFilesRefused writes a 409 Conflict response with the stable
 // api.BrokerErrCodeRetainedFilesRefused code, for a purge of retained files
 // that removed nothing (ptone/scion#4744). reason, which names no host path,
@@ -333,6 +363,33 @@ func RetainedFilesRefused(w http.ResponseWriter, reason string) {
 	writeError(w, http.StatusConflict, api.BrokerErrCodeRetainedFilesRefused,
 		"Retained files not removed: "+reason,
 		map[string]interface{}{api.BrokerErrDetailReason: reason})
+}
+
+// CapturePending writes a 409 Conflict response with the stable
+// api.BrokerErrCodeCapturePending code when a captureHold=true delete keeps
+// files intact because pre_delete harvest left harvestable trajectory bytes or
+// deliverable usage events after a transient failure (Tokenomics P6.2,
+// ptone/scion#9254).
+func CapturePending(w http.ResponseWriter, pendingBytes int64, oldestPendingAt *string, usageEventsPending int, errorCode string) {
+	CapturePendingWithStopStatus(w, pendingBytes, oldestPendingAt, usageEventsPending, errorCode, false)
+}
+
+// CapturePendingWithStopStatus is like CapturePending and additionally records
+// container_stop_failed=true when a pre-hold container stop failed, so the Hub
+// does not falsely record phase=stopped (P6.2 O2).
+func CapturePendingWithStopStatus(w http.ResponseWriter, pendingBytes int64, oldestPendingAt *string, usageEventsPending int, errorCode string, containerStopFailed bool) {
+	details := map[string]interface{}{
+		"pending_bytes":        pendingBytes,
+		"oldest_pending_at":    oldestPendingAt,
+		"usage_events_pending": usageEventsPending,
+		"error_code":           errorCode,
+	}
+	if containerStopFailed {
+		details["container_stop_failed"] = true
+	}
+	writeError(w, http.StatusConflict, api.BrokerErrCodeCapturePending,
+		"Agent files retained: trajectory capture harvest pending",
+		details)
 }
 
 // StaleDispatch writes a 409 Conflict response with the stable
@@ -569,7 +626,11 @@ func runtimeFailureCause(err error) (reason metav1.StatusReason, code string, ca
 			cause = next
 		}
 	}
-	return reason, runtimeCauseCodes[reason], cause
+	code = runtimeCauseCodes[reason]
+	if code == "" && gcperrors.IsPermissionDenied(err) {
+		code = api.BrokerRuntimeCauseGCPPermissionDenied
+	}
+	return reason, code, cause
 }
 
 // runtimeFailureLogAttrs returns the log attributes describing err's cause
@@ -589,7 +650,22 @@ func runtimeFailureLogAttrs(err error) []any {
 	if code != "" {
 		attrs = append(attrs, "cause_code", code)
 	}
+	if code == api.BrokerRuntimeCauseGCPPermissionDenied {
+		attrs = append(attrs, "gcp_403_hint", gcperrors.BrokerPermissionDeniedHint())
+	}
 	return attrs
+}
+
+// writeRuntimeErrorWithCause writes a 500 runtime_error with the fixed
+// client-safe message and, when err maps to an allowlisted cause code
+// (runtimeFailureCause), details.cause with only that code. Raw GCP, GCS,
+// Kubernetes, or OS error text never reaches the response body.
+func writeRuntimeErrorWithCause(w http.ResponseWriter, message string, err error) {
+	var details map[string]interface{}
+	if _, code, _ := runtimeFailureCause(err); code != "" {
+		details = map[string]interface{}{"cause": code}
+	}
+	writeError(w, http.StatusInternalServerError, ErrCodeRuntimeError, message, details)
 }
 
 // writeCreateRuntimeError writes the 500 runtime_error for a create's
@@ -598,11 +674,7 @@ func runtimeFailureLogAttrs(err error) []any {
 // that code. The API server message, namespace, ServiceAccount and object
 // names never reach the body.
 func writeCreateRuntimeError(w http.ResponseWriter, err error) {
-	var details map[string]interface{}
-	if _, code, _ := runtimeFailureCause(err); code != "" {
-		details = map[string]interface{}{"cause": code}
-	}
-	writeError(w, http.StatusInternalServerError, ErrCodeRuntimeError, runtimeOpError(opCreateAgent, err).Error(), details)
+	writeRuntimeErrorWithCause(w, runtimeOpError(opCreateAgent, err).Error(), err)
 }
 
 // writeRuntimeOpError is the call most runtime-op handlers (stop, restart,
@@ -628,13 +700,14 @@ func writeCreateRuntimeError(w http.ResponseWriter, err error) {
 // fixed "Failed to <op>" message would discard a message that was already
 // safe to show the caller verbatim.
 func (s *Server) writeRuntimeOpError(w http.ResponseWriter, ctx context.Context, op string, err error, extra ...any) {
-	args := make([]any, 0, len(extra)+2)
+	args := make([]any, 0, len(extra)+10)
 	args = append(args, "op", op)
 	args = append(args, extra...)
 	args = append(args, "error", err)
+	args = append(args, runtimeFailureLogAttrs(err)...)
 	s.agentLifecycleLog.Error("runtime op failed", args...)
 	trace.SpanFromContext(ctx).SetStatus(codes.Error, err.Error())
-	RuntimeError(w, runtimeOpError(op, err).Error())
+	writeRuntimeErrorWithCause(w, runtimeOpError(op, err).Error(), err)
 }
 
 // RuntimeUnavailable writes a 503 error for a transient container-runtime
@@ -714,6 +787,11 @@ func Unprocessable(w http.ResponseWriter, message string) {
 //     TLS) rather than a response GitHub chose to send.
 //   - forbidden: 403, the Hub's per-URI code for a gh:// ref the caller may
 //     not resolve GitHub skills for in this project.
+//   - credential_rejected: 502, the upstream skill source (GitHub) rejected
+//     the configured credential (HTTP 401/403 from GitHub). 502 distinguishes
+//     an upstream credential failure from 403 forbidden (the Scion caller
+//     lacking permission in this project) so clients and Hub dispatch logic do
+//     not misread it as a broker auth rejection.
 //   - anything else — including an uncategorized local failure and the Hub's
 //     own per-URI codes for PreResolvedSkills (storage_error, internal_error,
 //     federation_error) — keeps the existing 500, not a client error: the
@@ -729,7 +807,7 @@ func skillResolutionHTTPStatus(code string) int {
 		return http.StatusTooManyRequests
 	case agent.SkillErrCodeTimeout:
 		return http.StatusGatewayTimeout
-	case agent.SkillErrCodeUpstreamUnavailable, agent.SkillErrCodeUnreachable:
+	case agent.SkillErrCodeUpstreamUnavailable, agent.SkillErrCodeUnreachable, agent.SkillErrCodeCredentialRejected:
 		return http.StatusBadGateway
 	default:
 		return http.StatusInternalServerError

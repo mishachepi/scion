@@ -26,6 +26,7 @@ import { customElement, property, state } from 'lit/decorators.js';
 
 import { apiFetch, extractApiError } from '../../client/api.js';
 import { resourceStyles } from './resource-styles.js';
+import { DialogKeyboardController } from './dialog-keyboard.js';
 import type { Subscription, SubscriptionScope } from '../../shared/types.js';
 import { formatRelative } from '../../utils/time.js';
 import {
@@ -45,6 +46,7 @@ interface SubscriptionTemplate {
 
 @customElement('scion-subscription-manager')
 export class ScionSubscriptionManager extends LitElement {
+  readonly _dialogKeyboard = new DialogKeyboardController(this);
   @property() projectId = '';
   @property() agentId?: string;
   @property({ type: Boolean }) compact = false;
@@ -594,6 +596,10 @@ export class ScionSubscriptionManager extends LitElement {
         return 'Agent encountered an error.';
       case 'HARNESS_ERROR':
         return "Agent's harness reported a model or API error; a new message retries.";
+      case 'QUOTA_EXHAUSTED':
+        return "Agent's model provider returned a quota or rate-limit (429) error; retry later or reincarnate on another harness.";
+      case 'DEGENERATE_OUTPUT':
+        return "Agent's harness emitted degenerate repeated-token output; stop or reincarnate.";
       case 'SUSPENDED':
         return 'Agent was suspended.';
       case 'DELETED':

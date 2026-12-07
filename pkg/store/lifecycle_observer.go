@@ -44,8 +44,9 @@ const (
 	// is nil.
 	AgentWritePurge AgentWriteOp = "purge"
 
-	// AgentWriteUpdate: UpdateAgent (a whole-row CAS write), or
-	// UpdateAgentConfig (a CAS write of the configuration columns).
+	// AgentWriteUpdate: UpdateAgent (a whole-row CAS write),
+	// UpdateAgentConfig (a CAS write of the configuration columns), or
+	// RestoreAgent (clearing deleted_at on a soft-deleted row).
 	AgentWriteUpdate AgentWriteOp = "update"
 	// AgentWriteStatus: UpdateAgentStatus, every branch.
 	AgentWriteStatus AgentWriteOp = "status"
@@ -198,6 +199,10 @@ type LifecycleTx interface {
 	DeleteLifecycleCursor(ctx context.Context, agentID string) error
 	// InsertLifecycleOutbox inserts serialized events, ready to drain.
 	InsertLifecycleOutbox(ctx context.Context, rows []LifecycleOutboxRow) error
+	// EnqueueDurableItem inserts a durable_queue_items row in the same
+	// transaction as the agent write and outbox insert. Returns ErrDuplicate
+	// when (kind, dedup_key) already exists without aborting the transaction.
+	EnqueueDurableItem(ctx context.Context, row DurableQueueRow) (int64, error)
 	// AfterCommit runs f once the writer's transaction has committed, and
 	// never if it rolls back.
 	AfterCommit(f func())

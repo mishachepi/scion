@@ -62,7 +62,7 @@ func TestScheduleAuthoringRecordsAgentCeiling(t *testing.T) {
 
 	id := createOwnerSchedule(t, srv, author, projectID, "agent-ceiling", "dispatch_agent")
 	rev := loadScheduleRevision(t, s, id)
-	want, _, err := srv.authzService.sourceEffectCeiling(context.Background(), author)
+	want, _, err := srv.authzService.SourceEffectCeiling(context.Background(), author)
 	require.NoError(t, err)
 	assert.Equal(t, store.EffectCeilingBounded, rev.Ceiling.Kind)
 	assert.Equal(t, want.PermissionIDs, rev.Ceiling.PermissionIDs)
@@ -140,8 +140,8 @@ func TestSchedCreateCeilingErrorDeniesWrite(t *testing.T) {
 	t.Run("lookup fault", func(t *testing.T) {
 		uat := NewScopedUserIdentityWithCeiling(owner, projectID, []string{"agent:create"}, "uat-lookup-fault",
 			permissions.FrozenPermissionCeiling{Version: permissions.CeilingVersionV1, PermissionIDs: []string{"agent.create"}})
-		srv.authzService.store = &uatLookupFailingStore{Store: s}
-		defer func() { srv.authzService.store = s }()
+		srv.setTestAuthzStore(&uatLookupFailingStore{Store: s})
+		defer func() { srv.setTestAuthzStore(s) }()
 		_, ok, rec := fireRevisionCeiling(srv, uat, projectID)
 		assert.False(t, ok)
 		assert.Equal(t, http.StatusInternalServerError, rec.Code)
@@ -680,14 +680,14 @@ func TestSchedulePauseDeleteAuditInTransaction(t *testing.T) {
 	owner := setupScopedDispatchAgentOwner(t, srv, s, projectID, tid("sched-audit-tx-owner"))
 	id := createOwnerSchedule(t, srv, owner, projectID, "audit-tx", "message")
 
-	srv.store = &createTxFaultStore{Store: s, auditErrFor: mutationTypeSchedulePause}
+	srv.store = (&createTxFaultStore{auditErrFor: mutationTypeSchedulePause}).wrap(s)
 	rec := doAuthoredScheduleRequest(t, srv, owner, projectID, id+"/pause", http.MethodPost, nil)
 	assert.NotEqual(t, http.StatusOK, rec.Code)
 	sc, err := s.GetSchedule(context.Background(), id)
 	require.NoError(t, err)
 	assert.Equal(t, store.ScheduleStatusActive, sc.Status, "a failed pause audit rolls the pause back")
 
-	srv.store = &createTxFaultStore{Store: s, auditErrFor: mutationTypeScheduleDelete}
+	srv.store = (&createTxFaultStore{auditErrFor: mutationTypeScheduleDelete}).wrap(s)
 	rec = doAuthoredScheduleRequest(t, srv, owner, projectID, id, http.MethodDelete, nil)
 	assert.NotEqual(t, http.StatusNoContent, rec.Code)
 	_, err = s.GetSchedule(context.Background(), id)
@@ -733,7 +733,7 @@ func TestCancelScheduledEventAuditInTransaction(t *testing.T) {
 		return rec
 	}
 
-	srv.store = &createTxFaultStore{Store: s, auditErrFor: mutationTypeScheduledEventCancel}
+	srv.store = (&createTxFaultStore{auditErrFor: mutationTypeScheduledEventCancel}).wrap(s)
 	rec = cancel()
 	assert.NotEqual(t, http.StatusNoContent, rec.Code)
 	evt, err := s.GetScheduledEvent(ctx, created.ID)

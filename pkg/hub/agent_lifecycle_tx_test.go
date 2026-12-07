@@ -284,7 +284,7 @@ func TestSoftDeleteHookErrorRollsBack(t *testing.T) {
 
 	rec := doRequest(t, srv, http.MethodDelete, "/api/v1/agents/"+agent.ID, nil)
 	require.Equal(t, http.StatusBadGateway, rec.Code, rec.Body.String())
-	_, details := errorBody(t, rec)
+	details := decodeAPIError(t, rec.Body.Bytes()).Error.Details
 	assert.Equal(t, store.DeletionCodeFinalizeFailed, details["deletionCode"])
 	assert.Equal(t, 0, pub.count("deleted"), "no deleted event")
 
@@ -313,7 +313,7 @@ func TestHardDeleteHookErrorRollsBack(t *testing.T) {
 
 	rec := doRequest(t, srv, http.MethodDelete, "/api/v1/agents/"+agent.ID, nil)
 	require.Equal(t, http.StatusBadGateway, rec.Code, rec.Body.String())
-	_, details := errorBody(t, rec)
+	details := decodeAPIError(t, rec.Body.Bytes()).Error.Details
 	assert.Equal(t, store.DeletionCodeFinalizeFailed, details["deletionCode"])
 
 	assert.False(t, agentGone(t, s, agent.ID), "the row is present")
@@ -411,8 +411,7 @@ func TestRestoreNullOpIDReactivatesNothing(t *testing.T) {
 		store.Deactivation{Cause: store.EdgeDeactivationAgentSoftDelete, At: &now, OpID: "unrecorded"})
 	require.NoError(t, err)
 	row := mustGetAgent(t, s, agent.ID)
-	row.DeletedAt = now
-	require.NoError(t, s.UpdateAgent(ctx, row))
+	markAgentSoftDeletedAt(t, ctx, s, row.ID, now)
 	require.Empty(t, mustGetAgent(t, s, agent.ID).SoftDeleteOpID)
 
 	rec := restoreForTest(t, srv, agent.ID)
@@ -555,13 +554,13 @@ func TestReincarnateOverCeilingForbidden(t *testing.T) {
 	})
 	// Without the dev-auth mint override the requester's coverage is its
 	// stored role, none, which does not cover baseline's project:read.
-	srv.authzService.mintDevAuthOverride = false
+	srv.setTestMintDevAuthOverride(false)
 
 	for _, dryRun := range []bool{true, false} {
 		rec := httptest.NewRecorder()
 		srv.handleReincarnateAgent(rec, reincarnateRequest(t, agent.ID, delegatingRequesterFor(coordinator.ID, project.ID), ReincarnateAgentRequest{Handoff: "h", DryRun: dryRun}), agent.ID)
 		require.Equal(t, http.StatusForbidden, rec.Code, "dryRun=%v: %s", dryRun, rec.Body.String())
-		_, details := errorBody(t, rec)
+		details := decodeAPIError(t, rec.Body.Bytes()).Error.Details
 		assert.Equal(t, string(DeniedByDelegationCeiling), details["denied_by"], "dryRun=%v", dryRun)
 	}
 

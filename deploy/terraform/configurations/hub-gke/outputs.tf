@@ -17,6 +17,16 @@ output "dns_record" {
   value       = module.hub_lb.dns_record
 }
 
+output "public_ingress_url" {
+  description = "The non-IAP public ingress URL (https://<public_ingress_hostname>), or null when public_ingress_hostname is empty."
+  value       = module.hub_lb.public_ingress_url
+}
+
+output "public_ingress_dns_record" {
+  description = "Create this record in your external DNS when public_ingress_hostname is set, or null when unset."
+  value       = module.hub_lb.public_ingress_dns_record
+}
+
 output "hub_installed" {
   description = "false means iap_oauth_client_id is unset and the hub itself (helm_release) was skipped. See the README's \"First install\"."
   value       = module.hub_gke.hub_installed
@@ -114,4 +124,9 @@ output "test_runner_issuer_unique_id" {
 output "relay_sa_email" {
   description = "Email of <hub>-relay GSA (modules/hub-identity). null unless conduit_relay_mode is \"external\"."
   value       = module.hub_identity.relay_sa_email
+}
+
+output "health_check_firewall" {
+  description = "Health-check firewall rule serving this hub: shared-infra's <shared_prefix>-allow-lb-hc (verified at plan time) by default, or the opt-in per-hub <hub_name>-hub-allow-lb-hc."
+  value       = length(data.http.shared_health_check) == 1 ? "${var.shared_prefix}-allow-lb-hc" : "${var.hub_name}-hub-allow-lb-hc"
 }

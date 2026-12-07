@@ -60,7 +60,7 @@ func newTriggerDispatchAgentFixture(t *testing.T, tag string) *triggerDispatchAg
 	ctx := context.Background()
 	broker, err := f.store.GetRuntimeBroker(ctx, f.broker.ID)
 	require.NoError(t, err)
-	broker.Capabilities = &store.BrokerCapabilities{HomeFiles: true}
+	broker.Capabilities = &store.BrokerCapabilities{HomeFiles: true, GitHubTokenInstallationOnly: true}
 	require.NoError(t, f.store.UpdateRuntimeBroker(ctx, broker))
 
 	return &triggerDispatchAgentFixture{
@@ -154,7 +154,7 @@ func (f *triggerDispatchAgentFixture) drainOneTriggerEvent(t *testing.T) {
 	dqStore, ok := f.sched.store.(store.DurableQueueStore)
 	require.True(t, ok, "store must implement DurableQueueStore")
 	now := time.Now().UTC()
-	rows, err := dqStore.ClaimDurableItems(ctx, trigger.EventQueueKind, "test-owner", now, now.Add(time.Minute), 10)
+	rows, err := dqStore.ClaimDurableItems(ctx, trigger.EventQueueKind, "test-owner", now, now.Add(time.Minute), 10, 0)
 	require.NoError(t, err)
 	require.NotEmpty(t, rows, "expected at least one queued trigger.event item")
 	for _, r := range rows {
@@ -389,9 +389,28 @@ func TestTriggerDispatchAgent_AuthoringValidationAndAuthz(t *testing.T) {
 	})
 
 	t.Run("untrusted_var_not_allowed", func(t *testing.T) {
-		req := baseReq("untrusted-uncovered")
-		req.Action.Task = "PR ${event.payload.title}"
-		details := assertErrCode(t, postTrigger(userCtx, req), http.StatusBadRequest, "untrusted_var_not_allowed")
+		// Explicit narrower untrustedVars refuses missing paths.
+		reqNarrow := baseReq("untrusted-narrow")
+		reqNarrow.Action.Task = "PR ${event.payload.title} by ${event.attributes.sender}"
+		reqNarrow.Action.UntrustedVars = []string{"event.attributes.sender"}
+		detailsNarrow := assertErrCode(t, postTrigger(userCtx, reqNarrow), http.StatusBadRequest, "untrusted_var_not_allowed")
+		assert.Equal(t, "task", detailsNarrow["slot"])
+		assert.Equal(t, "event.payload.title", detailsNarrow["path"])
+
+		// Explicit empty untrustedVars ([]) in JSON also refuses untrusted placeholders.
+		rawBody := map[string]any{
+			"name":   "untrusted-empty",
+			"source": TriggerSourceSpec{Kind: store.TriggerSourceKindWebhook, ID: ep.ID},
+			"action": map[string]any{
+				"type":          store.TriggerActionDispatchAgent,
+				"template":      "developer",
+				"task":          "PR ${event.payload.title}",
+				"untrustedVars": []string{},
+			},
+		}
+		recEmpty := f.doJSON(t, userCtx, http.MethodPost,
+			fmt.Sprintf("/api/v1/projects/%s/triggers", f.sched.proj.ID), rawBody)
+		details := assertErrCode(t, recEmpty, http.StatusBadRequest, "untrusted_var_not_allowed")
 		assert.Equal(t, "task", details["slot"])
 		assert.Equal(t, "event.payload.title", details["path"])
 	})
@@ -661,6 +680,9 @@ func TestTriggerDispatchAgent_RenderRefusalAndCollisionMatrix(t *testing.T) {
 			attrs = map[string]string{}
 		}
 		attrs["endpoint_name"] = ep.Name
+		if _, ok := attrs["delivery"]; !ok {
+			attrs["delivery"] = "del-" + api.NewUUID()
+		}
 		attrs["signature_mode"] = store.WebhookSignatureModeScionV1
 		return &hubfire.FireEvent{
 			ID:         api.NewUUID(),
@@ -961,6 +983,7 @@ func TestTriggerDispatchAgent_RenderRefusalAndCollisionMatrix(t *testing.T) {
 				Attributes: map[string]string{
 					"endpoint_name":  epE.Name,
 					"signature_mode": store.WebhookSignatureModeScionV1,
+					"delivery":       "del-" + api.NewUUID(),
 				},
 				Payload: []byte(`{}`),
 				Trigger: &hubfire.FireTriggerRef{ID: api.NewUUID(), Name: "exhaust-trig"},
@@ -1973,6 +1996,7 @@ func TestTriggerDispatchAgent_TemplateRefusalTypedAudit(t *testing.T) {
 			SourceID:   ep.ID,
 			Type:       "webhook.received",
 			ReceivedAt: time.Now().UTC(),
+			Attributes: map[string]string{"delivery": "deliv-audit-1"},
 			Payload:    []byte(`{"bad_name":"` + secretVal + `"}`),
 			Trigger:    &hubfire.FireTriggerRef{ID: trigID, Name: "audit-trig"},
 		},

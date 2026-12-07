@@ -60,13 +60,19 @@ func (f *fakeDispatchStore) HasCompletedBrokerDispatchSince(_ context.Context, _
 func (f *fakeDispatchStore) MarkMessageDispatched(_ context.Context, _ string) (bool, error) {
 	return false, nil
 }
-func (f *fakeDispatchStore) MarkMessageDelivered(_ context.Context, _ string) (bool, error) {
+func (f *fakeDispatchStore) MarkMessageDelivered(_ context.Context, _ string, _ string) (bool, error) {
+	return false, nil
+}
+func (f *fakeDispatchStore) MarkMessageUnconfirmed(_ context.Context, _ string, _ string) (bool, error) {
 	return false, nil
 }
 func (f *fakeDispatchStore) MarkMessageFailed(_ context.Context, _, _ string) error {
 	return nil
 }
 func (f *fakeDispatchStore) FailUndeliveredMessage(_ context.Context, _, _ string) (bool, error) {
+	return false, nil
+}
+func (f *fakeDispatchStore) ResetFailedMessageForRetry(_ context.Context, _ string) (bool, error) {
 	return false, nil
 }
 func (f *fakeDispatchStore) BindMessageDelivery(_ context.Context, _, _ string, _ []string, _ time.Time) (store.DeliveryBind, error) {
@@ -86,6 +92,9 @@ func (f *fakeDispatchStore) ListPendingMessages(_ context.Context, _ string) ([]
 }
 func (f *fakeDispatchStore) ReapStuckDispatch(_ context.Context, _ time.Time, _ int) (int, int, error) {
 	return 0, 0, nil
+}
+func (f *fakeDispatchStore) ReapExpiredPendingDispatch(_ context.Context, _ time.Time) (int, error) {
+	return 0, nil
 }
 func (f *fakeDispatchStore) CountBrokerDispatchHealth(_ context.Context, _, _ time.Time) (int, int, error) {
 	return 0, 0, nil

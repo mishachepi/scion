@@ -64,6 +64,17 @@ var chatRetentionTestDDL = []string{
     user_id TEXT NOT NULL, message_id TEXT NOT NULL, conversation_key TEXT NOT NULL,
     project_id TEXT, starred_at TEXT NOT NULL, PRIMARY KEY (user_id, message_id))`,
 	`CREATE INDEX idx_webchat_message_star_message ON webchat_message_star (message_id)`,
+	`CREATE TABLE webchat_message_reaction (
+    message_id TEXT NOT NULL, emoji TEXT NOT NULL, actor_kind TEXT NOT NULL, actor_id TEXT NOT NULL,
+    actor_ref TEXT NOT NULL, conversation_key TEXT NOT NULL, conversation_id TEXT NOT NULL,
+    project_id TEXT, reacted_at TEXT NOT NULL, PRIMARY KEY (message_id, emoji, actor_kind, actor_id))`,
+	`CREATE TABLE webchat_message_reaction_rev (
+    message_id TEXT PRIMARY KEY, rev BIGINT NOT NULL)`,
+	`CREATE TABLE webchat_reaction_event (
+    message_id TEXT PRIMARY KEY, event_id TEXT NOT NULL, target_message_id TEXT NOT NULL,
+    emoji TEXT NOT NULL, op TEXT NOT NULL, actor_kind TEXT NOT NULL, actor_id TEXT NOT NULL)`,
+	`CREATE TABLE webchat_message_recipient (
+    message_id TEXT NOT NULL, agent_id TEXT NOT NULL, via TEXT NOT NULL, PRIMARY KEY (message_id, agent_id))`,
 }
 
 type chatRetentionFixture struct {
@@ -173,9 +184,6 @@ func (f *chatRetentionFixture) message(m chatRetentionMsg) string {
 	if m.conv != nil {
 		c.SetConversationID(*m.conv)
 	}
-	if m.thread != "" {
-		c.SetThreadID(m.thread)
-	}
 	row, err := c.Save(f.ctx)
 	require.NoError(f.t, err)
 	return row.ID.String()
@@ -196,6 +204,10 @@ func (f *chatRetentionFixture) dependents(id string, project uuid.UUID) {
 		{`INSERT INTO webchat_message_ext (message_id, reply_to_id) VALUES (?, ?)`, []any{id, nil}},
 		{`INSERT INTO webchat_mention (user_id, conversation_key, message_id) VALUES (?, ?, ?)`, []any{"u1", "topic:x", id}},
 		{`INSERT INTO webchat_message_star (user_id, message_id, conversation_key, project_id, starred_at) VALUES (?, ?, ?, ?, ?)`, []any{"u1", id, "topic:x", project.String(), "2026-01-01T00:00:00Z"}},
+		{`INSERT INTO webchat_message_reaction (message_id, emoji, actor_kind, actor_id, actor_ref, conversation_key, conversation_id, project_id, reacted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, []any{id, "👍", "user", "u1", "user:u1@test.com", "topic:x", "conv-x", project.String(), "2026-01-01T00:00:00Z"}},
+		{`INSERT INTO webchat_message_reaction_rev (message_id, rev) VALUES (?, ?)`, []any{id, 1}},
+		{`INSERT INTO webchat_reaction_event (message_id, event_id, target_message_id, emoji, op, actor_kind, actor_id) VALUES (?, ?, ?, ?, ?, ?, ?)`, []any{id, id, id, "👍", "add", "user", "u1"}},
+		{`INSERT INTO webchat_message_recipient (message_id, agent_id, via) VALUES (?, ?, ?)`, []any{id, "agent-1", "primary"}},
 	} {
 		_, err := f.db.ExecContext(f.ctx, f.q(stmt.q), stmt.args...)
 		require.NoError(f.t, err, stmt.q)
@@ -225,7 +237,11 @@ func (f *chatRetentionFixture) count(query string, args ...any) int {
 func (f *chatRetentionFixture) orphans() map[string]int {
 	f.t.Helper()
 	out := map[string]int{}
-	for _, table := range []string{"message_addressees", "webchat_message_ext", "webchat_mention", "webchat_message_attachment", "webchat_message_star"} {
+	for _, table := range []string{
+		"message_addressees", "webchat_message_ext", "webchat_mention", "webchat_message_attachment",
+		"webchat_message_star", "webchat_message_reaction", "webchat_message_reaction_rev",
+		"webchat_reaction_event", "webchat_message_recipient",
+	} {
 		col := "message_id"
 		out[table] = f.count(`SELECT COUNT(*) FROM ` + table + ` d WHERE NOT EXISTS (SELECT 1 FROM messages m WHERE CAST(m.id AS TEXT) = CAST(d.` + col + ` AS TEXT))`)
 	}
@@ -233,7 +249,11 @@ func (f *chatRetentionFixture) orphans() map[string]int {
 }
 
 func noOrphans() map[string]int {
-	return map[string]int{"message_addressees": 0, "webchat_message_ext": 0, "webchat_mention": 0, "webchat_message_attachment": 0, "webchat_message_star": 0}
+	return map[string]int{
+		"message_addressees": 0, "webchat_message_ext": 0, "webchat_mention": 0, "webchat_message_attachment": 0,
+		"webchat_message_star": 0, "webchat_message_reaction": 0, "webchat_message_reaction_rev": 0,
+		"webchat_reaction_event": 0, "webchat_message_recipient": 0,
+	}
 }
 
 func candidateIDs(cs []store.ChatRetentionCandidate) []string {
@@ -425,13 +445,17 @@ func TestChatRetentionStore_PurgeFailedMessages(t *testing.T) {
 
 	res, err := f.st.PurgeFailedMessages(f.ctx, []string{m1, m2}, map[string]string{m1: p1.String(), m2: p2.String()})
 	require.NoError(t, err)
-	assert.Equal(t, store.ChatRetentionCounts{Failed: 1, Addressees: 1, Mentions: 1, Stars: 1, Ext: 1, Attachments: 2, UnlinkedAttachments: 1}, res.ByProject[p1.String()])
-	assert.Equal(t, store.ChatRetentionCounts{Failed: 1, Addressees: 1, Mentions: 1, Stars: 1, Ext: 1}, res.ByProject[p2.String()])
+	assert.Equal(t, store.ChatRetentionCounts{Failed: 1, Addressees: 1, Mentions: 1, Stars: 1, Reactions: 1, ReactionRevs: 1, ReactionEvents: 1, MessageRecipients: 1, Ext: 1, Attachments: 2, UnlinkedAttachments: 1}, res.ByProject[p1.String()])
+	assert.Equal(t, store.ChatRetentionCounts{Failed: 1, Addressees: 1, Mentions: 1, Stars: 1, Reactions: 1, ReactionRevs: 1, ReactionEvents: 1, MessageRecipients: 1, Ext: 1}, res.ByProject[p2.String()])
 	assert.Equal(t, []store.ChatRetentionAttachment{{ID: "att-only-m1", ProjectID: p1.String(), Size: 1}}, res.UnlinkedAttachments)
 
 	assert.Equal(t, noOrphans(), f.orphans())
 	assert.Equal(t, 1, f.count(`SELECT COUNT(*) FROM messages`))
-	for _, table := range []string{"message_addressees", "webchat_message_ext", "webchat_mention", "webchat_message_star", "webchat_message_attachment"} {
+	for _, table := range []string{
+		"message_addressees", "webchat_message_ext", "webchat_mention", "webchat_message_star",
+		"webchat_message_reaction", "webchat_message_reaction_rev", "webchat_reaction_event",
+		"webchat_message_recipient", "webchat_message_attachment",
+	} {
 		assert.Equal(t, 1, f.count(`SELECT COUNT(*) FROM `+table+` WHERE message_id = ?`, keep), table)
 	}
 	assert.Equal(t, 0, f.count(`SELECT COUNT(*) FROM chat_retention_cursors`), "the purge transaction writes no cursor")
@@ -480,13 +504,17 @@ func TestChatRetentionStore_PurgeCascade(t *testing.T) {
 	res, err := f.st.PurgeChatMessages(f.ctx, []string{m1, m2}, map[string]string{m1: p1.String(), m2: p2.String()}, cursor)
 	require.NoError(t, err)
 
-	assert.Equal(t, store.ChatRetentionCounts{Main: 1, Addressees: 1, Mentions: 1, Stars: 1, Ext: 1, Attachments: 2, UnlinkedAttachments: 1}, res.ByProject[p1.String()])
-	assert.Equal(t, store.ChatRetentionCounts{Main: 1, Addressees: 1, Mentions: 1, Stars: 1, Ext: 1}, res.ByProject[p2.String()])
+	assert.Equal(t, store.ChatRetentionCounts{Main: 1, Addressees: 1, Mentions: 1, Stars: 1, Reactions: 1, ReactionRevs: 1, ReactionEvents: 1, MessageRecipients: 1, Ext: 1, Attachments: 2, UnlinkedAttachments: 1}, res.ByProject[p1.String()])
+	assert.Equal(t, store.ChatRetentionCounts{Main: 1, Addressees: 1, Mentions: 1, Stars: 1, Reactions: 1, ReactionRevs: 1, ReactionEvents: 1, MessageRecipients: 1, Ext: 1}, res.ByProject[p2.String()])
 	assert.Equal(t, []store.ChatRetentionAttachment{{ID: "att-only-m1", ProjectID: p1.String(), Size: 1}}, res.UnlinkedAttachments)
 
 	assert.Equal(t, noOrphans(), f.orphans())
 	assert.Equal(t, 1, f.count(`SELECT COUNT(*) FROM messages`))
-	for _, table := range []string{"message_addressees", "webchat_message_ext", "webchat_mention", "webchat_message_star"} {
+	for _, table := range []string{
+		"message_addressees", "webchat_message_ext", "webchat_mention", "webchat_message_star",
+		"webchat_message_reaction", "webchat_message_reaction_rev", "webchat_reaction_event",
+		"webchat_message_recipient",
+	} {
 		assert.Equal(t, 1, f.count(`SELECT COUNT(*) FROM `+table), table)
 	}
 	assert.Equal(t, 1, f.count(`SELECT COUNT(*) FROM webchat_message_attachment WHERE message_id = ?`, keep))
@@ -524,7 +552,11 @@ func TestChatRetentionStore_PurgeIsOneTransaction(t *testing.T) {
 		store.ChatRetentionCursor{Phase: store.ChatRetentionPhaseMain, UpdatedAt: time.Now()})
 	require.Error(t, err)
 	assert.Equal(t, 1, f.count(`SELECT COUNT(*) FROM messages`))
-	for _, table := range []string{"message_addressees", "webchat_message_ext", "webchat_mention", "webchat_message_star"} {
+	for _, table := range []string{
+		"message_addressees", "webchat_message_ext", "webchat_mention", "webchat_message_star",
+		"webchat_message_reaction", "webchat_message_reaction_rev", "webchat_reaction_event",
+		"webchat_message_recipient",
+	} {
 		assert.Equal(t, 1, f.count(`SELECT COUNT(*) FROM `+table), table)
 	}
 }
@@ -540,7 +572,7 @@ func TestChatRetentionStore_PurgeWithoutCursor(t *testing.T) {
 
 	res, err := f.st.PurgeChatMessages(f.ctx, []string{m}, map[string]string{m: p.String()}, store.ChatRetentionCursor{})
 	require.NoError(t, err)
-	assert.Equal(t, int64(1), res.Total().Main)
+	assert.Equal(t, store.ChatRetentionCounts{Main: 1, Addressees: 1, Mentions: 1, Stars: 1, Reactions: 1, ReactionRevs: 1, ReactionEvents: 1, MessageRecipients: 1, Ext: 1}, res.Total())
 	assert.Equal(t, 0, f.count(`SELECT COUNT(*) FROM messages`))
 	assert.Equal(t, noOrphans(), f.orphans())
 	assert.Equal(t, 0, f.count(`SELECT COUNT(*) FROM chat_retention_cursors`))
@@ -673,46 +705,34 @@ func TestChatRetentionStore_SelectConversationMessages(t *testing.T) {
 	}
 	_ = f.message(chatRetentionMsg{project: project, created: at, conv: &conv, state: "pending"})
 	_ = f.message(chatRetentionMsg{project: project, created: at, conv: &conv, state: "deferred"})
-	byThread := []string{
-		f.message(chatRetentionMsg{project: project, created: at, thread: "topic-1"}),
-		f.message(chatRetentionMsg{project: project, created: at, thread: "topic-1"}),
-	}
-	_ = f.message(chatRetentionMsg{project: project, created: at, thread: "topic-1", state: "pending"})
-	_ = f.message(chatRetentionMsg{project: project, created: at, conv: &other, thread: "topic-1"}) // re-keyed elsewhere
 	_ = f.message(chatRetentionMsg{project: project, created: at, conv: &other})
-	_ = f.message(chatRetentionMsg{project: project, created: at, thread: "topic-2"})
 
 	sorted := func(ids []string) []string {
 		out := append([]string{}, ids...)
 		sort.Strings(out)
 		return out
 	}
-	got, err := f.st.SelectChatRetentionConversationMessages(f.ctx, conv.String(), "", 100)
+	got, err := f.st.SelectChatRetentionConversationMessages(f.ctx, conv.String(), 100)
 	require.NoError(t, err)
 	assert.Equal(t, sorted(byConv), sorted(candidateIDs(got)))
 	assert.Equal(t, project.String(), got[0].ProjectID)
 
-	got, err = f.st.SelectChatRetentionConversationMessages(f.ctx, "", "topic-1", 100)
+	got, err = f.st.SelectChatRetentionConversationMessages(f.ctx, conv.String(), 2)
 	require.NoError(t, err)
-	assert.Equal(t, sorted(byThread), sorted(candidateIDs(got)))
+	assert.Len(t, got, 2)
 
-	got, err = f.st.SelectChatRetentionConversationMessages(f.ctx, conv.String(), "topic-1", 100)
+	got, err = f.st.SelectChatRetentionConversationMessages(f.ctx, "", 100)
 	require.NoError(t, err)
-	assert.Equal(t, sorted(append(append([]string{}, byConv...), byThread...)), sorted(candidateIDs(got)))
+	assert.Empty(t, got)
 
-	got, err = f.st.SelectChatRetentionConversationMessages(f.ctx, conv.String(), "topic-1", 3)
-	require.NoError(t, err)
-	assert.Len(t, got, 3, "the limit spans both arms")
-
-	got, err = f.st.SelectChatRetentionConversationMessages(f.ctx, uuid.NewString(), "no-such-topic", 100)
+	got, err = f.st.SelectChatRetentionConversationMessages(f.ctx, uuid.NewString(), 100)
 	require.NoError(t, err)
 	assert.Empty(t, got)
 }
 
 // TestChatRetentionStore_SelectConversationPage: the preview's page walk
-// of one deleted conversation (or a legacy topic's thread) returns its
-// messages in (created, id) order from a position, never pending or
-// deferred, with their thread; it takes exactly one of the two IDs.
+// of one deleted conversation returns its messages in (created, id) order
+// from a position, never pending or deferred.
 func TestChatRetentionStore_SelectConversationPage(t *testing.T) {
 	f := newChatRetentionFixture(t)
 	project := uuid.New()
@@ -721,23 +741,17 @@ func TestChatRetentionStore_SelectConversationPage(t *testing.T) {
 
 	var byConv []string
 	for i := 0; i < 5; i++ {
-		byConv = append(byConv, f.message(chatRetentionMsg{project: project, created: at.Add(time.Duration(i%3) * time.Minute), conv: &conv, thread: "topic-1"}))
+		byConv = append(byConv, f.message(chatRetentionMsg{project: project, created: at.Add(time.Duration(i%3) * time.Minute), conv: &conv}))
 	}
 	_ = f.message(chatRetentionMsg{project: project, created: at, conv: &conv, state: "pending"})
 	_ = f.message(chatRetentionMsg{project: project, created: at, conv: &other})
-	byThread := []string{
-		f.message(chatRetentionMsg{project: project, created: at, thread: "topic-1"}),
-		f.message(chatRetentionMsg{project: project, created: at.Add(time.Hour), thread: "topic-1"}),
-	}
-	_ = f.message(chatRetentionMsg{project: project, created: at, thread: "topic-1", state: "deferred"})
-	_ = f.message(chatRetentionMsg{project: project, created: at, conv: &other, thread: "topic-1"}) // re-keyed elsewhere
 
-	walk := func(convID, thread string, limit int) []store.ChatRetentionCandidate {
+	walk := func(convID string, limit int) []store.ChatRetentionCandidate {
 		t.Helper()
 		var out []store.ChatRetentionCandidate
 		var pos store.ChatRetentionPosition
 		for i := 0; i < 20; i++ {
-			got, err := f.st.SelectChatRetentionConversationPage(f.ctx, convID, thread, pos, limit)
+			got, err := f.st.SelectChatRetentionConversationPage(f.ctx, convID, pos, limit)
 			require.NoError(t, err)
 			out = append(out, got...)
 			if len(got) < limit {
@@ -748,7 +762,7 @@ func TestChatRetentionStore_SelectConversationPage(t *testing.T) {
 		t.Fatal("the walk did not end")
 		return nil
 	}
-	got := walk(conv.String(), "", 2)
+	got := walk(conv.String(), 2)
 	assert.ElementsMatch(t, byConv, candidateIDs(got))
 	assert.True(t, sort.SliceIsSorted(got, func(i, j int) bool {
 		if !got[i].Created.Equal(got[j].Created) {
@@ -756,24 +770,10 @@ func TestChatRetentionStore_SelectConversationPage(t *testing.T) {
 		}
 		return got[i].ID < got[j].ID
 	}), "(created, id) order")
-	assert.Equal(t, "topic-1", got[0].ThreadID)
 	assert.Equal(t, conv.String(), got[0].ConversationID)
 
-	got = walk("", "topic-1", 1)
-	assert.Equal(t, byThread, candidateIDs(got))
-
-	_, err := f.st.SelectChatRetentionConversationPage(f.ctx, conv.String(), "topic-1", store.ChatRetentionPosition{}, 10)
-	require.Error(t, err, "both IDs")
-	_, err = f.st.SelectChatRetentionConversationPage(f.ctx, "", "", store.ChatRetentionPosition{}, 10)
-	require.Error(t, err, "neither ID")
-
-	cands, err := f.st.SelectChatRetentionCandidates(f.ctx, at.Add(2*time.Hour), store.ChatRetentionPosition{}, 100)
-	require.NoError(t, err)
-	threads := map[string]string{}
-	for _, c := range cands {
-		threads[c.ID] = c.ThreadID
-	}
-	assert.Equal(t, "topic-1", threads[byThread[0]], "the main walk returns the thread too")
+	_, err := f.st.SelectChatRetentionConversationPage(f.ctx, "", store.ChatRetentionPosition{}, 10)
+	require.Error(t, err, "empty conversation ID")
 }
 
 // TestChatRetentionStore_ListRuns: runs are listed newest first, dry runs

@@ -19,19 +19,36 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/secret"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
+// autoExposeAllowlistExemptKeys are the AppliedConfig.Env keys the env
+// cleanup's plain-source allowlist never strips (see keysToStrip). The hub
+// writes SCION_AUTO_EXPOSE_PORTS into AppliedConfig.Env from the project
+// annotation (resolveAutoExposeEnv), and the configure PATCH keeps the
+// previous value of each of these keys when the request omits it, so a value
+// can legitimately sit in AppliedConfig.Env with no template, InlineConfig or
+// env-var source to match. None of them is ever a secret; a live secret of
+// the same name is still stripped.
+var autoExposeAllowlistExemptKeys = map[string]bool{
+	api.EnvAutoExposePorts:         true,
+	"SCION_AUTO_EXPOSE_PORTS_LIST": true,
+	"SCION_AUTO_EXPOSE_INTERVAL":   true,
+}
+
 // AppliedConfigEnvCleanupExecutor strips agent.AppliedConfig.Env and
 // agent.AppliedConfig.InlineConfig.Env entries that should never have been
 // written there by a merge-back that predates the allowlist enforced in
-// shouldPersistResolvedEnvKey (httpdispatcher.go). It is a maintenance
-// migration (see resolveMaintenanceExecutor, key
-// "applied-config-env-cleanup") run once per hub; the write-path fix stops
-// new rows from acquiring these entries, this cleans up rows written before
-// the fix shipped. InlineConfig.Env is affected on any row written while the
+// shouldPersistResolvedEnvKey (httpdispatcher.go). It runs automatically once
+// per hub at boot (see cmd/boot_applied_config_env_cleanup.go and
+// RunAppliedConfigEnvCleanup); the write-path fix stops new rows from
+// acquiring these entries, while this cleans up rows written before the fix
+// shipped. Legacy TZ env values are adopted into ExplicitTimezone via
+// adoptLegacyTZ before env-key stripping so they are preserved as legacy pins. InlineConfig.Env is affected on any row written while the
 // create path aliased AppliedConfig.Env to req.Config.Env (buildAppliedConfig
 // now clones it), so a later Env-only merge-back wrote into the same
 // underlying map InlineConfig.Env pointed at; the DB round
@@ -44,8 +61,9 @@ import (
 // concurrently with normal traffic and safe to re-run (a clean row is a
 // no-op, so the operation is idempotent).
 //
-// The decision for each AppliedConfig.Env key, other than GITHUB_TOKEN
-// (always stripped):
+// The decision for each AppliedConfig.Env key, other than blocked GitHub token
+// keys (GITHUB_TOKEN, GH_TOKEN, GH_ENTERPRISE_TOKEN, GITHUB_ENTERPRISE_TOKEN,
+// SCION_USER_GITHUB_TOKEN — always stripped from AppliedConfig.Env residue):
 //
 //   - If the key matches the name (or, for an environment-type secret, the
 //     injection target) of an entry in the agent's reachable secret scopes
@@ -68,9 +86,7 @@ import (
 // The auto-expose keys in autoExposeAllowlistExemptKeys are exempt from this
 // allowlist (the secret checks still apply): the hub derives
 // SCION_AUTO_EXPOSE_PORTS into AppliedConfig.Env from the project annotation,
-// and no plain source this job can see produces that value. Stamped
-// auto-expose values are normalized by a separate migration,
-// auto-expose-env-normalize (AutoExposeEnvNormalizeExecutor).
+// and no plain source this job can see produces that value.
 //
 // InlineConfig.Env keys are decided by a narrower rule: only the GITHUB_TOKEN
 // and live-secret-name checks above apply. InlineConfig is itself one of the
@@ -124,21 +140,76 @@ type AppliedConfigEnvCleanupExecutor struct {
 	agentCache map[string]*store.Agent
 }
 
-// appliedConfigEnvCleanupResult is a machine-readable summary, mirroring the
-// shape of SecretMigrationResult for consistency with other migrations.
-type appliedConfigEnvCleanupResult struct {
-	AgentsScanned int `json:"agentsScanned"`
-	AgentsUpdated int `json:"agentsUpdated"`
-	KeysStripped  int `json:"keysStripped"`
+// AppliedConfigStrippedAgent records the key names (never values) stripped
+// from a single agent's AppliedConfig during a cleanup pass.
+type AppliedConfigStrippedAgent struct {
+	AgentID          string
+	TZAdopted        bool
+	AppliedKeys      []string
+	InlineKeys       []string
+	CreateInputsKeys []string
+}
+
+// AppliedConfigStrippedReincarnation records the key names (never values)
+// stripped from a single reincarnation record's snapshot during a cleanup pass.
+type AppliedConfigStrippedReincarnation struct {
+	ReincarnationID  string
+	AgentID          string
+	Snapshot         string // "previous" or "new"
+	AppliedKeys      []string
+	InlineKeys       []string
+	CreateInputsKeys []string
+}
+
+// AppliedConfigEnvCleanupResult summarizes a RunAppliedConfigEnvCleanup pass.
+type AppliedConfigEnvCleanupResult struct {
+	AgentsScanned   int `json:"agentsScanned"`
+	AgentsUpdated   int `json:"agentsUpdated"`
+	AgentsTZAdopted int `json:"agentsTZAdopted"`
+	AgentsFailed    int `json:"agentsFailed"`
+	KeysStripped    int `json:"keysStripped"`
 
 	ReincarnationsScanned            int `json:"reincarnationsScanned"`
 	ReincarnationsUpdated            int `json:"reincarnationsUpdated"`
+	ReincarnationsFailed             int `json:"reincarnationsFailed"`
+	ReincarnationsConflicted         int `json:"reincarnationsConflicted"`
 	ReincarnationsSkippedNonTerminal int `json:"reincarnationsSkippedNonTerminal"`
 	ReincarnationKeysStripped        int `json:"reincarnationKeysStripped"`
+
+	StrippedAgents         []AppliedConfigStrippedAgent         `json:"-"`
+	StrippedReincarnations []AppliedConfigStrippedReincarnation `json:"-"`
+}
+
+// HasRetryableIssues reports whether any agent or reincarnation record could
+// not be finalized during this pass and requires a retry on the next boot.
+func (r AppliedConfigEnvCleanupResult) HasRetryableIssues() bool {
+	return r.AgentsFailed > 0 ||
+		r.ReincarnationsFailed > 0 ||
+		r.ReincarnationsConflicted > 0 ||
+		r.ReincarnationsSkippedNonTerminal > 0
+}
+
+// RunAppliedConfigEnvCleanup runs the applied-config env cleanup sweep
+// (adopting legacy TZ values via adoptLegacyTZ before stripping env keys) and
+// returns structured counts, retryable failure tallies, and stripped-key
+// records (never values).
+func RunAppliedConfigEnvCleanup(ctx context.Context, s store.Store, sb secret.SecretBackend) (AppliedConfigEnvCleanupResult, error) {
+	exec := &AppliedConfigEnvCleanupExecutor{
+		Store:         s,
+		SecretBackend: sb,
+	}
+	return exec.run(ctx, io.Discard, false)
 }
 
 func (e *AppliedConfigEnvCleanupExecutor) Run(ctx context.Context, logger io.Writer, params map[string]string) error {
-	dryRun := params["dryRun"] == "true"
+	if logger == nil {
+		logger = io.Discard
+	}
+	_, err := e.run(ctx, logger, params["dryRun"] == "true")
+	return err
+}
+
+func (e *AppliedConfigEnvCleanupExecutor) run(ctx context.Context, logger io.Writer, dryRun bool) (AppliedConfigEnvCleanupResult, error) {
 	if dryRun {
 		_, _ = fmt.Fprintln(logger, "DRY RUN: no changes will be made.")
 	}
@@ -147,7 +218,7 @@ func (e *AppliedConfigEnvCleanupExecutor) Run(ctx context.Context, logger io.Wri
 	e.secretCache = make(map[string][]secret.SecretMeta)
 	e.agentCache = make(map[string]*store.Agent)
 
-	result := appliedConfigEnvCleanupResult{}
+	result := AppliedConfigEnvCleanupResult{}
 	cursor := ""
 	const pageSize = 200
 
@@ -158,7 +229,7 @@ func (e *AppliedConfigEnvCleanupExecutor) Run(ctx context.Context, logger io.Wri
 			SkipTotalCount: true,
 		})
 		if err != nil {
-			return fmt.Errorf("list agents: %w", err)
+			return result, fmt.Errorf("list agents: %w", err)
 		}
 
 		for i := range page.Items {
@@ -172,11 +243,24 @@ func (e *AppliedConfigEnvCleanupExecutor) Run(ctx context.Context, logger io.Wri
 				continue
 			}
 
+			// Adopt legacy TZ into ExplicitTimezone before evaluating
+			// keysToStrip so legacy TZ pins are preserved rather than
+			// stripped by the env allowlist (ptone/scion#11174).
+			hadExplicitTZ := agent.AppliedConfig.ExplicitTimezone != ""
+			tzChanged := adoptLegacyTZ(agent.AppliedConfig)
+			tzAdopted := tzChanged && !hadExplicitTZ && agent.AppliedConfig.ExplicitTimezone != ""
+
 			appliedStrip, inlineStrip, createInputsStrip := e.keysToStrip(ctx, agent, agent.AppliedConfig, false)
-			if len(appliedStrip) == 0 && len(inlineStrip) == 0 && len(createInputsStrip) == 0 {
+			if !tzChanged && len(appliedStrip) == 0 && len(inlineStrip) == 0 && len(createInputsStrip) == 0 {
 				continue
 			}
+			slices.Sort(appliedStrip)
+			slices.Sort(inlineStrip)
+			slices.Sort(createInputsStrip)
 
+			if tzAdopted {
+				_, _ = fmt.Fprintf(logger, "  %s agent=%s field=appliedConfig.explicitTimezone source=legacy\n", adoptVerb(dryRun), agent.ID)
+			}
 			for _, k := range appliedStrip {
 				_, _ = fmt.Fprintf(logger, "  %s agent=%s field=appliedConfig.env key=%s\n", stripVerb(dryRun), agent.ID, k)
 			}
@@ -186,14 +270,28 @@ func (e *AppliedConfigEnvCleanupExecutor) Run(ctx context.Context, logger io.Wri
 			for _, k := range createInputsStrip {
 				_, _ = fmt.Fprintf(logger, "  %s agent=%s field=createInputs.inlineConfig.env key=%s\n", stripVerb(dryRun), agent.ID, k)
 			}
+
+			if !dryRun {
+				if err := e.stripKeysWithRetry(ctx, agent.ID, appliedStrip, inlineStrip, createInputsStrip); err != nil {
+					result.AgentsFailed++
+					_, _ = fmt.Fprintf(logger, "  WARN agent=%s - failed to update: %v\n", agent.ID, err)
+					continue
+				}
+			}
+
 			result.KeysStripped += len(appliedStrip) + len(inlineStrip) + len(createInputsStrip)
 			result.AgentsUpdated++
-
-			if dryRun {
-				continue
+			if tzAdopted {
+				result.AgentsTZAdopted++
 			}
-			if err := e.stripKeysWithRetry(ctx, agent.ID, appliedStrip, inlineStrip, createInputsStrip); err != nil {
-				_, _ = fmt.Fprintf(logger, "  WARN agent=%s - failed to update: %v\n", agent.ID, err)
+			if tzAdopted || len(appliedStrip) > 0 || len(inlineStrip) > 0 || len(createInputsStrip) > 0 {
+				result.StrippedAgents = append(result.StrippedAgents, AppliedConfigStrippedAgent{
+					AgentID:          agent.ID,
+					TZAdopted:        tzAdopted,
+					AppliedKeys:      appliedStrip,
+					InlineKeys:       inlineStrip,
+					CreateInputsKeys: createInputsStrip,
+				})
 			}
 		}
 
@@ -207,11 +305,11 @@ func (e *AppliedConfigEnvCleanupExecutor) Run(ctx context.Context, logger io.Wri
 		result.AgentsScanned, result.AgentsUpdated, result.KeysStripped)
 
 	if err := e.cleanReincarnationSnapshots(ctx, logger, dryRun, &result); err != nil {
-		return err
+		return result, err
 	}
 	_, _ = fmt.Fprintf(logger, "Scanned %d reincarnation record(s); normalized %d (%d field(s)); skipped %d non-terminal record(s).\n",
 		result.ReincarnationsScanned, result.ReincarnationsUpdated, result.ReincarnationKeysStripped, result.ReincarnationsSkippedNonTerminal)
-	return nil
+	return result, nil
 }
 
 // appliedConfigHasEnv reports whether cfg has any env map this cleanup
@@ -242,6 +340,13 @@ func stripVerb(dryRun bool) string {
 		return "WOULD STRIP"
 	}
 	return "STRIP"
+}
+
+func adoptVerb(dryRun bool) string {
+	if dryRun {
+		return "WOULD ADOPT"
+	}
+	return "ADOPT"
 }
 
 // keysToStrip returns the keys to remove from AppliedConfig.Env (an
@@ -284,7 +389,7 @@ func (e *AppliedConfigEnvCleanupExecutor) keysToStrip(ctx context.Context, agent
 	}
 
 	for k, v := range cfg.Env {
-		if isKnownSecret(k) {
+		if isKnownSecret(k) || isBlockedInstallationGitHubEnvKey(k) {
 			applied = append(applied, k)
 			continue
 		}
@@ -496,7 +601,7 @@ func (e *AppliedConfigEnvCleanupExecutor) stripKeysWithRetry(ctx context.Context
 			return nil // already clean
 		}
 
-		changed := false
+		changed := adoptLegacyTZ(agent.AppliedConfig)
 		for k := range removeApplied {
 			if _, ok := agent.AppliedConfig.Env[k]; ok {
 				delete(agent.AppliedConfig.Env, k)
@@ -523,7 +628,7 @@ func (e *AppliedConfigEnvCleanupExecutor) stripKeysWithRetry(ctx context.Context
 			return nil
 		}
 
-		err = e.Store.UpdateAgent(ctx, agent)
+		_, err = e.Store.UpdateAgentAppliedConfigMaintenance(ctx, agent.ID, agent.StateVersion, agent.AppliedConfig)
 		if err == nil {
 			return nil
 		}
@@ -541,7 +646,7 @@ const reincarnationSnapshotPageSize = 200
 // cleanReincarnationSnapshots applies the agent-row rules to both config
 // snapshots of every terminal agent_reincarnations record. See the type doc
 // for the per-field rules and the deleted-agent fallback.
-func (e *AppliedConfigEnvCleanupExecutor) cleanReincarnationSnapshots(ctx context.Context, logger io.Writer, dryRun bool, result *appliedConfigEnvCleanupResult) error {
+func (e *AppliedConfigEnvCleanupExecutor) cleanReincarnationSnapshots(ctx context.Context, logger io.Writer, dryRun bool, result *AppliedConfigEnvCleanupResult) error {
 	afterID := ""
 	for {
 		page, err := e.Store.ListAgentReincarnationsPage(ctx, afterID, reincarnationSnapshotPageSize)
@@ -564,6 +669,7 @@ func (e *AppliedConfigEnvCleanupExecutor) cleanReincarnationSnapshots(ctx contex
 			}
 
 			stripped := 0
+			var recStripped []AppliedConfigStrippedReincarnation
 			for _, snap := range []struct {
 				name string
 				cfg  *store.AgentAppliedConfig
@@ -575,6 +681,9 @@ func (e *AppliedConfigEnvCleanupExecutor) cleanReincarnationSnapshots(ctx contex
 					continue
 				}
 				applied, inline, createInputs := e.keysToStrip(ctx, scopeAgent, snap.cfg, gone)
+				slices.Sort(applied)
+				slices.Sort(inline)
+				slices.Sort(createInputs)
 				for _, field := range []struct {
 					suffix string
 					keys   []string
@@ -588,30 +697,45 @@ func (e *AppliedConfigEnvCleanupExecutor) cleanReincarnationSnapshots(ctx contex
 							stripVerb(dryRun), rec.ID, rec.AgentID, snap.name, field.suffix, k)
 					}
 				}
-				stripped += len(applied) + len(inline) + len(createInputs)
+				snapCount := len(applied) + len(inline) + len(createInputs)
+				if snapCount > 0 {
+					recStripped = append(recStripped, AppliedConfigStrippedReincarnation{
+						ReincarnationID:  rec.ID,
+						AgentID:          rec.AgentID,
+						Snapshot:         snap.name,
+						AppliedKeys:      applied,
+						InlineKeys:       inline,
+						CreateInputsKeys: createInputs,
+					})
+				}
+				stripped += snapCount
 				removeSnapshotEnvKeys(snap.cfg, applied, inline, createInputs)
 			}
 			if stripped == 0 {
 				continue
 			}
+
+			if !dryRun {
+				ok, err := e.Store.UpdateAgentReincarnationSnapshots(ctx, rec, rec.State)
+				if err != nil {
+					// Matches the agent-row loop: report the record and move on,
+					// so one failing row does not stop the rest of the scan.
+					result.ReincarnationsFailed++
+					_, _ = fmt.Fprintf(logger, "  WARN reincarnation=%s - failed to update: %v\n", rec.ID, err)
+					continue
+				}
+				if !ok {
+					// The record changed state or was removed since it was read;
+					// the next (idempotent) run re-evaluates it.
+					result.ReincarnationsConflicted++
+					_, _ = fmt.Fprintf(logger, "  WARN reincarnation=%s changed concurrently; left for the next run\n", rec.ID)
+					continue
+				}
+			}
+
 			result.ReincarnationKeysStripped += stripped
 			result.ReincarnationsUpdated++
-
-			if dryRun {
-				continue
-			}
-			ok, err := e.Store.UpdateAgentReincarnationSnapshots(ctx, rec, rec.State)
-			if err != nil {
-				// Matches the agent-row loop: report the record and move on,
-				// so one failing row does not stop the rest of the scan.
-				_, _ = fmt.Fprintf(logger, "  WARN reincarnation=%s - failed to update: %v\n", rec.ID, err)
-				continue
-			}
-			if !ok {
-				// The record changed state or was removed since it was read;
-				// the next (idempotent) run re-evaluates it.
-				_, _ = fmt.Fprintf(logger, "  WARN reincarnation=%s changed concurrently; left for the next run\n", rec.ID)
-			}
+			result.StrippedReincarnations = append(result.StrippedReincarnations, recStripped...)
 		}
 		if len(page) < reincarnationSnapshotPageSize {
 			break

@@ -69,7 +69,6 @@ func (f *decisionsFixture) storeUserReply(t *testing.T, u *store.User, threadID,
 		Type:           messages.TypeInstruction,
 		AgentID:        f.agent.ID,
 		Channel:        channel,
-		ThreadID:       threadID,
 		ConversationID: convID,
 		DispatchState:  store.MessageDispatchDispatched,
 		CreatedAt:      time.Now().UTC(),
@@ -82,7 +81,7 @@ func (f *decisionsFixture) bobDMReply(t *testing.T, promptMsgID, text string) *s
 	t.Helper()
 	prompt, err := f.store.GetMessage(context.Background(), promptMsgID)
 	require.NoError(t, err)
-	return f.storeUserReply(t, f.bob, prompt.ThreadID, prompt.ConversationID, "web", text)
+	return f.storeUserReply(t, f.bob, "", prompt.ConversationID, "web", text)
 }
 
 func TestAgentDecisions_ExperimentOffAndAuthz(t *testing.T) {
@@ -549,7 +548,7 @@ func TestAgentDecisions_InterpretedValidationAndConflicts(t *testing.T) {
 	wcs := f.srv.webChatStore
 	f.srv.mu.RUnlock()
 	require.NotNil(t, wcs)
-	_, err := markChatMessageDeleted(ctx, wcs, deletedReply.ID, time.Now().UTC())
+	_, _, err := markChatMessageDeleted(ctx, wcs, deletedReply.ID, time.Now().UTC())
 	require.NoError(t, err)
 	rrDeletedSrc := f.agentDecisionReq(t, f.agent, http.MethodPost, "/api/v1/agent/decisions/interpreted", RecordInterpretedRequest{
 		SourceMessageID: deletedReply.ID,
@@ -593,7 +592,7 @@ func TestAgentDecisions_InterpretedValidationAndConflicts(t *testing.T) {
 		Sender: "user:" + f.bob.Email, SenderID: f.bob.ID,
 		Recipient: "agent:" + f.agent.Slug, RecipientID: f.agent.ID,
 		Msg: "too early", Type: messages.TypeInstruction, AgentID: f.agent.ID,
-		Channel: "web", ThreadID: promptStored.ThreadID, ConversationID: promptStored.ConversationID,
+		Channel: "web", ConversationID: promptStored.ConversationID,
 		DispatchState: store.MessageDispatchDispatched,
 		CreatedAt:     promptStored.CreatedAt.Add(-time.Second),
 	}
@@ -628,7 +627,7 @@ func TestAgentDecisions_InterpretedValidationAndConflicts(t *testing.T) {
 		Sender: "user:" + f.alice.Email, SenderID: f.alice.ID,
 		Recipient: "agent:" + f.agent.Slug, RecipientID: f.agent.ID,
 		Msg: "D234: 1", Type: messages.TypeInstruction, AgentID: f.agent.ID,
-		Channel: "web", ThreadID: promptStored.ThreadID, ConversationID: promptStored.ConversationID,
+		Channel: "web", ConversationID: promptStored.ConversationID,
 		DispatchState: store.MessageDispatchDispatched,
 		CreatedAt:     time.Now().UTC().Add(time.Millisecond),
 	}
@@ -923,7 +922,7 @@ func TestAgentDecisions_SearchArmsWildcardsPagingAndIsolation(t *testing.T) {
 	_, err = f.store.CreateDecisionPrompt(ctx, &store.DecisionPromptInput{
 		Message: &store.Message{
 			ID: api.NewUUID(), ProjectID: f.project.ID, Sender: "agent:" + otherAgent.Slug, SenderID: otherAgent.ID,
-			Recipient: "chat", ThreadID: f.topicID, Channel: "web", CreatedAt: time.Now().UTC(),
+			Recipient: "chat", ConversationID: testEnsureConvForKey(t, f.store, f.project.ID, f.topicID), Channel: "web", CreatedAt: time.Now().UTC(),
 		},
 		Intro: "Other prompt", AskerAgentID: otherAgent.ID, AskerAgentName: otherAgent.Name, Decisions: otherDecs,
 	})
@@ -1208,7 +1207,7 @@ func TestAgentDecisions_WithdrawValidationEventsAnswerRefusalAndQueues(t *testin
 	projMsgCh, unsubProjMsg := f.srv.events.Subscribe("project." + f.project.ID + ".chat.message")
 	defer unsubProjMsg()
 
-	topicMsgsBefore, err := f.store.ListMessages(ctx, store.MessageFilter{ThreadID: topicMsg.ThreadID}, store.ListOptions{Limit: 50})
+	topicMsgsBefore, err := f.store.ListMessages(ctx, store.MessageFilter{ConversationID: topicMsg.ConversationID}, store.ListOptions{Limit: 50})
 	require.NoError(t, err)
 
 	wdTopicRR := f.agentDecisionReq(t, f.agent, http.MethodPost, "/api/v1/agent/decisions/withdraw", WithdrawDecisionsRequest{
@@ -1239,7 +1238,7 @@ func TestAgentDecisions_WithdrawValidationEventsAnswerRefusalAndQueues(t *testin
 	assert.Equal(t, "CI found a regression", topicEvtPayload.Decision.Withdrawn.Reason)
 	assert.Empty(t, collectEvents(projMsgCh), "no chat.message event is published on withdrawal (D4)")
 
-	topicMsgsAfter, err := f.store.ListMessages(ctx, store.MessageFilter{ThreadID: topicMsg.ThreadID}, store.ListOptions{Limit: 50})
+	topicMsgsAfter, err := f.store.ListMessages(ctx, store.MessageFilter{ConversationID: topicMsg.ConversationID}, store.ListOptions{Limit: 50})
 	require.NoError(t, err)
 	assert.Len(t, topicMsgsAfter.Items, len(topicMsgsBefore.Items), "no message row inserted on withdrawal (D4)")
 
@@ -1458,7 +1457,7 @@ func TestAgentDecisions_WithdrawMultiKeyWholeSetRefusalsAndListWithdrawn(t *test
 	f := newDecisionsFixture(t)
 
 	// 1. Multi-key all-or-nothing (D8) and mixed idempotency.
-	_, p1 := f.topicPrompt(t, `[
+	p1Msg, p1 := f.topicPrompt(t, `[
 		{"id":"MK-A","question":"First pending?","choices":["yes","no"]},
 		{"id":"MK-INT","question":"Interpreted awaiting confirm?","choices":["yes","no"]}
 	]`, false)
@@ -1471,7 +1470,7 @@ func TestAgentDecisions_WithdrawMultiKeyWholeSetRefusalsAndListWithdrawn(t *test
 	pDirect := f.sendPromptToBob(t, `[{"id":"MK-DIR","question":"Direct?","choices":["yes","no"]}]`, false)
 	require.Equal(t, http.StatusOK, f.answer(t, f.bob, pDirect.Decisions[0].RowID, map[string]interface{}{"choice_id": "1"}).Code)
 
-	topicReply := f.storeUserReply(t, f.alice, f.topicID, "", "web", "MK-INT: no")
+	topicReply := f.storeUserReply(t, f.alice, f.topicID, p1Msg.ConversationID, "web", "MK-INT: no")
 	recIntRR := f.agentDecisionReq(t, f.agent, http.MethodPost, "/api/v1/agent/decisions/interpreted", RecordInterpretedRequest{
 		SourceMessageID: topicReply.ID,
 		Answers:         []InterpretedAnswerInput{{Key: "MK-INT", ChoiceID: "2"}},
@@ -1571,9 +1570,9 @@ func TestAgentDecisions_WithdrawMultiKeyWholeSetRefusalsAndListWithdrawn(t *test
 	require.Equal(t, http.StatusOK, okSetRR.Code, okSetRR.Body.String())
 
 	// 3. POST /api/v1/agent/decisions/interpreted on a withdrawn key (single and mixed batch) -> 409 withdrawn.
-	_, pOpenForInterp := f.topicPrompt(t, `[{"id":"INT-STILL-OPEN","question":"Open?","choices":["yes","no"]}]`, false)
+	pOpenMsg, pOpenForInterp := f.topicPrompt(t, `[{"id":"INT-STILL-OPEN","question":"Open?","choices":["yes","no"]}]`, false)
 	_ = pOpenForInterp
-	lateReply := f.storeUserReply(t, f.alice, f.topicID, "", "web", "MK-A: yes, INT-STILL-OPEN: yes")
+	lateReply := f.storeUserReply(t, f.alice, f.topicID, pOpenMsg.ConversationID, "web", "MK-A: yes, INT-STILL-OPEN: yes")
 
 	interpSingleRR := f.agentDecisionReq(t, f.agent, http.MethodPost, "/api/v1/agent/decisions/interpreted", RecordInterpretedRequest{
 		SourceMessageID: lateReply.ID,
@@ -1623,12 +1622,12 @@ func TestAgentDecisions_InterpretedOther_ConfirmOverrideKeyStateShowAndList(t *t
 	f := newDecisionsFixture(t)
 
 	// Create 3 decisions with Other on + 1 without Other.
-	_, pConfirm := f.topicPrompt(t, `[{"id":"reg-conf","question":"Confirm region?","choices":["us-central1"],"allow_other":{"label":"Another region","placeholder":"e.g. europe-west4"}}]`, false)
+	pConfirmMsg, pConfirm := f.topicPrompt(t, `[{"id":"reg-conf","question":"Confirm region?","choices":["us-central1"],"allow_other":{"label":"Another region","placeholder":"e.g. europe-west4"}}]`, false)
 	_, pOverride := f.topicPrompt(t, `[{"id":"reg-over","question":"Override region?","choices":["us-central1"],"allow_other":{"label":"Another region"}}]`, false)
 	_, pFixedToOther := f.topicPrompt(t, `[{"id":"reg-f2o","question":"Fixed to other?","choices":["us-central1"],"allow_other":"Something else"}]`, false)
 	_, _ = f.topicPrompt(t, `[{"id":"no-other","question":"No other?","choices":["yes","no"]}]`, false)
 
-	reply := f.storeUserReply(t, f.alice, f.topicID, "", "slack", "use europe-west4 for both, us-central1 for f2o")
+	reply := f.storeUserReply(t, f.alice, f.topicID, pConfirmMsg.ConversationID, "slack", "use europe-west4 for both, us-central1 for f2o")
 
 	// 1. Validation rejections on POST /api/v1/agent/decisions/interpreted.
 	for name, ans := range map[string]InterpretedAnswerInput{
@@ -1870,4 +1869,19 @@ func TestFormatInterpretedOther_Golden(t *testing.T) {
 			assert.Equal(t, tc.want, got)
 		})
 	}
+}
+
+// TestAgentDecisions_InterpretedWorksWithoutThreadID verifies F1: recording an
+// interpreted decision answer succeeds without messages.thread_id (dropped in P6).
+func TestAgentDecisions_InterpretedWorksWithoutThreadID(t *testing.T) {
+	f := newDecisionsFixture(t)
+
+	dmPrompt := f.sendPromptToBob(t, `[{"id":"NT1","question":"Proceed?","choices":["yes","no"]}]`, false)
+	bobReply := f.bobDMReply(t, dmPrompt.MessageID, "NT1: yes")
+
+	rr := f.agentDecisionReq(t, f.agent, http.MethodPost, "/api/v1/agent/decisions/interpreted", RecordInterpretedRequest{
+		SourceMessageID: bobReply.ID,
+		Answers:         []InterpretedAnswerInput{{Key: "NT1", ChoiceID: "1"}},
+	})
+	require.Equal(t, http.StatusOK, rr.Code, "interpreted answer must succeed without thread_id: %s", rr.Body.String())
 }

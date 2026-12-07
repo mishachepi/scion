@@ -125,7 +125,6 @@ func buildTestTree() *cobra.Command {
 
 	// Top-level commands
 	for _, name := range []string{
-		"broadcast",
 		"create", "delete", "list", "start", "stop", "attach", "look", "logs",
 		"message", "resume", "restore", "sync", "clean", "cdw", "init",
 		"doctor", "version",
@@ -192,7 +191,7 @@ func buildTestTree() *cobra.Command {
 	// project with subcommands; canonical name is "project", "group" is a
 	// legacy alias that must resolve to the same command.
 	project := &cobra.Command{Use: "project", Aliases: []string{"group"}}
-	for _, name := range []string{"init", "list", "prune", "reconnect"} {
+	for _, name := range []string{"init", "list", "prune"} {
 		project.AddCommand(&cobra.Command{Use: name})
 	}
 	projectSA := &cobra.Command{Use: "service-accounts"}
@@ -218,7 +217,7 @@ func buildTestTree() *cobra.Command {
 
 	// schedule with subcommands
 	sched := &cobra.Command{Use: "schedule"}
-	for _, name := range []string{"list", "get", "cancel", "create", "create-recurring", "pause", "resume", "delete", "history"} {
+	for _, name := range []string{"list", "get", "cancel", "create", "create-recurring", "pause", "resume", "run", "delete", "history"} {
 		sched.AddCommand(&cobra.Command{Use: name})
 	}
 	root.AddCommand(sched)
@@ -323,7 +322,7 @@ func TestApplyModeRestrictions_Agent(t *testing.T) {
 		"resume",
 		"schedule", "schedule.cancel", "schedule.create", "schedule.create-recurring",
 		"schedule.delete", "schedule.get", "schedule.history", "schedule.list",
-		"schedule.pause", "schedule.resume",
+		"schedule.pause", "schedule.resume", "schedule.run",
 		"shared-dir", "shared-dir.info", "shared-dir.list",
 		"start", "stop",
 		"template",
@@ -341,12 +340,12 @@ func TestApplyModeRestrictions_Agent(t *testing.T) {
 
 	// These should be removed
 	absent := []string{
-		"attach", "broadcast", "broker", "cdw", "clean", "completion", "config", "doctor",
+		"attach", "broker", "cdw", "clean", "completion", "config", "doctor",
 		"hub.enable", "hub.disable", "hub.link", "hub.unlink", "hub.auth", "hub.token", "hub.brokers",
 		"init", "messages", "restore", "server", "sync",
 		// "project" itself remains (see expected list above), and of
 		// project service-accounts only show is agent-allowed.
-		"project.init", "project.list", "project.prune", "project.reconnect",
+		"project.init", "project.list",
 		"project.service-accounts.add", "project.service-accounts.list", "project.service-accounts.mint",
 		"project.service-accounts.verify", "project.service-accounts.remove",
 	}
@@ -383,6 +382,7 @@ func TestApplyModeRestrictions_AgentScheduleSubcommands(t *testing.T) {
 	assert.Contains(t, remaining, "schedule.create-recurring")
 	assert.Contains(t, remaining, "schedule.pause")
 	assert.Contains(t, remaining, "schedule.resume")
+	assert.Contains(t, remaining, "schedule.run")
 	assert.Contains(t, remaining, "schedule.delete")
 }
 
@@ -446,7 +446,7 @@ func TestAgentAllowedList(t *testing.T) {
 		"hub.test-identity.cleanup", "hub.test-identity.provenance",
 		"notifications",
 		"schedule", "schedule.list", "schedule.get", "schedule.cancel", "schedule.history",
-		"schedule.create", "schedule.create-recurring", "schedule.pause", "schedule.resume", "schedule.delete",
+		"schedule.create", "schedule.create-recurring", "schedule.pause", "schedule.resume", "schedule.run", "schedule.delete",
 		"shared-dir", "shared-dir.list", "shared-dir.info",
 		"templates", "templates.list", "templates.show", "templates.create",
 		"templates.clone", "templates.delete", "templates.update-default",
@@ -466,7 +466,7 @@ func TestAgentAllowedList(t *testing.T) {
 	}
 
 	notAllowed := []string{
-		"attach", "broadcast", "restore", "sync", "clean", "cdw", "init",
+		"attach", "restore", "sync", "clean", "cdw", "init",
 		"completion", "config", "doctor", "messages",
 		"server", "broker",
 		"config.set", "config.unset", "config.validate", "config.migrate",
@@ -797,18 +797,20 @@ func cloneCommandForModeExec(src *cobra.Command) *cobra.Command {
 	return c
 }
 
-// TestAgentModeGatedSubcommandsFail covers ptone/scion#8365 over the real
-// command tree: every subcommand removed by the agent-mode gate (whether its
-// surviving parent is Runnable or a pure group like "project service-accounts")
-// must fail with an unknown-command error instead of printing parent help and
-// exiting 0. Bare group invocations and "<group> help" still print help.
+// TestAgentModeGatedSubcommandsFail covers ptone/scion#8365 and ptone/scion#9449
+// over the real command tree: every command removed by the agent-mode gate
+// (whether top-level, under a Runnable parent, or under a pure group like
+// "project service-accounts") must fail with a "not available in agent mode"
+// error instead of reporting "unknown command" or printing parent help and
+// exiting 0. Truly unknown commands still report "unknown command", and bare
+// group invocations and "<group> help" still print help.
 func TestAgentModeGatedSubcommandsFail(t *testing.T) {
 	type gatedCase struct {
-		path       string
-		parentPath string
-		leaf       string
-		args       []string
-		wantParent string
+		path        string
+		parentPath  string
+		leaf        string
+		args        []string
+		wantCommand string
 	}
 
 	var cases []gatedCase
@@ -830,16 +832,13 @@ func TestAgentModeGatedSubcommandsFail(t *testing.T) {
 				// is a positional argument rather than a subcommand.
 				if parentPath == "" || !acceptsPositionalArgs(parent) {
 					args := strings.Split(path, ".")
-					wantParent := "scion"
-					if parentPath != "" {
-						wantParent = "scion " + strings.ReplaceAll(parentPath, ".", " ")
-					}
+					wantCommand := "scion " + strings.ReplaceAll(path, ".", " ")
 					cases = append(cases, gatedCase{
-						path:       path,
-						parentPath: parentPath,
-						leaf:       name,
-						args:       args,
-						wantParent: wantParent,
+						path:        path,
+						parentPath:  parentPath,
+						leaf:        name,
+						args:        args,
+						wantCommand: wantCommand,
 					})
 				}
 				// Do not descend into a removed parent; the parent itself fails.
@@ -851,27 +850,45 @@ func TestAgentModeGatedSubcommandsFail(t *testing.T) {
 	walk(rootCmd, "")
 	require.NotEmpty(t, cases, "real command tree must contain agent-gated commands")
 
-	// Sanity-check that representative nested non-Runnable groups are in the table.
+	// Sanity-check that representative top-level and nested groups are in the table.
 	var paths []string
 	for _, tc := range cases {
 		paths = append(paths, tc.path)
 	}
 	for _, mustInclude := range []string{
+		"server",
+		"config",
 		"project.service-accounts.list",
 		"project.service-accounts.add",
 		"project.service-accounts.mint",
 		"project.service-accounts.verify",
 		"project.service-accounts.remove",
 		"project.init",
-		"secret.set",
 		"shared-dir.create",
 		"skills.create",
+		"conversation.delete",
+		"conversation.archive",
+		"conversation.unarchive",
 		"conversation.group.delete",
 		"hub.test-identity.delegate",
 		"artifact.share",
 		"message-policy.create",
 	} {
 		require.Contains(t, paths, mustInclude, "table must cover %s", mustInclude)
+	}
+
+	// executeAgent mirrors Execute()'s pre-ExecuteC agent-mode checks so
+	// top-level and nested gated commands (including --help forms) are tested
+	// against the real tree while keeping root non-Runnable.
+	executeAgent := func(root *cobra.Command, args []string) error {
+		if err := agentModeGatedInvocationError(root, args); err != nil {
+			return err
+		}
+		if err := unknownSubcommandHelpError(root, args); err != nil {
+			return err
+		}
+		root.SetArgs(args)
+		return root.Execute()
 	}
 
 	for _, tc := range cases {
@@ -883,24 +900,69 @@ func TestAgentModeGatedSubcommandsFail(t *testing.T) {
 			root.SetOut(&out)
 			root.SetErr(&out)
 
+			root.InitDefaultHelpCmd()
 			applyModeRestrictions(root, ModeAgent)
+			require.False(t, root.Runnable(), "root must remain non-Runnable in agent mode")
 
-			root.SetArgs(tc.args)
-			err := root.Execute()
+			err := executeAgent(root, tc.args)
 			require.Error(t, err, "gated command %q must fail, not fall through to help", tc.path)
-			assert.Contains(t, err.Error(), `unknown command "`+tc.leaf+`" for "`+tc.wantParent+`"`)
-			assert.NotContains(t, err.Error(), "mode")
+			assert.Contains(t, err.Error(), `command "`+tc.wantCommand+`" is not available in agent mode`)
+			assert.NotContains(t, err.Error(), "unknown command")
 			assert.NotContains(t, out.String(), "Usage:", "gated command %q must not print parent help", tc.path)
 
-			// For nested gated subcommands, "<parent> <gated> --help" must also fail.
-			if tc.parentPath != "" {
-				helpArgs := append(append([]string(nil), tc.args...), "--help")
-				helpErr := unknownSubcommandHelpError(root, helpArgs)
-				require.Error(t, helpErr, "gated command help %q must fail", helpArgs)
-				assert.Contains(t, helpErr.Error(), `unknown command "`+tc.leaf+`" for "`+tc.wantParent+`"`)
-			}
+			// "<cmd> --help" for any gated command must also report not available in agent mode.
+			helpArgs := append(append([]string(nil), tc.args...), "--help")
+			helpErr := executeAgent(root, helpArgs)
+			require.Error(t, helpErr, "gated command help %q must fail", helpArgs)
+			assert.Contains(t, helpErr.Error(), `command "`+tc.wantCommand+`" is not available in agent mode`)
 		})
 	}
+
+	// Removed command aliases must also report not available in agent mode.
+	for _, tc := range []struct {
+		name        string
+		args        []string
+		wantCommand string
+	}{
+		{"broker_alias", []string{"broker"}, "scion runtime-broker"},
+		{"broker_alias_subcmd", []string{"broker", "start"}, "scion runtime-broker"},
+		{"project_sa_ls_alias", []string{"project", "service-accounts", "ls"}, "scion project service-accounts list"},
+		{"project_ls_alias", []string{"project", "ls"}, "scion project list"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := cloneCommandForModeExec(rootCmd)
+			root.SilenceErrors = true
+			root.SilenceUsage = true
+			var out bytes.Buffer
+			root.SetOut(&out)
+			root.SetErr(&out)
+
+			root.InitDefaultHelpCmd()
+			applyModeRestrictions(root, ModeAgent)
+
+			err := executeAgent(root, tc.args)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), `command "`+tc.wantCommand+`" is not available in agent mode`)
+			assert.NotContains(t, err.Error(), "unknown command")
+		})
+	}
+
+	// Truly unknown top-level command still reports "unknown command".
+	t.Run("root_unknown", func(t *testing.T) {
+		root := cloneCommandForModeExec(rootCmd)
+		root.SilenceErrors = true
+		root.SilenceUsage = true
+		var out bytes.Buffer
+		root.SetOut(&out)
+		root.SetErr(&out)
+		root.InitDefaultHelpCmd()
+		applyModeRestrictions(root, ModeAgent)
+
+		err := executeAgent(root, []string{"nosuch"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `unknown command "nosuch" for "scion"`)
+		assert.NotContains(t, err.Error(), "not available in agent mode")
+	})
 
 	// Surviving groups must still print help and exit 0 on bare invocation
 	// or "<group> help", and reject arbitrary unknown subcommands.
@@ -953,6 +1015,7 @@ func TestAgentModeGatedSubcommandsFail(t *testing.T) {
 			err := root.Execute()
 			require.Error(t, err, "unknown subcommand under %q must fail", groupPath)
 			assert.Contains(t, err.Error(), `unknown command "nosuch" for "`+wantParent+`"`)
+			assert.NotContains(t, err.Error(), "not available in agent mode")
 			assert.NotContains(t, out.String(), "Usage:")
 		})
 	}
@@ -960,8 +1023,9 @@ func TestAgentModeGatedSubcommandsFail(t *testing.T) {
 
 // TestAgentModeGatedSubcommandCLI runs the real CLI entrypoint (Execute) in a
 // child process configured for agent mode via settings.yaml, confirming that
-// gated subcommands under non-Runnable parents exit non-zero with an error on
-// stderr instead of printing parent help and exiting 0.
+// gated commands exit non-zero with a "not available in agent mode" error on
+// stderr (and no usage block), while truly unknown commands still say
+// "unknown command".
 func TestAgentModeGatedSubcommandCLI(t *testing.T) {
 	dir, home := t.TempDir(), t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(home, ".scion"), 0755))
@@ -972,34 +1036,92 @@ func TestAgentModeGatedSubcommandCLI(t *testing.T) {
 	))
 
 	for _, tc := range []struct {
-		name    string
-		args    []string
-		wantErr string
+		name         string
+		args         []string
+		wantErr      string
+		forbidStderr string
 	}{
 		{
-			name:    "project_service_accounts_list",
-			args:    []string{"project", "service-accounts", "list"},
-			wantErr: `unknown command "list" for "scion project service-accounts"`,
+			name:         "server",
+			args:         []string{"server"},
+			wantErr:      `command "scion server" is not available in agent mode`,
+			forbidStderr: "Usage:",
 		},
 		{
-			name:    "project_service_accounts_list_help",
-			args:    []string{"project", "service-accounts", "list", "--help"},
-			wantErr: `unknown command "list" for "scion project service-accounts"`,
+			name:         "server_start",
+			args:         []string{"server", "start"},
+			wantErr:      `command "scion server" is not available in agent mode`,
+			forbidStderr: "Usage:",
 		},
 		{
-			name:    "project_list",
-			args:    []string{"project", "list"},
-			wantErr: `unknown command "list" for "scion project"`,
+			name:         "server_help",
+			args:         []string{"server", "--help"},
+			wantErr:      `command "scion server" is not available in agent mode`,
+			forbidStderr: "Usage:",
 		},
 		{
-			name:    "secret_set",
-			args:    []string{"secret", "set"},
-			wantErr: `unknown command "set" for "scion secret"`,
+			name:         "server_start_with_flag",
+			args:         []string{"server", "start", "--port", "8080"},
+			wantErr:      `command "scion server" is not available in agent mode`,
+			forbidStderr: "Usage:",
 		},
 		{
-			name:    "completion",
-			args:    []string{"completion"},
-			wantErr: `unknown command "completion" for "scion"`,
+			name:         "help_server",
+			args:         []string{"help", "server"},
+			wantErr:      `command "scion server" is not available in agent mode`,
+			forbidStderr: "Usage:",
+		},
+		{
+			name:         "help_broker_alias",
+			args:         []string{"help", "broker"},
+			wantErr:      `command "scion runtime-broker" is not available in agent mode`,
+			forbidStderr: "Usage:",
+		},
+		{
+			name:         "help_completion",
+			args:         []string{"help", "completion"},
+			wantErr:      `command "scion completion" is not available in agent mode`,
+			forbidStderr: "Usage:",
+		},
+		{
+			name:         "help_project_service_accounts_list",
+			args:         []string{"help", "project", "service-accounts", "list"},
+			wantErr:      `command "scion project service-accounts list" is not available in agent mode`,
+			forbidStderr: "Usage:",
+		},
+		{
+			name:         "project_service_accounts_list",
+			args:         []string{"project", "service-accounts", "list"},
+			wantErr:      `command "scion project service-accounts list" is not available in agent mode`,
+			forbidStderr: "Usage:",
+		},
+		{
+			name:         "project_service_accounts_list_help",
+			args:         []string{"project", "service-accounts", "list", "--help"},
+			wantErr:      `command "scion project service-accounts list" is not available in agent mode`,
+			forbidStderr: "Usage:",
+		},
+		{
+			name:         "project_list",
+			args:         []string{"project", "list"},
+			wantErr:      `command "scion project list" is not available in agent mode`,
+			forbidStderr: "Usage:",
+		},
+		{
+			name:         "completion",
+			args:         []string{"completion"},
+			wantErr:      `command "scion completion" is not available in agent mode`,
+			forbidStderr: "Usage:",
+		},
+		{
+			name:    "unknown_top_level",
+			args:    []string{"nosuchcmd"},
+			wantErr: `unknown command "nosuchcmd" for "scion"`,
+		},
+		{
+			name:    "unknown_nested",
+			args:    []string{"project", "service-accounts", "nosuch"},
+			wantErr: `unknown command "nosuch" for "scion project service-accounts"`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1007,8 +1129,32 @@ func TestAgentModeGatedSubcommandCLI(t *testing.T) {
 			assert.NotEqual(t, 0, res.code, "%q exited 0; stdout=%q stderr=%q", tc.args, res.stdout, res.stderr)
 			assert.Contains(t, res.stderr, tc.wantErr, "%q", tc.args)
 			assert.NotContains(t, res.stdout, "Usage:", "%q must not print parent help on stdout", tc.args)
+			if tc.forbidStderr != "" {
+				assert.NotContains(t, res.stderr, tc.forbidStderr, "%q must not print %q on stderr", tc.args, tc.forbidStderr)
+			}
 		})
 	}
+
+	// Bare root still prints help and exits 0, listing only allowed commands
+	// and without gaining "scion [flags]" (root remains non-Runnable).
+	rootRes := runSSHCLI(t, dir, home, nil)
+	assert.Equal(t, 0, rootRes.code, "bare root failed: stderr=%q", rootRes.stderr)
+	assert.Contains(t, rootRes.stdout, "Usage:")
+	assert.Contains(t, rootRes.stdout, "scion [command]")
+	assert.NotContains(t, rootRes.stdout, "scion [flags]")
+	assert.NotContains(t, rootRes.stdout, "  server ")
+
+	// "scion help <allowed>" prints the allowed command's help and exits 0.
+	helpAllowedRes := runSSHCLI(t, dir, home, nil, "help", "list")
+	assert.Equal(t, 0, helpAllowedRes.code, "help list failed: stderr=%q", helpAllowedRes.stderr)
+	assert.Contains(t, helpAllowedRes.stdout, "Usage:")
+	assert.Contains(t, helpAllowedRes.stdout, "scion list")
+
+	// "scion help <unknown>" keeps Cobra's "Unknown help topic" diagnostic.
+	helpUnknownRes := runSSHCLI(t, dir, home, nil, "help", "nosuch")
+	assert.Equal(t, 0, helpUnknownRes.code, "help nosuch failed: stderr=%q", helpUnknownRes.stderr)
+	assert.Contains(t, helpUnknownRes.stderr+helpUnknownRes.stdout, "Unknown help topic")
+	assert.NotContains(t, helpUnknownRes.stderr+helpUnknownRes.stdout, "not available in agent mode")
 
 	// Bare parent still prints help and exits 0, listing only allowed subcommands.
 	res := runSSHCLI(t, dir, home, nil, "project", "service-accounts")

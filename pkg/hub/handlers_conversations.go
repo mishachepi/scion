@@ -26,6 +26,8 @@ import (
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/artifacts"
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/util/logging"
@@ -69,6 +71,11 @@ type createConversationRequest struct {
 	// group of its project (ptone/scion#4424). It is validated before the
 	// conversation is minted.
 	ThreadGroupID string `json:"threadGroupId,omitempty"`
+	// Participants optionally lists initial participants to add to the new
+	// group conversation (ptone/scion#11236). Each entry is validated and
+	// resolved before the conversation is minted so a failed call leaves
+	// nothing behind.
+	Participants []addParticipantRequest `json:"participants,omitempty"`
 }
 
 // setDefaultAgentRequest is the request body for setting the default agent.
@@ -106,11 +113,18 @@ func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	archivedFilter, ok := parseArchivedFilter(w, r, s.experimentEnabled(experiments.ConversationLifecycle))
+	if !ok {
+		return
+	}
+
 	principalKind := normalizeFeedPrincipalKind(identity.Type())
 	principalID := identity.ID()
 
-	// Get all conversations for the caller.
-	conversations, err := s.store.GetConversationsForPrincipal(ctx, principalKind, principalID)
+	// Get all conversations for the caller matching the archived filter.
+	conversations, err := s.store.GetConversationsForPrincipalFiltered(ctx, principalKind, principalID, store.ConversationFilter{
+		Archived: archivedFilter,
+	})
 	if err != nil {
 		writeErrorFromErr(w, err, "")
 		return
@@ -120,6 +134,7 @@ func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request)
 	kindFilter := q.Get("kind")
 	surfaceFilter := q.Get("surface")
 	projectFilter := q.Get("project_id")
+	agentIDFilter := q.Get("agent_id")
 	includeProjectGroups := q.Get("include_project_groups")
 	limitStr := q.Get("limit")
 
@@ -142,7 +157,7 @@ func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request)
 	// dropped. Without include_project_groups, behavior is unchanged, to
 	// avoid enumerating every project a caller belongs to.
 	if includeProjectGroups != "" && s.canReadProject(ctx, identity, includeProjectGroups) {
-		groupConvs, groupErr := s.listAllGroupConversations(ctx, includeProjectGroups)
+		groupConvs, groupErr := s.listAllGroupConversations(ctx, includeProjectGroups, archivedFilter)
 		if groupErr != nil {
 			slog.WarnContext(ctx, "handleListConversations: include_project_groups union failed",
 				"projectID", includeProjectGroups, "error", groupErr)
@@ -157,6 +172,24 @@ func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request)
 					seen[c.ID] = true
 				}
 			}
+		}
+	}
+
+	// Optional participant filter: restrict to conversations that the
+	// specified agent also actively participates in. We never look up the
+	// agent row to return 403/404 — unknown, inaccessible, or cross-project
+	// agents simply yield an empty intersection (200 OK) so this parameter
+	// cannot be used as an existence oracle.
+	var agentConvIDs map[string]struct{}
+	if agentIDFilter != "" {
+		agentConvs, agentErr := s.store.GetConversationsForPrincipal(ctx, "agent", agentIDFilter)
+		if agentErr != nil {
+			writeErrorFromErr(w, agentErr, "")
+			return
+		}
+		agentConvIDs = make(map[string]struct{}, len(agentConvs))
+		for _, c := range agentConvs {
+			agentConvIDs[c.ID] = struct{}{}
 		}
 	}
 
@@ -189,6 +222,17 @@ func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request)
 		}
 		if projectFilter != "" {
 			if conv.ProjectID == nil || *conv.ProjectID != projectFilter {
+				continue
+			}
+		}
+		if agentConvIDs != nil {
+			if _, ok := agentConvIDs[conv.ID]; !ok {
+				continue
+			}
+			// For direct conversations, also verify the target agent is named
+			// in the canonical DM key so stale or forged participant rows
+			// cannot produce a false match.
+			if conv.Kind == "direct" && !isCanonicalDMParticipant(conv.ExternalRef, "agent", agentIDFilter) {
 				continue
 			}
 		}
@@ -367,9 +411,10 @@ func dmPeerOf(externalRef, callerKind, callerID string) *conversationPeer {
 // handleConversationRoutes handles requests under /api/v1/conversations/.
 // Routes:
 //   - GET /api/v1/conversations/{id}                       — Get a single conversation
-//   - GET /api/v1/conversations/{id}/messages              — List messages in a conversation
-//   - GET /api/v1/conversations/{id}/messages/{messageID}  — Get a single message
-//   - PUT /api/v1/conversations/{id}/default-agent          — Set the default agent
+//   - GET /api/v1/conversations/{id}/messages                                    — List messages in a conversation
+//   - GET /api/v1/conversations/{id}/messages/{messageID}                        — Get a single message
+//   - GET /api/v1/conversations/{id}/messages/{messageID}/attachments/{attID}    — Download a message attachment
+//   - PUT /api/v1/conversations/{id}/default-agent                               — Set the default agent
 func (s *Server) handleConversationRoutes(w http.ResponseWriter, r *http.Request) {
 	id, action := extractAction(r, "/api/v1/conversations")
 
@@ -383,18 +428,41 @@ func (s *Server) handleConversationRoutes(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	if messageID, ok := strings.CutPrefix(action, "messages/"); ok {
-		if messageID == "" || strings.Contains(messageID, "/") {
+	if rest, ok := strings.CutPrefix(action, "messages/"); ok {
+		if messageID, sub, hasSub := strings.Cut(rest, "/"); hasSub {
+			if attID, ok := strings.CutPrefix(sub, "attachments/"); ok && messageID != "" && attID != "" && !strings.Contains(attID, "/") {
+				s.handleDownloadConversationMessageAttachment(w, r, id, messageID, attID)
+				return
+			}
+			if sub == "reactions" && messageID != "" {
+				s.handleGetConversationMessageReactions(w, r, id, messageID)
+				return
+			}
+			if emojiSeg, ok := strings.CutPrefix(sub, "reactions/"); ok && messageID != "" && emojiSeg != "" && !strings.Contains(emojiSeg, "/") {
+				s.handleConversationMessageReaction(w, r, id, messageID, emojiSeg)
+				return
+			}
 			NotFound(w, "Message")
 			return
 		}
-		s.handleGetConversationMessage(w, r, id, messageID)
+		if rest == "" {
+			NotFound(w, "Message")
+			return
+		}
+		s.handleGetConversationMessage(w, r, id, rest)
 		return
 	}
 
 	switch action {
 	case "":
-		s.handleGetConversation(w, r, id)
+		switch r.Method {
+		case http.MethodGet:
+			s.handleGetConversation(w, r, id)
+		case http.MethodDelete:
+			s.handleDeleteConversation(w, r, id)
+		default:
+			MethodNotAllowed(w, http.MethodGet, http.MethodDelete)
+		}
 	case "messages":
 		s.handleConvListMessages(w, r, id)
 	case "watch":
@@ -405,6 +473,10 @@ func (s *Server) handleConversationRoutes(w http.ResponseWriter, r *http.Request
 		s.handleAddParticipant(w, r, id)
 	case "leave":
 		s.handleLeaveConversation(w, r, id)
+	case "archive":
+		s.handleArchiveConversation(w, r, id)
+	case "unarchive":
+		s.handleUnarchiveConversation(w, r, id)
 	default:
 		NotFound(w, "Conversation action")
 	}
@@ -430,7 +502,7 @@ func (s *Server) handleGetConversation(w http.ResponseWriter, r *http.Request, i
 
 	conv, err := s.store.GetConversation(ctx, id)
 	if err != nil {
-		writeErrorFromErr(w, err, "Conversation")
+		writeStoreErr(w, err, "Conversation")
 		return
 	}
 
@@ -478,9 +550,14 @@ func (s *Server) handleGetConversation(w http.ResponseWriter, r *http.Request, i
 		participants = canonical
 	}
 
+	labeled := []conversationResponse{{Conversation: *conv}}
+	s.labelListedConversations(ctx, labeled, identity.Type(), identity.ID())
+
 	writeJSON(w, http.StatusOK, conversationGetResponse{
 		Conversation: *conv,
 		Participants: s.conversationParticipantViews(ctx, conv, participants),
+		DMPeer:       labeled[0].DMPeer,
+		ThreadName:   labeled[0].ThreadName,
 	})
 }
 
@@ -504,6 +581,12 @@ func (s *Server) handleConvListMessages(w http.ResponseWriter, r *http.Request, 
 	q := r.URL.Query()
 	filter := store.MessageFilter{
 		ConversationID: id,
+		// Exclude mention fan-out copies that share a conversation with their
+		// primary (ptone/scion#8303) and reaction-notice dispatch rows from
+		// conversation history listings, while keeping sole-copy TypeMention
+		// rows (DM fallbacks, deferred mentions, shell-primary posts) visible.
+		ExcludeTypes:        []string{messages.TypeReactionNotice},
+		ExcludeFanoutCopies: true,
 	}
 
 	if before := q.Get("before"); before != "" {
@@ -548,28 +631,71 @@ func (s *Server) handleConvListMessages(w http.ResponseWriter, r *http.Request, 
 		}
 	}
 
-	// Catch-up of deferred messages (ptone/scion#4596, D15).
-	s.noteDeferredAttachments(ctx, result.Items)
+	// Populate readable artifact-backed attachments (ptone/scion#9579),
+	// deferred attachment notices (ptone/scion#4596, D15), and legacy
+	// WebChatStore attachments (ptone/scion#3672) in one pass.
+	s.noteMessageAttachments(ctx, result.Items)
+	s.appendLegacyMessageAttachments(ctx, result.Items)
+	// Populate editedAt from webchat_message_ext for edited messages so callers
+	// (including agents comparing reactedAt with editedAt, design §3.1 D6) see it.
+	s.noteMessageEditedAt(ctx, result.Items)
+	// Populate emoji reaction summaries and reaction-event metadata when
+	// web.chat_reactions is enabled (ptone/scion#1039).
+	s.noteMessageReactions(ctx, GetIdentityFromContext(ctx), result.Items)
 
 	writeJSON(w, http.StatusOK, result)
 }
 
-// handleGetConversationMessage handles GET /api/v1/conversations/{id}/messages/{messageID}.
-func (s *Server) handleGetConversationMessage(w http.ResponseWriter, r *http.Request, conversationID, messageID string) {
-	if r.Method != http.MethodGet {
-		MethodNotAllowed(w, http.MethodGet)
+// noteMessageEditedAt populates EditedAt on canonical read responses from
+// webchat_message_ext so edited messages expose editedAt just as web chat
+// history does (design §3.1 D6).
+func (s *Server) noteMessageEditedAt(ctx context.Context, items []store.Message) {
+	if len(items) == 0 {
 		return
 	}
+	s.mu.RLock()
+	wcs := s.webChatStore
+	s.mu.RUnlock()
+	if wcs == nil {
+		return
+	}
+	msgIDs := make([]string, 0, len(items))
+	for _, item := range items {
+		if item.ID != "" {
+			msgIDs = append(msgIDs, item.ID)
+		}
+	}
+	if len(msgIDs) == 0 {
+		return
+	}
+	exts, err := wcs.GetMessageExts(ctx, msgIDs)
+	if err != nil {
+		slog.WarnContext(ctx, "noteMessageEditedAt: load message extensions failed", "error", err)
+		return
+	}
+	for i := range items {
+		if ext := exts[items[i].ID]; ext != nil && ext.EditedAt != nil {
+			edited := *ext.EditedAt
+			items[i].EditedAt = &edited
+		}
+	}
+}
 
+// authorizeConversationMessageRead authorizes a caller to read messageID in
+// conversationID, enforcing DM canonical key or group project membership,
+// scoped-UAT token boundaries, message ownership (msg.ConversationID ==
+// conversationID), and the cross-project DM read gate. On failure it writes
+// the HTTP error response and returns ok=false.
+func (s *Server) authorizeConversationMessageRead(w http.ResponseWriter, r *http.Request, conversationID, messageID string) (*store.Conversation, *store.Message, bool) {
 	ctx := r.Context()
 	identity := GetIdentityFromContext(ctx)
 	if identity == nil {
 		Forbidden(w)
-		return
+		return nil, nil, false
 	}
 	cls, token, ok := requireInboxCredential(w, r)
 	if !ok {
-		return
+		return nil, nil, false
 	}
 
 	// Authorization: for direct conversations, use canonical DM key (kind+ID).
@@ -577,32 +703,32 @@ func (s *Server) handleGetConversationMessage(w http.ResponseWriter, r *http.Req
 	// §3.2, Q2 = b) — participant rows are a listing index only.
 	conv, err := s.store.GetConversation(ctx, conversationID)
 	if err != nil {
-		writeErrorFromErr(w, err, "Conversation")
-		return
+		writeStoreErr(w, err, "Conversation")
+		return nil, nil, false
 	}
 
 	if conv.Kind == "direct" {
 		if !authorizeDMRead(conv, identity.Type(), identity.ID()) {
 			Forbidden(w)
-			return
+			return nil, nil, false
 		}
 	} else {
 		if !s.authorizeGroupConversationAccess(w, r, conv, ActionRead) {
-			return
+			return nil, nil, false
 		}
 	}
 	if cls == inboxCredentialToken && !s.authorizeTokenConversationRead(w, r, token, conv) {
-		return
+		return nil, nil, false
 	}
 
 	msg, err := s.store.GetMessage(ctx, messageID)
 	if err != nil {
-		writeErrorFromErr(w, err, "Message")
-		return
+		writeStoreErr(w, err, "Message")
+		return nil, nil, false
 	}
 	if msg.ConversationID != conversationID {
 		NotFound(w, "Message")
-		return
+		return nil, nil, false
 	}
 
 	// Hub-off guard: deny agent callers from reading cross-project DMs when
@@ -612,15 +738,68 @@ func (s *Server) handleGetConversationMessage(w http.ResponseWriter, r *http.Req
 	// deleted, instead of depending only on a live agent lookup that 500s.
 	if conv.Kind == "direct" {
 		if !s.enforceCrossProjectReadGate(w, r, conv, msg) {
-			return
+			return nil, nil, false
 		}
 	}
 
+	return conv, msg, true
+}
+
+// handleGetConversationMessage handles GET /api/v1/conversations/{id}/messages/{messageID}.
+func (s *Server) handleGetConversationMessage(w http.ResponseWriter, r *http.Request, conversationID, messageID string) {
+	if r.Method != http.MethodGet {
+		MethodNotAllowed(w, http.MethodGet)
+		return
+	}
+
+	conv, msg, ok := s.authorizeConversationMessageRead(w, r, conversationID, messageID)
+	if !ok {
+		return
+	}
+	if msg.Type == messages.TypeReactionNotice {
+		NotFound(w, "Message")
+		return
+	}
+
+	ctx := r.Context()
 	if GetAgentIdentityFromContext(ctx) != nil {
 		scopeProvenanceToDMParties(conv, msg)
 	}
 
+	items := []store.Message{*msg}
+	s.noteMessageAttachments(ctx, items)
+	s.appendLegacyMessageAttachments(ctx, items)
+	s.noteMessageEditedAt(ctx, items)
+	s.noteMessageReactions(ctx, GetIdentityFromContext(ctx), items)
+	*msg = items[0]
+
 	writeJSON(w, http.StatusOK, msg)
+}
+
+// handleDownloadConversationMessageAttachment handles
+// GET /api/v1/conversations/{id}/messages/{messageID}/attachments/{attachmentID}.
+// Serves artifact-backed attachments only (D5); every post-authorization
+// refusal or missing attachment returns an identical 404 Attachment response.
+func (s *Server) handleDownloadConversationMessageAttachment(w http.ResponseWriter, r *http.Request, conversationID, messageID, attachmentID string) {
+	if r.Method != http.MethodGet {
+		MethodNotAllowed(w, http.MethodGet)
+		return
+	}
+
+	_, msg, ok := s.authorizeConversationMessageRead(w, r, conversationID, messageID)
+	if !ok {
+		return
+	}
+
+	if !s.attachmentArtifactsReady() {
+		NotFound(w, "Attachment")
+		return
+	}
+
+	r = r.WithContext(withStandingMemo(r.Context()))
+	if s.attachmentService().ServeMessageAttachment(w, r, attachmentID, msg.ID) != artifacts.ServeWritten {
+		NotFound(w, "Attachment")
+	}
 }
 
 // scopeProvenanceToDMParties limits the SenderProjectID/RecipientProjectID
@@ -780,6 +959,14 @@ func (s *Server) handleCreateConversation(w http.ResponseWriter, r *http.Request
 		threadGroup = g
 	}
 
+	// Validate and resolve any requested initial participants before anything
+	// is minted, so an unknown, unauthorized, or disallowed participant leaves
+	// nothing behind (ptone/scion#11236).
+	initialParticipants, ok := s.resolveCreateConversationParticipants(w, r, identity, req.ProjectID, req.Participants)
+	if !ok {
+		return
+	}
+
 	// kind == "group" from here (direct was rejected above). Route creation
 	// through the same atomic topic-creation path every other native group
 	// mint site uses (design doc: chat-thread-bridge §3), instead of a bare
@@ -835,14 +1022,119 @@ func (s *Server) handleCreateConversation(w http.ResponseWriter, r *http.Request
 		}
 	}
 
+	for _, rp := range initialParticipants {
+		participant := &store.ConversationParticipant{
+			ID:             api.NewUUID(),
+			ConversationID: conv.ID,
+			PrincipalKind:  rp.kind,
+			PrincipalID:    rp.id,
+			Role:           "member",
+			JoinedAt:       time.Now().UTC(),
+		}
+		if err := s.store.AddParticipant(ctx, participant); err != nil {
+			if errors.Is(err, store.ErrAlreadyExists) {
+				continue
+			}
+			slog.ErrorContext(ctx, "handleCreateConversation: AddParticipant failed for initial participant after topic commit",
+				"conversationID", conv.ID, "principalKind", rp.kind, "principalID", rp.id, "error", err)
+			continue
+		}
+		participants = append(participants, *participant)
+	}
+
 	if threadGroup != nil {
 		s.fileNewConversation(ctx, threadGroup, conv.ID, identity.ID())
 	}
 
-	writeJSON(w, http.StatusCreated, conversationResponse{
+	writeJSON(w, http.StatusCreated, conversationGetResponse{
 		Conversation: *conv,
-		Participants: participants,
+		Participants: s.conversationParticipantViews(ctx, conv, participants),
 	})
+}
+
+const maxCreateConversationParticipants = 100
+
+type resolvedInitialParticipant struct {
+	kind string
+	id   string
+}
+
+// resolveCreateConversationParticipants validates and resolves the optional
+// initial participants list on POST /api/v1/conversations before the
+// conversation is created. It applies the same agent and user resolution and
+// message-mode join checks as handleAddParticipant, deduplicating entries and
+// omitting the creator (who is auto-added). On failure it writes the HTTP error
+// response and returns (nil, false).
+func (s *Server) resolveCreateConversationParticipants(
+	w http.ResponseWriter, r *http.Request, identity Identity, projectID string, requested []addParticipantRequest,
+) ([]resolvedInitialParticipant, bool) {
+	if len(requested) == 0 {
+		return nil, true
+	}
+	if len(requested) > maxCreateConversationParticipants {
+		BadRequest(w, fmt.Sprintf("at most %d initial participants are allowed", maxCreateConversationParticipants))
+		return nil, false
+	}
+
+	ctx := r.Context()
+	syntheticConv := &store.Conversation{ProjectID: &projectID}
+	resolved := make([]resolvedInitialParticipant, 0, len(requested))
+	seen := make(map[resolvedInitialParticipant]struct{}, len(requested)+1)
+	if identity.Type() != "dev" {
+		seen[resolvedInitialParticipant{kind: identity.Type(), id: identity.ID()}] = struct{}{}
+	}
+
+	for _, p := range requested {
+		rawPrincipal := strings.TrimSpace(p.PrincipalID)
+		principalRef := strings.TrimPrefix(rawPrincipal, "@")
+		if p.PrincipalKind == "" || principalRef == "" {
+			BadRequest(w, "principalKind and principalId are required")
+			return nil, false
+		}
+		if p.PrincipalKind != "user" && p.PrincipalKind != "agent" {
+			BadRequest(w, "principalKind must be 'user' or 'agent'")
+			return nil, false
+		}
+
+		var entry resolvedInitialParticipant
+		entry.kind = p.PrincipalKind
+
+		if p.PrincipalKind == "agent" {
+			agent, resErr, err := s.resolveAddParticipantAgent(ctx, r, identity, syntheticConv, principalRef)
+			if err != nil {
+				writeErrorFromErr(w, err, "")
+				return nil, false
+			}
+			if resErr != nil {
+				writeError(w, resErr.status, resErr.code, resErr.message, nil)
+				return nil, false
+			}
+			if joinOK, joinReason := s.groupAgentJoinAllowed(ctx, identity, agent); !joinOK {
+				writeGroupModeDenied(w, joinReason, agent.MessageMode)
+				return nil, false
+			}
+			entry.id = agent.ID
+		} else {
+			userID, resErr, err := s.resolveAddParticipantProjectUser(ctx, projectID, principalRef)
+			if err != nil {
+				writeErrorFromErr(w, err, "")
+				return nil, false
+			}
+			if resErr != nil {
+				writeError(w, resErr.status, resErr.code, resErr.message, nil)
+				return nil, false
+			}
+			entry.id = userID
+		}
+
+		if _, exists := seen[entry]; exists {
+			continue
+		}
+		seen[entry] = struct{}{}
+		resolved = append(resolved, entry)
+	}
+
+	return resolved, true
 }
 
 // handleSetDefaultAgent handles PUT /api/v1/conversations/{id}/default-agent.
@@ -868,7 +1160,7 @@ func (s *Server) handleSetDefaultAgent(w http.ResponseWriter, r *http.Request, i
 	// return 400 (bad request) instead of 403 (forbidden).
 	conv, err := s.store.GetConversation(ctx, id)
 	if err != nil {
-		writeErrorFromErr(w, err, "Conversation")
+		writeStoreErr(w, err, "Conversation")
 		return
 	}
 
@@ -1425,7 +1717,7 @@ func (s *Server) handleLeaveConversation(w http.ResponseWriter, r *http.Request,
 	if cls == inboxCredentialToken {
 		conv, err := s.store.GetConversation(ctx, id)
 		if err != nil {
-			writeErrorFromErr(w, err, "Conversation")
+			writeStoreErr(w, err, "Conversation")
 			return
 		}
 		if !s.authorizeTokenConversation(w, r, token, permInboxWrite, conv) {
@@ -1639,7 +1931,7 @@ var listAllGroupConversationsPageSize = 200
 // #3: the listing union must include every group in the project, not just
 // the first page — AC-10 says "every group"). maxIterations is a defensive
 // cap against a store bug that never returns an empty NextCursor.
-func (s *Server) listAllGroupConversations(ctx context.Context, projectID string) ([]store.Conversation, error) {
+func (s *Server) listAllGroupConversations(ctx context.Context, projectID string, archived store.ArchivedFilter) ([]store.Conversation, error) {
 	const maxIterations = 1000 // 200k conversations at the default page size; well beyond any real project
 
 	var all []store.Conversation
@@ -1648,6 +1940,7 @@ func (s *Server) listAllGroupConversations(ctx context.Context, projectID string
 		page, err := s.store.ListConversations(ctx, store.ConversationFilter{
 			ProjectID: projectID,
 			Kind:      "group",
+			Archived:  archived,
 		}, store.ListOptions{Limit: listAllGroupConversationsPageSize, Cursor: cursor, SkipTotalCount: true})
 		if err != nil {
 			return all, err
@@ -1831,7 +2124,7 @@ func (s *Server) crossProjectPeerAllowed(ctx context.Context, callerProjectID, p
 				if s.crossProjectMessagingEnabled() {
 					return peerAllowed, ""
 				}
-				return peerDenied403, "cross-project read denied: peer agent not found"
+				return peerDenied403, "peer agent no longer exists"
 			}
 			slog.Error("crossProjectPeerAllowed: database error looking up peer agent", "peer_id", peerID, "error", err)
 			return peerErr500, ""
@@ -1842,7 +2135,7 @@ func (s *Server) crossProjectPeerAllowed(ctx context.Context, callerProjectID, p
 			if s.crossProjectMessagingEnabled() {
 				return peerAllowed, ""
 			}
-			return peerDenied403, "cross-project read denied: peer agent not found"
+			return peerDenied403, "peer agent no longer exists"
 		}
 		peerProjectID = peerAgent.ProjectID
 	}

@@ -117,11 +117,11 @@ check_contains "good: docker gets --metadata-file before the build args" "buildx
 check_contains "good: the caller's args follow unchanged" "-t ${REG}/scion-claude:v1.0.0 -f Dockerfile --pull --push ." "$(cat "${TMP}/log")"
 
 # --- good: compact JSON ----------------------------------------------------
-printf '{"containerimage.digest":"%s","image.name":"%s"}' "${DIG}" "${REG}/scion-hub:v1.0.0" > "${TMP}/m.compact"
+printf '{"containerimage.digest":"%s","image.name":"%s"}' "${DIG}" "${REG}/scion-hub-dev:v1.0.0" > "${TMP}/m.compact"
 STUB_META="${TMP}/m.compact"
-run_rec scion-hub --push .
+run_rec scion-hub-dev --push .
 check_eq "compact JSON: exit 0" 0 "${RC}"
-check_eq "compact JSON: output" "${REG}/scion-hub:v1.0.0 ${DIG}" "$(output)"
+check_eq "compact JSON: output" "${REG}/scion-hub-dev:v1.0.0 ${DIG}" "$(output)"
 
 # --- failures after the build: no output is written --------------------------
 # bad_meta <name> <fixture file> <message>
@@ -149,6 +149,8 @@ bad_meta "uppercase digest" "${TMP}/m.upper" "is not sha256:<64 hex>"
 bad_meta "two digest keys" "${TMP}/m.two" "more than one containerimage.digest"
 printf '{"containerimage.digest": "%s"}\n' "${DIG}" > "${TMP}/m.noname"
 bad_meta "no image.name" "${TMP}/m.noname" "no image.name"
+{ printf '{"containerimage.digest": "%s",\n' "${DIG}"; printf '"image.name": "%s",\n' "${REG}/scion-claude:v1.0.0"; printf '"image.name": "%s"}\n' "${REG}/scion-claude:v1.0.0"; } > "${TMP}/m.twonames"
+bad_meta "two image.name keys" "${TMP}/m.twonames" "more than one image.name"
 meta_pretty "${TMP}/m.other" scion-codex "${DIG}"
 bad_meta "image.name does not name the ref" "${TMP}/m.other" "does not name ${REG}/scion-claude:v1.0.0"
 printf '{"containerimage.digest": "%s", "image.name": "%s"}\n' "${DIG}" "${REG}/scion-claude:v1.0.0x" > "${TMP}/m.prefix"
@@ -223,7 +225,7 @@ check_eq "worst-case ref: exit 0" 0 "${RC}"
 worst="$(wc -c < "${OUTDIR}/output")"
 if [ "${worst}" -le 400 ]; then pass "worst-case ref: step output is ${worst} bytes (<= 400, limit 4096)"; else fail "worst-case ref: step output is ${worst} bytes"; fi
 
-for img in core-base scion-base scion-claude scion-hub; do
+for img in core-base scion-base scion-claude scion-hub-dev; do
   meta_pretty "${TMP}/m.${img}" "${img}" "sha256:$(printf '%s' "${img}" | sha256sum | cut -d' ' -f1)"
   STUB_META="${TMP}/m.${img}"
   run_rec "${img}" --push .
@@ -279,6 +281,56 @@ check_eq "static: cloudbuild.yaml: build-core-base (no push) does not record" "b
 check_contains "static: generated single-harness step records its :\$_TAG digest" \
   "args: ['/workspace/image-build/scripts/buildx-record-digest.sh', '\\\$_REGISTRY/\${step_id}:\\\$_TAG', 'buildx', 'build'," \
   "$(cat "${SCRIPT_DIR}/builders/cloud-build.sh")"
+
+# BUILD_STEP_STATUS_DIR recording and verify-harness-builds.sh
+status_dir="${TMP}/step-status"
+meta_pretty "${TMP}/m.status" scion-claude "${DIG}"
+STUB_META="${TMP}/m.status"; export STUB_META
+BUILD_STEP_STATUS_DIR="${status_dir}" run_rec scion-claude --pull --push .
+check_eq "BUILD_STEP_STATUS_DIR: exits 0" 0 "${RC}"
+check_eq "BUILD_STEP_STATUS_DIR: writes per-image status file" \
+  "${REG}/scion-claude:v1.0.0 ${DIG}" "$(cat "${status_dir}/scion-claude")"
+
+fake_harnesses="${TMP}/fake-harnesses"
+mkdir -p "${fake_harnesses}/claude" "${fake_harnesses}/pi"
+touch "${fake_harnesses}/claude/Dockerfile" "${fake_harnesses}/pi/Dockerfile"
+VERIFY="${SCRIPT_DIR}/verify-harness-builds.sh"
+set +e
+OUT="$(bash "${VERIFY}" "${status_dir}" "${fake_harnesses}" 2>&1)"
+RC=$?
+set -e
+check_eq "verify-harness-builds: fails when a harness is missing" 1 "${RC}"
+check_contains "verify-harness-builds: names the missing harness" "scion-pi" "${OUT}"
+
+printf '%s %s\n' "${REG}/scion-pi:v1.0.0" "${DIG}" > "${status_dir}/scion-pi"
+set +e
+OUT="$(bash "${VERIFY}" "${status_dir}" "${fake_harnesses}" 2>&1)"
+RC=$?
+set -e
+check_eq "verify-harness-builds: succeeds when all harnesses recorded" 0 "${RC}"
+
+# Static check on cloudbuild-common.yaml: scion-hub-dev runs right after
+# build-scion-base (not blocked by harnesses), every harness step sets
+# allowFailure: true and BUILD_STEP_STATUS_DIR, and verify-harness-builds
+# runs without allowFailure.
+common_yaml="${IMAGE_BUILD_DIR}/cloudbuild-common.yaml"
+common_check="$(awk '
+  /^  - name:/ {
+    if (id != "") print id "|" waitfor "|" allow "|" statusdir
+    id=""; waitfor=""; allow="false"; statusdir="false"
+  }
+  /^    id: / { id=$2; gsub(/\047/, "", id) }
+  /^    waitFor: \[/ { waitfor=$0; sub(/^    waitFor: /, "", waitfor) }
+  /^    allowFailure: true/ { allow="true" }
+  /BUILD_STEP_STATUS_DIR=/ { statusdir="true" }
+  END { if (id != "") print id "|" waitfor "|" allow "|" statusdir }
+' "${common_yaml}")"
+check_contains "static: cloudbuild-common.yaml: build-scion-hub-dev waits only on build-scion-base without allowFailure" \
+  "build-scion-hub-dev|['build-scion-base']|false|false" "${common_check}"
+check_contains "static: cloudbuild-common.yaml: build-scion-pi has allowFailure and BUILD_STEP_STATUS_DIR" \
+  "build-scion-pi|['build-scion-opencode']|true|true" "${common_check}"
+check_contains "static: cloudbuild-common.yaml: verify-harness-builds has no allowFailure" \
+  "verify-harness-builds||false|false" "${common_check}"
 
 echo ""
 echo "${PASSES} passed, ${FAILS} failed"

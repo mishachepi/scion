@@ -40,11 +40,13 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"golang.org/x/sync/singleflight"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/adofetch"
 	"github.com/GoogleCloudPlatform/scion/pkg/agent"
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
 	"github.com/GoogleCloudPlatform/scion/pkg/agentkeys"
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/artifacts"
+	"github.com/GoogleCloudPlatform/scion/pkg/bitbucketfetch"
 	"github.com/GoogleCloudPlatform/scion/pkg/conduit"
 	"github.com/GoogleCloudPlatform/scion/pkg/conduit/registry"
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
@@ -55,14 +57,22 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/ent"
 	"github.com/GoogleCloudPlatform/scion/pkg/eventbus"
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
+	"github.com/GoogleCloudPlatform/scion/pkg/githubfetch"
+	"github.com/GoogleCloudPlatform/scion/pkg/gitlabfetch"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/analyticsexport"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/eventfeed"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/githubapp"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/hubfire"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/imagecheck"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/keymaterial"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/portview"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/jiraapp"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/maintenance"
+	hubpricing "github.com/GoogleCloudPlatform/scion/pkg/hub/pricing"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/scimserver"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/trajectoryrepair"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/trigger"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/workspacemigrate"
 	"github.com/GoogleCloudPlatform/scion/pkg/keyring"
 	"github.com/GoogleCloudPlatform/scion/pkg/lifecyclehooks"
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
@@ -71,15 +81,20 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/observability/hubexport"
 	"github.com/GoogleCloudPlatform/scion/pkg/observability/reapermetrics"
 	"github.com/GoogleCloudPlatform/scion/pkg/observability/ssemetrics"
+	"github.com/GoogleCloudPlatform/scion/pkg/observability/txdiag"
 	"github.com/GoogleCloudPlatform/scion/pkg/ruleengine"
+	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/firewallpolicy"
+	"github.com/GoogleCloudPlatform/scion/pkg/scmfetch"
 	"github.com/GoogleCloudPlatform/scion/pkg/secret"
 	"github.com/GoogleCloudPlatform/scion/pkg/storage"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/store/entadapter"
 	systemoneprovider "github.com/GoogleCloudPlatform/scion/pkg/systemone/provider"
 	systemoneruntime "github.com/GoogleCloudPlatform/scion/pkg/systemone/runtime"
+	"github.com/GoogleCloudPlatform/scion/pkg/telemetryemit"
 	"github.com/GoogleCloudPlatform/scion/pkg/transfer"
 	"github.com/GoogleCloudPlatform/scion/pkg/triggerrule"
+	"github.com/GoogleCloudPlatform/scion/pkg/util"
 	"github.com/GoogleCloudPlatform/scion/pkg/util/asyncwrite"
 	"github.com/GoogleCloudPlatform/scion/pkg/util/logging"
 	"github.com/GoogleCloudPlatform/scion/resources"
@@ -223,6 +238,10 @@ type ServerConfig struct {
 	// opened only on a route this node can renew (design §3.5). Only used
 	// behind the hub.conduit experiment.
 	ConduitTargetStreamDeadlines string
+	// ConduitEarlyResolveGuardForTest, when true (tests only), arms the
+	// early-resolve guard from the start of New so any hub.conduit resolution
+	// before SetConduitDeploymentDefault panics.
+	ConduitEarlyResolveGuardForTest bool
 	// PortProxyResponseHeaderTimeout bounds the wait for an agent port's
 	// response headers on the conduit port proxy, the WebSocket handshake
 	// included (server.hub.port_proxy.response_header_timeout; 0 = 60s).
@@ -278,6 +297,12 @@ type ServerConfig struct {
 	// AdminEmails is a list of email addresses that should be auto-promoted to admin role.
 	// Useful for bootstrapping the first admin user.
 	AdminEmails []string
+	// DeferAdminReconciliation skips reconcileSuperAdminBindings inside New so
+	// the caller can run ReconcileStartupAdminBindings after operational
+	// settings (including DB rows and SCION_SEED_* values) have been applied.
+	// Defaults to false so direct hub.New callers and unit tests keep
+	// reconciling immediately.
+	DeferAdminReconciliation bool
 	// UserAccessMode controls how user access is evaluated at login time.
 	// Values: "open" (default), "domain_restricted", "invite_only".
 	UserAccessMode string
@@ -287,6 +312,10 @@ type ServerConfig struct {
 	// AgentRunScope is server.auth.agent_run_scope (ParseAgentRunScope);
 	// the zero value is off.
 	AgentRunScope AgentRunScope
+	// InitFirewall holds the hub's operator-authoritative egress firewall
+	// policy (server.hub.init_firewall), sealed onto every create, start, and
+	// restart dispatch and unioned with the broker's own policy.
+	InitFirewall firewallpolicy.Policy
 	// BrokerAuthConfig holds configuration for Runtime Broker HMAC authentication.
 	BrokerAuthConfig BrokerAuthConfig
 	// HubEndpoint is the operator endpoint URL for this Hub: resolved at
@@ -315,6 +344,11 @@ type ServerConfig struct {
 	// https://github.com that template and harness-config imports may fetch
 	// on a hosted Hub.
 	AllowedImportSources []string
+	// ImportFetchMaxConcurrent caps concurrent remote import fetches hub-wide
+	// (server.hub.import_fetch_max_concurrent). Zero or negative uses
+	// DefaultImportFetchMaxConcurrent; values above MaxImportFetchMaxConcurrent
+	// are clamped to MaxImportFetchMaxConcurrent.
+	ImportFetchMaxConcurrent int
 	// SlowRequestThreshold is the duration after which an HTTP request is
 	// logged as slow. Zero uses logging.DefaultSlowRequestThreshold.
 	SlowRequestThreshold time.Duration
@@ -326,12 +360,24 @@ type ServerConfig struct {
 	// file (zero fields use defaults; out-of-range values are replaced by
 	// defaults with a warning). Hot-reloaded through ApplySnapshot.
 	StartClaim StartClaimSettings
+	// MoveBundle holds Hub-configured bounds and timeouts for cross-broker
+	// bundle moves (server.reincarnate.move_bundle, design §3.7). Zero fields
+	// fall back to the design §3.7 defaults.
+	MoveBundle config.MoveBundleConfig
 	// MissingAgentGrace is how long a running agent must be continuously
 	// absent from its runtime broker's complete heartbeat inventory before
 	// the Hub marks it phase=error with exit reason container_missing (an
 	// existing preempted or evicted exit reason is kept) (default: 3 minutes,
 	// minimum: 1 minute; lower values use the default).
 	MissingAgentGrace time.Duration
+	// MessageReadyHold bounds how long a message held awaiting agent harness
+	// readiness (hold_kind=ready) waits before expiring to failed.
+	// Default: 5 minutes (ptone/scion#10319).
+	MessageReadyHold time.Duration
+	// MessageSuspendedHold bounds how long a message queued for a suspended
+	// agent (hold_kind=suspended) waits before expiring to failed.
+	// Default: 24 hours, max: 48 hours (ptone/scion#8363).
+	MessageSuspendedHold time.Duration
 	// AutoSuspendStalled controls whether stalled agents are automatically
 	// suspended (container stopped, phase set to "suspended"). Default: false.
 	AutoSuspendStalled bool
@@ -343,6 +389,17 @@ type ServerConfig struct {
 	// activity before idle auto-suspend applies (default: 15 minutes,
 	// minimum: 5 minutes; lower values use the default).
 	IdleSuspendAfter time.Duration
+	// BackgroundLivenessCapLocal caps how long a low-CPU post-startup
+	// background process keeps a local-runtime agent (docker, podman,
+	// container) from auto-suspending after its last activity/CPU work.
+	// Nil means store.DefaultBackgroundLivenessCapLocal (2h); 0 disables.
+	BackgroundLivenessCapLocal *time.Duration
+	// BackgroundLivenessCapReserved caps how long a low-CPU post-startup
+	// background process keeps a reserving-runtime agent (kubernetes,
+	// cloudrun, substrate) from auto-suspending after its last activity/CPU
+	// work. Nil means store.DefaultBackgroundLivenessCapReserved (30m);
+	// 0 disables.
+	BackgroundLivenessCapReserved *time.Duration
 	// SoftDeleteRetention is how long soft-deleted agents are retained before purging.
 	// Zero means soft-delete is disabled (hard-delete immediately).
 	SoftDeleteRetention time.Duration
@@ -356,6 +413,12 @@ type ServerConfig struct {
 	// DefaultChatSearchMaxConcurrent. On Postgres the effective cap is
 	// clamped to a quarter of DatabaseMaxOpenConns (EffectiveChatSearchCap).
 	ChatSearchMaxConcurrent int
+	// Uploads holds the web upload limits (server config
+	// hub.uploads): per-file maximums. Zero fields mean the defaults.
+	Uploads config.HubUploadsConfig
+	// ProjectBundles holds Hub-configurable size, count, and timeout limits
+	// for project template bundle export and import. Zero fields use defaults.
+	ProjectBundles config.HubProjectBundlesConfig
 	// DatabaseMaxOpenConns is the hub's main pool size (server config
 	// database.max_open_conns after the driver defaults). It bounds the
 	// Postgres chat search cap. Zero means unknown (read as the default pool).
@@ -395,6 +458,18 @@ type ServerConfig struct {
 	// TelemetryDefault is the default telemetry enabled state for new agents.
 	// Exposed via GET /api/v1/settings/public so the web UI can pre-populate the checkbox.
 	TelemetryDefault *bool
+	// TelemetryEnforced makes telemetry mandatory for every agent this hub
+	// dispatches when experiment agent_policy.telemetry_enforcement is on.
+	// Read through Server.telemetryEnforced().
+	TelemetryEnforced bool
+	// TrajectoryAllowProjectOptOut controls whether projects may lower
+	// telemetry.trajectory.capture below "full" when experiment
+	// tokenomics.trajectory_capture is on. Nil (unset) defaults to true.
+	// Read through Server.trajectoryAllowProjectOptOut().
+	TrajectoryAllowProjectOptOut *bool
+	// AnalyticsExport holds DB-backed operational settings for the Hub
+	// analytics exporter (telemetry.analytics_export.*). Nil uses compiled defaults.
+	AnalyticsExport *opsettings.TelemetryAnalyticsExportSettings
 	// AutoExposePortsDefault is the default auto-expose-ports enabled state for new agents.
 	// Exposed via GET /api/v1/settings/public so the web UI can pre-populate the checkbox.
 	AutoExposePortsDefault *bool
@@ -444,6 +519,10 @@ type ServerConfig struct {
 	MaxSubscriptionsPerUser int
 	// GitHubAppConfig holds the GitHub App configuration for agent git authentication.
 	GitHubAppConfig GitHubAppServerConfig
+	// JiraConfig holds the Jira Cloud site configuration.
+	JiraConfig JiraServerConfig
+	// SCIMConfig holds the SCIM 2.0 provisioning configuration.
+	SCIMConfig SCIMServerConfig
 	// HubID is the unique hub instance ID used for secret namespacing.
 	// If empty, secrets are looked up/stored with an empty scope ID.
 	HubID string
@@ -457,7 +536,8 @@ type ServerConfig struct {
 	// pinned, persisted_file, hostname, k_service). The lifecycle observer
 	// runs only on a stable ID (lifecycle_events.go).
 	HubIDSource string
-	// HubName is the human-readable hub display name for HA deployments.
+	// HubName names this hub in HA deployments: a lowercase DNS label
+	// (config.HubNamePattern) used in log labels, telemetry and secret labels.
 	HubName string
 	// MonitoringDashboardURL is the optional external monitoring dashboard
 	// link shown on the Health page. It is applied live from the endpoints
@@ -474,6 +554,11 @@ type ServerConfig struct {
 	// hub's registrable domain. Applied live like ContentURL; read it
 	// through contentURLAllowSameSiteLiveValue.
 	ContentURLAllowSameSite bool
+	// PublicIngress is server.hub.public_ingress (ptone/scion#11037):
+	// operator-only startup configuration for the public_ingress role of the
+	// shared host-role guard on :8080. Active only when the hub.public_ingress
+	// experiment is enabled and URL is set.
+	PublicIngress config.PublicIngressConfig
 	// DisableLegacyStorageFallback disables the legacy un-namespaced storage
 	// path fallback. When true, only hub-scoped paths are checked.
 	DisableLegacyStorageFallback bool
@@ -679,6 +764,17 @@ type ServerConfig struct {
 	// (falling back to config.SystemOneDefaultMaxEvalTime = 3s).
 	SystemOneMaxEvalTime time.Duration
 
+	// SystemOneMaxInFlightPerProject optionally overrides
+	// server.hub.system_one.max_in_flight_per_project (per Hub replica; nil
+	// falls back to StartupServerSettings and then
+	// config.SystemOneDefaultMaxInFlightPerProject = 4; 0 = unlimited).
+	SystemOneMaxInFlightPerProject *int
+
+	// SystemOneAdmissionWait optionally overrides
+	// server.hub.system_one.admission_wait when positive (falling back to
+	// StartupServerSettings and then config.SystemOneDefaultAdmissionWait = 100ms).
+	SystemOneAdmissionWait time.Duration
+
 	// ScheduleMinInterval (server.hub.schedules.min_interval) is the
 	// shortest interval a recurring schedule may fire at. Zero means no
 	// minimum; the server command resolves the setting's default (5m).
@@ -773,6 +869,35 @@ type GitHubAppServerConfig struct {
 	InstallationURL       string
 	AppSlug               string
 	CommandMentionAliases []string
+	ExtraReposPolicy      string
+}
+
+// JiraServerConfig holds the Jira Cloud site configuration for the Hub server.
+// Secret material (webhook secret, service account credentials) is stored in
+// the secret backend, never in this struct.
+type JiraServerConfig struct {
+	SiteURL         string
+	CloudID         string
+	WebhooksEnabled bool
+	MCPEnabled      bool
+	MCPURL          string
+	APIBaseURL      string
+	AuthURL         string
+	// AllowNonAtlassianEndpoints is an operator-only server override permitting
+	// auth_url, api_base_url, and mcp_url to target non-Atlassian hosts (A2 sec
+	// M1). Never settable over HTTP or DB opsettings; preserved across reloads.
+	AllowNonAtlassianEndpoints bool
+}
+
+// SCIMServerConfig holds the non-secret SCIM 2.0 provisioning configuration for
+// the Hub server. Bearer tokens are stored separately as SHA-256 hashes in the
+// scim_tokens table.
+type SCIMServerConfig struct {
+	Enabled            bool
+	MaxTokens          int
+	TokenMaxExpiryDays int
+	RateLimitPerMinute int
+	DeleteMode         string
 }
 
 // DefaultServerConfig returns the default server configuration.
@@ -792,13 +917,14 @@ func DefaultServerConfig() ServerConfig {
 			"X-Scion-Broker-ID", "X-Scion-Timestamp", "X-Scion-Nonce",
 			"X-Scion-Signature", "X-Scion-Signed-Headers",
 		},
-		CORSMaxAge:             3600,
-		StalledThreshold:       5 * time.Minute,
-		IdleSuspendAfter:       DefaultIdleSuspendAfter,
-		BrokerAuthConfig:       DefaultBrokerAuthConfig(),
-		LaunchTimeout:          5 * time.Minute,
-		LaunchKeepaliveSeconds: 15,
-		MissingAgentGrace:      DefaultMissingAgentGrace,
+		CORSMaxAge:               3600,
+		StalledThreshold:         5 * time.Minute,
+		IdleSuspendAfter:         DefaultIdleSuspendAfter,
+		BrokerAuthConfig:         DefaultBrokerAuthConfig(),
+		LaunchTimeout:            5 * time.Minute,
+		LaunchKeepaliveSeconds:   15,
+		MissingAgentGrace:        DefaultMissingAgentGrace,
+		ImportFetchMaxConcurrent: DefaultImportFetchMaxConcurrent,
 	}
 }
 
@@ -825,6 +951,28 @@ func (s *Server) idleSuspendSettings() (bool, time.Duration) {
 		after = DefaultIdleSuspendAfter
 	}
 	return enabled, after
+}
+
+// backgroundLivenessCaps returns the current runtime-tiered caps for Tier 3
+// ("background") live work under s.mu.RLock(). Nil fields fall back to
+// compiled defaults (2h local, 30m reserved); 0 disables that tier.
+func (s *Server) backgroundLivenessCaps() store.BackgroundLivenessCaps {
+	s.mu.RLock()
+	localPtr := s.config.BackgroundLivenessCapLocal
+	reservedPtr := s.config.BackgroundLivenessCapReserved
+	s.mu.RUnlock()
+
+	caps := store.BackgroundLivenessCaps{
+		Local:    store.DefaultBackgroundLivenessCapLocal,
+		Reserved: store.DefaultBackgroundLivenessCapReserved,
+	}
+	if localPtr != nil {
+		caps.Local = max(*localPtr, 0)
+	}
+	if reservedPtr != nil {
+		caps.Reserved = max(*reservedPtr, 0)
+	}
+	return caps
 }
 
 // stalledThreshold returns the current StalledThreshold duration under s.mu.RLock().
@@ -864,7 +1012,11 @@ func (s *Server) idleSuspendDeliveryGateActive() bool {
 }
 
 func (s *Server) deliveryMarker() agentDeliveryMarker {
-	return gatedDeliveryMarker{store: s.store, gate: s.idleSuspendDeliveryGateActive}
+	return gatedDeliveryMarker{
+		store:          s.store,
+		gate:           s.idleSuspendDeliveryGateActive,
+		autoSuspending: s.autoSuspending.activeReason,
+	}
 }
 
 // brokerQuotasEnforced reports whether the per-broker agent quota cap
@@ -1014,11 +1166,13 @@ type WorkspaceDispatchSpec struct {
 // across the stop) recreates it from the same git source and template.
 //
 // ProjectPath, ProjectSlug, HarnessConfig, HarnessConfigID,
-// HarnessConfigHash, SharedDirs and ResolvedSecrets are set on a restart
-// only: the start request already carries them as its own StartAgent
+// HarnessConfigHash, SharedDirs, ResolvedSecrets and InlineConfig are set on
+// a restart only: the start request already carries them as its own StartAgent
 // parameters. With them the broker's restart handler no longer depends on
-// finding a live container to learn the agent's project, and a restart gets
-// the same freshly resolved secrets a start gets (ptone/scion#2157).
+// finding a live container to learn the agent's project, gets the same freshly
+// resolved secrets a start gets (ptone/scion#2157), and applies applied
+// inline config edits including cleared_fields and changed_fields
+// (ptone/scion#6780).
 //
 // Zero value is valid and simply carries nothing extra, matching pre-#1960
 // behavior for callers (e.g. local/file-mode dispatch) that have none of this.
@@ -1031,6 +1185,11 @@ type StartExtras struct {
 	// RunID is the run identity the hub minted for this start or restart;
 	// the broker labels the new runtime entry with it (ptone/scion#2550).
 	RunID string
+	// PreviousRunID is the run identity the hub expects a restart's stop leg
+	// to replace (wire key previousRunId, ptone/scion#3673). Set on restart
+	// only; empty keeps name-scoped stop behaviour for compatibility with
+	// older hubs or agents without a recorded run ID.
+	PreviousRunID string
 	// HubAgentDefaults carries the hub defaults a start applies at the
 	// broker's lowest tier (see startHubAgentDefaults). Nil = none.
 	HubAgentDefaults *RemoteHubAgentDefaults
@@ -1081,11 +1240,22 @@ type StartExtras struct {
 	HarnessConfig     string
 	HarnessConfigID   string
 	HarnessConfigHash string
-	SharedDirs        []api.SharedDir
+	// SharedDirs are set on a restart only (see the type comment).
+	SharedDirs []api.SharedDir
+	// AppSnapshot carries the bound Scion Application snapshot to mount
+	// read-only on start/restart, re-resolved from the project binding
+	// (ptone/scion#11027). Nil when the project has no bound app or the
+	// project.applications experiment is off.
+	AppSnapshot *api.AppSnapshotMount
 	// ResolvedSecrets are the type-aware secrets buildStartEnv resolved for
 	// this restart, the same set DispatchAgentStart sends as its
 	// resolvedSecrets parameter. Values are never logged.
 	ResolvedSecrets []ResolvedSecret
+	// InlineConfig carries the agent's applied inline config (with
+	// cleared_fields and changed_fields, and stored Telemetry stripped) on a
+	// restart; StartAgent carries it as its own parameter (ptone/scion#6780).
+	// Nil sends nothing.
+	InlineConfig *api.ScionConfig
 	// AsyncLaunch, LaunchID, LaunchTimeoutSeconds and LaunchKeepaliveSeconds
 	// are a start's asynchronous launch fields (ptone/scion#4669), sent
 	// under the same wire keys as a create's (RemoteCreateAgentRequest).
@@ -1123,6 +1293,26 @@ type StartExtras struct {
 	// before this start, resume, or restart (wire key priorStatus;
 	// ptone/scion#8900). Nil sends nothing.
 	PriorStatus *api.PriorStatus
+	// WakeForMessage is true when this start was triggered by an incoming
+	// message waking a suspended agent (wire key wakeForMessage). False sends
+	// nothing.
+	WakeForMessage bool
+	// WakeReadyHoldSeconds is the Hub's effective message_ready_hold TTL in
+	// seconds when WakeForMessage is true (wire key wakeReadyHoldSeconds;
+	// ptone/scion#10921). Zero sends nothing.
+	WakeReadyHoldSeconds int
+	// InitFirewall carries the hub's operator-authoritative egress firewall
+	// policy (wire key initFirewall). Set unconditionally by the send
+	// wrappers (sendStart, sendRestart) from the hub's server.hub.init_firewall
+	// config; any value set earlier is overwritten. Nil sends nothing.
+	InitFirewall *RemoteInitFirewall
+	// GitHubTokenInstallationOnly mirrors
+	// RemoteCreateAgentRequest.GitHubTokenInstallationOnly on start and restart
+	// (wire key githubTokenInstallationOnly). False sends nothing.
+	GitHubTokenInstallationOnly bool
+	// GitSSH carries the project's verified SSH key and pinned known_hosts for
+	// an SSH project remote (wire key git_ssh; design §3.9.3). Nil sends nothing.
+	GitSSH *api.ProvisionGitSSH
 }
 
 // applyStartExtras writes extras onto payload as flat top-level wire keys.
@@ -1158,8 +1348,17 @@ func applyStartExtras(payload map[string]interface{}, extras StartExtras) {
 	if extras.RunID != "" {
 		payload["runId"] = extras.RunID
 	}
+	if extras.PreviousRunID != "" {
+		payload["previousRunId"] = extras.PreviousRunID
+	}
 	if extras.NoAuth {
 		payload["noAuth"] = true
+	}
+	if extras.GitHubTokenInstallationOnly {
+		payload["githubTokenInstallationOnly"] = true
+	}
+	if extras.GitSSH != nil {
+		payload["git_ssh"] = extras.GitSSH
 	}
 	if extras.HubAgentDefaults != nil {
 		payload["hubAgentDefaults"] = extras.HubAgentDefaults
@@ -1212,8 +1411,14 @@ func applyStartExtras(payload map[string]interface{}, extras StartExtras) {
 	if len(extras.SharedDirs) > 0 {
 		payload["sharedDirs"] = extras.SharedDirs
 	}
+	if extras.AppSnapshot != nil {
+		payload["appSnapshot"] = extras.AppSnapshot
+	}
 	if len(extras.ResolvedSecrets) > 0 {
 		payload["resolvedSecrets"] = extras.ResolvedSecrets
+	}
+	if extras.InlineConfig != nil {
+		payload["inlineConfig"] = extras.InlineConfig
 	}
 	if len(extras.PreviousProjectIDs) > 0 {
 		payload["previousProjectIds"] = extras.PreviousProjectIDs
@@ -1235,6 +1440,15 @@ func applyStartExtras(payload map[string]interface{}, extras StartExtras) {
 	}
 	if extras.PriorStatus != nil {
 		payload["priorStatus"] = extras.PriorStatus
+	}
+	if extras.WakeForMessage {
+		payload["wakeForMessage"] = true
+		if extras.WakeReadyHoldSeconds > 0 {
+			payload["wakeReadyHoldSeconds"] = extras.WakeReadyHoldSeconds
+		}
+	}
+	if extras.InitFirewall != nil {
+		payload["initFirewall"] = extras.InitFirewall
 	}
 }
 
@@ -1357,6 +1571,15 @@ type DeleteAgentOptions struct {
 	// (api.MoveReincarnationIDQueryParam): the broker removes nothing
 	// unless every agent directory that exists carries that move's marker.
 	MoveReincarnationID string
+	// Force marks a forced agent delete (api.ForceDeleteQueryParam,
+	// ptone/scion#5597): permits the broker to force-remove a locked git
+	// worktree entry for the last sharer after containment and refcount
+	// checks pass.
+	Force bool
+	// CaptureHold requests a Tokenomics P6.2 deletion custody hold
+	// (api.CaptureHoldQueryParam, ptone/scion#9254): the broker keeps files
+	// and answers 409 capture_pending if pre_delete harvest fails transiently.
+	CaptureHold bool
 }
 
 // deleteAgentQuery renders opts (and the context's linked-project path) as
@@ -1386,6 +1609,12 @@ func deleteAgentQuery(ctx context.Context, projectID string, opts DeleteAgentOpt
 	}
 	if opts.MoveReincarnationID != "" {
 		query += "&" + api.MoveReincarnationIDQueryParam + "=" + url.QueryEscape(opts.MoveReincarnationID)
+	}
+	if opts.Force {
+		query += "&" + api.ForceDeleteQueryParam + "=true"
+	}
+	if opts.CaptureHold {
+		query += "&" + api.CaptureHoldQueryParam + "=true"
 	}
 	// The recorded runtime (GoogleCloudPlatform/scion#2423) rides on ctx, as
 	// for every other existing-agent operation, so both transports send it
@@ -1738,6 +1967,13 @@ func (s *Server) logStopRunMismatch(agent *store.Agent, action string, err error
 		"agent_id", agent.ID, "agent", agent.Slug, "hub_run_id", agent.RunID, "broker_run_id", current)
 }
 
+// RemoteInitFirewall carries the hub's operator-authoritative egress firewall
+// policy to a Runtime Broker on create, start, and restart dispatches.
+type RemoteInitFirewall struct {
+	AllowDomains []string `json:"allowDomains,omitempty"`
+	AllowSSH     bool     `json:"allowSsh,omitempty"`
+}
+
 // RemoteCreateAgentRequest is the request body for creating an agent on a remote runtime broker.
 type RemoteCreateAgentRequest struct {
 	RequestID   string             `json:"requestId,omitempty"`
@@ -1769,14 +2005,14 @@ type RemoteCreateAgentRequest struct {
 	// request (hub-side only, never sent). The dispatch signs it for the
 	// request's run and records its credential before setting AgentToken.
 	tokenGrant *AgentTokenGrant
-	// projectGitRemote is the project's recorded git remote, githubAppToken
-	// the App installation token minted for the agent's own project in this
-	// dispatch, and noAuthProjectToken the project-scope GITHUB_TOKEN the
+	// projectGitRemote is the project's recorded git remote, projectBoundTokens
+	// are the own-project tokens minted by registered CredentialInjectors in
+	// this dispatch, and noAuthProjectToken the project-scope GITHUB_TOKEN the
 	// no-auth path put into ResolvedEnv ("" when none); hub-side only, never
 	// sent. restrictCreateRequestTokenRemote decides the token remote from
 	// them.
 	projectGitRemote   string
-	githubAppToken     string
+	projectBoundTokens []string
 	noAuthProjectToken string
 	// CreatorName is the human-readable identity of who created this agent.
 	// Injected as the SCION_CREATOR environment variable in the agent container.
@@ -1807,6 +2043,10 @@ type RemoteCreateAgentRequest struct {
 	// runtimebroker.CreateAgentRequest.MoveReincarnationID: a forced move's
 	// reincarnation ID, sent with the fresh-agent-dir expectation.
 	MoveReincarnationID string `json:"moveReincarnationId,omitempty"`
+	// WorkspaceSource mirrors
+	// runtimebroker.CreateAgentRequest.WorkspaceSource: "move-bundle" on a
+	// bundle move's target provision leaves the workspace directory empty.
+	WorkspaceSource string `json:"workspaceSource,omitempty"`
 	// ResetHome and ResetHomeID mirror runtimebroker.CreateAgentRequest's
 	// home reset fields: set only on a reprovision that resets the agent's
 	// home (ptone/scion#7757).
@@ -1852,6 +2092,12 @@ type RemoteCreateAgentRequest struct {
 	// Passed to the broker so it can include them in env-gather requirements.
 	RequiredSecrets []api.RequiredSecret `json:"requiredSecrets,omitempty"`
 
+	// InitFirewall carries the hub's operator-authoritative egress firewall
+	// policy. Set unconditionally by the send wrappers (sendCreate,
+	// sendCreateWithGather) from the hub's server.hub.init_firewall config;
+	// any value set earlier is overwritten. Nil sends nothing.
+	InitFirewall *RemoteInitFirewall `json:"initFirewall,omitempty"`
+
 	// PreResolvedSkills carries the Hub-registry skill references the Hub
 	// resolved at dispatch, authorized as the agent's creator (#1784). The
 	// broker installs these without calling the Hub's resolve endpoint (which
@@ -1872,6 +2118,10 @@ type RemoteCreateAgentRequest struct {
 	// Resolved by the Hub from the project record and passed to the broker
 	// so it can provision host-side directories and inject volume mounts.
 	SharedDirs []api.SharedDir `json:"sharedDirs,omitempty"`
+
+	// AppSnapshot carries the bound Scion Application snapshot to mount
+	// read-only into the agent container (ptone/scion#11027).
+	AppSnapshot *api.AppSnapshotMount `json:"appSnapshot,omitempty"`
 
 	// WorkspaceMode is the resolved workspace sharing mode for the project
 	// (e.g. "shared", "per-agent", "worktree-per-agent"). Threaded from the
@@ -1902,6 +2152,14 @@ type RemoteCreateAgentRequest struct {
 	// api.ValidateHomeFiles; never set on start, resume, restart, or
 	// reprovision.
 	HomeFiles []api.HomeFile `json:"homeFiles,omitempty"`
+	// GitHubTokenInstallationOnly instructs the broker to refuse host-env
+	// passthrough and non-Hub config/bundle injection for blocked GitHub token
+	// env keys (Stage 2 §5.1a, ptone/scion#8058).
+	GitHubTokenInstallationOnly bool `json:"githubTokenInstallationOnly,omitempty"`
+	// GitSSH carries the project's verified SSH private key and pinned
+	// known_hosts lines when dispatching an SSH-remote project with
+	// git.project_ssh_key enabled (design §3.9.3). Omitted when nil.
+	GitSSH *api.ProvisionGitSSH `json:"git_ssh,omitempty"`
 }
 
 // ResolvedSecret represents a secret resolved by the Hub for projection into an agent container.
@@ -2025,6 +2283,11 @@ type RemoteHubAgentDefaults struct {
 	// service account while hub.k8s_workload_identity_setup is enabled
 	// (api.HubAgentDefaults.CreateKSA; ptone/scion#7966).
 	CreateKSA bool `json:"createKSA,omitempty"`
+	// LimitCeilings carries the Hub's operational agent_limits ceilings
+	// (api.HubAgentDefaults.LimitCeilings; ptone/scion#9371). Omitted when
+	// the agent_policy.limit_ceilings experiment is off or no ceilings are
+	// configured.
+	LimitCeilings *api.LimitCeilings `json:"limitCeilings,omitempty"`
 }
 
 // RemoteGCPIdentityConfig holds GCP identity configuration sent from Hub to Broker.
@@ -2095,7 +2358,7 @@ type RemoteAgentResponse struct {
 type SecretKeyInfo struct {
 	Description string `json:"description,omitempty"`
 	Source      string `json:"source"`         // "harness", "template", "settings"
-	Type        string `json:"type,omitempty"` // "environment" (default), "variable", "file"
+	Type        string `json:"type,omitempty"` // "environment" (default), "file", "on_demand"
 }
 
 type RemoteEnvRequirementsResponse struct {
@@ -2126,6 +2389,7 @@ type RemoteAgentInfo struct {
 	Activity        string            `json:"activity,omitempty"`  // Runtime activity
 	Status          string            `json:"status"`              // Legacy: kept for backward compat with older brokers
 	ContainerStatus string            `json:"containerStatus,omitempty"`
+	RuntimeState    string            `json:"runtimeState,omitempty"`
 	// Warnings mirrors runtimebroker.AgentResponse.Warnings: the broker's
 	// hub-only env drop warnings (for example a broker-local TZ that was
 	// ignored). Older brokers omit it.
@@ -2146,11 +2410,17 @@ type RemoteAgentInfo struct {
 	// The broker's effective configuration (runtimebroker.AgentResponse,
 	// WP1 slice 3): untrusted broker strings, validated by
 	// brokerEffectiveConfigOf before the hub records them.
-	TemplateHash          string `json:"templateHash,omitempty"`
-	Harness               string `json:"harness,omitempty"`
-	Model                 string `json:"model,omitempty"`
-	HarnessConfigRevision string `json:"harnessConfigRevision,omitempty"`
-	BrokerBuild           string `json:"brokerBuild,omitempty"`
+	TemplateHash          string                       `json:"templateHash,omitempty"`
+	Harness               string                       `json:"harness,omitempty"`
+	Model                 string                       `json:"model,omitempty"`
+	HarnessConfigRevision string                       `json:"harnessConfigRevision,omitempty"`
+	BrokerBuild           string                       `json:"brokerBuild,omitempty"`
+	MaxTurns              int                          `json:"maxTurns,omitempty"`
+	MaxModelCalls         int                          `json:"maxModelCalls,omitempty"`
+	MaxDuration           string                       `json:"maxDuration,omitempty"`
+	RunDeadline           string                       `json:"runDeadline,omitempty"`
+	LimitsClampedBy       []string                     `json:"limitsClampedBy,omitempty"`
+	KubernetesIdentity    *api.AgentKubernetesIdentity `json:"kubernetesIdentity,omitempty"`
 }
 
 // Server is the Hub API HTTP server.
@@ -2187,6 +2457,10 @@ type Server struct {
 	// logs unavailability at most once while shared project storage is not
 	// mounted on this Hub (ptone/scion#7932).
 	nfsOrphanUnavailableLogged atomic.Bool
+	// uploadSweepNilBlobsLogged ensures upload-session-sweep logs at most once
+	// while no blob store is configured for chat_attachment staging cleanup
+	// (ptone/scion#8654).
+	uploadSweepNilBlobsLogged atomic.Bool
 	// projectConfigIdentity records shared-backend projects whose
 	// <ProjectRoot>/.scion/project-id names another project
 	// (project_config_identity health check).
@@ -2241,8 +2515,28 @@ type Server struct {
 	// signing-ring purpose of its own in keyring mode, one fixed key of its
 	// own otherwise; separate from every other key.
 	portViewKeys capabilityKeys
+	// githubScopeKeys HMAC-keys GitHub credential scopes (github_credential.go).
+	githubScopeKeys capabilityKeys
+	// githubScopeEphemeralKey is a lazily generated 32-byte per-process key used
+	// if githubScopeKeys is unconfigured or cannot issue (never falls back to
+	// unkeyed SHA-256). Guarded by mu.
+	githubScopeEphemeralKey []byte
+	// githubScopeKeyWarned ensures a failed githubScopeKeys.issue() warns once.
+	githubScopeKeyWarned atomic.Bool
 	// portViewClock replaces time.Now on the page view route (tests only).
 	portViewClock func() time.Time
+
+	// Track 2 trajectory segment test overrides (zero values use defaults).
+	trajectoryCapturePolicyOverride func(context.Context, *store.Project) string
+	trajectoryMaxSegmentRawBytes    int64
+	trajectoryMaxRunRawBytes        int64
+	trajectoryMaxRunSegments        int64
+	trajectoryPrepareTTL            time.Duration
+	trajectoryUploadURLExpiry       time.Duration
+	trajectoryDownloadURLExpiry     time.Duration
+	trajectoryClock                 func() time.Time
+	trajectoryCommitAfterVerifyHook func(context.Context, *store.TrajectorySegment)
+	trajectoryRepairSweeper         *trajectoryrepair.Sweeper
 
 	// chatSpacesBatch sets the GET /chat/spaces rollup batch sizes; the
 	// zero value uses the defaults (handlers_chat_v2.go).
@@ -2264,6 +2558,22 @@ type Server struct {
 	// inboxSourcesForTest, when set (tests only), replaces the default
 	// inbox summary source list so tests can inject failing or timed-out sources.
 	inboxSourcesForTest []inboxSourceEntry
+	// inboxWaitingLimitForTest, when positive (tests only), overrides the
+	// default waiting-agent window limit (inboxWaitingLimit).
+	inboxWaitingLimitForTest int
+	// inboxChatStarredScanBudgetForTest, when positive (tests only), overrides
+	// the default starred-conversation scan budget (inboxChatStarredScanBudget).
+	inboxChatStarredScanBudgetForTest int
+	// maxProfileDecisionProjectsForTest, when positive (tests only), overrides
+	// maxProfileDecisionProjects so truncation paths can be pinned without
+	// seeding >200 projects.
+	maxProfileDecisionProjectsForTest int
+	// actionInboxMaxProjectsForTest, actionInboxScanCapForTest, and
+	// actionInboxResolvedBatchForTest, when positive (tests only), override
+	// action-inbox pagination and scan caps.
+	actionInboxMaxProjectsForTest   int
+	actionInboxScanCapForTest       int
+	actionInboxResolvedBatchForTest int
 
 	// Conduit stream grant key ring cache (conduit_grants.go); created on
 	// first use behind the hub.conduit experiment.
@@ -2276,6 +2586,15 @@ type Server struct {
 	// (SetConduitRelayStartFailure): the setting key that caused it, or ""
 	// when the cause was not one setting. nil: no failure recorded.
 	conduitStartFailure atomic.Pointer[string]
+	// conduitDeploymentDefault overrides the compiled default of hub.conduit
+	// for this deployment when non-nil (SetConduitDeploymentDefault). Set
+	// once at startup after newCommandBus and before startConduit; stored
+	// overrides and a malformed experiments document still take precedence.
+	conduitDeploymentDefault atomic.Pointer[conduitDeploymentDefault]
+	// conduitGuardEarlyResolve, when enabled by tests
+	// (SetConduitEarlyResolveGuardForTest), panics if hub.conduit is
+	// resolved before SetConduitDeploymentDefault has run.
+	conduitGuardEarlyResolve atomic.Bool
 	// conduitExternal is the hub's conduit runtime in external relay mode
 	// (conduit_external.go): routing to separate relays, no relay of its
 	// own. At most one of conduit and conduitExternal is set.
@@ -2297,6 +2616,11 @@ type Server struct {
 	// scion.hub.broker.conversion_plan_dropped. It counts only; no
 	// snapshot content is kept.
 	conversionPlanDrops atomic.Int64
+
+	// triggerInstallationRoleFallbackCount counts how many times dispatchAgentAction.Authorize
+	// resolved an empty agentRole on an installation-token trigger via the fire-time fallback
+	// (ptone/scion#9837 §4.1).
+	triggerInstallationRoleFallbackCount atomic.Int64
 	// conduitStreamRenewer is the renewal path of relay-held streams
 	// (conduit_renewal.go); nil until StartConduitExternal installs it.
 	conduitStreamRenewer atomic.Pointer[conduitStreamRenewer]
@@ -2334,6 +2658,10 @@ type Server struct {
 	// built on first use from the config and the web chat store's backend.
 	chatSearchGateOnce sync.Once
 	chatSearchGate     *searchGate
+	// importFetchGate bounds concurrent remote import fetches hub-wide
+	// (import_fetch_bound.go), built on first use from ServerConfig.
+	importFetchGateOnce sync.Once
+	importFetchGate     *importFetchGate
 	// conduitBrokerRPCMetrics counts routed broker requests that fell back
 	// because of a hub-side fault (conduit_broker_routed_metrics.go); nil
 	// until SetConduitBrokerRPCMetrics.
@@ -2362,6 +2690,7 @@ type Server struct {
 	controlChannel           *ControlChannelManager  // WebSocket control channel for runtime brokers
 	portTunnels              *PortTunnelManager      // Agent-held port-forward tunnels
 	authzService             *AuthzService           // Authorization service for policy evaluation
+	devLocalAuthority        atomic.Bool             // Whether dev-local authority is admitted (set at New from DevAuthToken != "")
 	events                   EventPublisher          // Event publisher for real-time SSE updates
 	conversationFeed         *eventfeed.Feed         // Stateless long-poll conversation feed engine
 	commandBus               CommandBus              // Inter-node dispatch signal bus (nil-safe; nil = no-op)
@@ -2385,12 +2714,16 @@ type Server struct {
 	delegationAdoptionInitiatorKindHook func(identity Identity, kind CredentialKind) string
 	// reconcile op executors (seams): default to executeDispatch/deliverMessage;
 	// Phase 3/4 supply the real local-tunnel ops; tests override for exactly-once.
-	execDispatch     func(ctx context.Context, d store.BrokerDispatch) (string, error)
-	deliverMsg       func(ctx context.Context, m *store.Message) error
-	maintenance      *MaintenanceState // Runtime maintenance mode state
-	hubID            string            // Unique hub instance ID for secret namespacing
-	instanceID       string            // Unique per-process ID (uuid); affinity key for broker dispatch
-	embeddedBrokerID string            // Broker ID when running in hub+broker combo mode
+	execDispatch      func(ctx context.Context, d store.BrokerDispatch) (string, error)
+	deliverMsg        func(ctx context.Context, m *store.Message) error
+	reconcileMu       sync.Mutex
+	reconcileRunning  map[string]bool          // brokerID -> async drain goroutine active
+	reconcilePending  map[string]bool          // brokerID -> re-drain requested while active
+	brokerMessageSems map[string]chan struct{} // brokerID -> bounded concurrency for op "message"
+	maintenance       *MaintenanceState        // Runtime maintenance mode state
+	hubID             string                   // Unique hub instance ID for secret namespacing
+	instanceID        string                   // Unique per-process ID (uuid); affinity key for broker dispatch
+	embeddedBrokerID  string                   // Broker ID when running in hub+broker combo mode
 	// profileRefs counts built-in profile references for the co-located
 	// broker's settings overlay (ptone/scion#5113; profile_references.go).
 	profileRefs profileReferences
@@ -2424,6 +2757,7 @@ type Server struct {
 	scheduler               *Scheduler         // Unified scheduler for recurring tasks
 	actions                 actionRegistry     // Fire-core action registry (firecore_action.go)
 	cleanupOnce             sync.Once          // Ensures CleanupResources runs only once
+	cleanupStarted          bool               // Guarded by mu; set in CleanupBackgroundResources snapshot to block late setters
 	ctx                     context.Context    // Server-lifetime context; cancelled on Shutdown
 	ctxCancel               context.CancelFunc // Cancels ctx
 
@@ -2440,6 +2774,17 @@ type Server struct {
 	conduitShutdownGrace    time.Duration
 	conduitShutdownGraceSet bool
 
+	// agentPTYMu guards agentPTYClosing, agentPTYSessions, and agentPTYWG so
+	// shutdownConduitRelay can close and wait (bounded by ptyLeafFlushTimeout)
+	// for direct hub PTY leaf bridges (runAgentPTY) to flush their WS 4503
+	// close frames before exit. Added only under agentPTYMu while
+	// !agentPTYClosing; waited on only after agentPTYClosing is set under the
+	// same mutex.
+	agentPTYMu       sync.Mutex
+	agentPTYClosing  bool
+	agentPTYSessions map[*agentPTYUpstream]struct{}
+	agentPTYWG       sync.WaitGroup
+
 	// brokerWork admits and joins broker connection work (connect,
 	// disconnect, reconcile and notification drains), so shutdown stops
 	// it before the store closes (broker_work.go, ptone/scion#4869).
@@ -2454,6 +2799,10 @@ type Server struct {
 	// runningDetachedFires are the recurring detached fires in flight, so
 	// shutdown can record the outcome of one it gave up waiting for.
 	runningDetachedFires detachedFireRuns
+	// manualScheduleRuns tracks schedule IDs with an in-flight manual "Run now"
+	// request on this replica to prevent concurrent double-fires.
+	manualScheduleRunsMu sync.Mutex
+	manualScheduleRuns   map[string]struct{}
 
 	// execRuns tracks scheduled exec runs in flight on this replica
 	// (ptone/scion#7883): the inline fires up to exec-start and the
@@ -2462,6 +2811,12 @@ type Server struct {
 	// running without recording an outcome, so the sweeper records the real
 	// one after a restart.
 	execRuns scheduledExecRunTracker
+	// commandRuns tracks human-approved command runs in flight on this replica
+	// (ptone/scion#9278): bounded slots and shutdown gate.
+	commandRuns commandRunTracker
+	// commandRunLauncher optionally overrides the post-commit approval handoff
+	// in tests; nil uses s.EnqueueCommandRun.
+	commandRunLauncher CommandRunLauncher
 	// scheduledExecLimiterOnce creates scheduledExecAuthoringLimiter, the
 	// per-principal exec authoring rate limiter.
 	scheduledExecLimiterOnce      sync.Once
@@ -2469,7 +2824,8 @@ type Server struct {
 
 	// autoSuspend is the auto-suspend worker the stalled-detection and
 	// idle-suspend sweeps hand eligible agents to (auto_suspend_worker.go).
-	autoSuspend autoSuspendWorker
+	autoSuspend    autoSuspendWorker
+	autoSuspending autoSuspendTracker
 
 	// autoWakeWork admits and joins background auto-wakes, and autoWakes
 	// holds the one in flight per agent (auto_wake.go, ptone/scion#7826).
@@ -2515,6 +2871,9 @@ type Server struct {
 	// rejection is logged at most once per process, so a hub being repeatedly
 	// probed on the GitHub webhook endpoint does not fill its log.
 	githubWebhookNoSecretWarnOnce sync.Once
+	// jiraWebhookNoSecretWarnOnce ensures the Jira "no webhook secret configured"
+	// rejection is logged at most once per process.
+	jiraWebhookNoSecretWarnOnce sync.Once
 
 	// startupGitHubAppPrivateKey records whether GitHubAppConfig.PrivateKey
 	// was populated at server startup (env/config). githubAppPrivateKeyFromSecret
@@ -2542,6 +2901,9 @@ type Server struct {
 	// Teams link service for code-based account linking (nil = disabled)
 	teamsLinkService *TeamsLinkService
 
+	// Slack link service for code-based account linking (nil = disabled)
+	slackLinkService *SlackLinkService
+
 	// Plugin manager for broker integration admin API (nil = no integrations)
 	pluginManager IntegrationManager
 	// healthIntegrationFlights holds the running health summary query of
@@ -2556,6 +2918,9 @@ type Server struct {
 
 	// chatRetention is the chat message retention wiring (chat_retention.go).
 	chatRetention chatRetentionState
+
+	// decisionRetention is the settled-decision retention wiring (decision_retention.go).
+	decisionRetention decisionRetentionState
 
 	// Artifact store for the artifact_* tables (pkg/artifacts) — nil = artifacts unavailable.
 	// artifactStoreState tracks whether startup is still initializing the store
@@ -2576,6 +2941,9 @@ type Server struct {
 	// attachmentRetention paces the attachment retention sweep inside the
 	// artifact maintenance loop (attachments_retention.go).
 	attachmentRetention attachmentRetention
+	// backfillAttachmentsRunning prevents concurrent legacy attachment backfill
+	// runs on the same hub instance (ptone/scion#4600).
+	backfillAttachmentsRunning atomic.Bool
 
 	// Presence manager for in-memory user presence tracking (nil = disabled).
 	// Single-node only; see design §4.5 HA limitation.
@@ -2600,6 +2968,10 @@ type Server struct {
 	// Set once in New and read without the lock; nil-safe.
 	chatSendLimiter *chatSendLimiter
 
+	// Per-user rate and concurrency limiter for GET /api/v1/chat/dms (#10481).
+	// Set once in New and read without the lock; nil-safe.
+	chatDMsLimiter *chatDMsLimiter
+
 	// Per-pair sliding-window limiter for agent @mention fan-out loop/storm
 	// protection. Set once in New and read without the lock; nil-safe.
 	mentionPairLimiter *mentionPairLimiter
@@ -2616,6 +2988,29 @@ type Server struct {
 	// aggregate, and a Hub restart resets both buckets to full.
 	keysPrincipalLimiter *keysRateLimiter
 	keysTargetLimiter    *keysRateLimiter
+
+	// Dedicated per-replica token-bucket rate limiter for live System One
+	// message-policy /test evaluations (30/min, burst 30, keyed by verified
+	// principal type+ID and resolved project ID; consumer-design §5.3).
+	// CEL-only and synthetic-judgment /test requests do not consult it.
+	// Reuses keysRateLimiter (10 min idle TTL; 10,000-bucket LRU-half cap);
+	// in-memory and per Hub replica (N replicas allow N*30/min aggregate).
+	messagePolicyTestLimiter *keysRateLimiter
+	// reactionWriteLimiter bounds per-actor reaction writes (60/min, design §3.2).
+	reactionWriteLimiter *keysRateLimiter
+
+	// Standalone System One evaluation limiters and OTel metrics
+	// (ptone/scion#10138, design §§4.9, 4.10, D4–D5):
+	//   - per caller (principal type + ID + project): 30/min, burst 10
+	//   - per project standalone total: 60/min
+	//   - per project standalone concurrency: 1 per Hub replica
+	systemOneEvalCallerLimiter     *keysRateLimiter
+	systemOneEvalProjectLimiter    *keysRateLimiter
+	systemOneEvalConcurrency       *systemOneEvalConcurrencyLimiter
+	systemOneEvalRefusalLogLimiter *keysRateLimiter
+	systemOneEvalMetrics           atomic.Pointer[OTelSystemOneEvaluateMetrics]
+	systemOneBatchReverts          *systemoneruntime.BatchRevertStore
+	systemOneBatchMetrics          atomic.Pointer[OTelSystemOneBatchMetrics]
 
 	// In-memory idempotency cache for chat message sends (#1055).
 	// Keyed by senderID:idempotencyKey with a 5-minute TTL.
@@ -2684,6 +3079,13 @@ type Server struct {
 	signingKeySourcesMu sync.Mutex
 	signingKeySources   map[string]string
 
+	// signingKeyBootstrapOnce snapshots once per Server instance whether no
+	// hub signing keys existed yet before ensureSigningKey generated any
+	// (genuine first boot). Cached so subsequent signing-key initializations
+	// during the same first boot still see first-boot status.
+	signingKeyBootstrapOnce    sync.Once
+	signingKeyInitialBootstrap bool
+
 	// signingNotReadyLogged is set once /readyz has logged that the
 	// keyring's signing ring cannot issue (signingNotReadyReason).
 	signingNotReadyLogged atomic.Bool
@@ -2704,6 +3106,13 @@ type Server struct {
 	// oidcHandlers serves the OIDC endpoints over a live view of this
 	// server (deps_oidckeys.go); set in New before registerRoutes.
 	oidcHandlers *OIDCHandlers
+
+	// pricingProvider caches the compiled pricing.Resolver built from embedded
+	// snapshots plus Hub DB overrides and aliases; pricingHandlers serves the
+	// /api/v1/admin/pricing/* endpoints (ptone/scion#9266).
+	pricingOnce     sync.Once
+	pricingProvider *hubpricing.Provider
+	pricingHandlers *hubpricing.Handlers
 
 	// GCP token generator for agent identity (nil = GCP identity disabled)
 	gcpTokenGenerator GCPTokenGenerator
@@ -2775,6 +3184,9 @@ type Server struct {
 	// GCP token metrics tracker (nil = disabled)
 	gcpTokenMetrics GCPTokenMetricsRecorder
 
+	// GitHub App extra-read token mint metrics (always initialized by New).
+	githubExtraReadMetrics *GitHubExtraReadMetrics
+
 	// gs:// link fetch endpoint (/api/v1/gcs/object; no per-SA client cache —
 	// a fresh token and client are minted/built per request).
 	// gcsLinkBaseTransport is the one shared, credential-free base transport
@@ -2788,8 +3200,7 @@ type Server struct {
 	// production, meaning "use the constant". gcsLinkEndpointOverride points
 	// gcsObjectSourceFor's *storage.Client at a fake GCS server in tests;
 	// empty in production, meaning "use the real GCS endpoint". The feature
-	// itself is gated on both the web.gcs_links experiment and
-	// gcpTokenGenerator != nil (step 1).
+	// itself is gated on gcpTokenGenerator != nil (step 1).
 	gcsLinkBaseTransport           *http.Transport
 	gcsLinkRateLimiter             *GCPTokenRateLimiter
 	gcsLinkSem                     chan struct{}
@@ -2861,6 +3272,14 @@ type Server struct {
 	// contentURLAgentWarned is the content URL value last logged as
 	// ignored for being on the agent endpoint's host name.
 	contentURLAgentWarned atomic.Value
+	// contentURLPublicIngressWarned is the content URL value last logged as
+	// ignored for being on the public_ingress.url host name.
+	contentURLPublicIngressWarned atomic.Value
+	// hostRoleTableCache holds the compiled hostguard.Table derived from the
+	// current contentURLLive snapshot and public_ingress configuration so
+	// steady-state requests perform an atomic load with no URL parsing or
+	// table allocation.
+	hostRoleTableCache atomic.Pointer[cachedHostRoleTable]
 
 	// missingAgents and lifecycleOps back the heartbeat missing-container
 	// reconcile (broker_heartbeat_reconcile.go). Zero values are ready to use.
@@ -2944,9 +3363,44 @@ type Server struct {
 	// server.hub.perf_trace is on; nil otherwise.
 	perfTraceLog *slog.Logger
 
-	// templateSourceFetcher downloads template sources for reimport. nil
-	// selects the default fetcher (newTemplateSourceFetcher); tests replace it.
-	templateSourceFetcher templateSourceFetcher
+	// templateGitHubClient fetches GitHub template sources for reimport. nil
+	// selects the default client (newTemplateGitHubClient); tests replace it.
+	templateGitHubClient *githubfetch.Client
+	// templateGitLabClient fetches GitLab template sources for import. nil
+	// selects the default client (getImportGitLabClient); tests replace it.
+	templateGitLabClient *gitlabfetch.Client
+	// glCooldown overrides the process-wide GitLab rate-limit cooldown tracker
+	// (tests only). nil uses sharedGitLabCooldown.
+	glCooldown *scmfetch.Cooldown
+	// templateBitbucketClient fetches Bitbucket template sources for import.
+	// nil selects the default client (getImportBitbucketClient); tests replace it.
+	templateBitbucketClient *bitbucketfetch.Client
+	// bbCooldown overrides the process-wide Bitbucket rate-limit cooldown
+	// tracker (tests only). nil uses sharedBitbucketCooldown.
+	bbCooldown *scmfetch.Cooldown
+	// templateADOClient fetches Azure DevOps template sources for import. nil
+	// selects the default client (getImportADOClient); tests replace it.
+	templateADOClient *adofetch.Client
+	// adoCooldown overrides the process-wide Azure DevOps rate-limit cooldown
+	// tracker (tests only). nil uses sharedADOCooldown.
+	adoCooldown *scmfetch.Cooldown
+	// skillGitHubDoer overrides the HTTP transport used by Hub skill resolution
+	// (tests only). nil uses remotefetch (NetworkVetted hosted, NetworkSystem
+	// workstation).
+	skillGitHubDoer githubfetch.Doer
+
+	// sshKeyScanDialFn overrides the TCP dialer used by POST .../git/ssh-known-hosts/scan
+	// (tests only). nil uses remotefetch.DialTCP (NetworkVetted hosted,
+	// NetworkSystem workstation).
+	sshKeyScanDialFn func(ctx context.Context, host string, port int) (net.Conn, error)
+
+	// templateDrift holds the caches and optional test seams for the Hub-side
+	// template drift check at agent creation (template_drift.go).
+	templateDrift templateDriftChecker
+	// templateBatch holds the bounded in-process per-repo ref and root-tree
+	// batch memo with singleflight coalescing for template reimports and drift
+	// checks (template_batch_memo.go).
+	templateBatch templateBatchMemo
 
 	// welcome holds the welcome project flow's previews and test seams
 	// (welcome_project.go).
@@ -2954,6 +3408,58 @@ type Server struct {
 
 	// Cached rate limit info from the most recent GitHub App API call
 	githubAppRateLimit *githubapp.RateLimitInfo
+	// jiraHTTPClient overrides the default SSRF-safe HTTP client used to
+	// resolve Jira site tenant_info (test seam).
+	jiraHTTPClient *http.Client
+	// jiraNowFn overrides time.Now for Jira webhook secret expiry (test seam).
+	jiraNowFn func() time.Time
+	// jiraMinter caches minted Atlassian OAuth tokens and debounces auth_failed
+	// status writes across requests (lazily initialized by JiraMinter).
+	jiraMinter *jiraapp.Minter
+	// jiraClient caches the shared Atlassian HTTP client (and its SSRF-safe
+	// transport) across requests; rebuilt automatically if jiraHTTPClient or
+	// AllowNonAtlassianEndpoints changes.
+	jiraClient                  *jiraapp.Client
+	jiraClientHTTP              *http.Client
+	jiraClientAllowNonAtlassian bool
+	// jiraASALocks serializes in-process PUT/DELETE/verify credential and row
+	// mutations per canonical ASA UUID alongside the cross-replica
+	// LockJiraASAMutation advisory lock. Each entry is a 1-buffered semaphore
+	// channel so waiters honor context cancellation and bounded timeouts.
+	jiraASALocksMu sync.Mutex
+	jiraASALocks   map[string]chan struct{}
+	// jiraHealthLock serializes in-process Jira site-config changes (PUT/DELETE
+	// /api/v1/jira). Cross-replica site-config writes serialize via hub_settings
+	// CAS; the periodic health sweep holds store.LockJiraHealthCheck independently
+	// so long-running sweeps never starve site changes.
+	jiraHealthLock chan struct{}
+	// jiraScheduleMu serializes syncJiraHealthCheckSchedule (acquired before s.mu).
+	jiraScheduleMu sync.Mutex
+	// jiraSweepMu coordinates the in-process sweep running flag and the single
+	// coalesced prompt-sweep worker (dirty flag + bounded lock-retry worker).
+	jiraSweepMu                 sync.Mutex
+	jiraSweepRunning            bool
+	jiraSweepStopped            bool
+	jiraSweepPromptDirty        bool
+	jiraSweepPromptWorkerActive bool
+	jiraSweepPromptWg           sync.WaitGroup
+	jiraSweepPromptRetryInitial time.Duration
+	jiraSweepPromptRetryMax     time.Duration
+	jiraSweepPromptRetryTimeout time.Duration
+	jiraSweepPacer              jiraapp.Pacer
+	jiraOrphanGraceWindow       time.Duration
+	// scimNowFn overrides time.Now for SCIM token timestamps (test seam).
+	scimNowFn func() time.Time
+	// scimHandlers serves the /scim/v2/* provisioning endpoints (pkg/hub/scimserver).
+	scimHandlers *scimserver.SCIMHandlers
+	// scimRateLimiter enforces per-IP auth-failure and per-token RPM budgets
+	// on /scim/v2/* routes.
+	scimRateLimiter *scimRateLimiter
+	// proxyUserCache caches verified proxy-auth email -> UserIdentity lookups
+	// and is invalidated across replicas over s.events on suspend/delete/rename.
+	proxyUserCache   *ProxyUserCache
+	proxyCacheBindMu sync.Mutex
+	proxyCacheUnbind func()
 	// githubAppIdentity caches GET /app metadata, subscribed events, and
 	// permissions for GitHub App trigger readiness and mention detection
 	// (github_app_identity.go).
@@ -2962,6 +3468,22 @@ type Server struct {
 	// githubAccessCache caches GitHub-side repository access checks made
 	// with a project creator's own token (github_app_association_authz.go).
 	githubAccessCache githubRepoAccessCache
+	// githubReadModelInconclusive is a short read-model-only negative cache
+	// for inconclusive creator-access checks so project readers cannot force
+	// repeated creator-token GitHub calls (github_app_association_authz.go).
+	githubReadModelInconclusive githubReadModelInconclusiveCache
+	// githubExtraReposInconclusive is a short negative cache for inconclusive
+	// creator-access checks during extra-read token minting so a GitHub
+	// outage does not stall repeated extra-read mints. Entries expire quickly
+	// and only cause extra repos to be excluded (fail closed).
+	githubExtraReposInconclusive githubReadModelInconclusiveCache
+	// githubExtraReposCreatorCheckTimeout overrides the default overall
+	// deadline for creator-access checks in one extra-read token mint
+	// call (default githubExtraReposCreatorCheckBudget). Used by tests.
+	githubExtraReposCreatorCheckTimeout time.Duration
+	// githubReadModelSF collapses concurrent cold-cache creator-access checks
+	// for the same access-cache key on GET /api/v1/projects/{id}/github.
+	githubReadModelSF singleflight.Group
 	// githubAssociationReportCache bounds the admin association report
 	// (github_app_association_authz.go).
 	githubAssociationReportCache githubAssociationReportCache
@@ -2971,11 +3493,21 @@ type Server struct {
 	// githubRepoAccessCheck performs that check; nil selects
 	// githubapp.CheckUserRepoAccess. Tests replace it at the GitHub boundary.
 	githubRepoAccessCheck func(ctx context.Context, apiBaseURL, userToken, owner, repo string) (githubapp.RepoAccess, error)
+	// githubAssociationExtraCheck is an optional test-only step invoked inside
+	// authorizeGitHubAppAssociation to verify that refusal steps added there
+	// propagate to the project GitHub read model.
+	githubAssociationExtraCheck func(ctx context.Context, project *store.Project, installationID int64) error
 	// githubTokenCache caches hub-internal Stage 3 installation tokens minted
 	// via MintGitHubAppTokenWithPermissions in memory keyed by
 	// (project_id, permission_set) until expires_at - 5m
 	// (github_trigger_client_support.go).
 	githubTokenCache githubInstallationTokenCache
+	// githubOptionsCache caches per-project GitHub label and branch option lists
+	// in memory for 60 s per replica (handlers_project_github_options.go).
+	githubOptionsCache githubOptionsCache
+	// githubOptionsFill collapses concurrent cache misses for the same
+	// (project, kind, ownerRepo) on GET /api/v1/projects/{id}/github/options.
+	githubOptionsFill singleflight.Group
 	// githubCommentLimiter bounds outbound GitHub App comments per project
 	// at 1/s, burst 5 (github_trigger_client_support.go).
 	githubCommentLimiter githubCommentRateLimiter
@@ -3033,6 +3565,9 @@ type Server struct {
 	// admin signal listener connection and for PublishAdminSignal calls
 	// outside a transaction (nil/empty when database is not Postgres).
 	databaseDSN string
+	// pluginDBMaxOpenConns is the Postgres MaxOpenConns cap injected into
+	// hub-managed broker plugins as database_max_open_conns.
+	pluginDBMaxOpenConns int
 	// updateTracker manages pending HA update timeouts and reconnect-based
 	// completion detection.
 	updateTracker *pendingUpdateTracker
@@ -3064,16 +3599,17 @@ type Server struct {
 	ghNow         func() time.Time
 	ghRandFloat64 func() float64
 
-	// ghFailures remembers, per cache key, that GitHub recently reported a
-	// gh:// ref as not found (see rememberGHNotFound and resolveGitHubSkill).
-	// It is in memory only, per hub process, and never written to the store.
+	// ghFailures remembers, per flight key, that GitHub recently returned an
+	// authoritative denial (401/403/404) for a gh:// skill (see rememberGHDenial
+	// and resolveGitHubSkill). It is in memory only, per hub process, and never
+	// written to the store.
 	ghFailures agent.FailureMemo
 
 	// ghCooldown holds gh:// resolution requests back per credential
-	// identity after a GitHub rate-limit response (see agent.GitHubCooldown).
-	// Nil means the process-wide agent.SharedGitHubCooldown, the same
+	// scope after a GitHub rate-limit response (see githubfetch.Cooldown).
+	// Nil means the process-wide githubfetch.SharedCooldown, the same
 	// tracker the broker-side resolver uses; tests set their own.
-	ghCooldown *agent.GitHubCooldown
+	ghCooldown *githubfetch.Cooldown
 
 	// nonceCacheStore is the DB-backed HMAC nonce replay cache (nil when entClient is nil).
 	// When set, it replaces the in-memory NonceCache in BrokerAuthService for
@@ -3108,6 +3644,11 @@ type Server struct {
 	// migration behind the Files tab notice (workspace_migration_notice.go).
 	storageMigrationNotice storageMigrationNoticeCache
 
+	// sharedDirInUseChecks are registered by co-located runtime broker(s) so
+	// project-storage-migrate (dry run and real run) defers legacy shared dirs
+	// still bound by running containers. Protected by s.mu.
+	sharedDirInUseChecks []SharedDirInUseChecker
+
 	// GE Google credential exchange service (nil = exchange disabled).
 	geExchangeService *GEExchangeService
 	// GE exchange endpoint rate limiter (per-client-IP token bucket).
@@ -3126,6 +3667,15 @@ type Server struct {
 	// kept here too so Start can run its cleanup goroutine, the same way
 	// geExchangeRateLimiter's is started below.
 	externalBearerRateLimiter *externalBearerRateLimiter
+	// GitHub App setup callback rate limiter (per-client-IP token bucket,
+	// github_app_setup_ratelimit.go). Kept here so StartBackgroundServices runs
+	// its cleanup goroutine.
+	githubAppSetupRateLimiter *githubAppSetupRateLimiter
+
+	// Project Git SSH known_hosts scan rate limiter & global concurrency cap
+	// (git_ssh_scan_ratelimit.go). Kept here so StartBackgroundServices runs
+	// its cleanup goroutines.
+	sshKeyScanRateLimiter *sshKeyScanRateLimiter
 
 	// cspReports is the browser policy report endpoint (csp_reports.go),
 	// and cspReportLimiter its rate limit, kept here so Start can run its
@@ -3142,6 +3692,7 @@ type Server struct {
 	durableQueue           *durablequeue.StoreQueue
 	webhookIngress         *trigger.Ingress
 	githubWebhookIngress   githubWebhookIngressState
+	jiraWebhookIngress     jiraWebhookIngressState
 	triggerMetricsSnapshot *TriggerSnapshotMetrics
 	triggerMetrics         atomic.Pointer[triggerMetricsHolder]
 
@@ -3172,6 +3723,21 @@ type Server struct {
 	// it on its own Server instance without racing other tests' workers.
 	reincarnationRequesterResolveTimeout time.Duration
 
+	// moveBundlePollInterval, moveBundleTouchInterval, and
+	// moveBundleProgressInterval control the broker job-status poll,
+	// record-liveness touch, and agent progress-message throttle cadences for
+	// bundle moves (design §3.5, §3.7). Zero means use the production
+	// defaults; per-Server so tests can shorten them without shared mutable
+	// state.
+	moveBundlePollInterval     time.Duration
+	moveBundleTouchInterval    time.Duration
+	moveBundleProgressInterval time.Duration
+
+	// onReincarnationWorkerDone, when non-nil, is invoked when a
+	// runReincarnationWorker goroutine exits. Only tests set it, on their own
+	// Server, to synchronize on worker exit without sleep-based assertions.
+	onReincarnationWorkerDone func(reincarnationID string)
+
 	// conduitAuthorizeActionTestHook, when non-nil, decides each action in
 	// authorizeConduitUserStream instead of authorizeConduitAction. Only
 	// tests set it, on their own Server; production code never does.
@@ -3187,6 +3753,11 @@ type Server struct {
 	// answer is written. Only tests set it, on their own Server.
 	legacyPortTunnelReturnedTestHook func()
 
+	// mintCandidatesTestHook, when non-nil under a test binary, adjusts
+	// the candidate scopes returned by mintCandidateScopes inside
+	// AuthorizeAgentToken. Only tests set it, on their own Server.
+	mintCandidatesTestHook func(agent *store.Agent, candidates []AgentTokenScope) []AgentTokenScope
+
 	// hubRestartReservedAt is the UnixNano time Restart Hub reserved the
 	// hub-binary exclusive group (0: none); see reserveHubRestart.
 	hubRestartReservedAt atomic.Int64
@@ -3195,9 +3766,84 @@ type Server struct {
 	// (lifecycle_events.go).
 	lifecycleEvents lifecycleEventsRuntime
 
+	// usageLedger tracks tokenomics.usage_ledger backfill state and
+	// background goroutine lifecycle (usage_ledger.go).
+	usageLedger usageLedgerRuntime
+
+	// usageOTelMetrics re-emits canonical Track 1 usage counters and exposes
+	// scion.usage.meter_stale on the Hub MeterProvider when a metrics sink is
+	// configured (usage_otel.go).
+	usageOTelMetrics *UsageOTelMetrics
+
+	// usageRetention holds the bounded Hub DB retention sweeper for Track 1
+	// usage tables (usage_retention.go).
+	usageRetention *UsageRetentionSweeper
+
+	// analyticsExporter, analyticsUsageStream, analyticsLifecycleStream, and
+	// analyticsExportMetrics hold the Hub-to-object-storage analytics export
+	// framework and streams (analytics_export.go).
+	analyticsExporter        *analyticsexport.Exporter
+	analyticsUsageStream     *analyticsexport.UsageEventsStream
+	analyticsLifecycleStream *analyticsexport.LifecycleEventsStream
+	analyticsExportMetrics   *analyticsexport.Metrics
+	lifecycleExportDepWarned bool
+
+	// usageCloudLoggingSink, usageCloudLoggingForwarder, and
+	// usageCloudLoggingForwarderMetrics hold the default-off Cloud Logging
+	// agent.usage forwarder (cloud_logging_usage_forwarder.go).
+	usageCloudLoggingSink             telemetryemit.Sink
+	usageCloudLoggingForwarder        *analyticsexport.CloudLoggingUsageForwarder
+	usageCloudLoggingForwarderMetrics *analyticsexport.CloudLoggingForwarderMetrics
+	usageCloudLoggingSinkWarned       bool
+	usageCloudLoggingRetentionWarned  bool
+
+	// tokenBudgetEvaluator evaluates raw-token budget consumption after usage
+	// ingest commits (token_budget_evaluator.go).
+	tokenBudgetEvaluator *TokenBudgetEvaluator
+
+	// Workspace migration service (lazily initialized, shutdown-tracked) and
+	// test seams (nil/false/"" in production).
+	workspaceMigrateSvcMu                   sync.Mutex
+	workspaceMigrateSvc                     *workspacemigrate.Service
+	workspaceMigrateStartupCancel           context.CancelFunc
+	workspaceMigrateStartupDone             chan struct{}
+	workspaceMigrateTestMover               workspacemigrate.Mover
+	workspaceMigrateTestProbe               workspacemigrate.GitProbe
+	workspaceMigrateSupportedRuntimes       map[string]bool
+	workspaceMigrateReincarnatePollInterval time.Duration
+	workspaceMigrateSync                    bool
+	workspaceMigrateTestHostOS              string
+
+	// budgetBreachHandler handles P3.2 breach side effects (notifications,
+	// suspend_and_pause sweep, usage.budget analytics) asynchronously outside
+	// the ingest hot path (token_budget_breach.go).
+	budgetBreachHandler  *BudgetBreachHandler
+	budgetSuspendDrainer *durablequeue.Drainer
+	budgetSuspendCancel  context.CancelFunc
+	budgetSuspendDone    chan struct{}
+
+	// pooledGroupResolver caches effective pooled-budget group memberships per
+	// billing user on this replica (token_budget_groups.go).
+	pooledGroupResolver *PooledGroupResolver
+
+	// groupBudgetSeeder manages D6 mid-window seeding for pooled group budgets
+	// via durablequeue (token_budget_group_seeder.go).
+	groupBudgetSeeder      *GroupBudgetSeeder
+	groupBudgetSeedDrainer *durablequeue.Drainer
+	groupBudgetSeedCancel  context.CancelFunc
+	groupBudgetSeedDone    chan struct{}
+
+	// usageIngestNowFn overrides time.Now for stamping received_at during usage
+	// ingest (nil in production -> time.Now).
+	usageIngestNowFn func() time.Time
+
 	// triggers holds the shared trigger.event durablequeue handle and
 	// background drainer state (trigger_dispatch.go).
 	triggers triggerRuntime
+
+	// Test hook invoked right before WithTx inside approveRuleProposalCore
+	// to test approver permission revocation between pre-check and commit.
+	ruleProposalApproveBeforeTxHook func(ctx context.Context)
 
 	// updateCatalog is the hub's release catalog and updateDater the
 	// remembered running-release lookup, each built once on first use
@@ -3233,8 +3879,14 @@ type Server struct {
 	messagePolicyTrim            messagePolicyDecisionTrimRuntime
 	messagePolicyMetrics         atomic.Pointer[OTelMessagePolicyMetrics]
 	messagePolicyShadowDrops     atomic.Int64
+	chatTriggerLimiter           chatTriggerRateLimiter
 	messagePolicyAdmissionErrors atomic.Int64
 	messagePolicyUncovered       atomic.Int64
+	messagePolicySelfExemptions  atomic.Int64
+
+	// Test seams for panic-recovery regression tests (nil uses production defaults).
+	scanSettingsPlacementFn  func(map[string]config.V1RuntimeConfig, map[string]config.V1ProfileConfig) config.SettingsPlacementReport
+	legacyProvisionPromoteFn func(context.Context) legacyPromotionCounts
 }
 
 // groupsLogger returns the groups subsystem logger, falling back to
@@ -3337,6 +3989,13 @@ func New(cfg ServerConfig, s store.Store) (_ *Server, retErr error) {
 		v := *cfg.AuditRetentionDays
 		cfg.AuditRetentionDays = &v
 	}
+	if !cfg.InitFirewall.IsEmpty() {
+		normalizedFW, err := firewallpolicy.Normalize(cfg.InitFirewall.AllowDomains, cfg.InitFirewall.AllowSSH)
+		if err != nil {
+			return nil, fmt.Errorf("invalid server.hub.init_firewall: %w", err)
+		}
+		cfg.InitFirewall = normalizedFW
+	}
 	// Apply defaults for zero-value fields that have meaningful defaults.
 	defaults := DefaultServerConfig()
 	if cfg.StalledThreshold == 0 || cfg.StalledThreshold < 2*time.Minute {
@@ -3363,6 +4022,17 @@ func New(cfg ServerConfig, s store.Store) (_ *Server, retErr error) {
 	}
 	if cfg.LaunchKeepaliveSeconds <= 0 {
 		cfg.LaunchKeepaliveSeconds = defaults.LaunchKeepaliveSeconds
+	}
+	if cfg.ImportFetchMaxConcurrent <= 0 {
+		if cfg.ImportFetchMaxConcurrent < 0 {
+			slog.Warn("import_fetch_max_concurrent below minimum 1, using default",
+				"configured", cfg.ImportFetchMaxConcurrent, "default", defaults.ImportFetchMaxConcurrent)
+		}
+		cfg.ImportFetchMaxConcurrent = defaults.ImportFetchMaxConcurrent
+	} else if cfg.ImportFetchMaxConcurrent > MaxImportFetchMaxConcurrent {
+		slog.Warn("import_fetch_max_concurrent above maximum, clamping",
+			"configured", cfg.ImportFetchMaxConcurrent, "max", MaxImportFetchMaxConcurrent)
+		cfg.ImportFetchMaxConcurrent = MaxImportFetchMaxConcurrent
 	}
 	if cfg.MissingAgentGrace < MinMissingAgentGrace {
 		if cfg.MissingAgentGrace != 0 {
@@ -3401,11 +4071,21 @@ func New(cfg ServerConfig, s store.Store) (_ *Server, retErr error) {
 		workspaceLog:      logging.Subsystem("hub.workspace"),
 		agentMetricsLog:   logging.Subsystem("hub.agent-metrics"),
 	}
+	if cfg.ConduitEarlyResolveGuardForTest {
+		srv.conduitGuardEarlyResolve.Store(true)
+	}
 	srv.conversationFeed = eventfeed.NewFeed(s, &feedWaker{events: srv.getEventPublisher})
 	if setter, ok := s.(interface {
 		SetMessagePublisher(entadapter.MessagePublisher)
 	}); ok {
 		setter.SetMessagePublisher(&feedNotifier{events: srv.getEventPublisher})
+	}
+	if setter, ok := s.(interface {
+		SetTrajectoryCaptureState(store.TrajectoryCaptureStateFunc)
+	}); ok {
+		setter.SetTrajectoryCaptureState(func() (bool, bool) {
+			return srv.experimentEnabled(experiments.TokenomicsTrajectoryCapture), srv.trajectoryAllowProjectOptOut()
+		})
 	}
 
 	// A New that fails part-way must not leak what it already started: the
@@ -3477,14 +4157,16 @@ func New(cfg ServerConfig, s store.Store) (_ *Server, retErr error) {
 	// Initialize GCP token metrics
 	srv.gcpTokenMetrics = NewGCPTokenMetrics()
 
+	// Initialize GitHub App extra-read mint metrics
+	srv.githubExtraReadMetrics = NewGitHubExtraReadMetrics()
+
 	// Initialize gs:// link fetch endpoint support (shared base transport,
 	// per-viewer rate limiter, global concurrency semaphore). The feature's
-	// own availability gate (step 1 of handleGCSObject) checks the
-	// web.gcs_links experiment and gcpTokenGenerator directly at request
-	// time, so these are safe to build unconditionally even when no
-	// generator is configured yet — exactly like the pre-existing GCP token
-	// rate limiter below, which is likewise built regardless and simply goes
-	// unused until SetGCPTokenGenerator is called.
+	// own availability gate (step 1 of handleGCSObject) checks
+	// gcpTokenGenerator directly at request time, so these are safe to build
+	// unconditionally even when no generator is configured yet — exactly like
+	// the pre-existing GCP token rate limiter below, which is likewise built
+	// regardless and simply goes unused until SetGCPTokenGenerator is called.
 	srv.gcsLinkBaseTransport = newGCSLinkBaseTransport()
 	srv.gcsLinkRateLimiter = NewGCPTokenRateLimiter(float64(gcsLinkRateLimitPerMinute)/60.0, gcsLinkRateLimitPerMinute)
 	srv.gcsLinkSem = make(chan struct{}, gcsLinkGlobalConcurrency)
@@ -3503,6 +4185,7 @@ func New(cfg ServerConfig, s store.Store) (_ *Server, retErr error) {
 
 	// Per-sender chat send rate limiter (#1054).
 	srv.chatSendLimiter = newChatSendLimiter()
+	srv.chatDMsLimiter = newChatDMsLimiter()
 	srv.chatIdempotency = NewChatIdempotencyCache()
 
 	// Per-pair agent mention loop/storm protection.
@@ -3513,6 +4196,12 @@ func New(cfg ServerConfig, s store.Store) (_ *Server, retErr error) {
 	// per target.
 	srv.keysPrincipalLimiter = newKeysRateLimiter(agentkeys.PrincipalProjectRateLimit, agentkeys.PrincipalProjectBurst)
 	srv.keysTargetLimiter = newKeysRateLimiter(agentkeys.TargetRateLimit, agentkeys.TargetBurst)
+	srv.messagePolicyTestLimiter = newKeysRateLimiter(messagePolicyTestRatePerSecond, messagePolicyTestBurst)
+	srv.systemOneEvalCallerLimiter = newKeysRateLimiter(systemOneEvalCallerRatePerSecond, systemOneEvalCallerBurst)
+	srv.systemOneEvalProjectLimiter = newKeysRateLimiter(systemOneEvalProjectRatePerSecond, systemOneEvalProjectBurst)
+	srv.reactionWriteLimiter = newReactionWriteLimiter()
+	srv.systemOneEvalConcurrency = newSystemOneEvalConcurrencyLimiter(systemOneEvalProjectMaxConcurrency)
+	srv.systemOneEvalRefusalLogLimiter = newKeysRateLimiter(systemOneEvalRefusalLogRatePerSecond, systemOneEvalRefusalLogBurst)
 
 	ctx := context.Background()
 
@@ -3558,6 +4247,11 @@ func New(cfg ServerConfig, s store.Store) (_ *Server, retErr error) {
 		return nil, err
 	}
 
+	// Initialize the dedicated GitHub credential scope HMAC key.
+	if err := srv.initGitHubScopeKey(ctx); err != nil {
+		return nil, err
+	}
+
 	// Initialize invite code service
 	srv.inviteService = NewInviteService(s)
 
@@ -3569,6 +4263,9 @@ func New(cfg ServerConfig, s store.Store) (_ *Server, retErr error) {
 
 	// Initialize Teams link service
 	srv.teamsLinkService = NewTeamsLinkService()
+
+	// Initialize Slack link service
+	srv.slackLinkService = NewSlackLinkService()
 
 	// Validate OIDC login configuration at startup (fail fast).
 	if cfg.OIDCLogin.Enabled {
@@ -3793,35 +4490,30 @@ func New(cfg ServerConfig, s store.Store) (_ *Server, retErr error) {
 
 	// Initialize authorization service
 	//
-	// With server.hub.perf_trace on, the authorization service gets a store
-	// decorator that counts and times its input reads (perftrace_store.go).
-	// With it off, wrapAuthzStoreForPerfTrace returns s itself.
-	srv.authzService = NewAuthzService(wrapAuthzStoreForPerfTrace(s, cfg.PerfTrace), logging.Subsystem("hub.auth"))
 	// ptone/scion#2342 (B.3 R6): the same condition that enables dev-token
 	// acceptance and DevUserID seeding below (cfg.DevAuthToken != "") also
 	// gates whether this server currently admits dev_local authority at
-	// all. See devLocalAuthorityEnabled's doc comment (devauth.go).
-	srv.authzService.setDevLocalAuthorityEnabled(cfg.DevAuthToken != "")
-	// Admin test identities (ptone/scion#4240): the authorization
-	// service's admin-kind clamp reads the immutable gate and the test
-	// identity clock through these closures.
-	setAuthzTestAdminTier(srv.authzService,
-		func(kind string) bool { return srv.testAdminTierEnabled(testAdminKind(kind)) },
-		func() time.Time { return srv.testIdentities.clock() })
-	// The test-admin policy refusals decide makes are written to the test
-	// admin audit sink.
-	setAuthzTestAdminPolicyDenied(srv.authzService, func(ctx context.Context, userID, class, subject string) {
-		srv.recordTestAdminPolicyDenial(ctx, userID, class, subject)
-	})
-	srv.authzService.mintDevAuthOverride = cfg.DevAuthToken != ""
-	srv.authzService.saIAMCheckMode = srv.saAssignCheckModeValue
-	srv.wireAgentDelegation()
+	// all. See devLocalAuthorityEnabled's doc comment (authz_dev_local.go).
+	srv.devLocalAuthority.Store(cfg.DevAuthToken != "")
+	// Agent identity tokens (server.oidc.agent_identity_tokens): offer the
+	// agent:identity:token scope at mint only when the OIDC provider is
+	// actually serving, so a token never carries a scope for a 501 route.
+	if cfg.OIDCConfig.AgentIdentityTokens && srv.oidcKeyManager == nil {
+		slog.Warn("oidc.agent_identity_tokens is set but the OIDC identity provider is not running; agents get no identity token scope")
+	}
+	// With server.hub.perf_trace on, the authorization service gets a store
+	// decorator that counts and times its input reads (perftrace_store.go).
+	// With it off, wrapAuthzStoreForPerfTrace returns s itself.
+	srv.authzService = newAuthzServiceWith(
+		wrapAuthzStoreForPerfTrace(s, cfg.PerfTrace),
+		logging.Subsystem("hub.auth"),
+		srv.authzWiring(cfg),
+	)
 
 	// Wire decision logging (remaining-audit P1): an async, non-blocking
-	// writer over the process default handler captured here. Activation is
-	// the default-off experiment hub.authorization_decision_audit_v2,
-	// checked per record. With server.hub.perf_trace on, records pass
-	// through a counting decorator first (perftrace_audit.go).
+	// writer over the process default handler captured here. Always on.
+	// With server.hub.perf_trace on, records pass through a counting
+	// decorator first (perftrace_audit.go).
 	if err := srv.initDecisionAuditLog(); err != nil {
 		return nil, err
 	}
@@ -3830,6 +4522,9 @@ func New(cfg ServerConfig, s store.Store) (_ *Server, retErr error) {
 	// same async writer. They are always on: never gated on the decision
 	// experiment.
 	if err := srv.wireBrokerAuditEnvelopes(); err != nil {
+		return nil, err
+	}
+	if err := srv.wireSCIMAuditEnvelopes(); err != nil {
 		return nil, err
 	}
 	if cfg.PerfTrace {
@@ -3849,13 +4544,17 @@ func New(cfg ServerConfig, s store.Store) (_ *Server, retErr error) {
 	// (ptone/scion#3433).
 	srv.membershipService.onMembershipLoss = srv.kickMembershipLossChecks
 	srv.membershipService.userAdmitted = srv.userAdmissionByIDOn
+	srv.membershipService.onGroupMembershipChanged = srv.InvalidatePooledGroupCacheForUser
 
 	// RS3: Initialize the project deletion domain service.
 	srv.deletionService = NewProjectDeletionService(
 		s, srv.authzService,
 		logging.Subsystem("hub.project-deletion"),
 	)
-	srv.deletionService.onProjectDeleted = srv.invalidateTriggerRuleCacheForProject
+	srv.deletionService.onProjectDeleted = func(projectID string) {
+		srv.invalidateTriggerRuleCacheForProject(projectID)
+		srv.refreshDecisionRetentionAfterProjectChange(projectID)
+	}
 
 	// RS4: Initialize user access token service with authorization, audit, and
 	// transactional support via the bounded domain service pattern.
@@ -3939,10 +4638,19 @@ func New(cfg ServerConfig, s store.Store) (_ *Server, retErr error) {
 	// system row: such a row would be treated as a custom role.
 	builtInMembershipRoleRowsNotSystem(ctx, s)
 
-	// PG1: Seed the hub-members group and a system-scoped RoleBinding of the
-	// hub-member role to that group. This replaces ~13 individual seeded policies
-	// and the hub-member-create-projects policy with a single role binding.
-	seedDefaultGroupsAndBindings(ctx, s)
+	// PG1: Seed the hub-members group, migrate any legacy per-user
+	// SystemDefaultRoleCreatedBy bindings, and (on file tier only) reconcile
+	// the hub-members system-scope RoleBinding to the configured
+	// default_user_role (or built-in hub-member). When DeferAdminReconciliation
+	// is set (DB tier), skip hub-members binding seeding here so
+	// ReconcileStartupAdminBindings after ApplySnapshot is the single startup
+	// writer.
+	var startupDefaultRole string
+	var startupCustomDefaultEnabled bool
+	if !cfg.DeferAdminReconciliation {
+		startupDefaultRole, startupCustomDefaultEnabled = startupDefaultUserRoleConfig(ctx, s, srv, cfg.DefaultUserRole)
+	}
+	seedDefaultGroupsAndBindingsWithDefaultRole(ctx, s, startupDefaultRole, startupCustomDefaultEnabled, cfg.DeferAdminReconciliation)
 
 	// Seed system limit definitions for the quota/limits subsystem (Phase 2B).
 	// Shipped with unlimited defaults (DefaultValue=0) per sponsor decision OQ-2.
@@ -3979,11 +4687,15 @@ func New(cfg ServerConfig, s store.Store) (_ *Server, retErr error) {
 	// Read effective default_user_role and custom-default-role experiment from
 	// DB operational settings when present (falling back to cfg), so startup
 	// admin demotion matches login-time demotion.
-	startupDefaultRole, startupCustomDefaultEnabled := startupDefaultUserRoleConfig(ctx, s, srv, cfg.DefaultUserRole)
-	if demotionSafe, err := reconcileSuperAdminBindings(ctx, s, cfg.AdminEmails, startupDefaultRole, startupCustomDefaultEnabled); err != nil {
-		slog.Error("failed to reconcile super-admin bindings — revocation may be incomplete", "error", err)
-	} else {
-		srv.demotionSafe.Store(demotionSafe)
+	// When DeferAdminReconciliation is set, the caller runs
+	// ReconcileStartupAdminBindings after operational settings (DB +
+	// SCION_SEED_*) have been applied and before serving requests.
+	if !cfg.DeferAdminReconciliation {
+		if demotionSafe, err := reconcileSuperAdminBindings(ctx, s, cfg.AdminEmails, startupDefaultRole, startupCustomDefaultEnabled); err != nil {
+			slog.Error("failed to reconcile super-admin bindings — revocation may be incomplete", "error", err)
+		} else {
+			srv.demotionSafe.Store(demotionSafe)
+		}
 	}
 
 	// Seed the dev user when dev-auth is enabled so that Ent FK constraints
@@ -4024,15 +4736,12 @@ func New(cfg ServerConfig, s store.Store) (_ *Server, retErr error) {
 		slog.Warn("Failed to reconcile the pending update", "error", err)
 	}
 
-	// Abort any maintenance operations/migrations left in "running" state from
-	// a previous server instance that was restarted mid-operation. Runs left
+	// Abort any maintenance operations/migrations left in "running" state whose
+	// owning hub instance is no longer live (stopped, stale, or missing from
+	// hub_instances). Claims owned by a live hub instance are skipped so a
+	// rolling restart never resets another live hub's work. Runs left
 	// "restarting" are not touched; reconcilePendingUpdate settles them.
-	if runs, migrations, err := s.AbortRunningMaintenanceOps(ctx); err != nil {
-		slog.Warn("Failed to abort stalled maintenance operations", "error", err)
-	} else if runs > 0 || migrations > 0 {
-		slog.Info("Aborted stalled maintenance operations from previous run",
-			"runs", runs, "migrations", migrations)
-	}
+	srv.reapStaleMaintenanceClaims(ctx)
 
 	// Same shape, for `scion reincarnate` (design §3.7): a reincarnation
 	// record and its agent's reincarnation_state left non-terminal past the
@@ -4082,23 +4791,24 @@ func New(cfg ServerConfig, s store.Store) (_ *Server, retErr error) {
 
 	// Build unified auth configuration
 	srv.authConfig = AuthConfig{
-		Mode:               "production",
-		DevAuthEnabled:     cfg.DevAuthToken != "",
-		DevAuthToken:       cfg.DevAuthToken,
-		DevUserCfg:         cfg.DevUserConfig,
-		DevUser:            newDevUserSource(cfg.DevUserConfig),
-		AgentTokenSvc:      srv.agentTokenService,
-		UserTokenSvc:       srv.userTokenService,
-		UATSvc:             srv.uatService,
-		BrokerAuthSvc:      srv.brokerAuthService,
-		ProxyAuthenticator: cfg.ProxyAuth,
-		FederationAuth:     &srv.federationAuth,
-		CredentialStore:    s,
-		HoldStore:          s,
-		UserStore:          s,
-		AuthMode:           cfg.AuthMode,
-		Debug:              cfg.Debug,
-		Logger:             srv.authLog,
+		Mode:                     "production",
+		DevAuthEnabled:           cfg.DevAuthToken != "",
+		DevAuthToken:             cfg.DevAuthToken,
+		DevUserCfg:               cfg.DevUserConfig,
+		DevUser:                  newDevUserSource(cfg.DevUserConfig),
+		AgentTokenSvc:            srv.agentTokenService,
+		UserTokenSvc:             srv.userTokenService,
+		UATSvc:                   srv.uatService,
+		BrokerAuthSvc:            srv.brokerAuthService,
+		ProxyAuthenticator:       cfg.ProxyAuth,
+		FederationAuth:           &srv.federationAuth,
+		CredentialStore:          s,
+		HoldStore:                s,
+		UserStore:                s,
+		AccessConstraintsEnabled: func() bool { return srv.experimentEnabled(experiments.AccessConstraints) },
+		AuthMode:                 cfg.AuthMode,
+		Debug:                    cfg.Debug,
+		Logger:                   srv.authLog,
 		// Sourced from srv.platformAuthSA (set above from cfg.PlatformAuthSA),
 		// not cfg.PlatformAuthSA directly, so this and Server.platformAuthSA
 		// can never diverge.
@@ -4149,7 +4859,9 @@ func New(cfg ServerConfig, s store.Store) (_ *Server, retErr error) {
 	// (.design/agent-delegation.md §16.1).
 	srv.registerAgentDelegationLifecycleHooks()
 
-	// Wire the proxy user provisioner (wraps provisionUser with 60s cache)
+	// Wire the proxy user provisioner (wraps provisionUser with server-owned
+	// ProxyUserCache invalidated across replicas over s.events).
+	srv.proxyUserCache = NewProxyUserCache()
 	if cfg.ProxyAuth != nil {
 		srv.authConfig.ProxyUserProvisioner = MakeProxyUserProvisioner(srv)
 	}
@@ -4261,6 +4973,11 @@ func New(cfg ServerConfig, s store.Store) (_ *Server, retErr error) {
 	srv.clientIPTrustedNets = parseTrustedProxies(cfg.TrustedProxies)
 	srv.externalBearerRateLimiter = newExternalBearerRateLimiter(cfg.TrustedProxies)
 	srv.authConfig.ExternalBearerLimiter = srv.externalBearerRateLimiter
+	srv.githubAppSetupRateLimiter = newGitHubAppSetupRateLimiter(cfg.TrustedProxies)
+	srv.sshKeyScanRateLimiter = newSSHKeyScanRateLimiter()
+	srv.scimRateLimiter = newSCIMRateLimiter(cfg.TrustedProxies, srv.scimNow)
+	srv.authConfig.SCIMAuth = newServerSCIMAuthConfig(srv, srv.scimRateLimiter)
+	srv.scimHandlers = scimserver.NewSCIMHandlers(scimDeps{srv})
 
 	srv.cspReportLimiter = newCSPReportLimiter(cfg.TrustedProxies)
 
@@ -4310,6 +5027,7 @@ func New(cfg ServerConfig, s store.Store) (_ *Server, retErr error) {
 	if err := registerRuleConsumers(srv); err != nil {
 		return nil, fmt.Errorf("rule engine consumers: %w", err)
 	}
+	srv.runMessagePolicyStartupCleanup(context.Background())
 	if err := srv.initMessagePolicyGate(); err != nil {
 		return nil, fmt.Errorf("message policy gate: %w", err)
 	}
@@ -4673,15 +5391,28 @@ func (s *Server) ensureSigningKeyWithSource(ctx context.Context, keyName string,
 		return nil, "", fmt.Errorf("refusing to generate a new signing key %q: RequireStableSigningKey is set and no existing key was found "+
 			"(generating one would invalidate all live agent/user tokens); provide a SharedSigningSecret or pre-provision the key", keyName)
 	}
-	if hasSecretBackend {
-		slog.Error("ensureSigningKey: no existing signing key found despite a configured secret backend; generating a NEW key — ALL previously issued tokens are now INVALID",
+	// Snapshot whether any hub signing keys already exist before this startup
+	// generates or persists any, so genuine first-boot generation of all
+	// startup signing keys is distinguishable from regenerating a key on an
+	// existing hub. Only applies when the local DB is authoritative (never for
+	// GCP Secret Manager, where a DB reset can leave existing keys in SM), and
+	// only checked when a missing key is actually about to be generated.
+	isFirstBoot := !isGCPBackend && s.isInitialSigningKeyBootstrap(ctx)
+	if isFirstBoot {
+		slog.Info("ensureSigningKey: no signing keys stored yet (first boot); generating initial signing key",
 			"key", keyName,
 			"hub_id", hubID,
-			"hint", "set a SharedSigningSecret (SESSION_SECRET) or pin a stable HubID so signing keys persist across restarts/redeploys",
 		)
+	} else {
+		if hasSecretBackend {
+			slog.Error("ensureSigningKey: no existing signing key found despite a configured secret backend; generating a NEW key — ALL previously issued tokens are now INVALID",
+				"key", keyName,
+				"hub_id", hubID,
+				"hint", "set a SharedSigningSecret (SESSION_SECRET) or pin a stable HubID so signing keys persist across restarts/redeploys",
+			)
+		}
+		slog.Warn("Signing key not found in any source, generating new key", "key", keyName, "hub_id", hubID)
 	}
-
-	slog.Warn("Signing key not found in any source, generating new key", "key", keyName, "hub_id", hubID)
 	newKey := make([]byte, 32)
 	if _, err := rand.Read(newKey); err != nil {
 		return nil, "", fmt.Errorf("failed to generate random signing key: %w", err)
@@ -4730,6 +5461,38 @@ func (s *Server) ensureSigningKeyWithSource(ctx context.Context, keyName string,
 	}
 
 	return newKey, signingKeySourceGenerated, nil
+}
+
+// isInitialSigningKeyBootstrap reports whether no hub signing or internal
+// infrastructure keys existed in the store when this Server instance began
+// resolving signing keys (genuine first boot on a DB-backed hub). Always
+// returns false for GCP Secret Manager backends because GCPBackend.List reads
+// only the local database and cannot rule out existing keys in Secret Manager
+// after a database reset. The result is snapshotted once per Server instance
+// using the first ensureSigningKey caller's context (startup callers run first;
+// any lookup or context error fails closed to false) so that generating the
+// first key during startup does not cause subsequent startup keys in the same
+// boot to log a spurious token-invalidation error.
+func (s *Server) isInitialSigningKeyBootstrap(ctx context.Context) bool {
+	if _, isGCPBackend := s.secretBackend.(*secret.GCPBackend); isGCPBackend {
+		return false
+	}
+	s.signingKeyBootstrapOnce.Do(func() {
+		if s.store == nil {
+			return
+		}
+		secrets, err := s.store.ListSecrets(ctx, store.SecretFilter{Scope: store.ScopeHub})
+		if err != nil {
+			return
+		}
+		for _, sec := range secrets {
+			if sec.SecretType == store.SecretTypeInternal || isInfraBackup(sec.Key, store.ScopeHub) {
+				return
+			}
+		}
+		s.signingKeyInitialBootstrap = true
+	})
+	return s.signingKeyInitialBootstrap
 }
 
 // syncSigningKeyToBackend syncs a signing key (found in SQLite) to the secret backend
@@ -4860,6 +5623,8 @@ func (s *Server) SetDispatcher(d AgentDispatcher) {
 		hd.SetShutdownGate(s.dispatchShutdownGate)
 		hd.SetLifecycleCounters(s.lifecycleCounters)
 		hd.SetAttachmentIssuer(s.attachmentDelivery())
+		hd.SetProjectSSHKeyEnabledProvider(func() bool { return s.experimentEnabled(experiments.ProjectSSHKey) })
+		hd.SetApplicationsEnabledProvider(func() bool { return s.applicationsEnabled() })
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -5209,8 +5974,14 @@ func (s *Server) SetMessageBrokerProxy(p *MessageBrokerProxy) {
 	if p != nil && p.holdOrDispatch == nil {
 		p.holdOrDispatch = s.holdOrDispatch
 	}
+	if p != nil && p.recordMessageRecipient == nil {
+		p.recordMessageRecipient = s.recordMessageRecipient
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.cleanupStarted {
+		return
+	}
 	if p != nil {
 		p.SetIdleSuspendGate(s.idleSuspendDeliveryGateActive)
 	}
@@ -5235,6 +6006,13 @@ func (s *Server) SetWebChatStore(wcs WebChatStore) {
 	s.mu.Unlock()
 }
 
+// currentWebChatStore returns the configured WebChatStore under s.mu.
+func (s *Server) currentWebChatStore() WebChatStore {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.webChatStore
+}
+
 // SetAttachmentStore sets the attachment file store for upload/download (W7).
 func (s *Server) SetAttachmentStore(as AttachmentStore) {
 	s.mu.Lock()
@@ -5246,9 +6024,22 @@ func (s *Server) SetAttachmentStore(as AttachmentStore) {
 // user presence tracking. It seeds the in-memory map from User.last_seen.
 // Call this after the event publisher is wired.
 func (s *Server) InitPresenceManager() {
-	pm := NewPresenceManager(s.events, s.store)
+	s.mu.RLock()
+	if s.cleanupStarted {
+		s.mu.RUnlock()
+		return
+	}
+	events := s.events
+	s.mu.RUnlock()
+
+	pm := NewPresenceManager(events, s.store)
 	pm.SeedFromStore(s.ctx, s.store)
 	s.mu.Lock()
+	if s.cleanupStarted {
+		s.mu.Unlock()
+		pm.Stop()
+		return
+	}
 	s.presenceManager = pm
 	s.mu.Unlock()
 }
@@ -5271,6 +6062,14 @@ func (s *Server) SetPluginManager(m IntegrationManager) {
 
 	s.registerReconnectCallbacks(m)
 	s.registerBrokerSupervision(m)
+}
+
+// SetPluginDBMaxOpenConns records the Postgres MaxOpenConns cap injected into
+// hub-managed broker plugins as database_max_open_conns.
+func (s *Server) SetPluginDBMaxOpenConns(maxOpenConns int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pluginDBMaxOpenConns = maxOpenConns
 }
 
 // SetIntegrationHA configures Mode 3 (HA) integration support on the server.
@@ -5307,6 +6106,9 @@ func (s *Server) SetIntegrationHA(dbDriver string, client *ent.Client, dsn strin
 		if s.teamsLinkService != nil {
 			s.teamsLinkService.SetStore(s.chatLinkStore)
 		}
+		if s.slackLinkService != nil {
+			s.slackLinkService.SetStore(s.chatLinkStore)
+		}
 	}
 
 	s.mu.Unlock()
@@ -5336,14 +6138,6 @@ func (s *Server) SetOperationalSettings(ops *OperationalSettings) {
 // when the hub has no DB-backed settings. Safe for concurrent use.
 func (s *Server) GetOperationalSettings() *OperationalSettings {
 	return s.operationalSettings.Load()
-}
-
-// writeDenyEnabled returns whether the consolidated conversation envelope
-// switch is ON (which subsumes the former write-deny behaviour).
-// Safe for concurrent use. Returns false when operational settings are absent.
-func (s *Server) writeDenyEnabled() bool {
-	ops := s.GetOperationalSettings()
-	return ops != nil && ops.ConversationEnvelopeSwitch()
 }
 
 // recordLog returns the logger for message records: the dedicated message
@@ -5394,7 +6188,8 @@ func (s *Server) LegacyFallbackEnabled() bool {
 	return !s.config.DisableLegacyStorageFallback
 }
 
-// HubName returns the human-readable hub display name. Thread-safe.
+// HubName returns the hub name (a lowercase DNS label used in log labels,
+// telemetry and secret labels). Thread-safe.
 func (s *Server) HubName() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -5445,6 +6240,42 @@ func (s *Server) DefaultUserRole() string {
 // experiment is currently enabled. Implements AccessSettingsProvider.
 func (s *Server) CustomDefaultRoleEnabled() bool {
 	return s.experimentEnabled(experiments.CustomDefaultUserRole)
+}
+
+// ReconcileStartupAdminBindings runs startup super-admin binding reconciliation
+// against the server's current effective AdminEmails, DefaultUserRole, and
+// hub.custom_default_user_role experiment state, and updates the demotionSafe
+// latch. Callers that set ServerConfig.DeferAdminReconciliation = true must
+// invoke this once operational settings have been applied and before serving
+// requests.
+func (s *Server) ReconcileStartupAdminBindings(ctx context.Context) {
+	if s.store == nil {
+		return
+	}
+	defaultRole := s.DefaultUserRole()
+	customDefaultEnabled := s.experimentEnabled(experiments.CustomDefaultUserRole)
+	if group, err := s.store.GetGroupBySlug(ctx, hubMembersSlug); err == nil && group != nil {
+		seedHubMemberRoleBinding(ctx, s.store, group.ID, defaultRole, customDefaultEnabled)
+	}
+	demotionSafe, err := reconcileSuperAdminBindings(
+		ctx,
+		s.store,
+		s.AdminEmails(),
+		defaultRole,
+		customDefaultEnabled,
+	)
+	if err != nil {
+		slog.Error("failed to reconcile super-admin bindings — revocation may be incomplete", "error", err)
+	} else {
+		s.demotionSafe.Store(demotionSafe)
+	}
+	// Restore base startup ordering where seedDevUser ran after
+	// reconcileSuperAdminBindings: when dev-auth is enabled, ensure the dev
+	// pseudo-user retains its system super-admin role binding even when
+	// admin_emails is non-empty and does not list the dev user's email.
+	if s.config.DevAuthToken != "" {
+		ensureDevUserRoleBinding(ctx, s.store)
+	}
 }
 
 // SetSecretBackend sets the secret backend for pluggable secret storage.
@@ -5566,6 +6397,22 @@ func (s *Server) SetGCPTokenMetrics(m GCPTokenMetricsRecorder) {
 	s.gcpTokenMetrics = m
 }
 
+// SetUsageOTelMetrics wires the Hub Track 1 usage OTel re-emitter. Callers
+// must call this before Start, not concurrently with serving requests.
+func (s *Server) SetUsageOTelMetrics(m *UsageOTelMetrics) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.usageOTelMetrics = m
+}
+
+// UsageOTelMetrics returns the configured Hub Track 1 usage OTel re-emitter,
+// or nil when none is wired.
+func (s *Server) UsageOTelMetrics() *UsageOTelMetrics {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.usageOTelMetrics
+}
+
 // SetAgentRunScopeMetrics wires the agent token run-scope counter. It does
 // nothing when server.auth.agent_run_scope is off.
 func (s *Server) SetAgentRunScopeMetrics(m *OTelAgentRunScopeMetrics) {
@@ -5643,6 +6490,40 @@ func (s *Server) SetGEExchangeMetrics(m GEExchangeMetricsRecorder) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.geExchangeMetrics = m
+}
+
+// AddSharedDirInUseChecker registers a co-located broker's check for running
+// containers binding legacy shared-dir paths. Safe to call concurrently.
+func (s *Server) AddSharedDirInUseChecker(fn SharedDirInUseChecker) {
+	if fn == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sharedDirInUseChecks = append(s.sharedDirInUseChecks, fn)
+}
+
+// SetSharedDirInUseChecker replaces the registered co-located shared-dir
+// in-use checkers (nil clears them). Primarily used in tests.
+func (s *Server) SetSharedDirInUseChecker(fn SharedDirInUseChecker) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if fn == nil {
+		s.sharedDirInUseChecks = nil
+		return
+	}
+	s.sharedDirInUseChecks = []SharedDirInUseChecker{fn}
+}
+
+func (s *Server) sharedDirInUseCheckers() []SharedDirInUseChecker {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.sharedDirInUseChecks) == 0 {
+		return nil
+	}
+	out := make([]SharedDirInUseChecker, len(s.sharedDirInUseChecks))
+	copy(out, s.sharedDirInUseChecks)
+	return out
 }
 
 // SetLocalImageChecker wires a local container runtime into the image
@@ -5765,6 +6646,10 @@ func (s *Server) SetGCPProjectID(projectID string) {
 
 func (s *Server) SetEventPublisher(ep EventPublisher) {
 	s.mu.Lock()
+	if s.cleanupStarted {
+		s.mu.Unlock()
+		return
+	}
 	s.events = ep
 	rec := s.eventStreamMetrics
 	s.mu.Unlock()
@@ -5776,10 +6661,17 @@ func (s *Server) SetEventPublisher(ep EventPublisher) {
 			return s.experimentEnabled(experiments.InboxDashboard)
 		})
 	}
+	if p, ok := ep.(inboxWaitingRecipientsSetter); ok {
+		p.SetInboxWaitingRecipients(s.inboxWaitingHintRecipients)
+	}
+	if p, ok := ep.(conversationResolverSetter); ok {
+		p.SetConversationResolver(s.resolveConversationForEvent)
+	}
 	// A running conduit stream re-check follows the new publisher.
 	s.bindConduitAuthzEvents()
 	s.bindConduitBrokerRevokeEvents()
 	s.bindConduitGrantKeyEvents()
+	s.bindProxyUserCacheInvalidationEvents()
 }
 
 // SetCommandBus sets the inter-node dispatch signal bus. Nil is safe (treated
@@ -5787,6 +6679,9 @@ func (s *Server) SetEventPublisher(ep EventPublisher) {
 func (s *Server) SetCommandBus(cb CommandBus) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.cleanupStarted {
+		return
+	}
 	s.commandBus = cb
 	if pgBus, ok := cb.(*PostgresCommandBus); ok {
 		pgBus.SetOnReconnect(func() {
@@ -5805,8 +6700,8 @@ func (s *Server) StartNotificationDispatcher() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.notificationDispatcher != nil {
-		return // already started
+	if s.cleanupStarted || s.notificationDispatcher != nil {
+		return // shutting down or already started
 	}
 
 	if _, isNoop := s.events.(noopEventPublisher); isNoop || s.events == nil {
@@ -5817,13 +6712,11 @@ func (s *Server) StartNotificationDispatcher() {
 	nd := NewNotificationDispatcher(s.store, s.events, s.GetDispatcher, logging.Subsystem("hub.notifications"))
 	nd.messageLog = s.dedicatedMessageLog
 	nd.channelRegistryFn = s.currentChannelRegistry
+	nd.webChatStoreFn = s.currentWebChatStore
 	nd.autoWakeFn = s.autoWakeNotificationSubscriber
+	nd.hasActiveAutoWakeFn = s.hasActiveAutoWake
 	nd.idleSuspendGateFn = s.idleSuspendDeliveryGateActive
 	nd.autoSuspendThresholdFn = s.autoSuspendThreshold
-	nd.writeDenyEnabled = func() bool {
-		ops := s.GetOperationalSettings()
-		return ops != nil && ops.ConversationEnvelopeSwitch()
-	}
 	s.notificationDispatcher = nd
 	s.notificationDispatcher.Start()
 }
@@ -5837,8 +6730,8 @@ func (s *Server) StartLifecycleHookEvaluator(opts ...EvaluatorOption) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.lifecycleHookEvaluator != nil {
-		return // already started
+	if s.cleanupStarted || s.lifecycleHookEvaluator != nil {
+		return // shutting down or already started
 	}
 
 	if _, isNoop := s.events.(noopEventPublisher); isNoop || s.events == nil {
@@ -5871,8 +6764,8 @@ func (s *Server) StartMessageBroker(b eventbus.EventBus) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.messageBrokerProxy != nil {
-		return // already started
+	if s.cleanupStarted || s.messageBrokerProxy != nil {
+		return // shutting down or already started
 	}
 
 	if _, isNoop := s.events.(noopEventPublisher); isNoop || s.events == nil {
@@ -5884,10 +6777,6 @@ func (s *Server) StartMessageBroker(b eventbus.EventBus) {
 	proxy.messageLog = s.dedicatedMessageLog
 	proxy.webChatStore = s.webChatStore // DM watermark stamping after persist
 	proxy.memberFanout = s.fanOutThreadMessageToMembersAsync
-	proxy.writeDenyEnabled = func() bool {
-		ops := s.GetOperationalSettings()
-		return ops != nil && ops.ConversationEnvelopeSwitch()
-	}
 	// Phase 2 D5: inject cross-project message authorization into the broker.
 	// At delivery/retry time, re-evaluate authorization using the current
 	// policy state (not the cached state from enqueue time).
@@ -5914,6 +6803,7 @@ func (s *Server) StartMessageBroker(b eventbus.EventBus) {
 	}
 	proxy.recordArtifactRefs = s.recordMessageArtifacts
 	proxy.recordHumanMentions = s.recordHumanMentions
+	proxy.recordMessageRecipient = s.recordMessageRecipient
 	proxy.holdOrDispatch = s.holdOrDispatch
 	proxy.SetIdleSuspendGate(s.idleSuspendDeliveryGateActive)
 	s.messageBrokerProxy = proxy
@@ -5931,6 +6821,14 @@ func (s *Server) GetControlChannelManager() *ControlChannelManager {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.controlChannel
+}
+
+// getBrokerClient returns the server's hybrid broker client, or nil.
+// Callers take one snapshot and use it for the whole operation.
+func (s *Server) getBrokerClient() *HybridBrokerClient {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.brokerClient
 }
 
 // CreateAuthenticatedDispatcher creates an HTTPAgentDispatcher with authenticated
@@ -5952,7 +6850,9 @@ func (s *Server) CreateAuthenticatedDispatcher() *HTTPAgentDispatcher {
 		if statelessBrokerID := s.GetStatelessEmbeddedBrokerID(); statelessBrokerID != "" {
 			hbc.SetStatelessLocalBrokers([]string{statelessBrokerID})
 		}
+		s.mu.Lock()
 		s.brokerClient = hbc
+		s.mu.Unlock()
 		client = hbc
 	} else {
 		client = httpClient
@@ -5960,10 +6860,12 @@ func (s *Server) CreateAuthenticatedDispatcher() *HTTPAgentDispatcher {
 
 	dispatcher := NewHTTPAgentDispatcherWithClient(s.store, client, s.config.Debug, logging.Subsystem("hub.dispatcher"))
 	dispatcher.SetStorageLayout(s.projectStorageLayout)
+	dispatcher.SetInitFirewall(func() firewallpolicy.Policy { return s.config.InitFirewall })
 	dispatcher.SetWorkspaceStorage(s.GetStorage)
 	dispatcher.SetHostedMode(!s.config.Workstation)
 	dispatcher.SetHostedHarnessConfigCheck(s.checkStoredHostedHarnessConfig)
 	dispatcher.SetHostedTemplateCheck(s.checkStoredHostedTemplate)
+	dispatcher.SetHostedWorkspaceResolver(s.projectWorkspaceResolved)
 
 	// Configure token generator if available
 	if s.agentTokenService != nil {
@@ -6009,10 +6911,14 @@ func (s *Server) CreateAuthenticatedDispatcher() *HTTPAgentDispatcher {
 		dispatcher.SetAuthzService(s.authzService)
 	}
 
-	// Configure GitHub App token minter if the app is configured
-	if s.config.GitHubAppConfig.AppID != 0 {
-		dispatcher.SetGitHubAppMinter(s)
-	}
+	// Wire the GitHub App token minter unconditionally; the minter checks live
+	// GitHubAppConfig so an App configured at runtime via the admin API or
+	// operational settings takes effect without restarting the Hub.
+	dispatcher.SetGitHubAppMinter(s)
+	// Wire Jira credential delivery unconditionally; deliverJira checks the live
+	// hub.jira_integration experiment and authoritative persisted site config on
+	// every dispatch so runtime toggles take effect without restarting the Hub.
+	dispatcher.SetJiraCredentialProvider(s)
 	// Personal git tokens go only to the GitHub host, which follows the
 	// configured GitHub API base URL whether or not an App is configured.
 	dispatcher.SetGitHubWebHostProvider(s.personalTokenGitHubHost)
@@ -6064,9 +6970,11 @@ func (s *Server) CreateAuthenticatedDispatcher() *HTTPAgentDispatcher {
 	// takes s.mu; it returns the zero value in file mode, where the wire field
 	// is then omitted and broker behaviour is unchanged.
 	dispatcher.SetHubAgentDefaultsProvider(s.hubAgentDefaults)
+	dispatcher.SetAgentLimitsProvider(s.agentLimitCeilings)
 
 	// Hub telemetry default and template job config (ptone/scion#4222).
 	dispatcher.SetHubTelemetryProvider(s.hubTelemetryDefault)
+	dispatcher.SetTelemetryEnforcedProvider(s.telemetryEnforced)
 	dispatcher.SetTemplateJobConfigProvider(s.templateJobConfigByID)
 
 	// Wire the async agent launch settings. Enabled follows the
@@ -6076,6 +6984,9 @@ func (s *Server) CreateAuthenticatedDispatcher() *HTTPAgentDispatcher {
 	dispatcher.SetAutoExposePortsDefaultProvider(s.autoExposePortsDefault)
 	dispatcher.SetDispatchExperimentsProvider(s.dispatchExperiments)
 	dispatcher.SetAgentSecretsEnabledProvider(func() bool { return s.experimentEnabled(experiments.AgentSecrets) })
+	dispatcher.SetProjectSSHKeyEnabledProvider(func() bool { return s.experimentEnabled(experiments.ProjectSSHKey) })
+	dispatcher.SetApplicationsEnabledProvider(func() bool { return s.applicationsEnabled() })
+	dispatcher.SetSCMMultiProviderEnabledProvider(func() bool { return s.experimentEnabled(experiments.SCMMultiProvider) })
 	dispatcher.SetConduitPolicyProvider(s.conduitAgentPolicy)
 
 	// Set image registry so bare image names are rewritten before dispatch.
@@ -6181,7 +7092,16 @@ func (s *Server) agentStalledDetectionHandler() func(ctx context.Context) {
 		s.mu.RUnlock()
 
 		if autoSuspend && len(agents) > 0 {
-			s.enqueueAutoSuspend(agents)
+			var suspendable []store.Agent
+			for i := range agents {
+				if s.neverSuspendActive(&agents[i]) {
+					continue
+				}
+				suspendable = append(suspendable, agents[i])
+			}
+			if len(suspendable) > 0 {
+				s.enqueueAutoSuspend(suspendable)
+			}
 		}
 	}
 }
@@ -6233,8 +7153,9 @@ func (s *Server) agentIdleSuspendHandler() func(ctx context.Context) {
 			selected []store.Agent
 			cursor   *store.IdleSuspendCursor
 		)
+		excludeNeverSuspend := s.experimentEnabled(experiments.NeverSuspend)
 		for len(selected) < budget && tickCtx.Err() == nil {
-			page, err := s.store.ListIdleSuspendCandidates(tickCtx, cutoff, heartbeatRecency, liveWorkCutoff, backoffCutoff, cursor, pageSize)
+			page, err := s.store.ListIdleSuspendCandidates(tickCtx, cutoff, heartbeatRecency, liveWorkCutoff, backoffCutoff, cursor, pageSize, excludeNeverSuspend)
 			if err != nil {
 				slog.Error("Scheduler: idle auto-suspend check failed", "error", err)
 				return
@@ -6349,6 +7270,11 @@ func (s *Server) autoSuspendAgent(ctx context.Context, dispatcher AgentDispatche
 			"agent_id", snapshot.ID, "agent_name", snapshot.Name, "error", err)
 		return false
 	}
+	if s.neverSuspendActive(agent) {
+		slog.Info("Scheduler: skipping auto-suspend; agent has never-suspend policy",
+			"agent_id", agent.ID, "agent_name", agent.Name, "suspend_reason", reason)
+		return false
+	}
 
 	now := time.Now()
 	var idleCond store.IdleSuspendCondition
@@ -6374,6 +7300,8 @@ func (s *Server) autoSuspendAgent(ctx context.Context, dispatcher AgentDispatche
 			!state.Activity(agent.Activity).IsSuspendEligible() ||
 			agent.ActivitySince == nil ||
 			!agent.ActivitySince.Before(cutoff) ||
+			(agent.LastDeliveryAt != nil && !agent.LastDeliveryAt.Before(cutoff)) ||
+			(agent.LastAttachedAt != nil && !agent.LastAttachedAt.Before(cutoff)) ||
 			agent.LastSeen.IsZero() ||
 			agent.LastSeen.Before(heartbeatCutoff) {
 			slog.Info("Scheduler: skipping idle auto-suspend; agent no longer eligible in the same run",
@@ -6465,10 +7393,10 @@ func (s *Server) autoSuspendAgent(ctx context.Context, dispatcher AgentDispatche
 		state.Activity(agent.StalledFromActivity),
 	))
 	var (
-		priorIntent store.RunIntent
-		intentAt    time.Time
-		claimUntil  time.Time
-		claimedIdle bool
+		priorIntent        store.RunIntent
+		intentAt           time.Time
+		claimUntil         time.Time
+		claimedAutoSuspend bool
 	)
 	if reason == state.SuspendReasonIdle {
 		if !s.experimentEnabled(experiments.IdleSuspend) {
@@ -6485,11 +7413,17 @@ func (s *Server) autoSuspendAgent(ctx context.Context, dispatcher AgentDispatche
 			return false
 		}
 		idleCond.IdleSuspendAfter = afterNow
+		idleCond.RequireSuspendPolicyAuto = s.experimentEnabled(experiments.NeverSuspend)
 		priorIntent, intentAt, claimUntil, err = s.claimIdleSuspend(ctx, agent, idleCond)
 		if errors.Is(err, store.ErrIdleSuspendPrecondition) {
 			s.clearWorkspaceAtStop(ctx, agent)
-			slog.Info("Scheduler: skipping idle auto-suspend; precondition lost before stop",
-				"agent_id", agent.ID, "agent_name", agent.Name)
+			attrs := []any{"agent_id", agent.ID, "agent_name", agent.Name, "hub_now", time.Now().UTC()}
+			var preErr *store.IdleSuspendPreconditionError
+			if errors.As(err, &preErr) {
+				attrs = append(attrs, "predicate", preErr.Predicate)
+				attrs = append(attrs, preErr.Attrs...)
+			}
+			slog.Info("Scheduler: skipping idle auto-suspend; precondition lost before stop", attrs...)
 			return false
 		}
 		if err != nil {
@@ -6498,7 +7432,7 @@ func (s *Server) autoSuspendAgent(ctx context.Context, dispatcher AgentDispatche
 				"agent_id", agent.ID, "agent_name", agent.Name, "error", err)
 			return false
 		}
-		claimedIdle = true
+		claimedAutoSuspend = true
 		// The claim is cleared on a definite stop refusal (below), after the
 		// suspension is recorded, and by any user or hub lifecycle write. It is
 		// kept when the commit write fails, when the commit guard rejects and
@@ -6506,11 +7440,28 @@ func (s *Server) autoSuspendAgent(ctx context.Context, dispatcher AgentDispatche
 		// the idle sweep record suspended(idle) later (recoverIdleSuspendClaims,
 		// "Suspend commit and recovery protocol").
 	} else {
-		priorIntent, intentAt, err = s.swapSystemRunIntent(ctx, agent, store.RunIntentStopped)
+		stalledCond := store.StalledSuspendCondition{
+			RunID:                    agent.RunID,
+			ClaimTTL:                 idleSuspendClaimLease(),
+			AllowedStartClaimID:      supersedes,
+			RequireSuspendPolicyAuto: s.experimentEnabled(experiments.NeverSuspend),
+		}
+		priorIntent, intentAt, claimUntil, err = s.claimStalledSuspend(ctx, agent, stalledCond)
+		if errors.Is(err, store.ErrAgentNeverSuspend) {
+			s.clearWorkspaceAtStop(ctx, agent)
+			slog.Info("Scheduler: skipping stalled auto-suspend; agent has never-suspend policy",
+				"agent_id", agent.ID, "agent_name", agent.Name)
+			return false
+		}
 		if errors.Is(err, store.ErrIdleSuspendPrecondition) {
 			s.clearWorkspaceAtStop(ctx, agent)
-			slog.Info("Scheduler: skipping stalled auto-suspend; active idle-suspend claim holds agent",
-				"agent_id", agent.ID, "agent_name", agent.Name)
+			attrs := []any{"agent_id", agent.ID, "agent_name", agent.Name, "hub_now", time.Now().UTC()}
+			var preErr *store.IdleSuspendPreconditionError
+			if errors.As(err, &preErr) {
+				attrs = append(attrs, "predicate", preErr.Predicate)
+				attrs = append(attrs, preErr.Attrs...)
+			}
+			slog.Info("Scheduler: skipping stalled auto-suspend; precondition lost before stop", attrs...)
 			return false
 		}
 		if err != nil {
@@ -6519,20 +7470,46 @@ func (s *Server) autoSuspendAgent(ctx context.Context, dispatcher AgentDispatche
 				"agent_id", agent.ID, "agent_name", agent.Name, "error", err)
 			return false
 		}
+		claimedAutoSuspend = true
 	}
+	endAutoSuspend := s.autoSuspending.begin(agent.ID, reason)
+	defer endAutoSuspend()
+	stalledClaimCleanupOnPanic := claimedAutoSuspend && reason != state.SuspendReasonIdle
+	defer func() {
+		if stalledClaimCleanupOnPanic {
+			if priorIntent == store.RunIntentRunning {
+				rctx, rcancel := finalizationContext(ctx)
+				_, _ = s.store.RevertRunIntent(rctx, agent.ID, store.RunIntentStopped, intentAt, store.RunIntentRunning)
+				rcancel()
+			}
+			s.clearIdleSuspendClaimBestEffort(ctx, agent.ID)
+		}
+	}()
 	stopRunID := agent.RunID
 	if agent.RuntimeBrokerID != "" {
 		// As for stop and suspend, the dispatch is bounded by
 		// syncDispatch (ptone/scion#4247).
 		if err := syncDispatch(ctx, func(dctx context.Context) error {
-			return dispatcher.DispatchAgentStop(dctx, agent)
+			var (
+				outcome SuspendOutcome
+				derr    error
+			)
+			if sd := s.suspendDispatcher(dispatcher); sd != nil {
+				outcome, derr = sd.DispatchAgentSuspend(dctx, agent)
+			} else {
+				outcome, derr = stopOutcome(), dispatcher.DispatchAgentStop(dctx, agent)
+			}
+			if derr == nil {
+				slog.Info("Scheduler: auto-suspend dispatched", "agent_id", agent.ID, "suspend_mode", outcome.Mode)
+			}
+			return derr
 		}); err != nil {
 			s.logStopRunMismatch(agent, "auto-suspend", err)
 			slog.Error("Scheduler: auto-suspend dispatch failed",
 				"agent_id", agent.ID, "agent_name", agent.Name, "error", err)
 			// As for suspend: the agent may still be running, so the
 			// record no longer describes a stopped workspace.
-			if claimedIdle && !stopDefinitelyRefused(err) {
+			if reason == state.SuspendReasonIdle && !stopDefinitelyRefused(err) {
 				// Any stop error other than a provable refusal leaves the
 				// outcome unknown: the broker may have stopped the container.
 				// Persist the captured screen (or clear any older row) now:
@@ -6560,9 +7537,10 @@ func (s *Server) autoSuspendAgent(ctx context.Context, dispatcher AgentDispatche
 						"agent_id", agent.ID, "agent_name", agent.Name, "error", rerr)
 				}
 			}
-			if claimedIdle {
+			if claimedAutoSuspend {
 				s.clearIdleSuspendClaimBestEffort(ctx, agent.ID)
 			}
+			stalledClaimCleanupOnPanic = false
 			return false
 		}
 	}
@@ -6582,20 +7560,21 @@ func (s *Server) autoSuspendAgent(ctx context.Context, dispatcher AgentDispatche
 		RetainedActivity: preStopRetained,
 		SuspendReason:    string(reason),
 	}
-	if reason == state.SuspendReasonIdle {
+	if claimedAutoSuspend {
 		statusUpdate.IfIdleSuspendCommit = &claimUntil
 	} else {
 		statusUpdate.IfNoActiveIdleClaim = true
 	}
-	// ClaimIdleSuspend commits the idle suspend's intent: once
-	// DispatchAgentStop succeeds, the stop is irreversible and run_intent is
-	// never reverted to running. Only a run change, delete/reincarnation,
+	// ClaimIdleSuspend / ClaimStalledSuspend commits the auto-suspend's intent:
+	// once DispatchAgentStop succeeds, the stop is irreversible and run_intent
+	// is never reverted to running. Only a run change, delete/reincarnation,
 	// foreign start claim, or concurrent user lifecycle action (which clears
 	// idle_suspend_claim_until) skips recording phase=suspended. A failed
 	// record write is retried (recordIdleSuspendCommit) and, if it still
-	// fails, left to sweep recovery with the claim kept.
+	// fails, left to sweep recovery with the claim kept (when idle_suspend is
+	// enabled; otherwise the stalled claim is cleared on final failure).
 	var recorded bool
-	if reason == state.SuspendReasonIdle {
+	if reason == state.SuspendReasonIdle || s.experimentEnabled(experiments.IdleSuspend) {
 		recorded, err = s.recordIdleSuspendCommit(ctx, agent.ID, stopRunID, claimUntil, statusUpdate)
 	} else {
 		recorded, err = s.recordStopStatus(ctx, agent.ID, stopRunID, "auto-suspend", statusUpdate)
@@ -6613,19 +7592,29 @@ func (s *Server) autoSuspendAgent(ctx context.Context, dispatcher AgentDispatche
 			s.revokeSuspendedCredentials(ctx, agent.ID)
 		}
 		releaseClaim()
+		if claimedAutoSuspend && reason != state.SuspendReasonIdle && !s.experimentEnabled(experiments.IdleSuspend) {
+			s.clearIdleSuspendClaimBestEffort(ctx, agent.ID)
+		}
+		stalledClaimCleanupOnPanic = false
 		return false
 	}
 	if !recorded {
 		releaseClaim()
+		if claimedAutoSuspend && reason != state.SuspendReasonIdle && !s.experimentEnabled(experiments.IdleSuspend) {
+			s.clearIdleSuspendClaimBestEffort(ctx, agent.ID)
+		}
+		stalledClaimCleanupOnPanic = false
 		return false
 	}
 
 	s.completeAutoSuspendRecord(ctx, agent, stopRunID, reason)
 	s.persistSuspendScreen(ctx, agent.ID, captured)
 	releaseClaim()
-	if claimedIdle {
+	if claimedAutoSuspend {
 		s.clearIdleSuspendClaimBestEffort(ctx, agent.ID)
 	}
+	stalledClaimCleanupOnPanic = false
+	endAutoSuspend()
 	// Non-blocking in-memory publish; final step of auto-suspend.
 	s.events.PublishAgentStatus(ctx, agent)
 	return true
@@ -6676,9 +7665,17 @@ func (s *Server) completeAutoSuspendRecord(ctx context.Context, agent *store.Age
 	// A suspended agent has no running container: release its
 	// max_agents_per_broker reservation (ptone/scion#1963) and its
 	// max_agents_per_project one (ptone/scion#6033), mirroring
-	// suspendAgent's HTTP-path behavior.
-	s.releaseBrokerQuota(ctx, agent)
-	s.releaseProjectQuota(ctx, agent)
+	// suspendAgent's HTTP-path behavior. Guarded conditionally on the
+	// suspended run, no start-kind claim, and a non-counted phase (when a
+	// superseded start claim is held, the caller's releaseSupersededClaim
+	// frees the idle slots once the claim clears).
+	cond := store.AgentReleaseCond{
+		ExpectedRunID:    stopRunID,
+		NoStartKindClaim: true,
+		NotCounted:       true,
+	}
+	_, _ = s.releaseBrokerQuotaIf(ctx, agent, cond)
+	_, _ = s.releaseProjectQuotaIf(ctx, agent, cond)
 }
 
 // scheduledEventRetention is how long non-pending scheduled events are kept
@@ -6736,7 +7733,10 @@ func (s *Server) purgeHandler() func(ctx context.Context) {
 	}
 }
 
-// MessageEventPayload is the JSON payload for "message" type scheduled events.
+// MessageEventPayload is the JSON payload for "message" type scheduled events
+// and event triggers (Stage 2 §5.7, §6.1).
+// Offline, QueueTTLSeconds, and UntrustedVars are trigger-only and refused for
+// schedules at authoring.
 type MessageEventPayload struct {
 	AgentID   string `json:"agentId,omitempty"`
 	AgentName string `json:"agentName,omitempty"`
@@ -6748,6 +7748,15 @@ type MessageEventPayload struct {
 	// permission a direct-message wake needs, under the event's
 	// authorization revision (authorizeScheduledWake).
 	Wake bool `json:"wake,omitempty"`
+	// Offline configures behavior when a trigger's target agent is offline:
+	// "skip" (default; Stage 1 behavior) or "queue" (Stage 2 §6.1).
+	Offline string `json:"offline,omitempty"`
+	// QueueTTLSeconds bounds how long an offline-queued trigger message waits
+	// for its target agent before expiring (60..172800, default 86400; §6.1).
+	QueueTTLSeconds int `json:"queueTtlSeconds,omitempty"`
+	// UntrustedVars lists untrusted event variable paths (or trailing ".*"
+	// prefixes) explicitly opted in for message-slot template rendering (§5.7).
+	UntrustedVars []string `json:"untrustedVars,omitempty"`
 }
 
 // errScheduledMessageRefused is the public refusal a deferred message fire
@@ -6768,19 +7777,20 @@ type DispatchAgentAckComment struct {
 // Schedules accept only agentName, template, task, branch, and noAuth; the
 // remaining fields are trigger-only and refused for schedules at authoring.
 type DispatchAgentEventPayload struct {
-	AgentName     string                   `json:"agentName,omitempty"`
-	NameConflict  string                   `json:"nameConflict,omitempty"`
-	Template      string                   `json:"template,omitempty"`
-	Task          string                   `json:"task,omitempty"`
-	Branch        string                   `json:"branch,omitempty"`
-	Labels        map[string]string        `json:"labels,omitempty"`
-	Ephemeral     bool                     `json:"ephemeral,omitempty"`
-	GithubToken   string                   `json:"githubToken,omitempty"`
-	AgentRole     string                   `json:"agentRole,omitempty"`
-	ReuseMessage  string                   `json:"reuseMessage,omitempty"`
-	AckComment    *DispatchAgentAckComment `json:"ackComment,omitempty"`
-	UntrustedVars []string                 `json:"untrustedVars,omitempty"`
-	NoAuth        bool                     `json:"noAuth,omitempty"`
+	AgentName       string                   `json:"agentName,omitempty"`
+	NameConflict    string                   `json:"nameConflict,omitempty"`
+	Template        string                   `json:"template,omitempty"`
+	Task            string                   `json:"task,omitempty"`
+	Branch          string                   `json:"branch,omitempty"`
+	Labels          map[string]string        `json:"labels,omitempty"`
+	Ephemeral       bool                     `json:"ephemeral,omitempty"`
+	GithubToken     string                   `json:"githubToken,omitempty"`
+	AgentRole       string                   `json:"agentRole,omitempty"`
+	AgentRoleSource string                   `json:"agentRoleSource,omitempty"`
+	ReuseMessage    string                   `json:"reuseMessage,omitempty"`
+	AckComment      *DispatchAgentAckComment `json:"ackComment,omitempty"`
+	UntrustedVars   []string                 `json:"untrustedVars,omitempty"`
+	NoAuth          bool                     `json:"noAuth,omitempty"`
 }
 
 // applyScheduledProjectDefaultGCPIdentity is the scheduler-path twin of the
@@ -7123,18 +8133,25 @@ func (s *Server) executeSchedule(ctx context.Context, sched store.Schedule, now 
 		}
 		log.Error("schedule-evaluator: invalid schedule timing",
 			"cron_expr", sched.CronExpr, "time_zone", sched.TimeZone, "error", err)
-		_ = s.store.UpdateScheduleAfterRun(ctx, sched.ID, now, time.Time{}, msg)
+		_ = s.store.UpdateScheduleAfterRun(ctx, sched.ID, now, time.Time{}, store.ScheduleRunError, msg)
 		return
 	}
 
-	// Create a one-shot event from the schedule
+	// Create a one-shot event from the schedule. A recurring fire is already
+	// claimed for immediate execution (never a future pending timer), so
+	// non-exec fires start in provisional status "firing" (ptone/scion#7734,
+	// ptone/scion#7791 c, ptone/scion#10592): a "pending" row would be replayed
+	// by loadPersistedTimers if the hub restarted or crashed after delivery,
+	// whereas "firing" is never replayed and is finalized on recovery.
+	firedAt := now
 	evt := store.ScheduledEvent{
 		ID:         api.NewUUID(),
 		ProjectID:  sched.ProjectID,
 		EventType:  sched.EventType,
 		FireAt:     now,
 		Payload:    sched.Payload,
-		Status:     store.ScheduledEventPending,
+		Status:     store.ScheduledEventFiring,
+		FiredAt:    &firedAt,
 		CreatedBy:  sched.CreatedBy,
 		ScheduleID: sched.ID,
 		// E.2b: every recurrence copies the schedule's current initiator
@@ -7148,54 +8165,43 @@ func (s *Server) executeSchedule(ctx context.Context, sched store.Schedule, now 
 		AuthorityCeiling: sched.AuthorityCeiling,
 	}
 
-	// A wake fire's event (ptone/scion#7734, ptone/scion#7791 c) is created in
-	// provisional status "firing", not pending and not prematurely fired: the
-	// fire can run for minutes, and a pending event would be replayed by
-	// loadPersistedTimers if the hub restarted or another replica started
-	// meanwhile, whereas creating it as "fired" would leave an unrecorded
-	// shutdown abandonment indistinguishable from a completed delivery.
 	detachedFire := s.scheduleFireDetaches(sched, evt)
 	execFire := sched.EventType == scheduledEventTypeExec
-	if detachedFire {
-		if execFire {
-			// For recurring exec (ptone/scion#7884), FireAt is the missed due time
-			// so runs >10m late skip with "missed window", and Status is "fired" so
-			// loadPersistedTimers never replays it while FinishScheduledExecRun,
-			// CompleteUnadmittedExecEvent and recoverUnadmittedExecEvents own its
-			// outcome lifecycle.
-			if sched.NextRunAt != nil && !sched.NextRunAt.IsZero() {
-				evt.FireAt = *sched.NextRunAt
-			}
-			evt.Status = store.ScheduledEventFired
-			firedAt := time.Now().UTC()
-			evt.FiredAt = &firedAt
-		} else {
-			evt.Status = store.ScheduledEventFiring
-			firedAt := now
-			evt.FiredAt = &firedAt
+	if detachedFire && execFire {
+		// For recurring exec (ptone/scion#7884), FireAt is the missed due time
+		// so runs >10m late skip with "missed window", and Status is "fired" so
+		// loadPersistedTimers never replays it while FinishScheduledExecRun,
+		// CompleteUnadmittedExecEvent and recoverUnadmittedExecEvents own its
+		// outcome lifecycle.
+		if sched.NextRunAt != nil && !sched.NextRunAt.IsZero() {
+			evt.FireAt = *sched.NextRunAt
 		}
+		evt.Status = store.ScheduledEventFired
+		execFiredAt := time.Now().UTC()
+		evt.FiredAt = &execFiredAt
 	}
 
 	if err := s.store.CreateScheduledEvent(ctx, &evt); err != nil {
 		log.Error("schedule-evaluator: failed to create event", "error", err)
-		_ = s.store.UpdateScheduleAfterRun(ctx, sched.ID, now, nextRunAt,
+		_ = s.store.UpdateScheduleAfterRun(ctx, sched.ID, now, nextRunAt, store.ScheduleRunError,
 			fmt.Sprintf("failed to create event: %v", err))
 		return
 	}
 
-	// A detached fire (wake or exec) can outlast the evaluator tick: advance
-	// next_run_at before it runs, so a later tick does not select the schedule
-	// again while it runs, and record its outcome on a context that outlives
-	// the tick's.
-	if detachedFire {
-		if err := s.store.AdvanceScheduleNextRun(ctx, sched.ID, nextRunAt); err != nil {
-			msg := fmt.Sprintf("failed to advance schedule before detached fire: %v", err)
-			log.Error("schedule-evaluator: failed to advance next run before a detached fire", "error", err)
-			failedAt := time.Now()
-			_ = s.store.UpdateScheduledEventStatus(ctx, evt.ID, store.ScheduledEventFailed, &failedAt, msg)
-			_ = s.store.UpdateScheduleAfterRun(ctx, sched.ID, now, nextRunAt, msg)
-			return
-		}
+	// Advance next_run_at at claim time (before delivery) for every recurring
+	// fire so a crash, restart, or slow fire cannot cause a later tick to
+	// double-fire this occurrence (ptone/scion#10592). If delivery fails, the
+	// failure is still recorded on the event and schedule while next_run_at
+	// remains at the next scheduled occurrence (standard cron semantics).
+	if err := s.store.AdvanceScheduleNextRun(ctx, sched.ID, nextRunAt); err != nil {
+		msg := fmt.Sprintf("failed to advance schedule before fire: %v", err)
+		log.Error("schedule-evaluator: failed to advance next run before fire", "error", err)
+		recordCtx, cancelRecord := context.WithTimeout(context.WithoutCancel(ctx), scheduledEventRecordTimeout)
+		defer cancelRecord()
+		failedAt := time.Now()
+		_ = s.store.UpdateScheduledEventStatus(recordCtx, evt.ID, store.ScheduledEventFailed, &failedAt, msg)
+		_ = s.store.UpdateScheduleAfterRun(recordCtx, sched.ID, now, nextRunAt, store.ScheduleRunError, msg)
+		return
 	}
 
 	// A wake or exec fire runs off the evaluator loop (review 3 of
@@ -7231,7 +8237,7 @@ func (s *Server) executeSchedule(ctx context.Context, sched store.Schedule, now 
 		_, _ = s.store.CompleteFiringScheduledEvent(recordCtx, evt.ID, store.ScheduledEventFailed, time.Now(), msg, sched.ID, now)
 		return
 	}
-	s.runScheduleFire(ctx, log, sched, evt, now, nextRunAt, nil)
+	s.runScheduleFire(ctx, log, sched, evt, now, time.Time{}, nil)
 }
 
 // scheduledDetachedFireStopGrace bounds how long shutdown waits for recurring
@@ -7262,7 +8268,11 @@ func (s *Server) runScheduleFire(ctx context.Context, log *slog.Logger, sched st
 	}()
 	// E.2b: mark this as deferred execution of the schedule, distinct from the
 	// initiator attribution just copied onto evt above.
-	exec := ExecutorContext{Kind: "schedule_evaluator", ID: "schedule:" + sched.ID}
+	execKind := "schedule_evaluator"
+	if evt.Manual {
+		execKind = "schedule_manual"
+	}
+	exec := ExecutorContext{Kind: execKind, ID: "schedule:" + sched.ID}
 	req := scheduledFireRequestWithSchedule(ctx, s, s.store, evt, &sched, exec)
 	handlerCtx, cancel := context.WithTimeout(
 		withFireHistoryCreator(ContextWithExecutor(ctx, exec), evt.CreatedBy),
@@ -7276,8 +8286,8 @@ func (s *Server) runScheduleFire(ctx context.Context, log *slog.Logger, sched st
 		defer func() {
 			if r := recover(); r != nil {
 				panicked = true
-				errMsg = fmt.Sprintf("handler panicked: %v", r)
-				log.Error("schedule-evaluator: event handler panicked", "panic", r)
+				errMsg = "handler panicked"
+				log.Error("schedule-evaluator: event handler panicked", "panic_type", fmt.Sprintf("%T", r))
 			}
 		}()
 		out = s.fireAction(handlerCtx, req)
@@ -7333,17 +8343,31 @@ func (s *Server) runScheduleFire(ctx context.Context, log *slog.Logger, sched st
 
 	firedAt := time.Now()
 	status := store.ScheduledEventFired
+	runStatus := store.ScheduleRunSuccess
 	switch {
 	case skipped:
 		status = store.ScheduledEventSkipped
+		runStatus = store.ScheduleRunSkipped
 	case errMsg != "":
 		status = store.ScheduledEventFailed
+		runStatus = store.ScheduleRunError
 	}
 	if !detachedFire {
+		// Detach post-delivery accounting from the tick/request context so a
+		// cancellation after delivery cannot strand the event or skip schedule
+		// accounting (ptone/scion#10592).
+		recordCtx, cancelRecord := context.WithTimeout(context.WithoutCancel(ctx), scheduledEventRecordTimeout)
+		defer cancelRecord()
 		// Update event status. If the handler returned an error, record as
 		// failed rather than fired — matches fireEvent semantics (O-R3-1).
-		_ = s.store.UpdateScheduledEventStatus(ctx, evt.ID, status, &firedAt, errMsg)
-		_ = s.store.UpdateScheduleAfterRun(ctx, sched.ID, now, nextRunAt, errMsg)
+		_ = s.store.UpdateScheduledEventStatus(recordCtx, evt.ID, status, &firedAt, errMsg)
+		if evt.Manual || nextRunAt.IsZero() {
+			// Manual run or recurring run whose next_run_at was already advanced
+			// at claim time: record outcome without touching next_run_at.
+			_ = s.store.RecordScheduleRun(recordCtx, sched.ID, now, runStatus, errMsg)
+		} else {
+			_ = s.store.UpdateScheduleAfterRun(recordCtx, sched.ID, now, nextRunAt, runStatus, errMsg)
+		}
 		return
 	}
 	// A detached fire may have outlasted the tick's context, or been aborted:
@@ -7358,6 +8382,25 @@ func (s *Server) runScheduleFire(ctx context.Context, log *slog.Logger, sched st
 		}
 		_, _ = s.store.CompleteFiringScheduledEvent(recordCtx, evt.ID, status, firedAt, errMsg, sched.ID, now)
 	})
+}
+
+func (s *Server) acquireManualScheduleRun(scheduleID string) bool {
+	s.manualScheduleRunsMu.Lock()
+	defer s.manualScheduleRunsMu.Unlock()
+	if s.manualScheduleRuns == nil {
+		s.manualScheduleRuns = make(map[string]struct{})
+	}
+	if _, exists := s.manualScheduleRuns[scheduleID]; exists {
+		return false
+	}
+	s.manualScheduleRuns[scheduleID] = struct{}{}
+	return true
+}
+
+func (s *Server) releaseManualScheduleRun(scheduleID string) {
+	s.manualScheduleRunsMu.Lock()
+	delete(s.manualScheduleRuns, scheduleID)
+	s.manualScheduleRunsMu.Unlock()
 }
 
 // registerSchedulerHandlers registers every periodic scheduler task on
@@ -7400,7 +8443,12 @@ func (s *Server) registerSchedulerHandlers() {
 	// applied live, and the handler skips the agent purge while it is 0.
 	// The scheduled-event purge inside it always runs.
 	s.scheduler.RegisterRecurringSingleton("soft-delete-purge", 60, store.LockSoftDeletePurge, s.purgeHandler())
+	// Tokenomics P6.2 deletion custody-hold retry singleton (ptone/scion#9254):
+	// re-dispatches held agent deletes every minute according to per-agent
+	// exponential backoff (1m..1h) until harvest succeeds or force-deleted.
+	s.scheduler.RegisterRecurringSingleton(deletionHoldRetryJobName, 1, store.LockDeletionHoldRetry, s.deletionHoldRetryHandler())
 	s.scheduler.RegisterRecurringSingleton("scheduled-exec-run-sweep", 1, store.LockScheduledExecRunSweep, s.scheduledExecRunSweepHandler())
+	s.scheduler.RegisterRecurringSingleton("command-run-sweep", 1, store.LockCommandRunSweep, s.commandRunSweepHandler())
 	s.scheduler.RegisterRecurringSingleton("schedule-evaluator", 1, store.LockScheduleEvaluator, s.evaluateSchedulesHandler())
 	s.scheduler.RegisterRecurringSingleton("broker-heartbeat-timeout", 5, store.LockBrokerHeartbeatTimeout, s.brokerHeartbeatTimeoutHandler())
 	s.scheduler.RegisterRecurringSingleton("broker-affinity-reap", 5, store.LockBrokerAffinityReap, s.brokerAffinityReapHandler())
@@ -7420,6 +8468,8 @@ func (s *Server) registerSchedulerHandlers() {
 	// on every path; this deletes its row and releases its held value.
 	s.registerPendingSecretExpiry(s.scheduler)
 	s.registerSecretRequestExpiry(s.scheduler)
+	s.registerRuleProposalExpiry(s.scheduler)
+	s.registerTrajectoryManifestRepair(s.scheduler)
 	// Not a singleton: this instance can only self-heal the providers of
 	// brokers it personally holds a live local control-channel socket for
 	// (see brokerProviderSelfHealHandler), so every instance must run it.
@@ -7430,6 +8480,49 @@ func (s *Server) registerSchedulerHandlers() {
 	// the handler runs a tick only while the sweep is active and once
 	// tick_interval_minutes have passed since the last one.
 	s.scheduler.RegisterRecurringSingleton("chat-retention", 1, store.LockChatRetention, s.chatRetentionHandler())
+	// Settled-decision retention (hub.decision_retention, ptone/scion#8984):
+	// checked every minute; the handler runs a tick only while experiment,
+	// enabled, and a retention window are all active and tick_interval_minutes
+	// have elapsed.
+	s.scheduler.RegisterRecurringSingleton("decision-retention", 1, store.LockDecisionRetention, s.decisionRetentionHandler())
+	// Bounded Hub DB usage-ledger retention (tokenomics.usage_ledger, ptone/scion#9237):
+	// checked every minute as a single-leader singleton (LockUsageRetention);
+	// enforces sweep_interval between completed passes and continues across
+	// ticks within a bounded per-tick budget until every target drains.
+	s.scheduler.RegisterRecurringSingleton(
+		usageRetentionJobName,
+		1,
+		store.LockUsageRetention,
+		s.usageRetentionHandler(),
+	)
+	// Hub-to-object-storage analytics export (tokenomics.analytics_export,
+	// ptone/scion#9262): checked every minute as a single-leader singleton
+	// (LockAnalyticsExport); enforces telemetry.analytics_export.tick_interval
+	// per stream (default 5m).
+	s.scheduler.RegisterRecurringSingleton(
+		analyticsExportJobName,
+		1,
+		store.LockAnalyticsExport,
+		s.analyticsExportHandler(),
+	)
+	// Hub Cloud Logging agent.usage forwarder (tokenomics.cloud_logging_usage_forwarder,
+	// ptone/scion#9262): checked every minute as a single-leader singleton
+	// (LockCloudLoggingUsageForwarder); requires Cloud Logging to be configured.
+	s.scheduler.RegisterRecurringSingleton(
+		usageCloudLoggingForwarderJobName,
+		1,
+		store.LockCloudLoggingUsageForwarder,
+		s.usageCloudLoggingForwarderHandler(),
+	)
+	// Pooled user-group budget seed reconciliation (tokenomics.token_budgets,
+	// ptone/scion#9243, D6): runs nightly (24h) as a singleton to enqueue any
+	// missing or incomplete pre-activation seeds; never re-SETs finalized seeds.
+	s.scheduler.RegisterRecurringSingleton(
+		usageGroupSeedReconcileJobName,
+		24*60,
+		store.LockUsageGroupSeedReconcile,
+		s.usageGroupSeedReconcileHandler(),
+	)
 	s.scheduler.RegisterRecurringSingleton("exposed-ports-sweep", 5, store.LockExposedPortsSweep, s.exposedPortsSweepHandler())
 	s.scheduler.RegisterRecurringSingleton("notification-dispatch-sweep", 5, store.LockNotificationDispatchSweep, s.notificationDispatchSweepHandler())
 	s.scheduler.RegisterRecurringSingleton("notification-orphan-gc", 60, store.LockNotificationOrphanGC, s.notificationOrphanGCHandler())
@@ -7444,6 +8537,11 @@ func (s *Server) registerSchedulerHandlers() {
 	s.scheduler.RegisterRecurringSingleton("broker-quota-reconcile", 60, store.LockBrokerQuotaReconcile, s.reconcileQuotaReservations)
 	s.scheduler.RegisterRecurringSingleton("reincarnation-sweep", 5, store.LockReincarnationSweep, s.reincarnationSweepHandler())
 	s.scheduler.RegisterRecurringSingleton("start-claim-reaper", 1, store.LockStartClaimReaper, s.startClaimReaperHandler())
+	s.scheduler.RegisterRecurringSingleton("maintenance-claim-reaper", 1, store.LockMaintenanceClaimReaper, s.maintenanceClaimReaperHandler())
+	// Resumable upload session expiry and staging cleanup (ptone/scion#8654 §3.7):
+	// runs every minute regardless of hub.large_uploads state so in-flight
+	// sessions still drain if the experiment is turned off.
+	s.scheduler.RegisterRecurringSingleton(uploadSessionSweepJobName, 1, store.LockUploadSessionSweep, s.uploadSessionSweepHandler())
 	// Daily (24 h) report-only scan for orphaned agent directories on mounted
 	// shared NFS project storage (ptone/scion#7932); gated by
 	// hub.runtime_orphan_reconcile.
@@ -7454,6 +8552,11 @@ func (s *Server) registerSchedulerHandlers() {
 	// hub.user_delete_force_cascade is on, so deletions accepted while it
 	// was on complete (see userDeletionReconcileHandler).
 	s.scheduler.RegisterRecurring("user-deletion-reconcile", 1, s.userDeletionReconcileHandler())
+	// Workspace migration reconciler (ptone/scion#10857): every minute, on
+	// every replica (atomic CAS lease takeover makes concurrent runs safe).
+	// Gated inside the handler per design §6 (runs only when
+	// hub.workspace_migration is enabled or active rows exist).
+	s.scheduler.RegisterRecurring("workspace-migration-reconcile", 1, s.workspaceMigrationReconcileHandler())
 	go func() {
 		// Bounded: a store that does not answer at startup must not leave
 		// this goroutine behind.
@@ -7496,6 +8599,9 @@ func (s *Server) registerSchedulerHandlers() {
 	// Register GitHub App health check if the app is configured
 	s.syncGitHubAppHealthCheckSchedule()
 
+	// Register Jira Cloud health sweep if a Jira site is configured
+	s.syncJiraHealthCheckSchedule()
+
 	// Register the scheduled release update check unless the update policy
 	// is disabled. The handler skips hubs whose effective mode is git.
 	mc := s.config.MaintenanceConfig
@@ -7519,6 +8625,16 @@ func (s *Server) registerSchedulerHandlers() {
 			s.releaseUpdateCheckHandler(),
 		)
 	}
+
+	// Always register the daily release auto-update singleton (~10 min).
+	// The handler reads system.auto_update on each tick so UI toggles take
+	// effect without a restart even when the hub booted with policy disabled.
+	s.scheduler.RegisterRecurringSingleton(
+		"release-auto-update",
+		releaseAutoUpdateIntervalMinutes,
+		store.LockReleaseAutoUpdate,
+		s.releaseAutoUpdateHandler(),
+	)
 }
 
 // StartBackgroundServices initializes and starts the scheduler and notification
@@ -7527,6 +8643,10 @@ func (s *Server) registerSchedulerHandlers() {
 // not invoked in that case.
 func (s *Server) StartBackgroundServices(ctx context.Context) {
 	s.mu.Lock()
+	if s.cleanupStarted {
+		s.mu.Unlock()
+		return
+	}
 	if s.startTime.IsZero() {
 		s.startTime = time.Now()
 	}
@@ -7549,6 +8669,10 @@ func (s *Server) StartBackgroundServices(ctx context.Context) {
 	sched := NewScheduler(s.store, logging.Subsystem("hub.scheduler"), schedOpts...)
 	sched.srv = s
 	s.mu.Lock()
+	if s.cleanupStarted {
+		s.mu.Unlock()
+		return
+	}
 	s.scheduler = sched
 	s.mu.Unlock()
 	s.registerSchedulerHandlers()
@@ -7559,6 +8683,14 @@ func (s *Server) StartBackgroundServices(ctx context.Context) {
 	// identity before serving traffic.
 	if _, err := s.ScanReservedGCPServiceAccounts(ctx); err != nil {
 		slog.Warn("startup scan for reserved GCP service accounts completed with errors", "error", err)
+	}
+
+	// Read-only one-shot scan at hosted Hub startup logging agent IDs whose
+	// stored absolute workspace does not match their resolved project workspace.
+	if !s.workstation {
+		if _, err := s.ScanHostedExplicitWorkspaces(ctx); err != nil {
+			slog.Warn("startup scan for hosted explicit workspaces completed with errors", "error", err)
+		}
 	}
 
 	// Check stored timestamps (SQLite) and, when some are not canonical UTC,
@@ -7598,9 +8730,20 @@ func (s *Server) StartBackgroundServices(ctx context.Context) {
 		if dbp, ok := s.store.(interface{ DB() *sql.DB }); ok {
 			stop := dbmetrics.StartPoolSampler(ctx, rec, dbmetrics.PoolStore, dbp.DB(), 0)
 			s.mu.Lock()
+			if s.cleanupStarted {
+				s.mu.Unlock()
+				stop()
+				return
+			}
 			s.stopPoolSampler = stop
 			s.mu.Unlock()
 		}
+	}
+
+	// Sweep any stale host-side SSH git temp key directories left behind by a
+	// previous crashed Hub process (best-effort; counts only).
+	if removed, failed := util.SweepStaleHostGitSSHDirs(util.DefaultStaleHostGitSSHDirAge); removed > 0 || failed > 0 {
+		slog.Info("swept stale host git ssh temp directories", "removed", removed, "failed", failed)
 	}
 
 	// Reap abandoned pending artifact versions (exits when ctx is cancelled).
@@ -7609,6 +8752,10 @@ func (s *Server) StartBackgroundServices(ctx context.Context) {
 	// Collect unreferenced template blobs and abandoned staged uploads
 	// (exits when ctx is cancelled).
 	s.startTemplateBlobGC(ctx)
+
+	// Collect unrooted Scion Application snapshots, manifests, blobs, and M2
+	// shared-root trees after the 24h grace period (exits when ctx is cancelled).
+	s.startAppSnapshotGC(ctx)
 
 	// Start rate limiter cleanup goroutines (exit when ctx is cancelled).
 	if s.gcpTokenRateLimiter != nil {
@@ -7626,11 +8773,22 @@ func (s *Server) StartBackgroundServices(ctx context.Context) {
 	if s.externalBearerRateLimiter != nil {
 		s.externalBearerRateLimiter.StartCleanup(ctx)
 	}
+	if s.githubAppSetupRateLimiter != nil {
+		s.githubAppSetupRateLimiter.StartCleanup(ctx)
+	}
+	if s.sshKeyScanRateLimiter != nil {
+		s.sshKeyScanRateLimiter.StartCleanup(ctx)
+	}
+	if s.scimRateLimiter != nil {
+		s.scimRateLimiter.StartCleanup(ctx)
+	}
+	s.bindProxyUserCacheInvalidationEvents()
 	if s.cspReportLimiter != nil {
 		s.cspReportLimiter.StartCleanup(ctx)
 	}
 	if s.webhookIngress != nil {
 		s.webhookIngress.StartBackground(ctx)
+		s.startWebhookEndpointInvalidationSubscriber(ctx)
 	}
 
 	// Start OIDC key cleanup loop to remove expired rotated keys from JWKS.
@@ -7698,8 +8856,20 @@ func (s *Server) StartBackgroundServices(ctx context.Context) {
 	// Start the lifecycle outbox drainer, only when it has work.
 	s.startLifecycleEvents(ctx)
 
+	// Reconcile Tokenomics usage ledger attribution hook and idempotent active-run backfill.
+	s.reconcileUsageLedger(ctx)
+
+	// Reconcile Tokenomics raw-token budget limit definitions when enabled (P3.1, D5).
+	s.reconcileTokenBudgets(ctx)
+
+	// Start the usage.budget_suspend queue drainer when token budgets are enabled (P3.2 B2).
+	s.startBudgetSuspendDrainer(ctx)
+
 	// Start the trigger.event queue drainer when hub.triggers is enabled.
 	s.startTriggerDrainer(ctx)
+
+	// Reconcile any expired workspace migrations on hub startup (gated per §6).
+	s.startWorkspaceMigrationStartupReconcile(ctx)
 }
 
 func (s *Server) Start(ctx context.Context) error {
@@ -7787,6 +8957,21 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	// no-op if it already ran.
 	_ = s.CleanupBackgroundResources(ctx)
 
+	// After the drain: wait for any in-flight async token-budget re-evaluations
+	// and breach handlers (honouring the shutdown ctx) before closing the audit
+	// writer / store.
+	s.stopBudgetSuspendDrainer(ctx)
+	s.mu.RLock()
+	budgetEval := s.tokenBudgetEvaluator
+	budgetBreach := s.budgetBreachHandler
+	s.mu.RUnlock()
+	if budgetEval != nil {
+		_ = budgetEval.WaitReevalContext(ctx)
+	}
+	if budgetBreach != nil {
+		_ = budgetBreach.WaitContext(ctx)
+	}
+
 	// After the drain: close the audit writer (bounded by its own drain
 	// timeout; idempotent).
 	_ = s.CloseAuditWriter(ctx)
@@ -7856,14 +9041,17 @@ func (s *Server) CloseAuditWriter(ctx context.Context) error {
 func (s *Server) CleanupBackgroundResources(ctx context.Context) error {
 	s.cleanupOnce.Do(func() {
 		// Fields whose setters take s.mu.Lock are snapshotted once here
-		// and only the locals are used below. Those setters
-		// (StartBackgroundServices, StartNotificationDispatcher,
-		// StartLifecycleHookEvaluator, StartMessageBroker,
-		// InitPresenceManager, SetEventPublisher, SetCommandBus) can run
-		// on the startup goroutine while this runs on shutdown during
-		// startup, and cleanupOnce does not order them. The other fields
-		// used below are set in New(), before any caller can reach this.
-		s.mu.RLock()
+		// and only the locals are used below. Setting s.cleanupStarted
+		// in the same critical section ensures any concurrent or later
+		// call to those setters (StartBackgroundServices,
+		// StartNotificationDispatcher, StartLifecycleHookEvaluator,
+		// StartMessageBroker, SetMessageBrokerProxy,
+		// InitPresenceManager, SetEventPublisher, SetCommandBus) sees
+		// cleanup has begun and installs nothing that would go
+		// unstopped. The other fields used below are set in New(),
+		// before any caller can reach this.
+		s.mu.Lock()
+		s.cleanupStarted = true
 		cc := s.controlChannel
 		stopPoolSampler := s.stopPoolSampler
 		scheduler := s.scheduler
@@ -7873,7 +9061,7 @@ func (s *Server) CleanupBackgroundResources(ctx context.Context) error {
 		presenceManager := s.presenceManager
 		events := s.events
 		commandBus := s.commandBus
-		s.mu.RUnlock()
+		s.mu.Unlock()
 
 		slog.Info("Cleaning up Hub resources...")
 
@@ -7897,6 +9085,7 @@ func (s *Server) CleanupBackgroundResources(ctx context.Context) error {
 		// Stop the lifecycle drainer after its bounded final pass, while
 		// the store is still open.
 		s.stopLifecycleEvents(ctx)
+		s.stopUsageLedger()
 
 		// Stop the DB pool-stats sampler. Safe to call more than once: it
 		// wraps either a context.CancelFunc or a no-op from
@@ -7915,6 +9104,11 @@ func (s *Server) CleanupBackgroundResources(ctx context.Context) error {
 		// Cancel server-lifetime context to stop background goroutines
 		if s.ctxCancel != nil {
 			s.ctxCancel()
+		}
+
+		// Stop any pending HA integration update pollers and timeout timers.
+		if s.updateTracker != nil {
+			s.updateTracker.StopAll()
 		}
 
 		// Let a scheduled chat message being delivered finish (bounded)
@@ -7947,6 +9141,7 @@ func (s *Server) CleanupBackgroundResources(ctx context.Context) error {
 		// interrupted and its temporary file removed before the process exits.
 		s.stopStoredTimestampCheck()
 		s.stopGitHubAppIdentityInit()
+		s.unbindProxyUserCacheInvalidationEvents()
 
 		// Likewise for an auto-suspend in flight; the cancelled ctx above
 		// already stops new ones from starting.
@@ -7978,10 +9173,14 @@ func (s *Server) CleanupBackgroundResources(ctx context.Context) error {
 		if scheduler != nil {
 			scheduler.Stop()
 		}
+		s.waitJiraHealthSweepPrompt(ctx)
 		s.stopUserDeletionWork(ctx)
+		s.stopWorkspaceMigrationWork(ctx)
 		s.stopTriggerDrainer(ctx)
+		s.stopGroupBudgetSeedDrainer(ctx)
 		s.stopScheduledDetachedFires(ctx)
 		s.stopScheduledExecRuns(ctx)
+		s.stopCommandRuns(ctx)
 		if notificationDispatcher != nil {
 			notificationDispatcher.Stop()
 		}
@@ -7999,6 +9198,9 @@ func (s *Server) CleanupBackgroundResources(ctx context.Context) error {
 		}
 		if s.teamsLinkService != nil {
 			s.teamsLinkService.Close()
+		}
+		if s.slackLinkService != nil {
+			s.slackLinkService.Close()
 		}
 		// Stop the B3 preview engine's nonce cleanup goroutine.
 		if s.previewService != nil {
@@ -8117,7 +9319,7 @@ func (s *Server) runMembershipMigration(ctx context.Context) error {
 	// steps cannot leave the database without D4 enforcement. Both SQLite
 	// and PostgreSQL support transactional DDL (DROP INDEX, CREATE INDEX)
 	// and DML (UPDATE) within the same transaction.
-	tx, err := db.BeginTx(ctx, nil)
+	tx, err := txdiag.BeginTx(ctx, db, nil)
 	if err != nil {
 		return fmt.Errorf("D4 membership index: begin transaction failed (fail-closed): %w", err)
 	}
@@ -8218,6 +9420,7 @@ func (s *Server) registerRoutes() {
 
 	s.mux.HandleFunc("/api/v1/projects", s.guarded("/api/v1/projects", s.handleProjects))
 	s.mux.HandleFunc("/api/v1/projects/register", s.guarded("/api/v1/projects/register", s.handleProjectRegister))
+	s.mux.HandleFunc("/api/v1/projects/import", s.guarded("/api/v1/projects/import", s.requireExperiment(experiments.ProjectTemplateBundles, s.handleProjectImport)))
 	// Project-nested routes: /api/v1/projects/{projectId}/agents, /api/v1/projects/{projectId}/env, etc.
 	// This handler must come before the generic project-by-id handler
 	s.mux.HandleFunc("/api/v1/projects/", s.guarded("/api/v1/projects/", s.handleProjectRoutes))
@@ -8328,9 +9531,19 @@ func (s *Server) registerRoutes() {
 
 	// Profile decisions roll-up across member projects (/users/me/decisions)
 	s.mux.HandleFunc("/api/v1/users/me/decisions", s.guarded("/api/v1/users/me/decisions", s.withDecisionsBellReconcile(s.handleUserMeDecisions)))
+	s.mux.HandleFunc("/api/v1/users/me/decisions/suggestions", s.guarded("/api/v1/users/me/decisions/suggestions", s.handleUserMeDecisionSuggestions))
+
+	// Profile secret requests roll-up across member projects and DMs (/users/me/secret-requests)
+	s.mux.HandleFunc("/api/v1/users/me/secret-requests", s.guarded("/api/v1/users/me/secret-requests", s.handleUserMeActionInbox(&secretRequestActionInboxKind{srv: s})))
+
+	// Profile command requests roll-up for the caller as named approver (/users/me/command-requests)
+	s.mux.HandleFunc("/api/v1/users/me/command-requests", s.guarded("/api/v1/users/me/command-requests", s.handleUserMeActionInbox(&commandRequestActionInboxKind{srv: s})))
 
 	// Profile inbox summary across categories (/users/me/inbox/summary)
 	s.mux.HandleFunc("/api/v1/users/me/inbox/summary", s.guarded("/api/v1/users/me/inbox/summary", s.handleUserMeInboxSummary))
+
+	// User-wide best-effort inbox message stream (/users/me/messages/stream, gated by hub.mcp_server)
+	s.mux.HandleFunc("/api/v1/users/me/messages/stream", s.guarded("/api/v1/users/me/messages/stream", s.handleUserMeMessagesStream))
 
 	// User-scoped template endpoints (/users/me/templates)
 	s.mux.HandleFunc("/api/v1/users/me/templates", s.guarded("/api/v1/users/me/templates", s.handleUserMeTemplates))
@@ -8365,6 +9578,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/v1/admin/maintenance/operations", s.guarded("/api/v1/admin/maintenance/operations", s.handleAdminMaintenanceOps))
 	s.mux.HandleFunc("/api/v1/admin/maintenance/operations/", s.guarded("/api/v1/admin/maintenance/operations/", s.handleAdminMaintenanceOps))
 	s.mux.HandleFunc("/api/v1/admin/maintenance/migrations/", s.guarded("/api/v1/admin/maintenance/migrations/", s.handleAdminMaintenanceMigrations))
+	s.mux.HandleFunc("/api/v1/admin/attachments/backfill", s.guarded("/api/v1/admin/attachments/backfill", s.handleAdminAttachmentsBackfill))
 	s.mux.HandleFunc("/api/v1/admin/maintenance/check-updates", s.guarded("/api/v1/admin/maintenance/check-updates", s.handleCheckForUpdates))
 	s.mux.HandleFunc("/api/v1/admin/maintenance/update-available", s.guarded("/api/v1/admin/maintenance/update-available", s.handleUpdateAvailable))
 	s.mux.HandleFunc("/api/v1/admin/maintenance/restart", s.guarded("/api/v1/admin/maintenance/restart", s.handleAdminRestart))
@@ -8374,6 +9588,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/v1/admin/scheduler", s.guarded("/api/v1/admin/scheduler", s.handleAdminScheduler))
 	s.mux.HandleFunc("/api/v1/admin/allow-list", s.guarded("/api/v1/admin/allow-list", s.handleAdminAllowList))
 	s.mux.HandleFunc("/api/v1/admin/allow-list/", s.guarded("/api/v1/admin/allow-list/", s.handleAdminAllowListByEmail))
+	// Federated workload registration and listing (federation.project_visitors; 404 while off).
+	s.mux.HandleFunc("/api/v1/admin/federated-workloads", s.guarded("/api/v1/admin/federated-workloads", s.handleAdminFederatedWorkloads))
+	s.mux.HandleFunc("/api/v1/admin/federated-workloads/", s.guarded("/api/v1/admin/federated-workloads/", s.handleAdminFederatedWorkloadByID))
 	s.mux.HandleFunc("/api/v1/admin/users/invite/bulk", s.guarded("/api/v1/admin/users/invite/bulk", s.handleAdminUserInviteBulk))
 	s.mux.HandleFunc("/api/v1/admin/users/invite", s.guarded("/api/v1/admin/users/invite", s.handleAdminUserInvite))
 	s.mux.HandleFunc("/api/v1/admin/invites", s.guarded("/api/v1/admin/invites", s.handleAdminInvites))
@@ -8387,6 +9604,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/v1/admin/profiling", s.guarded("/api/v1/admin/profiling", s.handleAdminProfiling))
 	// Chat message retention settings (hub.chat_retention; 404 while off).
 	s.mux.HandleFunc("/api/v1/admin/chat-retention", s.guarded("/api/v1/admin/chat-retention", s.handleAdminChatRetention))
+	// Decision retention settings (hub.decision_retention; 404 while off).
+	s.mux.HandleFunc("/api/v1/admin/decision-retention", s.guarded("/api/v1/admin/decision-retention", s.handleAdminDecisionRetention))
 	s.mux.HandleFunc("/api/v1/admin/conduit/grant-keys/rotate", s.guarded("/api/v1/admin/conduit/grant-keys/rotate", s.handleAdminConduitGrantKeyRotate))
 	s.mux.HandleFunc("/api/v1/admin/conduit/grant-keys/revoke", s.guarded("/api/v1/admin/conduit/grant-keys/revoke", s.handleAdminConduitGrantKeyRevoke))
 	s.mux.HandleFunc("/api/v1/admin/keys/status", s.guarded("/api/v1/admin/keys/status", s.adminKeyStatusHandler()))
@@ -8424,19 +9643,36 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/v1/admin/usage/", s.guarded("/api/v1/admin/usage/", s.handleAdminUsageByLimit))
 	s.mux.HandleFunc("/api/v1/usage/me", s.guarded("/api/v1/usage/me", s.handleUsageMe))
 
+	// Tokenomics Track 1 usage read APIs (distinct from /api/v1/usage/me quota usage).
+	// /api/v1/usage is an exact-match pattern (no trailing slash) so it never shadows /api/v1/usage/me.
+	s.mux.HandleFunc("/api/v1/usage", s.guarded("/api/v1/usage", s.handleGlobalUsage))
+	s.mux.HandleFunc("/api/v1/me/usage", s.guarded("/api/v1/me/usage", s.handleMeUsage))
+	s.mux.HandleFunc("/api/v1/me/usage/budgets", s.guarded("/api/v1/me/usage/budgets", s.handleMeUsageBudgets))
+
+	// Hub pricing configuration admin APIs (behind tokenomics.pricing, ptone/scion#9266)
+	s.mux.HandleFunc("/api/v1/admin/pricing/overrides", s.guarded("/api/v1/admin/pricing/overrides", s.handleAdminPricingOverrides))
+	s.mux.HandleFunc("/api/v1/admin/pricing/overrides/", s.guarded("/api/v1/admin/pricing/overrides/", s.handleAdminPricingOverrideByID))
+	s.mux.HandleFunc("/api/v1/admin/pricing/aliases", s.guarded("/api/v1/admin/pricing/aliases", s.handleAdminPricingAliases))
+	s.mux.HandleFunc("/api/v1/admin/pricing/aliases/", s.guarded("/api/v1/admin/pricing/aliases/", s.handleAdminPricingAliasByID))
+	s.mux.HandleFunc("/api/v1/admin/pricing/catalog", s.guarded("/api/v1/admin/pricing/catalog", s.handleAdminPricingCatalog))
+	s.mux.HandleFunc("/api/v1/admin/pricing/quote", s.guarded("/api/v1/admin/pricing/quote", s.handleAdminPricingQuote))
+	s.mux.HandleFunc("/api/v1/admin/pricing/export", s.guarded("/api/v1/admin/pricing/export", s.handleAdminPricingExport))
+	s.mux.HandleFunc("/api/v1/admin/pricing/import", s.guarded("/api/v1/admin/pricing/import", s.handleAdminPricingImport))
+
 	// Role management (PR-C1)
 	s.mux.HandleFunc("/api/v1/admin/roles", s.guarded("/api/v1/admin/roles", s.handleAdminRoles))
 	s.mux.HandleFunc("/api/v1/admin/roles/export", s.guarded("/api/v1/admin/roles/export", s.handleAdminRolesExport))
 	s.mux.HandleFunc("/api/v1/admin/roles/import", s.guarded("/api/v1/admin/roles/import", s.handleAdminRolesImport))
 	s.mux.HandleFunc("/api/v1/admin/roles/", s.guarded("/api/v1/admin/roles/", s.handleAdminRoleByID))
 	s.mux.HandleFunc("/api/v1/admin/role-bindings", s.guarded("/api/v1/admin/role-bindings", s.handleAdminRoleBindings))
+	s.mux.HandleFunc("/api/v1/admin/role-bindings/replace", s.guarded("/api/v1/admin/role-bindings/replace", s.handleAdminRoleBindingsReplace))
 	s.mux.HandleFunc("/api/v1/admin/role-bindings/", s.guarded("/api/v1/admin/role-bindings/", s.handleAdminRoleBindingByID))
 	s.mux.HandleFunc("/api/v1/admin/permissions", s.guarded("/api/v1/admin/permissions", s.handleAdminPermissions))
-	s.mux.HandleFunc("/api/v1/admin/access-constraints", s.guarded("/api/v1/admin/access-constraints", s.handleAdminAccessConstraints))
-	s.mux.HandleFunc("GET /api/v1/admin/access-constraints/{id}/audit", s.guarded("GET /api/v1/admin/access-constraints/{id}/audit", s.handleAdminAccessConstraintAudit))
-	s.mux.HandleFunc("/api/v1/admin/access-constraints/", s.guarded("/api/v1/admin/access-constraints/", s.handleAdminAccessConstraintByID))
-	s.mux.HandleFunc("/api/v1/admin/access-constraint-previews", s.guarded("/api/v1/admin/access-constraint-previews", s.handleAdminAccessConstraintPreviews))
-	s.mux.HandleFunc("/api/v1/admin/access-constraint-previews/", s.guarded("/api/v1/admin/access-constraint-previews/", s.handleAdminAccessConstraintPreviews))
+	s.mux.HandleFunc("/api/v1/admin/access-constraints", s.guarded("/api/v1/admin/access-constraints", s.requireExperiment(experiments.AccessConstraints, s.handleAdminAccessConstraints)))
+	s.mux.HandleFunc("GET /api/v1/admin/access-constraints/{id}/audit", s.guarded("GET /api/v1/admin/access-constraints/{id}/audit", s.requireExperiment(experiments.AccessConstraints, s.handleAdminAccessConstraintAudit)))
+	s.mux.HandleFunc("/api/v1/admin/access-constraints/", s.guarded("/api/v1/admin/access-constraints/", s.requireExperiment(experiments.AccessConstraints, s.handleAdminAccessConstraintByID)))
+	s.mux.HandleFunc("/api/v1/admin/access-constraint-previews", s.guarded("/api/v1/admin/access-constraint-previews", s.requireExperiment(experiments.AccessConstraints, s.handleAdminAccessConstraintPreviews)))
+	s.mux.HandleFunc("/api/v1/admin/access-constraint-previews/", s.guarded("/api/v1/admin/access-constraint-previews/", s.requireExperiment(experiments.AccessConstraints, s.handleAdminAccessConstraintPreviews)))
 	s.mux.HandleFunc("/api/v1/admin/effective-access", s.guarded("/api/v1/admin/effective-access", s.handleAdminEffectiveAccess))
 	s.mux.HandleFunc("/api/v1/admin/effective-permissions", s.guarded("/api/v1/admin/effective-permissions", s.requireExperiment(experiments.EffectivePermissions, s.handleAdminEffectivePermissions)))
 
@@ -8453,6 +9689,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/v1/conversations", s.guarded("/api/v1/conversations", s.handleListConversations))
 	s.mux.HandleFunc("/api/v1/conversations/", s.guarded("/api/v1/conversations/", s.handleConversationRoutes))
 	s.mux.HandleFunc("/api/v1/conversations/resolve", s.guarded("/api/v1/conversations/resolve", s.handleConversationResolve))
+	s.mux.HandleFunc("/api/v1/conversations/bulk", s.guarded("/api/v1/conversations/bulk", s.handleConversationBulk))
 	// Project-scoped chat thread groups (ptone/scion#4424).
 	s.mux.HandleFunc("/api/v1/thread-groups", s.guarded("/api/v1/thread-groups", s.handleThreadGroups))
 	s.mux.HandleFunc("/api/v1/thread-groups/", s.guarded("/api/v1/thread-groups/", s.handleThreadGroupRoutes))
@@ -8481,7 +9718,7 @@ func (s *Server) registerRoutes() {
 		s.mux.HandleFunc("/api/v1/chat/user-prefs", s.guarded("/api/v1/chat/user-prefs", s.chatRoute(s.handleChatUserPrefs)))
 		s.mux.HandleFunc("/api/v1/chat/presence", s.guarded("/api/v1/chat/presence", s.chatRoute(s.handleChatPresence)))
 		s.mux.HandleFunc("/api/v1/chat/search", s.guarded("/api/v1/chat/search", s.chatRoute(s.handleChatSearch)))
-		// Starred messages (web.chat_starred_messages; 404 while off).
+		// Starred messages.
 		s.mux.HandleFunc("/api/v1/chat/stars", s.guarded("/api/v1/chat/stars", s.chatRoute(s.handleChatStars)))
 		s.mux.HandleFunc("/api/v1/chat/stars/", s.guarded("/api/v1/chat/stars/", s.chatRoute(s.handleChatStarRoutes)))
 		s.mux.HandleFunc("/api/v1/chat/starred-conversations", s.guarded("/api/v1/chat/starred-conversations", s.chatRoute(s.handleChatStarredConversations)))
@@ -8496,8 +9733,14 @@ func (s *Server) registerRoutes() {
 	// Secret request responder endpoints (hub.agent_secrets; 404 while off).
 	s.mux.HandleFunc("/api/v1/secret-requests/", s.guarded("/api/v1/secret-requests/", s.handleSecretRequestRoutes))
 
+	// Command request responder endpoints (hub.command_requests; 404 while off).
+	s.mux.HandleFunc("/api/v1/command-requests/", s.guarded("/api/v1/command-requests/", s.handleCommandRequestRoutes))
+
 	// Attachment delivery capability redemption by brokers (ptone/scion#4596).
 	s.mux.HandleFunc("/api/v1/attachment-deliveries/", s.guarded("/api/v1/attachment-deliveries/", s.handleAttachmentDelivery))
+
+	// Scion Application snapshot manifest & blob URLs for Runtime Brokers (ptone/scion#11027).
+	s.mux.HandleFunc("/api/v1/apps/snapshots/", s.guarded("/api/v1/apps/snapshots/", s.handleAppSnapshots))
 
 	// WebSocket control channel endpoint for Runtime Brokers
 	s.mux.HandleFunc("/api/v1/runtime-brokers/connect", s.guarded("/api/v1/runtime-brokers/connect", s.handleRuntimeBrokerConnect))
@@ -8520,6 +9763,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/v1/agent/secret-requests", s.guarded("/api/v1/agent/secret-requests", s.handleAgentSecretRequestRoutes))
 	s.mux.HandleFunc("/api/v1/agent/secret-requests/", s.guarded("/api/v1/agent/secret-requests/", s.handleAgentSecretRequestRoutes))
 
+	// Agent self-service command-request list and withdraw (agent token auth; 404 when hub.command_requests is off)
+	s.mux.HandleFunc("/api/v1/agent/command-requests", s.guarded("/api/v1/agent/command-requests", s.handleAgentCommandRequestRoutes))
+	s.mux.HandleFunc("/api/v1/agent/command-requests/", s.guarded("/api/v1/agent/command-requests/", s.handleAgentCommandRequestRoutes))
+
 	// Public settings endpoint (no auth required for telemetry default, etc.)
 	s.mux.HandleFunc("/api/v1/settings/public", s.guarded("/api/v1/settings/public", s.handlePublicSettings))
 
@@ -8536,6 +9783,9 @@ func (s *Server) registerRoutes() {
 	// Profiling switches the web client acts on, for signed-in callers.
 	s.mux.HandleFunc("/api/v1/profiling", s.guarded("/api/v1/profiling", s.handleProfiling))
 
+	// Built-in SaaS SCM provider host table for signed-in callers (ptone/scion#1421).
+	s.mux.HandleFunc("GET /api/v1/scm/providers", s.guarded("GET /api/v1/scm/providers", s.requireExperiment(experiments.SCMMultiProvider, s.handleListSCMProviders)))
+
 	// GitHub App integration endpoints: method-aware permission enforcement.
 	// Read operations use hub.github_app.read; mutations use hub.github_app.update.
 	s.mux.HandleFunc("GET /api/v1/github-app", s.guarded("GET /api/v1/github-app", s.handleGetGitHubApp))
@@ -8550,8 +9800,52 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/github-app/repo-routing", s.guarded("GET /api/v1/github-app/repo-routing", s.requireGitHubTriggers(s.handleListGitHubAppRepoRouting)))
 	s.mux.HandleFunc("PUT /api/v1/github-app/repo-routing/{owner}/{repo}", s.guarded("PUT /api/v1/github-app/repo-routing/{owner}/{repo}", s.requireGitHubTriggers(s.handlePutGitHubAppRepoRouting)))
 	s.mux.HandleFunc("DELETE /api/v1/github-app/repo-routing/{owner}/{repo}", s.guarded("DELETE /api/v1/github-app/repo-routing/{owner}/{repo}", s.requireGitHubTriggers(s.handleDeleteGitHubAppRepoRouting)))
-	s.mux.HandleFunc("GET /api/v1/trigger-presets", s.guarded("GET /api/v1/trigger-presets", s.requireGitHubTriggers(s.handleListTriggerPresets)))
-	s.mux.HandleFunc("POST /api/v1/trigger-presets/compile", s.guarded("POST /api/v1/trigger-presets/compile", s.requireGitHubTriggers(s.handleCompileTriggerPreset)))
+	s.mux.HandleFunc("GET /api/v1/trigger-presets", s.guarded("GET /api/v1/trigger-presets", s.requireAnyTriggerPresets(s.handleListTriggerPresets)))
+	s.mux.HandleFunc("POST /api/v1/trigger-presets/compile", s.guarded("POST /api/v1/trigger-presets/compile", s.requireAnyTriggerPresets(s.handleCompileTriggerPreset)))
+
+	// Jira Cloud integration endpoints (ptone/scion#10054, Phases A1-A3).
+	// Gated behind hub.jira_integration; read uses hub.jira.read, mutations use hub.jira.update.
+	s.mux.HandleFunc("GET /api/v1/jira", s.guarded("GET /api/v1/jira", s.requireExperiment(experiments.JiraIntegration, s.handleGetJira)))
+	s.mux.HandleFunc("PUT /api/v1/jira", s.guarded("PUT /api/v1/jira", s.requireExperiment(experiments.JiraIntegration, s.handleUpdateJira)))
+	s.mux.HandleFunc("DELETE /api/v1/jira", s.guarded("DELETE /api/v1/jira", s.requireExperiment(experiments.JiraIntegration, s.handleDeleteJira)))
+	s.mux.HandleFunc("POST /api/v1/jira/webhook-secret/rotate", s.guarded("POST /api/v1/jira/webhook-secret/rotate", s.requireExperiment(experiments.JiraIntegration, s.handleRotateJiraWebhookSecret)))
+	s.mux.HandleFunc("GET /api/v1/jira/links", s.guarded("GET /api/v1/jira/links", s.requireExperiment(experiments.JiraIntegration, s.handleListJiraLinks)))
+	s.mux.HandleFunc("GET /api/v1/jira/service-accounts", s.guarded("GET /api/v1/jira/service-accounts", s.requireExperiment(experiments.JiraIntegration, s.handleListJiraServiceAccounts)))
+	s.mux.HandleFunc("POST /api/v1/jira/service-accounts", s.guarded("POST /api/v1/jira/service-accounts", s.requireExperiment(experiments.JiraIntegration, s.handleCreateJiraServiceAccount)))
+	s.mux.HandleFunc("PUT /api/v1/jira/service-accounts/{id}", s.guarded("PUT /api/v1/jira/service-accounts/{id}", s.requireExperiment(experiments.JiraIntegration, s.handleUpdateJiraServiceAccount)))
+	s.mux.HandleFunc("DELETE /api/v1/jira/service-accounts/{id}", s.guarded("DELETE /api/v1/jira/service-accounts/{id}", s.requireExperiment(experiments.JiraIntegration, s.handleDeleteJiraServiceAccount)))
+	s.mux.HandleFunc("POST /api/v1/jira/service-accounts/{id}/verify", s.guarded("POST /api/v1/jira/service-accounts/{id}/verify", s.requireExperiment(experiments.JiraIntegration, s.handleVerifyJiraServiceAccount)))
+
+	// SCIM 2.0 provisioning admin control plane (GoogleCloudPlatform/scion#6159).
+	// Gated behind hub.scim_provisioning; super-admin only (hub.scim.read / hub.scim.update).
+	s.mux.HandleFunc("GET /api/v1/admin/scim/config", s.guarded("GET /api/v1/admin/scim/config", s.requireExperiment(experiments.SCIMProvisioning, s.handleGetSCIMConfig)))
+	s.mux.HandleFunc("PUT /api/v1/admin/scim/config", s.guarded("PUT /api/v1/admin/scim/config", s.requireExperiment(experiments.SCIMProvisioning, s.handleUpdateSCIMConfig)))
+	s.mux.HandleFunc("GET /api/v1/admin/scim/tokens", s.guarded("GET /api/v1/admin/scim/tokens", s.requireExperiment(experiments.SCIMProvisioning, s.handleListSCIMTokens)))
+	s.mux.HandleFunc("POST /api/v1/admin/scim/tokens", s.guarded("POST /api/v1/admin/scim/tokens", s.requireExperiment(experiments.SCIMProvisioning, s.handleCreateSCIMToken)))
+	s.mux.HandleFunc("POST /api/v1/admin/scim/tokens/{id}/revoke", s.guarded("POST /api/v1/admin/scim/tokens/{id}/revoke", s.requireExperiment(experiments.SCIMProvisioning, s.handleRevokeSCIMToken)))
+	s.mux.HandleFunc("DELETE /api/v1/admin/scim/tokens/{id}", s.guarded("DELETE /api/v1/admin/scim/tokens/{id}", s.requireExperiment(experiments.SCIMProvisioning, s.handleDeleteSCIMToken)))
+
+	// SCIM 2.0 provisioning protocol surface (/scim/v2/*; GoogleCloudPlatform/scion#6159).
+	// Authenticated exclusively by UnifiedAuthMiddleware Step 0 (scion_scim_*
+	// bearer tokens) + RouteSCIM defense-in-depth guard; 404 when disabled.
+	scimH := s.scimArea()
+	s.mux.HandleFunc("GET /scim/v2/ServiceProviderConfig", s.guarded("GET /scim/v2/ServiceProviderConfig", scimH.HandleServiceProviderConfig))
+	s.mux.HandleFunc("GET /scim/v2/ResourceTypes", s.guarded("GET /scim/v2/ResourceTypes", scimH.HandleListResourceTypes))
+	s.mux.HandleFunc("GET /scim/v2/ResourceTypes/{id}", s.guarded("GET /scim/v2/ResourceTypes/{id}", scimH.HandleGetResourceType))
+	s.mux.HandleFunc("GET /scim/v2/Schemas", s.guarded("GET /scim/v2/Schemas", scimH.HandleListSchemas))
+	s.mux.HandleFunc("GET /scim/v2/Schemas/{id}", s.guarded("GET /scim/v2/Schemas/{id}", scimH.HandleGetSchema))
+	s.mux.HandleFunc("GET /scim/v2/Users", s.guarded("GET /scim/v2/Users", scimH.HandleListUsers))
+	s.mux.HandleFunc("POST /scim/v2/Users", s.guarded("POST /scim/v2/Users", scimH.HandleCreateUser))
+	s.mux.HandleFunc("GET /scim/v2/Users/{id}", s.guarded("GET /scim/v2/Users/{id}", scimH.HandleGetUser))
+	s.mux.HandleFunc("PUT /scim/v2/Users/{id}", s.guarded("PUT /scim/v2/Users/{id}", scimH.HandleReplaceUser))
+	s.mux.HandleFunc("PATCH /scim/v2/Users/{id}", s.guarded("PATCH /scim/v2/Users/{id}", scimH.HandlePatchUser))
+	s.mux.HandleFunc("DELETE /scim/v2/Users/{id}", s.guarded("DELETE /scim/v2/Users/{id}", scimH.HandleDeleteUser))
+	s.mux.HandleFunc("GET /scim/v2/Groups", s.guarded("GET /scim/v2/Groups", scimH.HandleListGroups))
+	s.mux.HandleFunc("POST /scim/v2/Groups", s.guarded("POST /scim/v2/Groups", scimH.HandleCreateGroup))
+	s.mux.HandleFunc("GET /scim/v2/Groups/{id}", s.guarded("GET /scim/v2/Groups/{id}", scimH.HandleGetGroup))
+	s.mux.HandleFunc("PUT /scim/v2/Groups/{id}", s.guarded("PUT /scim/v2/Groups/{id}", scimH.HandleReplaceGroup))
+	s.mux.HandleFunc("PATCH /scim/v2/Groups/{id}", s.guarded("PATCH /scim/v2/Groups/{id}", scimH.HandlePatchGroup))
+	s.mux.HandleFunc("DELETE /scim/v2/Groups/{id}", s.guarded("DELETE /scim/v2/Groups/{id}", scimH.HandleDeleteGroup))
 
 	// Hub test identities (ptone/scion#4240). Always registered; each
 	// handler returns 404 unless --test-mode is member or above.
@@ -8591,6 +9885,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/v1/teams/link/verify", s.guarded("/api/v1/teams/link/verify", s.handleTeamsLinkVerify))
 	s.mux.HandleFunc("/api/v1/teams/link/status", s.guarded("/api/v1/teams/link/status", s.handleTeamsLinkStatus))
 
+	// Slack account linking endpoints
+	s.mux.HandleFunc("/api/v1/slack/link", s.guarded("/api/v1/slack/link", s.handleSlackLink))
+	s.mux.HandleFunc("/api/v1/slack/link/verify", s.guarded("/api/v1/slack/link/verify", s.handleSlackLinkVerify))
+	s.mux.HandleFunc("/api/v1/slack/link/status", s.guarded("/api/v1/slack/link/status", s.handleSlackLinkStatus))
+
 	// Unified resource import endpoint (templates + harness-configs, global + project)
 	s.mux.HandleFunc("/api/v1/resources/import", s.guarded("/api/v1/resources/import", s.handleResourcesImport))
 	s.mux.HandleFunc("/api/v1/resources/discover", s.guarded("/api/v1/resources/discover", s.handleResourcesDiscover))
@@ -8602,6 +9901,7 @@ func (s *Server) registerRoutes() {
 
 	// GitHub App webhook and setup callback (unauthenticated — uses webhook signature)
 	s.mux.HandleFunc("/api/v1/webhooks/github", s.guarded("/api/v1/webhooks/github", s.handleGitHubWebhook))
+	s.mux.HandleFunc("/api/v1/webhooks/jira", s.guarded("/api/v1/webhooks/jira", s.requireExperiment(experiments.JiraIntegration, s.handleJiraWebhook)))
 	s.mux.HandleFunc("/github-app/setup", s.guarded("/github-app/setup", s.handleGitHubAppSetup))
 
 	// Generic signed webhook ingress (unauthenticated — scion_v1 HMAC signature,
@@ -8724,18 +10024,23 @@ func (s *Server) applyMiddleware(h http.Handler) http.Handler {
 		h = s.corsMiddleware(h)
 	}
 
+	// Apply the sandbox page policy to every response on agent-port proxy
+	// routes before CORS, auth or routing runs, so every hub-generated
+	// response carries it even on a hub-only listener (ptone/scion#5944).
+	h = agentPortPolicyMiddleware(h)
+
 	// OTel HTTP tracing (outermost - wraps all middleware for full request lifecycle)
 	// Requests whose path carries a bearer credential (artifact share-link
 	// tokens, artifact view capabilities) are not traced, so the path
 	// never reaches a span attribute.
 	h = otelhttp.NewHandler(h, "hub", otelhttp.WithFilter(traceableRequest))
 
-	// Outermost of all: the content host's guard (ptone/scion#7107 phase
-	// A). On a request whose Host is server.hub.content_url it serves only
-	// the content route families and removes every credential header,
-	// before any other middleware, authentication included, sees the
-	// request. It must stay the last wrap here.
-	h = s.ContentHostGuard(h)
+	// Outermost of all: the shared host-role guard (ptone/scion#7107 phase A,
+	// ptone/scion#11037). On a request whose Host matches a configured non-IAP
+	// role (content host, public ingress), it serves only that role's closed
+	// route table and removes credential headers before any other middleware,
+	// authentication included, sees the request. It must stay the last wrap here.
+	h = s.HostRoleGuard(h)
 
 	return h
 }
@@ -8895,7 +10200,7 @@ func (s *Server) recoveryMiddleware(next http.Handler) http.Handler {
 					panic(err)
 				}
 				slog.Error("Panic recovered",
-					slog.Any("error", err),
+					slog.String("panic_type", fmt.Sprintf("%T", err)),
 					slog.String("path", logging.RequestPath(r)),
 				)
 				InternalError(w)

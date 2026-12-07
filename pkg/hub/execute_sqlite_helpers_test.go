@@ -313,8 +313,14 @@ func (e *agentKeysEventSpy) PublishChatMessageEdited(_ context.Context, _, _ str
 func (e *agentKeysEventSpy) PublishChatMessageDeleted(_ context.Context, _, _ string, _ ChatMessageDeletedEvent) {
 	e.record("PublishChatMessageDeleted")
 }
+func (e *agentKeysEventSpy) PublishChatMessageReactions(_ context.Context, _, _ string, _ ChatMessageReactionsEvent) {
+	e.record("PublishChatMessageReactions")
+}
 func (e *agentKeysEventSpy) PublishDMPromotedEvent(_ context.Context, _ string, _ WebChatTopic) {
 	e.record("PublishDMPromotedEvent")
+}
+func (e *agentKeysEventSpy) PublishChatDMLifecycleEvent(_ context.Context, _, _, _ string) {
+	e.record("PublishChatDMLifecycleEvent")
 }
 func (e *agentKeysEventSpy) PublishChatScheduledEvent(_ context.Context, _ string, _ ChatScheduledEvent) {
 	e.record("PublishChatScheduledEvent")
@@ -324,6 +330,9 @@ func (e *agentKeysEventSpy) PublishChatStarsChanged(_ context.Context, _ string)
 }
 func (e *agentKeysEventSpy) PublishUserInboxHint(_ context.Context, _ string, _ InboxHint) {
 	e.record("PublishUserInboxHint")
+}
+func (e *agentKeysEventSpy) PublishChatSendProgress(_ context.Context, _ string, _ ChatSendProgressEvent) {
+	e.record("PublishChatSendProgress")
 }
 func (e *agentKeysEventSpy) PublishRaw(_ string, _ interface{}) {
 	e.record("PublishRaw")

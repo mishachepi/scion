@@ -49,6 +49,7 @@ import {
 import { GCPServiceAccountsLoader } from '../../client/gcp-sa-accounts-loader.js';
 import { getPublicSettings } from '../../client/server-feature-flags.js';
 import { agentStatusBadge } from '../../shared/agent-state-display.js';
+import { neverSuspendBadge, neverSuspendBadgeStyles } from '../../shared/never-suspend.js';
 import {
   heldReincarnateKeys,
   REINCARNATE_CONFIRM_MESSAGE,
@@ -89,6 +90,8 @@ import './not-found.js';
 interface AgentPatchResponse {
   disposition?: AgentUpdateDisposition;
   warnings?: string[];
+  /** True when suspendPolicy was set to "never" while an auto-suspend was already in flight. */
+  suspensionInFlight?: boolean;
   /** The agent's pending config edits after the save (held edits on). */
   pendingConfig?: { config?: Record<string, unknown> } | null;
 }
@@ -185,6 +188,9 @@ export function agentEditTopValues(agent: Agent, hubAutoExpose = false): AgentCo
     labels: agent.labels ?? {},
     explicitTimezone: applied?.explicitTimezone,
     explicitTimezoneLegacy: applied?.explicitTimezoneLegacy,
+    resolvedTimezone: agent.resolvedTimezone,
+    timezoneSource: agent.timezoneSource,
+    suspendPolicy: agent.suspendPolicy,
     messageMode: agent.messageMode,
     agentRole: applied?.agentRole,
     env: applied?.env,
@@ -239,6 +245,21 @@ export function dispositionSummary(
   return parts.length > 0 ? parts.join(' ') : 'Saved; nothing changed.';
 }
 
+/**
+ * Whether node is ancestor or a descendant of it in the composed tree,
+ * stepping out of each shadow root to its host.
+ */
+function isComposedDescendant(node: Node, ancestor: Node): boolean {
+  for (
+    let n: Node | null = node;
+    n;
+    n = n.parentNode ?? (n instanceof ShadowRoot ? n.host : null)
+  ) {
+    if (n === ancestor) return true;
+  }
+  return false;
+}
+
 @customElement('scion-page-agent-edit')
 export class ScionPageAgentEdit extends LitElement {
   @state() private agentId = '';
@@ -251,6 +272,7 @@ export class ScionPageAgentEdit extends LitElement {
   @state() private conflict = false;
   @state() private touched: string[] = [];
   @state() private warnings: string[] = [];
+  @state() private suspensionInFlight = false;
   @state() private grouping: AgentConfigGrouping = loadEditGrouping();
 
   /** The by-tier view and the summary strip are behind web.agent_edit. */
@@ -297,10 +319,51 @@ export class ScionPageAgentEdit extends LitElement {
     );
   }
 
+  /**
+   * Keyboard focus can land a form control under the sticky actions bar:
+   * the browser scrolls a newly focused control only just into view, and
+   * the bar covers the bottom of the view. So after an unmodified Tab or
+   * Shift+Tab, once the browser has moved focus (a frame later), the page
+   * finds the control that really has focus and, when its bottom edge is
+   * past the bar's top edge, brings it to the middle of the view.
+   *
+   * It walks down from document.activeElement through open shadow roots
+   * (the form, scion-env-editor, a Shoelace input) instead of listening for
+   * focusin: focus moving between two controls inside one shadow root is
+   * retargeted to that root's host at its boundary, where target and
+   * relatedTarget become the same node, so focusin never leaves it. Only
+   * keyboard navigation does this; a pointer click, focus returning to a
+   * select when its popup closes, or the window regaining focus leaves the
+   * page where it is.
+   */
+  private tabFrame = 0;
+
+  private readonly onWindowKeyDown = (e: KeyboardEvent): void => {
+    if (e.key !== 'Tab' || e.ctrlKey || e.altKey || e.metaKey || e.defaultPrevented) return;
+    cancelAnimationFrame(this.tabFrame);
+    this.tabFrame = requestAnimationFrame(() => {
+      this.tabFrame = 0;
+      this.keepFocusClearOfActions();
+    });
+  };
+
+  private keepFocusClearOfActions(): void {
+    const form = this.renderRoot.querySelector('scion-agent-config-form');
+    const bar = this.renderRoot.querySelector<HTMLElement>('.actions');
+    if (!form || !bar) return;
+    let active: Element | null = document.activeElement;
+    while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
+    if (!(active instanceof HTMLElement) || !isComposedDescendant(active, form)) return;
+    if (active.getBoundingClientRect().bottom > bar.getBoundingClientRect().top) {
+      active.scrollIntoView({ block: 'center' });
+    }
+  }
+
   override connectedCallback(): void {
     super.connectedCallback();
     if (typeof window !== 'undefined') {
       window.addEventListener(FEATURE_FLAGS_CHANGED_EVENT, this.boundOnFeatureFlagsChanged);
+      window.addEventListener('keydown', this.onWindowKeyDown);
     }
     const match = window.location.pathname.match(/^\/agents\/([^/]+)\/edit$/);
     this.agentId = match ? decodeURIComponent(match[1]) : '';
@@ -314,8 +377,11 @@ export class ScionPageAgentEdit extends LitElement {
 
   override disconnectedCallback(): void {
     super.disconnectedCallback();
+    cancelAnimationFrame(this.tabFrame);
+    this.tabFrame = 0;
     if (typeof window !== 'undefined') {
       window.removeEventListener(FEATURE_FLAGS_CHANGED_EVENT, this.boundOnFeatureFlagsChanged);
+      window.removeEventListener('keydown', this.onWindowKeyDown);
     }
     if (this.agentId && getAgentPageCurrentAgent()?.agentId === this.agentId) {
       setAgentPageCurrentAgent(null);
@@ -415,6 +481,10 @@ export class ScionPageAgentEdit extends LitElement {
       this.error = await extractApiError(res, 'This agent changed since the page loaded.');
       return false;
     }
+    if (res.status === 403) {
+      this.error = await extractApiError(res, 'You do not have permission to update this agent.');
+      return false;
+    }
     if (!res.ok) {
       this.error = await extractApiError(res, `HTTP ${res.status}`);
       return false;
@@ -426,6 +496,7 @@ export class ScionPageAgentEdit extends LitElement {
       // An unreadable body still means the save succeeded.
     }
     this.warnings = body.warnings ?? [];
+    this.suspensionInFlight = Boolean(body.suspensionInFlight);
     showToast(
       dispositionSummary(body.disposition, Object.keys(body.pendingConfig?.config ?? {})),
       'success'
@@ -626,7 +697,8 @@ export class ScionPageAgentEdit extends LitElement {
           slot="back"
           .crumbs=${[...this.ancestorCrumbs(false), current('Edit', false)]}
         ></scion-breadcrumb>
-        ${agentStatusBadge(agent)}
+        <sl-icon slot="icon" name="cpu"></sl-icon>
+        ${agentStatusBadge(agent)} ${neverSuspendBadge(agent)}
       </scion-detail-header>
       ${this.conflict
         ? html`<sl-alert variant="warning" open data-testid="conflict">
@@ -640,6 +712,23 @@ export class ScionPageAgentEdit extends LitElement {
         : this.error
           ? html`<sl-alert variant="danger" open data-testid="error">${this.error}</sl-alert>`
           : nothing}
+      ${this.suspensionInFlight
+        ? html`<sl-alert
+            variant="warning"
+            open
+            closable
+            data-testid="suspension-in-flight"
+            @sl-after-hide=${(e: Event) => {
+              if (e.target !== e.currentTarget) return;
+              this.suspensionInFlight = false;
+            }}
+          >
+            <sl-icon slot="icon" name="exclamation-triangle"></sl-icon>
+            A suspension was already in progress when Never suspend was enabled. This change does
+            not cancel the in-flight suspension, but the policy is saved and will apply once the
+            agent is running again.
+          </sl-alert>`
+        : nothing}
       ${this.warnings.length > 0
         ? html`<sl-alert variant="primary" open closable data-testid="warnings">
             <sl-icon slot="icon" name="info-circle"></sl-icon>
@@ -690,38 +779,64 @@ export class ScionPageAgentEdit extends LitElement {
     `;
   }
 
-  static override styles = css`
-    :host {
-      display: block;
-      max-width: 52rem;
-    }
-    sl-tab-group {
-      --track-color: var(--scion-border, #e2e8f0);
-    }
-    sl-tab-group::part(body) {
-      padding-top: 1.25rem;
-    }
-    .loading {
-      display: flex;
-      justify-content: center;
-      padding: 3rem;
-    }
-    sl-alert {
-      margin-bottom: 1rem;
-    }
-    .grouping {
-      margin-bottom: 1rem;
-    }
-    .actions {
-      display: flex;
-      align-items: center;
-      gap: 0.75rem;
-      margin-top: 1rem;
-    }
-    .cancel-link {
-      margin-left: auto;
-    }
-  `;
+  static override styles = [
+    neverSuspendBadgeStyles,
+    css`
+      :host {
+        display: block;
+      }
+      sl-tab-group {
+        --track-color: var(--scion-border, #e2e8f0);
+      }
+      /* Shoelace makes the tab body a scroll container (overflow: auto),
+         which would keep the sticky actions bar from sticking to the page. */
+      sl-tab-group::part(body) {
+        padding-top: 1.25rem;
+        overflow: visible;
+      }
+      .loading {
+        display: flex;
+        justify-content: center;
+        padding: 3rem;
+      }
+      sl-alert {
+        margin-bottom: 1rem;
+      }
+      .grouping {
+        margin-bottom: 1rem;
+      }
+      /* The label sits beside the buttons, not above them. */
+      .grouping::part(form-control) {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.75rem;
+      }
+      .grouping::part(form-control-label) {
+        margin: 0;
+        font-size: var(--sl-font-size-small);
+        color: var(--scion-text-muted, #64748b);
+      }
+      /* Kept in view at the bottom while the user scrolls the sections. */
+      .actions {
+        position: sticky;
+        bottom: 0;
+        z-index: 2;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.75rem;
+        padding: 0.75rem 1.5rem;
+        background: var(--scion-surface, #ffffff);
+        border: 1px solid var(--scion-border, #e2e8f0);
+        border-radius: var(--scion-radius-lg, 0.75rem);
+        box-shadow: var(--scion-shadow);
+      }
+      .cancel-link {
+        margin-left: auto;
+      }
+    `,
+  ];
 }
 
 declare global {

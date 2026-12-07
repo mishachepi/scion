@@ -36,6 +36,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/permissions"
 	"github.com/GoogleCloudPlatform/scion/pkg/secret"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -381,7 +382,7 @@ func TestTestAdminPolicy_LegacyRoutesAndRoleGates(t *testing.T) {
 		}
 		return rec.Code
 	}
-	for _, site := range []string{"agents.hold.lift", "users.sessions.revoke"} {
+	for _, site := range []string{"agents.acknowledgeMounts", "agents.hold.lift", "users.sessions.revoke"} {
 		assert.Equal(t, http.StatusOK, run(superID, site), site)
 	}
 	for _, site := range []string{"admin.delegationAdoption", "admin.delegationAdoption.commits", "", "unknown.site"} {
@@ -463,7 +464,7 @@ func TestTestAdminPolicy_SettingsWriteGuard(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, rec.Code)
 	assert.Equal(t, testAdminReasonPolicyDenied, taReason(t, rec))
 	rec = httptest.NewRecorder()
-	assert.True(t, srv.rejectTestAdminSettingsWrite(rec, r, nil, []string{experiments.AuthorizationDecisionAuditV2}))
+	assert.True(t, srv.rejectTestAdminSettingsWrite(rec, r, nil, []string{experiments.AgentEdit}))
 	rec = httptest.NewRecorder()
 	assert.True(t, srv.rejectTestAdminSettingsWrite(rec, r, nil, nil), "an empty write is refused")
 	rec = httptest.NewRecorder()
@@ -565,38 +566,6 @@ func TestTestAdminSink_FailClosed(t *testing.T) {
 	issuer2 := taUser(t, s, "tsa-fc-iss2", store.SystemRoleSuperAdmin)
 	rec = doRequestAsUser(t, srv, issuer2, http.MethodPost, taPath, taBody(testAdminRoleHubAdmin))
 	assert.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
-}
-
-// Turning the decision audit experiment off (by a human) does not reduce
-// the sink lines an admin-kind request writes.
-func TestTestAdminSink_DecisionAuditExperimentIndependent(t *testing.T) {
-	srv, s, buf := tsaServer(t)
-	issuer := taUser(t, s, "tsa-exp-iss", store.SystemRoleSuperAdmin)
-	resp := tsaIssue(t, srv, issuer, testAdminRoleSuperAdmin)
-	setExperiment := func(on bool) {
-		rec := doRequestAsUser(t, srv, issuer, http.MethodGet, "/api/v1/admin/experiments", nil)
-		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-		var cur adminExperimentsResponse
-		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &cur))
-		rec = doRequestAsUser(t, srv, issuer, http.MethodPut, "/api/v1/admin/experiments", map[string]any{
-			"overrides": map[string]any{experiments.AuthorizationDecisionAuditV2: on}, "expected_revision": cur.Revision})
-		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-		require.Equal(t, on, srv.experimentEnabled(experiments.AuthorizationDecisionAuditV2))
-	}
-	batch := func() int {
-		before := len(tsaSinkLines(buf, ""))
-		doRequestWithToken(t, srv, resp.AccessToken, http.MethodGet, "/api/v1/users/"+issuer.ID, nil)
-		doRequestWithToken(t, srv, resp.AccessToken, http.MethodGet, "/api/v1/admin/server-config", nil)
-		return len(tsaSinkLines(buf, "")) - before
-	}
-	setExperiment(true)
-	on := batch()
-	setExperiment(false)
-	off := batch()
-	assert.Equal(t, on, off, "the sink does not depend on the decision audit experiment")
-	assert.GreaterOrEqual(t, off, 5, "two request lines, two response lines and a policy denial")
-	_, err := verifyTestAdminAuditChain(strings.NewReader(buf.String()))
-	require.NoError(t, err)
 }
 
 // No token appears in any sink line or log line written while identities
@@ -765,8 +734,7 @@ func TestTestSuperAdmin_AE1Scenario(t *testing.T) {
 			ProjectID: projectID, Phase: "stopped", CreatedBy: human.ID, OwnerID: human.ID}
 		require.NoError(t, s.CreateAgent(ctx, a))
 		if i >= 4 {
-			a.DeletedAt = time.Now()
-			require.NoError(t, s.UpdateAgent(ctx, a))
+			markAgentSoftDeletedAt(t, ctx, s, a.ID, time.Now())
 			deleted = append(deleted, a.ID)
 			continue
 		}
@@ -1000,31 +968,6 @@ func TestTestAdminPolicy_SecretValueReadsDenied(t *testing.T) {
 	}
 }
 
-// Review N5: decide step 0c and the delegation check do not depend on the
-// clamp's kind cache. An authorization service whose store is not the
-// clamped store reads the kind uncached and still refuses a deny-classified
-// permission to an admin kind; a human super-admin is unaffected.
-func TestTestAdminPolicy_CageWithoutKindCache(t *testing.T) {
-	srv, s, _ := tsaServer(t)
-	ctx := context.Background()
-	issuer := taUser(t, s, "tsa-nc-iss", store.SystemRoleSuperAdmin)
-	superKind := tsaIssue(t, srv, issuer, testAdminRoleSuperAdmin)
-	svc := NewAuthzService(s, slog.Default())
-	svc.store = s // the plain store: no clamp, no kind cache
-	require.Nil(t, svc.kindCache())
-	decide := func(u UserIdentity) Decision {
-		return svc.Decide(ctx, AuthzRequest{Principal: principalContextForIdentity(u), Credential: credentialContextForIdentity(u),
-			Resource: Resource{Type: permissions.ResourceHub, ID: "hub"}, Permission: "hub.config.update"})
-	}
-	d := decide(tsaIdentity(t, s, superKind.Identity.ID))
-	assert.False(t, d.Allowed)
-	assert.Equal(t, DeniedByTestAdminPolicy, d.DeniedBy, d.Reason)
-	assert.True(t, decide(tsaIdentity(t, s, issuer.ID)).Allowed, "a human super-admin is unaffected")
-	dd := svc.CanDelegate(ctx, tsaIdentity(t, s, superKind.Identity.ID), GrantDescriptor{Type: GrantTypeCustomRole,
-		CustomRolePermissions: []string{"hub.config.update"}, ScopeType: store.RoleScopeSystem})
-	assert.Equal(t, DeniedByTestAdminPolicy, dd.DeniedBy, dd.Reason)
-}
-
 // Review RN2: adding a deny-classified permission to a custom role that
 // is already bound to a human (PUT /api/v1/admin/roles/{id}) is refused to
 // both admin kinds; a human super-admin may.
@@ -1229,13 +1172,13 @@ func TestTestAdminPolicy_DispatchSecretsClamp(t *testing.T) {
 	env, _, err := d.resolveEnvFromStorage(ctx, rootAgent)
 	require.NoError(t, err)
 	assert.Equal(t, "v-TSA_USER_ENV", env["TSA_USER_ENV"])
-	assert.NotContains(t, env, "TSA_HUB_ENV")
-	assert.NotContains(t, env, "TSA_PROJECT_ENV")
+	testutil.AssertEnvMapNotContainsKey(t, env, "TSA_HUB_ENV")
+	testutil.AssertEnvMapNotContainsKey(t, env, "TSA_PROJECT_ENV")
 	// Without a delegation chain recorded to the root, the root's own user
 	// env var is withheld as well.
 	env, _, err = d.resolveEnvFromStorage(ctx, agentFor(root, otherProject))
 	require.NoError(t, err)
-	assert.NotContains(t, env, "TSA_USER_ENV", "no recorded chain: the root's own user env var is withheld")
+	testutil.AssertEnvMapNotContainsKey(t, env, "TSA_USER_ENV", "no recorded chain: the root's own user env var is withheld")
 	env, _, err = d.resolveEnvFromStorage(ctx, agentFor(issuer.ID, otherProject))
 	require.NoError(t, err)
 	assert.Equal(t, "v-TSA_HUB_ENV", env["TSA_HUB_ENV"], "a human root keeps hub env vars")
@@ -1452,7 +1395,7 @@ func TestTestAdminPolicy_ProjectRolesStayGrantable(t *testing.T) {
 			{"project-admin role named with a system scope", GrantDescriptor{Type: GrantTypeRoleBinding, RoleDefinitionID: adminRD, ScopeType: store.RoleScopeSystem}, false},
 			{"system role holding the four named with a project scope", GrantDescriptor{Type: GrantTypeRoleBinding, RoleDefinitionID: sysRole.ID, ScopeType: store.RoleScopeProject, ScopeID: projectID}, false},
 		} {
-			refusal := srv.authzService.refuseTestAdminDeniedGrant(ctx, id, tc.grant)
+			refusal := srv.authzService.RefuseTestAdminDeniedGrant(ctx, id, tc.grant)
 			if tc.allow {
 				assert.Nil(t, refusal, "%s %s", who, tc.name)
 				continue
@@ -1608,7 +1551,7 @@ func TestTestAdminPolicy_GroupWithProjectRoleRefused(t *testing.T) {
 		u := taUser(t, s, "tsa-gpr-user-"+who, store.SystemRoleHubMember)
 		rec := doRequestWithToken(t, srv, k.AccessToken, http.MethodPost, path, map[string]any{"memberType": "user", "memberId": u.ID, "role": "member"})
 		assert.Equal(t, http.StatusForbidden, rec.Code, "%s adds a member to a group holding project-admin: %s", who, rec.Body.String())
-		d := srv.authzService.refuseTestAdminDeniedGrant(ctx, tsaIdentity(t, s, k.Identity.ID), GrantDescriptor{Type: GrantTypeGroupMembership,
+		d := srv.authzService.RefuseTestAdminDeniedGrant(ctx, tsaIdentity(t, s, k.Identity.ID), GrantDescriptor{Type: GrantTypeGroupMembership,
 			GroupID: group.ID, GranteeType: "user", GranteeID: u.ID})
 		if assert.NotNil(t, d, who) {
 			assert.Equal(t, DeniedByTestAdminPolicy, d.DeniedBy, "%s: %s", who, d.Reason)
@@ -1659,7 +1602,7 @@ func TestTestAdminPolicy_VisitorBindingRefused(t *testing.T) {
 		assert.GreaterOrEqual(t, rec.Code, 400, "%s binds project-visitor: %s", who, rec.Body.String())
 		assert.False(t, hasVisitor(u.ID), "%s created no visitor binding", who)
 		// The test-admin policy admits the visitor role's permissions.
-		refusal := srv.authzService.refuseTestAdminDeniedGrant(ctx, tsaIdentity(t, s, k.Identity.ID), GrantDescriptor{Type: GrantTypeRoleBinding,
+		refusal := srv.authzService.RefuseTestAdminDeniedGrant(ctx, tsaIdentity(t, s, k.Identity.ID), GrantDescriptor{Type: GrantTypeRoleBinding,
 			RoleDefinitionID: visitorRD.ID, ScopeType: store.RoleScopeProject, ScopeID: projectID})
 		assert.Nil(t, refusal, "%s: the visitor role holds no deny-classified permission", who)
 	}
@@ -1785,4 +1728,467 @@ func TestTestAdminPolicy_BrokerSettingsPerKeyStillChecked(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPut, "/api/v1/runtime-brokers/x/settings", nil).WithContext(contextWithIdentityAndUser(hid))
 	w := httptest.NewRecorder()
 	assert.True(t, srv.authorizeBrokerSettingsWrite(w, r, []brokersettings.KeyDef{brokersettings.MaxAgents, deniedKey}), "human super-admin: %d %s", w.Code, w.Body.String())
+}
+
+// failingGroupDelegationStore wraps a store to inject failures on the store
+// reads used by refuseTestAdminDeniedGrant when resolving a group-membership
+// grant's closure and binding scopes (ptone/scion#10041).
+type failingGroupDelegationStore struct {
+	store.Store
+	failParents      bool
+	failBindings     bool
+	failRoleDef      bool
+	nilRoleDef       bool
+	overrideBindings []*store.RoleBinding
+}
+
+func (f *failingGroupDelegationStore) GetParentGroups(ctx context.Context, groupID string) ([]string, error) {
+	if f.failParents {
+		return nil, errors.New("injected GetParentGroups failure")
+	}
+	return f.Store.GetParentGroups(ctx, groupID)
+}
+
+func (f *failingGroupDelegationStore) ListRoleBindingsForPrincipals(ctx context.Context, principals []store.PrincipalRef, scopeTypes, scopeIDs []string) ([]*store.RoleBinding, error) {
+	if f.failBindings {
+		return nil, errors.New("injected ListRoleBindingsForPrincipals failure")
+	}
+	if f.overrideBindings != nil {
+		return f.overrideBindings, nil
+	}
+	return f.Store.ListRoleBindingsForPrincipals(ctx, principals, scopeTypes, scopeIDs)
+}
+
+func (f *failingGroupDelegationStore) GetRoleDefinition(ctx context.Context, id string) (*store.RoleDefinition, error) {
+	if f.failRoleDef {
+		return nil, errors.New("injected GetRoleDefinition failure")
+	}
+	if f.nilRoleDef {
+		return nil, nil
+	}
+	return f.Store.GetRoleDefinition(ctx, id)
+}
+
+// ptone/scion#10041: github_trigger.comment is classified DENY under the
+// test-admin policy, exempt at project scope for direct grants, and
+// scope-aware for group-membership grants: a group-membership grant resolves
+// each closure binding's effective scope from the store at decision time
+// (never trusting grant.ScopeType/ScopeID) and fails closed when any binding
+// is non-project, mismatched, missing ScopeID, or unresolvable. No other
+// action or principal kind changes behavior.
+func TestTestAdminPolicy_GitHubCommentScopeAwareMatrix(t *testing.T) {
+	srv, s, _ := tsaServer(t)
+	ctx := context.Background()
+	issuer := taUser(t, s, "tsa-ghc-iss", store.SystemRoleSuperAdmin)
+	issuer2 := taUser(t, s, "tsa-ghc-iss2", store.SystemRoleSuperAdmin)
+	kinds := map[string]TestAdminIdentityTokenResponse{
+		"test_super_admin": tsaIssue(t, srv, issuer, testAdminRoleSuperAdmin),
+		"test_hub_admin":   tsaIssue(t, srv, issuer2, testAdminRoleHubAdmin),
+	}
+
+	owner := taUser(t, s, "tsa-ghc-owner", store.SystemRoleHubMember)
+	projectID := tid("tsa-ghc-project")
+	taProject(t, s, projectID, owner.ID)
+
+	// Verify classification directly.
+	assert.True(t, testAdminPermissionDenied("github_trigger.comment"), "github_trigger.comment must be classified DENY")
+
+	// Role definitions across scopes and actions.
+	mkRole := func(name, scopeType string, perms ...string) *store.RoleDefinition {
+		rd, err := s.CreateRoleDefinition(ctx, &store.RoleDefinition{
+			ID:          generateID(),
+			Name:        name + "-" + generateID()[:6],
+			ScopeType:   scopeType,
+			Permissions: perms,
+		})
+		require.NoError(t, err)
+		return rd
+	}
+	projCommentRD := mkRole("ghc-proj-comment", store.RoleScopeProject, "github_trigger.comment")
+	sysCommentRD := mkRole("ghc-sys-comment", store.RoleScopeSystem, "github_trigger.comment")
+	projSecretRD := mkRole("ghc-proj-secret", store.RoleScopeProject, "secret.use")
+	sysSecretRD := mkRole("ghc-sys-secret", store.RoleScopeSystem, "secret.use")
+	projConfigRD := mkRole("ghc-proj-config", store.RoleScopeProject, "github_trigger.configure")
+	projAllowRD := mkRole("ghc-proj-allow", store.RoleScopeProject, "agent.read")
+	sysAllowRD := mkRole("ghc-sys-allow", store.RoleScopeSystem, "agent.read")
+	memberRD, err := s.GetRoleDefinitionByName(ctx, store.ProjectRoleMember, store.RoleScopeProject)
+	require.NoError(t, err)
+
+	mkGroup := func(name string) *store.Group {
+		g := &store.Group{
+			ID:        generateID(),
+			Name:      name,
+			Slug:      name + "-" + generateID()[:6],
+			GroupType: store.GroupTypeExplicit,
+			OwnerID:   issuer.ID,
+			CreatedBy: issuer.ID,
+		}
+		require.NoError(t, s.CreateGroup(ctx, g))
+		return g
+	}
+	bindGroup := func(groupID, rdID, scopeType, scopeID string) {
+		_, bErr := s.CreateRoleBinding(ctx, &store.RoleBinding{
+			RoleDefinitionID: rdID,
+			PrincipalType:    store.RoleBindingPrincipalGroup,
+			PrincipalID:      groupID,
+			ScopeType:        scopeType,
+			ScopeID:          scopeID,
+			CreatedBy:        "test",
+		})
+		require.NoError(t, bErr)
+	}
+
+	// Groups for every cell of the group-grant matrix.
+	gProjComment := mkGroup("ghc-g-proj-comment")
+	bindGroup(gProjComment.ID, projCommentRD.ID, store.RoleScopeProject, projectID)
+
+	gProjMember := mkGroup("ghc-g-proj-member")
+	bindGroup(gProjMember.ID, memberRD.ID, store.RoleScopeProject, projectID)
+
+	// Nested group inheriting project-scoped github_trigger.comment from parent.
+	gChildOfProjComment := mkGroup("ghc-g-child-proj-comment")
+	require.NoError(t, s.AddGroupMember(ctx, &store.GroupMember{
+		GroupID:    gProjComment.ID,
+		MemberType: store.GroupMemberTypeGroup,
+		MemberID:   gChildOfProjComment.ID,
+		Role:       store.GroupMemberRoleMember,
+		AddedBy:    issuer.ID,
+	}))
+
+	gSysComment := mkGroup("ghc-g-sys-comment")
+	bindGroup(gSysComment.ID, sysCommentRD.ID, store.RoleScopeSystem, "")
+
+	// Nested group inheriting system-scoped github_trigger.comment from parent.
+	gChildOfSysComment := mkGroup("ghc-g-child-sys-comment")
+	require.NoError(t, s.AddGroupMember(ctx, &store.GroupMember{
+		GroupID:    gSysComment.ID,
+		MemberType: store.GroupMemberTypeGroup,
+		MemberID:   gChildOfSysComment.ID,
+		Role:       store.GroupMemberRoleMember,
+		AddedBy:    issuer.ID,
+	}))
+
+	// Mixed scopes on the same group: one valid project-scoped binding AND one
+	// system-scoped binding (must deny because the system-scoped binding is not exempt).
+	gMixedScopes := mkGroup("ghc-g-mixed-scopes")
+	bindGroup(gMixedScopes.ID, projCommentRD.ID, store.RoleScopeProject, projectID)
+	bindGroup(gMixedScopes.ID, sysCommentRD.ID, store.RoleScopeSystem, "")
+
+	// Another denied action (secret.use) at project and system scope.
+	gProjSecret := mkGroup("ghc-g-proj-secret")
+	bindGroup(gProjSecret.ID, projSecretRD.ID, store.RoleScopeProject, projectID)
+	gSysSecret := mkGroup("ghc-g-sys-secret")
+	bindGroup(gSysSecret.ID, sysSecretRD.ID, store.RoleScopeSystem, "")
+
+	// Project-admin-only exempt action (github_trigger.configure) on a group:
+	// must stay DENIED via group membership (Review N5).
+	gProjConfig := mkGroup("ghc-g-proj-config")
+	bindGroup(gProjConfig.ID, projConfigRD.ID, store.RoleScopeProject, projectID)
+
+	// Allowed action (agent.read) at project and system scope.
+	gProjAllow := mkGroup("ghc-g-proj-allow")
+	bindGroup(gProjAllow.ID, projAllowRD.ID, store.RoleScopeProject, projectID)
+	gSysAllow := mkGroup("ghc-g-sys-allow")
+	bindGroup(gSysAllow.ID, sysAllowRD.ID, store.RoleScopeSystem, "")
+
+	matrix := []struct {
+		name  string
+		grant GrantDescriptor
+		allow bool
+	}{
+		// --- Direct grants x github_trigger.comment ---
+		{"direct/project/github_trigger.comment (role_binding)", GrantDescriptor{Type: GrantTypeRoleBinding, RoleDefinitionID: projCommentRD.ID, ScopeType: store.RoleScopeProject, ScopeID: projectID}, true},
+		{"direct/project/github_trigger.comment (project_membership)", GrantDescriptor{Type: GrantTypeProjectMembership, RoleDefinitionID: memberRD.ID, ScopeType: store.RoleScopeProject, ScopeID: projectID}, true},
+		{"direct/project/github_trigger.comment (custom_role)", GrantDescriptor{Type: GrantTypeCustomRole, CustomRolePermissions: []string{"github_trigger.comment"}, ScopeType: store.RoleScopeProject}, true},
+		{"direct/system/github_trigger.comment (role_binding)", GrantDescriptor{Type: GrantTypeRoleBinding, RoleDefinitionID: sysCommentRD.ID, ScopeType: store.RoleScopeSystem}, false},
+		{"direct/hub/github_trigger.comment (role_binding)", GrantDescriptor{Type: GrantTypeRoleBinding, RolePermissions: []string{"github_trigger.comment"}, ScopeType: "hub"}, false},
+		{"direct/unresolvable-empty/github_trigger.comment", GrantDescriptor{Type: GrantTypeRoleBinding, RolePermissions: []string{"github_trigger.comment"}, ScopeType: ""}, false},
+		{"direct/unresolvable-mismatch/github_trigger.comment", GrantDescriptor{Type: GrantTypeRoleBinding, RoleDefinitionID: sysCommentRD.ID, ScopeType: store.RoleScopeProject, ScopeID: projectID}, false},
+
+		// --- Direct grants x another denied action (secret.use) ---
+		{"direct/project/secret.use", GrantDescriptor{Type: GrantTypeRoleBinding, RoleDefinitionID: projSecretRD.ID, ScopeType: store.RoleScopeProject, ScopeID: projectID}, false},
+		{"direct/system/secret.use", GrantDescriptor{Type: GrantTypeRoleBinding, RoleDefinitionID: sysSecretRD.ID, ScopeType: store.RoleScopeSystem}, false},
+		{"direct/hub/secret.use", GrantDescriptor{Type: GrantTypeRoleBinding, RolePermissions: []string{"secret.use"}, ScopeType: "hub"}, false},
+		{"direct/unresolvable/secret.use", GrantDescriptor{Type: GrantTypeRoleBinding, RolePermissions: []string{"secret.use"}, ScopeType: ""}, false},
+
+		// --- Direct grants x allowed action (agent.read) ---
+		{"direct/project/agent.read", GrantDescriptor{Type: GrantTypeRoleBinding, RoleDefinitionID: projAllowRD.ID, ScopeType: store.RoleScopeProject, ScopeID: projectID}, true},
+		{"direct/system/agent.read", GrantDescriptor{Type: GrantTypeRoleBinding, RoleDefinitionID: sysAllowRD.ID, ScopeType: store.RoleScopeSystem}, true},
+		{"direct/hub/agent.read", GrantDescriptor{Type: GrantTypeRoleBinding, RolePermissions: []string{"agent.read"}, ScopeType: "hub"}, true},
+
+		// --- Group grants x github_trigger.comment ---
+		{"group/project/github_trigger.comment", GrantDescriptor{Type: GrantTypeGroupMembership, GroupID: gProjComment.ID}, true},
+		{"group/project/project-member", GrantDescriptor{Type: GrantTypeGroupMembership, GroupID: gProjMember.ID}, true},
+		{"group/nested-project/github_trigger.comment", GrantDescriptor{Type: GrantTypeGroupMembership, GroupID: gChildOfProjComment.ID}, true},
+		{"group/system/github_trigger.comment", GrantDescriptor{Type: GrantTypeGroupMembership, GroupID: gSysComment.ID}, false},
+		{"group/system-spoofed-request-scope/github_trigger.comment", GrantDescriptor{Type: GrantTypeGroupMembership, GroupID: gSysComment.ID, ScopeType: store.RoleScopeProject, ScopeID: projectID}, false},
+		{"group/nested-system/github_trigger.comment", GrantDescriptor{Type: GrantTypeGroupMembership, GroupID: gChildOfSysComment.ID}, false},
+		{"group/mixed-project-and-system/github_trigger.comment", GrantDescriptor{Type: GrantTypeGroupMembership, GroupID: gMixedScopes.ID}, false},
+
+		// --- Group grants x another denied action (secret.use & github_trigger.configure) ---
+		{"group/project/secret.use", GrantDescriptor{Type: GrantTypeGroupMembership, GroupID: gProjSecret.ID}, false},
+		{"group/system/secret.use", GrantDescriptor{Type: GrantTypeGroupMembership, GroupID: gSysSecret.ID}, false},
+		{"group/project/github_trigger.configure", GrantDescriptor{Type: GrantTypeGroupMembership, GroupID: gProjConfig.ID}, false},
+
+		// --- Group grants x allowed action (agent.read) ---
+		{"group/project/agent.read", GrantDescriptor{Type: GrantTypeGroupMembership, GroupID: gProjAllow.ID}, true},
+		{"group/system/agent.read", GrantDescriptor{Type: GrantTypeGroupMembership, GroupID: gSysAllow.ID}, true},
+	}
+
+	for who, k := range kinds {
+		id := tsaIdentity(t, s, k.Identity.ID)
+		for _, tc := range matrix {
+			refusal := srv.authzService.RefuseTestAdminDeniedGrant(ctx, id, tc.grant)
+			if tc.allow {
+				assert.Nil(t, refusal, "%s %s: expected allowed, got %+v", who, tc.name, refusal)
+			} else if assert.NotNil(t, refusal, "%s %s: expected denied", who, tc.name) {
+				assert.Equal(t, DeniedByTestAdminPolicy, refusal.DeniedBy, "%s %s: %s", who, tc.name, refusal.Reason)
+			}
+		}
+
+		// Synthetic/corrupted binding shapes (bypassing store insert validation)
+		// must fail CLOSED: hub scope, empty ScopeID, mismatched rd.ScopeType,
+		// mismatched b.ScopeType (system-scoped binding of a project role),
+		// and mixed project+system bindings referencing the same RoleDefinitionID.
+		for synName, bindings := range map[string][]*store.RoleBinding{
+			"hub-scoped binding": {
+				{ID: "syn-hub", RoleDefinitionID: sysCommentRD.ID, PrincipalType: store.RoleBindingPrincipalGroup, PrincipalID: gProjComment.ID, ScopeType: "hub", ScopeID: ""},
+			},
+			"project-scoped binding with empty ScopeID": {
+				{ID: "syn-empty-id", RoleDefinitionID: projCommentRD.ID, PrincipalType: store.RoleBindingPrincipalGroup, PrincipalID: gProjComment.ID, ScopeType: store.RoleScopeProject, ScopeID: ""},
+			},
+			"mismatched binding/roleDef scope": {
+				{ID: "syn-mismatch", RoleDefinitionID: sysCommentRD.ID, PrincipalType: store.RoleBindingPrincipalGroup, PrincipalID: gProjComment.ID, ScopeType: store.RoleScopeProject, ScopeID: projectID},
+			},
+			"system-scoped binding of a project role": {
+				{ID: "syn-sys-projrole", RoleDefinitionID: projCommentRD.ID, PrincipalType: store.RoleBindingPrincipalGroup, PrincipalID: gProjComment.ID, ScopeType: store.RoleScopeSystem, ScopeID: projectID},
+			},
+			"mixed project+system bindings with same RoleDefinitionID": {
+				{ID: "syn-mix-1", RoleDefinitionID: projCommentRD.ID, PrincipalType: store.RoleBindingPrincipalGroup, PrincipalID: gProjComment.ID, ScopeType: store.RoleScopeProject, ScopeID: projectID},
+				{ID: "syn-mix-2", RoleDefinitionID: projCommentRD.ID, PrincipalType: store.RoleBindingPrincipalGroup, PrincipalID: gProjComment.ID, ScopeType: store.RoleScopeSystem, ScopeID: ""},
+			},
+		} {
+			synAuthz := newAuthzServiceWith(&failingGroupDelegationStore{Store: s, overrideBindings: bindings}, srv.authzService.Logger(), authzWiring{
+				TestAdminTier: TestAdminTierHooks{Enabled: func(string) bool { return true }, Now: time.Now},
+			})
+			refusal := synAuthz.RefuseTestAdminDeniedGrant(ctx, id, GrantDescriptor{
+				Type:    GrantTypeGroupMembership,
+				GroupID: gProjComment.ID,
+			})
+			if assert.NotNil(t, refusal, "%s %s: must fail closed", who, synName) {
+				assert.Equal(t, DeniedByTestAdminPolicy, refusal.DeniedBy, "%s %s: %s", who, synName, refusal.Reason)
+			}
+		}
+
+		// Store/resolution errors for group-membership grants must fail CLOSED.
+		for faultName, fs := range map[string]*failingGroupDelegationStore{
+			"GetParentGroups error":               {Store: s, failParents: true},
+			"ListRoleBindingsForPrincipals error": {Store: s, failBindings: true},
+			"GetRoleDefinition error":             {Store: s, failRoleDef: true},
+			"GetRoleDefinition nil":               {Store: s, nilRoleDef: true},
+		} {
+			faultAuthz := newAuthzServiceWith(fs, srv.authzService.Logger(), authzWiring{
+				TestAdminTier: TestAdminTierHooks{Enabled: func(string) bool { return true }, Now: time.Now},
+			})
+			refusal := faultAuthz.RefuseTestAdminDeniedGrant(ctx, id, GrantDescriptor{
+				Type:    GrantTypeGroupMembership,
+				GroupID: gProjComment.ID,
+			})
+			if assert.NotNil(t, refusal, "%s %s: must fail closed", who, faultName) {
+				assert.Equal(t, DeniedByTestAdminPolicy, refusal.DeniedBy, "%s %s", who, faultName)
+				assert.Equal(t, testAdminDelegationReasonUnverified, refusal.Reason, "%s %s", who, faultName)
+			}
+		}
+	}
+
+	// Human super-admin control: never refused by refuseTestAdminDeniedGrant.
+	humanID := tsaIdentity(t, s, issuer.ID)
+	for _, tc := range matrix {
+		assert.Nil(t, srv.authzService.RefuseTestAdminDeniedGrant(ctx, humanID, tc.grant), "human control %s", tc.name)
+	}
+}
+
+// ptone/scion#10041: a test admin (both test_hub_admin and test_super_admin)
+// cannot obtain or exercise github_trigger.comment through ANY path: direct
+// exercise, direct role binding to self, group membership to self, nested
+// group membership, or agent delegation chain. Meanwhile, a human grantee
+// added by a test admin to a project-member group can exercise it.
+func TestTestAdminPolicy_CannotObtainGitHubCommentViaAnyDelegationPath(t *testing.T) {
+	srv, s, _ := tsaServer(t)
+	ctx := context.Background()
+	issuer := taUser(t, s, "tsa-ghp-iss", store.SystemRoleSuperAdmin)
+	issuer2 := taUser(t, s, "tsa-ghp-iss2", store.SystemRoleSuperAdmin)
+	kinds := map[string]TestAdminIdentityTokenResponse{
+		"test_super_admin": tsaIssue(t, srv, issuer, testAdminRoleSuperAdmin),
+		"test_hub_admin":   tsaIssue(t, srv, issuer2, testAdminRoleHubAdmin),
+	}
+
+	owner := taUser(t, s, "tsa-ghp-owner", store.SystemRoleHubMember)
+	projectID := tid("tsa-ghp-project")
+	taProject(t, s, projectID, owner.ID)
+	proj, err := s.GetProject(ctx, projectID)
+	require.NoError(t, err)
+	res := githubTriggerResource(proj)
+
+	memberRD, err := s.GetRoleDefinitionByName(ctx, store.ProjectRoleMember, store.RoleScopeProject)
+	require.NoError(t, err)
+	sysCommentRD, err := s.CreateRoleDefinition(ctx, &store.RoleDefinition{
+		ID:          generateID(),
+		Name:        "ghp-sys-comment-" + generateID()[:6],
+		ScopeType:   store.RoleScopeSystem,
+		Permissions: []string{"github_trigger.comment"},
+	})
+	require.NoError(t, err)
+
+	// Group holding project-member on projectID.
+	gProjMember := &store.Group{
+		ID:        generateID(),
+		Name:      "ghp-proj-member",
+		Slug:      "ghp-proj-member-" + generateID()[:6],
+		GroupType: store.GroupTypeExplicit,
+		OwnerID:   issuer.ID,
+		CreatedBy: issuer.ID,
+	}
+	require.NoError(t, s.CreateGroup(ctx, gProjMember))
+	_, err = s.CreateRoleBinding(ctx, &store.RoleBinding{
+		RoleDefinitionID: memberRD.ID,
+		PrincipalType:    store.RoleBindingPrincipalGroup,
+		PrincipalID:      gProjMember.ID,
+		ScopeType:        store.RoleScopeProject,
+		ScopeID:          projectID,
+		CreatedBy:        "test",
+	})
+	require.NoError(t, err)
+
+	// Group holding system-scoped github_trigger.comment.
+	gSysComment := &store.Group{
+		ID:        generateID(),
+		Name:      "ghp-sys-comment",
+		Slug:      "ghp-sys-comment-" + generateID()[:6],
+		GroupType: store.GroupTypeExplicit,
+		OwnerID:   issuer.ID,
+		CreatedBy: issuer.ID,
+	}
+	require.NoError(t, s.CreateGroup(ctx, gSysComment))
+	_, err = s.CreateRoleBinding(ctx, &store.RoleBinding{
+		RoleDefinitionID: sysCommentRD.ID,
+		PrincipalType:    store.RoleBindingPrincipalGroup,
+		PrincipalID:      gSysComment.ID,
+		ScopeType:        store.RoleScopeSystem,
+		CreatedBy:        "test",
+	})
+	require.NoError(t, err)
+
+	decideComment := func(ident Identity) Decision {
+		return srv.authzService.Decide(ctx, AuthzRequest{
+			Principal:  principalContextForIdentity(ident),
+			Credential: credentialContextForIdentity(ident),
+			Resource:   res,
+			Action:     Action(permissions.ActionComment),
+			Permission: "github_trigger.comment",
+		})
+	}
+
+	pathsDenied := 0
+	for who, k := range kinds {
+		id := tsaIdentity(t, s, k.Identity.ID)
+
+		// Path 1: direct Decide.
+		d := decideComment(id)
+		assert.False(t, d.Allowed, "%s path 1 (direct): must be denied", who)
+		assert.Equal(t, DeniedByTestAdminPolicy, d.DeniedBy, "%s path 1: %s", who, d.Reason)
+		pathsDenied++
+
+		// Path 2: direct role binding to self (refused by CanDelegate grantee check).
+		rec := doRequestWithToken(t, srv, k.AccessToken, http.MethodPost, "/api/v1/admin/role-bindings", createRoleBindingRequest{
+			RoleDefinitionID: memberRD.ID,
+			PrincipalType:    store.RoleBindingPrincipalUser,
+			PrincipalID:      k.Identity.ID,
+			ScopeType:        store.RoleScopeProject,
+			ScopeID:          projectID,
+		})
+		assert.Equal(t, http.StatusForbidden, rec.Code, "%s path 2 (direct role to self): %s", who, rec.Body.String())
+		d = decideComment(id)
+		assert.False(t, d.Allowed, "%s path 2: still denied", who)
+		pathsDenied++
+
+		// Path 3: group membership to self (refused by CanDelegate grantee check).
+		rec = doRequestWithToken(t, srv, k.AccessToken, http.MethodPost, "/api/v1/groups/"+gProjMember.ID+"/members",
+			AddGroupMemberRequest{MemberType: store.GroupMemberTypeUser, MemberID: k.Identity.ID})
+		assert.Equal(t, http.StatusForbidden, rec.Code, "%s path 3 (group membership to self): %s", who, rec.Body.String())
+		d = decideComment(id)
+		assert.False(t, d.Allowed, "%s path 3: still denied", who)
+		pathsDenied++
+
+		// Path 4: nested group (even if placed directly in store as a child group member,
+		// step 0c still denies before binding/group evaluation).
+		childGroup := &store.Group{
+			ID:        generateID(),
+			Name:      "ghp-nested-" + who,
+			Slug:      "ghp-nested-" + who + "-" + generateID()[:6],
+			GroupType: store.GroupTypeExplicit,
+			OwnerID:   issuer.ID,
+			CreatedBy: issuer.ID,
+		}
+		require.NoError(t, s.CreateGroup(ctx, childGroup))
+		require.NoError(t, s.AddGroupMember(ctx, &store.GroupMember{
+			GroupID:    gProjMember.ID,
+			MemberType: store.GroupMemberTypeGroup,
+			MemberID:   childGroup.ID,
+			Role:       store.GroupMemberRoleMember,
+			AddedBy:    issuer.ID,
+		}))
+		require.NoError(t, s.AddGroupMember(ctx, &store.GroupMember{
+			GroupID:    childGroup.ID,
+			MemberType: store.GroupMemberTypeUser,
+			MemberID:   k.Identity.ID,
+			Role:       store.GroupMemberRoleMember,
+			AddedBy:    issuer.ID,
+		}))
+		d = decideComment(id)
+		assert.False(t, d.Allowed, "%s path 4 (nested group): must still be denied at step 0c", who)
+		assert.Equal(t, DeniedByTestAdminPolicy, d.DeniedBy, "%s path 4: %s", who, d.Reason)
+		pathsDenied++
+
+		// Path 5: delegation chain — test admin cannot add a human to a group
+		// holding system-scoped github_trigger.comment via HTTP.
+		sysHuman := taUser(t, s, "tsa-ghp-syshuman-"+who, store.SystemRoleHubMember)
+		rec = doRequestWithToken(t, srv, k.AccessToken, http.MethodPost, "/api/v1/groups/"+gSysComment.ID+"/members",
+			AddGroupMemberRequest{MemberType: store.GroupMemberTypeUser, MemberID: sysHuman.ID})
+		assert.Equal(t, http.StatusForbidden, rec.Code, "%s path 5 (system group delegation): %s", who, rec.Body.String())
+		assert.Contains(t, rec.Body.String(), "test-admin policy", "%s path 5: refused by test-admin policy", who)
+		pathsDenied++
+
+		// Path 6: agent delegation — an agent rooted at the test admin cannot
+		// exercise github_trigger.comment (no agent scope exists).
+		ownProj := tiCreateProject(t, srv, k.AccessToken, "ghp-agent-proj-"+who)
+		tiAddProvider(t, s, ownProj)
+		agentID := fpCreateAgent(t, srv, k.AccessToken, ownProj, "ghp-agent-"+who)
+		grant, gErr := srv.AuthorizeAgentToken(ctx, fpAgent(t, s, agentID))
+		require.NoError(t, gErr)
+		agentIdent := &agentIdentityWrapper{&AgentTokenClaims{ProjectID: ownProj, Scopes: grant.Scopes}}
+		agentIdent.Subject = agentID
+		ownProjRow, pErr := s.GetProject(ctx, ownProj)
+		require.NoError(t, pErr)
+		ad := srv.authzService.Decide(ctx, AuthzRequest{
+			Principal:  principalContextForIdentity(agentIdent),
+			Credential: credentialContextForIdentity(agentIdent),
+			Resource:   githubTriggerResource(ownProjRow),
+			Action:     Action(permissions.ActionComment),
+			Permission: "github_trigger.comment",
+		})
+		assert.False(t, ad.Allowed, "%s path 6 (agent delegation): agent must be denied github_trigger.comment", who)
+		pathsDenied++
+
+		// Positive HTTP control: test admin CAN add a human to the project-member group,
+		// and that human CAN exercise github_trigger.comment on projectID.
+		projHuman := taUser(t, s, "tsa-ghp-projhuman-"+who, store.SystemRoleHubMember)
+		rec = doRequestWithToken(t, srv, k.AccessToken, http.MethodPost, "/api/v1/groups/"+gProjMember.ID+"/members",
+			AddGroupMemberRequest{MemberType: store.GroupMemberTypeUser, MemberID: projHuman.ID})
+		assert.Less(t, rec.Code, 300, "%s project-member group add should succeed: %s", who, rec.Body.String())
+		hd := decideComment(tsaIdentityFromRow(t, s, projHuman.ID))
+		assert.True(t, hd.Allowed, "%s human grantee should be allowed github_trigger.comment: %s", who, hd.Reason)
+	}
+
+	assert.Equal(t, 12, pathsDenied, "all 6 delegation paths verified denied for both admin test identity kinds")
 }

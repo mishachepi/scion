@@ -435,6 +435,11 @@ func (s *AgentStore) applyLaunchReportPreRunning(ctx context.Context, ltx *launc
 		// Bypasses seq.
 		upd := ltx.client.Agent.UpdateOneID(current.ID).
 			SetPhase(string(state.PhaseRunning)).
+			// Entering running from a pre-running phase anchors
+			// LastActivityEvent at now so a stall sweep landing before the
+			// container's first activity report does not inherit a stale
+			// pre-suspension timestamp (ptone/scion#8304).
+			SetLastActivityEvent(now).
 			// The first running write: the exit fields describe the
 			// previous run, as in UpdateAgentStatus (ptone/scion#5384).
 			ClearExitCode().
@@ -448,12 +453,22 @@ func (s *AgentStore) applyLaunchReportPreRunning(ctx context.Context, ltx *launc
 		applySucceededAgentInfo(upd, current, r)
 		// A succeeded report's message is a notice about the start (for
 		// example the repository git config keys left out of the agent's
-		// private copy); it becomes the agent's status message. Only here,
-		// on the first running write: a succeeded report that arrives once
-		// the agent already reports its own status (running or
-		// running_observed) leaves that message alone.
-		if r.Message != "" && r.Message != current.Message {
-			upd.SetMessage(r.Message)
+		// private copy); it becomes the agent's status message. When the
+		// succeeded report carries no message, clear any stale error or
+		// pre-running progress message from an earlier failed launch or
+		// startup step so later notifications (e.g. IDLE) do not quote it
+		// (ptone/scion#9889). Only here, on the first running write: a
+		// succeeded report that arrives once the agent already reports its
+		// own status (running or running_observed) leaves that message alone.
+		if r.Message != "" {
+			if r.Message != current.Message {
+				upd.SetMessage(r.Message)
+			}
+		} else if current.Message != "" {
+			upd.SetMessage("")
+		}
+		if current.StalledFromActivity != "" {
+			upd.SetStalledFromActivity("")
 		}
 		withStartEndClearsMemory(upd, current)
 		if ownerToSet != "" {
@@ -491,8 +506,12 @@ func (s *AgentStore) applyLaunchReportPreRunning(ctx context.Context, ltx *launc
 			SetLaunchLastReportAt(now)
 		// A report that changes none of step, phase or message is a
 		// keepalive even though its seq advanced; Changed tracks that
-		// so the P1a-ii caller knows not to publish or bump.
+		// so the P1a-ii caller knows not to publish. Any change to phase
+		// or message also bumps state_version so a concurrent stale
+		// UpdateAgent gets ErrVersionConflict instead of rewinding
+		// launch progress (ptone/scion#10606 D4).
 		changed := ownerToSet != ""
+		bumpVersion := false
 		if r.Step != "" && r.Step != current.LaunchStep {
 			upd.SetLaunchStep(r.Step)
 			changed = true
@@ -500,6 +519,7 @@ func (s *AgentStore) applyLaunchReportPreRunning(ctx context.Context, ltx *launc
 		if r.Message != "" && r.Message != current.Message {
 			upd.SetMessage(r.Message)
 			changed = true
+			bumpVersion = true
 		}
 		// Cap report-driven phase moves at the last pre-running phase. A
 		// plain progress/claim/checkpoint report must never move phase to
@@ -514,7 +534,11 @@ func (s *AgentStore) applyLaunchReportPreRunning(ctx context.Context, ltx *launc
 			if newOrdinal > curOrdinal && newOrdinal < state.PhaseRunning.Ordinal() {
 				upd.SetPhase(r.Phase)
 				changed = true
+				bumpVersion = true
 			}
+		}
+		if bumpVersion {
+			upd.SetStateVersion(current.StateVersion + 1)
 		}
 		if ownerToSet != "" {
 			upd.SetLaunchOwner(ownerToSet)

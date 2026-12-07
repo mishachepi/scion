@@ -29,6 +29,7 @@ import type { EditorState, Transaction } from '@milkdown/prose/state';
 import type { EditorView } from '@milkdown/prose/view';
 
 import { artifactLinkTarget } from '../../../client/artifact-preview.js';
+import type { LinkTarget } from '../../../client/artifact-preview.js';
 import { isMacPlatform } from '../../../utils/platform.js';
 import { createCore } from './create.js';
 import type { Core } from './create.js';
@@ -42,6 +43,8 @@ import { COMMENT, CRITIC_MARK_NAMES } from './schema.js';
 import { ReviewSession } from './session.js';
 import { SKIP_TRACK, reconcileComposition, snapshotComposition, trackPlugin } from './track.js';
 import type { CompositionSnapshot } from './track.js';
+import type { OutOfMarkEdit } from '../../../utils/critic-unmarked.js';
+import { SET_UNMARKED_META, unmarkedPlugin, unmarkedRanges } from './unmarked.js';
 
 /** What the note dialog is asked to show. */
 export interface NoteRequest {
@@ -58,6 +61,14 @@ export interface NoteRequest {
 /** The note dialog's answer: a note, or null when cancelled. */
 export type AskNote = (req: NoteRequest) => Promise<string | null>;
 
+/** A followable link the cursor is currently inside (ptone/scion#6874). */
+export interface ActiveLink {
+  /** The link DOM element to anchor the link card to. */
+  anchor: Element;
+  /** The resolved link target (external or file). */
+  target: Extract<LinkTarget, { kind: 'external' | 'file' }>;
+}
+
 export interface ControllerOptions {
   root: HTMLElement;
   render: () => RenderContext;
@@ -65,6 +76,8 @@ export interface ControllerOptions {
   onHint: (hint: HintKind) => void;
   /** Called after each change of the document by the reviewer. */
   onChange: () => void;
+  /** Called when the active followable link at the cursor changes (ptone/scion#6874). */
+  onLinkChange?: ((link: ActiveLink | null) => void) | undefined;
 }
 
 /** A heading's fragment id, as GitHub writes it: lower case, punctuation dropped, spaces as hyphens. */
@@ -152,6 +165,95 @@ export function scrollToHeading(view: EditorView, id: string): boolean {
   return true;
 }
 
+/**
+ * Follows a resolved link target (ptone/scion#6848, ptone/scion#6874):
+ * external and file targets open in a new tab with noopener,noreferrer;
+ * a fragment target scrolls to its heading; anything else does nothing.
+ */
+export function openLinkTarget(view: EditorView, target: LinkTarget | null): boolean {
+  if (target?.kind === 'external' || target?.kind === 'file') {
+    window.open(target.href, '_blank', 'noopener,noreferrer');
+    return true;
+  }
+  if (target?.kind === 'fragment') return scrollToHeading(view, target.id);
+  return false;
+}
+
+function linkMarkHref(node: Node | null | undefined): string | null {
+  const mark = node?.marks.find((m) => m.type.name === 'link');
+  return mark ? String(mark.attrs.href ?? '') : null;
+}
+
+/**
+ * The raw href and a document position/side inside the link mark at the
+ * current text selection, or null when the selection is not inside a single
+ * link mark.
+ */
+function linkMarkAtSelection(
+  state: EditorState
+): { href: string; pos: number; side: -1 | 1 } | null {
+  const sel = state.selection;
+  if (!(sel instanceof TextSelection)) return null;
+  if (sel.empty) {
+    const before = linkMarkHref(sel.$from.nodeBefore);
+    if (before !== null) return { href: before, pos: sel.from, side: -1 };
+    const after = linkMarkHref(sel.$from.nodeAfter);
+    if (after !== null) return { href: after, pos: sel.from, side: 1 };
+    return null;
+  }
+  // A range selection counts as inside a link only when every inline node it
+  // covers carries the same link mark.
+  let href: string | null = null;
+  let valid = true;
+  state.doc.nodesBetween(sel.from, sel.to, (node) => {
+    if (!valid) return false;
+    if (!node.isInline) return true;
+    const h = linkMarkHref(node);
+    if (h === null) {
+      valid = false;
+      return false;
+    }
+    if (href === null) href = h;
+    else if (href !== h) {
+      valid = false;
+      return false;
+    }
+    return false;
+  });
+  return valid && href !== null ? { href, pos: sel.from, side: 1 } : null;
+}
+
+function linkAnchorAt(view: EditorView, pos: number, side: -1 | 1): Element | null {
+  let dom: { node: globalThis.Node; offset: number };
+  try {
+    dom = view.domAtPos(pos, side);
+  } catch {
+    return null;
+  }
+  const direct = linkElementAt(view, dom.node);
+  if (direct) return direct;
+  if (dom.node instanceof Element) {
+    const idx = side < 0 ? dom.offset - 1 : dom.offset;
+    return linkElementAt(view, dom.node.childNodes[idx] ?? null);
+  }
+  return null;
+}
+
+/**
+ * The followable link at the current cursor position (ptone/scion#6874),
+ * validated by artifactLinkTarget (design S3), or null when the cursor is
+ * not inside a followable link.
+ */
+export function activeLinkAt(view: EditorView, rc: RenderContext): ActiveLink | null {
+  const found = linkMarkAtSelection(view.state);
+  if (!found) return null;
+  const target = artifactLinkTarget(found.href, rc);
+  if (target.kind !== 'external' && target.kind !== 'file') return null;
+  const anchor = linkAnchorAt(view, found.pos, found.side);
+  if (!anchor) return null;
+  return { anchor, target };
+}
+
 export class ReviewController {
   private core!: Core;
   private session!: ReviewSession;
@@ -194,6 +296,7 @@ export class ReviewController {
         pastePlugin((md) => parse(md), onRefuse),
         policyPlugin(onRefuse, unitCheck, (block) => this.session.earlierHint(block)),
         trackPlugin(),
+        unmarkedPlugin(),
         this.uiPlugin(),
         keymap({
           ...keys,
@@ -234,12 +337,53 @@ export class ReviewController {
     event.preventDefault();
     if (!followsLink(event, isMacPlatform())) return false;
     const target = linkMarkTarget(view, a, this.opts.render());
-    if (target?.kind === 'external' || target?.kind === 'file') {
-      window.open(target.href, '_blank', 'noopener,noreferrer');
-      return true;
+    const opened = openLinkTarget(view, target);
+    return target?.kind === 'fragment' ? opened : true;
+  }
+
+  /** The followable link at the current cursor position, or null. */
+  activeLink(): ActiveLink | null {
+    return activeLinkAt(this.core.view, this.opts.render());
+  }
+
+  /**
+   * The followable link for a DOM element inside the editor (e.g. an <a>
+   * reached with Tab), validated from the document's link mark.
+   */
+  activeLinkForElement(el: EventTarget | null): ActiveLink | null {
+    const view = this.core.view;
+    const a = linkElementAt(view, el);
+    if (!a) return null;
+    const target = linkMarkTarget(view, a, this.opts.render());
+    if (target?.kind !== 'external' && target?.kind !== 'file') return null;
+    return { anchor: a, target };
+  }
+
+  /**
+   * Opens the link at the current selection (Mod-Enter, ptone/scion#6874),
+   * using the exact same link rule and open path as Mod-click.
+   */
+  openLinkAtSelection(): boolean {
+    const view = this.core.view;
+    this.syncSelection();
+    const found = linkMarkAtSelection(view.state);
+    if (!found) return false;
+    const target = artifactLinkTarget(found.href, this.opts.render());
+    return openLinkTarget(view, target);
+  }
+
+  /**
+   * Opens the followable link for anchor (the link card's Open button,
+   * ptone/scion#6874), re-reading and validating the link mark from the
+   * document and using the exact same open path as Mod-click.
+   */
+  openActiveLink(anchor?: Element | null): boolean {
+    const view = this.core.view;
+    if (anchor && view.dom.contains(anchor)) {
+      const target = linkMarkTarget(view, anchor, this.opts.render());
+      return openLinkTarget(view, target);
     }
-    if (target?.kind === 'fragment') return scrollToHeading(view, target.id);
-    return true;
+    return this.openLinkAtSelection();
   }
 
   private uiPlugin(): Plugin {
@@ -264,6 +408,16 @@ export class ReviewController {
             if (pos !== null) {
               event.preventDefault();
               void this.editNote(pos);
+              return true;
+            }
+          }
+          // Mod-Enter on a link (focused <a> or cursor inside a link) opens it
+          // by the same rule and open path as Mod-click (ptone/scion#6874).
+          const mod = isMacPlatform() ? event.metaKey : event.ctrlKey;
+          if (event.key === 'Enter' && mod && !event.shiftKey && !event.altKey) {
+            const a = linkElementAt(view, event.target);
+            if (a ? this.openActiveLink(a) : this.openLinkAtSelection()) {
+              event.preventDefault();
               return true;
             }
           }
@@ -342,7 +496,11 @@ export class ReviewController {
       },
       view: () => ({
         update: (view, prev): void => {
-          if (this.loading || view.state.doc.eq(prev.doc)) return;
+          if (this.loading) return;
+          if (!view.state.selection.eq(prev.selection) || !view.state.doc.eq(prev.doc)) {
+            this.opts.onLinkChange?.(activeLinkAt(view, this.opts.render()));
+          }
+          if (view.state.doc.eq(prev.doc)) return;
           this.session.markDirty();
           // Text being composed is not tracked until the composition
           // settles; the settle step's own change is reported then.
@@ -439,13 +597,13 @@ export class ReviewController {
     }
     const docBefore = view.state.doc;
     const id: unknown = this.uiKey.getState(view.state);
-    const refused = reconcileComposition(view, snap, id, (doc, pos, at, before) => {
-      // Composed text in a list item or a table cell is an insertion like
-      // any other; code takes no suggestions.
+    const refused = reconcileComposition(view, snap, id, (doc, pos, from, to, before) => {
+      // Composed text in a list item or a table cell is tracked like
+      // any other inline edit; code takes no suggestions.
       if (containerClass(view.state.doc.resolve(pos + 1)) === 'code') return 'code';
-      // The same hint as for typing at that place.
-      if (touchesEarlier(before, at, at))
-        return this.session.earlierHint(before.resolve(at).index(0));
+      // The same hint as for typing/replacing at that place.
+      if (touchesEarlier(before, from, to))
+        return this.session.earlierHint(before.resolve(from).index(0));
       const i = doc.resolve(pos).index(0);
       return this.session.unitCheck(doc, i, i);
     });
@@ -467,22 +625,30 @@ export class ReviewController {
   }
 
   /**
-   * Opens md; false when it cannot be shown in this editor. Every mark of
-   * the opened text is earlier (design E6): a mark is the reviewer's own
-   * only if it is made in this editor after this load. A composition still
-   * pending from the previous text is dropped.
+   * Opens md; false when it cannot be shown in this editor. When base is
+   * provided (the unmodified base version text), marks absent from base are
+   * restored as this reviewer's own (editable); when omitted, every mark of
+   * the opened text is earlier (read-only). A composition still pending from
+   * the previous text is dropped.
    */
-  load(md: string): boolean {
+  load(md: string, base?: string): boolean {
     if (this.endedTimer) clearTimeout(this.endedTimer);
     this.endedTimer = null;
     this.composing = null;
     this.ended = null;
     this.loading = true;
     try {
-      return this.session.load(md);
+      const ok = this.session.load(md, base);
+      this.opts.onLinkChange?.(null);
+      return ok;
     } finally {
       this.loading = false;
     }
+  }
+
+  /** Whether the last load(md, base) failed closed due to unmarked edits against a marked base. */
+  get baseFailClosed(): boolean {
+    return this.session.baseFailClosed;
   }
 
   /**
@@ -521,6 +687,37 @@ export class ReviewController {
   /** Whether an input method composition is running in the view. */
   get isComposing(): boolean {
     return this.core.view.composing || this.composing !== null;
+  }
+
+  /** Updates the out-of-mark edit decorations in the editor (ptone/scion#7506). */
+  setOutOfMarkEdits(edits: readonly OutOfMarkEdit[], source: string, activeIndex: number): void {
+    const view = this.core.view;
+    const tr = view.state.tr
+      .setMeta(SKIP_TRACK, true)
+      .setMeta(SET_UNMARKED_META, { edits, source, activeIndex });
+    view.dispatch(tr);
+  }
+
+  /**
+   * Moves selection to and scrolls the i-th out-of-mark edit into view
+   * (respecting ProseMirror's scrollMargin for the pinned review toolbar).
+   */
+  revealOutOfMarkEdit(index: number): boolean {
+    const view = this.core.view;
+    const ranges = unmarkedRanges(view.state);
+    const range = ranges[index];
+    if (!range) return false;
+    const size = view.state.doc.content.size;
+    const from = Math.max(0, Math.min(range.from, size));
+    const to = Math.max(from, Math.min(range.to, size));
+    try {
+      const sel = TextSelection.create(view.state.doc, from, to);
+      view.dispatch(view.state.tr.setSelection(sel).scrollIntoView().setMeta(SKIP_TRACK, true));
+    } catch {
+      const sel = TextSelection.near(view.state.doc.resolve(from));
+      view.dispatch(view.state.tr.setSelection(sel).scrollIntoView().setMeta(SKIP_TRACK, true));
+    }
+    return true;
   }
 
   /**

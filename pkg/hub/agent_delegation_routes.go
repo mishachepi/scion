@@ -23,17 +23,12 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
-// delegatedRouteID names one exact route resolution the delegated-credential
-// admission table can match: an agent sub-route RouteID (agent_routes.go),
-// or one of the exact non-agent resolutions below.
-type delegatedRouteID string
-
 // projectResourceRouteID is the exact resolution of the project resource
 // path /api/v1/projects/{id} (no sub-path, no trailing slash). The mux
 // pattern "projects.byId" covers every path under /api/v1/projects/, so the
 // admission table never matches that coarse pattern; it matches only this
 // resolution (.design/agent-delegation.md §11.1).
-const projectResourceRouteID delegatedRouteID = "projects.byId.resource"
+const projectResourceRouteID DelegatedRouteID = "projects.byId.resource"
 
 // opProjectRead is the catalog operation of GET /api/v1/projects/{id}.
 const opProjectRead authzop.OperationID = "project.read"
@@ -41,7 +36,7 @@ const opProjectRead authzop.OperationID = "project.read"
 // agentsCollectionRouteID is the exact resolution of the hub agent list path
 // /api/v1/agents (no sub-path, no trailing slash). The admission table
 // matches only this resolution of the "agents.list" mux pattern.
-const agentsCollectionRouteID delegatedRouteID = "agents.list.collection"
+const agentsCollectionRouteID DelegatedRouteID = "agents.list.collection"
 
 // opAgentList is the catalog operation of GET /api/v1/agents.
 const opAgentList authzop.OperationID = "agent.list"
@@ -53,26 +48,26 @@ const agentCollectionTargetType = "agent_collection"
 
 // hubAgentCollectionTarget is the route target of the hub agent list: the
 // hub's agent collection.
-var hubAgentCollectionTarget = delegatedRouteTarget{Type: agentCollectionTargetType, ID: "hub"}
+var hubAgentCollectionTarget = DelegatedRouteTarget{Type: agentCollectionTargetType, ID: "hub"}
 
 // projectAgentsCollectionRouteID is the exact resolution of the project
 // agent list path /api/v1/projects/{projectId}/agents (no sub-path, no
 // trailing slash), on the "projects.byId" mux pattern.
-const projectAgentsCollectionRouteID delegatedRouteID = "projects.agents.collection"
+const projectAgentsCollectionRouteID DelegatedRouteID = "projects.agents.collection"
 
 // projectAgentCollectionTarget is the route target of the project agent
 // list: the agent collection of one project, named by the path's project
 // segment resolved the way handleProjectAgents resolves it.
-func projectAgentCollectionTarget(projectID string) delegatedRouteTarget {
-	return delegatedRouteTarget{Type: agentCollectionTargetType, ID: "project:" + projectID}
+func projectAgentCollectionTarget(projectID string) DelegatedRouteTarget {
+	return DelegatedRouteTarget{Type: agentCollectionTargetType, ID: "project:" + projectID}
 }
 
 // skillsCollectionRouteID and templatesCollectionRouteID are the exact
 // resolutions of /api/v1/skills and /api/v1/templates (no sub-path, no
 // trailing slash) on their list mux patterns.
 const (
-	skillsCollectionRouteID    delegatedRouteID = "skills.list.collection"
-	templatesCollectionRouteID delegatedRouteID = "templates.list.collection"
+	skillsCollectionRouteID    DelegatedRouteID = "skills.list.collection"
+	templatesCollectionRouteID DelegatedRouteID = "templates.list.collection"
 )
 
 // opSkillList and opTemplateList are the catalog operations of GET
@@ -93,68 +88,16 @@ const (
 // hubSkillCollectionTarget and hubTemplateCollectionTarget are the route
 // targets of the skill and template lists.
 var (
-	hubSkillCollectionTarget    = delegatedRouteTarget{Type: skillCollectionTargetType, ID: "hub"}
-	hubTemplateCollectionTarget = delegatedRouteTarget{Type: templateCollectionTargetType, ID: "hub"}
+	hubSkillCollectionTarget    = DelegatedRouteTarget{Type: skillCollectionTargetType, ID: "hub"}
+	hubTemplateCollectionTarget = DelegatedRouteTarget{Type: templateCollectionTargetType, ID: "hub"}
 )
-
-// delegatedRouteTarget is the resource a delegated request's route resolves
-// to: the agent or project named in the path.
-type delegatedRouteTarget struct {
-	Type string
-	// ID is the path segment that names the target. On the project form of
-	// an agent sub-route it is the agent's ID or its slug in ProjectID.
-	ID string
-	// ProjectID is the project of a project-form agent sub-route, resolved
-	// the way handleProjectAgents resolves it; empty on every other route.
-	ProjectID string
-}
-
-// namesAgent reports whether the route target names agent: by ID on any
-// agent route, or by slug inside the agent's own project on the project
-// form. A project-form target also requires the agent's project.
-func (t delegatedRouteTarget) namesAgent(agent *store.Agent) bool {
-	if t.Type != "agent" || t.ID == "" || agent == nil || agent.ID == "" {
-		return false
-	}
-	if t.ProjectID == "" {
-		return t.ID == agent.ID
-	}
-	if t.ProjectID != agent.ProjectID {
-		return false
-	}
-	return t.ID == agent.ID || (agent.Slug != "" && t.ID == agent.Slug)
-}
 
 // delegatedRoute is the single server-owned resolution of a request that
 // the admission table is matched against.
 type delegatedRoute struct {
-	RouteID     delegatedRouteID
+	RouteID     DelegatedRouteID
 	OperationID authzop.OperationID
-	Target      delegatedRouteTarget
-}
-
-// agentDelegationAdmission is one entry of the delegated-credential route
-// admission table (.design/agent-delegation.md §11.1).
-type agentDelegationAdmission struct {
-	// Method and RouteID name one exact route resolution, never a prefix.
-	Method  string
-	RouteID delegatedRouteID
-	// Operation is the catalog operation the table supplies for the route.
-	// It must equal the resolved route's operation; an empty resolved
-	// operation never admits.
-	Operation authzop.OperationID
-	// Secondary lists extra permissions a handler on this route may check
-	// with a second Decide. Listing confers nothing: each check still
-	// needs its own permission in the ceiling and the issuer's live
-	// authority.
-	Secondary []string
-	// ItemFilter is the per-item permission of a list route: every item
-	// the list could return is decided for it, and only allowed items are
-	// returned and counted. It is accepted only by the list's item filter
-	// (delegatedListItemRead), never by Decide: a request that asks Decide
-	// for ItemFilter on this route is still refused. Empty on every
-	// route that is not a list.
-	ItemFilter string
+	Target      DelegatedRouteTarget
 }
 
 // agentDelegationAdmittedRoutes is the code-owned, deny-by-default list of
@@ -163,14 +106,14 @@ type agentDelegationAdmission struct {
 // TestAgentDelegationAdmission_MatchesCatalog pins it against the catalog in
 // both directions, and TestAgentDelegationHandlerBranches_MatchCatalog pins
 // it against the handlers' explicit delegated branches.
-var agentDelegationAdmittedRoutes = []agentDelegationAdmission{
-	{Method: http.MethodGet, RouteID: delegatedRouteID(AgentRouteRoot), Operation: opAgentRead},
+var agentDelegationAdmittedRoutes = []AgentDelegationAdmission{
+	{Method: http.MethodGet, RouteID: DelegatedRouteID(AgentRouteRoot), Operation: opAgentRead},
 	{Method: http.MethodGet, RouteID: projectResourceRouteID, Operation: opProjectRead},
-	{Method: http.MethodPost, RouteID: delegatedRouteID(AgentRouteActionMessage), Operation: opAgentActionMessage},
-	{Method: http.MethodPost, RouteID: delegatedRouteID(ProjectAgentRouteActionMessage), Operation: opAgentActionMessage},
+	{Method: http.MethodPost, RouteID: DelegatedRouteID(AgentRouteActionMessage), Operation: opAgentActionMessage},
+	{Method: http.MethodPost, RouteID: DelegatedRouteID(ProjectAgentRouteActionMessage), Operation: opAgentActionMessage},
 	// The PTY WebSocket handshake. The lifecycle operations that share
 	// agent.attach (exec, env, resetauth, keys) are not admitted.
-	{Method: http.MethodGet, RouteID: delegatedRouteID(AgentRoutePTY), Operation: opAgentAttach},
+	{Method: http.MethodGet, RouteID: DelegatedRouteID(AgentRoutePTY), Operation: opAgentAttach},
 	// The hub agent list. Each listed agent is decided for agent.read.
 	{Method: http.MethodGet, RouteID: agentsCollectionRouteID, Operation: opAgentList, ItemFilter: "agent.read"},
 	{Method: http.MethodGet, RouteID: projectAgentsCollectionRouteID, Operation: opAgentList, ItemFilter: "agent.read"},
@@ -180,13 +123,13 @@ var agentDelegationAdmittedRoutes = []agentDelegationAdmission{
 
 // agentDelegationAdmissionFor returns the admission entry for method and
 // routeID.
-func agentDelegationAdmissionFor(method string, routeID delegatedRouteID) (agentDelegationAdmission, bool) {
+func agentDelegationAdmissionFor(method string, routeID DelegatedRouteID) (AgentDelegationAdmission, bool) {
 	for _, entry := range agentDelegationAdmittedRoutes {
 		if entry.Method == method && entry.RouteID == routeID {
 			return entry, true
 		}
 	}
-	return agentDelegationAdmission{}, false
+	return AgentDelegationAdmission{}, false
 }
 
 // resolveProjectResourceRoute resolves method and escapedPath (the request's
@@ -206,7 +149,7 @@ func resolveProjectResourceRoute(method, escapedPath string) (delegatedRoute, bo
 	}
 	route := delegatedRoute{
 		RouteID: projectResourceRouteID,
-		Target:  delegatedRouteTarget{Type: "project", ID: resolveProjectID(decoded)},
+		Target:  DelegatedRouteTarget{Type: "project", ID: resolveProjectID(decoded)},
 	}
 	if method == http.MethodGet {
 		route.OperationID = opProjectRead
@@ -258,7 +201,7 @@ func resolveProjectAgentsCollectionRoute(method, escapedPath string) (delegatedR
 // resolveCatalogCollectionRoute resolves method and escapedPath to the exact
 // list route at path: no sub-path and no trailing slash. Only GET has an
 // operation. It performs no authorization and no store reads.
-func resolveCatalogCollectionRoute(method, escapedPath, path string, routeID delegatedRouteID, op authzop.OperationID, target delegatedRouteTarget) (delegatedRoute, bool) {
+func resolveCatalogCollectionRoute(method, escapedPath, path string, routeID DelegatedRouteID, op authzop.OperationID, target DelegatedRouteTarget) (delegatedRoute, bool) {
 	if escapedPath != path {
 		return delegatedRoute{}, false
 	}
@@ -287,7 +230,7 @@ func resolveDelegatedRoute(meta RouteMetadata, method, escapedPath string) (dele
 		if !ok {
 			return delegatedRoute{}, nil, false
 		}
-		target := delegatedRouteTarget{Type: "agent", ID: route.AgentID}
+		target := DelegatedRouteTarget{Type: "agent", ID: route.AgentID}
 		if strings.HasPrefix(escapedPath, "/api/v1/projects/") {
 			if route.ProjectID == "" {
 				return delegatedRoute{}, nil, false
@@ -295,7 +238,7 @@ func resolveDelegatedRoute(meta RouteMetadata, method, escapedPath string) (dele
 			target.ProjectID = resolveProjectID(route.ProjectID)
 		}
 		return delegatedRoute{
-			RouteID:     delegatedRouteID(route.RouteID),
+			RouteID:     DelegatedRouteID(route.RouteID),
 			OperationID: route.OperationID,
 			Target:      target,
 		}, &route, true
@@ -343,26 +286,11 @@ func (s *Server) admitDelegatedRequest(w http.ResponseWriter, r *http.Request, m
 	if agentRoute != nil {
 		ctx = withAgentSubRoute(ctx, *agentRoute)
 	}
-	ctx = contextWithDelegatedTarget(contextWithDelegatedAdmission(ctx, entry), route.Target)
+	ctx = ContextWithDelegatedTarget(ContextWithDelegatedAdmission(ctx, entry), route.Target)
 	if entry.ItemFilter != "" {
-		ctx = contextWithListFilterCollector(ctx, newListFilterCollector(entry.ItemFilter))
+		ctx = ContextWithListFilterCollector(ctx, NewListFilterCollector(entry.ItemFilter))
 	}
 	return r.WithContext(ctx), true
-}
-
-// delegatedRouteTargetKey holds the route target routeGuard resolved for an
-// admitted delegated request. Only routeGuard sets it.
-type delegatedRouteTargetKey struct{}
-
-func contextWithDelegatedTarget(ctx context.Context, target delegatedRouteTarget) context.Context {
-	return context.WithValue(ctx, delegatedRouteTargetKey{}, target)
-}
-
-// delegatedTargetFromContext returns the route target routeGuard stored for
-// an admitted delegated request.
-func delegatedTargetFromContext(ctx context.Context) (delegatedRouteTarget, bool) {
-	target, ok := ctx.Value(delegatedRouteTargetKey{}).(delegatedRouteTarget)
-	return target, ok && target.ID != "" && target.Type != ""
 }
 
 // admitDelegatedHandler is the explicit delegated branch of every handler
@@ -398,7 +326,7 @@ func admitDelegatedHandler(w http.ResponseWriter, r *http.Request, op authzop.Op
 // exactly op, on a list route (an entry with an item filter) whose target
 // is collection; otherwise it answers 403 credential_not_admitted. The
 // handler-branch drift test counts its calls with admitDelegatedHandler's.
-func admitDelegatedListHandler(w http.ResponseWriter, r *http.Request, op authzop.OperationID, collection delegatedRouteTarget) bool {
+func admitDelegatedListHandler(w http.ResponseWriter, r *http.Request, op authzop.OperationID, collection DelegatedRouteTarget) bool {
 	ctx := r.Context()
 	if !isDelegatedAgentIdentity(GetIdentityFromContext(ctx)) {
 		return true
@@ -416,7 +344,7 @@ func admitDelegatedListHandler(w http.ResponseWriter, r *http.Request, op authzo
 // target is an agent it loaded by the path's agent segment, which on the
 // project form may be the agent's slug. For a delegated caller it returns
 // true only when routeGuard admitted this request for exactly op and the
-// route target names agent (delegatedRouteTarget.namesAgent); otherwise it
+// route target names agent (DelegatedRouteTarget.namesAgent); otherwise it
 // answers 403 credential_not_admitted. The handler-branch drift test counts
 // its calls with admitDelegatedHandler's.
 func admitDelegatedAgentHandler(w http.ResponseWriter, r *http.Request, op authzop.OperationID, agent *store.Agent) bool {
@@ -436,7 +364,28 @@ func admitDelegatedAgentHandler(w http.ResponseWriter, r *http.Request, op authz
 func delegatedRequestAdmittedFor(ctx context.Context, op authzop.OperationID, agent *store.Agent) bool {
 	entry, admitted := delegatedAdmissionFromContext(ctx)
 	target, hasTarget := delegatedTargetFromContext(ctx)
-	return admitted && entry.Operation == op && hasTarget && target.namesAgent(agent)
+	return admitted && entry.Operation == op && hasTarget && target.NamesAgent(agent)
+}
+
+// admitDelegatedProjectHandler is admitDelegatedHandler for a handler whose
+// target is a project loaded by the path's project segment, which may be the
+// project's UUID or slug. For a delegated caller it returns true only when
+// routeGuard admitted this request for exactly op and the route target names
+// project (DelegatedRouteTarget.namesProject); otherwise it answers 403
+// credential_not_admitted. The handler-branch drift test counts its calls with
+// admitDelegatedHandler's.
+func admitDelegatedProjectHandler(w http.ResponseWriter, r *http.Request, op authzop.OperationID, project *store.Project) bool {
+	ctx := r.Context()
+	if !isDelegatedAgentIdentity(GetIdentityFromContext(ctx)) {
+		return true
+	}
+	entry, admitted := delegatedAdmissionFromContext(ctx)
+	target, hasTarget := delegatedTargetFromContext(ctx)
+	if !admitted || entry.Operation != op || !hasTarget || !target.NamesProject(project) {
+		writeDelegatedNotAdmitted(w)
+		return false
+	}
+	return true
 }
 
 func writeDelegatedNotAdmitted(w http.ResponseWriter) {

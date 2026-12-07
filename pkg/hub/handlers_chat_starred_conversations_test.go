@@ -117,7 +117,7 @@ func newStarredRailFixture(t *testing.T, readSwitch bool) *starredRailFixture {
 	// directly: the API would refuse it).
 	f.hiddenB = f.threadMsg(t, f.topicB, f.projB, "b1", now.Add(-time.Hour))
 	_, _, err := f.stars.AddMessageStar(ctx, f.member, StarTarget{MessageID: f.hiddenB, ProjectID: f.projB,
-		Selector: StarSelector{ConversationKey: f.topicB, Channel: "web", ThreadID: f.topicB}})
+		Selector: StarSelector{ConversationKey: f.topicB, Channel: "web", ConversationID: topicConversationID(t, f.wcs, f.topicB)}})
 	require.NoError(t, err)
 	return f
 }
@@ -158,11 +158,6 @@ func TestChatStarredConversations_GateAndValidation(t *testing.T) {
 
 	assert.Equal(t, http.StatusMethodNotAllowed, f.session(t, f.member, http.MethodPost, starredConversationsPath, nil).Code)
 	assert.Equal(t, http.StatusNotFound, f.session(t, f.member, http.MethodGet, starredConversationsPath+"/x", nil).Code)
-
-	setStarsExperiment(t, f.srv, false, true)
-	for _, m := range []string{http.MethodGet, http.MethodPost} {
-		assert.Equal(t, http.StatusNotFound, f.session(t, f.member, m, starredConversationsPath, nil).Code, m)
-	}
 }
 
 func TestChatStarredConversations_GroupsAndPaginates(t *testing.T) {
@@ -267,7 +262,7 @@ func TestChatStarredConversations_GroupsAndPaginates(t *testing.T) {
 	// A deleted message's conversation leaves the rail with its last star.
 	page = decodeStarPage(t, f.session(t, f.member, http.MethodGet, starListPath(f.dms.humanKey), nil))
 	require.Len(t, page.Items, 1)
-	_, err = f.wcs.(MessageStarStore).MarkMessageDeletedAndClearStars(ctx, page.Items[0].MessageID, time.Now())
+	_, _, err = f.wcs.(MessageStarStore).MarkMessageDeletedAndClearDependents(ctx, page.Items[0].MessageID, time.Now())
 	require.NoError(t, err)
 	assert.NotContains(t, starredConversationRowKeys(f.rail(t, f.member).Items), f.dms.humanKey)
 
@@ -351,7 +346,7 @@ func TestChatStarredConversations_MatchesStarScope(t *testing.T) {
 			}
 			m := f.threadMsg(t, topic, projectID, "m", time.Now().Add(-time.Minute))
 			_, _, err := f.stars.AddMessageStar(ctx, u, StarTarget{MessageID: m, ProjectID: projectID,
-				Selector: StarSelector{ConversationKey: topic, Channel: "web", ThreadID: topic}})
+				Selector: StarSelector{ConversationKey: topic, Channel: "web", ConversationID: topicConversationID(t, f.wcs, topic)}})
 			require.NoError(t, err)
 		}
 	}
@@ -363,9 +358,17 @@ func TestChatStarredConversations_MatchesStarScope(t *testing.T) {
 	require.NotEqual(t, f.dms.humanKey, swapped)
 	legacy := f.dmMsg(t, swapped, f.dms.humanConv, uuid.Nil.String(), "user:"+f.member, f.member, "legacy", "web", time.Now().Add(-time.Minute))
 	_, _, err := f.stars.AddMessageStar(ctx, f.member, StarTarget{MessageID: legacy,
-		Selector: StarSelector{ConversationKey: swapped, Channel: "web", ThreadID: swapped}})
+		Selector: StarSelector{ConversationKey: swapped, Channel: "web", ConversationID: f.dms.humanConv}})
 	require.NoError(t, err)
 
+	convForKey := map[string]string{
+		f.topicA:       topicConversationID(t, f.wcs, f.topicA),
+		f.topicA2:      topicConversationID(t, f.wcs, f.topicA2),
+		f.topicB:       topicConversationID(t, f.wcs, f.topicB),
+		f.dms.agentKey: f.dms.agentConv,
+		f.dms.humanKey: f.dms.humanConv,
+		swapped:        f.dms.humanConv,
+	}
 	keys := []string{f.topicA, f.topicA2, f.topicB, f.dms.agentKey, f.dms.humanKey, swapped}
 	for _, u := range []string{f.member, f.owner, f.admin, plain} {
 		rows := map[string]bool{}
@@ -375,7 +378,7 @@ func TestChatStarredConversations_MatchesStarScope(t *testing.T) {
 		user, err := f.s.GetUser(ctx, u)
 		require.NoError(t, err)
 		for _, key := range keys {
-			page, err := f.stars.ListMessageStarCandidates(ctx, StarFilter{UserID: u, Selector: StarSelector{ConversationKey: key, Channel: "web", ThreadID: key}, Limit: 1})
+			page, err := f.stars.ListMessageStarCandidates(ctx, StarFilter{UserID: u, Selector: StarSelector{ConversationKey: key, Channel: "web", ConversationID: convForKey[key]}, Limit: 1})
 			require.NoError(t, err)
 			starred := len(page.Items) > 0
 			identity := NewAuthenticatedUser(user.ID, user.Email, user.DisplayName, user.Role, string(ClientTypeWeb))
@@ -401,6 +404,13 @@ func TestChatStarredConversations_MatchesStarScopeForTokens(t *testing.T) {
 	ctx := context.Background()
 	// The owner, a participant of the member's human DM, stars in both A
 	// threads, project B's thread and that DM, then loses project A.
+	convForKey := map[string]string{
+		f.topicA:       topicConversationID(t, f.wcs, f.topicA),
+		f.topicA2:      topicConversationID(t, f.wcs, f.topicA2),
+		f.topicB:       topicConversationID(t, f.wcs, f.topicB),
+		f.dms.agentKey: f.dms.agentConv,
+		f.dms.humanKey: f.dms.humanConv,
+	}
 	for _, c := range []struct{ key, projectID string }{
 		{f.topicA, f.projA}, {f.topicA2, f.projA}, {f.topicB, f.projB}, {f.dms.humanKey, ""},
 	} {
@@ -411,7 +421,7 @@ func TestChatStarredConversations_MatchesStarScopeForTokens(t *testing.T) {
 			m = f.threadMsg(t, c.key, c.projectID, "o", time.Now().Add(-time.Minute))
 		}
 		_, _, err := f.stars.AddMessageStar(ctx, f.owner, StarTarget{MessageID: m, ProjectID: c.projectID,
-			Selector: StarSelector{ConversationKey: c.key, Channel: "web", ThreadID: c.key}})
+			Selector: StarSelector{ConversationKey: c.key, Channel: "web", ConversationID: convForKey[c.key]}})
 		require.NoError(t, err)
 	}
 	// A member of both projects, starring in a project A thread and project
@@ -425,7 +435,7 @@ func TestChatStarredConversations_MatchesStarScopeForTokens(t *testing.T) {
 	for _, c := range []struct{ key, projectID string }{{f.topicA, f.projA}, {f.topicB, f.projB}} {
 		m := f.threadMsg(t, c.key, c.projectID, "both", time.Now().Add(-time.Minute))
 		_, _, err := f.stars.AddMessageStar(ctx, both, StarTarget{MessageID: m, ProjectID: c.projectID,
-			Selector: StarSelector{ConversationKey: c.key, Channel: "web", ThreadID: c.key}})
+			Selector: StarSelector{ConversationKey: c.key, Channel: "web", ConversationID: convForKey[c.key]}})
 		require.NoError(t, err)
 	}
 	type caller struct {
@@ -476,7 +486,7 @@ func TestChatStarredConversations_MatchesStarScopeForTokens(t *testing.T) {
 		}
 		for _, key := range keys {
 			page, err := f.stars.ListMessageStarCandidates(ctx, StarFilter{UserID: c.user,
-				Selector: StarSelector{ConversationKey: key, Channel: "web", ThreadID: key}, Limit: 1})
+				Selector: StarSelector{ConversationKey: key, Channel: "web", ConversationID: convForKey[key]}, Limit: 1})
 			require.NoError(t, err)
 			starred := len(page.Items) > 0
 			list := f.call(t, c.token, http.MethodGet, starListPath(key), nil)
@@ -488,35 +498,30 @@ func TestChatStarredConversations_MatchesStarScopeForTokens(t *testing.T) {
 }
 
 // TestChatStarredConversations_DriftedRowAgreesWithStarList pins that the
-// rail selects a conversation's messages exactly as the star list does,
-// under both read-switch settings: a row whose thread ID is the key but
-// whose conversation ID is another conversation's counts only with the
-// switch off, in the rail and in GET /api/v1/chat/stars alike.
+// rail selects a conversation's messages by conversation ID exactly as the
+// star list does: a row whose thread ID is the key but whose conversation ID
+// is another conversation's does not count in either endpoint.
 func TestChatStarredConversations_DriftedRowAgreesWithStarList(t *testing.T) {
-	for _, readSwitch := range []bool{true, false} {
-		t.Run(fmt.Sprintf("readSwitch=%t", readSwitch), func(t *testing.T) {
-			f := newStarredRailFixture(t, readSwitch)
-			ctx := context.Background()
-			drifted := f.topic(t, f.projA)
-			m := uuid.NewString()
-			require.NoError(t, f.s.CreateMessage(ctx, &store.Message{
-				ID: m, ProjectID: f.projA, Sender: "user:" + f.member + "@test.com", SenderID: f.member, Recipient: "chat",
-				Msg: "drifted", Type: "chat", Channel: "web", ThreadID: drifted, ConversationID: uuid.NewString(),
-				CreatedAt: time.Now().UTC().Add(-time.Minute),
-			}))
-			_, err := f.db.Exec(`INSERT INTO webchat_message_star (user_id, message_id, conversation_key, project_id, starred_at) VALUES (?, ?, ?, ?, ?)`,
-				f.member, m, drifted, f.projA, sqliteStarTime(time.Now()))
-			require.NoError(t, err)
+	f := newStarredRailFixture(t, true)
+	ctx := context.Background()
+	drifted := f.topic(t, f.projA)
+	m := uuid.NewString()
+	require.NoError(t, f.s.CreateMessage(ctx, &store.Message{
+		ID: m, ProjectID: f.projA, Sender: "user:" + f.member + "@test.com", SenderID: f.member, Recipient: "chat",
+		Msg: "drifted", Type: "chat", Channel: "web", ConversationID: uuid.NewString(),
+		CreatedAt: time.Now().UTC().Add(-time.Minute),
+	}))
+	_, err := f.db.Exec(`INSERT INTO webchat_message_star (user_id, message_id, conversation_key, project_id, starred_at) VALUES (?, ?, ?, ?, ?)`,
+		f.member, m, drifted, f.projA, sqliteStarTime(time.Now()))
+	require.NoError(t, err)
 
-			listed := len(decodeStarPage(t, f.session(t, f.member, http.MethodGet, starListPath(drifted), nil)).Items) > 0
-			assert.Equal(t, !readSwitch, listed, "the star list counts the row only with the switch off")
-			assert.Equal(t, listed, contains(starredConversationRowKeys(f.rail(t, f.member).Items), drifted),
-				"the rail agrees with the star list")
-			// The fixture's ordinary rows count under both settings.
-			assert.Subset(t, starredConversationRowKeys(f.rail(t, f.member).Items),
-				[]string{f.topicA, f.topicA2, f.dms.agentKey, f.dms.humanKey})
-		})
-	}
+	listed := len(decodeStarPage(t, f.session(t, f.member, http.MethodGet, starListPath(drifted), nil)).Items) > 0
+	assert.False(t, listed, "the star list does not count a drifted conversation_id row")
+	assert.Equal(t, listed, contains(starredConversationRowKeys(f.rail(t, f.member).Items), drifted),
+		"the rail agrees with the star list")
+	// The fixture's ordinary rows count.
+	assert.Subset(t, starredConversationRowKeys(f.rail(t, f.member).Items),
+		[]string{f.topicA, f.topicA2, f.dms.agentKey, f.dms.humanKey})
 }
 
 // TestChatStarredConversations_ScanBudget pins the bounded scan: hidden
@@ -538,7 +543,7 @@ func TestChatStarredConversations_ScanBudget(t *testing.T) {
 		require.NoError(t, err)
 		m := f.threadMsg(t, key, projectID, "m", at)
 		_, _, err = f.stars.AddMessageStar(ctx, f.member, StarTarget{MessageID: m, ProjectID: projectID,
-			Selector: StarSelector{ConversationKey: key, Channel: "web", ThreadID: key}})
+			Selector: StarSelector{ConversationKey: key, Channel: "web", ConversationID: topicConversationID(t, f.wcs, key)}})
 		require.NoError(t, err)
 		if i < 5 {
 			hidden = append(hidden, key)
@@ -555,7 +560,7 @@ func TestChatStarredConversations_ScanBudget(t *testing.T) {
 
 	scan := func(after *StarredConversationPosition) ([]starredConversationItem, *StarredConversationPosition) {
 		t.Helper()
-		items, next, err := f.srv.scanStarredConversations(ctx, call, f.srv.newStarredConversationAuthorizer(req, call), filter, after, 10, 2, 3)
+		items, next, err := f.srv.scanStarredConversations(ctx, call, f.srv.newStarredConversationAuthorizer(req.Context(), call), filter, after, 10, 2, 3)
 		require.NoError(t, err)
 		return items, next
 	}
@@ -571,7 +576,7 @@ func TestChatStarredConversations_ScanBudget(t *testing.T) {
 	assert.Nil(t, next, "exhausted")
 
 	// A full page stops at the item that fills it.
-	items, next, err = f.srv.scanStarredConversations(ctx, call, f.srv.newStarredConversationAuthorizer(req, call), filter, nil, 1, 100, 1000)
+	items, next, err = f.srv.scanStarredConversations(ctx, call, f.srv.newStarredConversationAuthorizer(req.Context(), call), filter, nil, 1, 100, 1000)
 	require.NoError(t, err)
 	assert.Equal(t, []string{visible[0]}, starredConversationRowKeys(items))
 	require.NotNil(t, next)
@@ -678,7 +683,6 @@ func TestChatStarredConversations_BatchedLookups(t *testing.T) {
 	require.NoError(t, wcs.Init())
 	f := &starFixture{chatFixture: &chatFixture{inboxFixture: inbox, wcs: wcs}, stars: messageStarStoreFrom(wcs)}
 	require.NotNil(t, f.stars)
-	setStarsExperiment(t, srv, true, false)
 	srv.SetWebChatStore(&starRailCountingWebChatStore{WebChatStore: wcs, MessageStarStore: f.stars, c: counter})
 
 	rail := func() map[string]int {
@@ -694,18 +698,22 @@ func TestChatStarredConversations_BatchedLookups(t *testing.T) {
 			key := f.topic(t, f.projA)
 			m := f.threadMsg(t, key, f.projA, "m", time.Now().Add(-time.Minute))
 			_, _, err := f.stars.AddMessageStar(ctx, f.member, StarTarget{MessageID: m, ProjectID: f.projA,
-				Selector: StarSelector{ConversationKey: key, Channel: "web", ThreadID: key}})
+				Selector: StarSelector{ConversationKey: key, Channel: "web", ConversationID: topicConversationID(t, f.wcs, key)}})
 			require.NoError(t, err)
 			dmKey := f.dm(t, f.member, "user", f.plainUser(t))
-			dm := f.dmMsg(t, dmKey, "", uuid.Nil.String(), "user:"+f.member, f.member, "d", "web", time.Now().Add(-time.Minute))
+			dmConv, err := f.s.GetConversationByExternalRef(ctx, "native", dmKey)
+			require.NoError(t, err)
+			dm := f.dmMsg(t, dmKey, dmConv.ID, uuid.Nil.String(), "user:"+f.member, f.member, "d", "web", time.Now().Add(-time.Minute))
 			_, _, err = f.stars.AddMessageStar(ctx, f.member, StarTarget{MessageID: dm,
-				Selector: StarSelector{ConversationKey: dmKey, Channel: "web", ThreadID: dmKey}})
+				Selector: StarSelector{ConversationKey: dmKey, Channel: "web", ConversationID: dmConv.ID}})
 			require.NoError(t, err)
 		}
 		key := f.dm(t, f.member, "agent", f.agentA.ID)
-		m := f.dmMsg(t, key, "", f.projA, "user:"+f.member, f.member, "a", "web", time.Now().Add(-time.Minute))
-		_, _, err := f.stars.AddMessageStar(ctx, f.member, StarTarget{MessageID: m, ProjectID: f.projA,
-			Selector: StarSelector{ConversationKey: key, Channel: "web", ThreadID: key}})
+		agentDMConv, err := f.s.GetConversationByExternalRef(ctx, "native", key)
+		require.NoError(t, err)
+		m := f.dmMsg(t, key, agentDMConv.ID, f.projA, "user:"+f.member, f.member, "a", "web", time.Now().Add(-time.Minute))
+		_, _, err = f.stars.AddMessageStar(ctx, f.member, StarTarget{MessageID: m, ProjectID: f.projA,
+			Selector: StarSelector{ConversationKey: key, Channel: "web", ConversationID: agentDMConv.ID}})
 		require.NoError(t, err)
 	}
 	addConversations(2)

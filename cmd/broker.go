@@ -42,10 +42,12 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/daemon"
 	"github.com/GoogleCloudPlatform/scion/pkg/hubclient"
 	"github.com/GoogleCloudPlatform/scion/pkg/hubsync"
+	"github.com/GoogleCloudPlatform/scion/pkg/runtime"
 	"github.com/GoogleCloudPlatform/scion/pkg/runtimebroker"
 	"github.com/GoogleCloudPlatform/scion/pkg/transportauth"
 	"github.com/GoogleCloudPlatform/scion/pkg/transportauth/adcsource"
 	"github.com/GoogleCloudPlatform/scion/pkg/util"
+	"github.com/GoogleCloudPlatform/scion/pkg/util/pathcanon"
 	"github.com/google/uuid"
 	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v3"
@@ -87,7 +89,6 @@ var (
 	brokerTransportAudience string
 
 	// broker hubs flags
-	brokerHubsJSON bool
 
 	// --port for register, deregister, status, stop and hubs. Read through
 	// resolveBrokerPort, never directly: when the flag is not set, the port
@@ -396,8 +397,6 @@ Examples:
 	RunE: runBrokerRestart,
 }
 
-var brokerStatusJSON bool
-
 func init() {
 	rootCmd.AddCommand(brokerCmd)
 	brokerCmd.AddCommand(brokerRegisterCmd)
@@ -416,7 +415,6 @@ func init() {
 	brokerRestartCmd.Flags().BoolVar(&brokerRestartDebug, "debug", false, "Enable debug logging (verbose output); when not set, as the running daemon was started")
 
 	// Status flags
-	brokerStatusCmd.Flags().BoolVar(&brokerStatusJSON, "json", false, "Output in JSON format")
 	brokerStatusCmd.Flags().StringVar(&brokerBrokerID, "broker", "", "Broker ID to query (for remote broker status)")
 
 	// Local broker port for the subcommands that talk to a running broker.
@@ -440,7 +438,6 @@ func init() {
 	brokerDeregisterCmd.Flags().BoolVar(&brokerDeregisterPurgeLocal, "purge-local", false, "After deregistering the last hub connection, also remove broker-local state (broker.log, the state directory <server.broker.state_dir>/<broker-id> (default ~/.scion/runtime-broker-state/<broker-id>), cache/templates); never settings, the hub-id file or other hubs' credentials. server.broker.state_dir is read from the settings and environment of the shell that runs it; if it cannot be resolved, nothing is removed. Skipped while the broker is running")
 
 	// Hubs flags
-	brokerHubsCmd.Flags().BoolVar(&brokerHubsJSON, "json", false, "Output in JSON format")
 
 	// Start flags
 	brokerStartCmd.Flags().BoolVar(&brokerStartForeground, "foreground", false, "Run in foreground instead of as daemon")
@@ -592,14 +589,22 @@ func runBrokerRegister(cmd *cobra.Command, args []string) error {
 		hubName = "default"
 	}
 
-	// Get or generate a stable broker UUID
+	// Get or generate a stable broker UUID and load the broker's own global
+	// settings for join profile / default_profile reporting (independent of
+	// any project .scion discovered from the working directory, ptone/scion#7311).
 	var stableBrokerID string
 	stableBrokerIDSaved := false
+	var globalSettings *config.Settings
 	if globalDirErr == nil {
-		globalSettings, gsErr := config.LoadSettings(globalDir)
-		if gsErr == nil && globalSettings.Hub != nil && globalSettings.Hub.BrokerID != "" {
-			stableBrokerID = globalSettings.Hub.BrokerID
-			stableBrokerIDSaved = true
+		gs, gsErr := config.LoadSettings(globalDir)
+		if gsErr != nil {
+			fmt.Fprintf(os.Stderr, "Warning: failed to load global settings for broker registration: %v\n", gsErr)
+		} else {
+			globalSettings = gs
+			if globalSettings.Hub != nil && globalSettings.Hub.BrokerID != "" {
+				stableBrokerID = globalSettings.Hub.BrokerID
+				stableBrokerIDSaved = true
+			}
 		}
 	}
 	if stableBrokerID == "" {
@@ -640,7 +645,7 @@ func runBrokerRegister(cmd *cobra.Command, args []string) error {
 			AutoProvide:   brokerAutoProvide,
 			AdminManaged:  brokerAdminManaged,
 			Force:         brokerForceRegister,
-			Settings:      settings,
+			Settings:      globalSettings,
 			HubName:       hubName,
 			Endpoint:      endpoint,
 		})
@@ -1545,6 +1550,9 @@ func runBrokerProvide(cmd *cobra.Command, args []string) error {
 		if err != nil {
 			return err
 		}
+		if err := checkExistingProviderPath(ctx, client, projectID, brokerID, brokerName, projectName, explicitPath, remote); err != nil {
+			return err
+		}
 		localProjectPath = explicitPath
 	}
 
@@ -1665,6 +1673,54 @@ func resolveProvidePath(path, projectName, projectSlug string, remote bool) (str
 		return "", fmt.Errorf("--path %q is the global scion directory and cannot be registered for project %q", path, projectName)
 	}
 	return resolved, nil
+}
+
+// checkExistingProviderPath checks whether brokerID already provides
+// projectID with a different path. When it does, an explicit --path is
+// rejected rather than silently ignored by the hub's AddProvider endpoint.
+func checkExistingProviderPath(ctx context.Context, client hubclient.Client, projectID, brokerID, brokerName, projectName, explicitPath string, remote bool) error {
+	providersResp, err := client.Projects().ListProviders(ctx, projectID)
+	if err != nil {
+		return fmt.Errorf("failed to check existing providers for project %q: %w", projectName, err)
+	}
+	for _, p := range providersResp.Providers {
+		if p.BrokerID != brokerID {
+			continue
+		}
+		if providePathsEqual(p.LocalPath, explicitPath, remote) {
+			return nil
+		}
+		if p.LocalPath != "" {
+			return fmt.Errorf("broker %q already provides this project (current path: %q); path not changed — to change it, run 'scion runtime-broker withdraw' first and then re-run 'scion runtime-broker provide --path'", brokerName, p.LocalPath)
+		}
+		return fmt.Errorf("broker %q already provides this project (no local path registered); path not changed — to set a local path, run 'scion runtime-broker withdraw' first and then re-run 'scion runtime-broker provide --path'", brokerName)
+	}
+	return nil
+}
+
+// providePathsEqual reports whether a stored provider path and an explicit
+// --path refer to the same location. For remote brokers, both paths are
+// cleaned lexically with forward-slash rules (normalising Windows
+// backslashes) without inspecting the local filesystem. For the local
+// broker, both paths are canonicalised via pathcanon (absolute, cleaned,
+// symlinks resolved, and OS-native comparison on Windows).
+func providePathsEqual(storedPath, requestedPath string, remote bool) bool {
+	if storedPath == "" || requestedPath == "" {
+		return storedPath == requestedPath
+	}
+	if remote {
+		return normalizeProvidePathLexical(storedPath) == normalizeProvidePathLexical(requestedPath)
+	}
+	if w1, err := pathcanon.Within(storedPath, requestedPath); err == nil {
+		if w2, err := pathcanon.Within(requestedPath, storedPath); err == nil {
+			return w1 && w2
+		}
+	}
+	return normalizeProvidePathLexical(storedPath) == normalizeProvidePathLexical(requestedPath)
+}
+
+func normalizeProvidePathLexical(p string) string {
+	return slashpath.Clean(strings.ReplaceAll(p, "\\", "/"))
 }
 
 func runBrokerWithdraw(cmd *cobra.Command, args []string) error {
@@ -1802,10 +1858,6 @@ func runBrokerWithdraw(cmd *cobra.Command, args []string) error {
 }
 
 func runBrokerStatus(cmd *cobra.Command, args []string) error {
-	// Bridge --json flag to global --format
-	if brokerStatusJSON {
-		outputFormat = "json"
-	}
 
 	// If --broker flag is provided, show remote broker status
 	if brokerBrokerID != "" {
@@ -2109,10 +2161,6 @@ func runBrokerStatus(cmd *cobra.Command, args []string) error {
 }
 
 func runBrokerHubs(cmd *cobra.Command, args []string) error {
-	// Bridge --json flag to global --format
-	if brokerHubsJSON {
-		outputFormat = "json"
-	}
 
 	// Initialize MultiStore with auto-migration from legacy.
 	multiStore, _, migrationErr := initializeBrokerCredentialStore()
@@ -2483,13 +2531,18 @@ func brokerRegistrationCapabilities() []string {
 
 // buildBrokerProfiles builds BrokerProfile objects from settings.Profiles.
 // It converts the user-defined profiles in settings.yaml to the format expected by the Hub.
+// When the broker's default runtime (derived from its global settings) is not
+// local-only (e.g. cloudrun, kubernetes), profiles whose resolved runtime type
+// is local-only (docker, podman, container) are dropped — matching the broker's
+// /info (buildInfoProfiles) and the embedded broker registration
+// (buildStoreBrokerProfiles).
 func buildBrokerProfiles(settings *config.Settings) []hubclient.BrokerProfile {
 	if settings == nil || len(settings.Profiles) == 0 {
 		return nil
 	}
 
-	// GSA-to-KSA mappings are read from the broker's global settings only,
-	// the same source the broker resolves them from at dispatch
+	// GSA-to-KSA mappings and runtime types are read from the broker's global
+	// settings only, the same source the broker resolves them from at dispatch
 	// (resolveKubernetesAssignIdentity). If they cannot be read, profiles
 	// are reported without them (MappingsReported=false: unknown).
 	mappingVS, mappingErr := loadBrokerMappingSettings()
@@ -2497,17 +2550,35 @@ func buildBrokerProfiles(settings *config.Settings) []hubclient.BrokerProfile {
 		fmt.Fprintf(os.Stderr, "Warning: could not read global settings for kubernetes_service_account_mappings and runtime types; the Hub will treat this broker's mappings as unknown and see each profile's runtime key as its type: %v\n", mappingErr)
 	}
 
+	defaultRuntimeType := brokerDefaultRuntimeType(settings, mappingVS, mappingErr)
+
+	names := make([]string, 0, len(settings.Profiles))
+	for name := range settings.Profiles {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+
 	var profiles []hubclient.BrokerProfile
-	for name, profileCfg := range settings.Profiles {
+	for _, name := range names {
+		profileCfg := settings.Profiles[name]
 		// Determine runtime type from the profile's runtime reference:
 		// the resolved type of the runtime entry it names (the same rule
 		// as the broker's /info), else the key itself.
 		runtimeType := profileCfg.Runtime
 		if runtimeType == "" {
-			runtimeType = "docker" // default
+			if defaultRuntimeType != "" {
+				runtimeType = defaultRuntimeType
+			} else {
+				runtimeType = "docker" // default
+			}
 		} else if mappingErr == nil {
 			runtimeType = resolveProfileRuntimeType(mappingVS, name, profileCfg.Runtime)
 		}
+
+		if defaultRuntimeType != "" && !isLocalOnlyRuntime(defaultRuntimeType) && isLocalOnlyRuntime(runtimeType) {
+			continue
+		}
+
 		mappings, reported := brokerProfileSAMappings(mappingVS, mappingErr, name)
 
 		// Look up runtime config to get additional info (context, namespace for K8s)
@@ -2530,7 +2601,55 @@ func buildBrokerProfiles(settings *config.Settings) []hubclient.BrokerProfile {
 		})
 	}
 
+	if len(profiles) == 0 && defaultRuntimeType != "" {
+		return []hubclient.BrokerProfile{
+			{Name: "default", Type: defaultRuntimeType, Available: true},
+		}
+	}
+
 	return profiles
+}
+
+// brokerDefaultRuntimeType derives the broker's default runtime type from its
+// active profile, preferring settings.ActiveProfile (which includes env
+// overrides such as SCION_ACTIVE_PROFILE) and resolving its runtime type
+// through mappingVS when available, then falling back to mappingVS's own
+// active profile. It normalizes the derived type the same way the runtime
+// factory does (applying runtime.EffectiveVolumeRuntimeKind for Cloud Run env
+// overrides, mapping "remote" to "kubernetes", and treating remaining
+// "local"/"auto" as local-only by returning ""). Returns "" when mappingVS
+// cannot be loaded or no active profile's runtime can be determined, so the
+// caller skips local-only filtering rather than over-filtering on a raw key.
+func brokerDefaultRuntimeType(settings *config.Settings, mappingVS *config.VersionedSettings, mappingErr error) string {
+	if mappingErr != nil || mappingVS == nil {
+		return ""
+	}
+	var rtType string
+	if settings != nil && settings.ActiveProfile != "" {
+		if profileCfg, ok := settings.Profiles[settings.ActiveProfile]; ok && profileCfg.Runtime != "" {
+			rtType = resolveProfileRuntimeType(mappingVS, settings.ActiveProfile, profileCfg.Runtime)
+		}
+	}
+	if rtType == "" {
+		if _, resolved, err := mappingVS.ResolveRuntime(""); err == nil && resolved != "" {
+			rtType = resolved
+		}
+	}
+	return normalizeBrokerDefaultRuntimeType(rtType)
+}
+
+func normalizeBrokerDefaultRuntimeType(rtType string) string {
+	rtType = runtime.EffectiveVolumeRuntimeKind(strings.TrimSpace(rtType))
+	switch strings.ToLower(rtType) {
+	case "":
+		return ""
+	case "remote":
+		return "kubernetes"
+	case "local", "auto":
+		return ""
+	default:
+		return rtType
+	}
 }
 
 // resolveProfileRuntimeType returns the resolved runtime type

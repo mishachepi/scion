@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -28,8 +29,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/config/templateimport"
-	"github.com/GoogleCloudPlatform/scion/pkg/ghauth"
-	"github.com/GoogleCloudPlatform/scion/pkg/secret"
+	"github.com/GoogleCloudPlatform/scion/pkg/scm"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
@@ -116,6 +116,16 @@ type ResourceImportEvent struct {
 	Imported []string `json:"imported,omitempty"`
 	Skipped  []string `json:"skipped,omitempty"`
 	Failed   []string `json:"failed,omitempty"`
+	// Status is set on done when the operation ended in a non-error transient
+	// state (for example "not_refreshed" when a rate limit kept a template's
+	// prior commit).
+	Status string `json:"status,omitempty"`
+	// KeptCommit is the stored 40-hex commit SHA retained when Status is
+	// "not_refreshed".
+	KeptCommit string `json:"keptCommit,omitempty"`
+	// RetryAfterSeconds advises how many seconds to wait before retrying when
+	// Status is "not_refreshed".
+	RetryAfterSeconds int64 `json:"retryAfterSeconds,omitempty"`
 }
 
 // importProgressFunc receives import progress events. It may be nil (the
@@ -310,104 +320,59 @@ func checkResourceDirsContent(dirs []resourceDir, scope string, kind resourceImp
 	return kind.checkContent(dirs, scope)
 }
 
-// importCredential returns the GitHub credential for fetching sourceURL into
-// the given resource scope, or "" to fetch unauthenticated. Each scope reads
-// only its own credentials:
+// importCredential returns the SCM credential for fetching sourceURL into
+// the given resource scope, or "" to fetch unauthenticated. With
+// scm.multi_provider disabled, only GitHub folder URLs resolve a credential;
+// with it enabled, GitLab folder URLs resolve through the same cascade using
+// provider-scoped keys (see pkg/scmauth). Each scope reads only its own
+// credentials:
 //
-//   - project (scopeID is the project ID): the repo-specific project credential
-//     GH_{OWNER}__{REPO}, then the owner-level GH_{OWNER} (see pkg/ghauth),
-//     then a GitHub App installation token for the project, if it has one,
-//     then the project's GITHUB_TOKEN credential. This mirrors the skill
-//     resolver's project-scope cascade.
-//   - global (hub-level; scopeID is ignored): the same names as hub credentials,
-//     GH_{OWNER}__{REPO}, GH_{OWNER}, then GITHUB_TOKEN. There is no GitHub
-//     App step: App installations belong to projects.
-//   - user (scopeID is the user ID): the same names as the user's own
-//     credentials, GH_{OWNER}__{REPO}, GH_{OWNER}, then GITHUB_TOKEN, and only
-//     when the caller in ctx is that user, so an import never spends another
-//     user's credential.
+//   - project (scopeID is the project ID): deepest-first convention keys
+//     (GH_{OWNER}__{REPO} > GH_{OWNER} or GL_{GRP}__... > GL_{GRP}), then any
+//     provider Minter (GitHub App installation token for GitHub), then the
+//     provider default key (GITHUB_TOKEN / GITLAB_TOKEN).
+//   - global (hub-level; scopeID is ignored): hub secrets in the same
+//     convention > default order (no Minter step).
+//   - user (scopeID is the user ID): the user's own secrets in the same
+//     convention > default order, only when the caller in ctx is that user.
 //
-// Other sources (archives, even on github.com, rclone and other hosts) get
-// "": FetchRemoteTemplate sends a credential only for GitHub folders, so
-// neither an App token is minted nor a credential read for them. Credential
-// values are never logged; only the credential name is.
+// Archive URLs, rclone URIs, and unregistered/other hosts return "" without
+// reading secrets or minting tokens. Credential values are never logged; only
+// the credential name is.
 func (s *Server) importCredential(ctx context.Context, scope, scopeID, sourceURL string) string {
-	owner, repo, ok := config.GitHubRepoForURL(sourceURL)
-	if !ok {
+	if config.DetectRemoteType(sourceURL) == config.RemoteTypeArchive {
+		return ""
+	}
+	if !s.isSCMImportURL(sourceURL) {
+		return ""
+	}
+	reg := s.getImportSCMRegistry(s.templateReimportLimits())
+	_, src, err := reg.ForURL(sourceURL)
+	if err != nil {
 		return ""
 	}
 	// scope is a template or a harness-config scope: harness-config reimport
 	// passes store.HarnessConfigScope*, whose values equal the TemplateScope*
 	// ones matched here (pinned by TestImportCredential_ScopeConstantsAgree).
-	switch scope {
-	case store.TemplateScopeProject:
-		if scopeID == "" {
-			return ""
-		}
-		return s.projectImportCredential(ctx, scopeID, owner, repo)
-	case store.TemplateScopeGlobal:
-		return s.scopedImportCredential(ctx, secret.ScopeHub, s.HubID(), owner, repo)
-	case store.TemplateScopeUser:
-		user := GetUserIdentityFromContext(ctx)
-		if scopeID == "" || user == nil || user.ID() != scopeID {
-			return ""
-		}
-		return s.scopedImportCredential(ctx, secret.ScopeUser, scopeID, owner, repo)
-	}
-	return ""
-}
-
-// projectImportCredential is the project-scope cascade of importCredential.
-func (s *Server) projectImportCredential(ctx context.Context, projectID, owner, repo string) string {
-	if val, key := s.ghConventionCredential(ctx, secret.ScopeProject, projectID, owner, repo); val != "" {
-		s.resourceLog.Info("using project credential for resource import", "projectID", projectID, "secret", key)
-		return val
-	}
-
-	// Prefer a GitHub App installation token if the project has one.
-	project, err := s.store.GetProject(ctx, projectID)
-	if err == nil && project != nil && project.GitHubInstallationID != nil {
-		if token, _, mintErr := s.MintGitHubAppTokenForProject(ctx, project); mintErr == nil && token != "" {
-			return token
-		}
-	}
-
-	// Fall back to the project GITHUB_TOKEN credential if no App token was minted.
-	if val := s.credentialForImport(ctx, secret.ScopeProject, projectID, ghauth.DefaultKey); val != "" {
-		s.resourceLog.Info("using project credential for resource import", "projectID", projectID, "secret", ghauth.DefaultKey)
-		return val
-	}
-	return ""
-}
-
-// scopedImportCredential is the hub- and user-scope cascade of
-// importCredential: GH_{OWNER}__{REPO}, GH_{OWNER}, then GITHUB_TOKEN, all
-// read from credScope/scopeID.
-func (s *Server) scopedImportCredential(ctx context.Context, credScope, scopeID, owner, repo string) string {
-	val, key := s.ghConventionCredential(ctx, credScope, scopeID, owner, repo)
-	if val == "" {
-		val, key = s.credentialForImport(ctx, credScope, scopeID, ghauth.DefaultKey), ghauth.DefaultKey
-	}
-	if val == "" {
-		return ""
-	}
-	s.resourceLog.Info("using credential for resource import", "scope", credScope, "scopeID", scopeID, "secret", key)
-	return val
-}
-
-// ghConventionCredential returns the first GH_ convention credential set for
-// owner/repo in credScope/scopeID, and its name (see ghauth.Lookup).
-func (s *Server) ghConventionCredential(ctx context.Context, credScope, scopeID, owner, repo string) (value, name string) {
-	return ghauth.Lookup(owner, repo, func(key string) string {
-		return s.credentialForImport(ctx, credScope, scopeID, key)
-	})
+	return s.scmCredential(ctx, scmCredRequest{
+		Repo:    src.Repo,
+		Scope:   scope,
+		ScopeID: scopeID,
+	}).Token
 }
 
 // credentialForImport returns the value of the credential named key in
-// credScope/scopeID, or "" if it is unset, empty, or no credential backend is
-// configured. A lookup failure other than not-found is logged (without any
-// value) and treated as unset, so the cascade falls through to the next
-// source.
+// credScope/scopeID, or "" if it is unset, empty, refused by
+// isProvisionCredentialSecretType (internal or unknown secret types), or no
+// credential backend is configured. A lookup failure other than not-found is
+// logged (without any value) and treated as unset, so the cascade falls through
+// to the next source.
+//
+// This mirrors the broker's ProvisionCredentials secret-type filter (admitting
+// environment, legacy "", file, and on_demand; excluding internal and unknown
+// types) and backs every githubCredential caller across project, global (hub),
+// and user scopes: resource/template import, Hub-side gh:// skill resolution,
+// template drift checks, import source guard, and template source fetch.
 func (s *Server) credentialForImport(ctx context.Context, credScope, scopeID, key string) string {
 	sb := s.GetSecretBackend()
 	if sb == nil {
@@ -420,7 +385,7 @@ func (s *Server) credentialForImport(ctx context.Context, credScope, scopeID, ke
 		}
 		return ""
 	}
-	if sec == nil {
+	if sec == nil || sec.Value == "" || !isProvisionCredentialSecretType(sec.SecretType) {
 		return ""
 	}
 	return sec.Value
@@ -437,6 +402,34 @@ func (s *Server) credentialForImport(ctx context.Context, credScope, scopeID, ke
 //   - Parent: root's immediate children are scanned; each child that is a
 //     resource is named by its own directory name. Children without the marker
 //     file are returned as skipped (reported to the user) rather than imported.
+//
+// joinChildSourceURL appends child as a path segment to sourceURL. For Azure
+// DevOps web URLs (where u.Path names /<org>/<project>/_git/<repo> and the
+// folder sub-path lives in ?path=), it parses the URL and updates the ?path=
+// query parameter. For all other sources, it strips any redundant GitLab
+// ?ref_type=heads|tags suffix without re-encoding the path and appends child
+// by slash concatenation so GitHub/GitLab/Bitbucket paths (spaces, non-ASCII,
+// %, %2F) remain byte-identical to the original source URL.
+func joinChildSourceURL(sourceURL, child string) string {
+	cleaned := config.StripGitLabRefTypeQuery(sourceURL)
+	if !strings.HasPrefix(cleaned, ":") {
+		if u, err := url.Parse(cleaned); err == nil && u.Scheme != "" && u.Opaque == "" {
+			if prov, ok := config.DefaultAllowedSCMWebHost(u.Hostname(), true); ok && prov == scm.AzureDevOps {
+				q := u.Query()
+				basePath := strings.Trim(q.Get("path"), "/")
+				if basePath == "" {
+					q.Set("path", "/"+child)
+				} else {
+					q.Set("path", "/"+basePath+"/"+child)
+				}
+				u.RawQuery = q.Encode()
+				return u.String()
+			}
+		}
+	}
+	return strings.TrimRight(cleaned, "/") + "/" + child
+}
+
 func discoverResourceDirs(root, sourceURL string, kind resourceImportKind) ([]resourceDir, []skippedDir, error) {
 	if kind.isResourceDir(root) {
 		name := filepath.Base(root)
@@ -452,7 +445,7 @@ func discoverResourceDirs(root, sourceURL string, kind resourceImportKind) ([]re
 				nameFromConfig = true
 			}
 		}
-		return []resourceDir{{name: name, path: root, sourceURL: sourceURL, nameFromConfig: nameFromConfig}}, nil, nil
+		return []resourceDir{{name: name, path: root, sourceURL: config.StripGitLabRefTypeQuery(sourceURL), nameFromConfig: nameFromConfig}}, nil, nil
 	}
 
 	entries, err := os.ReadDir(root)
@@ -483,7 +476,7 @@ func discoverResourceDirs(root, sourceURL string, kind resourceImportKind) ([]re
 			}
 			childSourceURL := sourceURL
 			if sourceURL != "" {
-				childSourceURL = strings.TrimRight(sourceURL, "/") + "/" + entry.Name()
+				childSourceURL = joinChildSourceURL(sourceURL, entry.Name())
 			}
 			dirs = append(dirs, resourceDir{name: childName, path: dir, sourceURL: childSourceURL, nameFromConfig: nameFromConfig})
 		} else {
@@ -577,6 +570,10 @@ func (s *Server) importResourceDirs(ctx context.Context, dirs []resourceDir, ski
 				if errors.As(err, &invalidCfg) {
 					ev.Code = ErrCodeInvalidAgentConfig
 					ev.Reason = invalidCfg.PublicMessage()
+				}
+				var appManaged *appManagedResourceError
+				if errors.As(err, &appManaged) {
+					ev.Code = ErrCodeAppManaged
 				}
 				emit(progress, ev)
 				return nil

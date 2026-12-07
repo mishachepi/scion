@@ -17,6 +17,7 @@ package hub
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -37,8 +38,10 @@ func (s *Server) mentionOptions() messages.MentionOptions {
 // ---------------------------------------------------------------------------
 // Server-side @mention fan-out for agent-authored sends.
 //
-// fanOutAgentMentions is the single entry point every agent send adapter
-// calls after its primary delivery succeeds. It is the counterpart to
+// Production agent send adapters call resolveMentionCopyTargets once before
+// the origin message policy gate and deliverResolvedAgentMentions after their
+// primary delivery succeeds (the test-only fanOutAgentMentions wrapper lives
+// in agent_mention_fanout_helper_test.go). It is the counterpart to
 // processMentions (handlers_agent_messaging.go), which stays in place for
 // human/broker senders. Unlike processMentions, every recipient goes through
 // ExecuteAgentDM, so mention deliveries are charged to the sender's rate
@@ -77,9 +80,9 @@ var mentionFanoutTypes = map[string]bool{
 	messages.TypeChat:        true,
 }
 
-// agentMentionFanoutInput is the normalized input to fanOutAgentMentions.
-// Adapters construct this from their respective request shapes after their
-// own primary delivery has already succeeded.
+// agentMentionFanoutInput is the normalized input to resolveMentionCopyTargets
+// and deliverResolvedAgentMentions. Adapters construct this from their
+// respective request shapes.
 type agentMentionFanoutInput struct {
 	// Sender is the sending agent's fresh store record.
 	Sender *store.Agent
@@ -103,8 +106,8 @@ type agentMentionFanoutInput struct {
 	// trigger fan-out.
 	Type string
 
-	// Explicit lists caller-supplied mention slugs (the CLI --cc flag, or
-	// MessageRequest.Mentions), unioned with the body-extracted mentions.
+	// Explicit lists caller-supplied mention slugs (MessageRequest.Mentions),
+	// unioned with the body-extracted mentions.
 	// Not code-stripped — an explicit mention is by definition deliberate.
 	Explicit []string
 
@@ -135,11 +138,22 @@ type agentMentionFanoutInput struct {
 	// mention metadata as "mention_of".
 	ParentMessageID string
 
+	// PrimaryPersisted is true only when the caller has synchronously
+	// persisted the parent/primary row in ParentConv.ConversationID on this
+	// same code path. When false (unknown, async, or failed primary persist),
+	// deliverAgentMentionCopy leaves FanoutCopy=false so the copy fails open
+	// and stays visible in conversation listings (ptone/scion#8303).
+	PrimaryPersisted bool
+
 	// ParentAttachments are the attachments stored as artifacts bound to
 	// the parent message (ptone/scion#4596). Each copy delivers them into
 	// its target's home, and the target is recorded as an addressee of
 	// the parent for them, immediately before the copy is dispatched.
 	ParentAttachments []AttachmentRef
+
+	// ParentInlineAttachments are the parent message's inline path
+	// attachments, copied onto each mention delivery (ptone/scion#6151).
+	ParentInlineAttachments []string
 
 	// Channel is the delivery channel to stamp on mention deliveries.
 	Channel string
@@ -150,37 +164,54 @@ type agentMentionFanoutInput struct {
 	// GetUser per member) on the same request. Nil means the caller did not
 	// resolve it, and dropHumanMentionResults fetches it itself if needed.
 	HumanMembers []chatMemberEntry
+
+	// HasPendingAttachments is true during pre-effect resolution when the
+	// origin send carries artifact attachments (AttachRefs) that will be bound
+	// after persistence, allowing empty-body attachment-only copies to be
+	// planned before persistence.
+	HasPendingAttachments bool
+
+	// CopyAdmission is the pre-effect derived admission minted by the origin
+	// message policy gate. Passed through to ExecuteAgentDM in copy mode.
+	CopyAdmission *derivedAdmission
 }
 
-// fanOutAgentMentions extracts @-mentions from an agent-authored message
-// that has already been delivered to its primary recipient, resolves them
-// against agents in the sender's own project, and delivers one TypeMention
-// to each authorized, non-suppressed recipient via ExecuteAgentDM. It
-// returns a MentionResult per attempted mention name; the primary recipient
-// and self-mentions never appear in the result.
-//
-// This function never blocks or fails the caller's primary delivery: every
-// error is captured in the corresponding MentionResult, and the whole call
-// is bounded well under a typical client's own request timeout.
-func (s *Server) fanOutAgentMentions(ctx context.Context, in agentMentionFanoutInput) []messages.MentionResult {
-	// Every production call site always supplies both; this guard is a
-	// cheap defensive backstop against a future caller mistake, not a
-	// documented input contract. A nil in.Sender would panic below, at its
-	// first field dereference (.Slug). A nil in.SenderIdent would not panic
-	// — authorizeAgentMessage already treats a nil identity as unauthorized
-	// and denies before any store work — but short-circuiting it here too
-	// keeps this function's contract for the two fields symmetric and
-	// avoids that per-mention "unauthorized" round trip.
+// resolvedCopyTarget is one authorized, resolved copy recipient (either a
+// @mention copy or a group default-agent wake copy).
+type resolvedCopyTarget struct {
+	Agent              *store.Agent
+	Position           string // "body" or "default_agent"
+	ParentConv         *messaging.ConversationResult
+	ParentConvVerified bool
+}
+
+// resolvedMentionPlan holds the single pre-effect resolution of @mentions for
+// an agent-authored send. Both the message policy planner/admission and
+// deliverResolvedAgentMentions consume this exact plan without re-resolving.
+type resolvedMentionPlan struct {
+	Results           []messages.MentionResult
+	Targets           map[string]*store.Agent
+	UnauthorizedSlugs map[string]*store.Agent
+	AuthorizedOrdered []resolvedCopyTarget
+	LookupFailed      bool
+}
+
+// resolveMentionCopyTargets performs side-effect-free @mention extraction,
+// self-mention drop, project agent lookup, ResolveMentions dedupe and cap,
+// human-mention drop, and dry-run pairwise authorization once, before the
+// origin message policy gate (Contract §6).
+func (s *Server) resolveMentionCopyTargets(ctx context.Context, in agentMentionFanoutInput) *resolvedMentionPlan {
+	plan := &resolvedMentionPlan{}
 	if in.Sender == nil || in.SenderIdent == nil {
-		return nil
+		return plan
 	}
 	if !mentionFanoutTypes[in.Type] {
-		return nil
+		return plan
 	}
 
 	names := messages.DedupMentionNames(in.Explicit, messages.ExtractProseMentionsWithOptions(in.Msg, s.mentionOptions()))
 	if len(names) == 0 {
-		return nil
+		return plan
 	}
 
 	// Drop a self-mention before resolution, not after: MaxMentionRecipients
@@ -188,32 +219,33 @@ func (s *Server) fanOutAgentMentions(ctx context.Context, in agentMentionFanoutI
 	// sender wrote for itself should never eat one of those slots.
 	names = dropSelfMentionName(names, in.Sender.Slug)
 	if len(names) == 0 {
-		return nil
+		return plan
 	}
 	primarySlug := ""
 	if in.Primary != nil && in.Primary.ProjectID == in.Sender.ProjectID {
 		primarySlug = in.Primary.Slug
 	}
 
+	verifiedConvID := ""
+	if in.ParentConv != nil && in.ParentConvVerified {
+		verifiedConvID = in.ParentConv.ConversationID
+	}
+
 	projectAgents, err := listAllProjectAgents(ctx, s.store, in.Sender.ProjectID)
 	if err != nil {
-		// Report every agent mention as failed rather than dropping them:
-		// the caller must be able to tell "lookup failed" from "no such
-		// agent". With no known agents, ResolveMentions de-duplicates,
-		// skips the primary and reports every name as not_found; names
-		// that address a human member are dropped as on the success path,
-		// and the rest are relabelled as errors. Nothing is dispatched.
 		s.messageLog.Error("mention fan-out: failed to list project agents",
 			"sender_id", in.Sender.ID, "project_id", in.Sender.ProjectID, "error", err)
 		failed := messages.ResolveMentions(names, nil, primarySlug)
-		failed = s.dropHumanMentionResults(ctx, in.Sender.ProjectID, failed, in.HumanMembers)
+		failed = s.dropHumanMentionResults(ctx, in.Sender.ProjectID, verifiedConvID, failed, in.HumanMembers)
 		if len(failed) == 0 {
-			return nil
+			return plan
 		}
 		for i := range failed {
 			failed[i].Status, failed[i].Error = "error", "mention resolution unavailable"
 		}
-		return failed
+		plan.Results = failed
+		plan.LookupFailed = true
+		return plan
 	}
 
 	agentInfos := make([]messages.AgentInfo, 0, len(projectAgents))
@@ -226,30 +258,77 @@ func (s *Server) fanOutAgentMentions(ctx context.Context, in agentMentionFanoutI
 
 	results := messages.ResolveMentions(names, agentInfos, primarySlug)
 	if len(results) == 0 {
-		return nil
+		return plan
 	}
 
-	// A name that resolves to no agent might still address a human project
-	// member by their display-name slug or email — that is not an error,
-	// just a different kind of recipient this function does not handle (the
-	// human-mention path already exists separately). Only pay for the
-	// project's human-member list when there is at least one unresolved
-	// name to check it against, so a body whose every mention is an agent
-	// costs nothing extra. Reuses in.HumanMembers when the caller already
-	// resolved it instead of fetching it again.
-	results = s.dropHumanMentionResults(ctx, in.Sender.ProjectID, results, in.HumanMembers)
+	results = s.dropHumanMentionResults(ctx, in.Sender.ProjectID, verifiedConvID, results, in.HumanMembers)
 	if len(results) == 0 {
-		return nil
+		return plan
 	}
 
-	// Only explicit mentions can name agents on a message without text. A
-	// copy of such a message (an attachment-only one, ptone/scion#6146) is
-	// still useful when it delivers the parent's artifact attachments
-	// (ParentAttachments); with none, it would reach the agents empty, so
-	// it is not made. Resolution has already dropped the primary, self- and
-	// human mentions and marked unknown names; each mention that would have
-	// been delivered reports why instead.
-	if in.Msg == "" && len(in.ParentAttachments) == 0 {
+	if in.Msg == "" && len(in.ParentAttachments) == 0 && len(in.ParentInlineAttachments) == 0 && !in.HasPendingAttachments {
+		for i := range results {
+			if results[i].Status == "delivered" {
+				results[i].Status, results[i].Error = "error", errMentionCopyNeedsText
+			}
+		}
+		plan.Results = results
+		return plan
+	}
+
+	plan.Results = results
+	plan.Targets = make(map[string]*store.Agent, len(results))
+	plan.UnauthorizedSlugs = make(map[string]*store.Agent)
+	seenTargetIDs := make(map[string]bool, len(results))
+	for i := range results {
+		if results[i].Status != "delivered" {
+			continue
+		}
+		slugKey := strings.ToLower(results[i].Slug)
+		target, ok := agentBySlug[slugKey]
+		if !ok || target == nil {
+			continue
+		}
+		allowed, _, _ := s.authorizeAgentMessage(ctx, in.SenderIdent, target, false)
+		if !allowed {
+			plan.UnauthorizedSlugs[slugKey] = target
+			continue
+		}
+		plan.Targets[slugKey] = target
+		if !seenTargetIDs[target.ID] {
+			seenTargetIDs[target.ID] = true
+			plan.AuthorizedOrdered = append(plan.AuthorizedOrdered, resolvedCopyTarget{
+				Agent:              target,
+				Position:           "body",
+				ParentConv:         in.ParentConv,
+				ParentConvVerified: in.ParentConvVerified,
+			})
+		}
+	}
+	return plan
+}
+
+// deliverResolvedAgentMentions delivers copies for an already-resolved mention
+// plan without re-resolving mentions (Contract §6).
+func (s *Server) deliverResolvedAgentMentions(ctx context.Context, in agentMentionFanoutInput, resolved *resolvedMentionPlan) []messages.MentionResult {
+	if in.Sender == nil || in.SenderIdent == nil || resolved == nil || len(resolved.Results) == 0 {
+		return nil
+	}
+	// Close the admission when mention fan-out finishes (only when there are
+	// actual mention results; an empty fan-out leaves the admission open for
+	// mutually exclusive default-agent wake).
+	if in.CopyAdmission != nil {
+		defer in.CopyAdmission.Close()
+	}
+
+	results := make([]messages.MentionResult, len(resolved.Results))
+	copy(results, resolved.Results)
+
+	if resolved.LookupFailed {
+		return results
+	}
+
+	if in.Msg == "" && len(in.ParentAttachments) == 0 && len(in.ParentInlineAttachments) == 0 {
 		for i := range results {
 			if results[i].Status == "delivered" {
 				results[i].Status, results[i].Error = "error", errMentionCopyNeedsText
@@ -286,8 +365,19 @@ func (s *Server) fanOutAgentMentions(ctx context.Context, in agentMentionFanoutI
 			continue
 		}
 
-		target, ok := agentBySlug[strings.ToLower(results[i].Slug)]
-		if !ok {
+		slugKey := strings.ToLower(results[i].Slug)
+		if unauthTarget, wasUnauth := resolved.UnauthorizedSlugs[slugKey]; wasUnauth {
+			results[i].Status = "unauthorized"
+			results[i].Error = "message delivery denied"
+			if unauthTarget != nil {
+				results[i].AgentPhase = unauthTarget.Phase
+			}
+			counts["unauthorized"]++
+			continue
+		}
+
+		target, ok := resolved.Targets[slugKey]
+		if !ok || target == nil {
 			results[i].Status = "error"
 			results[i].Error = "agent resolved but not found for dispatch"
 			counts["error"]++
@@ -376,6 +466,18 @@ func (s *Server) deliverAgentMentionCopy(ctx, aggregateCtx context.Context, in a
 			AgentPhase: target.Phase, SuspendReason: target.SuspendReason}
 	}
 
+	// When message policies are enabled, verify the pre-effect derived
+	// admission and Seam A facts fingerprint BEFORE resolving/creating a DM
+	// conversation or recording an attachment addressee, so a refused copy
+	// leaves zero side effects (R5, Contract §8).
+	if s.experimentEnabled(experiments.MessagePolicies) {
+		if admErr := s.verifyCopyAdmissionPreflight(aggregateCtx, in, target, position); admErr != nil {
+			s.mentionPairLimiter.Release(in.Sender.ID, target.ID)
+			return mentionCopyOutcome{Status: "error", Error: admErr.Error(),
+				AgentPhase: target.Phase, SuspendReason: target.SuspendReason}
+		}
+	}
+
 	convResult, convID, threadID, registerAfter, convOK := s.resolveMentionConversation(aggregateCtx, in, target)
 	if !convOK {
 		s.mentionPairLimiter.Release(in.Sender.ID, target.ID)
@@ -399,6 +501,23 @@ func (s *Server) deliverAgentMentionCopy(ctx, aggregateCtx context.Context, in a
 	if in.ParentMessageID != "" {
 		metadata["mention_of"] = in.ParentMessageID
 	}
+	if !registerAfter {
+		// Mention landed in a sender<->target DM rather than the parent
+		// conversation (ptone/scion#9451). Stamp non-routable provenance so
+		// the recipient knows why the message arrived in this DM and where
+		// replies go, without leaking any parent conversation ID or human email.
+		switch {
+		case in.Primary != nil && (in.ParentConv == nil || in.ParentConv.Kind == "direct"):
+			metadata["mention_context"] = fmt.Sprintf(
+				"mentioned from sender's 1:1 DM with agent:%s; reply here",
+				in.Primary.Slug,
+			)
+		case in.ParentConv != nil && in.ParentConv.Kind == "direct":
+			metadata["mention_context"] = "mentioned from another 1:1 DM; reply here"
+		default:
+			metadata["mention_context"] = "mentioned from another conversation; reply here"
+		}
+	}
 
 	// The parent's attachments stored as artifacts (ptone/scion#4596): the
 	// target is recorded as an addressee of the parent, in state pending,
@@ -417,11 +536,17 @@ func (s *Server) deliverAgentMentionCopy(ctx, aggregateCtx context.Context, in a
 		deliveries = attachmentDeliveries(in.ParentMessageID, in.ParentAttachments)
 	}
 
+	var inlineAttachments []string
+	if len(in.ParentInlineAttachments) > 0 {
+		inlineAttachments = append([]string(nil), in.ParentInlineAttachments...)
+	}
+
 	// Bound this one mention's delivery attempt inside the aggregate
 	// budget, so a single slow or unreachable recipient cannot consume
 	// the whole budget and starve every mention after it.
 	dispatchCtx, dispatchCancel := context.WithTimeout(aggregateCtx, mentionDispatchTimeout)
 	dmResult, dmErr := s.ExecuteAgentDM(dispatchCtx, &AgentDMInput{
+		Attachments:    inlineAttachments,
 		Deliveries:     deliveries,
 		SenderAgent:    in.Sender,
 		SenderIdentity: in.SenderIdent,
@@ -444,6 +569,14 @@ func (s *Server) deliverAgentMentionCopy(ctx, aggregateCtx context.Context, in a
 		// and gets the mention once ready (AgentDMWakeQueued).
 		SkipPhaseGate:       true,
 		AttachmentAddressee: addresseeRow,
+		// Trusted copy-intent provenance (Contract §5B): ONLY
+		// deliverAgentMentionCopy may set copyIntent; ExecuteAgentDM uses
+		// copyIntent alone as the mode discriminator.
+		copyIntent:               true,
+		copyFanoutCopy:           registerAfter && in.PrimaryPersisted,
+		copyAdmission:            in.CopyAdmission,
+		copyBoundAttachmentCount: len(in.ParentAttachments) + len(in.ParentInlineAttachments),
+		copyParentMessageID:      in.ParentMessageID,
 	})
 	dispatchCancel()
 	switch {
@@ -473,18 +606,20 @@ func (s *Server) deliverAgentMentionCopy(ctx, aggregateCtx context.Context, in a
 		AgentPhase:    target.Phase,
 		SuspendReason: target.SuspendReason,
 	}
-	switch dmResult.Outcome {
-	case AgentDMAmbiguous:
+	switch {
+	case dmResult.Outcome == AgentDMAmbiguous:
 		out.Status = "ambiguous"
+	case dmResult.Held && dmResult.HoldKind == store.MessageHoldKindSuspended:
+		out.Status = "held"
 	default:
 		out.Status = "delivered"
 	}
 
 	// The sender must be allowed to add the target under its message
-	// mode (group_message_mode.go). A wake-queued mention counts as
-	// delivered and is registered before its wake on purpose: a participant
-	// is a listing index, not an ACL.
-	if out.Status == "delivered" && registerAfter {
+	// mode (group_message_mode.go). A wake-queued or suspended-held mention
+	// is registered before delivery on purpose: a participant is a listing
+	// index, not an ACL.
+	if (out.Status == "delivered" || out.Status == "held") && registerAfter {
 		if joinOK, joinReason := s.groupAgentJoinAllowed(aggregateCtx, in.SenderIdent, target); !joinOK {
 			s.messageLog.Info("mention target not registered as group participant: message mode",
 				"conversation_id", convID, "agent_id", target.ID, "reason", joinReason)
@@ -495,8 +630,11 @@ func (s *Server) deliverAgentMentionCopy(ctx, aggregateCtx context.Context, in a
 		// write matters even if it is. Same pattern as the dispatch
 		// side's own post-dispatch state transitions.
 		registerCtx, registerCancel := finalizationContext(ctx)
-		s.ensureGroupParticipants(registerCtx, convID, []*store.Agent{target})
+		ackIDs := s.ensureGroupParticipants(registerCtx, convID, []*store.Agent{target})
 		registerCancel()
+		for _, id := range ackIDs {
+			in.CopyAdmission.RecordAcknowledgedRegistration(id)
+		}
 	}
 	return out
 }
@@ -523,14 +661,9 @@ func (s *Server) resolveMentionConversation(ctx context.Context, in agentMention
 	dmConv, convErr := messaging.ResolveOrCreateDMConversation(ctx, s.store, s.store, s.messageLog,
 		"agent", in.Sender.ID, "agent", target.ID)
 	if convErr != nil {
-		if s.writeDenyEnabled() {
-			s.messageLog.Error("mention fan-out: DM conversation resolution failed, denying the mention",
-				"sender_id", in.Sender.ID, "target_id", target.ID, "error", convErr)
-			return nil, "", "", false, false
-		}
-		s.messageLog.Warn("mention fan-out: DM conversation resolution failed, continuing without one",
+		s.messageLog.Error("mention fan-out: DM conversation resolution failed, denying the mention",
 			"sender_id", in.Sender.ID, "target_id", target.ID, "error", convErr)
-		return nil, "", "", false, true
+		return nil, "", "", false, false
 	}
 	return dmConv, dmConv.ConversationID, dmConv.ExternalRef, false, true
 }
@@ -576,28 +709,32 @@ func dropSelfMentionName(names []string, selfSlug string) []string {
 }
 
 // dropHumanMentionResults removes any "not_found" result that actually
-// addresses a human project member — their canonical @firstname-lastname
-// display-name slug (the same derivation translateMentionsInbound/Outbound
-// use), or a raw email address — rather than an unknown agent. Those results
-// are dropped silently (no entry at all), the same treatment a self-mention
-// gets, because a human mention is not an error, just a different kind of
-// recipient this function does not handle.
+// addresses a human — a project human member or an active human participant of
+// a verified conversation — using the same handle rules as human mention
+// resolution (humanMentionHandles: display name, hyphenated display-name slug,
+// full email, and email local part / @username), or any raw email address.
+// Those results are dropped silently (no entry at all), the same treatment a
+// self-mention gets, because a human mention is not an error, just a different
+// kind of recipient this function does not handle.
 //
 // Agent names are resolved first. A raw-email "not_found" token is dropped
 // unconditionally — recognizable as a human address without needing the
 // project's human-member list at all, regardless of whether the project has
-// any human members. The member list is only fetched, for the display-name
-// slug case, when a non-email "not_found" name remains; a body whose every
-// mention matches an agent or a raw email costs nothing extra. Checking
-// only "not_found" results (never a name that already resolved to an agent)
-// means a human display-name slug that happens to collide with a real agent
-// slug still reaches that agent.
+// any human members. Member and conversation-participant lookups only run when
+// a non-email "not_found" name remains; a body whose every mention matches an
+// agent or a raw email costs nothing extra. Checking only "not_found" results
+// (never a name that already resolved to an agent) means a human handle that
+// happens to collide with a real agent slug still reaches that agent.
 //
-// preResolvedHumans, when non-nil, is used instead of fetching the member
-// list here — a caller that already resolved it for its own purposes (e.g.
-// translateMentionsInbound on the same request) hands it in rather than
+// conversationID must be empty unless the caller has already verified that the
+// sender is authorized to access that conversation (e.g. ParentConvVerified),
+// so this helper never exposes participants of an unverified conversation.
+//
+// preResolvedHumans, when non-nil, is used instead of fetching the project
+// member list here — a caller that already resolved it for its own purposes
+// (e.g. translateMentionsInbound on the same request) hands it in rather than
 // paying for the same member-list query and per-member GetUser calls twice.
-func (s *Server) dropHumanMentionResults(ctx context.Context, projectID string, results []messages.MentionResult, preResolvedHumans []chatMemberEntry) []messages.MentionResult {
+func (s *Server) dropHumanMentionResults(ctx context.Context, projectID, conversationID string, results []messages.MentionResult, preResolvedHumans []chatMemberEntry) []messages.MentionResult {
 	// A raw-email "not_found" token is recognizable as a human address on
 	// its own — it needs no project-member lookup to identify. Drop those
 	// first so the recognition does not depend on whether the project
@@ -622,6 +759,18 @@ func (s *Server) dropHumanMentionResults(ctx context.Context, projectID string, 
 	if humans == nil {
 		humans = s.resolveProjectHumanMembers(ctx, projectID)
 	}
+	if conversationID != "" {
+		if convHumans := s.resolveConversationHumanParticipants(ctx, conversationID); len(convHumans) > 0 {
+			if len(humans) == 0 {
+				humans = convHumans
+			} else {
+				combined := make([]chatMemberEntry, 0, len(humans)+len(convHumans))
+				combined = append(combined, humans...)
+				combined = append(combined, convHumans...)
+				humans = combined
+			}
+		}
+	}
 	humanNames := humanMentionNameSet(humans)
 	if len(humanNames) == 0 {
 		return pending
@@ -636,22 +785,71 @@ func (s *Server) dropHumanMentionResults(ctx context.Context, projectID string, 
 	return out
 }
 
-// humanMentionNameSet builds the set of mention names that address a human
-// project member: their canonical @firstname-lastname display-name slug and
-// their raw email, both lower-cased for case-insensitive lookup.
+// resolveConversationHumanParticipants returns active human participants
+// (PrincipalKind == "user" and LeftAt == nil) of conversationID as
+// chatMemberEntry values. Best-effort: store lookup failures return nil.
+func (s *Server) resolveConversationHumanParticipants(ctx context.Context, conversationID string) []chatMemberEntry {
+	if conversationID == "" {
+		return nil
+	}
+	parts, err := s.store.ListParticipants(ctx, conversationID)
+	if err != nil {
+		if s.messageLog != nil {
+			s.messageLog.Warn("mention fan-out: failed to list conversation participants",
+				"conversation_id", conversationID, "error", err)
+		}
+		return nil
+	}
+	if len(parts) == 0 {
+		return nil
+	}
+	userIDs := make([]string, 0, len(parts))
+	seen := make(map[string]bool, len(parts))
+	for _, p := range parts {
+		if p.PrincipalKind != "user" || p.PrincipalID == "" || p.LeftAt != nil || seen[p.PrincipalID] {
+			continue
+		}
+		seen[p.PrincipalID] = true
+		userIDs = append(userIDs, p.PrincipalID)
+	}
+	if len(userIDs) == 0 {
+		return nil
+	}
+	users, err := s.store.GetUsersByIDs(ctx, userIDs)
+	if err != nil {
+		if s.messageLog != nil {
+			s.messageLog.Warn("mention fan-out: failed to get conversation participant users",
+				"conversation_id", conversationID, "error", err)
+		}
+		return nil
+	}
+	humans := make([]chatMemberEntry, 0, len(userIDs))
+	for _, id := range userIDs {
+		u := users[id]
+		if u == nil {
+			continue
+		}
+		humans = append(humans, chatMemberEntry{
+			ID:          u.ID,
+			Kind:        "user",
+			DisplayName: u.DisplayName,
+			Email:       u.Email,
+		})
+	}
+	return humans
+}
+
+// humanMentionNameSet builds the set of lower-cased mention handles that
+// address a human in humans, reusing humanMentionHandles so suppression stays
+// in lockstep with human mention resolution.
 func humanMentionNameSet(humans []chatMemberEntry) map[string]bool {
-	names := make(map[string]bool, len(humans)*2)
+	names := make(map[string]bool, len(humans)*4)
 	for _, m := range humans {
 		if m.Kind != "user" {
 			continue
 		}
-		if m.Email != "" {
-			names[strings.ToLower(m.Email)] = true
-		}
-		if m.DisplayName != "" {
-			if slug := strings.ToLower(strings.ReplaceAll(m.DisplayName, " ", "-")); slug != "" {
-				names[slug] = true
-			}
+		for _, h := range humanMentionHandles(m) {
+			names[h] = true
 		}
 	}
 	return names

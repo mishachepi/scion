@@ -24,22 +24,31 @@
 # tree is never modified, and the temporary directory is removed on exit.
 #
 # Usage:
-#   shard.sh test K [--nosqlite] [--race]
+#   shard.sh test K [--nosqlite] [--race] [-v|--verbose] [-run PATTERN] [--keep-binary[=PATH]]
 #       Compile shard K (go test -c), check that the binary's test list is
 #       exactly what hubshard -list K expects, then run that binary (no
 #       second compile), skipping the common files' tests outside shard 1.
-#       The binary runs with -test.v; its stdout is rebuilt as without
-#       -test.v and followed by a sorted summary of the skipped top-level
-#       tests (run_skip_summary in lib.sh). Pass/fail and the exit status
-#       are unchanged; stdout is rebuilt from -test.v and matches the
-#       non-verbose output except in the cases documented there.
+#       With -v / --verbose, passes -test.v directly to the binary without
+#       collapsing output through run_skip_summary.
+#       With -run PATTERN (or --run PATTERN / -run=PATTERN), passes
+#       -test.run=PATTERN to the binary; fails non-zero before compiling if
+#       PATTERN matches no tests in shard K, naming the shard(s) that hold
+#       matching tests (or reporting that no shard matches).
+#       With --keep-binary (or --keep-binary=PATH), keeps the compiled test
+#       binary instead of deleting it on exit (see HUB_SHARD_KEEP_BINARY).
+#       By default (without -v), the binary runs with -test.v; its stdout is
+#       rebuilt as without -test.v and followed by a sorted summary of the
+#       skipped top-level tests (run_skip_summary in lib.sh). Pass/fail and
+#       the exit status are unchanged; stdout is rebuilt from -test.v and
+#       matches the non-verbose output except in the cases documented there.
 #       Running the binary skips the vet checks go test runs before a test
 #       (go test's built-in vet pass). CI vets every shard fully (make
 #       vet-hub-shard; make hubshard-parity checks those vets cover every
 #       pkg/hub test file); local make test-hub-shard(s) runs and the
 #       nightly Full Test Suite and Race Detection loops do not vet.
-#   shard.sh build K [--nosqlite]
-#       Compile shard K only (binary discarded).
+#   shard.sh build K [--nosqlite] [--race] [--keep-binary[=PATH]]
+#       Compile shard K only (binary discarded unless --keep-binary or
+#       HUB_SHARD_KEEP_BINARY is set).
 #   shard.sh vet K
 #       go vet shard K with -tags no_sqlite and with -tags 'integration
 #       tzcontract': together, the shards' vets cover every file the
@@ -58,28 +67,35 @@
 #       or if a named test prints no PASS line.
 #
 # Environment:
-#   HUB_SHARD_TIMEOUT  the test binary's -test.timeout for "test" (default 30m)
-#   HUB_SHARD_P        go build -p for the compiles (default 1: one package
-#                      at a time keeps the peak at the pkg/hub compile)
-#   GOGC               for the compiles, the hubshard build and calls and
-#                      the -test.list check (default 25, as HUB_TEST_GOGC
-#                      in the Makefile). The "test" runs inherit GOGC (Go's
-#                      default unless set); the short "postgres" runs use
-#                      the compile GOGC.
-#   HUB_SHARD_RUN_GOGC optional GOGC for the test runs ("test" and
-#                      "postgres"), overriding the above
-#   HUB_SHARD_DEADLINE optional Unix time in seconds: every step runs under
-#                      timeout(1) until 60 seconds before it (see lib.sh)
+#   HUB_SHARD_TIMEOUT     the test binary's -test.timeout for "test" (default 30m)
+#   HUB_SHARD_P           go build -p for the compiles (default 1: one package
+#                         at a time keeps the peak at the pkg/hub compile)
+#   GOGC                  for the compiles, the hubshard build and calls and
+#                         the -test.list check (default 25, as HUB_TEST_GOGC
+#                         in the Makefile). The "test" runs inherit GOGC (Go's
+#                         default unless set); the short "postgres" runs use
+#                         the compile GOGC.
+#   HUB_SHARD_RUN_GOGC    optional GOGC for the test runs ("test" and
+#                         "postgres"), overriding the above
+#   HUB_SHARD_KEEP_BINARY keep the compiled shard test binary instead of
+#                         deleting it on exit: set to 1 or true to save under
+#                         a new temp directory (printed to stdout), to a
+#                         directory path to save as <dir>/hub-shard-K.test,
+#                         or to a file path (for "postgres all", suffixed
+#                         .shard-K)
+#   HUB_SHARD_DEADLINE    optional Unix time in seconds: every step runs under
+#                         timeout(1) until 60 seconds before it (see lib.sh)
 
 set -euo pipefail
 
+orig_pwd=$PWD
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$root"
 # shellcheck source=hack/hubshard/lib.sh
 . "$root/hack/hubshard/lib.sh"
 
 usage() {
-	sed -n 's/^# \{0,1\}//; /^Usage:/,/^Environment:/p' "${BASH_SOURCE[0]}" | sed '$d' >&2
+	sed -n '/^# Usage:/,/^$/{ s/^# \{0,1\}//; p; }' "${BASH_SOURCE[0]}" | sed '$d' >&2
 	exit 2
 }
 
@@ -131,11 +147,36 @@ with_tags() {
 
 nosqlite=
 race=
+verbose=
+run_pattern=
+has_run=
+case "${HUB_SHARD_KEEP_BINARY:-}" in
+'' | 0 | false) keep_binary= ;;
+*) keep_binary=$HUB_SHARD_KEEP_BINARY ;;
+esac
 parse_flags() {
 	while [ $# -gt 0 ]; do
 		case "$1" in
 		--nosqlite) nosqlite=no_sqlite ;;
 		--race) race=-race ;;
+		-v | --verbose) verbose=1 ;;
+		--keep-binary) keep_binary=1 ;;
+		--keep-binary=*)
+			case "${1#*=}" in
+			'' | 0 | false) keep_binary= ;;
+			*) keep_binary=${1#*=} ;;
+			esac
+			;;
+		-run | --run)
+			[ $# -ge 2 ] || die "$1 requires a pattern"
+			run_pattern=$2
+			has_run=1
+			shift
+			;;
+		-run=* | --run=*)
+			run_pattern=${1#*=}
+			has_run=1
+			;;
 		*) die "unknown flag: $1" ;;
 		esac
 		shift
@@ -148,6 +189,53 @@ compile() {
 	mkdir -p "$out"
 	step env GOGC="$build_gogc" go test -c -p "$par" ${race:+"$race"} -overlay "$overlay" \
 		-tags "$(with_tags "$k" "$extra")" -o "$out/" ./pkg/hub
+}
+
+# keep_compiled_binary SHARD SRC moves SRC to the caller-requested destination
+# when keep_binary is set, prints its path, and sets kept_bin to the absolute
+# path of the binary to execute. When keep_binary is empty, kept_bin stays SRC
+# (inside $tmp, deleted on exit).
+keep_dir=
+kept_bin=
+keep_compiled_binary() {
+	local k=$1 src=$2 dest target tmp_base
+	if [ -z "$keep_binary" ]; then
+		kept_bin=$src
+		return
+	fi
+	if [ "$keep_binary" = 1 ] || [ "$keep_binary" = true ]; then
+		if [ -z "$keep_dir" ]; then
+			tmp_base=${TMPDIR:-/tmp}
+			keep_dir=$(mktemp -d "${tmp_base%/}/hubshard-bin.XXXXXX")
+		fi
+		dest="$keep_dir/hub-shard-$k.test"
+	else
+		target=$keep_binary
+		case "$target" in
+		/*) ;;
+		*) target="$orig_pwd/$target" ;;
+		esac
+		case "$target" in
+		*/)
+			mkdir -p "$target"
+			dest="${target%/}/hub-shard-$k.test"
+			;;
+		*)
+			if [ -d "$target" ]; then
+				dest="${target%/}/hub-shard-$k.test"
+			elif [ "$cmd" = postgres ] && [ "$shard" = all ]; then
+				mkdir -p "$(dirname "$target")"
+				dest="${target}.shard-$k"
+			else
+				mkdir -p "$(dirname "$target")"
+				dest=$target
+			fi
+			;;
+		esac
+	fi
+	mv "$src" "$dest"
+	kept_bin=$dest
+	echo "== kept pkg/hub shard $k test binary: $dest"
 }
 
 # run_binary runs a compiled shard test binary the way go test runs it:
@@ -180,12 +268,45 @@ run_binary() {
 case "$cmd" in
 build)
 	parse_flags "$@"
+	[ -z "$has_run" ] || die "-run is only valid for test"
+	[ -z "$verbose" ] || die "-v is only valid for test"
 	compile "$shard" "$nosqlite" "$tmp/bin"
+	keep_compiled_binary "$shard" "$tmp/bin/hub.test"
 	;;
 
 test)
 	parse_flags "$@"
+	if [ -n "$run_pattern" ]; then
+		hubshard -tags "$nosqlite" -match "$run_pattern" >"$tmp/matched"
+		shard_matches=$(awk -v k="$shard" '$2 == k {print $1}' "$tmp/matched")
+		if [ -z "$shard_matches" ]; then
+			tag_label=${nosqlite:-default}
+			if [ -s "$tmp/matched" ]; then
+				other_shards=$(awk '{print $2}' "$tmp/matched" | sort -nu | paste -sd ',' -)
+				total_matches=$(wc -l <"$tmp/matched" | tr -d ' ')
+				echo "ERROR: -run '$run_pattern' matches no tests in pkg/hub shard $shard (tags: $tag_label); matching test(s) are in shard(s): $other_shards" >&2
+				awk 'NR <= 10 {printf "  %s (shard %s)\n", $1, $2}' "$tmp/matched" >&2
+				if [ "$total_matches" -gt 10 ]; then
+					echo "  ... ($total_matches matching tests total)" >&2
+				fi
+				exit 1
+			fi
+			case "$run_pattern" in
+			*[[:space:]]*)
+				echo "WARNING: -run pattern '$run_pattern' contains whitespace; separate multiple test names with '|' (e.g. 'TestA|TestB'), not spaces." >&2
+				;;
+			esac
+			die "-run '$run_pattern' matches no tests in any pkg/hub shard (tags: $tag_label)"
+		fi
+		other_matches=$(awk -v k="$shard" '$2 != k {print $2}' "$tmp/matched")
+		if [ -n "$other_matches" ]; then
+			other_count=$(printf '%s\n' "$other_matches" | wc -l | tr -d ' ')
+			other_shards=$(printf '%s\n' "$other_matches" | sort -nu | paste -sd ',' -)
+			echo "NOTE: -run '$run_pattern' also matches $other_count test(s) in other pkg/hub shard(s): $other_shards" >&2
+		fi
+	fi
 	compile "$shard" "$nosqlite" "$tmp/bin"
+	keep_compiled_binary "$shard" "$tmp/bin/hub.test"
 
 	# The binary must hold exactly the tests the tool expects: a file
 	# that go/build placed differently from the tool, or a test that
@@ -193,7 +314,7 @@ test)
 	# missing. -test.list runs TestMain's setup but no test.
 	echo "== check the shard $shard test list"
 	# Only test names count: TestMain's helpers may print to stdout.
-	(cd pkg/hub && step env GOGC="$build_gogc" "$tmp/bin/hub.test" -test.list '.*') |
+	(cd pkg/hub && step env GOGC="$build_gogc" "$kept_bin" -test.list '.*') |
 		{ grep -E '^(Test|Benchmark|Fuzz|Example)[^[:space:]]*$' || true; } | LC_ALL=C sort >"$tmp/got"
 	hubshard -tags "$nosqlite" -list "$shard" | LC_ALL=C sort >"$tmp/want"
 	if ! diff -u "$tmp/want" "$tmp/got" >"$tmp/list.diff"; then
@@ -203,9 +324,22 @@ test)
 	echo "shard $shard compiles $(wc -l <"$tmp/got") tests, as expected"
 
 	skip=$(hubshard -tags "$nosqlite" -skip "$shard")
+	run_args=(-test.count=1 -test.timeout="$timeout")
+	if [ -n "$skip" ]; then
+		run_args+=(-test.skip="$skip")
+	fi
+	if [ -n "$run_pattern" ]; then
+		run_args+=(-test.run="$run_pattern")
+	fi
 	echo "== run pkg/hub shard $shard (the binary checked above)"
-	skip_summary=1 run_binary "$tmp/bin/hub.test" "pkg/hub shard $shard (tags: $(with_tags "$shard" "$nosqlite"))" \
-		-test.count=1 -test.timeout="$timeout" ${skip:+-test.skip="$skip"}
+	if [ -n "$verbose" ]; then
+		run_args+=(-test.v)
+		run_binary "$kept_bin" "pkg/hub shard $shard (tags: $(with_tags "$shard" "$nosqlite"))" \
+			"${run_args[@]}"
+	else
+		skip_summary=1 run_binary "$kept_bin" "pkg/hub shard $shard (tags: $(with_tags "$shard" "$nosqlite"))" \
+			"${run_args[@]}"
+	fi
 	;;
 
 vet)
@@ -220,6 +354,16 @@ postgres)
 	[ $# -ge 2 ] || usage
 	tags=$1
 	shift
+	if [ -n "${TAGS:-}" ] && [ "$TAGS" != "$tags" ]; then
+		echo "WARNING: TAGS='$TAGS' in the environment is ignored by 'shard.sh postgres'; using positional tags argument '$tags' (pass tags as the 3rd argument: shard.sh postgres $shard '$TAGS' ...)." >&2
+	fi
+	for arg in "$@"; do
+		case "$arg" in
+		*[[:space:]]*)
+			echo "WARNING: test name argument '$arg' contains whitespace; pass each test name as a separate argument (not a space-joined string; in zsh, use \${=var} or an array instead of unquoted \$var)." >&2
+			;;
+		esac
+	done
 	if [ -n "${SCION_TEST_POSTGRES_DSN:-}" ] || [ -n "${SCION_TEST_POSTGRES_URL:-}" ]; then
 		pg_env_desc="Postgres env set"
 	else
@@ -248,10 +392,11 @@ postgres)
 		run_label="pkg/hub shard $k ($tag_desc; $pg_env_desc)"
 		echo "== targeted tests in $run_label: $(echo "$names" | tr '\n' ' ')"
 		compile "$k" "$tags" "$tmp/bin-$k"
+		keep_compiled_binary "$k" "$tmp/bin-$k/hub.test"
 		# The selected tests are short; they run with the compile GOGC,
 		# as they did when go test built and ran them in one command
 		# (or with HUB_SHARD_RUN_GOGC when that is set).
-		GOGC=$build_gogc run_binary "$tmp/bin-$k/hub.test" "$run_label" \
+		GOGC=$build_gogc run_binary "$kept_bin" "$run_label" \
 			-test.count=1 -test.timeout=20m -test.v -test.run="$regex" 2>&1 | tee "$log"
 		if grep -qE '^[[:space:]]*--- SKIP' "$log"; then
 			die "one or more targeted pkg/hub tests were skipped -- see '--- SKIP' lines above."

@@ -190,6 +190,11 @@ func ActionPayload(v string) predicate.Trigger {
 	return predicate.Trigger(sql.FieldEQ(FieldActionPayload, v))
 }
 
+// Actions applies equality check predicate on the "actions" field. It's identical to ActionsEQ.
+func Actions(v string) predicate.Trigger {
+	return predicate.Trigger(sql.FieldEQ(FieldActions, v))
+}
+
 // SubjectDialect applies equality check predicate on the "subject_dialect" field. It's identical to SubjectDialectEQ.
 func SubjectDialect(v string) predicate.Trigger {
 	return predicate.Trigger(sql.FieldEQ(FieldSubjectDialect, v))
@@ -208,6 +213,26 @@ func SubjectMode(v string) predicate.Trigger {
 // CoalesceWindowSeconds applies equality check predicate on the "coalesce_window_seconds" field. It's identical to CoalesceWindowSecondsEQ.
 func CoalesceWindowSeconds(v int) predicate.Trigger {
 	return predicate.Trigger(sql.FieldEQ(FieldCoalesceWindowSeconds, v))
+}
+
+// MaxFiresPerMinute applies equality check predicate on the "max_fires_per_minute" field. It's identical to MaxFiresPerMinuteEQ.
+func MaxFiresPerMinute(v int) predicate.Trigger {
+	return predicate.Trigger(sql.FieldEQ(FieldMaxFiresPerMinute, v))
+}
+
+// MaxConcurrentDispatches applies equality check predicate on the "max_concurrent_dispatches" field. It's identical to MaxConcurrentDispatchesEQ.
+func MaxConcurrentDispatches(v int) predicate.Trigger {
+	return predicate.Trigger(sql.FieldEQ(FieldMaxConcurrentDispatches, v))
+}
+
+// IncludeAgentMessages applies equality check predicate on the "include_agent_messages" field. It's identical to IncludeAgentMessagesEQ.
+func IncludeAgentMessages(v bool) predicate.Trigger {
+	return predicate.Trigger(sql.FieldEQ(FieldIncludeAgentMessages, v))
+}
+
+// Notify applies equality check predicate on the "notify" field. It's identical to NotifyEQ.
+func Notify(v string) predicate.Trigger {
+	return predicate.Trigger(sql.FieldEQ(FieldNotify, v))
 }
 
 // Status applies equality check predicate on the "status" field. It's identical to StatusEQ.
@@ -1970,6 +1995,71 @@ func ActionPayloadContainsFold(v string) predicate.Trigger {
 	return predicate.Trigger(sql.FieldContainsFold(FieldActionPayload, v))
 }
 
+// ActionsEQ applies the EQ predicate on the "actions" field.
+func ActionsEQ(v string) predicate.Trigger {
+	return predicate.Trigger(sql.FieldEQ(FieldActions, v))
+}
+
+// ActionsNEQ applies the NEQ predicate on the "actions" field.
+func ActionsNEQ(v string) predicate.Trigger {
+	return predicate.Trigger(sql.FieldNEQ(FieldActions, v))
+}
+
+// ActionsIn applies the In predicate on the "actions" field.
+func ActionsIn(vs ...string) predicate.Trigger {
+	return predicate.Trigger(sql.FieldIn(FieldActions, vs...))
+}
+
+// ActionsNotIn applies the NotIn predicate on the "actions" field.
+func ActionsNotIn(vs ...string) predicate.Trigger {
+	return predicate.Trigger(sql.FieldNotIn(FieldActions, vs...))
+}
+
+// ActionsGT applies the GT predicate on the "actions" field.
+func ActionsGT(v string) predicate.Trigger {
+	return predicate.Trigger(sql.FieldGT(FieldActions, v))
+}
+
+// ActionsGTE applies the GTE predicate on the "actions" field.
+func ActionsGTE(v string) predicate.Trigger {
+	return predicate.Trigger(sql.FieldGTE(FieldActions, v))
+}
+
+// ActionsLT applies the LT predicate on the "actions" field.
+func ActionsLT(v string) predicate.Trigger {
+	return predicate.Trigger(sql.FieldLT(FieldActions, v))
+}
+
+// ActionsLTE applies the LTE predicate on the "actions" field.
+func ActionsLTE(v string) predicate.Trigger {
+	return predicate.Trigger(sql.FieldLTE(FieldActions, v))
+}
+
+// ActionsContains applies the Contains predicate on the "actions" field.
+func ActionsContains(v string) predicate.Trigger {
+	return predicate.Trigger(sql.FieldContains(FieldActions, v))
+}
+
+// ActionsHasPrefix applies the HasPrefix predicate on the "actions" field.
+func ActionsHasPrefix(v string) predicate.Trigger {
+	return predicate.Trigger(sql.FieldHasPrefix(FieldActions, v))
+}
+
+// ActionsHasSuffix applies the HasSuffix predicate on the "actions" field.
+func ActionsHasSuffix(v string) predicate.Trigger {
+	return predicate.Trigger(sql.FieldHasSuffix(FieldActions, v))
+}
+
+// ActionsEqualFold applies the EqualFold predicate on the "actions" field.
+func ActionsEqualFold(v string) predicate.Trigger {
+	return predicate.Trigger(sql.FieldEqualFold(FieldActions, v))
+}
+
+// ActionsContainsFold applies the ContainsFold predicate on the "actions" field.
+func ActionsContainsFold(v string) predicate.Trigger {
+	return predicate.Trigger(sql.FieldContainsFold(FieldActions, v))
+}
+
 // SubjectDialectEQ applies the EQ predicate on the "subject_dialect" field.
 func SubjectDialectEQ(v string) predicate.Trigger {
 	return predicate.Trigger(sql.FieldEQ(FieldSubjectDialect, v))
@@ -2203,6 +2293,171 @@ func CoalesceWindowSecondsLT(v int) predicate.Trigger {
 // CoalesceWindowSecondsLTE applies the LTE predicate on the "coalesce_window_seconds" field.
 func CoalesceWindowSecondsLTE(v int) predicate.Trigger {
 	return predicate.Trigger(sql.FieldLTE(FieldCoalesceWindowSeconds, v))
+}
+
+// MaxFiresPerMinuteEQ applies the EQ predicate on the "max_fires_per_minute" field.
+func MaxFiresPerMinuteEQ(v int) predicate.Trigger {
+	return predicate.Trigger(sql.FieldEQ(FieldMaxFiresPerMinute, v))
+}
+
+// MaxFiresPerMinuteNEQ applies the NEQ predicate on the "max_fires_per_minute" field.
+func MaxFiresPerMinuteNEQ(v int) predicate.Trigger {
+	return predicate.Trigger(sql.FieldNEQ(FieldMaxFiresPerMinute, v))
+}
+
+// MaxFiresPerMinuteIn applies the In predicate on the "max_fires_per_minute" field.
+func MaxFiresPerMinuteIn(vs ...int) predicate.Trigger {
+	return predicate.Trigger(sql.FieldIn(FieldMaxFiresPerMinute, vs...))
+}
+
+// MaxFiresPerMinuteNotIn applies the NotIn predicate on the "max_fires_per_minute" field.
+func MaxFiresPerMinuteNotIn(vs ...int) predicate.Trigger {
+	return predicate.Trigger(sql.FieldNotIn(FieldMaxFiresPerMinute, vs...))
+}
+
+// MaxFiresPerMinuteGT applies the GT predicate on the "max_fires_per_minute" field.
+func MaxFiresPerMinuteGT(v int) predicate.Trigger {
+	return predicate.Trigger(sql.FieldGT(FieldMaxFiresPerMinute, v))
+}
+
+// MaxFiresPerMinuteGTE applies the GTE predicate on the "max_fires_per_minute" field.
+func MaxFiresPerMinuteGTE(v int) predicate.Trigger {
+	return predicate.Trigger(sql.FieldGTE(FieldMaxFiresPerMinute, v))
+}
+
+// MaxFiresPerMinuteLT applies the LT predicate on the "max_fires_per_minute" field.
+func MaxFiresPerMinuteLT(v int) predicate.Trigger {
+	return predicate.Trigger(sql.FieldLT(FieldMaxFiresPerMinute, v))
+}
+
+// MaxFiresPerMinuteLTE applies the LTE predicate on the "max_fires_per_minute" field.
+func MaxFiresPerMinuteLTE(v int) predicate.Trigger {
+	return predicate.Trigger(sql.FieldLTE(FieldMaxFiresPerMinute, v))
+}
+
+// MaxConcurrentDispatchesEQ applies the EQ predicate on the "max_concurrent_dispatches" field.
+func MaxConcurrentDispatchesEQ(v int) predicate.Trigger {
+	return predicate.Trigger(sql.FieldEQ(FieldMaxConcurrentDispatches, v))
+}
+
+// MaxConcurrentDispatchesNEQ applies the NEQ predicate on the "max_concurrent_dispatches" field.
+func MaxConcurrentDispatchesNEQ(v int) predicate.Trigger {
+	return predicate.Trigger(sql.FieldNEQ(FieldMaxConcurrentDispatches, v))
+}
+
+// MaxConcurrentDispatchesIn applies the In predicate on the "max_concurrent_dispatches" field.
+func MaxConcurrentDispatchesIn(vs ...int) predicate.Trigger {
+	return predicate.Trigger(sql.FieldIn(FieldMaxConcurrentDispatches, vs...))
+}
+
+// MaxConcurrentDispatchesNotIn applies the NotIn predicate on the "max_concurrent_dispatches" field.
+func MaxConcurrentDispatchesNotIn(vs ...int) predicate.Trigger {
+	return predicate.Trigger(sql.FieldNotIn(FieldMaxConcurrentDispatches, vs...))
+}
+
+// MaxConcurrentDispatchesGT applies the GT predicate on the "max_concurrent_dispatches" field.
+func MaxConcurrentDispatchesGT(v int) predicate.Trigger {
+	return predicate.Trigger(sql.FieldGT(FieldMaxConcurrentDispatches, v))
+}
+
+// MaxConcurrentDispatchesGTE applies the GTE predicate on the "max_concurrent_dispatches" field.
+func MaxConcurrentDispatchesGTE(v int) predicate.Trigger {
+	return predicate.Trigger(sql.FieldGTE(FieldMaxConcurrentDispatches, v))
+}
+
+// MaxConcurrentDispatchesLT applies the LT predicate on the "max_concurrent_dispatches" field.
+func MaxConcurrentDispatchesLT(v int) predicate.Trigger {
+	return predicate.Trigger(sql.FieldLT(FieldMaxConcurrentDispatches, v))
+}
+
+// MaxConcurrentDispatchesLTE applies the LTE predicate on the "max_concurrent_dispatches" field.
+func MaxConcurrentDispatchesLTE(v int) predicate.Trigger {
+	return predicate.Trigger(sql.FieldLTE(FieldMaxConcurrentDispatches, v))
+}
+
+// IncludeAgentMessagesEQ applies the EQ predicate on the "include_agent_messages" field.
+func IncludeAgentMessagesEQ(v bool) predicate.Trigger {
+	return predicate.Trigger(sql.FieldEQ(FieldIncludeAgentMessages, v))
+}
+
+// IncludeAgentMessagesNEQ applies the NEQ predicate on the "include_agent_messages" field.
+func IncludeAgentMessagesNEQ(v bool) predicate.Trigger {
+	return predicate.Trigger(sql.FieldNEQ(FieldIncludeAgentMessages, v))
+}
+
+// NotifyEQ applies the EQ predicate on the "notify" field.
+func NotifyEQ(v string) predicate.Trigger {
+	return predicate.Trigger(sql.FieldEQ(FieldNotify, v))
+}
+
+// NotifyNEQ applies the NEQ predicate on the "notify" field.
+func NotifyNEQ(v string) predicate.Trigger {
+	return predicate.Trigger(sql.FieldNEQ(FieldNotify, v))
+}
+
+// NotifyIn applies the In predicate on the "notify" field.
+func NotifyIn(vs ...string) predicate.Trigger {
+	return predicate.Trigger(sql.FieldIn(FieldNotify, vs...))
+}
+
+// NotifyNotIn applies the NotIn predicate on the "notify" field.
+func NotifyNotIn(vs ...string) predicate.Trigger {
+	return predicate.Trigger(sql.FieldNotIn(FieldNotify, vs...))
+}
+
+// NotifyGT applies the GT predicate on the "notify" field.
+func NotifyGT(v string) predicate.Trigger {
+	return predicate.Trigger(sql.FieldGT(FieldNotify, v))
+}
+
+// NotifyGTE applies the GTE predicate on the "notify" field.
+func NotifyGTE(v string) predicate.Trigger {
+	return predicate.Trigger(sql.FieldGTE(FieldNotify, v))
+}
+
+// NotifyLT applies the LT predicate on the "notify" field.
+func NotifyLT(v string) predicate.Trigger {
+	return predicate.Trigger(sql.FieldLT(FieldNotify, v))
+}
+
+// NotifyLTE applies the LTE predicate on the "notify" field.
+func NotifyLTE(v string) predicate.Trigger {
+	return predicate.Trigger(sql.FieldLTE(FieldNotify, v))
+}
+
+// NotifyContains applies the Contains predicate on the "notify" field.
+func NotifyContains(v string) predicate.Trigger {
+	return predicate.Trigger(sql.FieldContains(FieldNotify, v))
+}
+
+// NotifyHasPrefix applies the HasPrefix predicate on the "notify" field.
+func NotifyHasPrefix(v string) predicate.Trigger {
+	return predicate.Trigger(sql.FieldHasPrefix(FieldNotify, v))
+}
+
+// NotifyHasSuffix applies the HasSuffix predicate on the "notify" field.
+func NotifyHasSuffix(v string) predicate.Trigger {
+	return predicate.Trigger(sql.FieldHasSuffix(FieldNotify, v))
+}
+
+// NotifyIsNil applies the IsNil predicate on the "notify" field.
+func NotifyIsNil() predicate.Trigger {
+	return predicate.Trigger(sql.FieldIsNull(FieldNotify))
+}
+
+// NotifyNotNil applies the NotNil predicate on the "notify" field.
+func NotifyNotNil() predicate.Trigger {
+	return predicate.Trigger(sql.FieldNotNull(FieldNotify))
+}
+
+// NotifyEqualFold applies the EqualFold predicate on the "notify" field.
+func NotifyEqualFold(v string) predicate.Trigger {
+	return predicate.Trigger(sql.FieldEqualFold(FieldNotify, v))
+}
+
+// NotifyContainsFold applies the ContainsFold predicate on the "notify" field.
+func NotifyContainsFold(v string) predicate.Trigger {
+	return predicate.Trigger(sql.FieldContainsFold(FieldNotify, v))
 }
 
 // StatusEQ applies the EQ predicate on the "status" field.

@@ -169,7 +169,9 @@ func TestApplyNoAuthEnvTracked_ProvenanceAndValidation(t *testing.T) {
 // config's no-auth-env.yaml is in the container env for a no-auth start and
 // absent for api-key and auth-file starts of the same harness config, and a
 // bundle without the file adds no env. Dropping the merge in Start (mutant
-// M-H2) fails the no-auth case.
+// M-H2) fails the no-auth case. A value the harness config's own env sets
+// reaches every start and wins over the no-auth file (as the shipped Copilot
+// bundle relies on).
 func TestNoAuthEnv_OnlyInNoAuthMode(t *testing.T) {
 	cases := []struct {
 		name        string
@@ -177,6 +179,7 @@ func TestNoAuthEnv_OnlyInNoAuthMode(t *testing.T) {
 		env         map[string]string
 		secrets     []api.ResolvedSecret
 		noSidecar   bool
+		hcEnvBus    string // DBUS_SESSION_BUS_ADDRESS in the harness config's env; "" means none
 		wantNoAuth  bool
 		wantBus     string // "" means absent
 	}{
@@ -209,6 +212,45 @@ func TestNoAuthEnv_OnlyInNoAuthMode(t *testing.T) {
 			secrets: []api.ResolvedSecret{
 				{Name: "COPILOT_CONFIG", Type: "file", Target: "~/.copilot/config.json", Value: `{"logged_in_users":[]}`},
 			},
+		},
+		{
+			name:        "no-auth with the bus disabled in the harness env",
+			harnessAuth: "none",
+			hcEnvBus:    "disabled:",
+			wantNoAuth:  true,
+			wantBus:     "disabled:",
+		},
+		{
+			name:     "api-key with the bus disabled in the harness env",
+			env:      map[string]string{"COPILOT_GITHUB_TOKEN": "test-token"},
+			hcEnvBus: "disabled:",
+			wantBus:  "disabled:",
+		},
+		{
+			name:        "auth-file with the bus disabled in the harness env",
+			harnessAuth: "auth-file",
+			secrets: []api.ResolvedSecret{
+				{Name: "COPILOT_CONFIG", Type: "file", Target: "~/.copilot/config.json", Value: `{"logged_in_users":[]}`},
+			},
+			hcEnvBus: "disabled:",
+			wantBus:  "disabled:",
+		},
+		{
+			// The opt-out the copilot README documents: an explicit
+			// value beats both the harness config's disabled: and
+			// no-auth-env.yaml.
+			name:        "no-auth opt-out beats the harness env and no-auth-env.yaml",
+			harnessAuth: "none",
+			env:         map[string]string{"DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus"},
+			hcEnvBus:    "disabled:",
+			wantNoAuth:  true,
+			wantBus:     "unix:path=/run/user/1000/bus",
+		},
+		{
+			name:     "api-key opt-out beats the harness env",
+			env:      map[string]string{"COPILOT_GITHUB_TOKEN": "test-token", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus"},
+			hcEnvBus: "disabled:",
+			wantBus:  "unix:path=/run/user/1000/bus",
 		},
 	}
 
@@ -250,6 +292,9 @@ auth:
     files:
       COPILOT_CONFIG: auth-file
 `
+			if tc.hcEnvBus != "" {
+				hcYAML += "env:\n  DBUS_SESSION_BUS_ADDRESS: \"" + tc.hcEnvBus + "\"\n"
+			}
 			if err := os.WriteFile(filepath.Join(hcDir, "config.yaml"), []byte(hcYAML), 0644); err != nil {
 				t.Fatal(err)
 			}

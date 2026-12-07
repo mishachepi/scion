@@ -28,6 +28,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/config/opsettings"
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/secret"
+	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
 // artifactStoreState tracks the startup lifecycle of the server's artifact
@@ -176,6 +177,7 @@ func (s *Server) artifactsHandler() http.Handler {
 	svc.SetReviewNotifier(s.notifyArtifactReview)
 	svc.SetReviewWakeOfferer(s.offerArtifactReviewWake)
 	svc.SetReviewDeliveryNotifier(s.notifyArtifactReviewWithDelivery)
+	svc.SetTransferNotifier(s.notifyArtifactTransfer)
 	svc.SetLogger(s.artifactLog)
 	svc.SetArchiveEnabled(func(context.Context) bool { return s.experimentEnabled(experiments.ArtifactArchive) })
 	// Share-link reads are rate limited per client, read through the
@@ -185,10 +187,12 @@ func (s *Server) artifactsHandler() http.Handler {
 }
 
 // artifactRefResolver returns the artifact service for resolving message
-// references (resolveArtifactRefs, its only caller). Like artifactsHandler
-// it is built over this server's artifacts.Host; resolveArtifactRefs
-// admits only request-authenticated contexts, so the host still sees only
-// identities derived from request credentials.
+// references (resolveArtifactRefs, artifactRecipientWarning) and the inbox
+// summary reviews category (inboxReviewsCategory). Like artifactsHandler it is
+// built over this server's artifacts.Host; every caller is pinned by
+// TestArtifactRefResolverReachableOnlyFromRequestContexts to check
+// requestCredentialBindsIdentity(ctx), so the host still sees only identities
+// derived from request credentials.
 func (s *Server) artifactRefResolver() *artifacts.Service {
 	svc := artifacts.NewService(newArtifactHost(s))
 	svc.SetBackendProvider(s.artifactBackend)
@@ -321,23 +325,31 @@ func (s *Server) reapArtifactVersions(ctx context.Context) {
 	} else if n > 0 {
 		slog.InfoContext(ctx, "artifacts: reaped idle review sessions", "count", n)
 	}
-	if n, err := artifacts.ReapReviewDrafts(ctx, st, now, artifactReapBatch, s.artifactLog()); err != nil {
+	host := newArtifactHost(s)
+	if n, err := artifacts.ReapReviewDrafts(ctx, st, host, now, artifactReapBatch, s.artifactLog()); err != nil {
 		slog.WarnContext(ctx, "artifacts: reaping review drafts failed", "error", err)
 	} else if n > 0 {
 		slog.InfoContext(ctx, "artifacts: reaped expired review drafts", "count", n)
 	}
-	if res, err := artifacts.ReapLostAccessReviewDrafts(ctx, st, newArtifactHost(s), now, artifactReapBatch, s.artifactLog()); err != nil {
+	if res, err := artifacts.ReapLostAccessReviewDrafts(ctx, st, host, host, now, artifactReapBatch, s.artifactLog()); err != nil {
 		slog.WarnContext(ctx, "artifacts: reaping review drafts without access failed", "error", err,
 			"checked", res.Checked, "deleted", res.Deleted, "errors", res.Errors)
 	} else if res.Deleted > 0 {
 		slog.InfoContext(ctx, "artifacts: reaped review drafts without access",
 			"checked", res.Checked, "deleted", res.Deleted)
 	}
+	if res, err := artifacts.ReapReviewRequests(ctx, st, newArtifactHost(s), now, artifactReapBatch, s.artifactLog()); err != nil {
+		slog.WarnContext(ctx, "artifacts: reaping review requests failed", "error", err,
+			"checked", res.Checked, "expired", res.Expired, "purged", res.Purged, "errors", res.Errors)
+	} else if res.Expired > 0 || res.Purged > 0 {
+		slog.InfoContext(ctx, "artifacts: reaped review requests",
+			"checked", res.Checked, "expired", res.Expired, "purged", res.Purged)
+	}
 	s.backfillArtifactSponsors(ctx, st)
 	s.reconcileArtifactOwners(ctx, st, now)
 	s.retireArtifactAttachments(ctx, st, now)
 	s.sweepDeliveryRedemptions(ctx)
-	n, err = artifacts.SweepExpired(ctx, st, now, artifactReapBatch, s.artifactLog())
+	n, err = artifacts.SweepExpired(ctx, st, host, now, artifactReapBatch, s.artifactLog())
 	if err != nil {
 		slog.WarnContext(ctx, "artifacts: deleting expired artifacts failed", "error", err)
 		return
@@ -377,9 +389,11 @@ func (s *Server) reconcileArtifactOwners(ctx context.Context, st artifacts.Store
 	case err != nil:
 		slog.WarnContext(ctx, "artifacts: owner liveness pass failed", "error", err, "owners_checked", res.Owners)
 	}
-	if res.Orphaned > 0 || res.Unorphaned > 0 {
+	if res.Orphaned > 0 || res.Unorphaned > 0 || res.Transferred > 0 || res.SuccessionErrors > 0 {
 		slog.InfoContext(ctx, "artifacts: owner liveness marks changed",
-			"orphaned", res.Orphaned, "unorphaned", res.Unorphaned, "owners_checked", res.Owners)
+			"orphaned", res.Orphaned, "unorphaned", res.Unorphaned,
+			"transferred", res.Transferred, "succession_errors", res.SuccessionErrors,
+			"owners_checked", res.Owners)
 	}
 }
 
@@ -400,6 +414,26 @@ func (s *Server) retireArtifactAttachments(ctx context.Context, st artifacts.Sto
 	if res.Unsent > 0 || res.Orphaned > 0 {
 		slog.InfoContext(ctx, "artifacts: retired attachments", "unsent", res.Unsent, "orphaned", res.Orphaned)
 	}
+}
+
+// succeedAgentArtifacts transfers live artifacts owned by child in
+// child.ProjectID to its nearest live eligible ancestor agent
+// (ptone/scion#9846). Built here so newArtifactHost(s) remains confined to
+// artifacts_store.go (TestArtifactServiceReachableOnlyThroughHTTPAuth).
+// Errors are logged and swallowed; the caller's agent deletion is never
+// rolled back.
+func (s *Server) succeedAgentArtifacts(ctx context.Context, child *store.Agent, trigger string) {
+	if s == nil || child == nil || child.ID == "" || child.ProjectID == "" {
+		return
+	}
+	if !s.artifactsEnabled() || !s.experimentEnabled(experiments.Artifacts) {
+		return
+	}
+	st := s.ArtifactStore()
+	if st == nil {
+		return
+	}
+	newArtifactHost(s).succeedAgentArtifacts(ctx, st, child, trigger)
 }
 
 // SecretKeyArtifactViewKey is the secret key name of the key that signs

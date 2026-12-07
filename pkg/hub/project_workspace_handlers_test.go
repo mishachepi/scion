@@ -60,9 +60,9 @@ func TestProjectWorkspaceList_EmptyWorkspace(t *testing.T) {
 	var resp ProjectWorkspaceListResponse
 	require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
 
-	// Only .scion/settings.yaml from project init should be present
+	// Only .scion (marker file or .scion/ entries) from project init should be present
 	for _, f := range resp.Files {
-		assert.True(t, strings.HasPrefix(f.Path, ".scion/"), "unexpected non-.scion file: %s", f.Path)
+		assert.True(t, f.Path == ".scion" || strings.HasPrefix(f.Path, ".scion/"), "unexpected non-.scion file: %s", f.Path)
 	}
 }
 
@@ -93,6 +93,9 @@ func TestProjectWorkspaceList_IncludesScionDir(t *testing.T) {
 	srv, _ := testServer(t)
 	project, workspacePath := createTestHubManagedProject(t, srv, "WS List Scion")
 
+	// Create a .scion/ directory to verify files inside a .scion/ directory
+	// are included in workspace listings.
+	require.NoError(t, os.MkdirAll(filepath.Join(workspacePath, ".scion"), 0755))
 	require.NoError(t, os.WriteFile(filepath.Join(workspacePath, "visible.txt"), []byte("yes"), 0644))
 	require.NoError(t, os.WriteFile(filepath.Join(workspacePath, ".scion", "extra.txt"), []byte("also visible"), 0644))
 
@@ -1802,19 +1805,17 @@ func TestSharedDirFiles_GitProjectWithEmbeddedBroker(t *testing.T) {
 	}
 	require.NoError(t, s.AddProjectProvider(ctx, provider))
 
-	// Initialize a hub workspace whose .scion marker records the project's own
+	// Initialize a hub workspace whose .scion/project-id records the project's own
 	// identity. This simulates a shared-workspace project that was cloned by
 	// the hub.
 	workspacePath, err := localProjectPath(project.Slug)
 	require.NoError(t, err)
 	scionDir := filepath.Join(workspacePath, config.DotScion)
-	require.NoError(t, os.MkdirAll(workspacePath, 0o755))
-	require.NoError(t, config.WriteWorkspaceMarker(workspacePath, project.ID, project.Slug, project.Slug))
+	require.NoError(t, os.MkdirAll(scionDir, 0o755))
+	require.NoError(t, config.WriteProjectID(scionDir, project.ID))
 
 	t.Cleanup(func() {
-		// Clean up the external project-config directory via marker resolution
-		if resolved, rErr := config.ResolveProjectMarker(scionDir); rErr == nil {
-			// resolved is ~/.scion/project-configs/<slug>__<uuid>/.scion/
+		if resolved, rErr := config.GetGitProjectExternalConfigDir(scionDir); rErr == nil && resolved != "" {
 			_ = os.RemoveAll(filepath.Dir(resolved))
 		}
 		_ = os.RemoveAll(workspacePath)
@@ -1866,16 +1867,16 @@ func TestSharedDirFiles_GitProjectMultipleProviders(t *testing.T) {
 		ProjectID: project.ID, BrokerID: remoteBroker.ID, BrokerName: remoteBroker.Name,
 	}))
 
-	// Initialize a hub workspace whose .scion marker records the project's own
+	// Initialize a hub workspace whose .scion/project-id records the project's own
 	// identity.
 	workspacePath, err := localProjectPath(project.Slug)
 	require.NoError(t, err)
 	scionDir := filepath.Join(workspacePath, config.DotScion)
-	require.NoError(t, os.MkdirAll(workspacePath, 0o755))
-	require.NoError(t, config.WriteWorkspaceMarker(workspacePath, project.ID, project.Slug, project.Slug))
+	require.NoError(t, os.MkdirAll(scionDir, 0o755))
+	require.NoError(t, config.WriteProjectID(scionDir, project.ID))
 
 	t.Cleanup(func() {
-		if resolved, rErr := config.ResolveProjectMarker(scionDir); rErr == nil {
+		if resolved, rErr := config.GetGitProjectExternalConfigDir(scionDir); rErr == nil && resolved != "" {
 			_ = os.RemoveAll(filepath.Dir(resolved))
 		}
 		_ = os.RemoveAll(workspacePath)

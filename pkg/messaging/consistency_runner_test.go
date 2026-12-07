@@ -17,7 +17,10 @@ package messaging
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -64,7 +67,6 @@ func TestCheckConversationConsistency_StalledLookupFailsOpenAtDeadline(t *testin
 	for _, tc := range []struct {
 		name, thread, sender, recipient string
 	}{
-		{name: "thread", thread: "t1"},
 		{name: "pair", sender: "user-1", recipient: "agent-1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -119,18 +121,18 @@ func TestConsistencyRunner_GoDoesNotWaitForTheCheck(t *testing.T) {
 	swapDivergenceMetrics(t)
 	r := NewConsistencyRunner(2, time.Minute)
 	st := &heldQueryStore{
-		entered: make(chan struct{}, 1),
+		entered: make(chan struct{}, 2),
 		release: make(chan struct{}),
-		// A prior message in another conversation: only the released lookup
+		// A prior DM message in another conversation: only the released lookup
 		// can produce the mismatch verdict.
-		items: []store.Message{{ID: "prior", ThreadID: "t1", ConversationID: "conv-other"}},
+		items: []store.Message{{ID: "prior", SenderID: "user-1", RecipientID: "agent-1", ConversationID: "conv-other"}},
 	}
 	finished := make(chan bool, 1)
 	var deadline time.Time
 	var hasDeadline bool
 
 	scheduled := r.Go(ConsistencyInput{
-		Store: st, Log: quietLogger(), MessageID: "m1", ConversationID: "conv-1", ThreadID: "t1",
+		Store: st, Log: quietLogger(), MessageID: "m1", ConversationID: "conv-1", SenderID: "user-1", RecipientID: "agent-1",
 	}, func(ctx context.Context, in ConsistencyInput) {
 		deadline, hasDeadline = ctx.Deadline()
 		finished <- CheckConversationConsistency(ctx, in.Store, in.MessageID, in.ConversationID, in.ThreadID, in.SenderID, in.RecipientID, in.Log)
@@ -249,4 +251,106 @@ func TestConsistencyRunner_DefaultsNilLog(t *testing.T) {
 		func(_ context.Context, in ConsistencyInput) { got = in.Log }))
 	r.Wait()
 	assert.NotNil(t, got)
+}
+
+type consistencyLogCapture struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (c *consistencyLogCapture) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.Write(p)
+}
+
+func (c *consistencyLogCapture) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.String()
+}
+
+func (c *consistencyLogCapture) Records(t *testing.T) []map[string]any {
+	t.Helper()
+	raw := strings.TrimSpace(c.String())
+	if raw == "" {
+		return nil
+	}
+	var out []map[string]any
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var rec map[string]any
+		require.NoError(t, json.Unmarshal([]byte(line), &rec), "invalid JSON log line: %s", line)
+		out = append(out, rec)
+	}
+	return out
+}
+
+type consistencyPanicSecretPayload struct {
+	Token string
+}
+
+func TestConsistencyRunner_RecoverRedaction(t *testing.T) {
+	const secret = "ghp_SUPERSECRET_CONSISTENCY_9876543210"
+	const msgID = "msg-redact-1"
+
+	cases := []struct {
+		name          string
+		val           any
+		wantPanicType string
+	}{
+		{name: "string", val: secret, wantPanicType: "string"},
+		{name: "error", val: errors.New("upstream failed: " + secret), wantPanicType: "*errors.errorString"},
+		{name: "struct", val: consistencyPanicSecretPayload{Token: secret}, wantPanicType: "messaging.consistencyPanicSecretPayload"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			swapDivergenceMetrics(t)
+			logs := &consistencyLogCapture{}
+			logger := slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+			r := NewConsistencyRunner(1, time.Minute)
+			in := ConsistencyInput{
+				Log:            logger,
+				MessageID:      msgID,
+				ConversationID: "c",
+				SenderID:       "a",
+				RecipientID:    "b",
+			}
+
+			require.True(t, r.Go(in, func(context.Context, ConsistencyInput) {
+				panic(tc.val)
+			}))
+			r.Wait()
+
+			// Slot and key must be released after panic.
+			ran := false
+			require.True(t, r.Go(in, func(context.Context, ConsistencyInput) { ran = true }))
+			r.Wait()
+			assert.True(t, ran)
+
+			allLogs := logs.String()
+			assert.NotContains(t, allLogs, secret, "captured logs must never contain panic value")
+			assert.NotContains(t, allLogs, "goroutine ", "captured logs must not contain stack traces")
+			assert.NotContains(t, allLogs, "runtime/debug.Stack", "captured logs must not contain stack traces")
+
+			var panicRec map[string]any
+			for _, rec := range logs.Records(t) {
+				if m, _ := rec["msg"].(string); m == "conversation consistency check panicked; skipped" {
+					panicRec = rec
+					break
+				}
+			}
+			require.NotNil(t, panicRec, "expected panic log record; got:\n%s", allLogs)
+			assert.Equal(t, "ERROR", panicRec["level"])
+			_, hasRawPanic := panicRec["panic"]
+			assert.False(t, hasRawPanic, "log record must not contain raw panic key")
+			assert.Equal(t, tc.wantPanicType, panicRec["panic_type"])
+			assert.Equal(t, msgID, panicRec["message_id"])
+		})
+	}
 }

@@ -1436,7 +1436,7 @@ describe('mode switcher: Console label and distinct icon', () => {
     expect(directText).toBe('Console');
   });
 
-  it('keeps the left-nav Dashboard item named Dashboard with the house icon', async () => {
+  it('keeps the left-nav Home item named Home with the house icon', async () => {
     await import('./nav.js');
     const nav = document.createElement('scion-nav');
     nav.user = TEST_USER;
@@ -1445,7 +1445,7 @@ describe('mode switcher: Console label and distinct icon', () => {
     await nav.updateComplete;
 
     const homeLink = nav.shadowRoot?.querySelector('a.nav-link[href="/"]');
-    expect(homeLink?.querySelector('.nav-link-text')?.textContent?.trim()).toBe('Dashboard');
+    expect(homeLink?.querySelector('.nav-link-text')?.textContent?.trim()).toBe('Home');
     expect(homeLink?.querySelector('sl-icon')?.getAttribute('name')).toBe('house');
   });
 });
@@ -2141,5 +2141,35 @@ describe('mode switcher: wide Terminals chevron dropdown (ptone/scion#8284)', ()
     } finally {
       updateSpy.mockRestore();
     }
+  });
+});
+
+describe('lazy notification tray loading (ptone/scion#10290)', () => {
+  afterEach(() => {
+    document.body.innerHTML = '';
+  });
+
+  it('upgrades <scion-notification-tray>, hides its internal trigger, and opens its panel on bell click', async () => {
+    const el = await mountHeader({
+      user: { id: 'u1', email: 'u1@example.com', name: 'User One' },
+    });
+
+    await vi.waitFor(() => {
+      const trayEl = el.shadowRoot?.querySelector('scion-notification-tray');
+      const innerBtn = trayEl?.shadowRoot?.querySelector<HTMLElement>('.bell-btn');
+      expect(innerBtn).not.toBeNull();
+      expect(innerBtn?.style.display).toBe('none');
+    });
+
+    const bellBtn = el.shadowRoot?.querySelector<HTMLElement>(
+      '.wide-right sl-icon-button[name="bell"]'
+    );
+    expect(bellBtn).not.toBeNull();
+    bellBtn!.click();
+
+    await vi.waitFor(() => {
+      const trayEl = el.shadowRoot?.querySelector('scion-notification-tray');
+      expect(trayEl?.shadowRoot?.querySelector('[role="dialog"]')).not.toBeNull();
+    });
   });
 });

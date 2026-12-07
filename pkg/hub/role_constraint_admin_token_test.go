@@ -28,6 +28,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/authzop"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/permissions"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
@@ -772,6 +773,7 @@ func rcaDeleteConstraint(t *testing.T, srv *Server, key string, c *store.AccessC
 // nothing changes.
 func TestConstraintAdminToken_RequiresConstraintAdminSelector(t *testing.T) {
 	srv, s := testServer(t)
+	setExperimentOverrides(t, srv, map[string]bool{experiments.AccessConstraints: true})
 	ctx := context.Background()
 	sa := mtSuperAdmin(t, s, "sa")
 	subject := rcaUser(t, s, "ca-subject")
@@ -790,7 +792,7 @@ func TestConstraintAdminToken_RequiresConstraintAdminSelector(t *testing.T) {
 	code, adminOnlyToken := rcaPreview(t, srv, adminOnly, createPreview)
 	require.Equal(t, http.StatusOK, code, "preview with access_constraint:admin")
 	jobID := tid("rca-ca-job")
-	srv.previewService.asyncJobs.Store(jobID, &PreviewJob{JobID: jobID, Status: JobStatusSucceeded, Operation: "create", Result: &PreviewResult{}})
+	srv.previewService.StoreAsyncJob(jobID, &PreviewJob{JobID: jobID, Status: JobStatusSucceeded, Operation: "create", Result: &PreviewResult{}})
 	for _, path := range []string{"/api/v1/admin/access-constraint-previews/" + jobID, "/api/v1/admin/access-constraint-previews/" + jobID + "/result"} {
 		rec := doRequestWithUAT(t, srv, readOnly, http.MethodGet, path, nil)
 		assert.Equal(t, http.StatusForbidden, rec.Code, "GET %s without access_constraint:admin: %s", path, rec.Body.String())
@@ -842,6 +844,7 @@ func TestConstraintAdminToken_RequiresConstraintAdminSelector(t *testing.T) {
 // update that widens or removes the time window is admitted.
 func TestConstraintRelaxToken_SessionOnly(t *testing.T) {
 	srv, s := testServer(t)
+	setExperimentOverrides(t, srv, map[string]bool{experiments.AccessConstraints: true})
 	ctx := context.Background()
 	sa := mtSuperAdmin(t, s, "sa")
 	subject := rcaUser(t, s, "cr-subject")
@@ -871,7 +874,7 @@ func TestConstraintRelaxToken_SessionOnly(t *testing.T) {
 
 	// Time window: the constraint is inactive outside its window, so an
 	// update whose window does not cover the stored one is session only.
-	base := srv.governanceService.nowFunc().UTC().Truncate(time.Second)
+	base := srv.governanceService.Now().UTC().Truncate(time.Second)
 	at := func(d time.Duration) *time.Time {
 		v := base.Add(d)
 		return &v
@@ -935,6 +938,7 @@ func TestConstraintRelaxToken_SessionOnly(t *testing.T) {
 // the authority.
 func TestConstraintWindowToken_NeedsRelaxationAuthority(t *testing.T) {
 	srv, s := testServer(t)
+	setExperimentOverrides(t, srv, map[string]bool{experiments.AccessConstraints: true})
 	ctx := context.Background()
 	sa := mtSuperAdmin(t, s, "sa")
 	subject := rcaUser(t, s, "cw-subject")
@@ -942,7 +946,7 @@ func TestConstraintWindowToken_NeedsRelaxationAuthority(t *testing.T) {
 	without := mtMint(t, srv, sa.ID, hubBoundary(), "access_constraint:admin", "access_constraint:read")
 	with := mtMint(t, srv, sa.ID, hubBoundary(), "access_constraint:admin", "access_constraint:read", "agent:read")
 
-	base := srv.governanceService.nowFunc().UTC().Truncate(time.Second)
+	base := srv.governanceService.Now().UTC().Truncate(time.Second)
 	at := func(d time.Duration) *time.Time {
 		v := base.Add(d)
 		return &v
@@ -1013,6 +1017,7 @@ func rcaRequireWindow(t *testing.T, c *store.AccessConstraint, notBefore, expire
 // holder's full authority.
 func TestConstraintCommit_AppliesTokenSelectors(t *testing.T) {
 	srv, s := testServer(t)
+	setExperimentOverrides(t, srv, map[string]bool{experiments.AccessConstraints: true})
 	ctx := context.Background()
 	sa := mtSuperAdmin(t, s, "sa")
 	subject := rcaUser(t, s, "cc-subject")
@@ -1040,7 +1045,7 @@ func TestConstraintCommit_AppliesTokenSelectors(t *testing.T) {
 
 	existing := rcaCreateConstraint(t, srv, s, rcaSessionKey(t, srv, sa), "rca-cc-relax", subject.ID, "agent.read")
 	relax := func(credential Identity) error {
-		return srv.governanceService.checkRelaxationAuthority(ctx, CommitRequest{
+		return srv.governanceService.CheckRelaxationAuthority(ctx, CommitRequest{
 			Operation: "delete", ConstraintID: existing.ID, Actor: actor, Credential: credential,
 		}, existing, store.RoleScopeSystem, "")
 	}

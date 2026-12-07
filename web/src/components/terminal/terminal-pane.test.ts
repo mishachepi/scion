@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import type { ScionTerminalPane } from './terminal-pane.js';
 import { TerminalSessionRegistry } from '../../client/terminal-sessions.js';
 import { requestUrl } from '../../client/__fixtures__/request-url.js';
@@ -16,8 +16,38 @@ const zeroJitter = { random: () => 0 };
 const showToast = vi.fn();
 vi.mock('../../utils/toast.js', () => ({ showToast }));
 
+type MockBufferCell = {
+  getChars: () => string;
+  getFgColorMode: () => number;
+  getFgColor: () => number;
+  getBgColorMode: () => number;
+  getBgColor: () => number;
+  isBgDefault: () => boolean;
+  isInverse: () => number;
+};
+type MockTerminal = Record<'dispose' | 'reset' | 'focus' | 'blur', ReturnType<typeof vi.fn>> & {
+  cols: number;
+  rows: number;
+  element: HTMLElement | undefined;
+  input: Mock<(data: string) => void>;
+  modes: { applicationCursorKeysMode: boolean; mouseTrackingMode: string };
+  textarea: HTMLTextAreaElement | undefined;
+  buffer: {
+    active: {
+      type: 'normal' | 'alternate';
+      viewportY: number;
+      getLine: (y: number) => { getCell: (x: number) => MockBufferCell | undefined } | undefined;
+      getNullCell: () => MockBufferCell;
+    };
+  };
+  emitWriteParsed: () => void;
+  setRow0: (
+    text: string,
+    options?: { bufferType?: 'normal' | 'alternate'; styledAt?: number; bgColor?: number }
+  ) => void;
+};
 const terminal = vi.hoisted(() => ({
-  instances: [] as Array<Record<'dispose' | 'reset' | 'focus' | 'blur', ReturnType<typeof vi.fn>>>,
+  instances: [] as MockTerminal[],
   /** When set, fit() resizes the latest terminal to this measured size. */
   fitSize: null as { cols: number; rows: number } | null,
 }));
@@ -33,9 +63,85 @@ vi.mock('@xterm/xterm', () => ({
     refresh = vi.fn();
     parser = { registerOscHandler: vi.fn() };
     loadAddon = vi.fn();
-    open = vi.fn();
-    onData = vi.fn();
+    element: HTMLElement | undefined;
+    modes = { applicationCursorKeysMode: false, mouseTrackingMode: 'none' };
+    textarea: HTMLTextAreaElement | undefined = undefined;
+    open = vi.fn((parent: HTMLElement): void => {
+      this.element = document.createElement('div');
+      parent.append(this.element);
+    });
+    dataHandlers: Array<(data: string) => void> = [];
+    onData = vi.fn((handler: (data: string) => void) => {
+      this.dataHandlers.push(handler);
+    });
+    // Like xterm's input(): fires onData as typed input would.
+    input = vi.fn((data: string) => {
+      for (const handler of this.dataHandlers) handler(data);
+    });
     onBinary = vi.fn();
+    writeParsedHandlers: Array<() => void> = [];
+    onWriteParsed = vi.fn((handler: () => void) => {
+      this.writeParsedHandlers.push(handler);
+      return { dispose: vi.fn() };
+    });
+    emitWriteParsed = (): void => {
+      for (const handler of this.writeParsedHandlers) handler();
+    };
+    private row0Cells: MockBufferCell[] = [];
+    private bufferType: 'normal' | 'alternate' = 'alternate';
+    buffer = {
+      active: {
+        get type(): 'normal' | 'alternate' {
+          return this._owner.bufferType;
+        },
+        viewportY: 0,
+        _owner: this,
+        getLine: (y: number) =>
+          y === 0
+            ? {
+                getCell: (x: number) =>
+                  x >= 0 && x < this.cols
+                    ? (this.row0Cells[x] ?? this.makePlainCell(' '))
+                    : undefined,
+              }
+            : undefined,
+        getNullCell: () => this.makePlainCell(''),
+      },
+    };
+    private makePlainCell(ch: string): MockBufferCell {
+      return {
+        getChars: () => ch,
+        getFgColorMode: () => 0,
+        getFgColor: () => 0,
+        getBgColorMode: () => 0,
+        getBgColor: () => 0,
+        isBgDefault: () => true,
+        isInverse: () => 0,
+      };
+    }
+    setRow0 = (
+      text: string,
+      options?: { bufferType?: 'normal' | 'alternate'; styledAt?: number; bgColor?: number }
+    ): void => {
+      this.bufferType = options?.bufferType ?? 'alternate';
+      const styledAt = options?.styledAt;
+      const bgColor = options?.bgColor ?? 3;
+      this.row0Cells = Array.from({ length: this.cols }, (_, i) => {
+        const ch = i < text.length ? text[i] : ' ';
+        const styled = styledAt !== undefined && i >= styledAt;
+        return styled
+          ? {
+              getChars: () => ch,
+              getFgColorMode: () => 1,
+              getFgColor: () => 0,
+              getBgColorMode: () => 1,
+              getBgColor: () => bgColor,
+              isBgDefault: () => false,
+              isInverse: () => 0,
+            }
+          : this.makePlainCell(ch);
+      });
+    };
     attachCustomKeyEventHandler = vi.fn();
     constructor() {
       terminal.instances.push(this);
@@ -961,7 +1067,7 @@ describe('theme', () => {
     pane.terminal = realTerminal;
     delete (page as unknown as { session?: unknown }).session;
 
-    // The 8 chrome buttons across the three branches (the inactive window
+    // The 9 chrome buttons across the three branches (the inactive window
     // toggle has no class, so it is labelled by its parent).
     expect([...seen].sort()).toEqual([
       'active',
@@ -969,6 +1075,7 @@ describe('theme', () => {
       'error-state > button',
       'metadata-retry',
       'pane-action-btn',
+      'pane-action-btn toolbar-overflow-btn',
       'port-dropdown-trigger',
       'reconnect-btn',
       'toggle-group > button',
@@ -1850,6 +1957,79 @@ describe('compact pane header (ptone/scion#4324)', () => {
     expect(bar.querySelectorAll('a.back-link.compact')).toHaveLength(2);
     expect(bar.querySelector('.pane-action-btn')).not.toBeNull();
   });
+
+  it('defines narrow-container toolbar rules and renders overflow menu items (ptone/scion#9406)', async () => {
+    await withProject(true);
+    const styles = (
+      customElements.get('scion-terminal-pane') as unknown as {
+        styles: { cssText: string };
+      }
+    ).styles.cssText.replace(/\s+/g, ' ');
+    expect(styles).toContain('container-type: inline-size;');
+    expect(styles).toContain('container-name: terminal-toolbar;');
+    expect(styles).toContain('@container terminal-toolbar (max-width: 520px)');
+    expect(styles).toContain('@container terminal-toolbar (max-width: 360px)');
+
+    // Populate secondary actions so all overflow entries render.
+    const internal = page as unknown as {
+      userId: string;
+      exposedPorts: Array<{ port: number; label?: string }>;
+      agent: Record<string, unknown>;
+      agentPhase: string;
+      connected: boolean;
+      idle: boolean;
+    };
+    internal.userId = 'user-1';
+    internal.exposedPorts = [{ port: 3000, label: 'Preview' }];
+    internal.agent = {
+      id: agentId,
+      name: 'test',
+      phase: 'running',
+      harnessAuth: 'none',
+      resolvedHarness: 'claude',
+    };
+    internal.agentPhase = 'running';
+    page.requestUpdate();
+    await page.updateComplete;
+
+    const bar = toolbar();
+    const overflow = bar.querySelector('sl-dropdown.toolbar-overflow')!;
+    expect(overflow).not.toBeNull();
+    expect(overflow.hasAttribute('hoist')).toBe(true);
+    const trigger = overflow.querySelector<HTMLButtonElement>('button.toolbar-overflow-btn')!;
+    expect(trigger.getAttribute('aria-label')).toBe('More actions');
+
+    const label = overflow.querySelector('sl-menu-label.toolbar-overflow-agent-label')!;
+    expect(label.textContent?.trim()).toContain('test');
+
+    const values = [...overflow.querySelectorAll('sl-menu-item')].map((el) =>
+      el.getAttribute('value')
+    );
+    expect(values).toContain('graph');
+    expect(values).toContain('port:3000');
+    expect(values).toContain('capture-auth');
+
+    // Status indicator keeps accessible label when text is hidden in narrow containers.
+    const indicator = bar.querySelector<HTMLElement>('.status-indicator')!;
+    expect(indicator.getAttribute('aria-label')).toBe('Connected');
+    expect(indicator.querySelector('.status-label')?.textContent).toBe('Connected');
+
+    // Opening a port from the overflow menu uses window.open with the proxy URL.
+    const openSpy = vi.spyOn(window, 'open').mockReturnValue(null);
+    try {
+      const menu = overflow.querySelector('sl-menu')!;
+      menu.dispatchEvent(
+        new CustomEvent('sl-select', { detail: { item: { value: 'port:3000' } } })
+      );
+      expect(openSpy).toHaveBeenCalledWith(
+        `/api/v1/agents/${agentId}/ports/3000/proxy/`,
+        '_blank',
+        'noopener'
+      );
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
 });
 
 describe('clipboard guard (ptone/scion#7555)', () => {
@@ -2566,5 +2746,999 @@ describe('suspended agent resume in terminal pane (#8954)', () => {
     expect(
       page.shadowRoot?.querySelector('.disconnected-overlay [data-testid="terminal-resume-btn"]')
     ).toBeNull();
+  });
+});
+
+describe('touch-to-wheel scrolling', () => {
+  function touch(type: string, y: number, fingers = 1, x = 0): Event {
+    const ev = new Event(type, { cancelable: true, bubbles: true });
+    const list = Array.from({ length: fingers }, () => ({ clientX: x, clientY: y }));
+    Object.defineProperty(ev, 'touches', { value: list });
+    return ev;
+  }
+
+  /** The wheel events dispatched on the xterm element, which xterm.js reports. */
+  function wheels(el: HTMLElement): WheelEvent[] {
+    const seen: WheelEvent[] = [];
+    el.addEventListener('wheel', (ev) => seen.push(ev));
+    return seen;
+  }
+
+  it('turns a one-finger drag into wheel events only while mouse reporting is on', async () => {
+    await mountConnected();
+    const xt = terminal.instances[0];
+    const el = xt.element!;
+    Object.defineProperty(el, 'clientHeight', { value: 480 });
+    const seen = wheels(el);
+
+    // Mouse reporting off: xterm.js scrolls its own viewport.
+    const untouched = touch('touchmove', 200);
+    el.dispatchEvent(touch('touchstart', 300));
+    el.dispatchEvent(untouched);
+    expect(seen).toHaveLength(0);
+    expect(untouched.defaultPrevented).toBe(false);
+    expect(el.style.touchAction).toBe('');
+
+    xt.modes.mouseTrackingMode = 'any';
+    el.dispatchEvent(touch('touchstart', 300));
+    // The browser must not pan vertically, but may still pan sideways and
+    // pinch-zoom.
+    expect(el.style.touchAction).toBe('pan-x pinch-zoom');
+    const move = touch('touchmove', 250);
+    el.dispatchEvent(move);
+    expect(move.defaultPrevented).toBe(true);
+    // The finger moved up 50px over 20px rows: two notches down.
+    expect(seen.map((w) => [w.deltaY, w.deltaMode])).toEqual([
+      [1, WheelEvent.DOM_DELTA_LINE],
+      [1, WheelEvent.DOM_DELTA_LINE],
+    ]);
+    // The 10px left over carries into the next move; down is wheel-up.
+    el.dispatchEvent(touch('touchmove', 280));
+    expect(seen.slice(2).map((w) => w.deltaY)).toEqual([-1]);
+
+    // A second finger is a pinch-zoom, which belongs to the browser.
+    seen.length = 0;
+    const pinch = touch('touchmove', 100, 2);
+    el.dispatchEvent(pinch);
+    el.dispatchEvent(touch('touchmove', 50));
+    expect(seen).toHaveLength(0);
+    expect(pinch.defaultPrevented).toBe(false);
+
+    // The application turns mouse reporting off during a drag.
+    el.dispatchEvent(touch('touchstart', 300));
+    xt.modes.mouseTrackingMode = 'none';
+    el.dispatchEvent(touch('touchmove', 200));
+    expect(seen).toHaveLength(0);
+    el.dispatchEvent(touch('touchend', 200, 0));
+    expect(el.style.touchAction).toBe('');
+  });
+
+  it('leaves a horizontal drag to the browser, and takes a drag that starts vertical', async () => {
+    await mountConnected();
+    const xt = terminal.instances[0];
+    const el = xt.element!;
+    Object.defineProperty(el, 'clientHeight', { value: 480 });
+    const seen = wheels(el);
+    xt.modes.mouseTrackingMode = 'any';
+
+    // Sideways first: the whole gesture is the browser's, also once it
+    // turns vertical.
+    el.dispatchEvent(touch('touchstart', 300, 1, 100));
+    const sideways = touch('touchmove', 305, 1, 160);
+    const thenDown = touch('touchmove', 400, 1, 160);
+    el.dispatchEvent(sideways);
+    el.dispatchEvent(thenDown);
+    expect(seen).toHaveLength(0);
+    expect(sideways.defaultPrevented).toBe(false);
+    expect(thenDown.defaultPrevented).toBe(false);
+    el.dispatchEvent(touch('touchend', 400, 0));
+
+    // A move inside the slop decides nothing and is not consumed.
+    el.dispatchEvent(touch('touchstart', 300, 1, 100));
+    const tiny = touch('touchmove', 302, 1, 101);
+    el.dispatchEvent(tiny);
+    expect(tiny.defaultPrevented).toBe(false);
+    expect(seen).toHaveLength(0);
+    // Vertical first: it stays a scroll when the finger drifts sideways.
+    const down = touch('touchmove', 345, 1, 104);
+    const drift = touch('touchmove', 350, 1, 200);
+    el.dispatchEvent(down);
+    el.dispatchEvent(drift);
+    expect(down.defaultPrevented).toBe(true);
+    expect(drift.defaultPrevented).toBe(true);
+    // 50px down over 20px rows: two notches up.
+    expect(seen.map((w) => w.deltaY)).toEqual([-1, -1]);
+  });
+
+  it('removes its listeners when the terminal is disposed', async () => {
+    await mountConnected();
+    const xt = terminal.instances[0];
+    const el = xt.element!;
+    xt.modes.mouseTrackingMode = 'any';
+    page.dispose();
+    // Restore the terminal reference after dispose so this assertion tests
+    // that the listeners were genuinely removed via AbortController.abort(),
+    // rather than only observing the null-terminal guard in mouseActive().
+    (page as unknown as { terminal: MockTerminal }).terminal = xt;
+    const move = touch('touchmove', 100);
+    el.dispatchEvent(touch('touchstart', 300));
+    el.dispatchEvent(move);
+    expect(move.defaultPrevented).toBe(false);
+    expect(el.style.touchAction).toBe('');
+  });
+});
+
+describe('touch key bar', () => {
+  const keyBar = (): HTMLElement | null => page.shadowRoot!.querySelector<HTMLElement>('.key-bar');
+  const keyGroup = (): HTMLElement | null =>
+    page.shadowRoot!.querySelector<HTMLElement>('.key-bar[role="group"]');
+  const toggle = (): HTMLButtonElement | null =>
+    page.shadowRoot!.querySelector<HTMLButtonElement>('.key-bar-toggle');
+  const key = (label: string): HTMLButtonElement =>
+    page.shadowRoot!.querySelector<HTMLButtonElement>(`.key-bar button[aria-label^="${label}"]`)!;
+  /** Data frames the pane sent over the PTY socket since the last clear. */
+  const sent = (): string[] =>
+    FakeSocket.instances[0].send.mock.calls
+      .map(([frame]) => JSON.parse(frame as string) as { type: string; data?: string })
+      .filter((frame) => frame.type === 'data')
+      .map((frame) => atob(frame.data!));
+  const press = async (label: string): Promise<void> => {
+    key(label).click();
+    await page.updateComplete;
+  };
+  /** A character typed on the on-screen keyboard reaches xterm's onData. */
+  const type = (data: string): void => {
+    terminal.instances[0].input(data);
+  };
+
+  /** Stubs the touch query; returns a function that flips it later. */
+  function stubPointer(touch: boolean): {
+    flip: (touch: boolean) => void;
+    removeEventListener: ReturnType<typeof vi.fn>;
+  } {
+    const listeners: Array<() => void> = [];
+    const removeEventListener = vi.fn((_type: string, listener: () => void) => {
+      const idx = listeners.indexOf(listener);
+      if (idx >= 0) listeners.splice(idx, 1);
+    });
+    const query = {
+      media: '(hover: none) and (pointer: coarse)',
+      matches: touch,
+      addEventListener: (_type: string, listener: () => void): void => {
+        listeners.push(listener);
+      },
+      removeEventListener,
+    };
+    vi.stubGlobal(
+      'matchMedia',
+      vi.fn(() => query)
+    );
+    return {
+      flip: (next) => {
+        query.matches = next;
+        for (const listener of [...listeners]) listener();
+      },
+      removeEventListener,
+    };
+  }
+
+  async function mountTouch(flagEnabled = true): Promise<(touch: boolean) => void> {
+    window.__SCION_FEATURES__ = { 'web.terminal_key_bar': flagEnabled };
+    const { flip } = stubPointer(true);
+    await mountConnected();
+    FakeSocket.instances[0].send.mockClear();
+    return flip;
+  }
+
+  // happy-dom's localStorage is not functional in this setup; the pane keeps
+  // the hidden preference there, so provide a minimal stub per test.
+  beforeEach(() => {
+    const store = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => void store.set(k, String(v)),
+      removeItem: (k: string) => void store.delete(k),
+    });
+  });
+
+  afterEach(() => {
+    delete window.__SCION_FEATURES__;
+  });
+
+  it('is absent, with no toggle, when the primary pointer is not touch', async () => {
+    window.__SCION_FEATURES__ = { 'web.terminal_key_bar': true };
+    stubPointer(false);
+    await mountConnected();
+    expect(keyBar()).toBeNull();
+    expect(toggle()).toBeNull();
+    type('c');
+    expect(sent()).toContain('c');
+  });
+
+  it('is absent when the web.terminal_key_bar experiment is off, and appears when enabled', async () => {
+    await mountTouch(false);
+    expect(keyBar()).toBeNull();
+    expect(toggle()).toBeNull();
+
+    const { setFeatureFlag } = await import('../../utils/feature-flags.js');
+    setFeatureFlag('web.terminal_key_bar', true);
+    await page.updateComplete;
+    expect(keyGroup()).not.toBeNull();
+    expect(toggle()).not.toBeNull();
+  });
+
+  it('shows on a touch device with the toggle inside the key bar (not the toolbar) and remembers collapse', async () => {
+    await mountTouch();
+    expect(page.shadowRoot!.querySelector('.toolbar .key-bar-toggle')).toBeNull();
+    expect(keyGroup()).not.toBeNull();
+    expect(keyGroup()!.getAttribute('aria-label')).toBe('Terminal keys');
+    expect(toggle()!.getAttribute('aria-label')).toBe('Hide terminal keys');
+    expect(toggle()!.getAttribute('aria-expanded')).toBe('true');
+
+    toggle()!.click();
+    await page.updateComplete;
+    expect(keyGroup()).toBeNull();
+    expect(keyBar()!.classList.contains('collapsed')).toBe(true);
+    expect(keyBar()!.querySelectorAll('button')).toHaveLength(1);
+    expect(toggle()!.getAttribute('aria-label')).toBe('Show terminal keys');
+    expect(toggle()!.getAttribute('aria-expanded')).toBe('false');
+    expect(localStorage.getItem('scion-terminal-key-bar-hidden')).toBe('true');
+
+    // A pane opened later starts hidden too.
+    const other = document.createElement('scion-terminal-pane');
+    document.body.append(other);
+    expect((other as unknown as { keyBarHidden: boolean }).keyBarHidden).toBe(true);
+    other.remove();
+
+    toggle()!.click();
+    await page.updateComplete;
+    expect(keyGroup()).not.toBeNull();
+    expect(toggle()!.getAttribute('aria-label')).toBe('Hide terminal keys');
+    expect(localStorage.getItem('scion-terminal-key-bar-hidden')).toBeNull();
+  });
+
+  it("labels every key, and a text key's name starts with its visible text", async () => {
+    await mountTouch();
+    const buttons = [...keyBar()!.querySelectorAll('button')];
+    expect(buttons.length).toBeGreaterThanOrEqual(9);
+    for (const button of buttons) {
+      const name = button.getAttribute('aria-label') ?? '';
+      const text = button.textContent!.trim();
+      expect(name).toBeTruthy();
+      // Arrow glyphs and the Shift glyph are symbols, named in words.
+      if (!/^[←↑↓→⇧]/.test(text)) expect(name.startsWith(text)).toBe(true);
+    }
+  });
+
+  it("moves focus into this pane's terminal when another pane or an input has focus", async () => {
+    await mountTouch();
+    const xt = terminal.instances[0];
+    // Another pane's terminal (split layout) or any input outside this pane.
+    const other = document.createElement('input');
+    document.body.append(other);
+    try {
+      other.focus();
+      xt.focus.mockClear();
+      await press('Ctrl');
+      expect(xt.focus).toHaveBeenCalledTimes(1);
+    } finally {
+      other.remove();
+    }
+
+    // A focused button outside the pane takes no typed text, so no keyboard
+    // is open and the bar key must not open one.
+    const button = document.createElement('button');
+    document.body.append(button);
+    try {
+      button.focus();
+      expect(document.activeElement).toBe(button);
+      xt.focus.mockClear();
+      await press('PgUp');
+      expect(xt.focus).not.toHaveBeenCalled();
+    } finally {
+      button.remove();
+    }
+
+    // A focused non-text input (checkbox, radio, range...) takes no typed text,
+    // so no keyboard is open and the bar key must not open one.
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    document.body.append(checkbox);
+    try {
+      checkbox.focus();
+      expect(document.activeElement).toBe(checkbox);
+      xt.focus.mockClear();
+      await press('PgUp');
+      expect(xt.focus).not.toHaveBeenCalled();
+    } finally {
+      checkbox.remove();
+    }
+
+    // Already focused in this pane: no focus call.
+    const textarea = document.createElement('textarea');
+    page.shadowRoot!.querySelector('.terminal-container')!.append(textarea);
+    xt.textarea = textarea;
+    textarea.focus();
+    expect(page.shadowRoot!.activeElement).toBe(textarea);
+    xt.focus.mockClear();
+    await press('Esc');
+    expect(xt.focus).not.toHaveBeenCalled();
+  });
+
+  it('leaves the keyboard closed: no focus move when nothing has focus', async () => {
+    await mountTouch();
+    (document.activeElement as HTMLElement | null)?.blur();
+    expect([null, document.body]).toContain(document.activeElement);
+    const xt = terminal.instances[0];
+    xt.focus.mockClear();
+    await press('PgUp');
+    await press('Ctrl');
+    expect(xt.focus).not.toHaveBeenCalled();
+    expect(sent()).toEqual(['\x1b[5~']);
+  });
+
+  it('clears an armed modifier on reconnect, keeps a locked one', async () => {
+    await mountTouch();
+    const reconnect = async (): Promise<void> => {
+      const socket = FakeSocket.instances.at(-1)!;
+      socket.readyState = 3;
+      socket.onclose?.({ code: 1006 });
+      await page.updateComplete;
+      const count = FakeSocket.instances.length;
+      void page.session!.connect();
+      await vi.waitFor(() => expect(FakeSocket.instances).toHaveLength(count + 1));
+      FakeSocket.instances.at(-1)!.open();
+      FakeSocket.instances.at(-1)!.data();
+      await page.updateComplete;
+    };
+    await press('Ctrl');
+    await reconnect();
+    expect(key('Ctrl').getAttribute('aria-pressed')).toBe('false');
+    await press('Ctrl');
+    await press('Ctrl');
+    await reconnect();
+    expect(key('Ctrl').classList.contains('locked')).toBe(true);
+  });
+
+  it('Ctrl with the on-screen Backspace sends BS (0x08)', async () => {
+    await mountTouch();
+    await press('Ctrl');
+    type('\x7f');
+    type('\x7f');
+    expect(sent()).toEqual(['\b', '\x7f']);
+  });
+
+  it('sends Esc, Tab, Shift+Tab and Page keys through xterm input', async () => {
+    await mountTouch();
+    await press('Esc');
+    await press('Tab');
+    await press('Shift Tab');
+    await press('PgUp');
+    await press('PgDn');
+    expect(sent()).toEqual(['\x1b', '\t', '\x1b[Z', '\x1b[5~', '\x1b[6~']);
+    // Through xterm's own input path, so it acts like a typed key.
+    expect(terminal.instances[0].input).toHaveBeenCalledWith('\x1b');
+  });
+
+  it('sends arrows and Home/End in the current cursor mode (DECCKM)', async () => {
+    await mountTouch();
+    for (const label of ['Up arrow', 'Down arrow', 'Right arrow', 'Left arrow', 'Home', 'End'])
+      await press(label);
+    terminal.instances[0].modes.applicationCursorKeysMode = true;
+    for (const label of ['Up arrow', 'Down arrow', 'Right arrow', 'Left arrow', 'Home', 'End'])
+      await press(label);
+    expect(sent()).toEqual([
+      '\x1b[A',
+      '\x1b[B',
+      '\x1b[C',
+      '\x1b[D',
+      '\x1b[H',
+      '\x1b[F',
+      '\x1bOA',
+      '\x1bOB',
+      '\x1bOC',
+      '\x1bOD',
+      '\x1bOH',
+      '\x1bOF',
+    ]);
+  });
+
+  it('sticky Ctrl maps the next typed character to its control code, then clears', async () => {
+    await mountTouch();
+    await press('Ctrl');
+    expect(key('Ctrl').getAttribute('aria-pressed')).toBe('true');
+    expect(key('Ctrl').classList.contains('armed')).toBe(true);
+    type('c');
+    await page.updateComplete;
+    expect(key('Ctrl').getAttribute('aria-pressed')).toBe('false');
+    type('c');
+    await press('Ctrl');
+    type('[');
+    expect(sent()).toEqual(['\x03', 'c', '\x1b']);
+  });
+
+  it('sticky Ctrl applies to bar keys too: modified arrows and a bar character', async () => {
+    await mountTouch();
+    terminal.instances[0].modes.applicationCursorKeysMode = true;
+    await press('Ctrl');
+    await press('Up arrow');
+    await press('Up arrow');
+    await press('Alt');
+    await press('/');
+    expect(sent()).toEqual(['\x1b[1;5A', '\x1bOA', '\x1b/']);
+  });
+
+  it('tapping Ctrl twice locks it until it is tapped again', async () => {
+    await mountTouch();
+    await press('Ctrl');
+    await press('Ctrl');
+    expect(key('Ctrl').classList.contains('locked')).toBe(true);
+    expect(key('Ctrl').getAttribute('aria-label')).toBe('Ctrl (Control), locked');
+    type('a');
+    type('e');
+    await press('Ctrl');
+    type('a');
+    expect(sent()).toEqual(['\x01', '\x05', 'a']);
+    expect(key('Ctrl').getAttribute('aria-pressed')).toBe('false');
+  });
+
+  it('sticky Alt prefixes ESC; a terminal reply (ESC first) leaves it armed', async () => {
+    await mountTouch();
+    await press('Alt');
+    type('\x1b[1;1R');
+    type('b');
+    type('b');
+    expect(sent()).toEqual(['\x1b[1;1R', '\x1bb', 'b']);
+  });
+
+  it('a multi-character input (paste, dictation, IME word) uses up an armed Ctrl', async () => {
+    await mountTouch();
+    await press('Ctrl');
+    type('ls');
+    type(' ');
+    // Locked stays locked across it.
+    await press('Ctrl');
+    await press('Ctrl');
+    type('ls');
+    type('c');
+    expect(sent()).toEqual(['ls', ' ', 'ls', '\x03']);
+  });
+
+  it('clears an armed modifier when the touch query stops matching', async () => {
+    const flip = await mountTouch();
+    await press('Ctrl');
+    flip(false);
+    await page.updateComplete;
+    expect(keyBar()).toBeNull();
+    flip(true);
+    await page.updateComplete;
+    expect(key('Ctrl').getAttribute('aria-pressed')).toBe('false');
+    type('c');
+    expect(sent()).toEqual(['c']);
+  });
+
+  it('hiding the bar or the pane clears an armed modifier', async () => {
+    await mountTouch();
+    await press('Ctrl');
+    toggle()!.click();
+    await page.updateComplete;
+    toggle()!.click();
+    await page.updateComplete;
+    // The bar is back and Ctrl is off: hiding it cleared the modifier.
+    expect(key('Ctrl').getAttribute('aria-pressed')).toBe('false');
+    type('c');
+    await press('Ctrl');
+    page.setVisible(false);
+    page.setVisible(true);
+    await page.updateComplete;
+    expect(key('Ctrl').getAttribute('aria-pressed')).toBe('false');
+    type('c');
+    expect(sent()).toEqual(['c', 'c']);
+  });
+
+  it('does not take focus: mousedown is prevented, pointerdown is not (WebKit drops the click)', async () => {
+    await mountTouch();
+    terminal.instances[0].blur.mockClear();
+    for (const target of [key('Esc'), key('Ctrl'), toggle()!]) {
+      for (const type of ['mousedown', 'pointerdown']) {
+        const event = new Event(type, { bubbles: true, cancelable: true, composed: true });
+        target.dispatchEvent(event);
+        expect(event.defaultPrevented).toBe(type === 'mousedown');
+      }
+    }
+    await press('Esc');
+    expect(terminal.instances[0].blur).not.toHaveBeenCalled();
+  });
+
+  it('disables all bar keys while disconnected without moving focus or changing modifier state', async () => {
+    await mountTouch();
+    await press('Ctrl');
+    expect(key('Ctrl').getAttribute('aria-pressed')).toBe('true');
+    expect(key('Alt').getAttribute('aria-pressed')).toBe('false');
+
+    FakeSocket.instances[0].onclose?.({ code: 1006 });
+    await page.updateComplete;
+    // aria-disabled, not disabled: a disabled button may not dispatch the
+    // mousedown that keepFocus prevents, and the tap would close the keyboard.
+    for (const label of ['Esc', 'Ctrl', 'Alt']) {
+      expect(key(label).getAttribute('aria-disabled')).toBe('true');
+      expect(key(label).disabled).toBe(false);
+    }
+
+    const other = document.createElement('input');
+    document.body.append(other);
+    try {
+      other.focus();
+      terminal.instances[0].focus.mockClear();
+      await press('Esc');
+      await press('Ctrl');
+      await press('Alt');
+      expect(sent()).toEqual([]);
+      expect(terminal.instances[0].focus).not.toHaveBeenCalled();
+      expect(key('Ctrl').getAttribute('aria-pressed')).toBe('true');
+      expect(key('Ctrl').classList.contains('locked')).toBe(false);
+      expect(key('Alt').getAttribute('aria-pressed')).toBe('false');
+    } finally {
+      other.remove();
+    }
+
+    // Typed character while disconnected must also leave an armed modifier alone.
+    type('c');
+    await page.updateComplete;
+    expect(key('Ctrl').getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('a pane shown again picks up a toggle made in another pane', async () => {
+    await mountTouch();
+    page.setVisible(false);
+    localStorage.setItem('scion-terminal-key-bar-hidden', 'true');
+    page.setVisible(true);
+    await page.updateComplete;
+    expect(keyGroup()).toBeNull();
+    expect(toggle()!.getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('uses up an armed modifier when the tab goes to the background, keeps a locked one', async () => {
+    await mountTouch();
+    await press('Ctrl');
+    await press('Alt');
+    await press('Alt');
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+    try {
+      document.dispatchEvent(new Event('visibilitychange'));
+    } finally {
+      hidden.mockRestore();
+    }
+    await page.updateComplete;
+    expect(key('Ctrl').getAttribute('aria-pressed')).toBe('false');
+    expect(key('Alt').getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('cleans up key-bar listeners on disconnect/dispose without leaking across re-mount', async () => {
+    window.__SCION_FEATURES__ = { 'web.terminal_key_bar': true };
+    const { removeEventListener } = stubPointer(true);
+    const removeWindowSpy = vi.spyOn(window, 'removeEventListener');
+    try {
+      await mountConnected();
+      page.dispose();
+      page.remove();
+      expect(removeEventListener).toHaveBeenCalledWith('change', expect.any(Function));
+      expect(removeWindowSpy).toHaveBeenCalledWith(
+        'scion-feature-flags-changed',
+        expect.any(Function)
+      );
+    } finally {
+      removeWindowSpy.mockRestore();
+    }
+  });
+});
+
+describe('Terminal help overlay (ptone/scion#383)', () => {
+  function helpButton(): HTMLButtonElement | null {
+    return (
+      page.shadowRoot?.querySelector<HTMLButtonElement>('[data-testid="terminal-help-btn"]') ?? null
+    );
+  }
+
+  function helpDialog(): HTMLElement | null {
+    return page.shadowRoot?.querySelector<HTMLElement>('sl-dialog.terminal-help-dialog') ?? null;
+  }
+
+  it('renders a help button in the toolbar and keeps the dialog closed initially', async () => {
+    await mountConnected();
+    const btn = helpButton();
+    expect(btn).not.toBeNull();
+    expect(btn?.getAttribute('aria-label')).toBe('Terminal help');
+    expect(btn?.getAttribute('aria-haspopup')).toBe('dialog');
+    expect(btn?.querySelector('sl-icon')?.getAttribute('name')).toBe('question-circle');
+    expect(helpDialog()).toBeNull();
+  });
+
+  it('opens the help dialog on button click, dispatches dialog-open event, and renders accurate help content', async () => {
+    await mountConnected();
+    const events: Event[] = [];
+    const onOpen = (e: Event) => events.push(e);
+    document.addEventListener(TERMINAL_PANE_DIALOG_OPEN_EVENT, onOpen);
+    try {
+      helpButton()!.click();
+      await page.updateComplete;
+
+      const dialog = helpDialog();
+      expect(dialog).not.toBeNull();
+      expect(dialog?.hasAttribute('open')).toBe(true);
+      expect(dialog?.getAttribute('label')).toBe('Terminal Help');
+      expect(events).toHaveLength(1);
+
+      const text = dialog?.textContent ?? '';
+      // Switching views & windows
+      expect(text).toContain('Agent');
+      expect(text).toContain('Shell');
+      expect(text).toContain('Ctrl+B A');
+      expect(text).toContain('Ctrl+B S');
+      expect(text).toContain('Ctrl+1');
+      expect(text).toContain('Console, Chat, and Terminals');
+      expect(text).not.toContain('Dashboard');
+      // Text selection & tmux copy-mode
+      expect(text).toContain('Shift');
+      expect(text).toContain('copy-mode');
+      expect(text).toContain('Ctrl+B [');
+      expect(text).toContain('Ctrl+B m');
+      // Keyboard shortcuts
+      expect(text).toContain('Shift+Enter');
+      expect(text).toContain('Ctrl+Shift+C');
+      expect(text).toContain('Ctrl+Shift+V');
+      expect(text).toContain('Ctrl+K');
+    } finally {
+      document.removeEventListener(TERMINAL_PANE_DIALOG_OPEN_EVENT, onOpen);
+    }
+  });
+
+  it('closes the help dialog via the footer Close button and returns focus to the terminal', async () => {
+    await mountConnected();
+    helpButton()!.click();
+    await page.updateComplete;
+    expect(helpDialog()).not.toBeNull();
+
+    const latestTerm = terminal.instances.at(-1)!;
+    latestTerm.focus.mockClear();
+
+    const closeBtn = helpDialog()!.querySelector<HTMLElement>('sl-button[slot="footer"]');
+    expect(closeBtn).not.toBeNull();
+    closeBtn!.dispatchEvent(new Event('click', { bubbles: true, composed: true }));
+    await page.updateComplete;
+
+    expect(helpDialog()).toBeNull();
+    expect(latestTerm.focus).toHaveBeenCalledTimes(1);
+  });
+
+  it('closes on sl-request-close from the dialog itself and ignores bubbled child events', async () => {
+    await mountConnected();
+    helpButton()!.click();
+    await page.updateComplete;
+    const dialog = helpDialog()!;
+    expect(dialog).not.toBeNull();
+
+    // Bubbled event from a nested element must be ignored.
+    const child = dialog.querySelector('h3')!;
+    child.dispatchEvent(new CustomEvent('sl-request-close', { bubbles: true, composed: true }));
+    await page.updateComplete;
+    expect(helpDialog()).not.toBeNull();
+
+    // Event directly on the dialog closes it.
+    dialog.dispatchEvent(new CustomEvent('sl-request-close', { bubbles: true, composed: true }));
+    await page.updateComplete;
+    expect(helpDialog()).toBeNull();
+  });
+
+  it('opens the help dialog from the toolbar overflow menu', async () => {
+    await mountConnected();
+    const menu = page.shadowRoot?.querySelector('sl-dropdown.toolbar-overflow sl-menu');
+    expect(menu?.querySelector('sl-menu-item[value="help"]')).not.toBeNull();
+
+    menu!.dispatchEvent(new CustomEvent('sl-select', { detail: { item: { value: 'help' } } }));
+    await page.updateComplete;
+    expect(helpDialog()).not.toBeNull();
+  });
+
+  it('renders and closes the help dialog from phone-chrome overflow in the loading branch', async () => {
+    await mountConnected();
+    const internal = page as unknown as { loading: boolean; phoneChrome: boolean };
+    internal.phoneChrome = true;
+    internal.loading = true;
+    await page.updateComplete;
+
+    const menu = page.shadowRoot?.querySelector('sl-dropdown.toolbar-overflow sl-menu') ?? null;
+    expect(menu).not.toBeNull();
+    expect(menu!.querySelector('sl-menu-item[value="help"]')).not.toBeNull();
+
+    menu!.dispatchEvent(new CustomEvent('sl-select', { detail: { item: { value: 'help' } } }));
+    await page.updateComplete;
+    expect(helpDialog()).not.toBeNull();
+
+    helpDialog()!
+      .querySelector<HTMLElement>('sl-button[slot="footer"]')!
+      .dispatchEvent(new Event('click', { bubbles: true, composed: true }));
+    await page.updateComplete;
+    expect(helpDialog()).toBeNull();
+  });
+
+  it('renders and closes the help dialog from phone-chrome overflow in the error branch', async () => {
+    await mountConnected();
+    const internal = page as unknown as {
+      phoneChrome: boolean;
+      terminal: unknown;
+      error: string | null;
+    };
+    const realTerminal = internal.terminal;
+    Object.defineProperty(page, 'session', {
+      configurable: true,
+      get: () => ({ state: { agentId, error: 'Agent stopped' } }),
+    });
+    try {
+      internal.phoneChrome = true;
+      internal.terminal = null;
+      internal.error = 'Agent stopped';
+      page.requestUpdate();
+      await page.updateComplete;
+
+      expect(page.shadowRoot?.querySelector('.error-state')).not.toBeNull();
+      const menu = page.shadowRoot?.querySelector('sl-dropdown.toolbar-overflow sl-menu') ?? null;
+      expect(menu).not.toBeNull();
+      expect(menu!.querySelector('sl-menu-item[value="help"]')).not.toBeNull();
+
+      menu!.dispatchEvent(new CustomEvent('sl-select', { detail: { item: { value: 'help' } } }));
+      await page.updateComplete;
+      expect(helpDialog()).not.toBeNull();
+
+      helpDialog()!
+        .querySelector<HTMLElement>('sl-button[slot="footer"]')!
+        .dispatchEvent(new Event('click', { bubbles: true, composed: true }));
+      await page.updateComplete;
+      expect(helpDialog()).toBeNull();
+    } finally {
+      internal.terminal = realTerminal;
+      delete (page as unknown as { session?: unknown }).session;
+    }
+  });
+});
+
+describe('tmux copy-mode jump-to-live affordance (ptone/scion#9407)', () => {
+  const jumpButton = (): HTMLButtonElement | null =>
+    page.shadowRoot?.querySelector<HTMLButtonElement>('[data-testid="terminal-jump-to-live"]') ??
+    null;
+
+  function setCopyModeBadge(term: MockTerminal, badge: string): void {
+    const start = term.cols - badge.length;
+    const padded = ' '.repeat(start) + badge;
+    term.setRow0(padded, { bufferType: 'alternate', styledAt: start });
+    term.emitWriteParsed();
+  }
+
+  it('is hidden in live mode and appears when tmux copy-mode is active', async () => {
+    await mountConnected();
+    const term = terminal.instances[0];
+    expect(jumpButton()).toBeNull();
+
+    setCopyModeBadge(term, '[5/22]');
+    await page.updateComplete;
+
+    const btn = jumpButton();
+    expect(btn).not.toBeNull();
+    expect(btn!.tagName).toBe('BUTTON');
+    expect(btn!.type).toBe('button');
+    // Accessible name starts with the visible text ("Jump to live")
+    expect(btn!.textContent?.trim()).toContain('Jump to live');
+    const ariaLabel = btn!.getAttribute('aria-label') ?? btn!.textContent?.trim() ?? '';
+    expect(ariaLabel.startsWith('Jump to live')).toBe(true);
+    // Decorative icon hidden from screen readers
+    expect(btn!.querySelector('sl-icon')?.getAttribute('aria-hidden')).toBe('true');
+    // Container is a polite status live region
+    const banner = btn!.closest('.copy-mode-banner');
+    expect(banner?.getAttribute('role')).toBe('status');
+    expect(banner?.getAttribute('aria-live')).toBe('polite');
+  });
+
+  it('does not show for plain unstyled [offset/total] text in normal output', async () => {
+    await mountConnected();
+    const term = terminal.instances[0];
+    const badge = '[5/22]';
+    term.setRow0(' '.repeat(term.cols - badge.length) + badge, { bufferType: 'alternate' });
+    term.emitWriteParsed();
+    await page.updateComplete;
+
+    expect(jumpButton()).toBeNull();
+  });
+
+  it('clicking Jump to live sends q to exit copy-mode, hides the affordance, and focuses the terminal', async () => {
+    await mountConnected();
+    const term = terminal.instances[0];
+    const socket = FakeSocket.instances[0];
+
+    setCopyModeBadge(term, '[12/40]');
+    await page.updateComplete;
+    const btn = jumpButton();
+    expect(btn).not.toBeNull();
+
+    socket.send.mockClear();
+    term.focus.mockClear();
+    btn!.click();
+    await page.updateComplete;
+
+    const sentPayloads = socket.send.mock.calls.map(
+      ([raw]) => JSON.parse(raw as string) as unknown
+    );
+    expect(sentPayloads).toContainEqual({ type: 'data', data: btoa('q') });
+    expect(jumpButton()).toBeNull();
+    expect(term.focus).toHaveBeenCalledTimes(1);
+  });
+
+  it('rapid double-click on Jump to live before re-render sends q only once', async () => {
+    await mountConnected();
+    const term = terminal.instances[0];
+    const socket = FakeSocket.instances[0];
+
+    setCopyModeBadge(term, '[12/40]');
+    await page.updateComplete;
+    const btn = jumpButton();
+    expect(btn).not.toBeNull();
+
+    socket.send.mockClear();
+    btn!.click();
+    btn!.click();
+    await page.updateComplete;
+
+    const sentPayloads = socket.send.mock.calls.map(
+      ([raw]) => JSON.parse(raw as string) as { type: string; data?: string }
+    );
+    expect(sentPayloads).toEqual([{ type: 'data', data: btoa('q') }]);
+    expect(jumpButton()).toBeNull();
+  });
+
+  it('clicking Jump to live after copy-mode has already exited in the buffer sends nothing', async () => {
+    await mountConnected();
+    const term = terminal.instances[0];
+    const socket = FakeSocket.instances[0];
+
+    setCopyModeBadge(term, '[12/40]');
+    await page.updateComplete;
+    const btn = jumpButton();
+    expect(btn).not.toBeNull();
+
+    // Underlying buffer exited copy-mode before Lit unmounted the button.
+    term.setRow0('user@host:~$ ', { bufferType: 'alternate' });
+    socket.send.mockClear();
+    term.focus.mockClear();
+    btn!.click();
+    await page.updateComplete;
+
+    expect(socket.send).not.toHaveBeenCalled();
+    expect(term.focus).not.toHaveBeenCalled();
+    expect(jumpButton()).toBeNull();
+  });
+
+  it('hides automatically when tmux exits copy-mode (e.g. q/Esc or message delivery)', async () => {
+    await mountConnected();
+    const term = terminal.instances[0];
+
+    setCopyModeBadge(term, '[3/15]');
+    await page.updateComplete;
+    expect(jumpButton()).not.toBeNull();
+
+    // Tmux redraws live pane without the copy-mode badge
+    term.setRow0('user@host:~$ ', { bufferType: 'alternate' });
+    term.emitWriteParsed();
+    await page.updateComplete;
+
+    expect(jumpButton()).toBeNull();
+  });
+
+  it('hides when the terminal session disconnects', async () => {
+    await mountConnected();
+    const term = terminal.instances[0];
+    const socket = FakeSocket.instances[0];
+
+    setCopyModeBadge(term, '[2/10]');
+    await page.updateComplete;
+    expect(jumpButton()).not.toBeNull();
+
+    socket.onclose?.({ code: 1006 });
+    await page.updateComplete;
+
+    expect(jumpButton()).toBeNull();
+  });
+
+  it('clears stale copy-mode state across reconnect/reset and re-detects after redraw', async () => {
+    await mountConnected();
+    const term = terminal.instances[0];
+    const firstSocket = FakeSocket.instances[0];
+
+    setCopyModeBadge(term, '[4/20]');
+    await page.updateComplete;
+    expect(jumpButton()).not.toBeNull();
+
+    firstSocket.readyState = 3;
+    firstSocket.onclose?.({ code: 1006 });
+    await page.updateComplete;
+    expect(jumpButton()).toBeNull();
+
+    const beforeCount = FakeSocket.instances.length;
+    void page.session!.connect();
+    await vi.waitFor(() => expect(FakeSocket.instances).toHaveLength(beforeCount + 1));
+    const reconnected = FakeSocket.instances.at(-1)!;
+    reconnected.open();
+    reconnected.data();
+    await page.updateComplete;
+
+    expect(term.reset).toHaveBeenCalled();
+    expect(jumpButton()).toBeNull();
+
+    // Tmux redraws the copy-mode badge on the reconnected session.
+    setCopyModeBadge(term, '[4/20]');
+    await page.updateComplete;
+    expect(jumpButton()).not.toBeNull();
+  });
+
+  it('sends plain q (or nothing if copy-mode exited) while sticky Ctrl/Alt touch modifiers are armed', async () => {
+    window.__SCION_FEATURES__ = { 'web.terminal_key_bar': true };
+    const store = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => void store.set(k, String(v)),
+      removeItem: (k: string) => void store.delete(k),
+    });
+    vi.stubGlobal(
+      'matchMedia',
+      vi.fn(() => ({
+        media: '(hover: none) and (pointer: coarse)',
+        matches: true,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      }))
+    );
+
+    try {
+      await mountConnected();
+      const term = terminal.instances[0];
+      const socket = FakeSocket.instances[0];
+
+      const ctrlBtn = page.shadowRoot!.querySelector<HTMLButtonElement>(
+        '.key-bar button[aria-label^="Ctrl"]'
+      )!;
+      const altBtn = page.shadowRoot!.querySelector<HTMLButtonElement>(
+        '.key-bar button[aria-label^="Alt"]'
+      )!;
+      ctrlBtn.click();
+      altBtn.click();
+      await page.updateComplete;
+      expect(ctrlBtn.getAttribute('aria-pressed')).toBe('true');
+      expect(altBtn.getAttribute('aria-pressed')).toBe('true');
+
+      setCopyModeBadge(term, '[8/30]');
+      await page.updateComplete;
+      socket.send.mockClear();
+      jumpButton()!.click();
+      await page.updateComplete;
+
+      const sentPayloads = socket.send.mock.calls.map(
+        ([raw]) => JSON.parse(raw as string) as { type: string; data?: string }
+      );
+      expect(sentPayloads).toEqual([{ type: 'data', data: btoa('q') }]);
+      expect(jumpButton()).toBeNull();
+
+      // With modifiers still armed, clicking after copy-mode already exited sends nothing.
+      setCopyModeBadge(term, '[2/10]');
+      await page.updateComplete;
+      expect(ctrlBtn.getAttribute('aria-pressed')).toBe('true');
+      expect(altBtn.getAttribute('aria-pressed')).toBe('true');
+      term.setRow0('user@host:~$ ', { bufferType: 'alternate' });
+      socket.send.mockClear();
+      jumpButton()!.click();
+      await page.updateComplete;
+
+      expect(socket.send).not.toHaveBeenCalled();
+      expect(jumpButton()).toBeNull();
+    } finally {
+      delete window.__SCION_FEATURES__;
+    }
   });
 });

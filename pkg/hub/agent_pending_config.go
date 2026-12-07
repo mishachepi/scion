@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
@@ -226,9 +227,13 @@ func (s *Server) applyAgentConfigUpdateHeld(ctx context.Context, w http.Response
 		return out, false
 	}
 
+	unprovisioned := agentProvisionFailed(agent)
 	isHeld := func(f agentEditField) bool {
 		if live {
 			return isContainerConfigField(f) || f.Tier == EditTierProvision
+		}
+		if unprovisioned {
+			return false
 		}
 		return f.Tier == EditTierProvision && !sup.appliesAtStart(f.Key)
 	}
@@ -311,22 +316,63 @@ func (s *Server) holdAgentConfigPatch(ctx context.Context, agent *store.Agent, p
 	// resolved and env merged by key against base. The pending config keeps
 	// the model value as sent; it is resolved again when applied.
 	cmp := withMergedEnv(p.cfg, base, ep)
+	var reqModelSize string
+	var reqModelThinkingLevel *int
 	if cmp.Model != "" {
-		cmp.Model = s.resolveModelAliasForAgent(ctx, agent, cmp.Model)
+		reqModelSize = config.ModelSizeAlias(cmp.Model)
+		resolved := s.resolveModelAliasWithLevelForAgent(ctx, agent, cmp.Model)
+		cmp.Model = resolved.Model
+		reqModelThinkingLevel = resolved.ThinkingLevel
 	}
 	// changed: the keys this save changes from the next-run value (base);
 	// only they are stored and reported.
 	changed, _ := configEditDisposition(p.raw, cmp, base, nil, nil, nil)
+	// Evaluate post-PATCH alias/thinking-level delta using the same shared
+	// helper as applyAgentConfigPatch (ptone/scion#10674).
+	var baseState aliasPatchState
+	if agent.AppliedConfig != nil {
+		baseState = aliasPatchState{
+			modelSize:          agent.AppliedConfig.ModelSize,
+			modelThinkingLevel: agent.AppliedConfig.ModelThinkingLevel,
+			thinkingLevel:      agent.AppliedConfig.ThinkingLevel,
+			thinkingExplicit:   thinkingLevelExplicit(agent.AppliedConfig),
+		}
+	}
+	if !agent.PendingConfig.IsEmpty() {
+		pend := pendingConfigPatch(agent.PendingConfig)
+		if pend.cfg.Model != "" {
+			baseState.modelSize = config.ModelSizeAlias(pend.cfg.Model)
+			baseState.modelThinkingLevel = s.resolveModelAliasWithLevelForAgent(ctx, agent, pend.cfg.Model).ThinkingLevel
+		}
+		if pend.present["thinking_level"] {
+			baseState.thinkingLevel = pend.cfg.ThinkingLevel
+			baseState.thinkingExplicit = pend.cfg.ThinkingLevel != nil
+		}
+	}
+	aliasDelta := evalAliasPatchDelta(
+		baseState,
+		p.cfg.Model != "", reqModelSize, reqModelThinkingLevel,
+		p.present["thinking_level"], p.cfg.ThinkingLevel,
+	)
+	changedAdded := false
+	if aliasDelta.modelAliasChanged && !slices.Contains(changed, agentConfigKeyPrefix+"model") {
+		changed = append(changed, agentConfigKeyPrefix+"model")
+		changedAdded = true
+	}
+	if aliasDelta.thinkingLevelOverridesAlias && !slices.Contains(changed, agentConfigKeyPrefix+"thinking_level") {
+		changed = append(changed, agentConfigKeyPrefix+"thinking_level")
+		changedAdded = true
+	}
+	if changedAdded {
+		sort.Strings(changed)
+	}
 	// Whether a start applies a changed key is decided as the fold will
 	// decide it: by applyAgentConfigPatch's rules, against the applied
 	// config (the fold applies the pending keys to it, not to base), with
 	// the clears that application would record and the broker's filters.
 	// If an earlier pending env edit exists, combine it with ep so
 	// classification and persistence reflect the merged pending env patch.
-	var applied *api.ScionConfig
-	if agent.AppliedConfig != nil {
-		applied = agent.AppliedConfig.InlineConfig
-	}
+	applied := appliedInlineWithTask(agent.AppliedConfig)
 	combinedEP := ep
 	if ep.present && agent.PendingConfig != nil && len(agent.PendingConfig.Config) > 0 {
 		combinedEP = mergeEnvPatches(parseEnvPatch(agent.PendingConfig.Config), ep)
@@ -672,6 +718,12 @@ func (p pendingFoldPlan) dropped() []string {
 func (s *Server) planPendingFold(ctx context.Context, stored *store.Agent, sup brokerStartSupport) (pendingFoldPlan, error) {
 	pc := stored.PendingConfig
 	keep0, waiting := sup.foldKeep(pc)
+	if agentProvisionFailed(stored) {
+		baseKeep := keep0
+		keep0 = func(f agentEditField) bool {
+			return baseKeep(f) || (f.Tier == EditTierProvision && strings.HasPrefix(f.Key, agentConfigKeyPrefix))
+		}
+	}
 	plan := pendingFoldPlan{keep: keep0, waiting: waiting, sup: sup}
 	if pc.IsEmpty() {
 		return plan, nil
@@ -705,11 +757,13 @@ func (s *Server) planPendingFold(ctx context.Context, stored *store.Agent, sup b
 	if cmp.Model != "" {
 		cmp.Model = s.resolveModelAliasForAgent(ctx, stored, cmp.Model)
 	}
-	var applied *api.ScionConfig
-	if stored.AppliedConfig != nil {
-		applied = stored.AppliedConfig.InlineConfig
+	applied := appliedInlineWithTask(stored.AppliedConfig)
+	var c heldEditClass
+	if agentProvisionFailed(stored) {
+		c = heldEditClass{held: candidates}
+	} else {
+		c = classifyHeldEdits(applied, &cmp, p.raw, p.present, plan.envCanView, sup, candidates)
 	}
-	c := classifyHeldEdits(applied, &cmp, p.raw, p.present, plan.envCanView, sup, candidates)
 	plan.reincarnate = c.heldForReincarnate
 	skip := make(map[string]bool, len(candidates))
 	for _, k := range c.heldForReincarnate {
@@ -726,6 +780,13 @@ func (s *Server) planPendingFold(ctx context.Context, stored *store.Agent, sup b
 		// (ptone/scion#5599, Invariant ruling A).
 		if d.out == saverApply && k == agentConfigKeyPrefix+"env" && envPatchPending.hasEdits() && !plan.envCanView {
 			d.out, d.reason = saverUnauthorized, "agent.attach denied for config.env"
+		}
+		// Mirror live PATCH's ActionAttach requirement for config.image edits
+		// (including "" and null clears; ptone/scion#3402, Invariant ruling A).
+		if d.out == saverApply && k == agentConfigKeyPrefix+"image" && p.present["image"] {
+			if err := s.pendingSaverCheckAttach(ctx, stored, &d, "agent.attach denied for config.image"); err != nil {
+				return plan, err
+			}
 		}
 		switch d.out {
 		case saverApply:
@@ -1149,10 +1210,7 @@ func cloneAppliedConfig(ac *store.AgentAppliedConfig) *store.AgentAppliedConfig 
 // would see it: the applied inline config with every pending config key
 // laid over it (present-key overlay). It is a fresh copy.
 func effectiveNextRunInline(agent *store.Agent) *api.ScionConfig {
-	var base *api.ScionConfig
-	if agent.AppliedConfig != nil {
-		base = agent.AppliedConfig.InlineConfig
-	}
+	base := appliedInlineWithTask(agent.AppliedConfig)
 	if agent.PendingConfig.IsEmpty() {
 		return deepCopyScionConfig(base)
 	}
@@ -1213,6 +1271,11 @@ func (s *Server) handleAgentPendingConfig(w http.ResponseWriter, r *http.Request
 func (s *Server) discardAgentPendingConfig(w http.ResponseWriter, r *http.Request, agent *store.Agent) {
 	ctx := r.Context()
 	if !s.authorize(w, r, agentResource(agent), ActionUpdate) {
+		return
+	}
+	// S7 (ptone/scion#8812 §3.4): discarding pending launch-config edits on a
+	// shell execution container requires owner-human ActionAttach.
+	if isShellAgent(agent) && !s.authorizeAgentLifecycle(w, r, agent, ActionAttach) {
 		return
 	}
 	if !agent.DeletedAt.IsZero() {

@@ -66,10 +66,16 @@ export interface AgentDeleteOptions {
   /** The triggering click, for the Alt-key bypass. */
   event?: MouseEvent | undefined;
   /**
-   * Send `?force=true` directly (the failure banner's Force), after a force
-   * confirm. The hub then completes the delete despite broker errors.
+   * Send `?force=true` directly (the failure/held banner's Force), after a
+   * force confirm. The hub then completes the delete despite broker errors or
+   * trajectory capture custody hold.
    */
   force?: boolean | undefined;
+  /**
+   * True when force-deleting an agent under trajectory capture custody hold
+   * (`deletion.state === 'held'`); uses the custody-hold confirm wording.
+   */
+  held?: boolean | undefined;
   /**
    * When a normal DELETE answers 502 or 503, offer a force delete (default
    * true). Pass false to report the failure without offering force.
@@ -83,7 +89,7 @@ export interface AgentDeleteOptions {
 }
 
 /** The per-click part of {@link AgentDeleteOptions} a page passes through. */
-export type AgentDeleteRequest = Pick<AgentDeleteOptions, 'event' | 'confirm' | 'force'>;
+export type AgentDeleteRequest = Pick<AgentDeleteOptions, 'event' | 'confirm' | 'force' | 'held'>;
 
 /** Confirm for the 502/503 force fallback (unchanged wording). */
 export const FORCE_FALLBACK_CONFIRM_MESSAGE =
@@ -95,6 +101,14 @@ export function forceDeleteConfirmMessage(agentName: string): string {
     `Force delete agent "${agentName}"? The hub finishes the delete even if the broker ` +
     'cannot be reached or has not confirmed the teardown, so a container may be left ' +
     'behind on the broker.'
+  );
+}
+
+/** Confirm for force-deleting an agent held awaiting trajectory capture harvest. */
+export function forceDeleteHeldConfirmMessage(agentName: string): string {
+  return (
+    `Force delete held agent "${agentName}"? This bypasses the trajectory capture custody ` +
+    'hold, may discard unharvested trajectory or usage data, and records an audit entry.'
   );
 }
 
@@ -167,7 +181,10 @@ export async function runAgentDelete(opts: AgentDeleteOptions): Promise<AgentDel
   const forced = opts.force === true;
 
   if (forced) {
-    if (!(await showConfirm(forceDeleteConfirmMessage(name), FORCE_CONFIRM_OPTIONS))) {
+    const confirmMsg = opts.held
+      ? forceDeleteHeldConfirmMessage(name)
+      : forceDeleteConfirmMessage(name);
+    if (!(await showConfirm(confirmMsg, FORCE_CONFIRM_OPTIONS))) {
       return { kind: 'cancelled' };
     }
   } else if (
@@ -222,9 +239,23 @@ export async function runAgentDelete(opts: AgentDeleteOptions): Promise<AgentDel
 }
 
 /**
+ * Toast text when the hub refuses to suspend a never-suspend agent without
+ * `force: true` (409 `agent_never_suspend`).
+ */
+export const AGENT_NEVER_SUSPEND_MESSAGE =
+  'This agent has Never suspend enabled and cannot be suspended without forcing it. Reload to see the current policy.';
+
+/**
+ * Toast text when the hub refuses a forced suspend because the caller is not
+ * an allowlisted human principal (403 `force_suspend_forbidden`).
+ */
+export const FORCE_SUSPEND_FORBIDDEN_MESSAGE =
+  'Only human users with lifecycle permission may force-suspend a Never suspend agent.';
+
+/**
  * The toast text for a failed lifecycle action (start, resume, restart,
- * ...). A 409 `delete_in_progress` (design §2.1: an unfinished delete
- * blocks start) gets an explanation instead of the hub's generic text.
+ * ...). Known conflict and authorization codes get clear explanations instead
+ * of raw API/CLI phrasing.
  */
 export async function lifecycleActionErrorMessage(
   response: Response,
@@ -233,6 +264,12 @@ export async function lifecycleActionErrorMessage(
   const err = await readError(response, fallback);
   if (response.status === 409 && err.code === 'delete_in_progress') {
     return START_BLOCKED_BY_DELETE_MESSAGE;
+  }
+  if (response.status === 409 && err.code === 'agent_never_suspend') {
+    return AGENT_NEVER_SUSPEND_MESSAGE;
+  }
+  if (response.status === 403 && err.code === 'force_suspend_forbidden') {
+    return FORCE_SUSPEND_FORBIDDEN_MESSAGE;
   }
   return err.message;
 }

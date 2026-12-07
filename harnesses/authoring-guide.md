@@ -53,6 +53,8 @@ list|show|upgrade|reset|sync|pull`.
   dialect.yaml       # optional — data-driven hook-event dialect
   agent-plugins.yaml # optional — native Agent Plugins support (see Capabilities)
   no-auth-env.yaml   # optional — env added only in no-auth mode (see no_auth)
+  usage.yaml         # optional — live usage metering capability (see Usage metering)
+  model-alias-thinking-levels.yaml # optional — canonical 0-100 thinking level per size alias
   home/              # seeded into the agent home at install time
     .bashrc
     .<tool>/...      # native client settings, hook wiring, notify scripts
@@ -63,7 +65,8 @@ list|show|upgrade|reset|sync|pull`.
 ```
 
 At install time, `provision.py`, `scion_harness.py`, `capture_auth.py`,
-`dialect.yaml`, `agent-plugins.yaml`, `no-auth-env.yaml` (plus `schema/`, `examples/`, `tests/fixtures/`) stay at the
+`dialect.yaml`, `agent-plugins.yaml`, `no-auth-env.yaml`, `usage.yaml`,
+`model-alias-thinking-levels.yaml` (plus `schema/`, `examples/`, `tests/fixtures/`) stay at the
 bundle root; everything under `home/` is copied into the harness-config's
 `home/` directory verbatim. `Dockerfile`, `cloudbuild.yaml`, `README.md`,
 `provision_test.py`, `.gitkeep`, and `init-firewall.sh` are not installed.
@@ -271,21 +274,31 @@ and `h` are accepted (not `µs`).
 
 ```yaml
 ready:
-  strategy: hook      # hook | delay (default delay)
-  settle: 1.5s        # 0 to 60s; default 8s for delay, 1.5s for hook
-  timeout: 90s        # hook only, 10s to 10m; default 90s
+  strategy: hook                    # hook | delay (default delay)
+  settle: 1.5s                      # 0 to 60s; default 8s for delay, 1.5s for hook
+  timeout: 90s                      # hook only, 10s to 10m; default 90s
+  pane_pattern: ""                  # optional Go RE2 regex (<= 512 bytes) ANDed with strategy
 delivery:
-  submit_keys: [Enter]      # 1 to 4 tmux key names; default [Enter]
-  extra_submits: 2          # 0 to 5; default 2
-  extra_submit_delay: 300ms # 0 to 5s; default 300ms
+  submit_keys: [Enter]              # 1 to 4 tmux key names; default [Enter]
+  extra_submits: 2                  # 0 to 5; default 2
+  extra_submit_delay: 300ms         # 0 to 5s; default 300ms
+  escape_json_slash_commands: false # escape whitespace-preceded /<letter> as \/ in JSON envelopes; default true for antigravity, false otherwise
+  verify: none                      # none | hook (default none; built-in hook for claude and antigravity; custom harnesses keep legacy behavior)
+  verify_events: [prompt-submit]    # normalized hook events that confirm submission: prompt-submit, model-start
+  verify_timeout: 10s               # 1s to 60s; default 10s
+  retries: 1                        # 0 to 3; default 1 (retried only when harness stays idle)
 ```
 
-**`ready`.** One rule: the tool is ready at *signal time + `settle`*.
+**`ready`.** One rule: the tool is ready at *signal time + `settle`* (and, when
+`pane_pattern` is set, once `tmux capture-pane` matches it).
 
 - `hook`: the signal is the ready marker that a session-start hook writes
-  for the current run. Use it only when the tool fires a session-start hook
-  at startup, before any user input. `timeout` is the deadline from launch:
-  when it passes, the message is pasted anyway.
+  for the current run (with millisecond precision in `/tmp/scion-harness-ready`).
+  Use it only when the tool fires a session-start hook at startup, before any
+  user input. `timeout` is the deadline from launch: when `delivery.verify` is
+  `none`, the message is pasted anyway after `timeout`; when `delivery.verify`
+  is `hook`, a readiness timeout returns `not_ready_timeout` without pasting so
+  the Hub holds and redrives the message once the agent is ready.
 - `delay`: the signal is the creation of the tmux session. Use it when the
   tool has no early hook. `timeout` is not allowed with `delay`.
 
@@ -309,6 +322,48 @@ bracketed paste. Then each key in `submit_keys` is sent with its own
 empty message (a bare confirmation) sends `submit_keys` once, with no extra
 passes. The defaults give paste, Enter, then two more Enters 300ms apart.
 
+**Delivery verification (`verify`, `verify_events`, `verify_timeout`, `retries`).**
+When `verify: hook` is set, in-container exec-path delivery (`sciontool deliver`)
+checks `/tmp/scion-prompt-events` (updated by `sciontool hook` on normalized
+`prompt-submit` and `model-start` events) for up to `verify_timeout` after
+submitting. If the counter advances, the message is reported `delivered` with
+`verified: true`. If the harness was busy at paste time (queuing input), it is
+reported `delivered` with `verified: false` and `verify: "busy"`. If the
+harness was idle and remained idle, delivery retries from readiness up to
+`retries` times before reporting `unconfirmed` (stored as `partial`). Custom
+harnesses default to `verify: none`.
+
+> **Built-in defaults applied in code.** Claude's `verify: hook`
+> (`verify_events: [prompt-submit]`) default is applied in Go code
+> (`ResolvedDelivery()`), not written into its bundled `config.yaml` file —
+> matching `escape_json_slash_commands`, so bundled configs stay compatible
+> with pre-3698 schema validation.
+
+**Mixed-version and upgrade notes:**
+
+- `sciontool deliver --capabilities` advertises the container's resolved verify
+  mode (`resolved_verify`, an additive JSON field ignored by older brokers).
+  The broker caches it per container run and drives delivery decisions from the
+  container-reported mode rather than broker-side `ds.Verify`.
+- For `verify: none` (and images omitting `resolved_verify`), the broker keeps
+  its pre-flush readiness wait outside `injectionLock` and passes
+  `--no-ready-wait` to `sciontool deliver`.
+- For `verify: hook`, readiness runs in-container inside `sciontool deliver`
+  (serialized behind the broker's per-container `injectionLock` and
+  in-container `flock(/tmp/scion-deliver.lock)`), and transient errors never
+  fall back to a blind legacy paste.
+- **Old images (without `sciontool deliver`):** definitively unavailable probes
+  are cached and fall back to the legacy multi-exec tmux sequence
+  (`verified: false`, `verify: "legacy"`).
+- **Transient probe failures:** hold the message as `not_ready` (fail-safe when
+  the container's verify mode is unknown) rather than pasting blind; the Hub
+  redrives the held message once the agent is ready.
+- **Mixed upgrade window (old broker + new image):** a container started by a
+  pre-upgrade broker on a newer image has no `SCION_HARNESS_DELIVERY` env var,
+  so `sciontool deliver` uses its default submit settings (`Enter`, 2 extra
+  submits, `300ms` delay); this affects only `generic` or custom harnesses
+  during that mixed window.
+
 Each key must be 1 to 32 bytes, with no whitespace or control characters,
 and must not start with `-` (tmux would read it as a `send-keys` option).
 It must not end with `;` either: tmux strips a trailing `;` from the
@@ -323,6 +378,39 @@ Write both blocks out in full, even where they equal the defaults, so the
 values are visible to authors. If a value fails validation and the config
 reaches the runtime by a path that skips load-time validation, the runtime
 uses the default for that field and logs a warning.
+
+#### Pane-pattern readiness, built-in Antigravity defaults, and Conduit verification
+
+- **`ready.pane_pattern`:** optional Go RE2 regular expression (at most 512 bytes)
+  ANDed with `ready.strategy` during in-container readiness waits (`sciontool deliver`
+  and the Conduit `deliver-message` route). Once the strategy's signal + `settle`
+  has elapsed, the container polls `tmux capture-pane -p -t scion:0` until the
+  pattern matches or the readiness deadline expires. `pane_pattern` applies even
+  when `delivery.verify` is `none` (if it never matches under `verify: none`, the
+  fallback blind paste happens after `settle + 30s` for `delay` or `timeout` for
+  `hook`). When `delivery.verify` is `hook`, an unmatched `pane_pattern` returns
+  `not_ready_timeout` without pasting and holds the message until ready.
+- **Antigravity built-in defaults (applied in code):** to keep bundled
+  `config.yaml` files compatible with the pre-#3698 settings schema, Antigravity's
+  verification and pane-pattern defaults live in `builtinHarnessDeliveryDefaults`
+  (`pkg/config/settings_v1.go`):
+  - `ready.pane_pattern`: `(?m)^─{10,}\r?\n>[^\n]*\r?\n─{10,}` (matches the
+    horizontal-rule-bounded input box on fresh boot, idle, `-continue` resume,
+    and busy states without matching the `Signing in...` splash screen).
+  - `delivery.verify`: `hook`, `delivery.verify_events`: `[model-start]`,
+    `delivery.verify_timeout`: `10s`, `delivery.retries`: `1`.
+  - Antigravity's `PreInvocation` (`model-start`) also fires with
+    `invocationNum >= 1` for post-tool continuation model calls inside an
+    in-flight turn; `sciontool hook` advances the confirmation counter only when
+    `invocationNum == 0`, while still tracking `model-start`/`model-end` for
+    busy detection.
+- **Conduit-route verification:** when `hub.conduit_deliver` is enabled, the
+  in-container `deliver-message` control route runs the same
+  `tmuxdeliver.DeliverVerified` library as `sciontool deliver` (sharing
+  `/tmp/scion-deliver.lock`, `pane_pattern`, hook confirmation, and retries,
+  bounded within `HubDeliverTimeout`), and reports `verified`, `verify`, and
+  `attempts` back to the Hub (`unconfirmed` maps to `partial`; `not_ready`
+  unbinds and enters the `hold_kind=ready` hold).
 
 ### Capabilities
 
@@ -392,6 +480,80 @@ before Agent Plugins reject `config.yaml` with that key
 (ptone/scion#5196). The same applies to any new key: binaries already deployed
 validate `config.yaml` against their own schema, so data they do not need to
 read belongs in a separate bundle file.
+
+### Usage metering (`usage.yaml`)
+
+**Live usage metering capabilities go in `usage.yaml`, not in `config.yaml`.**
+Like `agent-plugins.yaml` and `no-auth-env.yaml`, `usage.yaml` sits next to
+`config.yaml` so older binaries ignore it and updates ship via seeding and
+`scion harness-config upgrade` without image rebuilds:
+
+```yaml
+# harnesses/<name>/usage.yaml
+schema_version: 1
+usage:
+  live:
+    source: native          # native | hooks | sqlite_native | file_tailer | none
+    token_types:
+      - input
+      - output
+      - cache_read
+      - cache_write
+      - reasoning
+    not_applicable_token_types: []   # e.g. [cache_write] for gemini-cli
+    counts_failed_calls: true
+```
+
+- `schema_version` must be `1`.
+- `usage.live.source` declares the Track 1 live metering mechanism: `native`,
+  `hooks`, `sqlite_native`, `file_tailer`, or `none`.
+- `usage.live.token_types` lists the canonical token types emitted live
+  (`input`, `output`, `cache_read`, `cache_write`, `reasoning`). Leave empty
+  (`[]`) for calls-only harnesses (`source != none`) or unmeasured harnesses
+  (`source: none`).
+- `usage.live.not_applicable_token_types` lists canonical token types that do
+  not apply to the harness's provider API (for example `cache_write` on
+  `gemini-cli`); entries must be disjoint from `token_types`.
+- `usage.live.counts_failed_calls` indicates whether failed model calls are
+  reported live (must be `false` when `source: none`).
+- Unknown keys at any level (including the future `usage.trajectory` section)
+  are ignored for forward compatibility. An unreadable, invalid, or
+  unsupported-version `usage.yaml` — including a newer bundle that introduces a
+  future/unknown `usage.live.source` enum value or an unknown `token_types` /
+  `not_applicable_token_types` entry — logs a warning and causes older runtimes
+  to treat the whole usage capability as `nil` (unknown) while keeping the
+  harness usable. Introducing a new token type therefore requires a
+  `schema_version` bump or retirement of older runtimes. Every bundled harness
+  must ship a valid `usage.yaml`; CI parses them strictly.
+
+### Per-alias thinking levels (`model-alias-thinking-levels.yaml`)
+
+**Per-alias thinking levels go in `model-alias-thinking-levels.yaml`, not in
+`config.yaml`.** Like `usage.yaml`, `agent-plugins.yaml`, and
+`no-auth-env.yaml`, it sits next to `config.yaml` so older binaries ignore it
+without failing schema validation and updates ship via seeding and
+`scion harness-config upgrade`:
+
+```yaml
+# harnesses/<name>/model-alias-thinking-levels.yaml
+schema_version: 1
+levels:
+  small: 25
+  medium: 50
+  large: 50
+  extra-large: 75
+```
+
+- `schema_version` must be `1`.
+- `levels` maps canonical size aliases (`small`, `medium`, `large`,
+  `extra-large`) to canonical 0–100 thinking levels, which are then mapped
+  through `config.yaml`'s `thinking:` block inside the container.
+- Unknown keys are rejected by the strict parser. An unreadable, invalid, or
+  unsupported-version file logs a warning and leaves the alias levels `nil`
+  without failing the harness-config load.
+- The Hub pairs `model_aliases` and `model-alias-thinking-levels.yaml` from the
+  same bundle; an explicit request `--thinking-level` overrides the alias
+  level, while the alias level overrides project, template, and Hub defaults.
 
 ### Auth
 
@@ -468,7 +630,7 @@ When no credentials are found, instead of failing, the agent drops to a shell
 with your message. The user logs in interactively, then runs the staged
 `capture_auth.py`, which reads `inputs/capture-auth-config.json` (generated by
 the host from your `required_files` declarations) and stores each credential
-as a project secret via `sciontool secret set` — so the next agent starts
+as a secret via `scion secret set` — so the next agent starts
 authenticated.
 
 `command` is optional: without it the agent starts the shell with the message
@@ -484,8 +646,10 @@ keys) and entries with an empty value are ignored with a warning, as is an
 invalid file; an entry whose name is empty or contains `=` is ignored without a
 warning. Like
 `agent-plugins.yaml`, it is kept out of `config.yaml` so older binaries can
-still validate `config.yaml`; they ignore the file. Copilot uses it to run
-without a session bus:
+still validate `config.yaml`; they ignore the file. Copilot's `no-auth-env.yaml`
+names a missing session bus. It is only a fallback: Copilot's `config.yaml` `env`
+already sets `DBUS_SESSION_BUS_ADDRESS: "disabled:"` by default for every start,
+and a value already set is never replaced:
 
 ```yaml
 # harnesses/copilot/no-auth-env.yaml
@@ -794,8 +958,8 @@ Map into the normalized event vocabulary: `session-start`, `session-end`,
 `agent-end`, `agent-error` (a turn that ended on an error, from a dedicated
 failure hook), `subagent-end`, `response-complete`, `notification`.
 
-Two optional per-mapping keys cover events that only sometimes mean what
-their name says:
+Optional per-mapping keys cover events that only sometimes mean what
+their name says or always represent a failure:
 
 ```yaml
   Notification:
@@ -806,11 +970,14 @@ their name says:
   errorOccurred:
     event: model-end
     uncounted: true       # not counted by max_model_calls, API-call metrics or usage
+    failed: true          # mark as failed even with an empty error string and no success field
 ```
 
 Use `uncounted` for a model-end the tool sends for only some calls (for
 example only failed ones); counting it would make `max_model_calls` count
-failures.
+failures. Use `failed: true` on dedicated failure events (such as
+`PostToolUseFailure`) so telemetry counts them as failed even when the
+payload has no `success` field and an empty `error` string.
 Extractable fields include `prompt`, `tool_name`, `tool_input`,
 `tool_output`, `message`, `session_id`, `success`, `error`, `file_path`,
 and the token fields `input_tokens` (→ `input`), `output_tokens`

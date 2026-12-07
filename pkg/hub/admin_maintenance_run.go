@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"sort"
 	"sync"
@@ -37,12 +38,13 @@ var operationParamAllowlist = map[string][]string{
 	"update-binary":  maintenance.UpdateBinaryParams,
 	"rebuild-server": {"branch", "force", "rerunOf"},
 	"rebuild-web":    {"branch"},
-	// The star reconciliation takes no parameters.
-	entadapter.ChatStarReconcileKey: {},
 	// The chat retention preview takes an optional window; the manual run
 	// takes nothing.
 	entadapter.ChatRetentionPreviewKey: {chatRetentionParamDays},
 	entadapter.ChatRetentionRunKey:     {},
+	// Decision retention preview and manual run take no parameters.
+	entadapter.DecisionRetentionPreviewKey: {},
+	entadapter.DecisionRetentionRunKey:     {},
 	// The NFS orphan scan takes no parameters.
 	entadapter.NFSOrphanScanKey: {},
 }
@@ -76,14 +78,28 @@ func checkStringParams(body map[string]interface{}) error {
 // an experiment is on to that experiment. While it is off the operation is
 // not listed and its routes answer 404.
 var maintenanceOperationExperiments = map[string]string{
-	entadapter.ChatRetentionPreviewKey: experiments.ChatRetention,
-	entadapter.ChatRetentionRunKey:     experiments.ChatRetention,
-	entadapter.NFSOrphanScanKey:        experiments.RuntimeOrphanReconcile,
+	entadapter.ChatRetentionPreviewKey:     experiments.ChatRetention,
+	entadapter.ChatRetentionRunKey:         experiments.ChatRetention,
+	entadapter.DecisionRetentionPreviewKey: experiments.DecisionRetention,
+	entadapter.DecisionRetentionRunKey:     experiments.DecisionRetention,
+	entadapter.NFSOrphanScanKey:            experiments.RuntimeOrphanReconcile,
 }
 
-// maintenanceOperationAvailable reports whether operation key exists on
-// this hub now (its experiment, if any, is on).
+// retiredManualMaintenanceOperations lists maintenance operation keys whose
+// manual Maintenance UI card and HTTP endpoints have been retired while their
+// internal row remains in the store for background startup coordination
+// (claim fencing and snapshot retention).
+var retiredManualMaintenanceOperations = map[string]bool{
+	entadapter.UTCTimestampNormalizeKey: true,
+}
+
+// maintenanceOperationAvailable reports whether operation key is available
+// through the manual maintenance HTTP API and UI (not retired, and its
+// experiment, if any, is on).
 func (s *Server) maintenanceOperationAvailable(key string) bool {
+	if retiredManualMaintenanceOperations[key] {
+		return false
+	}
 	name, gated := maintenanceOperationExperiments[key]
 	return !gated || s.experimentEnabled(name)
 }
@@ -162,6 +178,9 @@ func (s *Server) createExclusiveMaintenanceRun(ctx context.Context, run *store.M
 	blocking, err := s.maintenanceGroupInFlight(ctx, run.OperationKey)
 	if err != nil || blocking != nil {
 		return blocking, err
+	}
+	if run.ClaimedByInstance == "" {
+		run.ClaimedByInstance = s.InstanceID()
 	}
 	return nil, s.store.CreateMaintenanceRun(ctx, run)
 }
@@ -272,13 +291,12 @@ func maintenanceRunInFlight(status string) bool {
 // (image builds, rebuilds) keep running until they finish, as before.
 var maintenanceRunTimeouts = map[string]time.Duration{
 	"update-binary": 20 * time.Minute,
-	// Each batch of the star reconciliation is bounded too; this bounds
-	// the sweeps together.
-	entadapter.ChatStarReconcileKey: messageStarReconcileTimeout,
 	// A preview or manual chat retention run stops its walk early enough
 	// to record what it did before this.
-	entadapter.ChatRetentionPreviewKey: chatRetentionOpMaxDuration,
-	entadapter.ChatRetentionRunKey:     chatRetentionOpMaxDuration,
+	entadapter.ChatRetentionPreviewKey:     chatRetentionOpMaxDuration,
+	entadapter.ChatRetentionRunKey:         chatRetentionOpMaxDuration,
+	entadapter.DecisionRetentionPreviewKey: decisionRetentionOpMaxDuration,
+	entadapter.DecisionRetentionRunKey:     decisionRetentionOpMaxDuration,
 }
 
 // maintenanceRunContext returns the context a run of key executes under.
@@ -322,6 +340,7 @@ func (s *Server) launchMaintenanceRun(run *store.MaintenanceOperationRun, execut
 func (s *Server) launchMaintenanceRunWithBuf(run *store.MaintenanceOperationRun, executor MaintenanceExecutor, params map[string]string, buf *runLogBuffer) {
 	log := s.maintenanceLog
 	key, runID := run.OperationKey, run.ID
+	ownerID := run.ClaimedByInstance
 	if buf == nil {
 		buf = &runLogBuffer{}
 	}
@@ -352,19 +371,23 @@ func (s *Server) launchMaintenanceRunWithBuf(run *store.MaintenanceOperationRun,
 
 		defer func() {
 			if r := recover(); r != nil {
-				log.Error("Operation executor panicked", maintenanceLogAttrs(key, "run_id", runID, "panic", fmt.Sprint(r))...)
+				log.Error("Operation executor panicked", maintenanceLogAttrs(key, "run_id", runID, "panic_type", fmt.Sprintf("%T", r))...)
 				finishedAt := time.Now()
 				run.CompletedAt = &finishedAt
 				run.Status = store.MaintenanceStatusFailed
 				run.Log = buf.String()
-				result, resultPanic := panicRunResult(executor, fmt.Sprintf("executor panic: %v", r))
-				if resultPanic != nil {
-					log.Error("Operation executor's RunResult panicked; storing only the run error", maintenanceLogAttrs(key, "run_id", runID, "panic", fmt.Sprint(resultPanic))...)
+				result, resultPanicType := panicRunResult(executor, "executor panic")
+				if resultPanicType != "" {
+					log.Error("Operation executor's RunResult panicked; storing only the run error", maintenanceLogAttrs(key, "run_id", runID, "panic_type", resultPanicType)...)
 				}
 				run.Result = encode(result)
 				cleanup(func(ctx context.Context) {
-					if err := s.store.UpdateMaintenanceRun(ctx, run); err != nil {
-						log.Error("Failed to update run record after panic", maintenanceLogAttrs(key, "run_id", runID, "error", err)...)
+					if err := s.store.FinishMaintenanceRun(ctx, run, ownerID); err != nil {
+						if errors.Is(err, store.ErrVersionConflict) {
+							log.Warn("Operation claim was reclaimed; outcome not recorded", maintenanceLogAttrs(key, "run_id", runID, "status", run.Status)...)
+						} else {
+							log.Error("Failed to update run record after panic", maintenanceLogAttrs(key, "run_id", runID, "error", err)...)
+						}
 					}
 					// A panic in or after the before-restart hook may leave
 					// a pending update naming this failed run; nothing
@@ -431,8 +454,12 @@ func (s *Server) launchMaintenanceRunWithBuf(run *store.MaintenanceOperationRun,
 		}
 
 		cleanup(func(ctx context.Context) {
-			if err := s.store.UpdateMaintenanceRun(ctx, run); err != nil {
-				log.Error("Failed to update run record", maintenanceLogAttrs(key, "run_id", runID, "error", err)...)
+			if err := s.store.FinishMaintenanceRun(ctx, run, ownerID); err != nil {
+				if errors.Is(err, store.ErrVersionConflict) {
+					log.Warn("Operation claim was reclaimed; outcome not recorded", maintenanceLogAttrs(key, "run_id", runID, "status", run.Status)...)
+				} else {
+					log.Error("Failed to update run record", maintenanceLogAttrs(key, "run_id", runID, "error", err)...)
+				}
 			}
 		})
 	}()
@@ -494,11 +521,15 @@ func (s *Server) markRunRestartingWithResult(ctx context.Context, run *store.Mai
 	run.Status = store.MaintenanceStatusRestarting
 	run.Result = string(resultJSON)
 	run.Log = buf.String()
-	if err := s.store.UpdateMaintenanceRun(ctx, run); err != nil {
+	if err := s.store.MarkMaintenanceRunRestarting(ctx, run, run.ClaimedByInstance); err != nil {
 		run.Status, run.Result, run.Log = prevStatus, prevResult, prevLog
 		// No restart follows, so the pending update must not survive, even
 		// when ctx (the hook's) is what failed the write.
 		s.clearPendingUpdateAfterFailure(ctx, run.ID)
+		if errors.Is(err, store.ErrVersionConflict) {
+			s.maintenanceLog.Warn("Operation claim was reclaimed; restart aborted",
+				maintenanceLogAttrs(run.OperationKey, "run_id", run.ID)...)
+		}
 		return fmt.Errorf("record run as restarting: %w", err)
 	}
 	// For the boot-failure guard (best-effort; the restart goes ahead).
@@ -537,4 +568,36 @@ func (b *runLogBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.String()
+}
+
+// maintenanceClaimReaperHandler returns the recurring singleton scheduler
+// callback that reaps stalled maintenance operations and runs whose owning hub
+// instance is no longer live.
+func (s *Server) maintenanceClaimReaperHandler() func(ctx context.Context) {
+	return func(ctx context.Context) {
+		s.reapStaleMaintenanceClaims(ctx)
+	}
+}
+
+// reapStaleMaintenanceClaims sweeps running maintenance operations and runs,
+// aborting those whose owning hub instance is no longer live (missing,
+// stopped, or stale past hubInstanceStaleAfter) while skipping claims owned by
+// live hub instances. Called at server startup and by the periodic
+// maintenance-claim-reaper singleton.
+func (s *Server) reapStaleMaintenanceClaims(ctx context.Context) {
+	res, err := s.store.AbortRunningMaintenanceOps(ctx, s.InstanceID(), hubInstanceStaleAfter)
+	if err != nil {
+		slog.Warn("Failed to abort stalled maintenance operations", "error", err)
+		return
+	}
+	if res.Runs > 0 || res.Migrations > 0 {
+		slog.Info("Aborted stalled maintenance operations",
+			"runs", res.Runs, "migrations", res.Migrations)
+	}
+	if res.SkippedRuns > 0 || res.SkippedMigrations > 0 {
+		slog.Info("Skipped running maintenance operations owned by live hub instances",
+			"skipped_runs", res.SkippedRuns,
+			"skipped_migrations", res.SkippedMigrations,
+			"live_owners", res.LiveOwners)
+	}
 }

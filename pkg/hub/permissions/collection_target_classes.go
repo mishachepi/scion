@@ -94,18 +94,21 @@ var CollectionTargetClasses = map[string][]TargetClassKind{
 	// CapabilityResource.
 	"project.create": {TargetClassKindHubResource}, "project.read": {},
 	"project.update": {}, "project.delete": {}, "project.manage": {},
-	"project.register": {}, "project.set_messaging_policy": {}, "project.clone": {},
+	"project.register": {}, "project.set_messaging_policy": {}, "project.clone": {}, "project.export": {}, "project.import": {},
 	"project.manage_message_policies": {}, "project.read_message_policies": {},
-	"project.manage_visitors": {}, "project.chat_post": {}, "project.list": {TargetClassKindHubResource},
+	"project.manage_system_one_instances": {},
+	"system_one.evaluate":                 {},
+	"project.manage_visitors":             {}, "project.manage_pre_start_hooks": {}, "project.chat_post": {}, "project.trajectory.read": {}, "project.trajectory.force_delete": {}, "project.list": {TargetClassKindHubResource},
 
 	// artifact.* — create is CapabilityScope (publish into a project);
 	// read is also collection-level, because the artifact list route
 	// (/api/v1/artifacts?mine=1) is classified artifact.read and checks
 	// each listed artifact against its home project. update/delete/manage/
 	// steward always target an existing artifact.
-	"artifact.create": {TargetClassKindProjectScoped},
-	"artifact.read":   {TargetClassKindProjectScoped},
-	"artifact.update": {}, "artifact.delete": {}, "artifact.manage": {}, "artifact.steward": {},
+	"artifact.create":         {TargetClassKindProjectScoped},
+	"artifact.read":           {TargetClassKindProjectScoped},
+	"artifact.request_review": {TargetClassKindProjectScoped},
+	"artifact.update":         {}, "artifact.delete": {}, "artifact.manage": {}, "artifact.steward": {},
 
 	// skill.* — create/create_global/list/register are CapabilityScope;
 	// read/update/delete and update_global/delete_global always target an
@@ -166,7 +169,7 @@ var CollectionTargetClasses = map[string][]TargetClassKind{
 	// authorization call site: evaluateSAAssignment/authorizeSAAssignment
 	// (sa_assign_gate.go, invoked from handlers_agents_core.go during agent
 	// create/patch) authorizes using gcpServiceAccountResource(sa)
-	// (gcpServiceAccountResource, capabilities.go), whose ID is the EXISTING gcp_service_account
+	// (gcpServiceAccountResource, authz_capabilities.go), whose ID is the EXISTING gcp_service_account
 	// being assigned and whose ParentType/ParentID (when set) is that SA's
 	// OWN scope — NOT the new agent being created/patched. assign always
 	// targets an existing SA instance, so its entry is empty (never
@@ -211,6 +214,8 @@ var CollectionTargetClasses = map[string][]TargetClassKind{
 	"system_one_instance.delete":  {},
 	"system_one_instance.execute": {},
 	"hub.github_app.read":         {TargetClassKindHubResource}, "hub.github_app.update": {TargetClassKindHubResource},
+	"hub.jira.read": {TargetClassKindHubResource}, "hub.jira.update": {TargetClassKindHubResource},
+	"hub.scim.read": {TargetClassKindHubResource}, "hub.scim.update": {TargetClassKindHubResource},
 	"hub.metrics.read": {TargetClassKindHubResource}, "hub.audit.read": {},
 	"hub.env_vars.read": {TargetClassKindHubResource},
 
@@ -270,7 +275,11 @@ var CollectionTargetClasses = map[string][]TargetClassKind{
 	"trigger.create": {TargetClassKindProjectScoped}, "trigger.delete": {},
 	"trigger.update":        {},
 	"webhook_endpoint.read": {}, "webhook_endpoint.list": {TargetClassKindProjectScoped},
-	"webhook_endpoint.create": {TargetClassKindProjectScoped}, "webhook_endpoint.delete": {},
+	"webhook_endpoint.create": {TargetClassKindProjectScoped}, "webhook_endpoint.update": {},
+	"webhook_endpoint.send": {}, "webhook_endpoint.delete": {},
+
+	// rule.author_direct — CapabilityScope for direct rule authoring within a project (ptone/scion#10464).
+	"rule.author_direct": {TargetClassKindProjectScoped},
 
 	// project.secret_read — agent self-service, no CapabilityKind, always
 	// an existing project's secret.

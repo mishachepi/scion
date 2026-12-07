@@ -16,6 +16,7 @@
 
 import { scanKeyPrefix } from './parse.js';
 import {
+  MAX_DISTINCT_REFERENTS,
   MAX_TERMS,
   MAX_TEXT_RUNES,
   MAX_VALUES_PER_KEY,
@@ -78,8 +79,11 @@ function findUnknownKeyWarnings(rawInput: string, schema: ViewSchema): FilterWar
   while (i < n) {
     while (i < n && /\s/.test(rawInput[i])) i++;
     if (i >= n) break;
-    if (rawInput[i] === '"') {
-      i++;
+    const tokenStart = i;
+    let scanStart = i;
+    if (rawInput[scanStart] === '-') scanStart++;
+    if (scanStart < n && rawInput[scanStart] === '"') {
+      i = scanStart + 1;
       while (i < n) {
         if (rawInput[i] === '\\' && i + 1 < n) {
           i += 2;
@@ -93,9 +97,6 @@ function findUnknownKeyWarnings(rawInput: string, schema: ViewSchema): FilterWar
       }
       continue;
     }
-    const tokenStart = i;
-    let scanStart = i;
-    if (rawInput[scanStart] === '-') scanStart++;
     while (i < n && !/\s/.test(rawInput[i])) i++;
     const prefix = scanKeyPrefix(rawInput, scanStart);
     if (prefix && !lookupKey(schema, prefix.key)) {
@@ -155,6 +156,7 @@ export function validate(query: Query, schema: ViewSchema, rawInput = ''): Valid
 
   const posFlags = new Map<string, Map<string, Term>>();
   const seenPositiveSingle = new Map<string, Term>();
+  const seenRefs = new Set<string>();
 
   for (const term of query.terms) {
     const keyDef = lookupKey(schema, term.key);
@@ -231,6 +233,21 @@ export function validate(query: Query, schema: ViewSchema, rawInput = ''): Valid
             error: {
               code: 'value',
               message: `invalid label filter "${v}": label key must not be empty`,
+              offset: term.offset,
+              length: term.length,
+            },
+            warnings,
+          };
+        }
+      }
+    } else if (keyDef.kind === 'ref') {
+      for (const v of term.values) {
+        seenRefs.add(`${keyDef.name}\0${v.toLowerCase()}`);
+        if (seenRefs.size > MAX_DISTINCT_REFERENTS) {
+          return {
+            error: {
+              code: 'limit',
+              message: `filter query exceeds maximum of ${MAX_DISTINCT_REFERENTS} distinct reference values`,
               offset: term.offset,
               length: term.length,
             },

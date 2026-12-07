@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/authz"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/google/uuid"
 )
@@ -762,8 +763,13 @@ func (s *Server) stopHeldAgent(ctx context.Context, agentID string, attempt int)
 		return nil
 	}
 	s.syncAgentAfterStopRecord(ctx, agent, newPhase, "")
-	s.releaseBrokerQuota(ctx, agent)
-	s.releaseProjectQuota(ctx, agent)
+	cond := store.AgentReleaseCond{
+		ExpectedRunID:    stopRunID,
+		NoStartKindClaim: true,
+		NotCounted:       true,
+	}
+	_, _ = s.releaseBrokerQuotaIf(ctx, agent, cond)
+	_, _ = s.releaseProjectQuotaIf(ctx, agent, cond)
 	if s.events != nil {
 		s.events.PublishAgentStatus(ctx, agent)
 	}
@@ -1000,7 +1006,7 @@ func (s *Server) membershipFullSweep(ctx context.Context) (membershipSweepResult
 		}
 		root, err := s.resolveChainRoot(ctx, s.store, a, false)
 		if err != nil {
-			if errors.Is(err, errAgentNotInStanding) {
+			if errors.Is(err, authz.ErrAgentNotInStanding) {
 				if a.DeletedAt.IsZero() {
 					res.Unresolved++
 				}
@@ -1183,7 +1189,7 @@ func (s *Server) membershipRestoreHook(ctx context.Context, tx store.Store, agen
 	}
 	root, err := s.resolveChainRoot(ctx, tx, agent, false)
 	if err != nil {
-		if errors.Is(err, errAgentNotInStanding) {
+		if errors.Is(err, authz.ErrAgentNotInStanding) {
 			return nil
 		}
 		return fmt.Errorf("restore standing check: root lookup: %w", err)

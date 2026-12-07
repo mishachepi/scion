@@ -118,6 +118,10 @@ type BrokerCapabilities struct {
 	// move: it provisions the agent with a fresh workspace after confirming
 	// it has no files for the agent.
 	AgentMoveRecreate bool `json:"agentMoveRecreate,omitempty"`
+	// AgentMoveBundle indicates this broker implements the portable
+	// workspace+$HOME bundle move endpoints (precheck, export, import) and
+	// WorkspaceSource="move-bundle" provision (ptone/scion#8960).
+	AgentMoveBundle bool `json:"agentMoveBundle,omitempty"`
 	// ReprovisionEmptyPerAgent indicates this broker's reprovision reuses an
 	// empty-per-agent agent's private workspace in place (same-broker
 	// `scion reincarnate`, miller79/scion#167). Set on every runtime: the
@@ -143,6 +147,9 @@ type BrokerCapabilities struct {
 	// max_turns or max_model_calls of 0 as "no limit" over an inherited one
 	// (ptone/scion#5605).
 	UnlimitedCountLimits bool `json:"unlimitedCountLimits,omitempty"`
+	// LimitCeilings indicates this broker enforces Hub-supplied LimitCeilings
+	// on create, start and restart.
+	LimitCeilings bool `json:"limitCeilings,omitempty"`
 	// ClearedResourceSubfields indicates this broker applies the resources
 	// sub-field entries of cleared_fields (api.ResourceSubPaths) at start
 	// (ptone/scion#5676).
@@ -163,6 +170,32 @@ type BrokerCapabilities struct {
 	// the newly provisioned agent's home directory under .scion/ before
 	// starting the harness (ptone/scion#8058).
 	HomeFiles bool `json:"homeFiles,omitempty"`
+	// GitHubTokenInstallationOnly indicates this broker honours the
+	// githubTokenInstallationOnly dispatch flag by refusing host-env
+	// passthrough and non-Hub config/bundle injection for blocked GitHub token
+	// keys (ptone/scion#8058).
+	GitHubTokenInstallationOnly bool `json:"githubTokenInstallationOnly,omitempty"`
+	// HubGHCredentialRef indicates this broker populates githubCredentialRef
+	// on Hub-resolved gh:// skills so it resolves GH_* project PATs locally
+	// when the Hub omits DownloadToken (ptone/scion#9549).
+	HubGHCredentialRef bool `json:"hubGhCredentialRef,omitempty"`
+	// AppSnapshots indicates this broker can realize immutable Scion Application
+	// snapshot mounts and SCION_APP_* environment variables (ptone/scion#11027).
+	AppSnapshots bool `json:"appSnapshots,omitempty"`
+	// GitSSHKey indicates this broker accepts ProvisionGitSSH over dispatch
+	// and clones SSH project remotes using the project key without host SSH
+	// fallback (ptone/scion#1421).
+	GitSSHKey bool `json:"gitSshKey,omitempty"`
+	// SCMSkillProviders lists the non-GitHub SCM providers whose skill refs
+	// this broker resolves directly via SCMSkillResolver (e.g. "gitlab",
+	// "azuredevops", "bitbucket"; ptone/scion#1421). The hub refuses to
+	// dispatch an agent with a matching skill ref to a broker that does not
+	// advertise the provider.
+	SCMSkillProviders []string `json:"scmSkillProviders,omitempty"`
+	// CaptureHold indicates this broker honours the captureHold delete query
+	// parameter and retains agent files with 409 capture_pending when
+	// unshipped trajectory capture remains (ptone/scion#10610).
+	CaptureHold bool `json:"captureHold,omitempty"`
 }
 
 // ProjectInfo is a summary of a project registered on this broker.
@@ -237,6 +270,7 @@ type AgentResponse struct {
 	StatusReason        string            `json:"statusReason,omitempty"`
 	Ready               bool              `json:"ready,omitempty"`
 	ContainerStatus     string            `json:"containerStatus,omitempty"`
+	RuntimeState        string            `json:"runtimeState,omitempty"`
 	Config              *AgentConfig      `json:"config,omitempty"`
 	Runtime             *AgentRuntime     `json:"runtimeInfo,omitempty"` // Renamed JSON tag to avoid conflict
 	Labels              map[string]string `json:"labels,omitempty"`
@@ -261,10 +295,16 @@ type AgentResponse struct {
 	// addendum v12 section 5): the template content hash, the harness and
 	// the effective model Start resolved, and the broker build. Older
 	// brokers omit them, and the hub then records nothing.
-	TemplateHash string `json:"templateHash,omitempty"`
-	Harness      string `json:"harness,omitempty"`
-	Model        string `json:"model,omitempty"`
-	BrokerBuild  string `json:"brokerBuild,omitempty"`
+	TemplateHash       string                       `json:"templateHash,omitempty"`
+	Harness            string                       `json:"harness,omitempty"`
+	Model              string                       `json:"model,omitempty"`
+	BrokerBuild        string                       `json:"brokerBuild,omitempty"`
+	MaxTurns           int                          `json:"maxTurns,omitempty"`
+	MaxModelCalls      int                          `json:"maxModelCalls,omitempty"`
+	MaxDuration        string                       `json:"maxDuration,omitempty"`
+	RunDeadline        string                       `json:"runDeadline,omitempty"`
+	LimitsClampedBy    []string                     `json:"limitsClampedBy,omitempty"`
+	KubernetesIdentity *api.AgentKubernetesIdentity `json:"kubernetesIdentity,omitempty"`
 }
 
 // AgentConfig contains agent configuration details.
@@ -297,6 +337,15 @@ type ListAgentsResponse struct {
 }
 
 // CreateAgentRequest is the request body for creating an agent.
+// RemoteInitFirewall carries the hub's operator-authoritative egress firewall
+// policy on create, start, and restart dispatches. It is read only from the
+// top-level request field (never from Config, InlineConfig, or env),
+// re-validated on receipt, and unioned with the broker's own policy.
+type RemoteInitFirewall struct {
+	AllowDomains []string `json:"allowDomains,omitempty"`
+	AllowSSH     bool     `json:"allowSsh,omitempty"`
+}
+
 type CreateAgentRequest struct {
 	// workspaceAbsentAtAdmission is set by createAgent when the hub-managed
 	// project path ~/.scion/projects/<slug> did not exist when the request
@@ -348,7 +397,7 @@ type CreateAgentRequest struct {
 
 	// ResolvedSecrets contains type-aware secrets resolved by the Hub.
 	// These are projected into the agent container based on their type
-	// (environment variable, file, or variable).
+	// (environment variable or file).
 	ResolvedSecrets []api.ResolvedSecret `json:"resolvedSecrets,omitempty"`
 
 	// CreatorName is the human-readable identity of who created this agent.
@@ -396,6 +445,11 @@ type CreateAgentRequest struct {
 	// reincarnation ID: the provision writes it into the agent directory it
 	// creates as the move marker (agent.MoveMarkerFile).
 	MoveReincarnationID string `json:"moveReincarnationId,omitempty"`
+	// WorkspaceSource, when set to api.WorkspaceSourceMoveBundle
+	// ("move-bundle") on a ProvisionOnly fresh-agent-dir move provision,
+	// leaves the workspace directory empty (no clone, no empty-repo init)
+	// while rendering $HOME normally so move-bundle/import can populate it.
+	WorkspaceSource string `json:"workspaceSource,omitempty"`
 	// ProjectPath is the local filesystem path to the project on this runtime broker.
 	// This is provided by the Hub from the project provider record.
 	ProjectPath string `json:"projectPath,omitempty"`
@@ -418,6 +472,11 @@ type CreateAgentRequest struct {
 	// When set, the broker creates the workspace at ~/.scion.projects/<slug>/
 	// instead of the default worktree-based path.
 	ProjectSlug string `json:"projectSlug,omitempty"`
+
+	// InitFirewall carries the hub's operator-authoritative egress firewall
+	// policy. Re-validated and unioned with the broker's own init_firewall
+	// policy before rendering into netns-setup argv.
+	InitFirewall *RemoteInitFirewall `json:"initFirewall,omitempty"`
 
 	// GatherEnv indicates the broker should evaluate env completeness before starting.
 	// If required keys are missing, the broker returns HTTP 202 with EnvRequirementsResponse
@@ -451,6 +510,10 @@ type CreateAgentRequest struct {
 	// Resolved by the Hub from the project record and passed to the broker
 	// so it can provision host-side directories and inject volume mounts.
 	SharedDirs []api.SharedDir `json:"sharedDirs,omitempty"`
+
+	// AppSnapshot carries the bound Scion Application snapshot to mount
+	// read-only into the agent container (ptone/scion#11027).
+	AppSnapshot *api.AppSnapshotMount `json:"appSnapshot,omitempty"`
 
 	// WorkspaceMode is the resolved workspace sharing mode for the project
 	// (e.g. "shared", "per-agent", "worktree-per-agent"). Threaded from the
@@ -494,6 +557,16 @@ type CreateAgentRequest struct {
 	// write under .scion/ in the newly provisioned agent's home directory on
 	// create only (ptone/scion#8058). Content is base64-encoded on the wire.
 	HomeFiles []api.HomeFile `json:"homeFiles,omitempty"`
+
+	// GitHubTokenInstallationOnly instructs the broker to strip blocked GitHub
+	// token env keys from broker host-env passthrough and non-Hub config layers
+	// (Stage 2 §5.1a, ptone/scion#8058).
+	GitHubTokenInstallationOnly bool `json:"githubTokenInstallationOnly,omitempty"`
+
+	// GitSSH carries the project's verified SSH private key and pinned
+	// known_hosts lines for an SSH project remote (design §3.9.3, P7b).
+	// Held in memory only and never logged.
+	GitSSH *api.ProvisionGitSSH `json:"git_ssh,omitempty"`
 }
 
 // CreateAgentConfig contains configuration for agent creation.
@@ -776,6 +849,16 @@ func effectiveBrokerBuild(info api.AgentInfo) string {
 	return version.Short()
 }
 
+// effectiveKubernetesIdentity echoes the resolved Kubernetes pod identity
+// only when the start that produced info resolved the agent's configuration
+// (matching effectiveBrokerBuild: omitted on already-running and list responses).
+func effectiveKubernetesIdentity(info api.AgentInfo) *api.AgentKubernetesIdentity {
+	if !info.ConfigResolved {
+		return nil
+	}
+	return info.KubernetesIdentity.Clone()
+}
+
 // AgentInfoToResponse converts an api.AgentInfo to an AgentResponse.
 func AgentInfoToResponse(info api.AgentInfo) AgentResponse {
 	phase := info.Phase
@@ -832,6 +915,12 @@ func AgentInfoToResponse(info api.AgentInfo) AgentResponse {
 		Harness:               info.Harness,
 		Model:                 info.Model,
 		BrokerBuild:           effectiveBrokerBuild(info),
+		MaxTurns:              info.EffectiveMaxTurns,
+		MaxModelCalls:         info.EffectiveMaxModelCalls,
+		MaxDuration:           info.EffectiveMaxDuration,
+		RunDeadline:           info.EffectiveRunDeadline,
+		LimitsClampedBy:       append([]string(nil), info.LimitsClampedBy...),
+		KubernetesIdentity:    effectiveKubernetesIdentity(info),
 		Image:                 info.Image,
 		RuntimeType:           info.Runtime,
 		Profile:               info.Profile,
@@ -840,6 +929,7 @@ func AgentInfoToResponse(info api.AgentInfo) AgentResponse {
 		Phase:                 phase,
 		Activity:              activity,
 		ContainerStatus:       info.ContainerStatus,
+		RuntimeState:          info.RuntimeState,
 		Labels:                info.Labels,
 		CreatedAt:             info.Created,
 		Ready:                 phase == string(state.PhaseRunning),

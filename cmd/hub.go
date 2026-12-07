@@ -48,7 +48,10 @@ import (
 )
 
 var (
-	hubOutputJSON bool
+	hubProjectsLimit = 500
+	hubProjectsAll   bool
+	hubBrokersLimit  = 50
+	hubBrokersAll    bool
 )
 
 // hubCmd represents the hub command
@@ -386,12 +389,12 @@ func init() {
 	hubBrokersCmd.AddCommand(hubBrokersDeleteCmd)
 
 	// Common flags
-	hubStatusCmd.Flags().BoolVar(&hubOutputJSON, "json", false, "Output in JSON format")
-	hubProjectsCmd.Flags().BoolVar(&hubOutputJSON, "json", false, "Output in JSON format")
-	hubBrokersCmd.Flags().BoolVar(&hubOutputJSON, "json", false, "Output in JSON format")
+	hubProjectsCmd.Flags().IntVar(&hubProjectsLimit, "limit", 500, "Maximum number of projects to show")
+	hubProjectsCmd.Flags().BoolVar(&hubProjectsAll, "all", false, "Return all projects without a limit")
+	hubBrokersCmd.Flags().IntVar(&hubBrokersLimit, "limit", 50, "Maximum number of runtime brokers to show")
+	hubBrokersCmd.Flags().BoolVar(&hubBrokersAll, "all", false, "Return all runtime brokers without a limit")
 
 	// Project subcommand flags
-	hubProjectsInfoCmd.Flags().BoolVar(&hubOutputJSON, "json", false, "Output in JSON format")
 	hubProjectsDeleteCmd.Flags().BoolVarP(&autoConfirm, "yes", "y", false, "Answer Yes to the confirmation prompt (required to confirm when stdin is not a terminal)")
 	hubProjectsDeleteCmd.Flags().BoolVar(&nonInteractive, "non-interactive", false, "Non-interactive mode: implies --yes (answers Yes to every confirmation), errors on ambiguous prompts")
 	hubProjectsDeleteCmd.Flags().BoolVar(&hubProjectsDeleteForce, "force", false, "Delete the project even while it has agents that are not deleted yet; their records are removed and runtime deletes are best-effort")
@@ -400,13 +403,11 @@ func init() {
 	hubProjectCreateCmd.Flags().StringVar(&hubProjectCreateName, "name", "", "Human-friendly display name (defaults to repo name)")
 	hubProjectCreateCmd.Flags().StringVar(&hubProjectCreateBranch, "branch", "", "Base branch for the project (defaults to detected default branch, or main)")
 	hubProjectCreateCmd.Flags().StringVar(&hubProjectCreateMode, "workspace-mode", "", "Workspace mode: shared, per-agent or worktree-per-agent (git only); set at create time only")
-	hubProjectCreateCmd.Flags().BoolVar(&hubOutputJSON, "json", false, "Output in JSON format")
 	_ = hubProjectCreateCmd.RegisterFlagCompletionFunc("workspace-mode", func(*cobra.Command, []string, string) ([]string, cobra.ShellCompDirective) {
 		return []string{"shared", "per-agent", "worktree-per-agent"}, cobra.ShellCompDirectiveNoFileComp
 	})
 
 	// Broker subcommand flags
-	hubBrokersInfoCmd.Flags().BoolVar(&hubOutputJSON, "json", false, "Output in JSON format")
 	hubBrokersDeleteCmd.Flags().BoolVarP(&autoConfirm, "yes", "y", false, "Answer Yes to the confirmation prompt (required to confirm when stdin is not a terminal)")
 	hubBrokersDeleteCmd.Flags().BoolVar(&nonInteractive, "non-interactive", false, "Non-interactive mode: implies --yes (answers Yes to every confirmation), errors on ambiguous prompts")
 }
@@ -459,14 +460,9 @@ func isLocalhostEndpoint(endpoint string) bool {
 	return hubsync.IsLocalhostEndpoint(endpoint)
 }
 
-// isInAgentContext reports whether this process is running inside a
-// hub-provisioned agent container (SCION_AGENT_SLUG or the legacy
-// SCION_AGENT_NAME is set). In that context, the on-disk agent token is the
-// identity this process authenticates as — agent-identity-scoped Hub routes
-// (e.g. the outbound-message endpoint) reject dev auth outright, so it must
-// never be substituted for a real agent token here.
+// isInAgentContext is hubsync.InAgentContext.
 func isInAgentContext() bool {
-	return os.Getenv("SCION_AGENT_SLUG") != "" || os.Getenv("SCION_AGENT_NAME") != ""
+	return hubsync.InAgentContext()
 }
 
 // readAgentTokenFile reads the canonical agent token from ~/.scion/scion-token.
@@ -645,23 +641,16 @@ func hubClientForEndpoint(settings *config.Settings, endpoint string) (hubclient
 // the credential itself.
 const (
 	hubAuthSourceHubProfile     = "hub_profile"
-	hubAuthSourceStoredLogin    = "stored_login"
-	hubAuthSourceAgentTokenFile = "agent_token_file"
-	hubAuthSourceEnvAuthToken   = "env_auth_token"
-	hubAuthSourceEnvHubToken    = "env_hub_token"
-	hubAuthSourceDev            = "dev"
+	hubAuthSourceStoredLogin    = hubsync.AuthSourceStoredLogin
+	hubAuthSourceAgentTokenFile = hubsync.AuthSourceAgentTokenFile
+	hubAuthSourceEnvAuthToken   = hubsync.AuthSourceEnvAuthToken
+	hubAuthSourceEnvHubToken    = hubsync.AuthSourceEnvHubToken
+	hubAuthSourceDev            = hubsync.AuthSourceDev
 	// hubAuthSourceTransport: no Hub credential, only the transport
-	// (proxy) credential that hubclient.New adds from the environment.
+	// (proxy) credential from the environment or hubs.<name>.transport.
 	hubAuthSourceTransport = "transport"
 	hubAuthSourceNone      = "none"
 )
-
-// transportAuthActive reports whether hubclient.New will add a transport
-// (proxy) credential from the environment, as noCredentialAuthInfo does.
-func transportAuthActive() bool {
-	src, err := transportauth.FromEnv()
-	return err == nil && src != nil
-}
 
 // getHubClientWithAuthSource is getHubClient that also names the source
 // of the credential the client sends (a hubAuthSource value).
@@ -681,94 +670,14 @@ func getHubClientWithAuthSource(settings *config.Settings) (hubclient.Client, st
 
 // hubClientAndAuthSourceForEndpoint is hubClientForEndpoint that also
 // names the source of the credential it chose (a hubAuthSource value).
+// Auth priority is delegated to hubsync.SelectHubCredential (shared with
+// hubsync.createHubClient, ptone/scion#2213), and effective-hub transport
+// auth (environment or hubs.<name>.transport) is applied via
+// resolveEffectiveHubTransport (ptone/scion#9808).
 func hubClientAndAuthSourceForEndpoint(settings *config.Settings, endpoint string) (hubclient.Client, string, error) {
-	var opts []hubclient.Option
-	source := ""
-
 	// Get auth info for logging
 	info := getAuthInfo(settings, endpoint)
-
-	// Add authentication - check in priority order.
-	// Note: hub.token and hub.apiKey are deprecated and no longer used for auth.
-	// Auth priority: OAuth credentials > scion-token file > SCION_AUTH_TOKEN env > SCION_HUB_TOKEN env >
-	// auto dev auth, which applies to a loopback hub only (isLocalhostEndpoint).
-	// Exception: for localhost endpoints, dev auth takes priority over non-dev agent tokens
-	// to avoid stale scion-token files from previous remote hub connections. This exception
-	// is suppressed for hub-managed agents (config.IsHubManagedAgent()) — see the matching
-	// comment on createHubClient in pkg/hubsync/sync.go for why.
-	authConfigured := false
-
-	// An explicit token bound to this endpoint (--hub-config) outranks
-	// every other source.
-	if token := hubsync.ExplicitHubToken(endpoint); token != "" {
-		opts = append(opts, hubclient.WithBearerToken(token))
-		authConfigured = true
-	}
-
-	// Check for OAuth credentials from scion hub auth login
-	if accessToken := credentials.GetAccessToken(endpoint); !authConfigured && accessToken != "" {
-		opts = append(opts, hubclient.WithBearerToken(accessToken))
-		authConfigured = true
-		source = hubAuthSourceStoredLogin
-	}
-
-	// Check for agent auth token from canonical token file, then bootstrap env var.
-	// See isInAgentContext: inside an agent container the on-disk token must
-	// not be shadowed by dev auth, even on localhost.
-	if !authConfigured {
-		if token := readAgentTokenFile(); token != "" {
-			if !apiclient.IsDevToken(token) && isLocalhostEndpoint(endpoint) && !config.IsHubManagedAgent() && !isInAgentContext() {
-				if devToken := apiclient.ResolveDevToken(); devToken != "" {
-					opts = append(opts, hubclient.WithBearerToken(devToken))
-					authConfigured = true
-					source = hubAuthSourceDev
-				}
-			}
-			if !authConfigured {
-				opts = append(opts, hubclient.WithAgentToken(token))
-				authConfigured = true
-				source = hubAuthSourceAgentTokenFile
-			}
-		} else if token := os.Getenv("SCION_AUTH_TOKEN"); token != "" {
-			opts = append(opts, hubclient.WithAgentToken(token))
-			authConfigured = true
-			source = hubAuthSourceEnvAuthToken
-		}
-	}
-
-	// Check for legacy agent-mode token (running inside a container)
-	if !authConfigured {
-		if token := os.Getenv("SCION_HUB_TOKEN"); token != "" {
-			opts = append(opts, hubclient.WithBearerToken(token))
-			authConfigured = true
-			source = hubAuthSourceEnvHubToken
-		}
-	}
-
-	// Fallback to auto dev auth if no explicit auth configured
-	// This checks SCION_DEV_TOKEN env var and ~/.scion/dev-token file. A
-	// dev token is valid only on the local workstation server that wrote
-	// it, so it is sent only to a loopback hub (as scopeDevAuth reports).
-	if !authConfigured {
-		// The source names what is actually sent: dev only when the
-		// development credential is sent; otherwise the transport
-		// credential hubclient.New may add, or nothing.
-		devSent := false
-		if isLocalhostEndpoint(endpoint) {
-			opts = append(opts, hubclient.WithAutoDevAuth())
-			// getAuthInfo above reached the same development credential
-			// lookup, so its result says whether one is sent.
-			devSent = info.IsDevAuth
-		}
-		switch {
-		case devSent:
-			source = hubAuthSourceDev
-		case transportAuthActive():
-			source = hubAuthSourceTransport
-		default:
-			source = hubAuthSourceNone
-		}
-	}
+	sel := hubsync.SelectHubCredential(endpoint)
 
 	util.Debugf("Hub client auth: %s (source: %s)", info.Method, info.Source)
 	util.Debugf("Hub endpoint: %s", config.RedactURL(endpoint))
@@ -777,13 +686,39 @@ func hubClientAndAuthSourceForEndpoint(settings *config.Settings, endpoint strin
 	// The one exception is the broker-injected agent token sent to exactly
 	// the broker-injected endpoint inside a hub-managed agent
 	// (hubsync.NewInjectedAgentHubClient checks all of that itself).
-	if source == hubAuthSourceAgentTokenFile || source == hubAuthSourceEnvAuthToken {
+	if sel.Kind == hubsync.CredentialKindAgentToken {
 		if c, ok := hubsync.NewInjectedAgentHubClient(endpoint, hubClientTimeout); ok {
-			return c, source, nil
+			return c, sel.Source, nil
 		}
 	}
 
-	opts = append(opts, hubclient.WithTimeout(hubClientTimeout))
+	// Apply the transport rule before resolving any transport-layer credential
+	// (which may initialize ADC or hit the metadata server).
+	if err := checkUserHubTransport(endpoint); err != nil {
+		return nil, "", err
+	}
+
+	opts := []hubclient.Option{hubclient.WithTimeout(hubClientTimeout)}
+	if sel.Option != nil {
+		opts = append(opts, sel.Option)
+	}
+
+	transportSrc, transportMode, err := resolveEffectiveHubTransport(endpoint)
+	if err != nil {
+		return nil, "", err
+	}
+	if transportSrc != nil {
+		opts = append(opts, hubclient.WithTransportAuth(transportSrc, transportMode))
+	}
+
+	source := sel.Source
+	if source == "" {
+		if transportSrc != nil {
+			source = hubAuthSourceTransport
+		} else {
+			source = hubAuthSourceNone
+		}
+	}
 
 	c, err := newUserHubClient(endpoint, opts...)
 	return c, source, err
@@ -927,10 +862,6 @@ func hubStatusName(c *config.CLIContext, endpoint string) string {
 }
 
 func runHubStatus(cmd *cobra.Command, args []string) error {
-	// Bridge --json flag to global --format
-	if hubOutputJSON {
-		outputFormat = "json"
-	}
 
 	// With a hub profile, report the profile session and gate on it.
 	if hubProfileSelected() {
@@ -1370,8 +1301,11 @@ func getContextProjectJSON(client hubclient.Client, t useTarget, authVerified bo
 }
 
 // printProjectBrokers prints the runtime brokers of a hub project for hub
-// status.
+// status. Skipped in agent mode because runtime broker listing is user-only.
 func printProjectBrokers(ctx context.Context, client hubclient.Client, projectID string) {
+	if resolveMode() == ModeAgent {
+		return
+	}
 	brokersResp, err := client.RuntimeBrokers().List(ctx, &hubclient.ListBrokersOptions{
 		ProjectID: projectID,
 	})
@@ -1505,8 +1439,12 @@ func getProjectContextJSON(client hubclient.Client, projectPath string, isGlobal
 }
 
 // addProjectBrokersJSON adds the runtime brokers of a hub project to a hub
-// status projectContext.
+// status projectContext. Skipped in agent mode because runtime broker listing
+// is user-only.
 func addProjectBrokersJSON(ctx context.Context, client hubclient.Client, projectID string, result map[string]interface{}) {
+	if resolveMode() == ModeAgent {
+		return
+	}
 	brokersResp, err := client.RuntimeBrokers().List(ctx, &hubclient.ListBrokersOptions{
 		ProjectID: projectID,
 	})
@@ -1527,14 +1465,17 @@ func addProjectBrokersJSON(ctx context.Context, client hubclient.Client, project
 }
 
 func runHubProjects(cmd *cobra.Command, args []string) error {
-	// Bridge --json flag to global --format
-	if hubOutputJSON {
-		outputFormat = "json"
-	}
 
 	// If a project name is provided, show info for that project
 	if len(args) == 1 {
+		if hubProjectsAll || (cmd != nil && cmd.Flags().Changed("limit")) {
+			return fmt.Errorf("cannot use --limit or --all when specifying a project name or ID")
+		}
 		return runHubProjectsInfo(cmd, args)
+	}
+
+	if err := validateListLimitFlags(cmd, hubProjectsLimit, hubProjectsAll, "limit", "all"); err != nil {
+		return err
 	}
 
 	_, client, err := loadHubClient()
@@ -1542,19 +1483,43 @@ func runHubProjects(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := listRequestContext(cmdContext(cmd), hubProjectsAll)
 	defer cancel()
 
-	resp, err := client.Projects().List(ctx, nil)
+	pageRes, err := fetchListPages(ctx, hubProjectsLimit, hubProjectsAll, 1000, func(ctx context.Context, pageLimit int, cursor string) ([]hubclient.Project, string, int, error) {
+		resp, err := client.Projects().List(ctx, &hubclient.ListProjectsOptions{
+			Page: apiclient.PageOptions{
+				Limit:  pageLimit,
+				Cursor: cursor,
+			},
+		})
+		if err != nil {
+			return nil, "", 0, err
+		}
+		return resp.Projects, resp.Page.NextCursor, resp.Page.TotalCount, nil
+	})
 	if err != nil {
 		return fmt.Errorf("failed to list projects: %w", err)
 	}
 
 	if isJSONOutput() {
-		return outputJSON(resp.Projects)
+		out := struct {
+			Projects  []hubclient.Project `json:"projects"`
+			Total     int                 `json:"total"`
+			Truncated bool                `json:"truncated"`
+		}{
+			Projects:  pageRes.Items,
+			Total:     pageRes.TotalCount,
+			Truncated: pageRes.Truncated,
+		}
+		if err := outputJSON(out); err != nil {
+			return err
+		}
+		printListTruncationNotice(os.Stderr, len(pageRes.Items), pageRes.TotalCount, pageRes.Truncated, "projects", "limit", "all")
+		return nil
 	}
 
-	if len(resp.Projects) == 0 {
+	if len(pageRes.Items) == 0 {
 		fmt.Println("No projects found")
 		return nil
 	}
@@ -1570,7 +1535,7 @@ func runHubProjects(cmd *cobra.Command, args []string) error {
 
 	fmt.Printf("%-36s  %-20s  %-10s  %-20s  %s\n", "ID", "NAME", "AGENTS", "DEFAULT BROKER", "GIT REMOTE")
 	fmt.Printf("%-36s  %-20s  %-10s  %-20s  %s\n", "------------------------------------", "--------------------", "----------", "--------------------", "----------")
-	for _, g := range resp.Projects {
+	for _, g := range pageRes.Items {
 		gitRemote := g.GitRemote
 		if len(gitRemote) > 40 {
 			gitRemote = gitRemote[:37] + "..."
@@ -1582,14 +1547,11 @@ func runHubProjects(cmd *cobra.Command, args []string) error {
 		fmt.Printf("%-36s  %-20s  %-10d  %-20s  %s\n", g.ID, truncate(g.Name, 20), g.AgentCount, truncate(brokerDisplay, 20), gitRemote)
 	}
 
+	printListTruncationNotice(os.Stderr, len(pageRes.Items), pageRes.TotalCount, pageRes.Truncated, "projects", "limit", "all")
 	return nil
 }
 
 func runHubProjectsInfo(cmd *cobra.Command, args []string) error {
-	// Bridge --json flag to global --format
-	if hubOutputJSON {
-		outputFormat = "json"
-	}
 
 	projectName, client, uat, err := hubProjectsTarget(args)
 	if err != nil {
@@ -1863,10 +1825,6 @@ func runHubProjectsDelete(cmd *cobra.Command, args []string) error {
 }
 
 func runHubProjectCreate(cmd *cobra.Command, args []string) error {
-	// Bridge --json flag to global --format
-	if hubOutputJSON {
-		outputFormat = "json"
-	}
 
 	if len(args) == 0 {
 		return runHubProjectCreateHubManaged()
@@ -2226,9 +2184,8 @@ func valueOrDefault(value, defaultVal string) string {
 }
 
 func runHubBrokers(cmd *cobra.Command, args []string) error {
-	// Bridge --json flag to global --format
-	if hubOutputJSON {
-		outputFormat = "json"
+	if err := validateListLimitFlags(cmd, hubBrokersLimit, hubBrokersAll, "limit", "all"); err != nil {
+		return err
 	}
 
 	_, client, err := loadHubClient()
@@ -2236,26 +2193,50 @@ func runHubBrokers(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := listRequestContext(cmdContext(cmd), hubBrokersAll)
 	defer cancel()
 
-	resp, err := client.RuntimeBrokers().List(ctx, nil)
+	pageRes, err := fetchListPages(ctx, hubBrokersLimit, hubBrokersAll, 200, func(ctx context.Context, pageLimit int, cursor string) ([]hubclient.RuntimeBroker, string, int, error) {
+		resp, err := client.RuntimeBrokers().List(ctx, &hubclient.ListBrokersOptions{
+			Page: apiclient.PageOptions{
+				Limit:  pageLimit,
+				Cursor: cursor,
+			},
+		})
+		if err != nil {
+			return nil, "", 0, err
+		}
+		return resp.Brokers, resp.Page.NextCursor, resp.Page.TotalCount, nil
+	})
 	if err != nil {
 		return fmt.Errorf("failed to list brokers: %w", err)
 	}
 
 	if isJSONOutput() {
-		return outputJSON(resp.Brokers)
+		out := struct {
+			Brokers   []hubclient.RuntimeBroker `json:"brokers"`
+			Total     int                       `json:"total"`
+			Truncated bool                      `json:"truncated"`
+		}{
+			Brokers:   pageRes.Items,
+			Total:     pageRes.TotalCount,
+			Truncated: pageRes.Truncated,
+		}
+		if err := outputJSON(out); err != nil {
+			return err
+		}
+		printListTruncationNotice(os.Stderr, len(pageRes.Items), pageRes.TotalCount, pageRes.Truncated, "runtime brokers", "limit", "all")
+		return nil
 	}
 
-	if len(resp.Brokers) == 0 {
+	if len(pageRes.Items) == 0 {
 		fmt.Println("No runtime brokers found")
 		return nil
 	}
 
 	fmt.Printf("%-36s  %-20s  %-34s  %-10s  %-12s  %s\n", "ID", "NAME", "TARGET", "STATUS", "AUTO-PROVIDE", "LAST SEEN")
 	fmt.Printf("%-36s  %-20s  %-34s  %-10s  %-12s  %s\n", "------------------------------------", "--------------------", "----------------------------------", "----------", "------------", "---------------")
-	for _, h := range resp.Brokers {
+	for _, h := range pageRes.Items {
 		lastSeen := "-"
 		if !h.LastHeartbeat.IsZero() {
 			lastSeen = clitime.Ago(h.LastHeartbeat)
@@ -2268,14 +2249,11 @@ func runHubBrokers(cmd *cobra.Command, args []string) error {
 		fmt.Printf("%-36s  %-20s  %-34s  %-10s  %-12s  %s\n", h.ID, truncate(h.Name, 20), target, h.Status, autoProvide, lastSeen)
 	}
 
+	printListTruncationNotice(os.Stderr, len(pageRes.Items), pageRes.TotalCount, pageRes.Truncated, "runtime brokers", "limit", "all")
 	return nil
 }
 
 func runHubBrokersInfo(cmd *cobra.Command, args []string) error {
-	// Bridge --json flag to global --format
-	if hubOutputJSON {
-		outputFormat = "json"
-	}
 
 	// Resolve project path to find project settings
 	resolvedPath, _, err := config.ResolveProjectPath(projectPath)
@@ -2850,17 +2828,6 @@ func runHubLink(cmd *cobra.Command, args []string) error {
 	if err := config.UpdateSetting(resolvedPath, "hub.linked", "true", isGlobal); err != nil {
 		return fmt.Errorf("failed to save linked state: %w", err)
 	}
-	if !isGlobal {
-		// A git project records its repo root, so that project discovery
-		// can tell its config from an orphaned one.
-		if err := config.RecordGitWorkspace(resolvedPath); err != nil {
-			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Warning: failed to record the workspace path: %v\n", err)
-		}
-	}
-	// A project the removed 'scion hub disable' (or hub.local_only) turned
-	// off gets the one-time notice, and the stale switch is cleared, as on
-	// the first command after upgrading.
-	hubsync.ClearStaleModeSettings(os.Stderr, resolvedPath, isGlobal)
 
 	// Record the link in the hub list: the project resolves to this hub
 	// from now on, whatever hub is current. No hub endpoint is written to
@@ -2881,31 +2848,6 @@ func runHubLink(cmd *cobra.Command, args []string) error {
 
 	fmt.Println()
 	fmt.Printf("Project '%s' is now linked to the Hub.\n", projectName)
-
-	// Offer to import agents left in .scion/agents from local-only mode,
-	// only when there are any the Hub does not know. Only registrations are
-	// offered; hub agents missing locally are not removed.
-	hubCtx := &hubsync.HubContext{
-		Client:      client,
-		Endpoint:    endpoint,
-		Settings:    settings,
-		ProjectID:   effectiveHubProjectID,
-		ProjectPath: resolvedPath,
-		IsGlobal:    isGlobal,
-	}
-	if local, err := hubsync.GetLocalAgents(resolvedPath); err == nil && len(local) > 0 {
-		syncResult, err := hubsync.CompareAgents(ctx, hubCtx)
-		if err != nil {
-			fmt.Printf("Warning: failed to compare agents: %v\n", err)
-		} else if len(syncResult.ToRegister) > 0 {
-			plan := &hubsync.SyncResult{ToRegister: syncResult.ToRegister, ServerTime: syncResult.ServerTime}
-			if hubsync.ShowSyncAfterLinkPrompt(autoConfirm) && hubsync.ShowSyncPlan(plan, autoConfirm) {
-				if err := hubsync.ExecuteSync(ctx, hubCtx, plan, autoConfirm); err != nil {
-					fmt.Printf("Warning: failed to sync agents: %v\n", err)
-				}
-			}
-		}
-	}
 
 	// Offer to sync project templates to Hub
 	offerTemplateSyncOnLinkFn(resolvedPath, endpoint, effectiveHubProjectID, isGlobal)

@@ -47,7 +47,9 @@ var (
 	triggerPresetApplyDispatch      bool
 	triggerPresetApplyDispatchFlags dispatchAgentFlagValues
 	triggerPresetApplyComment       string
+	triggerPresetApplyReplyInThread bool
 	triggerPresetApplyDryRun        bool
+	triggerPresetApplyStrict        bool
 )
 
 var triggerPresetCmd = &cobra.Command{
@@ -59,7 +61,7 @@ var triggerPresetCmd = &cobra.Command{
 var triggerPresetListCmd = &cobra.Command{
 	Use:   "list",
 	Short: "List available trigger rule presets",
-	Long:  `List trigger rule presets registered on the Hub, optionally filtered by event source (for example --source github).`,
+	Long:  `List trigger rule presets registered on the Hub, optionally filtered by event source (for example --source github or --source jira).`,
 	RunE:  runTriggerPresetList,
 }
 
@@ -331,16 +333,28 @@ func parsePresetListValue(key, raw string) ([]string, error) {
 }
 
 func validateTriggerPresetApplyAction(cmd *cobra.Command, dryRun bool) (hubclient.TriggerActionSpec, []string, error) {
-	if (cmd != nil && cmd.Flags().Changed("comment")) || strings.TrimSpace(triggerPresetApplyComment) != "" {
-		return hubclient.TriggerActionSpec{}, nil, newUsageError(`action "github.comment" is not yet available; supported actions: message, dispatch-agent`)
+	actionExplicit := cmd != nil && cmd.Flags().Changed("action")
+	commentExplicit := cmd != nil && cmd.Flags().Changed("comment")
+	ackCommentExplicit := cmd != nil && cmd.Flags().Changed("ack-comment")
+	commentSet := commentExplicit || triggerPresetApplyComment != ""
+
+	if triggerPresetApplyReplyInThread && !commentSet {
+		return hubclient.TriggerActionSpec{}, nil, newUsageError("--reply-in-thread requires --comment")
 	}
+	if triggerPresetApplyDispatch && commentSet {
+		return hubclient.TriggerActionSpec{}, nil, newUsageError("--dispatch and --comment cannot be used together")
+	}
+
 	rawAction := strings.TrimSpace(triggerPresetApplyAction)
-	if rawAction == "github.comment" {
-		return hubclient.TriggerActionSpec{}, nil, newUsageError(`action "github.comment" is not yet available; supported actions: message, dispatch-agent`)
+	if commentSet {
+		if actionExplicit && rawAction != "github.comment" {
+			return hubclient.TriggerActionSpec{}, nil, newUsageError("--comment cannot be used with --action %s", triggerTerminalText(rawAction, false))
+		}
+		rawAction = "github.comment"
 	}
 	if triggerPresetApplyDispatch {
-		if rawAction != "" && rawAction != "message" && rawAction != "dispatch-agent" && rawAction != "dispatch_agent" {
-			return hubclient.TriggerActionSpec{}, nil, newUsageError(`unsupported action %q; supported actions: message, dispatch-agent`, rawAction)
+		if actionExplicit && rawAction != "dispatch-agent" && rawAction != "dispatch_agent" {
+			return hubclient.TriggerActionSpec{}, nil, newUsageError("--dispatch cannot be used with --action %s", triggerTerminalText(rawAction, false))
 		}
 		rawAction = "dispatch-agent"
 	}
@@ -349,7 +363,7 @@ func validateTriggerPresetApplyAction(cmd *cobra.Command, dryRun bool) (hubclien
 		return hubclient.TriggerActionSpec{}, nil, err
 	}
 	if dryRun {
-		return hubclient.TriggerActionSpec{}, nil, nil
+		return hubclient.TriggerActionSpec{Type: actionKind}, nil, nil
 	}
 
 	if strings.TrimSpace(triggerPresetApplyName) == "" {
@@ -361,12 +375,31 @@ func validateTriggerPresetApplyAction(cmd *cobra.Command, dryRun bool) (hubclien
 		if badFlag, ok := hasMessageFlagValues(triggerPresetApplyAgent, triggerPresetApplyMessage, triggerPresetApplyInterrupt, triggerPresetApplyWake, triggerPresetApplyPlain); ok {
 			return hubclient.TriggerActionSpec{}, nil, newUsageError("%s cannot be used with --action dispatch-agent", badFlag)
 		}
+		if ackCommentExplicit && strings.TrimSpace(triggerPresetApplyDispatchFlags.ackComment) == "" {
+			return hubclient.TriggerActionSpec{}, nil, newUsageError("--ack-comment cannot be empty")
+		}
 		allowExplicit := cmd != nil && cmd.Flags().Changed("allow")
 		return buildDispatchAgentActionSpec(&triggerPresetApplyDispatchFlags, allowExplicit)
+
+	case "github.comment":
+		if badFlag, ok := hasMessageFlagValues(triggerPresetApplyAgent, triggerPresetApplyMessage, triggerPresetApplyInterrupt, triggerPresetApplyWake, triggerPresetApplyPlain); ok {
+			return hubclient.TriggerActionSpec{}, nil, newUsageError("%s cannot be used with --action github.comment", badFlag)
+		}
+		if badFlag, ok := hasDispatchAgentFlagValues(&triggerPresetApplyDispatchFlags); ok {
+			return hubclient.TriggerActionSpec{}, nil, newUsageError("%s cannot be used with --action github.comment", badFlag)
+		}
+		if ackCommentExplicit {
+			return hubclient.TriggerActionSpec{}, nil, newUsageError("--ack-comment cannot be used with --action github.comment")
+		}
+		allowExplicit := cmd != nil && cmd.Flags().Changed("allow")
+		return buildGitHubCommentActionSpec(triggerPresetApplyComment, triggerPresetApplyReplyInThread, triggerPresetApplyDispatchFlags.allow, allowExplicit)
 
 	default:
 		if badFlag, ok := hasDispatchAgentFlagValues(&triggerPresetApplyDispatchFlags); ok {
 			return hubclient.TriggerActionSpec{}, nil, newUsageError("%s cannot be used with --action message", badFlag)
+		}
+		if ackCommentExplicit {
+			return hubclient.TriggerActionSpec{}, nil, newUsageError("--ack-comment cannot be used with --action message")
 		}
 		if cmd != nil && cmd.Flags().Changed("allow") {
 			return hubclient.TriggerActionSpec{}, nil, newUsageError("--allow cannot be used with --action message")
@@ -473,7 +506,7 @@ func runTriggerPresetApply(cmd *cobra.Command, args []string) error {
 		return newUsageError("preset ID is required")
 	}
 
-	action, derivedUntrusted, err := validateTriggerPresetApplyAction(cmd, triggerPresetApplyDryRun)
+	action, _, err := validateTriggerPresetApplyAction(cmd, triggerPresetApplyDryRun)
 	if err != nil {
 		return err
 	}
@@ -488,6 +521,11 @@ func runTriggerPresetApply(cmd *cobra.Command, args []string) error {
 		hubCtx, ctx, cancel, err = triggerPresetHubContextFn()
 		if err != nil {
 			return err
+		}
+		// Best-effort: a linked project lets project-scoped presets resolve
+		// server-side fields. Outside a linked project compile statelessly.
+		if id, idErr := GetProjectID(hubCtx); idErr == nil {
+			projectID = id
 		}
 	} else {
 		hubCtx, projectID, ctx, cancel, err = triggerHubContextFn()
@@ -517,11 +555,20 @@ func runTriggerPresetApply(cmd *cobra.Command, args []string) error {
 	}
 
 	compiled, err := hubCtx.Client.TriggerPresets().Compile(ctx, &hubclient.CompileTriggerPresetRequest{
-		Preset: presetID,
-		Fields: fields,
+		Preset:    presetID,
+		Fields:    fields,
+		ProjectID: projectID,
 	})
 	if err != nil {
 		return wrapHubError(fmt.Errorf("failed to compile trigger preset: %w", formatTriggerPresetCompileError(err)))
+	}
+
+	if reasons := triggerPresetWideningReasons(compiled, action); len(reasons) > 0 {
+		warning := formatTriggerPresetWideningWarning(reasons)
+		_, _ = fmt.Fprintln(os.Stderr, warning)
+		if triggerPresetApplyStrict {
+			return errors.New("preset apply refused by --strict")
+		}
 	}
 
 	if triggerPresetApplyDryRun {
@@ -541,6 +588,12 @@ func runTriggerPresetApply(cmd *cobra.Command, args []string) error {
 			sourceKind = presetID[:dot]
 		}
 	}
+	if action.Type == "github.comment" && sourceKind != "github" {
+		return newUsageError("--comment requires a github preset (got source %q)", triggerTerminalText(sourceKind, false))
+	}
+	if action.AckComment != nil && sourceKind != "github" {
+		return newUsageError("--ack-comment requires a github preset (got source %q)", triggerTerminalText(sourceKind, false))
+	}
 
 	createReq, err := buildTriggerCreateRequestFromPreset(
 		triggerPresetApplyName,
@@ -553,10 +606,11 @@ func runTriggerPresetApply(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	printDerivedUntrustedVars(derivedUntrusted)
-
 	created, err := hubCtx.Client.Triggers(projectID).Create(ctx, createReq)
 	if err != nil {
+		if handled, hErr := handleTriggerProposalSubmitted(err); handled {
+			return hErr
+		}
 		return wrapTriggerHubError(hubCtx, fmt.Errorf("failed to create trigger from preset: %w", formatTriggerAPIError(err)))
 	}
 
@@ -629,7 +683,7 @@ func printCreatedPresetTrigger(created *hubclient.Trigger) {
 	if created.Subject.CoalesceWindow != "" {
 		fmt.Printf("  Coalesce: %s\n", triggerTerminalText(created.Subject.CoalesceWindow, false))
 	}
-	printTriggerActionSummary(created.Action)
+	printTriggerActionsSummary(effectiveTriggerActions(created))
 	fmt.Printf("  Status:  %s\n", triggerTerminalText(triggerStatusLabel(created.Status, created.StatusReason), false))
 }
 
@@ -650,17 +704,85 @@ func formatTriggerMatchFormLabel(raw json.RawMessage) string {
 	return form.Preset
 }
 
+// triggerPresetWideningReasons checks whether a compiled preset's effective
+// form fields combined with the given action widen trigger eligibility beyond
+// trusted defaults:
+//   - allowed_associations includes any value beyond OWNER, MEMBER, COLLABORATOR
+//   - include_forks is true with a dispatching action (dispatch_agent)
+//   - allow_bots is true with a dispatching action (dispatch_agent)
+func triggerPresetWideningReasons(compiled *hubclient.CompiledTriggerPreset, action hubclient.TriggerActionSpec) []string {
+	if compiled == nil || len(compiled.Form.Fields) == 0 {
+		return nil
+	}
+	var reasons []string
+	if extra := wideningAuthorAssociations(compiled.Form.Fields["allowed_associations"]); len(extra) > 0 {
+		sanitized := make([]string, len(extra))
+		for i, v := range extra {
+			sanitized[i] = triggerTerminalText(v, false)
+		}
+		reasons = append(reasons, fmt.Sprintf("allowed_associations includes %s beyond OWNER, MEMBER, COLLABORATOR", strings.Join(sanitized, ", ")))
+	}
+	if action.Type == "dispatch_agent" {
+		if b, ok := compiled.Form.Fields["include_forks"].(bool); ok && b {
+			reasons = append(reasons, "include_forks is enabled with a dispatch_agent action")
+		}
+		if b, ok := compiled.Form.Fields["allow_bots"].(bool); ok && b {
+			reasons = append(reasons, "allow_bots is enabled with a dispatch_agent action")
+		}
+	}
+	return reasons
+}
+
+func wideningAuthorAssociations(raw any) []string {
+	var vals []string
+	switch typed := raw.(type) {
+	case []string:
+		vals = typed
+	case []any:
+		vals = make([]string, 0, len(typed))
+		for _, elem := range typed {
+			if s, ok := elem.(string); ok {
+				vals = append(vals, s)
+			}
+		}
+	default:
+		return nil
+	}
+	var extra []string
+	seen := make(map[string]struct{}, len(vals))
+	for _, v := range vals {
+		norm := strings.ToUpper(strings.TrimSpace(v))
+		if norm == "" {
+			continue
+		}
+		switch norm {
+		case "OWNER", "MEMBER", "COLLABORATOR":
+			continue
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		extra = append(extra, norm)
+	}
+	return extra
+}
+
+func formatTriggerPresetWideningWarning(reasons []string) string {
+	return "Warning: trigger preset widens eligibility: " + strings.Join(reasons, "; ")
+}
+
 func init() {
 	triggerPresetCmd.AddCommand(triggerPresetListCmd)
 	triggerPresetCmd.AddCommand(triggerPresetShowCmd)
 	triggerPresetCmd.AddCommand(triggerPresetApplyCmd)
 
-	triggerPresetListCmd.Flags().StringVar(&triggerPresetListSource, "source", "", "Filter presets by source kind (for example github)")
+	triggerPresetListCmd.Flags().StringVar(&triggerPresetListSource, "source", "", "Filter presets by source kind (for example github, jira)")
 
 	triggerPresetApplyCmd.Flags().StringVar(&triggerPresetApplyName, "name", "", "Trigger name (required unless --dry-run)")
 	triggerPresetApplyCmd.Flags().StringVar(&triggerPresetApplyDescription, "description", "", "Optional trigger description")
 	triggerPresetApplyCmd.Flags().StringArrayVar(&triggerPresetApplyFields, "field", nil, "Preset field in key=value form (repeatable)")
-	triggerPresetApplyCmd.Flags().StringVar(&triggerPresetApplyAction, "action", "message", `Action kind ("message" or "dispatch-agent")`)
+	triggerPresetApplyCmd.Flags().StringVar(&triggerPresetApplyAction, "action", "message", `Action kind ("message", "dispatch-agent", or "github.comment")`)
 	triggerPresetApplyCmd.Flags().StringVar(&triggerPresetApplyAgent, "agent", "", "Target agent name or ID (required for --action message unless --dry-run)")
 	triggerPresetApplyCmd.Flags().StringVar(&triggerPresetApplyMessage, "message", "", "Message delivered to the target agent (required for --action message unless --dry-run)")
 	triggerPresetApplyCmd.Flags().BoolVar(&triggerPresetApplyInterrupt, "interrupt", false, "Interrupt the target agent")
@@ -668,6 +790,8 @@ func init() {
 	triggerPresetApplyCmd.Flags().BoolVar(&triggerPresetApplyPlain, "plain", false, "Deliver message text without sender prefix")
 	triggerPresetApplyCmd.Flags().BoolVar(&triggerPresetApplyDispatch, "dispatch", false, "Shorthand for --action dispatch-agent")
 	bindDispatchAgentFlags(triggerPresetApplyCmd.Flags(), &triggerPresetApplyDispatchFlags)
-	triggerPresetApplyCmd.Flags().StringVar(&triggerPresetApplyComment, "comment", "", "Post a GitHub comment (not yet available)")
+	triggerPresetApplyCmd.Flags().StringVar(&triggerPresetApplyComment, "comment", "", "Post a GitHub comment with this body template (shorthand for --action github.comment; requires a github preset)")
+	triggerPresetApplyCmd.Flags().BoolVar(&triggerPresetApplyReplyInThread, "reply-in-thread", false, "Reply under the review comment thread instead of the PR/issue conversation (requires --comment)")
 	triggerPresetApplyCmd.Flags().BoolVar(&triggerPresetApplyDryRun, "dry-run", false, "Compile and print the rule without creating a trigger")
+	triggerPresetApplyCmd.Flags().BoolVar(&triggerPresetApplyStrict, "strict", false, "Fail if the preset widens eligibility (untrusted author associations, or forks/bots with dispatch-agent)")
 }

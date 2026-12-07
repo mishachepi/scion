@@ -29,7 +29,6 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/config/opsettings"
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
-	"github.com/GoogleCloudPlatform/scion/pkg/hub/permissions"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/google/uuid"
 )
@@ -48,9 +47,8 @@ const (
 	// bits from crypto/rand.
 	delegatedCredentialRandomBytes = 32
 
-	// agentDelegationCreatePermission and agentDelegationExchangePermission
-	// are the permissions of the issuance and exchange operations.
-	agentDelegationCreatePermission   = "agent.delegation.create"
+	// agentDelegationExchangePermission is the permission of the exchange
+	// operation. agentDelegationCreatePermission lives in authz_pure_helpers.go.
 	agentDelegationExchangePermission = "agent.delegation.exchange"
 
 	// Grant and credential lifetimes (decided by ptone, 2026-09-30).
@@ -95,20 +93,19 @@ var errDelegatedCredentialUnavailable = errors.New("delegated credential status 
 // experiment is off. The middleware answers 401.
 var errDelegatedCredentialRefused = errors.New("delegated credential refused")
 
-// wireAgentDelegation installs the server facts decideAgentDelegation reads.
-func (s *Server) wireAgentDelegation() {
-	if s.authzService == nil {
-		return
-	}
-	s.authzService.agentDelegation = agentDelegationHooks{
-		enabled:  func() bool { return s.experimentEnabled(experiments.AgentDelegation) },
-		audience: s.agentDelegationAudience,
-		reservedIdentity: func(email string) bool {
+// agentDelegationHooks returns the lazy server callbacks decideAgentDelegation
+// reads, passed to AuthzService at construction via Server.authzWiring.
+func (s *Server) agentDelegationHooks() AgentDelegationHooks {
+	return AgentDelegationHooks{
+		Enabled:  func() bool { return s.experimentEnabled(experiments.AgentDelegation) },
+		Audience: s.agentDelegationAudience,
+		ReservedIdentity: func(email string) bool {
 			return s.isTransportIdentity(email)
 		},
-		standing: s.agentStanding,
-		policy:   s.agentDelegationPolicyNarrowing,
-		now:      time.Now,
+		Standing:     s.agentStanding,
+		Policy:       s.agentDelegationPolicyNarrowing,
+		AdmissionFor: agentDelegationAdmissionFor,
+		Now:          time.Now,
 	}
 }
 
@@ -122,14 +119,6 @@ func (s *Server) agentDelegationPolicyNarrowing() (opsettings.AgentDelegationPol
 		return opsettings.AgentDelegationPolicySettings{}, nil
 	}
 	return ops.AgentDelegationPolicy()
-}
-
-// agentDelegableUnder reports whether permissionID may be delegated under a
-// grant of boundary kind kind: it is in the code-owned policy
-// (permissions.AgentDelegableRegistry) and the hub setting does not remove
-// it. The setting can only remove (.design/agent-delegation.md §10, §13).
-func agentDelegableUnder(narrowing opsettings.AgentDelegationPolicySettings, permissionID string, kind permissions.BoundaryKind) bool {
-	return permissions.AgentDelegable(permissionID, kind) && !narrowing.Removes(string(kind), permissionID)
 }
 
 // agentDelegationAudience is this hub's delegated-credential audience:
@@ -181,7 +170,7 @@ func wellFormedDelegatedCredential(token string) bool {
 // (auth.go) records the identity, its credential context and the state on
 // the request. It never decides authorization: decideAgentDelegation does,
 // on every Decide.
-func (s *Server) authenticateDelegatedAgentCredential(ctx context.Context, token string) (*delegatedRequestState, error) {
+func (s *Server) authenticateDelegatedAgentCredential(ctx context.Context, token string) (*DelegatedRequestState, error) {
 	if !s.experimentEnabled(experiments.AgentDelegation) {
 		return nil, errDelegatedCredentialRefused
 	}
@@ -211,30 +200,38 @@ func (s *Server) authenticateDelegatedAgentCredential(ctx context.Context, token
 	case err != nil:
 		return nil, fmt.Errorf("%w: %w", errDelegatedCredentialUnavailable, err)
 	}
-	state := &delegatedRequestState{
-		identity:   newDelegatedAgentIdentity(cred, grant),
-		credential: cred,
-		grant:      grant,
-		memo:       &ProjectAdmissionCache{},
-	}
-	if state.issuer, err = optionalRow(st.GetUser(ctx, grant.IssuerUserID)); err != nil {
+	issuer, err := optionalRow(st.GetUser(ctx, grant.IssuerUserID))
+	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errDelegatedCredentialUnavailable, err)
 	}
-	if state.agent, err = optionalRow(st.GetAgent(ctx, grant.AgentID)); err != nil {
+	agent, err := optionalRow(st.GetAgent(ctx, grant.AgentID))
+	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errDelegatedCredentialUnavailable, err)
 	}
-	if state.exchangeCred, err = optionalRow(st.GetAgentCredentialByID(ctx, cred.ExchangeAgentCredentialID)); err != nil {
+	exchangeCred, err := optionalRow(st.GetAgentCredentialByID(ctx, cred.ExchangeAgentCredentialID))
+	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errDelegatedCredentialUnavailable, err)
 	}
-	if state.issuer != nil {
+	var issuerPC PrincipalContext
+	if issuer != nil {
 		// A grant whose issuer is a reserved platform identity is refused
 		// and revoked; a failed revocation still refuses.
-		if s.isTransportIdentity(state.issuer.Email) {
+		if s.isTransportIdentity(issuer.Email) {
 			s.revokeAgentDelegationGrantBySystem(ctx, grant, revokeReasonReservedIdentity)
 			return nil, errDelegatedCredentialRefused
 		}
-		state.issuerPC = issuerPrincipal(state.issuer)
+		issuerPC = issuerPrincipal(issuer)
 	}
+	state := NewDelegatedRequestState(
+		NewDelegatedAgentIdentity(cred, grant),
+		cred,
+		grant,
+		issuer,
+		agent,
+		exchangeCred,
+		issuerPC,
+		&ProjectAdmissionCache{},
+	)
 
 	// last_seen_at is best effort, outside the request, coalesced to one
 	// write per delegatedLastSeenInterval, and never affects the decision.

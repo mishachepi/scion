@@ -829,7 +829,7 @@ func TestMaterialSelection_BackendParity(t *testing.T) {
 		ownMeta := seed("OWN_KEY", ScopeProject, "project-1", "own-value", TypeEnvironment, false, "")
 		seed("PROGENY_KEY", ScopeUser, "alice-1", "progeny-value", TypeEnvironment, true, "alice-1")
 		seed("FILE_KEY", ScopeProject, "project-1", "file-value", TypeFile, false, "")
-		seed("VAR_KEY", ScopeProject, "project-1", "var-value", TypeVariable, false, "")
+		seed("VAR_KEY", ScopeProject, "project-1", "var-value", TypeOnDemand, false, "")
 
 		opts := &ResolveOpts{
 			AgentAncestry: []string{"alice-1", "agent-a"},
@@ -847,7 +847,6 @@ func TestMaterialSelection_BackendParity(t *testing.T) {
 			{"OWN_KEY", "own-value", TypeEnvironment},
 			{"PROGENY_KEY", "progeny-value", TypeEnvironment},
 			{"FILE_KEY", "file-value", TypeFile},
-			{"VAR_KEY", "var-value", TypeVariable},
 		} {
 			sv, ok := byName[want.name]
 			if !ok {
@@ -860,6 +859,9 @@ func TestMaterialSelection_BackendParity(t *testing.T) {
 			if sv.SecretType != want.typ {
 				t.Errorf("%s: expected type %q, got %q", want.name, want.typ, sv.SecretType)
 			}
+		}
+		if _, ok := byName["VAR_KEY"]; ok {
+			t.Errorf("expected on_demand secret VAR_KEY to be excluded from resolved secrets")
 		}
 
 		missing := SecretMeta{ID: tid("parity-missing"), Name: "GHOST", Scope: ScopeProject, ScopeID: "project-1", Version: 1}
@@ -946,9 +948,11 @@ var hubInternalGetCallers = map[string]int{
 	filepath.Join("pkg", "hub", "oidckeys", "oidckeys.go"):         1, // OIDC signing key material
 	filepath.Join("pkg", "hub", "handlers_chat_secrets.go"):        1, // hub-scoped chat integration secret
 	filepath.Join("pkg", "hub", "handlers_github_app.go"):          1, // hub-scoped GitHub App credential
+	filepath.Join("pkg", "hub", "handlers_jira.go"):                1, // hub-scoped Jira webhook secret rotation
 	filepath.Join("pkg", "hub", "system_one_wiring.go"):            1, // hub-scoped System One provider credential, never delivered to agents
 	filepath.Join("pkg", "hub", "github_app_association_authz.go"): 1, // project creator's own user-scope GITHUB_TOKEN, used only as proof to GitHub for the association check; never delivered or logged
 	filepath.Join("pkg", "hub", "handlers_projects_core.go"):       2, // resolveCloneToken: hub-side git clone credential, never delivered
+	filepath.Join("pkg", "hub", "git_ssh_key.go"):                  1, // loadProjectSSHIdentity: hub-side project git SSH private key, never delivered or logged
 	filepath.Join("pkg", "hub", "resource_import.go"):              1, // resource import: hub-side git clone credential, never delivered
 	filepath.Join("pkg", "hub", "material_runtime.go"):             1, // pending FetchValues migration: agent runtime material read (fetchAuthorizedValue)
 	filepath.Join("pkg", "hub", "noauth_delivery.go"):              1, // pending FetchValues migration: NoAuth create GITHUB_TOKEN (noAuthCreateGitToken, project and owner scope)

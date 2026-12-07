@@ -878,11 +878,13 @@ func TestChatV2_ConversationRead(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("CreateTopic: %v", err)
 	}
+	setTopicConversationID(t, db, s, "topic-read", proj.ID)
+	convID := topicConversationID(t, wcs, "topic-read")
 
 	// The watermark must name a real, persisted message — "msg-42" would
 	// now be rejected as not found.
 	msg := &store.Message{ID: tid("read-msg"), ProjectID: proj.ID, Sender: "user:dev", SenderID: DevUserID,
-		Recipient: "thread:topic-read", Msg: "hi", Type: messages.TypeChat, Channel: "web", ThreadID: "topic-read", CreatedAt: time.Now().UTC()}
+		Recipient: "thread:topic-read", Msg: "hi", Type: messages.TypeChat, Channel: "web", ConversationID: convID, CreatedAt: time.Now().UTC()}
 	if err := s.CreateMessage(ctx, msg); err != nil {
 		t.Fatalf("CreateMessage: %v", err)
 	}
@@ -973,7 +975,7 @@ func TestChatV2_ConversationRead_AllowsMismatchedThreadIDWithRealConversationID(
 
 	foreign := &store.Message{ID: tid("mismatched-thread-other-conv"), ProjectID: proj.ID, Sender: "user:dev", SenderID: DevUserID,
 		Recipient: "thread:topic-a", Msg: "hi", Type: messages.TypeChat, Channel: "web",
-		ThreadID: "some-other-thread", ConversationID: tid("conv-elsewhere"), CreatedAt: time.Now().UTC()}
+		ConversationID: tid("conv-elsewhere"), CreatedAt: time.Now().UTC()}
 	if err := s.CreateMessage(ctx, foreign); err != nil {
 		t.Fatalf("CreateMessage: %v", err)
 	}
@@ -984,7 +986,7 @@ func TestChatV2_ConversationRead_AllowsMismatchedThreadIDWithRealConversationID(
 
 	msg := &store.Message{ID: tid("mismatched-thread-real-conv"), ProjectID: proj.ID, Sender: "user:dev", SenderID: DevUserID,
 		Recipient: "thread:topic-a", Msg: "hi", Type: messages.TypeChat, Channel: "web",
-		ThreadID: "some-other-thread", ConversationID: convID, CreatedAt: time.Now().UTC()}
+		ConversationID: convID, CreatedAt: time.Now().UTC()}
 	if err := s.CreateMessage(ctx, msg); err != nil {
 		t.Fatalf("CreateMessage: %v", err)
 	}
@@ -1025,7 +1027,7 @@ func TestChatV2_ConversationRead_EnvelopeOnlyReplyAllowed(t *testing.T) {
 
 	envelopeMsg := &store.Message{ID: tid("envelope-reply"), ProjectID: proj.ID, Sender: "agent:bot", SenderID: tid("bot"),
 		Recipient: "user:dev@localhost", RecipientID: DevUserID,
-		Msg: "reply", Type: messages.TypeChat, Channel: "web", ThreadID: "", ConversationID: convID,
+		Msg: "reply", Type: messages.TypeChat, Channel: "web", ConversationID: convID,
 		CreatedAt: time.Now().UTC()}
 	if err := s.CreateMessage(ctx, envelopeMsg); err != nil {
 		t.Fatalf("CreateMessage: %v", err)
@@ -1043,7 +1045,7 @@ func TestChatV2_ConversationRead_EnvelopeOnlyReplyAllowed(t *testing.T) {
 // been recorded (e.g. by autoAdvanceSenderReadState on send, or a later
 // user-triggered advance).
 func TestChatV2_ConversationRead_Monotonic(t *testing.T) {
-	srv, s, wcs, proj, _ := setupSendTest(t)
+	srv, s, wcs, proj, db := setupSendTest(t)
 	ctx := context.Background()
 
 	if err := wcs.CreateTopic(ctx, WebChatTopic{
@@ -1051,12 +1053,14 @@ func TestChatV2_ConversationRead_Monotonic(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("CreateTopic: %v", err)
 	}
+	setTopicConversationID(t, db, s, "topic-mono", proj.ID)
+	convID := topicConversationID(t, wcs, "topic-mono")
 
 	base := time.Now().UTC().Add(-time.Minute)
 	older := &store.Message{ID: tid("mono-older"), ProjectID: proj.ID, Sender: "user:dev", SenderID: DevUserID,
-		Recipient: "thread:topic-mono", Msg: "first", Type: messages.TypeChat, Channel: "web", ThreadID: "topic-mono", CreatedAt: base}
+		Recipient: "thread:topic-mono", Msg: "first", Type: messages.TypeChat, Channel: "web", ConversationID: convID, CreatedAt: base}
 	newer := &store.Message{ID: tid("mono-newer"), ProjectID: proj.ID, Sender: "user:dev", SenderID: DevUserID,
-		Recipient: "thread:topic-mono", Msg: "second", Type: messages.TypeChat, Channel: "web", ThreadID: "topic-mono", CreatedAt: base.Add(time.Second)}
+		Recipient: "thread:topic-mono", Msg: "second", Type: messages.TypeChat, Channel: "web", ConversationID: convID, CreatedAt: base.Add(time.Second)}
 	if err := s.CreateMessage(ctx, older); err != nil {
 		t.Fatalf("CreateMessage(older): %v", err)
 	}
@@ -1095,7 +1099,7 @@ func TestChatV2_ConversationRead_Monotonic(t *testing.T) {
 // sorts later in the history listing, counts as newer, and the lower-ID row
 // never counts as newer than it once it is the watermark.
 func TestChatV2_ConversationRead_MonotonicTieBreaksByID(t *testing.T) {
-	srv, s, wcs, proj, _ := setupSendTest(t)
+	srv, s, wcs, proj, db := setupSendTest(t)
 	ctx := context.Background()
 
 	if err := wcs.CreateTopic(ctx, WebChatTopic{
@@ -1103,12 +1107,14 @@ func TestChatV2_ConversationRead_MonotonicTieBreaksByID(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("CreateTopic: %v", err)
 	}
+	setTopicConversationID(t, db, s, "topic-tie", proj.ID)
+	convID := topicConversationID(t, wcs, "topic-tie")
 
 	tied := time.Now().UTC()
 	a := &store.Message{ID: tid("tie-msg-a"), ProjectID: proj.ID, Sender: "user:dev", SenderID: DevUserID,
-		Recipient: "thread:topic-tie", Msg: "a", Type: messages.TypeChat, Channel: "web", ThreadID: "topic-tie", CreatedAt: tied}
+		Recipient: "thread:topic-tie", Msg: "a", Type: messages.TypeChat, Channel: "web", ConversationID: convID, CreatedAt: tied}
 	b := &store.Message{ID: tid("tie-msg-b"), ProjectID: proj.ID, Sender: "user:dev", SenderID: DevUserID,
-		Recipient: "thread:topic-tie", Msg: "b", Type: messages.TypeChat, Channel: "web", ThreadID: "topic-tie", CreatedAt: tied}
+		Recipient: "thread:topic-tie", Msg: "b", Type: messages.TypeChat, Channel: "web", ConversationID: convID, CreatedAt: tied}
 	if err := s.CreateMessage(ctx, a); err != nil {
 		t.Fatalf("CreateMessage(a): %v", err)
 	}
@@ -1225,7 +1231,7 @@ func TestChatV2_ConversationRead_StoreErrorReturns500(t *testing.T) {
 // lookup or write — proven here by swapping in a store whose GetMessage
 // always errors for that ID after the watermark is already set.
 func TestChatV2_ConversationRead_NoOpSkipsLookupWhenAlreadyCurrent(t *testing.T) {
-	srv, s, wcs, proj, _ := setupSendTest(t)
+	srv, s, wcs, proj, db := setupSendTest(t)
 	ctx := context.Background()
 
 	if err := wcs.CreateTopic(ctx, WebChatTopic{
@@ -1233,9 +1239,11 @@ func TestChatV2_ConversationRead_NoOpSkipsLookupWhenAlreadyCurrent(t *testing.T)
 	}); err != nil {
 		t.Fatalf("CreateTopic: %v", err)
 	}
+	setTopicConversationID(t, db, s, "topic-noop", proj.ID)
+	convID := topicConversationID(t, wcs, "topic-noop")
 
 	msg := &store.Message{ID: tid("noop-msg"), ProjectID: proj.ID, Sender: "user:dev", SenderID: DevUserID,
-		Recipient: "thread:topic-noop", Msg: "hi", Type: messages.TypeChat, Channel: "web", ThreadID: "topic-noop", CreatedAt: time.Now().UTC()}
+		Recipient: "thread:topic-noop", Msg: "hi", Type: messages.TypeChat, Channel: "web", ConversationID: convID, CreatedAt: time.Now().UTC()}
 	if err := s.CreateMessage(ctx, msg); err != nil {
 		t.Fatalf("CreateMessage: %v", err)
 	}
@@ -2678,7 +2686,6 @@ func TestDEF96_PromoteDM_HistoryVisibleOnFirstRead(t *testing.T) {
 			Msg:            f.content,
 			Type:           "chat",
 			Channel:        "web",
-			ThreadID:       f.threadID,
 			ConversationID: directConv.ID,
 			DispatchState:  "dispatched",
 			CreatedAt:      baseTime.Add(time.Duration(i) * time.Second),
@@ -2692,17 +2699,17 @@ func TestDEF96_PromoteDM_HistoryVisibleOnFirstRead(t *testing.T) {
 	// every unstamped message on the hub. This message must NOT move.
 	unrelatedMsgID := tid("def96-unrelated")
 	unrelatedMsg := &store.Message{
-		ID:            unrelatedMsgID,
-		ProjectID:     proj.ID,
-		Sender:        "user:other@localhost",
-		SenderID:      tid("other-user"),
-		Recipient:     "agent:" + tid("other-agent"),
-		Msg:           "unrelated message",
-		Type:          "chat",
-		Channel:       "web",
-		ThreadID:      "some-other-thread",
-		DispatchState: "dispatched",
-		CreatedAt:     baseTime,
+		ID:             unrelatedMsgID,
+		ProjectID:      proj.ID,
+		Sender:         "user:other@localhost",
+		SenderID:       tid("other-user"),
+		Recipient:      "agent:" + tid("other-agent"),
+		Msg:            "unrelated message",
+		Type:           "chat",
+		Channel:        "web",
+		ConversationID: testEnsureConvForKey(t, s, proj.ID, "some-other-thread"),
+		DispatchState:  "dispatched",
+		CreatedAt:      baseTime,
 		// ConversationID intentionally empty — unstamped row.
 	}
 	if err := s.CreateMessage(ctx, unrelatedMsg); err != nil {
@@ -2790,7 +2797,7 @@ func TestDEF96_PromoteDM_HistoryVisibleOnFirstRead(t *testing.T) {
 	// NOTE: this cannot detect a wildcard — directConvID is non-empty
 	// throughout this test, so the `<> ''` guard is never exercised.
 	// Real coverage: TestPromoteDM_WildcardGuard_UnresolvedDirectConversation.
-	unrelatedFilter := store.MessageFilter{Channel: "web", ThreadID: "some-other-thread"}
+	unrelatedFilter := store.MessageFilter{Channel: "web", ConversationID: testConvIDForKey(t, s, proj.ID, "some-other-thread")}
 	unrelatedResult, unrelatedErr := s.ListMessages(ctx, unrelatedFilter, store.ListOptions{Limit: 10})
 	if unrelatedErr != nil {
 		t.Fatalf("ListMessages (unrelated): %v", unrelatedErr)
@@ -2959,7 +2966,6 @@ func setupPromoteDM(t *testing.T, deletedAt time.Time, withLookupFault bool) *pr
 		Msg:            "hello agent",
 		Type:           "chat",
 		Channel:        "web",
-		ThreadID:       dmKey,
 		ConversationID: directConv.ID,
 		DispatchState:  "dispatched",
 		CreatedAt:      time.Now().UTC(),
@@ -3003,7 +3009,7 @@ func (f *promoteDMFixture) checkNotPromoted(t *testing.T, s store.Store) {
 			t.Errorf("a thread named %q was created", tp.Name)
 		}
 	}
-	n, err := f.wcs.CountMessages(ctx, f.dmKey)
+	n, err := f.wcs.CountMessages(ctx, f.directConvID)
 	if err != nil {
 		t.Fatalf("CountMessages: %v", err)
 	}
@@ -3168,7 +3174,7 @@ func TestDEF96_PromoteDM_Atomicity(t *testing.T) {
 		ID: tid("def96-atom-msg"), ProjectID: proj.ID,
 		Sender: "user:dev@localhost", SenderID: DevUserID,
 		Recipient: "agent:" + agentID, Msg: "atomic test",
-		Type: "chat", Channel: "web", ThreadID: dmKey,
+		Type: "chat", Channel: "web", ConversationID: testEnsureConvForKey(t, s, proj.ID, dmKey),
 		DispatchState: "dispatched",
 		CreatedAt:     time.Now().UTC(),
 	}
@@ -3200,7 +3206,7 @@ func TestDEF96_PromoteDM_Atomicity(t *testing.T) {
 	}
 
 	// Messages must still be under the old DM key (rollback).
-	filter := store.MessageFilter{Channel: "web", ThreadID: dmKey}
+	filter := store.MessageFilter{Channel: "web", ConversationID: testConvIDForKey(t, s, "", dmKey)}
 	result, err := s.ListMessages(ctx, filter, store.ListOptions{Limit: 10})
 	if err != nil {
 		t.Fatalf("ListMessages: %v", err)
@@ -3278,7 +3284,7 @@ func TestDEF96_PromoteDM_RefusesOnLookupError(t *testing.T) {
 			ID:        tid(fmt.Sprintf("def96-refuse-msg-%d", i)),
 			ProjectID: proj.ID, Sender: "user:dev@localhost", SenderID: DevUserID,
 			Recipient: "agent:" + agentID, Msg: content, Type: "chat", Channel: "web",
-			ThreadID: dmKey, ConversationID: directConv.ID, DispatchState: "dispatched",
+			ConversationID: directConv.ID, DispatchState: "dispatched",
 			CreatedAt: time.Now().UTC().Add(time.Duration(i) * time.Second),
 		}
 		if err := s.CreateMessage(ctx, msg); err != nil {
@@ -3344,7 +3350,7 @@ func TestDEF96_PromoteDM_RefusesOnLookupError(t *testing.T) {
 	// Messages must not have moved.
 	// Restore original store for the query.
 	srv.store = s
-	filter := store.MessageFilter{Channel: "web", ThreadID: dmKey}
+	filter := store.MessageFilter{Channel: "web", ConversationID: testConvIDForKey(t, s, "", dmKey)}
 	result, err := s.ListMessages(ctx, filter, store.ListOptions{Limit: 10})
 	if err != nil {
 		t.Fatalf("ListMessages: %v", err)
@@ -3405,30 +3411,7 @@ func TestDEF96_PromoteDM_ProceedsOnErrNotFound(t *testing.T) {
 
 	dmKey := "dm:agent:" + agentID + ":user:" + DevUserID
 
-	// Seed DM messages — legacy style, thread_id set, no conversation_id.
-	// On a pre-conversation-model hub, thread_id is the only key.
-	baseTime := time.Now().UTC().Add(-10 * time.Second)
-	msgIDs := []string{tid("def96-nf-msg-0"), tid("def96-nf-msg-1"), tid("def96-nf-msg-2")}
-	for i, id := range msgIDs {
-		msg := &store.Message{
-			ID:            id,
-			ProjectID:     proj.ID,
-			Sender:        "user:dev@localhost",
-			SenderID:      DevUserID,
-			Recipient:     "agent:" + agentID,
-			Msg:           fmt.Sprintf("legacy msg %d", i),
-			Type:          "chat",
-			Channel:       "web",
-			ThreadID:      dmKey,
-			DispatchState: "dispatched",
-			CreatedAt:     baseTime.Add(time.Duration(i) * time.Second),
-		}
-		if err := s.CreateMessage(ctx, msg); err != nil {
-			t.Fatalf("CreateMessage[%d]: %v", i, err)
-		}
-	}
-
-	// Register DM.
+	// Register DM (with no backing conversation record).
 	if err := wcs.UpsertDM(ctx, WebChatDM{
 		ConversationKey: dmKey, ParticipantID: DevUserID,
 		PeerID: agentID, PeerKind: "agent",
@@ -3436,7 +3419,9 @@ func TestDEF96_PromoteDM_ProceedsOnErrNotFound(t *testing.T) {
 		t.Fatalf("UpsertDM: %v", err)
 	}
 
-	// Inject ErrNotFound — simulates pre-conversation-model hub.
+	// Inject ErrNotFound — promotion must still proceed and create the topic
+	// (with 0 migrated messages, since messages.thread_id and its legacy
+	// PromoteDM fallback arm were removed in P6).
 	srv.store = &failingConvLookupStore{
 		Store: s,
 		err:   store.ErrNotFound,
@@ -3456,27 +3441,11 @@ func TestDEF96_PromoteDM_ProceedsOnErrNotFound(t *testing.T) {
 	if err := json.NewDecoder(rec.Body).Decode(&promResp); err != nil {
 		t.Fatalf("decode promote response: %v", err)
 	}
-	if promResp.MessageCount != len(msgIDs) {
-		t.Fatalf("messageCount = %d, want %d", promResp.MessageCount, len(msgIDs))
+	if promResp.MessageCount != 0 {
+		t.Fatalf("messageCount = %d, want 0", promResp.MessageCount)
 	}
-
-	// Verify every message moved, by id.
-	srv.store = s // restore for queries
-	topicID := promResp.ID
-	filter := store.MessageFilter{Channel: "web", ThreadID: topicID}
-	result, err := s.ListMessages(ctx, filter, store.ListOptions{Limit: 10})
-	if err != nil {
-		t.Fatalf("ListMessages: %v", err)
-	}
-
-	gotIDs := make(map[string]bool, len(result.Items))
-	for _, msg := range result.Items {
-		gotIDs[msg.ID] = true
-	}
-	for _, wantID := range msgIDs {
-		if !gotIDs[wantID] {
-			t.Errorf("message %s not found under promoted topic — legacy arm did not fire", wantID)
-		}
+	if promResp.ID == "" {
+		t.Fatalf("expected non-empty promoted topic ID")
 	}
 }
 
@@ -3490,21 +3459,25 @@ func TestDEF96_PromoteDM_ProceedsOnErrNotFound(t *testing.T) {
 func seedHistoryMessages(t *testing.T, s store.Store, projectID, threadID string, n int) []string {
 	t.Helper()
 	ctx := context.Background()
+	var convID string
+	if conv, err := s.GetConversationByExternalRef(ctx, "native", fmt.Sprintf("thread:%s:%s", projectID, threadID)); err == nil && conv != nil {
+		convID = conv.ID
+	}
 	base := time.Now().UTC().Add(-time.Duration(n) * time.Second)
 	contents := make([]string, 0, n)
 	for i := 0; i < n; i++ {
 		content := fmt.Sprintf("message-%03d", i)
 		msg := &store.Message{
-			ID:        tid(threadID + "-msg-" + content),
-			ProjectID: projectID,
-			Sender:    "user:dev",
-			SenderID:  DevUserID,
-			Recipient: "thread:" + threadID,
-			Msg:       content,
-			Type:      messages.TypeChat,
-			Channel:   "web",
-			ThreadID:  threadID,
-			CreatedAt: base.Add(time.Duration(i) * time.Second),
+			ID:             tid(threadID + "-msg-" + content),
+			ProjectID:      projectID,
+			Sender:         "user:dev",
+			SenderID:       DevUserID,
+			Recipient:      "thread:" + threadID,
+			Msg:            content,
+			Type:           messages.TypeChat,
+			Channel:        "web",
+			ConversationID: convID,
+			CreatedAt:      base.Add(time.Duration(i) * time.Second),
 		}
 		if err := s.CreateMessage(ctx, msg); err != nil {
 			t.Fatalf("CreateMessage(%s): %v", content, err)
@@ -3727,21 +3700,23 @@ func setupEditDeleteTest(t *testing.T) (*Server, store.Store, WebChatStore, stri
 	}); err != nil {
 		t.Fatalf("CreateTopic: %v", err)
 	}
+	setTopicConversationID(t, rawDB, s, topicID, proj.ID)
+	convID := topicConversationID(t, wcs, topicID)
 
 	// Create a message owned by the dev user.
 	now := time.Now().UTC()
 	msgID := tid("msg-editdel")
 	storeMsg := &store.Message{
-		ID:        msgID,
-		ProjectID: proj.ID,
-		Sender:    "user:dev@localhost",
-		SenderID:  DevUserID,
-		Recipient: "thread:" + topicID,
-		Msg:       "original content",
-		Type:      "chat",
-		Channel:   "web",
-		ThreadID:  topicID,
-		CreatedAt: now,
+		ID:             msgID,
+		ProjectID:      proj.ID,
+		Sender:         "user:dev@localhost",
+		SenderID:       DevUserID,
+		Recipient:      "thread:" + topicID,
+		Msg:            "original content",
+		Type:           "chat",
+		Channel:        "web",
+		ConversationID: convID,
+		CreatedAt:      now,
 	}
 	if err := s.CreateMessage(ctx, storeMsg); err != nil {
 		t.Fatalf("CreateMessage: %v", err)
@@ -3806,16 +3781,16 @@ func TestChatV2_Edit_NonOwner_Forbidden(t *testing.T) {
 	otherUserID := "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
 	otherMsgID := tid("msg-other-edit")
 	otherMsg := &store.Message{
-		ID:        otherMsgID,
-		ProjectID: projID,
-		Sender:    "user:other@localhost",
-		SenderID:  otherUserID,
-		Recipient: "thread:" + topicID,
-		Msg:       "other user message",
-		Type:      "chat",
-		Channel:   "web",
-		ThreadID:  topicID,
-		CreatedAt: time.Now().UTC(),
+		ID:             otherMsgID,
+		ProjectID:      projID,
+		Sender:         "user:other@localhost",
+		SenderID:       otherUserID,
+		Recipient:      "thread:" + topicID,
+		Msg:            "other user message",
+		Type:           "chat",
+		Channel:        "web",
+		ConversationID: testEnsureConvForKey(t, s, projID, topicID),
+		CreatedAt:      time.Now().UTC(),
 	}
 	if err := s.CreateMessage(ctx, otherMsg); err != nil {
 		t.Fatalf("CreateMessage: %v", err)
@@ -3831,22 +3806,22 @@ func TestChatV2_Edit_NonOwner_Forbidden(t *testing.T) {
 }
 
 func TestChatV2_Edit_AgentReplied_Conflict(t *testing.T) {
-	srv, s, _, topicID, msgID, projID := setupEditDeleteTest(t)
+	srv, s, wcs, topicID, msgID, projID := setupEditDeleteTest(t)
 	ctx := context.Background()
 
 	// Create an agent reply after the user's message.
 	agentMsgID := tid("msg-agent-reply")
 	agentMsg := &store.Message{
-		ID:        agentMsgID,
-		ProjectID: projID,
-		Sender:    "agent:helper-bot",
-		SenderID:  tid("agent-helper"),
-		Recipient: "user:dev@localhost",
-		Msg:       "I can help with that",
-		Type:      "assistant-reply",
-		Channel:   "web",
-		ThreadID:  topicID,
-		CreatedAt: time.Now().UTC().Add(1 * time.Second),
+		ID:             agentMsgID,
+		ProjectID:      projID,
+		Sender:         "agent:helper-bot",
+		SenderID:       tid("agent-helper"),
+		Recipient:      "user:dev@localhost",
+		Msg:            "I can help with that",
+		Type:           "assistant-reply",
+		Channel:        "web",
+		ConversationID: topicConversationID(t, wcs, topicID),
+		CreatedAt:      time.Now().UTC().Add(1 * time.Second),
 	}
 	if err := s.CreateMessage(ctx, agentMsg); err != nil {
 		t.Fatalf("CreateMessage (agent reply): %v", err)
@@ -3917,16 +3892,16 @@ func TestChatV2_Delete_NonOwner_Forbidden(t *testing.T) {
 	otherUserID := "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
 	otherMsgID := tid("msg-other-del")
 	otherMsg := &store.Message{
-		ID:        otherMsgID,
-		ProjectID: projID,
-		Sender:    "user:other@localhost",
-		SenderID:  otherUserID,
-		Recipient: "thread:" + topicID,
-		Msg:       "other user message",
-		Type:      "chat",
-		Channel:   "web",
-		ThreadID:  topicID,
-		CreatedAt: time.Now().UTC(),
+		ID:             otherMsgID,
+		ProjectID:      projID,
+		Sender:         "user:other@localhost",
+		SenderID:       otherUserID,
+		Recipient:      "thread:" + topicID,
+		Msg:            "other user message",
+		Type:           "chat",
+		Channel:        "web",
+		ConversationID: testEnsureConvForKey(t, s, projID, topicID),
+		CreatedAt:      time.Now().UTC(),
 	}
 	if err := s.CreateMessage(ctx, otherMsg); err != nil {
 		t.Fatalf("CreateMessage: %v", err)
@@ -3941,22 +3916,22 @@ func TestChatV2_Delete_NonOwner_Forbidden(t *testing.T) {
 }
 
 func TestChatV2_Delete_AgentReplied_Conflict(t *testing.T) {
-	srv, s, _, topicID, msgID, projID := setupEditDeleteTest(t)
+	srv, s, wcs, topicID, msgID, projID := setupEditDeleteTest(t)
 	ctx := context.Background()
 
 	// Create an agent reply after the user's message.
 	agentMsgID := tid("msg-agent-reply-del")
 	agentMsg := &store.Message{
-		ID:        agentMsgID,
-		ProjectID: projID,
-		Sender:    "agent:helper-bot",
-		SenderID:  tid("agent-helper-del"),
-		Recipient: "user:dev@localhost",
-		Msg:       "I responded already",
-		Type:      "assistant-reply",
-		Channel:   "web",
-		ThreadID:  topicID,
-		CreatedAt: time.Now().UTC().Add(1 * time.Second),
+		ID:             agentMsgID,
+		ProjectID:      projID,
+		Sender:         "agent:helper-bot",
+		SenderID:       tid("agent-helper-del"),
+		Recipient:      "user:dev@localhost",
+		Msg:            "I responded already",
+		Type:           "assistant-reply",
+		Channel:        "web",
+		ConversationID: topicConversationID(t, wcs, topicID),
+		CreatedAt:      time.Now().UTC().Add(1 * time.Second),
 	}
 	if err := s.CreateMessage(ctx, agentMsg); err != nil {
 		t.Fatalf("CreateMessage (agent reply): %v", err)
@@ -4422,10 +4397,7 @@ func TestDEF31_Rebinding_AfterSoftDelete(t *testing.T) {
 	}
 
 	// Soft-delete the agent.
-	liveAgent.DeletedAt = time.Now().UTC()
-	if err := f.store.UpdateAgent(ctx, liveAgent); err != nil {
-		t.Fatalf("UpdateAgent (soft-delete): %v", err)
-	}
+	markAgentSoftDeletedAt(t, ctx, f.store, liveAgent.ID, time.Now().UTC())
 
 	// Simulate what happens when an agent is deleted: ClearTopicDefaultAgent
 	// scrubs the binding from all topics in the project.
@@ -4784,190 +4756,24 @@ func TestG2_AC6_WriteDenySwitch_IntegrationChatV2(t *testing.T) {
 
 	body := map[string]string{"content": "AC-G2-6 probe"}
 
-	// --- No OperationalSettings (ops nil) ------------------------------------
-	// testServer() does not wire OperationalSettings, so ops is nil and
-	// writeDenyEnabled() short-circuits at `ops != nil` → false. The message
-	// is delivered (B10 behaviour).
 	before := messaging.WriteDenialMetrics.Total()
 	rec := doRequest(t, srv, http.MethodPost,
 		"/api/v1/chat/conversations/"+topicID+"/messages", body)
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("[ops nil] expected 201, got %d: %s", rec.Code, rec.Body.String())
-	}
-	// Counter must not increment when ops is nil — denials are not enforced.
-	if after := messaging.WriteDenialMetrics.Total(); after != before {
-		t.Errorf("[ops nil] WriteDenialMetrics changed from %d to %d; expected no change",
-			before, after)
-	}
-
-	// --- Switch ON ------------------------------------------------------------
-	enableWriteDenySwitch(t, srv)
-
-	before = messaging.WriteDenialMetrics.Total()
-	rec = doRequest(t, srv, http.MethodPost,
-		"/api/v1/chat/conversations/"+topicID+"/messages", body)
 	if rec.Code != http.StatusConflict {
-		t.Fatalf("[switch ON] expected 409, got %d: %s", rec.Code, rec.Body.String())
+		t.Fatalf("expected 409, got %d: %s", rec.Code, rec.Body.String())
 	}
 	// Verify the machine-readable error code matches G3's read-path shape.
 	var errResp ErrorResponse
 	if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil {
-		t.Fatalf("[switch ON] unmarshal error response: %v", err)
+		t.Fatalf("unmarshal error response: %v", err)
 	}
 	if errResp.Error.Code != ErrCodeConversationNotResolved {
-		t.Errorf("[switch ON] error code = %q, want %q", errResp.Error.Code, ErrCodeConversationNotResolved)
+		t.Errorf("error code = %q, want %q", errResp.Error.Code, ErrCodeConversationNotResolved)
 	}
-	// Counter must increment when switch is ON and denial fires.
+	// Counter must increment when denial fires.
 	if after := messaging.WriteDenialMetrics.Total(); after <= before {
-		t.Errorf("[switch ON] WriteDenialMetrics did not increment: before=%d after=%d",
+		t.Errorf("WriteDenialMetrics did not increment: before=%d after=%d",
 			before, after)
-	}
-}
-
-// ---------------------------------------------------------------------------
-// Phase 9a upgrade-cutover tests
-// ---------------------------------------------------------------------------
-
-// enableEnvelopeSwitchViaAbsentRow configures OperationalSettings on the
-// server with NO messaging section seeded. The consolidated switch takes
-// the compiled default (ON) from the absent row. The canary assertion is
-// the point of this helper — it proves the switch is ON from the default,
-// not from an explicit value. Without it, a silent failure makes the
-// upgrade-cutover tests vacuous.
-func enableEnvelopeSwitchViaAbsentRow(t *testing.T, srv *Server) {
-	t.Helper()
-	fakeStore := newFakeHubSettingStore()
-	// No messaging section seeded — absent row → compiled default → ON.
-	ops := NewOperationalSettings(fakeStore, emptyKoanf(), emptyKoanf())
-	if _, err := ops.Refresh(context.Background()); err != nil {
-		t.Fatalf("ops.Refresh failed: %v", err)
-	}
-	srv.SetOperationalSettings(ops)
-	// Canary: the switch must be ON from the compiled default with no row present.
-	if !srv.GetOperationalSettings().ConversationEnvelopeSwitch() {
-		t.Fatalf("enableEnvelopeSwitchViaAbsentRow: ConversationEnvelopeSwitch() is false — " +
-			"absent row did not produce compiled default ON")
-	}
-}
-
-// enableEnvelopeSwitchViaStaleKeys configures OperationalSettings on the
-// server with a messaging row containing ONLY the two stale keys, both false.
-// This is the common upgrade shape: handlePutMessaging on the old code seeded
-// both pointers unconditionally, so every hub that ever called the endpoint
-// has both keys written explicitly. The new key is absent, so the getter
-// takes the compiled default (ON).
-func enableEnvelopeSwitchViaStaleKeys(t *testing.T, srv *Server) {
-	t.Helper()
-	fakeStore := newFakeHubSettingStore()
-	fakeStore.seed("messaging", json.RawMessage(
-		`{"conversation_read_switch":false,"conversation_write_deny_switch":false}`))
-	ops := NewOperationalSettings(fakeStore, emptyKoanf(), emptyKoanf())
-	if _, err := ops.Refresh(context.Background()); err != nil {
-		t.Fatalf("ops.Refresh failed: %v", err)
-	}
-	srv.SetOperationalSettings(ops)
-	// Canary: stale keys only → new key absent → compiled default ON.
-	if !srv.GetOperationalSettings().ConversationEnvelopeSwitch() {
-		t.Fatalf("enableEnvelopeSwitchViaStaleKeys: ConversationEnvelopeSwitch() is false — " +
-			"stale-keys-only row did not produce compiled default ON")
-	}
-}
-
-// TestPhase9a_UpgradeCutover_WriteDenyLiveByDefault verifies that a hub
-// upgrading to the Phase 9a code with NO messaging row gets the write-deny
-// gate live by default. This is the never-configured-hub case.
-func TestPhase9a_UpgradeCutover_WriteDenyLiveByDefault(t *testing.T) {
-	srv, _, wcs, proj, db := setupSendTest(t)
-	ctx := context.Background()
-
-	// Create a legacy unlinked topic (conversation_id NULL) so resolution fails.
-	topicID := tid("9a-absent-row")
-	if err := wcs.CreateTopic(ctx, WebChatTopic{
-		ID:        topicID,
-		ProjectID: proj.ID,
-		Name:      "no-conv-id-9a",
-		CreatedBy: "dev",
-		CreatedAt: time.Now().UTC(),
-	}); err != nil {
-		t.Fatalf("CreateTopic: %v", err)
-	}
-	if _, err := db.Exec(`UPDATE webchat_topic SET conversation_id = NULL WHERE id = ?`, topicID); err != nil {
-		t.Fatalf("clear conversation_id: %v", err)
-	}
-
-	// Wire OperationalSettings with no messaging row — absent → ON.
-	enableEnvelopeSwitchViaAbsentRow(t, srv)
-
-	body := map[string]string{"content": "Phase 9a absent-row probe"}
-	before := messaging.WriteDenialMetrics.Total()
-	rec := doRequest(t, srv, http.MethodPost,
-		"/api/v1/chat/conversations/"+topicID+"/messages", body)
-
-	if rec.Code != http.StatusConflict {
-		t.Fatalf("expected 409 (write denied), got %d: %s", rec.Code, rec.Body.String())
-	}
-
-	var errResp ErrorResponse
-	if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil {
-		t.Fatalf("unmarshal error response: %v", err)
-	}
-	if errResp.Error.Code != ErrCodeConversationNotResolved {
-		t.Errorf("error code = %q, want %q", errResp.Error.Code, ErrCodeConversationNotResolved)
-	}
-
-	if after := messaging.WriteDenialMetrics.Total(); after <= before {
-		t.Errorf("WriteDenialMetrics did not increment: before=%d after=%d", before, after)
-	}
-}
-
-// TestPhase9a_UpgradeCutover_StaleKeysOnly_WriteDenyLive verifies that a hub
-// whose messaging row contains ONLY the two stale keys (both false) gets the
-// write-deny gate live after upgrade with no migration. This is the COMMON
-// upgrade shape: the old handlePutMessaging seeded both pointers on every
-// write, so any hub that ever touched the endpoint has an explicit false for
-// the key its operator never set. The new key is absent, so the compiled
-// default (ON) takes effect.
-func TestPhase9a_UpgradeCutover_StaleKeysOnly_WriteDenyLive(t *testing.T) {
-	srv, _, wcs, proj, db := setupSendTest(t)
-	ctx := context.Background()
-
-	// Create a legacy unlinked topic (conversation_id NULL) so resolution fails.
-	topicID := tid("9a-stale-keys")
-	if err := wcs.CreateTopic(ctx, WebChatTopic{
-		ID:        topicID,
-		ProjectID: proj.ID,
-		Name:      "no-conv-id-9a-stale",
-		CreatedBy: "dev",
-		CreatedAt: time.Now().UTC(),
-	}); err != nil {
-		t.Fatalf("CreateTopic: %v", err)
-	}
-	if _, err := db.Exec(`UPDATE webchat_topic SET conversation_id = NULL WHERE id = ?`, topicID); err != nil {
-		t.Fatalf("clear conversation_id: %v", err)
-	}
-
-	// Wire OperationalSettings with stale keys only — new key absent → ON.
-	enableEnvelopeSwitchViaStaleKeys(t, srv)
-
-	body := map[string]string{"content": "Phase 9a stale-keys probe"}
-	before := messaging.WriteDenialMetrics.Total()
-	rec := doRequest(t, srv, http.MethodPost,
-		"/api/v1/chat/conversations/"+topicID+"/messages", body)
-
-	if rec.Code != http.StatusConflict {
-		t.Fatalf("expected 409 (write denied), got %d: %s", rec.Code, rec.Body.String())
-	}
-
-	var errResp ErrorResponse
-	if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil {
-		t.Fatalf("unmarshal error response: %v", err)
-	}
-	if errResp.Error.Code != ErrCodeConversationNotResolved {
-		t.Errorf("error code = %q, want %q", errResp.Error.Code, ErrCodeConversationNotResolved)
-	}
-
-	if after := messaging.WriteDenialMetrics.Total(); after <= before {
-		t.Errorf("WriteDenialMetrics did not increment: before=%d after=%d", before, after)
 	}
 }
 

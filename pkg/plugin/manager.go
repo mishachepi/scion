@@ -18,10 +18,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -29,9 +31,41 @@ import (
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/eventbus"
+	"github.com/GoogleCloudPlatform/scion/pkg/messaging"
+	"github.com/GoogleCloudPlatform/scion/pkg/scionfs"
 	goplugin "github.com/hashicorp/go-plugin"
 	"github.com/hashicorp/go-plugin/runner"
 )
+
+// ensurePluginTypeDir creates <pluginsDir>/<pluginType> through scionfs under
+// PolicyPrivateState (matching plugin discovery's trust policy).
+func ensurePluginTypeDir(pluginsDir, pluginType string) error {
+	cleanPlugins := filepath.Clean(pluginsDir)
+	parent := filepath.Dir(cleanPlugins)
+	if _, err := os.Lstat(parent); errors.Is(err, fs.ErrNotExist) {
+		grandParent := filepath.Dir(parent)
+		d, err := scionfs.OpenCreate(
+			grandParent,
+			path.Join(filepath.Base(parent), filepath.Base(cleanPlugins), pluginType),
+			0o755,
+			pluginDirOptions(),
+		)
+		if err != nil {
+			return err
+		}
+		return d.Close()
+	}
+	d, err := scionfs.OpenCreate(
+		parent,
+		path.Join(filepath.Base(cleanPlugins), pluginType),
+		0o755,
+		pluginDirOptions(),
+	)
+	if err != nil {
+		return err
+	}
+	return d.Close()
+}
 
 // Manager owns the lifecycle of all loaded plugins.
 // It handles discovery, loading, dispensing, and shutdown of plugin processes.
@@ -178,6 +212,11 @@ func (m *Manager) LoadAll(cfg PluginsConfig, pluginsDir string) error {
 
 // LoadOne loads a single plugin by type and name from the given configuration.
 func (m *Manager) LoadOne(pluginType, name string, entry PluginEntry, pluginsDir string) error {
+	if entry.Surface != "" {
+		if err := messaging.ValidateSurface(entry.Surface); err != nil {
+			return fmt.Errorf("plugin %s/%s: %w", pluginType, name, err)
+		}
+	}
 	if pluginsDir != "" {
 		m.mu.Lock()
 		m.pluginsDir = pluginsDir
@@ -200,6 +239,7 @@ func (m *Manager) LoadOne(pluginType, name string, entry PluginEntry, pluginsDir
 			FromConfig:  true,
 			SelfManaged: true,
 			Address:     entry.Address,
+			Surface:     entry.Surface,
 		})
 	}
 	path, explicit := resolvePluginPath(name, pluginType, entry.Path, pluginsDir, m.logger)
@@ -213,11 +253,17 @@ func (m *Manager) LoadOne(pluginType, name string, entry PluginEntry, pluginsDir
 		ExplicitPath: explicit,
 		Config:       entry.Config,
 		FromConfig:   true,
+		Surface:      entry.Surface,
 	})
 }
 
 // loadGRPCPlugin creates a GRPCBrokerClient for a plugin configured with mode: grpc.
 func (m *Manager) loadGRPCPlugin(pluginType, name string, entry PluginEntry) error {
+	if entry.Surface != "" {
+		if err := messaging.ValidateSurface(entry.Surface); err != nil {
+			return fmt.Errorf("plugin %s/%s: %w", pluginType, name, err)
+		}
+	}
 	if entry.Address == "" {
 		return fmt.Errorf("address is required for gRPC mode plugin %s/%s", pluginType, name)
 	}
@@ -266,6 +312,11 @@ func (m *Manager) loadPlugin(dp DiscoveredPlugin) error {
 // with cfg while dp (with its own Config) is what is stored for the key.
 // It does not update the supervision state.
 func (m *Manager) loadPluginWithConfig(dp DiscoveredPlugin, cfg map[string]string) error {
+	if dp.Surface != "" {
+		if err := messaging.ValidateSurface(dp.Surface); err != nil {
+			return fmt.Errorf("plugin %s/%s: %w", dp.Type, dp.Name, err)
+		}
+	}
 	var protocolVersion uint
 	var pluginMap map[string]goplugin.Plugin
 
@@ -738,6 +789,24 @@ func (m *Manager) GetPluginConfigFile(pluginType, name string) string {
 	return m.configFiles[key]
 }
 
+// GetPluginSurface returns the explicitly declared conversation surface for
+// the named plugin, or "" if none was declared.
+func (m *Manager) GetPluginSurface(pluginType, name string) string {
+	key := pluginType + ":" + name
+	m.mu.RLock()
+	dp, ok := m.configs[key]
+	entry, hasEntry := m.pluginEntries[key]
+	m.mu.RUnlock()
+
+	if ok && dp.Surface != "" {
+		return dp.Surface
+	}
+	if hasEntry {
+		return entry.Surface
+	}
+	return ""
+}
+
 // HasPlugin returns true if a plugin with the given type and name is loaded
 // or registered (has config). A plugin may be registered via settings.yaml
 // but not yet active if its binary failed to load or the connection dropped.
@@ -866,39 +935,35 @@ func (m *Manager) BrokerHealthCheck(name string) (status, message string, detail
 	return hs.Status, hs.Message, hs.Details, nil
 }
 
-// BrokerInfo returns plugin metadata for a named broker plugin as primitive
-// types so callers need not import plugin-package structs.
-func (m *Manager) BrokerInfo(name string) (version, channelID string, capabilities []string, err error) {
+// BrokerPluginInfo returns the full PluginInfo metadata for a named broker
+// plugin.
+func (m *Manager) BrokerPluginInfo(name string) (*PluginInfo, error) {
 	key := PluginTypeBroker + ":" + name
 	m.mu.RLock()
 	adapter, isGRPC := m.grpcAdapters[key]
 	m.mu.RUnlock()
 
 	if isGRPC {
-		info, iErr := adapter.GetInfo()
-		if iErr != nil {
-			return "", "", nil, iErr
-		}
-		if info == nil {
-			return "", "", nil, nil
-		}
-		return info.Version, info.ChannelID, info.Capabilities, nil
+		return adapter.GetInfo()
 	}
 
 	raw, err := m.Get(PluginTypeBroker, name)
 	if err != nil {
-		return "", "", nil, err
+		return nil, err
 	}
 	rpcClient, ok := raw.(*BrokerRPCClient)
 	if !ok {
-		return "", "", nil, fmt.Errorf("plugin %s is not a broker RPC client", name)
+		return nil, fmt.Errorf("plugin %s is not a broker RPC client", name)
 	}
-	info, err := rpcClient.GetInfo()
-	if err != nil {
+	return rpcClient.GetInfo()
+}
+
+// BrokerInfo returns plugin metadata for a named broker plugin as primitive
+// types so callers need not import plugin-package structs.
+func (m *Manager) BrokerInfo(name string) (version, channelID string, capabilities []string, err error) {
+	info, err := m.BrokerPluginInfo(name)
+	if err != nil || info == nil {
 		return "", "", nil, err
-	}
-	if info == nil {
-		return "", "", nil, nil
 	}
 	return info.Version, info.ChannelID, info.Capabilities, nil
 }
@@ -993,7 +1058,7 @@ func (m *Manager) preparePluginBuildTarget(name string, dp DiscoveredPlugin) (bi
 		}
 		targetDir := filepath.Join(pluginsDir, PluginTypeBroker)
 		binaryPath = filepath.Join(targetDir, PluginBinaryPrefix+name)
-		if mkErr := os.MkdirAll(targetDir, 0o755); mkErr != nil {
+		if mkErr := ensurePluginTypeDir(pluginsDir, PluginTypeBroker); mkErr != nil {
 			if isUnwritable(mkErr) {
 				return "", "", false, &PermissionError{
 					Plugin:       name,
@@ -1031,7 +1096,7 @@ func (m *Manager) preparePluginBuildTarget(name string, dp DiscoveredPlugin) (bi
 	}
 	fallbackDir := filepath.Join(pluginsDir, PluginTypeBroker)
 	fallbackPath := filepath.Join(fallbackDir, PluginBinaryPrefix+name)
-	if mkErr := os.MkdirAll(fallbackDir, 0o755); mkErr != nil {
+	if mkErr := ensurePluginTypeDir(pluginsDir, PluginTypeBroker); mkErr != nil {
 		if isUnwritable(mkErr) {
 			return "", "", false, &PermissionError{
 				Plugin:       name,
@@ -1185,7 +1250,7 @@ func (m *Manager) InstallPlugin(name, repoPath, pluginsDir, configFile string) e
 	}
 
 	targetDir := filepath.Join(pluginsDir, PluginTypeBroker)
-	if err := os.MkdirAll(targetDir, 0755); err != nil {
+	if err := ensurePluginTypeDir(pluginsDir, PluginTypeBroker); err != nil {
 		return fmt.Errorf("failed to create plugins directory %s: %w", targetDir, err)
 	}
 

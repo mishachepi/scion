@@ -34,7 +34,18 @@ var (
 	runReportOpenSessionAtShutdown    = reportOpenSessionAtShutdown
 	runWireSessionUsage               = wireSessionUsage
 	runStartHeldReportSender          = startHeldReportSender
+	runFlushSQLiteUsageBeforeBackstop = flushSQLiteUsageBeforeBackstop
 )
+
+// flushSQLiteUsageBeforeBackstop flushes the Antigravity SQLite tailer (if
+// active) before the shutdown backstop finalizes and tombstones the open
+// session, so late tailer tokens reach the local session report.
+func flushSQLiteUsageBeforeBackstop(p *telemetry.Pipeline) {
+	if p == nil {
+		return
+	}
+	p.FlushSQLiteUsage(context.Background())
+}
 
 // reportOpenSessionAtShutdown is the init daemon's backstop for session
 // metrics. Hook processes report a session when the harness's session-end
@@ -79,8 +90,11 @@ func reportOpenSessionAtShutdown(agentHome string, outcome exitOutcome, newClien
 	// grow with the number of unsent reports.
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownSessionReportTimeout)
 	defer cancel()
+	usageEventsEnabled := telemetry.IsHubOutboxActive(agentHome)
 	for _, summary := range summaries {
-		if err := client.ReportMetrics(ctx, hub.SummaryToMetricsPayload(summary)); err != nil {
+		payload := hub.SummaryToMetricsPayload(summary)
+		payload.UsageEventsEnabled = usageEventsEnabled
+		if err := client.ReportMetrics(ctx, payload); err != nil {
 			log.Error("Session metrics: failed to report session %s at shutdown: %v", summary.SessionID, err)
 			continue
 		}
@@ -176,40 +190,41 @@ var heldReportTicker = func() (<-chan time.Time, func()) {
 	return t.C, t.Stop
 }
 
-// nativeUsageSourceSelected reports whether the harness runs with
-// SCION_USAGE_SOURCE=native, the condition under which its session-end hooks
-// hold their reports (handlers.FileSessionState.HoldReports). The harness's
-// environment is init's own with the env overlay merged under it, and a
-// variable present in init's environment, even empty, wins
-// (supervisor.mergeEnvOverlay), so the same precedence applies here.
-func nativeUsageSourceSelected(overlay map[string]string) bool {
+// heldReportUsageSourceSelected reports whether the harness runs with a
+// SCION_USAGE_SOURCE that holds session-end reports (native or sqlite_native;
+// see telemetry.UsageSourceHoldsSessionReport and
+// handlers.FileSessionState.HoldReports). The harness's environment is init's
+// own with the env overlay merged under it, and a variable present in init's
+// environment, even empty, wins (supervisor.mergeEnvOverlay), so the same
+// precedence applies here.
+func heldReportUsageSourceSelected(overlay map[string]string) bool {
 	if v, ok := os.LookupEnv("SCION_USAGE_SOURCE"); ok {
-		return v == telemetry.UsageSourceNative
+		return telemetry.UsageSourceHoldsSessionReport(v)
 	}
-	return overlay["SCION_USAGE_SOURCE"] == telemetry.UsageSourceNative
+	return telemetry.UsageSourceHoldsSessionReport(overlay["SCION_USAGE_SOURCE"])
 }
 
 // startHeldReportSender starts the init daemon's held-report check: a
-// harness whose usage source is native does not send its session report at
-// session-end but holds it, so that usage it exports afterwards is added
-// first (see "Held reports" in pkg/sciontool/hooks/handlers). Every
-// heldReportCheckInterval this claims the held reports that are due and
-// sends them. The returned func stops the check: it cancels a send in
-// progress and waits for the check to finish, which puts that report back
-// to be sent again. RunInit calls it before the shutdown backstop, which
-// sends the remaining held reports at once (the cancelled one included),
-// so stopping adds at most the state-file lock waits to shutdown, not a
-// Hub call. It may be called more than once.
+// harness whose usage source holds session reports (native or sqlite_native)
+// does not send its session report at session-end but holds it, so that usage
+// it exports or that is tailed afterwards is added first (see "Held reports"
+// in pkg/sciontool/hooks/handlers). Every heldReportCheckInterval this claims
+// the held reports that are due and sends them. The returned func stops the
+// check: it cancels a send in progress and waits for the check to finish,
+// which puts that report back to be sent again. RunInit calls it before the
+// shutdown backstop, which sends the remaining held reports at once (the
+// cancelled one included), so stopping adds at most the state-file lock waits
+// to shutdown, not a Hub call. It may be called more than once.
 //
 // Each check builds its Hub client with newClient, as the shutdown backstop
 // does, so it uses the current agent token: hub.NewClient reads the token
 // file, which the daemon's token refresh rewrites.
 //
 // Nothing is started, and stop is a no-op, when no agent home is known, the
-// Hub is not configured, or the usage source is not native: no hook holds a
-// report then.
+// Hub is not configured, or the usage source does not hold session reports: no
+// hook holds a report then.
 func startHeldReportSender(agentHome string, overlay map[string]string, newClient func() *hub.Client) (stop func()) {
-	if agentHome == "" || !nativeUsageSourceSelected(overlay) {
+	if agentHome == "" || !heldReportUsageSourceSelected(overlay) {
 		return func() {}
 	}
 	if client := newClient(); client == nil || !client.IsConfigured() {
@@ -223,14 +238,14 @@ func startHeldReportSender(agentHome string, overlay map[string]string, newClien
 		return client
 	}
 	ticks, stopTicks := heldReportTicker()
-	return runHeldReportSender(handlers.NewFileSessionState(agentHome), newReporter, ticks, stopTicks)
+	return runHeldReportSender(handlers.NewFileSessionState(agentHome), agentHome, newReporter, ticks, stopTicks)
 }
 
 // runHeldReportSender runs sendDueHeldReports on every tick until the
 // returned func is called. That func stops the ticks, cancels a send in
 // progress, waits for the check in progress to finish, and may be called
 // more than once.
-func runHeldReportSender(store heldReportStore, newReporter func() metricsReporter, ticks <-chan time.Time, stopTicks func()) (stop func()) {
+func runHeldReportSender(store heldReportStore, agentHome string, newReporter func() metricsReporter, ticks <-chan time.Time, stopTicks func()) (stop func()) {
 	ctx, cancel := context.WithCancel(context.Background())
 	finished := make(chan struct{})
 	go func() {
@@ -240,7 +255,7 @@ func runHeldReportSender(store heldReportStore, newReporter func() metricsReport
 			case <-ctx.Done():
 				return
 			case <-ticks:
-				sendDueHeldReports(ctx, store, newReporter)
+				sendDueHeldReports(ctx, store, agentHome, newReporter)
 			}
 		}
 	}()
@@ -275,7 +290,7 @@ type metricsReporter interface {
 // already due (RetryReportsNoFollow), so the next check, a hook process or
 // the shutdown backstop sends it again. That includes a send cancelled
 // through parent (the check is being stopped). Failures are logged.
-func sendDueHeldReports(parent context.Context, store heldReportStore, newReporter func() metricsReporter) {
+func sendDueHeldReports(parent context.Context, store heldReportStore, agentHome string, newReporter func() metricsReporter) {
 	client := newReporter()
 	if client == nil {
 		log.Debug("Session metrics: Hub client not configured, held report check skipped")
@@ -291,9 +306,12 @@ func sendDueHeldReports(parent context.Context, store heldReportStore, newReport
 	}
 	ctx, cancel := context.WithTimeout(parent, heldReportSendTimeout)
 	defer cancel()
+	usageEventsEnabled := agentHome != "" && telemetry.IsHubOutboxActive(agentHome)
 	var sent, failed []telemetry.SessionSummary
 	for _, summary := range summaries {
-		if err := client.ReportMetrics(ctx, hub.SummaryToMetricsPayload(summary)); err != nil {
+		payload := hub.SummaryToMetricsPayload(summary)
+		payload.UsageEventsEnabled = usageEventsEnabled
+		if err := client.ReportMetrics(ctx, payload); err != nil {
 			log.Error("Session metrics: failed to report held session %s, will retry: %v", summary.SessionID, err)
 			failed = append(failed, summary)
 			continue

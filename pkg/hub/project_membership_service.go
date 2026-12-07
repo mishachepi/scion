@@ -65,12 +65,27 @@ type ProjectMembershipService struct {
 	// LeaveProject takes the remaining access after a leave from it
 	// (ptone/scion#7494). Unset, a leave counts only group bindings.
 	userAdmitted func(ctx context.Context, st store.Store, userID, projectID string) (ProjectAdmissionResult, error)
+
+	// onGroupMembershipChanged, when set, is called post-commit when a
+	// user's membership in a project:<slug>:members group changed
+	// (ptone/scion#2723). The hub server wires this to
+	// InvalidatePooledGroupCacheForUser.
+	onGroupMembershipChanged func(userID string)
 }
 
 // notifyMembershipLoss runs the post-commit membership loss callback.
 func (svc *ProjectMembershipService) notifyMembershipLoss() {
 	if svc != nil && svc.onMembershipLoss != nil {
 		svc.onMembershipLoss()
+	}
+}
+
+// notifyGroupMembershipChanged runs the post-commit group cache invalidation
+// callback for user principals.
+func (svc *ProjectMembershipService) notifyGroupMembershipChanged(principalType, principalID string) {
+	if svc != nil && svc.onGroupMembershipChanged != nil &&
+		principalType == store.RoleBindingPrincipalUser && principalID != "" {
+		svc.onGroupMembershipChanged(principalID)
 	}
 }
 
@@ -198,7 +213,7 @@ func (svc *ProjectMembershipService) projectEffectiveRole(ctx context.Context, u
 	}
 	// Unclamped reads: apply the test identity clamps (fail closed: no
 	// role on a kind-read error).
-	if directBindings, err = clampBindingsForUser(ctx, svc.store, svc.authz, userID, directBindings); err != nil {
+	if directBindings, err = hubClampBindingsForUser(ctx, svc.store, svc.authz, userID, directBindings); err != nil {
 		return ""
 	}
 
@@ -239,7 +254,7 @@ func (svc *ProjectMembershipService) projectEffectiveRole(ctx context.Context, u
 		}
 		groupBindings, err := svc.store.ListRoleBindingsForPrincipals(ctx, principals, nil, nil)
 		if err == nil {
-			groupBindings, err = clampBindingsForUser(ctx, svc.store, svc.authz, userID, groupBindings)
+			groupBindings, err = hubClampBindingsForUser(ctx, svc.store, svc.authz, userID, groupBindings)
 		}
 		if err == nil {
 			for _, rb := range groupBindings {
@@ -268,7 +283,7 @@ func (svc *ProjectMembershipService) projectEffectiveRole(ctx context.Context, u
 // isActorDirectOwner checks whether the actor has an active direct project-owner
 // binding. This is the stricter check used for owner-level operations per CT1 D2.
 func (svc *ProjectMembershipService) isActorDirectOwner(ctx context.Context, userID, projectID string) bool {
-	return svc.authz.isProjectOwner(ctx, userID, projectID)
+	return svc.authz.IsProjectOwner(ctx, userID, projectID)
 }
 
 // ---------------------------------------------------------------------------
@@ -293,7 +308,7 @@ func (svc *ProjectMembershipService) projectEffectiveRoleFromStore(ctx context.C
 		return "", fmt.Errorf("list direct bindings for actor %s: %w", userID, err)
 	}
 	// Unclamped reads (the tx store): apply the test identity clamps.
-	if directBindings, err = clampBindingsForUser(ctx, s, svc.authz, userID, directBindings); err != nil {
+	if directBindings, err = hubClampBindingsForUser(ctx, s, svc.authz, userID, directBindings); err != nil {
 		return "", fmt.Errorf("test identity clamp for actor %s: %w", userID, err)
 	}
 
@@ -339,7 +354,7 @@ func (svc *ProjectMembershipService) projectEffectiveRoleFromStore(ctx context.C
 		if err != nil {
 			return "", fmt.Errorf("list group bindings: %w", err)
 		}
-		if groupBindings, err = clampBindingsForUser(ctx, s, svc.authz, userID, groupBindings); err != nil {
+		if groupBindings, err = hubClampBindingsForUser(ctx, s, svc.authz, userID, groupBindings); err != nil {
 			return "", fmt.Errorf("test identity clamp for actor %s: %w", userID, err)
 		}
 		for _, rb := range groupBindings {
@@ -384,7 +399,7 @@ func (svc *ProjectMembershipService) isActorDirectOwnerFromStore(ctx context.Con
 	if err != nil {
 		return false, fmt.Errorf("list bindings for owner check %s: %w", userID, err)
 	}
-	if bindings, err = clampBindingsForUser(ctx, s, svc.authz, userID, bindings); err != nil {
+	if bindings, err = hubClampBindingsForUser(ctx, s, svc.authz, userID, bindings); err != nil {
 		return false, fmt.Errorf("test identity clamp for owner check %s: %w", userID, err)
 	}
 	ownerRD, err := s.GetRoleDefinitionByName(ctx, store.ProjectRoleOwner, store.RoleScopeProject)
@@ -449,7 +464,7 @@ func (svc *ProjectMembershipService) actorHasHubRoleBindingAuthority(ctx context
 		return false
 	}
 
-	perms, err := svc.authz.getEffectivePermissions(ctx, "user", actorID, store.RoleScopeSystem, "")
+	perms, err := svc.authz.GetEffectivePermissions(ctx, "user", actorID, store.RoleScopeSystem, "")
 	if err != nil {
 		svc.logger.Warn("hub authority check failed (fail-closed)",
 			"actor_id", actorID, "op", op, "error", err)
@@ -515,7 +530,7 @@ func (svc *ProjectMembershipService) actorHasHubRoleBindingAuthorityTx(ctx conte
 	// service's), so apply the test-identity grant clamp: a test identity
 	// never holds hub-level role-binding authority beyond member. A
 	// kind-read error fails closed.
-	bindings, err = clampTestIdentityBindings(ctx, tx, svc.authz, principals, bindings)
+	bindings, err = hubClampTestIdentityBindings(ctx, tx, svc.authz, principals, bindings)
 	if err != nil {
 		return false, fmt.Errorf("test identity clamp for hub authority: %w", err)
 	}
@@ -988,6 +1003,7 @@ func (svc *ProjectMembershipService) AddMember(ctx context.Context, req Membersh
 	// suspension, access constraint) could commit between the pre-tx
 	// governance check and the locked decision point.
 	var result *MembershipResult
+	var membersGroupChanged bool
 	txErr := svc.store.WithTx(ctx, func(tx store.Store) error {
 		// Acquire project-scoped membership lock.
 		if err := tx.LockProjectForMembership(ctx, req.ProjectID); err != nil {
@@ -1072,6 +1088,11 @@ func (svc *ProjectMembershipService) AddMember(ctx context.Context, req Membersh
 
 			// Idempotent: same role and single binding → return existing.
 			if oldRoleDef.Name == roleDef.Name && len(existingBindings) == 1 {
+				if changed, syncErr := syncProjectMembersGroupPrincipalTx(ctx, tx, req.ProjectID, req.PrincipalType, req.PrincipalID, svc.nowFunc()); syncErr != nil {
+					return syncErr
+				} else if changed {
+					membersGroupChanged = true
+				}
 				result = &MembershipResult{Binding: primary, NewRole: roleDef.Name, Op: MembershipOpAdd, Replaced: false}
 				return nil
 			}
@@ -1116,6 +1137,11 @@ func (svc *ProjectMembershipService) AddMember(ctx context.Context, req Membersh
 					return err
 				}
 			}
+			if changed, syncErr := syncProjectMembersGroupPrincipalTx(ctx, tx, req.ProjectID, req.PrincipalType, req.PrincipalID, now); syncErr != nil {
+				return syncErr
+			} else if changed {
+				membersGroupChanged = true
+			}
 			if aErr := svc.createAuditRecord(ctx, tx, &store.MutationAuditRecord{
 				MutationType: "project_member_role_change",
 				TargetType:   "project_membership",
@@ -1149,6 +1175,11 @@ func (svc *ProjectMembershipService) AddMember(ctx context.Context, req Membersh
 		if cErr != nil {
 			return cErr
 		}
+		if changed, syncErr := syncProjectMembersGroupPrincipalTx(ctx, tx, req.ProjectID, req.PrincipalType, req.PrincipalID, svc.nowFunc()); syncErr != nil {
+			return syncErr
+		} else if changed {
+			membersGroupChanged = true
+		}
 		if aErr := svc.createAuditRecord(ctx, tx, &store.MutationAuditRecord{
 			MutationType: "project_member_add",
 			TargetType:   "project_membership",
@@ -1179,6 +1210,10 @@ func (svc *ProjectMembershipService) AddMember(ctx context.Context, req Membersh
 			return nil, &gdErr.decision
 		}
 		return nil, &MembershipDecision{Allowed: false, DenialCode: "internal_error", Reason: "failed to create binding: " + txErr.Error(), HTTPStatus: 500}
+	}
+
+	if membersGroupChanged {
+		svc.notifyGroupMembershipChanged(req.PrincipalType, req.PrincipalID)
 	}
 
 	svc.logger.Info("project member added via service",
@@ -1276,6 +1311,7 @@ func (svc *ProjectMembershipService) UpdateMemberRole(ctx context.Context, req M
 	// R4 O-1: re-evaluate actor authority and re-fetch target inside the lock.
 	// R2-1: hub authority is re-evaluated inside the tx to close the TOCTOU window.
 	var created *store.RoleBinding
+	var membersGroupChanged bool
 	txErr := svc.store.WithTx(ctx, func(tx store.Store) error {
 		// A change that drops access_constraint.admin takes the
 		// admin-guard lock before the project lock, the order user
@@ -1398,6 +1434,11 @@ func (svc *ProjectMembershipService) UpdateMemberRole(ctx context.Context, req M
 		if err := enqueueMembershipLossForPrincipalTx(ctx, tx, existing.PrincipalType, existing.PrincipalID, req.ProjectID, store.MembershipLossTriggerMemberRoleChange, auditActorFromContext(ctx)); err != nil {
 			return err
 		}
+		if changed, syncErr := syncProjectMembersGroupPrincipalTx(ctx, tx, req.ProjectID, existing.PrincipalType, existing.PrincipalID, now); syncErr != nil {
+			return syncErr
+		} else if changed {
+			membersGroupChanged = true
+		}
 		return svc.createAuditRecord(ctx, tx, &store.MutationAuditRecord{
 			MutationType: "project_member_role_change",
 			TargetType:   "project_membership",
@@ -1430,6 +1471,9 @@ func (svc *ProjectMembershipService) UpdateMemberRole(ctx context.Context, req M
 	}
 
 	svc.notifyMembershipLoss()
+	if membersGroupChanged {
+		svc.notifyGroupMembershipChanged(existing.PrincipalType, existing.PrincipalID)
+	}
 
 	svc.logger.Info("project member role changed via service",
 		"project_id", req.ProjectID, "old_role", oldRoleDef.Name,
@@ -1481,6 +1525,7 @@ func (svc *ProjectMembershipService) RemoveMember(ctx context.Context, req Membe
 	// R2-R1: the last-owner check MUST be inside the transaction.
 	// R4 O-1: re-evaluate actor authority and re-fetch target inside the lock.
 	// R2-1: hub authority is re-evaluated inside the tx to close the TOCTOU window.
+	var membersGroupChanged bool
 	txErr := svc.store.WithTx(ctx, func(tx store.Store) error {
 		// Removing a constraint-admin binding takes the admin-guard lock
 		// before the project lock, the order user delete uses.
@@ -1568,6 +1613,11 @@ func (svc *ProjectMembershipService) RemoveMember(ctx context.Context, req Membe
 		if err := enqueueMembershipLossForPrincipalTx(ctx, tx, binding.PrincipalType, binding.PrincipalID, req.ProjectID, lossTrigger, auditActorFromContext(ctx)); err != nil {
 			return err
 		}
+		if changed, syncErr := syncProjectMembersGroupPrincipalTx(ctx, tx, req.ProjectID, binding.PrincipalType, binding.PrincipalID, svc.nowFunc()); syncErr != nil {
+			return syncErr
+		} else if changed {
+			membersGroupChanged = true
+		}
 		return svc.createAuditRecord(ctx, tx, &store.MutationAuditRecord{
 			MutationType: "project_member_remove",
 			TargetType:   "project_membership",
@@ -1596,6 +1646,9 @@ func (svc *ProjectMembershipService) RemoveMember(ctx context.Context, req Membe
 	}
 
 	svc.notifyMembershipLoss()
+	if membersGroupChanged {
+		svc.notifyGroupMembershipChanged(binding.PrincipalType, binding.PrincipalID)
+	}
 
 	svc.logger.Info("project member removed via service",
 		"project_id", req.ProjectID, "binding_id", req.BindingID,
@@ -1732,7 +1785,7 @@ func (svc *ProjectMembershipService) TransferOwnership(ctx context.Context, req 
 		}
 		return nil, &MembershipDecision{Allowed: false, DenialCode: "internal_error", Reason: "ownership transfer failed: look up target user: " + err.Error(), HTTPStatus: 500}
 	}
-	if newOwner.Status != "active" {
+	if !userAccountActive(newOwner) {
 		return nil, &MembershipDecision{Allowed: false, DenialCode: ErrCodePrincipalIneligible, Reason: "target user is not active", HTTPStatus: 400}
 	}
 	// An admin-kind test identity holds only its issuance binding: it is
@@ -1777,6 +1830,7 @@ func (svc *ProjectMembershipService) TransferOwnership(ctx context.Context, req 
 	// transaction. If anything fails, the entire transfer is rolled back.
 	// R4 O-1: re-verify actor is still a direct owner after acquiring the lock.
 	var newOwnerBinding, oldActorBinding *store.RoleBinding
+	var newOwnerGroupChanged, oldOwnerGroupChanged bool
 	txErr := svc.store.WithTx(ctx, func(tx store.Store) error {
 		// R3-1: acquire project-scoped membership lock.
 		if err := tx.LockProjectForMembership(ctx, req.ProjectID); err != nil {
@@ -1803,7 +1857,7 @@ func (svc *ProjectMembershipService) TransferOwnership(ctx context.Context, req 
 			}
 			return fmt.Errorf("re-check new owner under lock: %w", nuErr)
 		}
-		if txNewOwner.Status != store.UserStatusActive {
+		if !userAccountActive(txNewOwner) {
 			return asGovernanceDenial(MembershipDecision{Allowed: false, DenialCode: ErrCodePrincipalIneligible, Reason: "target user is not active", HTTPStatus: 400})
 		}
 
@@ -1875,6 +1929,18 @@ func (svc *ProjectMembershipService) TransferOwnership(ctx context.Context, req 
 			return err
 		}
 
+		syncNow := svc.nowFunc()
+		if changed, syncErr := syncProjectMembersGroupPrincipalTx(ctx, tx, req.ProjectID, store.RoleBindingPrincipalUser, req.NewOwnerID, syncNow); syncErr != nil {
+			return syncErr
+		} else if changed {
+			newOwnerGroupChanged = true
+		}
+		if changed, syncErr := syncProjectMembersGroupPrincipalTx(ctx, tx, req.ProjectID, store.RoleBindingPrincipalUser, req.Actor.ID(), syncNow); syncErr != nil {
+			return syncErr
+		} else if changed {
+			oldOwnerGroupChanged = true
+		}
+
 		// Audit record inside the same transaction.
 		return svc.createAuditRecord(ctx, tx, &store.MutationAuditRecord{
 			MutationType: "project_ownership_transfer",
@@ -1902,6 +1968,12 @@ func (svc *ProjectMembershipService) TransferOwnership(ctx context.Context, req 
 	}
 
 	svc.notifyMembershipLoss()
+	if newOwnerGroupChanged {
+		svc.notifyGroupMembershipChanged(store.RoleBindingPrincipalUser, req.NewOwnerID)
+	}
+	if oldOwnerGroupChanged {
+		svc.notifyGroupMembershipChanged(store.RoleBindingPrincipalUser, req.Actor.ID())
+	}
 
 	svc.logger.Info("project ownership transferred via service",
 		"project_id", req.ProjectID,
@@ -1931,12 +2003,31 @@ type MembershipCapabilities struct {
 	CanTransfer      bool     `json:"canTransfer"`
 	Actions          []string `json:"actions"` // backward compat
 
+	// Per-operation capabilities (ptone/scion#2964). For built-in project
+	// roles (owner/admin) all three follow tier authority; for an actor with
+	// no built-in project role under the hub override, each requires
+	// project.manage on the project plus the system-scope role_binding.*
+	// permission the server enforces for that operation:
+	//   - CanAddMembers: role_binding.create
+	//   - CanEditMembers: role_binding.create and role_binding.delete
+	//   - CanRemoveMembers: role_binding.delete
+	CanAddMembers    bool `json:"canAddMembers"`
+	CanEditMembers   bool `json:"canEditMembers"`
+	CanRemoveMembers bool `json:"canRemoveMembers"`
+
 	// CanManageCustomRoles reports whether the actor may grant custom
 	// project roles (ptone/scion#2529). Additive field. It is decided by
 	// customRoleAuthorityFromStore (role_binding.create), the same function
 	// the members PUT uses, so the UI never infers custom-role authority
-	// from owner authority.
+	// from owner authority. For the hub-override path (no project role), it
+	// also requires project.manage on the project.
 	CanManageCustomRoles bool `json:"canManageCustomRoles"`
+
+	// CanRemoveCustomRoles reports whether the actor may remove custom
+	// project roles (role_binding.delete, plus project.manage on the
+	// hub-override path). Additive field used by row removal so a
+	// delete-only hub-override actor can remove members holding custom roles.
+	CanRemoveCustomRoles bool `json:"canRemoveCustomRoles"`
 
 	// CanLeave and LeaveBlockedReason are the caller's project leave
 	// capabilities (ptone/scion#7494), set only while the
@@ -1953,7 +2044,23 @@ type MembershipCapabilities struct {
 func (svc *ProjectMembershipService) ComputeCapabilities(ctx context.Context, userID, projectID string) *MembershipCapabilities {
 	caps := &MembershipCapabilities{Actions: []string{}}
 
-	effectiveRole := svc.projectEffectiveRole(ctx, userID, projectID)
+	effectiveRole, roleErr := svc.projectEffectiveRoleFromStore(ctx, svc.store, userID, projectID)
+	if roleErr != nil {
+		svc.logger.Warn("project effective role lookup failed for capabilities (fail-closed)",
+			"user_id", userID, "project_id", projectID, "error", roleErr)
+		return caps
+	}
+
+	// For actors with no built-in project role, every members mutation endpoint
+	// and assignable-roles still require project.manage on the project (the
+	// same CheckAccess(ActionManage) gate the handlers enforce).
+	canManageProject := false
+	if effectiveRole == "" && svc.authz != nil {
+		if identity := GetIdentityFromContext(ctx); identity != nil && identity.ID() == userID {
+			canManageProject = svc.authz.CheckAccess(ctx, identity, Resource{Type: "project", ID: projectID}, ActionManage).Allowed
+		}
+	}
+
 	switch effectiveRole {
 	case store.ProjectRoleOwner:
 		isDirectOwner := svc.isActorDirectOwner(ctx, userID, projectID)
@@ -1961,6 +2068,9 @@ func (svc *ProjectMembershipService) ComputeCapabilities(ctx context.Context, us
 			caps.CanManageMembers = true
 			caps.CanManageAdmins = true
 			caps.CanManageOwners = true
+			caps.CanAddMembers = true
+			caps.CanEditMembers = true
+			caps.CanRemoveMembers = true
 			caps.CanTransfer = true
 			caps.Actions = []string{
 				"manage_members", "manage_admins", "manage_owners", "transfer_ownership",
@@ -1972,24 +2082,63 @@ func (svc *ProjectMembershipService) ComputeCapabilities(ctx context.Context, us
 			svc.logger.Warn("D3 violation detection: effective owner without direct binding",
 				"user_id", userID, "project_id", projectID)
 			caps.CanManageMembers = true
+			caps.CanAddMembers = true
+			caps.CanEditMembers = true
+			caps.CanRemoveMembers = true
 			caps.Actions = []string{"manage_members"}
 		}
 	case store.ProjectRoleAdmin:
 		caps.CanManageMembers = true
+		caps.CanAddMembers = true
+		caps.CanEditMembers = true
+		caps.CanRemoveMembers = true
 		caps.Actions = []string{"manage_members"}
+	case "":
+		// Hub-level role_binding override (ptone/scion#2964): when the actor
+		// has no built-in project role, capabilities match what the server
+		// allows per operation:
+		//   - project.manage on the project (CheckAccess ActionManage)
+		//   - add: system-scope role_binding.create
+		//   - remove: system-scope role_binding.delete
+		//   - edit (built-in role change in SetMemberRoles): both create and delete
+		//   - transfer: always false (TransferOwnership requires direct project owner)
+		if canManageProject {
+			hasCreate := svc.actorHasHubRoleBindingAuthority(ctx, userID, MembershipOpAdd)
+			hasDelete := svc.actorHasHubRoleBindingAuthority(ctx, userID, MembershipOpRemove)
+			caps.CanAddMembers = hasCreate
+			caps.CanEditMembers = hasCreate && hasDelete
+			caps.CanRemoveMembers = hasDelete
+			if hasCreate || hasDelete {
+				caps.CanManageMembers = true
+				caps.CanManageAdmins = true
+				caps.CanManageOwners = true
+				caps.Actions = []string{
+					"manage_members", "manage_admins", "manage_owners",
+				}
+			}
+		}
 	default:
-		// Member or no role: read-only.
+		// Member or viewer: read-only.
 	}
 
 	// Custom-role authority is not a function of the built-in role switched
 	// on above: it is a direct owner, or an actor with no project role who
-	// holds hub role_binding.create. Fail closed on a lookup error.
-	customAuth, err := svc.customRoleAuthorityFromStore(ctx, svc.store, userID, projectID, PermRoleBindingCreate)
+	// holds project.manage plus hub role_binding.create (grant) /
+	// role_binding.delete (remove). Fail closed on a lookup error.
+	customCreate, err := svc.customRoleAuthorityFromStore(ctx, svc.store, userID, projectID, PermRoleBindingCreate)
 	if err != nil {
-		svc.logger.Warn("custom role authority lookup failed for capabilities (fail-closed)",
+		svc.logger.Warn("custom role create authority lookup failed for capabilities (fail-closed)",
 			"user_id", userID, "project_id", projectID, "error", err)
-	} else {
-		caps.CanManageCustomRoles = customAuth.Allowed
+	} else if customCreate.Allowed && (customCreate.Via != customRoleAuthorityViaHub || canManageProject) {
+		caps.CanManageCustomRoles = true
+	}
+
+	customDelete, err := svc.customRoleAuthorityFromStore(ctx, svc.store, userID, projectID, PermRoleBindingDelete)
+	if err != nil {
+		svc.logger.Warn("custom role delete authority lookup failed for capabilities (fail-closed)",
+			"user_id", userID, "project_id", projectID, "error", err)
+	} else if customDelete.Allowed && (customDelete.Via != customRoleAuthorityViaHub || canManageProject) {
+		caps.CanRemoveCustomRoles = true
 	}
 
 	return caps
@@ -2205,42 +2354,6 @@ func constraintAdminLockoutDecision(err error) *MembershipDecision {
 	}
 }
 
-// higherProjectRole returns the higher-authority project role of the two.
-func higherProjectRole(a, b string) string {
-	if projectRoleLevel(a) >= projectRoleLevel(b) {
-		return a
-	}
-	return b
-}
-
-// projectRoleLevel returns the authority level of a project role.
-// Higher values mean more authority.
-// builtInRoleName returns rd's name when rd is a built-in membership role
-// (store.IsBuiltInProjectMembershipRoleDef), else "". Every governance and
-// role-tier decision takes its role name through it, so a custom role that
-// holds a built-in name never passes as built-in (ptone/scion#5519).
-func builtInRoleName(rd *store.RoleDefinition) string {
-	if store.IsBuiltInProjectMembershipRoleDef(rd) {
-		return rd.Name
-	}
-	return ""
-}
-
-func projectRoleLevel(role string) int {
-	switch role {
-	case store.ProjectRoleOwner:
-		return 4
-	case store.ProjectRoleAdmin:
-		return 3
-	case store.ProjectRoleMember:
-		return 2
-	case store.ProjectRoleViewer:
-		return 1
-	default:
-		return 0
-	}
-}
-
 // marshalAuditJSON marshals a map to JSON for audit records. Falls back to
 // fmt.Sprint on error.
 func marshalAuditJSON(m map[string]string) string {
@@ -2437,14 +2550,14 @@ func (svc *ProjectMembershipService) refuseTestAdminNewOwner(ctx context.Context
 	var k principalKind
 	var err error
 	if svc.authz != nil {
-		k, err = svc.authz.kindForPrincipal(ctx, newOwner.ID)
+		k, err = svc.authz.KindForPrincipal(ctx, newOwner.ID)
 	} else {
 		k, err = classifyUserKind(newOwner)
 	}
-	if err != nil || k.isTestAdmin() {
+	if err != nil || k.IsTestAdmin() {
 		return &MembershipDecision{Allowed: false, DenialCode: "forbidden", Reason: testAdminGranteeReasonRefused, HTTPStatus: 403}
 	}
-	if k.isFederated() {
+	if k.IsFederated() {
 		return &MembershipDecision{Allowed: false, DenialCode: "forbidden", Reason: federatedGranteeReasonRefused, HTTPStatus: 403}
 	}
 	return nil

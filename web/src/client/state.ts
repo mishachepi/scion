@@ -211,7 +211,7 @@ function mergeAgentDelta(
   base: Agent,
   rawDelta: Partial<Agent>,
   agentId: string,
-  options?: { skipPromote?: boolean }
+  options?: { skipPromote?: boolean; skipDeletionCanForceDeleteInherit?: boolean }
 ): Agent {
   let delta: Partial<Agent> = { ...rawDelta };
 
@@ -243,6 +243,17 @@ function mergeAgentDelta(
   // provide valid capabilities (SSE status deltas typically omit them).
   if (!delta._capabilities && base._capabilities) {
     updated._capabilities = base._capabilities;
+  }
+  // Preserve deletion.canForceDelete when an SSE status delta omits it:
+  // SSE payloads never carry per-caller permission bits, and held rows
+  // republish on hold and across held -> deleting -> held retry ticks.
+  if (
+    !options?.skipDeletionCanForceDeleteInherit &&
+    delta.deletion &&
+    delta.deletion.canForceDelete === undefined &&
+    base.deletion?.canForceDelete !== undefined
+  ) {
+    updated.deletion = { ...delta.deletion, canForceDelete: base.deletion.canForceDelete };
   }
   return updated;
 }
@@ -303,6 +314,12 @@ type StickyStateTable = [StickyStateEntry, StickyStateEntry, StickyStateEntry, S
 interface CompactedDelta {
   fields: Partial<Agent>;
   /**
+   * True when an explicit `deletion: null` was folded in and no subsequent
+   * delta supplied an explicit `deletion.canForceDelete`, so applying this
+   * run to a base must not inherit `base.deletion.canForceDelete`.
+   */
+  deletionCleared: boolean;
+  /**
    * 4-entry transition table indexed by `(phaseAllowsSticky(base.phase) ? 2 : 0) |
    * (baseActSticky ? 1 : 0)`, making `CompactedDelta` an exact monoid for
    * phase-aware sticky-activity suppression under both forward folding and
@@ -314,6 +331,7 @@ interface CompactedDelta {
 function emptyCompactedDelta(): CompactedDelta {
   return {
     fields: {},
+    deletionCleared: false,
     table: [
       { phaseAllows: false, activity: { fromBase: true } },
       { phaseAllows: false, activity: { fromBase: true } },
@@ -335,6 +353,20 @@ function inheritFalsyCapabilities(fields: Partial<Agent>, prevFields: Partial<Ag
   }
 }
 
+/**
+ * Carry `prevFields.deletion.canForceDelete` across a non-null `deletion`
+ * delta that omits it, matching `mergeAgentDelta`'s carry-over rule.
+ */
+function inheritDeletionCanForceDelete(fields: Partial<Agent>, prevFields: Partial<Agent>): void {
+  if (
+    fields.deletion &&
+    fields.deletion.canForceDelete === undefined &&
+    prevFields.deletion?.canForceDelete !== undefined
+  ) {
+    fields.deletion = { ...fields.deletion, canForceDelete: prevFields.deletion.canForceDelete };
+  }
+}
+
 /** Fold one more raw delta, in arrival order, into a compacted accumulator (§7, §8). */
 function foldCompactedDelta(acc: CompactedDelta, rawDelta: Partial<Agent>): CompactedDelta {
   const promoted = promoteDetailFields(rawDelta);
@@ -345,6 +377,15 @@ function foldCompactedDelta(acc: CompactedDelta, rawDelta: Partial<Agent>): Comp
   delete rest.activity;
   const fields = { ...acc.fields, ...rest };
   inheritFalsyCapabilities(fields, acc.fields);
+  inheritDeletionCanForceDelete(fields, acc.fields);
+  let deletionCleared = acc.deletionCleared;
+  if (Object.prototype.hasOwnProperty.call(rest, 'deletion')) {
+    if (rest.deletion === null) {
+      deletionCleared = true;
+    } else if (rest.deletion && rest.deletion.canForceDelete !== undefined) {
+      deletionCleared = false;
+    }
+  }
 
   const nextTable = acc.table.map((st, idx): StickyStateEntry => {
     const baseActSticky = Boolean(idx & 1);
@@ -364,7 +405,7 @@ function foldCompactedDelta(acc: CompactedDelta, rawDelta: Partial<Agent>): Comp
     return { phaseAllows: nextPhaseAllows, activity: nextActivity };
   }) as StickyStateTable;
 
-  return { fields, table: nextTable };
+  return { fields, deletionCleared, table: nextTable };
 }
 
 /**
@@ -378,6 +419,12 @@ function foldCompactedDelta(acc: CompactedDelta, rawDelta: Partial<Agent>): Comp
 function composeCompactedDeltas(a: CompactedDelta, b: CompactedDelta): CompactedDelta {
   const fields = { ...a.fields, ...b.fields };
   inheritFalsyCapabilities(fields, a.fields);
+  if (!b.deletionCleared) {
+    inheritDeletionCanForceDelete(fields, a.fields);
+  }
+  const deletionCleared =
+    b.deletionCleared ||
+    (a.deletionCleared && !(b.fields.deletion && b.fields.deletion.canForceDelete !== undefined));
 
   const nextTable = a.table.map((afterA, idx): StickyStateEntry => {
     const baseActSticky = Boolean(idx & 1);
@@ -392,7 +439,7 @@ function composeCompactedDeltas(a: CompactedDelta, b: CompactedDelta): Compacted
     };
   }) as StickyStateTable;
 
-  return { fields, table: nextTable };
+  return { fields, deletionCleared, table: nextTable };
 }
 
 /** Apply a compacted accumulator to a real base, through `mergeAgentDelta` (§7, §8). */
@@ -404,7 +451,10 @@ function applyCompactedDelta(base: Agent, acc: CompactedDelta, agentId: string):
   // CompactedDelta's doc comment) — promoting again here from the last raw
   // `detail` object would overwrite an already-correct later top-level
   // field with a stale one.
-  const updated = mergeAgentDelta(base, acc.fields, agentId, { skipPromote: true });
+  const updated = mergeAgentDelta(base, acc.fields, agentId, {
+    skipPromote: true,
+    skipDeletionCanForceDeleteInherit: acc.deletionCleared,
+  });
   if (!resolved.activity.fromBase) {
     // A resolved `undefined` (an explicit `activity: undefined` delta) must
     // still become an *own key* set to `undefined` — the same shape
@@ -470,6 +520,7 @@ export type StateEventType =
   | 'brokers-updated'
   | 'connected'
   | 'disconnected'
+  | 'sse-paused'
   | 'scope-changed'
   | 'notification-created'
   | 'inbox-changed'
@@ -481,9 +532,12 @@ export type StateEventType =
   | 'chat-read-state-updated'
   | 'chat-message-edited'
   | 'chat-message-deleted'
+  | 'chat-message-reactions'
   | 'chat-dm-promoted'
+  | 'chat-dm-lifecycle'
   | 'chat-scheduled-updated'
   | 'chat-stars-updated'
+  | 'chat-send-progress'
   | 'decision-updated'
   | 'message-action-updated'
   | 'agent-created';
@@ -573,7 +627,10 @@ export class StateManager extends EventTarget {
    */
   private generation = 0;
 
-  /** Whether a `disconnected` has been seen since the last `connected` in this generation (§7). */
+  /**
+   * Whether a live stream was disconnected (or torn down for a user-subject
+   * switch) since the last `connected` in this generation (§7).
+   */
   private sawDisconnectThisGeneration = false;
 
   /**
@@ -615,7 +672,8 @@ export class StateManager extends EventTarget {
    */
   private completeFlag: 'full' | 'compact' | null = null;
 
-  private sseClient = new SSEClient();
+  private sseClient = new SSEClient('/events', { kind: 'view' });
+  private ssePaused = false;
 
   /**
    * Current user's ID, set once by the app bootstrap. DM messages, member
@@ -655,6 +713,32 @@ export class StateManager extends EventTarget {
       this.sawDisconnectThisGeneration = true;
       this.notify('disconnected');
     });
+
+    this.sseClient.addEventListener('paused', (event) => {
+      this.ssePaused = event.detail.paused;
+      this.notify('sse-paused');
+    });
+
+    this.sseClient.addEventListener('poll-resync', () => {
+      this.notify('agents-resync');
+    });
+  }
+
+  /** Whether live SSE updates are paused due to the per-user stream cap. */
+  get isSsePaused(): boolean {
+    return this.ssePaused;
+  }
+
+  /** Reopen the SSE stream when live updates were paused due to the per-user cap. */
+  resumeSseFromPause(): void {
+    if (!this.state.scope) return;
+    const subjects = this.subjectsForScope(this.state.scope);
+    if (subjects.length === 0) return;
+    const kind = this.state.scope.type === 'agent-feed' ? 'agent-feed' : 'view';
+    this.connectedGeneration = null;
+    this.sawDisconnectThisGeneration = true;
+    this.sseClient.setKind(kind);
+    this.sseClient.connect(subjects);
   }
 
   /** The signed-in user's id, or '' before it is known. */
@@ -676,7 +760,20 @@ export class StateManager extends EventTarget {
     this.currentUserId = userId;
     if (this.state.scope) {
       const subjects = this.subjectsForScope(this.state.scope);
-      if (subjects.length > 0) {
+      const current = this.sseClient.currentSubjects;
+      const unchanged =
+        subjects.length === current.length && subjects.every((s, i) => s === current[i]);
+      if (subjects.length > 0 && !unchanged) {
+        // `sseClient.connect()` tears the previous connection down without a
+        // `disconnected` event, so `connectedGeneration` must be reset by hand
+        // (same as `setScope`) so `sseConnected()` waits for the new stream.
+        // If a stream was already live in this generation, also mark a
+        // disconnect so the replacement stream's `connected` event emits
+        // `agents-resync` and consumers catch up on events missed in the gap.
+        if (this.connectedGeneration === this.generation) {
+          this.sawDisconnectThisGeneration = true;
+        }
+        this.connectedGeneration = null;
         this.sseClient.connect(subjects);
       }
     }
@@ -733,6 +830,8 @@ export class StateManager extends EventTarget {
 
     const subjects = this.subjectsForScope(scope);
     if (subjects.length > 0) {
+      const kind = scope.type === 'agent-feed' ? 'agent-feed' : 'view';
+      this.sseClient.setKind(kind);
       this.sseClient.connect(subjects);
     }
 
@@ -812,6 +911,8 @@ export class StateManager extends EventTarget {
       if (!subs.includes(ownNotifications)) subs.push(ownNotifications);
       const ownInbox = `user.${userId}.inbox`;
       if (!subs.includes(ownInbox)) subs.push(ownInbox);
+      const ownProgress = `user.${userId}.send-progress`;
+      if (!subs.includes(ownProgress)) subs.push(ownProgress);
     }
     return subs;
   }
@@ -848,12 +949,18 @@ export class StateManager extends EventTarget {
     const { subject, data } = update;
     const parts = subject.split('.');
 
-    // User-scoped notifications: user.{userId}.notification. Without an
-    // explicit case the subject is dropped: it has three tokens, and the
-    // user-scoped chat branch below requires four.
-    if (parts[0] === 'user' && parts.length === 3 && parts[2] === 'notification') {
-      this.notifyWithData('notification-created', data);
-      return;
+    // User-scoped notifications and send-progress: user.{userId}.{notification|send-progress}.
+    // Kept outside user.{userId}.chat.> so older web bundles never treat
+    // send-progress as a chat-message refresh hint.
+    if (parts[0] === 'user' && parts.length === 3) {
+      if (parts[2] === 'notification') {
+        this.notifyWithData('notification-created', data);
+        return;
+      }
+      if (parts[2] === 'send-progress') {
+        this.notifyWithData('chat-send-progress', data);
+        return;
+      }
     }
 
     // User-scoped inbox invalidation hints: user.{userId}.inbox.
@@ -868,6 +975,8 @@ export class StateManager extends EventTarget {
       // the user-scoped subject rather than project.{id}.chat.typing.
       if (parts[3] === 'dm' && parts.length >= 5 && parts[4] === 'promoted') {
         this.notifyWithData('chat-dm-promoted', data);
+      } else if (parts[3] === 'dm' && parts.length >= 5 && parts[4] === 'lifecycle') {
+        this.notifyWithData('chat-dm-lifecycle', data);
       } else if (parts[3] === 'scheduled') {
         // The user's own scheduled messages (sender-only; never a message).
         this.notifyWithData('chat-scheduled-updated', data);
@@ -884,12 +993,14 @@ export class StateManager extends EventTarget {
         // user.{userId}.chat.decision.updated: a DM decision changed state.
         if (parts[4] === 'updated') this.notifyWithData('decision-updated', data);
       } else if (parts[3] === 'message' && parts.length >= 5) {
-        // Phase-3: user-scoped message.edited / message.deleted for DMs.
+        // Phase-3: user-scoped message.edited / message.deleted / message.reactions for DMs.
         const subType = parts[4];
         if (subType === 'edited') {
           this.notifyWithData('chat-message-edited', data);
         } else if (subType === 'deleted') {
           this.notifyWithData('chat-message-deleted', data);
+        } else if (subType === 'reactions') {
+          this.notifyWithData('chat-message-reactions', data);
         }
       } else if (parts.length >= 5 && parts[4] === 'updated') {
         // user.{userId}.chat.<kind>.updated: a kind-agnostic message-action card updated.
@@ -898,6 +1009,12 @@ export class StateManager extends EventTarget {
           kind: parts[3],
         });
       } else {
+        // Defense in depth: hub-minted reaction/notice rows never render as
+        // chat bubbles and must not dispatch chat-message-received.
+        const msgType = (data as Record<string, unknown> | null)?.type;
+        if (msgType === 'reaction' || msgType === 'reaction-notice') {
+          return;
+        }
         // Marked as addressed to this user: only conversations the user
         // takes part in are published on their own subject.
         this.notifyWithData('chat-message-received', {
@@ -951,12 +1068,14 @@ export class StateManager extends EventTarget {
         // Include projectId and the SSE payload so consumers can filter by conversation
         const chatDetail = { projectId, ...(data as Record<string, unknown>) };
         if (chatEventType === 'message' && parts.length >= 5) {
-          // Phase-3: message.edited / message.deleted
+          // Phase-3: message.edited / message.deleted / message.reactions
           const subType = parts[4];
           if (subType === 'edited') {
             this.notifyWithData('chat-message-edited', chatDetail);
           } else if (subType === 'deleted') {
             this.notifyWithData('chat-message-deleted', chatDetail);
+          } else if (subType === 'reactions') {
+            this.notifyWithData('chat-message-reactions', chatDetail);
           }
           return;
         }
@@ -966,6 +1085,11 @@ export class StateManager extends EventTarget {
           return;
         }
         if (chatEventType === 'message') {
+          // Defense in depth: drop hub-minted reaction/notice rows on message events.
+          const msgType = (data as Record<string, unknown> | null)?.type;
+          if (msgType === 'reaction' || msgType === 'reaction-notice') {
+            return;
+          }
           this.notifyWithData('chat-message-received', chatDetail);
         } else if (chatEventType === 'topic') {
           this.notifyWithData('chat-topic-updated', chatDetail);
@@ -1009,6 +1133,11 @@ export class StateManager extends EventTarget {
       this.state.agents.delete(agentId);
       this.state.deletedAgentIds.add(agentId);
       this.clearPendingAgentDelta(agentId);
+      // Drop pre-delete deltas from open seed epochs so a later restore in
+      // the same epoch does not fold post-restore state on top of them.
+      for (const epoch of this.seedEpochs.values()) {
+        epoch.deltas.delete(agentId);
+      }
       this.dirty.upserted.delete(agentId);
       this.dirty.unknown.delete(agentId);
       this.pendingCreatedIds.delete(agentId);
@@ -1125,12 +1254,12 @@ export class StateManager extends EventTarget {
     // was a no-op against it, and a delta skipped here would be a gap
     // `seedAgents` could never close.
     if (pending) {
-      // The epoch already holds `pending`'s own entries, recorded in
-      // arrival order by `bufferAgentDelta`'s sibling call as each one was
-      // buffered. Compose this event's own raw delta *before* them so a
-      // later seed-time replay sees the same order live application just
-      // used: created, then each buffered delta.
-      this.recordSeedEpochDeltaFirst(agentId, data as Partial<Agent>);
+      // `pending` holds the full compacted run buffered while the agent was
+      // unknown, including any deltas that arrived before an open epoch began.
+      // Compose this event's own raw delta *before* `pending` so a later
+      // seed-time replay sees the same order live application just used:
+      // created, then every buffered delta.
+      this.recordSeedEpochDeltaFirst(agentId, data as Partial<Agent>, pending);
     } else {
       this.recordSeedEpochDelta(agentId, data as Partial<Agent>);
     }
@@ -1258,21 +1387,27 @@ export class StateManager extends EventTarget {
   }
 
   /**
-   * Like `recordSeedEpochDelta`, but composes `delta` *before* each epoch's
-   * existing entry instead of folding it in after (`composeCompactedDeltas`
-   * — see its doc comment). Used only by `handleAgentEvent`'s created
-   * branch when draining a non-empty `pendingAgentDeltas` entry: that
-   * entry's own deltas are already recorded, in arrival order, by
-   * `recordSeedEpochDelta`'s unknown-ID call site, so the created event's
-   * own raw delta must apply *before* them to match the order live
-   * application just used — created, then each buffered delta.
+   * Like `recordSeedEpochDelta`, but composes `delta` *before* `pending`
+   * (`composeCompactedDeltas` — see its doc comment). Used only by
+   * `handleAgentEvent`'s created branch when draining a non-empty
+   * `pendingAgentDeltas` entry: `pending` holds the complete compacted run
+   * buffered while the agent was unknown (including deltas that arrived
+   * before an open epoch began), so composing `delta` before `pending`
+   * matches the exact order live application just used — created, then each
+   * buffered delta.
    */
-  private recordSeedEpochDeltaFirst(agentId: string, delta: Partial<Agent>): void {
+  private recordSeedEpochDeltaFirst(
+    agentId: string,
+    delta: Partial<Agent>,
+    pending: CompactedDelta
+  ): void {
     if (this.seedEpochs.size === 0) return;
-    const createdOnly = foldCompactedDelta(emptyCompactedDelta(), delta);
+    const combined = composeCompactedDeltas(
+      foldCompactedDelta(emptyCompactedDelta(), delta),
+      pending
+    );
     for (const epoch of this.seedEpochs.values()) {
-      const prev = epoch.deltas.get(agentId) ?? emptyCompactedDelta();
-      epoch.deltas.set(agentId, composeCompactedDeltas(createdOnly, prev));
+      epoch.deltas.set(agentId, combined);
     }
   }
 

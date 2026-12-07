@@ -155,6 +155,21 @@ func SourceURL(v string) predicate.HarnessConfig {
 	return predicate.HarnessConfig(sql.FieldEQ(FieldSourceURL, v))
 }
 
+// SourceCommit applies equality check predicate on the "source_commit" field. It's identical to SourceCommitEQ.
+func SourceCommit(v string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldEQ(FieldSourceCommit, v))
+}
+
+// ManagedBy applies equality check predicate on the "managed_by" field. It's identical to ManagedByEQ.
+func ManagedBy(v string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldEQ(FieldManagedBy, v))
+}
+
+// AppSlug applies equality check predicate on the "app_slug" field. It's identical to AppSlugEQ.
+func AppSlug(v string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldEQ(FieldAppSlug, v))
+}
+
 // Created applies equality check predicate on the "created" field. It's identical to CreatedEQ.
 func Created(v time.Time) predicate.HarnessConfig {
 	return predicate.HarnessConfig(sql.FieldEQ(FieldCreated, v))
@@ -1638,6 +1653,231 @@ func SourceURLEqualFold(v string) predicate.HarnessConfig {
 // SourceURLContainsFold applies the ContainsFold predicate on the "source_url" field.
 func SourceURLContainsFold(v string) predicate.HarnessConfig {
 	return predicate.HarnessConfig(sql.FieldContainsFold(FieldSourceURL, v))
+}
+
+// SourceCommitEQ applies the EQ predicate on the "source_commit" field.
+func SourceCommitEQ(v string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldEQ(FieldSourceCommit, v))
+}
+
+// SourceCommitNEQ applies the NEQ predicate on the "source_commit" field.
+func SourceCommitNEQ(v string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldNEQ(FieldSourceCommit, v))
+}
+
+// SourceCommitIn applies the In predicate on the "source_commit" field.
+func SourceCommitIn(vs ...string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldIn(FieldSourceCommit, vs...))
+}
+
+// SourceCommitNotIn applies the NotIn predicate on the "source_commit" field.
+func SourceCommitNotIn(vs ...string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldNotIn(FieldSourceCommit, vs...))
+}
+
+// SourceCommitGT applies the GT predicate on the "source_commit" field.
+func SourceCommitGT(v string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldGT(FieldSourceCommit, v))
+}
+
+// SourceCommitGTE applies the GTE predicate on the "source_commit" field.
+func SourceCommitGTE(v string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldGTE(FieldSourceCommit, v))
+}
+
+// SourceCommitLT applies the LT predicate on the "source_commit" field.
+func SourceCommitLT(v string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldLT(FieldSourceCommit, v))
+}
+
+// SourceCommitLTE applies the LTE predicate on the "source_commit" field.
+func SourceCommitLTE(v string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldLTE(FieldSourceCommit, v))
+}
+
+// SourceCommitContains applies the Contains predicate on the "source_commit" field.
+func SourceCommitContains(v string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldContains(FieldSourceCommit, v))
+}
+
+// SourceCommitHasPrefix applies the HasPrefix predicate on the "source_commit" field.
+func SourceCommitHasPrefix(v string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldHasPrefix(FieldSourceCommit, v))
+}
+
+// SourceCommitHasSuffix applies the HasSuffix predicate on the "source_commit" field.
+func SourceCommitHasSuffix(v string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldHasSuffix(FieldSourceCommit, v))
+}
+
+// SourceCommitIsNil applies the IsNil predicate on the "source_commit" field.
+func SourceCommitIsNil() predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldIsNull(FieldSourceCommit))
+}
+
+// SourceCommitNotNil applies the NotNil predicate on the "source_commit" field.
+func SourceCommitNotNil() predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldNotNull(FieldSourceCommit))
+}
+
+// SourceCommitEqualFold applies the EqualFold predicate on the "source_commit" field.
+func SourceCommitEqualFold(v string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldEqualFold(FieldSourceCommit, v))
+}
+
+// SourceCommitContainsFold applies the ContainsFold predicate on the "source_commit" field.
+func SourceCommitContainsFold(v string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldContainsFold(FieldSourceCommit, v))
+}
+
+// ManagedByEQ applies the EQ predicate on the "managed_by" field.
+func ManagedByEQ(v string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldEQ(FieldManagedBy, v))
+}
+
+// ManagedByNEQ applies the NEQ predicate on the "managed_by" field.
+func ManagedByNEQ(v string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldNEQ(FieldManagedBy, v))
+}
+
+// ManagedByIn applies the In predicate on the "managed_by" field.
+func ManagedByIn(vs ...string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldIn(FieldManagedBy, vs...))
+}
+
+// ManagedByNotIn applies the NotIn predicate on the "managed_by" field.
+func ManagedByNotIn(vs ...string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldNotIn(FieldManagedBy, vs...))
+}
+
+// ManagedByGT applies the GT predicate on the "managed_by" field.
+func ManagedByGT(v string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldGT(FieldManagedBy, v))
+}
+
+// ManagedByGTE applies the GTE predicate on the "managed_by" field.
+func ManagedByGTE(v string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldGTE(FieldManagedBy, v))
+}
+
+// ManagedByLT applies the LT predicate on the "managed_by" field.
+func ManagedByLT(v string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldLT(FieldManagedBy, v))
+}
+
+// ManagedByLTE applies the LTE predicate on the "managed_by" field.
+func ManagedByLTE(v string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldLTE(FieldManagedBy, v))
+}
+
+// ManagedByContains applies the Contains predicate on the "managed_by" field.
+func ManagedByContains(v string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldContains(FieldManagedBy, v))
+}
+
+// ManagedByHasPrefix applies the HasPrefix predicate on the "managed_by" field.
+func ManagedByHasPrefix(v string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldHasPrefix(FieldManagedBy, v))
+}
+
+// ManagedByHasSuffix applies the HasSuffix predicate on the "managed_by" field.
+func ManagedByHasSuffix(v string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldHasSuffix(FieldManagedBy, v))
+}
+
+// ManagedByIsNil applies the IsNil predicate on the "managed_by" field.
+func ManagedByIsNil() predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldIsNull(FieldManagedBy))
+}
+
+// ManagedByNotNil applies the NotNil predicate on the "managed_by" field.
+func ManagedByNotNil() predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldNotNull(FieldManagedBy))
+}
+
+// ManagedByEqualFold applies the EqualFold predicate on the "managed_by" field.
+func ManagedByEqualFold(v string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldEqualFold(FieldManagedBy, v))
+}
+
+// ManagedByContainsFold applies the ContainsFold predicate on the "managed_by" field.
+func ManagedByContainsFold(v string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldContainsFold(FieldManagedBy, v))
+}
+
+// AppSlugEQ applies the EQ predicate on the "app_slug" field.
+func AppSlugEQ(v string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldEQ(FieldAppSlug, v))
+}
+
+// AppSlugNEQ applies the NEQ predicate on the "app_slug" field.
+func AppSlugNEQ(v string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldNEQ(FieldAppSlug, v))
+}
+
+// AppSlugIn applies the In predicate on the "app_slug" field.
+func AppSlugIn(vs ...string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldIn(FieldAppSlug, vs...))
+}
+
+// AppSlugNotIn applies the NotIn predicate on the "app_slug" field.
+func AppSlugNotIn(vs ...string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldNotIn(FieldAppSlug, vs...))
+}
+
+// AppSlugGT applies the GT predicate on the "app_slug" field.
+func AppSlugGT(v string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldGT(FieldAppSlug, v))
+}
+
+// AppSlugGTE applies the GTE predicate on the "app_slug" field.
+func AppSlugGTE(v string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldGTE(FieldAppSlug, v))
+}
+
+// AppSlugLT applies the LT predicate on the "app_slug" field.
+func AppSlugLT(v string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldLT(FieldAppSlug, v))
+}
+
+// AppSlugLTE applies the LTE predicate on the "app_slug" field.
+func AppSlugLTE(v string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldLTE(FieldAppSlug, v))
+}
+
+// AppSlugContains applies the Contains predicate on the "app_slug" field.
+func AppSlugContains(v string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldContains(FieldAppSlug, v))
+}
+
+// AppSlugHasPrefix applies the HasPrefix predicate on the "app_slug" field.
+func AppSlugHasPrefix(v string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldHasPrefix(FieldAppSlug, v))
+}
+
+// AppSlugHasSuffix applies the HasSuffix predicate on the "app_slug" field.
+func AppSlugHasSuffix(v string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldHasSuffix(FieldAppSlug, v))
+}
+
+// AppSlugIsNil applies the IsNil predicate on the "app_slug" field.
+func AppSlugIsNil() predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldIsNull(FieldAppSlug))
+}
+
+// AppSlugNotNil applies the NotNil predicate on the "app_slug" field.
+func AppSlugNotNil() predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldNotNull(FieldAppSlug))
+}
+
+// AppSlugEqualFold applies the EqualFold predicate on the "app_slug" field.
+func AppSlugEqualFold(v string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldEqualFold(FieldAppSlug, v))
+}
+
+// AppSlugContainsFold applies the ContainsFold predicate on the "app_slug" field.
+func AppSlugContainsFold(v string) predicate.HarnessConfig {
+	return predicate.HarnessConfig(sql.FieldContainsFold(FieldAppSlug, v))
 }
 
 // CreatedEQ applies the EQ predicate on the "created" field.

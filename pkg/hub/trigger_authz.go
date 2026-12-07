@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"reflect"
@@ -42,11 +43,61 @@ const (
 
 	webhookEndpointNotFoundMessage = "webhook endpoint not found"
 
-	mutationTypeWebhookEndpointCreate = "webhook_endpoint_create"
-	mutationTypeWebhookEndpointDelete = "webhook_endpoint_delete"
-	mutationTypeTriggerPause          = "trigger_pause"
-	mutationTypeTriggerDelete         = "trigger_delete"
+	mutationTypeWebhookEndpointCreate       = "webhook_endpoint_create"
+	mutationTypeWebhookEndpointUpdate       = "webhook_endpoint_update"
+	mutationTypeWebhookEndpointUnbind       = "webhook_endpoint_unbind"
+	mutationTypeWebhookEndpointRotateSecret = "webhook_endpoint_rotate_secret"
+	mutationTypeWebhookEndpointDelete       = "webhook_endpoint_delete"
+	mutationTypeTriggerPause                = "trigger_pause"
+	mutationTypeTriggerDelete               = "trigger_delete"
+
+	// agentAuthoringFloorScope is the baseline agent scope required for trigger
+	// and webhook-endpoint authoring routes and live agent-authored trigger
+	// fires (Stage 2 §4.3, ptone/scion#8065). Pinned by
+	// TestAgentAuthoringFloorScope_MatchesBaselineFloor in agentrole_test.go so
+	// adding this scope to AgentRoleReadOnly fails a test rather than silently
+	// reopening authoring.
+	agentAuthoringFloorScope = ScopeAgentNotify
+
+	agentAuthoringFloorForbiddenMessage = "Agent role must be baseline or higher to author triggers or webhook endpoints"
 )
+
+// requireAgentAuthoringFloor enforces the baseline agent floor (Stage 2 §4.3,
+// ptone/scion#8065) for an agent identity. Non-agent identities are unaffected
+// (returns nil). Agent identities lacking agentAuthoringFloorScope return an
+// error so HTTP handlers write 403 and fire-time authorization refuses the fire.
+func requireAgentAuthoringFloor(identity Identity) error {
+	// Untyped nil means no agent identity (e.g. non-agent HTTP caller via
+	// GetAgentIdentityFromContext); floor does not apply.
+	if identity == nil {
+		return nil
+	}
+	// Fail closed on a typed-nil concrete identity (e.g. (*agentIdentityWrapper)(nil))
+	// so it never passes the floor or panics in HasScope (security Low-1).
+	if isNilIdentity(identity) {
+		return fmt.Errorf("%w: agent lacks baseline authoring floor (%s)", errScheduledAuthorityDenied, agentAuthoringFloorScope)
+	}
+	agentIdent, ok := identity.(AgentIdentity)
+	if !ok {
+		return nil
+	}
+	if !agentIdent.HasScope(agentAuthoringFloorScope) {
+		return fmt.Errorf("%w: agent lacks baseline authoring floor (%s)", errScheduledAuthorityDenied, agentAuthoringFloorScope)
+	}
+	return nil
+}
+
+// checkAgentAuthoringFloor enforces requireAgentAuthoringFloor on HTTP routes
+// that create or widen trigger/webhook-endpoint authority. User and UAT callers
+// are unaffected (returns true). Below-baseline agents receive the hub's
+// standard 403 forbidden response with an authoring-specific message.
+func checkAgentAuthoringFloor(w http.ResponseWriter, r *http.Request) bool {
+	if err := requireAgentAuthoringFloor(GetAgentIdentityFromContext(r.Context())); err != nil {
+		writeForbidden(w, agentAuthoringFloorForbiddenMessage)
+		return false
+	}
+	return true
+}
 
 func newWebhookEndpointAudit(ctx context.Context, mutationType, endpointID string) *store.MutationAuditRecord {
 	record := &store.MutationAuditRecord{
@@ -83,7 +134,7 @@ func (s *Server) triggerRevisionAuthorityCeiling(w http.ResponseWriter, r *http.
 		InternalError(w)
 		return store.EffectCeiling{}, store.AuthorityProvenance{}, false
 	}
-	ceiling, prov, err := s.authzService.sourceEffectCeiling(ctx, identity)
+	ceiling, prov, err := s.authzService.SourceEffectCeiling(ctx, identity)
 	if err != nil {
 		cause, structural := ceilingDenyCauseForError(err)
 		if !structural {
@@ -122,7 +173,7 @@ func (s *Server) resolveDispatchAgentAuthoringCeiling(
 	if s.authzService == nil {
 		return store.EffectCeiling{}, store.AuthorityProvenance{}, errors.New("dispatch_agent authoring: no authorization service")
 	}
-	c, p, err := s.authzService.sourceEffectCeiling(ctx, caller)
+	c, p, err := s.authzService.SourceEffectCeiling(ctx, caller)
 	if err != nil {
 		cause, structural := ceilingDenyCauseForError(err)
 		if !structural {
@@ -169,15 +220,40 @@ type webhookEndpointAccess struct {
 	reason          string
 	byPolicy        bool
 	notOwnedByAgent bool
+	boundNotOwner   bool
 }
 
 // webhookEndpointAccessDecision decides whether the identity in ctx may
 // perform action on webhook endpoints in projectID (ep == nil for the
 // project-level router gate, non-nil for a specific endpoint row).
 //
-// Users are decided via webhook_endpoint.<action>. Agents are admitted on
-// ActionCreate (they become the endpoint owner) and on rows where
-// ep.OwnerPrincipalKind == "agent" && ep.OwnerPrincipalID == agent.ID().
+// Security inventory (Stage 2 §4.1, §4.3, §4.4, §7.1, §11.2, §18 S18):
+//   - Users/dev/federated_user: decided via webhook_endpoint.<action> (including
+//     webhook_endpoint.send for hub_token ingress and webhook_endpoint.update
+//     for PATCH/rotate). UATs must carry the matching scope and project/hub boundary.
+//   - Agents: must be in good standing;
+//   - ActionCreate / rotate-secret / non-disable ActionUpdate: additionally
+//     gated on ScopeAgentNotify (baseline floor, Stage 2 §4.3, ptone/scion#8065)
+//     in handleWebhookEndpoints / updateWebhookEndpoint; reads, DELETE, and
+//     disable-only PATCH stay at project:read.
+//   - ActionCreate / project-level gate (ep == nil): admitted for agents in
+//     projectID (they become the endpoint owner).
+//   - ActionSend (hub_token ingress): requires same project
+//     (agent.ProjectID() == projectID — other projects' agents are ALWAYS
+//     refused even when allowProjectAgents is true), ScopeAgentNotify
+//     (project:agent:notify; present in baseline/full role ceilings, absent
+//     from readonly/status-only tokens), AND either endpoint ownership,
+//     bound-agent match (ep.BoundAgentID == agent.ID()), or
+//     ep.AllowProjectAgents == true.
+//   - Owner agent (ep.OwnerPrincipalKind == "agent" && ep.OwnerPrincipalID == agent.ID()):
+//     admitted on ActionRead, ActionUpdate (non-binding fields), ActionDelete.
+//     Binding mutation via PATCH is refused for all agent callers in
+//     updateWebhookEndpoint (users only, §4.1).
+//   - Bound non-owner agent (ep.BoundAgentID == agent.ID()): admitted ONLY for
+//     ActionRead (and ActionSend above); update/rotate/delete are denied (403).
+//   - Unrelated agents receive 404 (notOwnedByAgent) on read/update/delete so
+//     endpoint IDs cannot be probed.
+//   - All other identity types (broker, visitor, unknown): denied.
 func (s *Server) webhookEndpointAccessDecision(ctx context.Context, projectID string, action Action, ep *store.WebhookEndpoint) webhookEndpointAccess {
 	identity := GetIdentityFromContext(ctx)
 	if identity == nil {
@@ -188,16 +264,47 @@ func (s *Server) webhookEndpointAccessDecision(ctx context.Context, projectID st
 		if s.agentStanding(ctx, identity.ID()) != nil {
 			return webhookEndpointAccess{reason: "agent not in good standing"}
 		}
+		if action == ActionSend {
+			if ep == nil {
+				return webhookEndpointAccess{reason: "webhook endpoint required for send"}
+			}
+			agentIdent, ok := identity.(AgentIdentity)
+			if !ok || agentIdent.ProjectID() != projectID {
+				return webhookEndpointAccess{reason: "agent does not belong to endpoint project"}
+			}
+			if !agentIdent.HasScope(ScopeAgentNotify) {
+				return webhookEndpointAccess{reason: "missing required scope: " + string(ScopeAgentNotify)}
+			}
+			isOwner := ep.OwnerPrincipalKind == store.DelegationPrincipalAgent && ep.OwnerPrincipalID != "" && ep.OwnerPrincipalID == identity.ID()
+			isBound := ep.BoundAgentID != "" && ep.BoundAgentID == identity.ID()
+			if isOwner || isBound || ep.AllowProjectAgents {
+				return webhookEndpointAccess{allowed: true}
+			}
+			return webhookEndpointAccess{reason: "agent is not authorized to send to this webhook endpoint"}
+		}
 		if ep == nil || action == ActionCreate {
 			return webhookEndpointAccess{allowed: true}
 		}
-		if ep.OwnerPrincipalKind != store.DelegationPrincipalAgent || ep.OwnerPrincipalID == "" || ep.OwnerPrincipalID != identity.ID() {
+		isOwner := ep.OwnerPrincipalKind == store.DelegationPrincipalAgent &&
+			ep.OwnerPrincipalID != "" &&
+			ep.OwnerPrincipalID == identity.ID()
+		if isOwner {
+			return webhookEndpointAccess{allowed: true}
+		}
+		isBound := ep.BoundAgentID != "" && ep.BoundAgentID == identity.ID()
+		if isBound {
+			if action == ActionRead {
+				return webhookEndpointAccess{allowed: true}
+			}
 			return webhookEndpointAccess{
-				reason:          "agent does not own this webhook endpoint",
-				notOwnedByAgent: true,
+				reason:        "bound agent may read but not modify this webhook endpoint",
+				boundNotOwner: true,
 			}
 		}
-		return webhookEndpointAccess{allowed: true}
+		return webhookEndpointAccess{
+			reason:          "agent does not own this webhook endpoint",
+			notOwnedByAgent: true,
+		}
 
 	case "user", "dev", "federated_user":
 		userIdent, ok := identity.(UserIdentity)
@@ -249,6 +356,8 @@ func (s *Server) authorizeWebhookEndpointRow(w http.ResponseWriter, r *http.Requ
 	logAuthzDenial(r, identity, webhookEndpointResource(projectID), action, d.reason)
 	if d.notOwnedByAgent {
 		writeWebhookEndpointNotFound(w)
+	} else if d.boundNotOwner {
+		writeForbidden(w, "Bound agents may read this webhook endpoint but cannot modify or delete it")
 	} else if d.byPolicy {
 		writeForbidden(w, "You don't have permission to access webhook endpoints in this project")
 	} else {
@@ -293,7 +402,9 @@ func (s *Server) triggerAccessDecision(ctx context.Context, projectID string, ac
 			return triggerAccess{allowed: true}
 		}
 		if row.edit && !agentTriggerEditAllowed {
-			return triggerAccess{reason: "agent callers do not edit trigger definitions"}
+			if !s.agentHoldsDirectRuleAuthoring(ctx, projectID, "trigger.update") {
+				return triggerAccess{reason: "agent callers do not edit trigger definitions"}
+			}
 		}
 		if !s.agentHoldsScheduledRow(identity, row.attribution) {
 			return triggerAccess{
@@ -402,58 +513,182 @@ func (s *Server) resolveTriggerWebhookSource(w http.ResponseWriter, r *http.Requ
 	return ep, true
 }
 
-// authorizeTriggerMessageAuthoring validates a Stage 1 message action spec
-// through the shared HTTP-free target rule (messageAction.Validate), enforcing
-// self-only targeting for agent callers on github triggers (Stage 3 §8.1),
-// updating spec with the authoritative AgentID and display AgentName, and
-// returning the canonical JSON action_payload.
-func (s *Server) authorizeTriggerMessageAuthoring(w http.ResponseWriter, r *http.Request, projectID, sourceKind string, spec *TriggerActionSpec) (string, bool) {
+// resolveTriggerMessageTarget validates a trigger message or notify-agent
+// payload through messageAction.Validate and enforces the Stage 3 §8.1
+// self-only targeting rule for agent callers on github triggers.
+func (s *Server) resolveTriggerMessageTarget(
+	w http.ResponseWriter,
+	r *http.Request,
+	identity Identity,
+	projectID string,
+	sourceKind string,
+	payload MessageEventPayload,
+	denialPrefix string,
+) (string, MessageEventPayload, bool) {
 	ctx := r.Context()
-	identity := GetIdentityFromContext(ctx)
-	if identity == nil {
-		Unauthorized(w)
-		return "", false
+	var (
+		raw []byte
+		err error
+	)
+	if payload.UntrustedVars != nil && len(payload.UntrustedVars) == 0 {
+		// Preserve an explicitly supplied empty untrustedVars ([]) distinct from
+		// omitted (nil), since MessageEventPayload.UntrustedVars has omitempty.
+		type explicitEmptyUntrusted struct {
+			MessageEventPayload
+			UntrustedVars []string `json:"untrustedVars"`
+		}
+		raw, err = json.Marshal(explicitEmptyUntrusted{
+			MessageEventPayload: payload,
+			UntrustedVars:       []string{},
+		})
+	} else {
+		raw, err = json.Marshal(payload)
 	}
-
-	raw, err := json.Marshal(MessageEventPayload{
-		AgentID:   spec.AgentID,
-		AgentName: spec.AgentName,
-		Message:   spec.Message,
-		Interrupt: spec.Interrupt,
-		Plain:     spec.Plain,
-		Wake:      spec.Wake,
-	})
 	if err != nil {
 		InternalError(w)
-		return "", false
+		return "", MessageEventPayload{}, false
 	}
 
 	action := &messageAction{srv: s}
 	normalized, err := action.Validate(ctx, identity, projectID, string(raw))
 	if err != nil {
 		writeMessageAuthoringError(w, r, identity, err)
-		return "", false
+		return "", MessageEventPayload{}, false
 	}
 
 	var resolved MessageEventPayload
 	if err := json.Unmarshal([]byte(normalized), &resolved); err != nil {
 		InternalError(w)
-		return "", false
+		return "", MessageEventPayload{}, false
 	}
-	if sourceKind == store.TriggerSourceKindGitHub && isAgentCaller(ctx) && resolved.AgentID != identity.ID() {
+	if policy, ok := trigger.LookupSourceKind(sourceKind); ok && policy.AgentCallerSelfTargetOnly && isAgentCaller(ctx) && resolved.AgentID != identity.ID() {
 		logAuthzDenial(r, identity, Resource{
 			Type:       permissions.ResourceAgent,
 			ID:         resolved.AgentID,
 			ParentType: permissions.ResourceProject,
 			ParentID:   projectID,
-		}, ActionMessage, "github trigger message authoring: agent caller may only target itself")
+		}, ActionMessage, denialPrefix+": agent caller may only target itself")
 		writeError(w, http.StatusForbidden, ErrCodeForbidden,
-			"agent callers may only target themselves on github triggers", nil)
+			fmt.Sprintf("agent callers may only target themselves on %s triggers", sourceKind), nil)
+		return "", MessageEventPayload{}, false
+	}
+	return normalized, resolved, true
+}
+
+// authorizeTriggerMessageAuthoring validates a Stage 1 message action spec
+// through the shared HTTP-free target rule (messageAction.Validate), enforcing
+// self-only targeting for agent callers on github triggers (Stage 3 §8.1),
+// updating spec with the authoritative AgentID and display AgentName, and
+// returning the canonical JSON action_payload.
+func (s *Server) authorizeTriggerMessageAuthoring(w http.ResponseWriter, r *http.Request, projectID, sourceKind string, spec *TriggerActionSpec) (string, bool) {
+	identity := GetIdentityFromContext(r.Context())
+	if identity == nil {
+		Unauthorized(w)
+		return "", false
+	}
+
+	normalized, resolved, ok := s.resolveTriggerMessageTarget(w, r, identity, projectID, sourceKind, MessageEventPayload{
+		AgentID:         spec.AgentID,
+		AgentName:       spec.AgentName,
+		Message:         spec.Message,
+		Interrupt:       spec.Interrupt,
+		Plain:           spec.Plain,
+		Wake:            spec.Wake,
+		Offline:         spec.Offline,
+		QueueTTLSeconds: spec.QueueTTLSeconds,
+		UntrustedVars:   spec.UntrustedVars,
+	}, "github trigger message authoring")
+	if !ok {
 		return "", false
 	}
 	spec.AgentID = resolved.AgentID
 	spec.AgentName = resolved.AgentName
+	spec.Offline = resolved.Offline
+	spec.QueueTTLSeconds = resolved.QueueTTLSeconds
+	spec.UntrustedVars = resolved.UntrustedVars
 	return normalized, true
+}
+
+// authorizeTriggerNotifyAuthoring validates and authorizes a trigger's notify
+// policy (Stage 2 §10): outcomes must be a subset of {failed, refused, expired,
+// skipped} (defaulting to failed/refused/expired), userNotice defaults to true,
+// and an optional agentId/agentName is validated through messageAction.Validate
+// under the caller's live authority so an author who cannot message that agent
+// cannot save, edit, or resume the rule.
+func (s *Server) authorizeTriggerNotifyAuthoring(
+	w http.ResponseWriter,
+	r *http.Request,
+	projectID string,
+	sourceKind string,
+	spec *TriggerNotifySpec,
+) (*store.TriggerNotifyPolicy, bool) {
+	if spec == nil {
+		return nil, true
+	}
+	identity := GetIdentityFromContext(r.Context())
+	if identity == nil {
+		Unauthorized(w)
+		return nil, false
+	}
+
+	var normalizedOutcomes []string
+	if len(spec.OnOutcomes) == 0 {
+		normalizedOutcomes = []string{
+			store.TriggerFireStatusFailed,
+			store.TriggerFireStatusRefused,
+			store.TriggerFireStatusExpired,
+		}
+	} else {
+		seen := make(map[string]bool, len(spec.OnOutcomes))
+		for _, raw := range spec.OnOutcomes {
+			v := strings.TrimSpace(raw)
+			switch v {
+			case store.TriggerFireStatusFailed,
+				store.TriggerFireStatusRefused,
+				store.TriggerFireStatusExpired,
+				store.TriggerFireStatusSkipped:
+				if !seen[v] {
+					seen[v] = true
+					normalizedOutcomes = append(normalizedOutcomes, v)
+				}
+			default:
+				ValidationError(w, fmt.Sprintf("invalid notify.onOutcomes value %q (supported: failed, refused, expired, skipped)", v), map[string]any{
+					"field": "notify.onOutcomes",
+				})
+				return nil, false
+			}
+		}
+	}
+
+	userNotice := true
+	if spec.UserNotice != nil {
+		userNotice = *spec.UserNotice
+	}
+
+	agentID := strings.TrimSpace(spec.AgentID)
+	agentName := strings.TrimSpace(spec.AgentName)
+	if agentID != "" || agentName != "" {
+		_, resolved, ok := s.resolveTriggerMessageTarget(w, r, identity, projectID, sourceKind, MessageEventPayload{
+			AgentID:       agentID,
+			AgentName:     agentName,
+			Message:       "Trigger failure notification",
+			Wake:          false,
+			Plain:         false,
+			UntrustedVars: []string{},
+		}, "github trigger notify authoring")
+		if !ok {
+			return nil, false
+		}
+		agentID = resolved.AgentID
+		agentName = resolved.AgentName
+	}
+
+	return &store.TriggerNotifyPolicy{
+		OnOutcomes: normalizedOutcomes,
+		UserNotice: &userNotice,
+		AgentID:    agentID,
+		AgentName:  agentName,
+	}, true
 }
 
 // authorizeTriggerDispatchAgentAuthoring validates a Stage 2 dispatch_agent
@@ -466,20 +701,23 @@ func (s *Server) authorizeTriggerDispatchAgentAuthoring(
 	w http.ResponseWriter,
 	r *http.Request,
 	projectID string,
+	prevSourceKind string,
 	sourceKind string,
 	ep *store.WebhookEndpoint,
 	spec *TriggerActionSpec,
 	ceiling store.EffectCeiling,
 	prov store.AuthorityProvenance,
-) (string, bool) {
+	prevPayload *DispatchAgentEventPayload,
+	pairingMode dispatchActionPairingMode,
+) (string, bool, dispatchRoleChangeCause, bool) {
 	ctx := r.Context()
 	identity := GetIdentityFromContext(ctx)
 	if identity == nil {
 		Unauthorized(w)
-		return "", false
+		return "", false, dispatchRoleCauseNone, false
 	}
 
-	raw, err := json.Marshal(DispatchAgentEventPayload{
+	dispatchPayload := DispatchAgentEventPayload{
 		AgentName:     spec.AgentName,
 		NameConflict:  spec.NameConflict,
 		Template:      spec.Template,
@@ -493,18 +731,42 @@ func (s *Server) authorizeTriggerDispatchAgentAuthoring(
 		AckComment:    spec.AckComment,
 		UntrustedVars: spec.UntrustedVars,
 		NoAuth:        spec.NoAuth,
-	})
+	}
+	var (
+		raw []byte
+		err error
+	)
+	if spec.UntrustedVars != nil {
+		// Preserve an explicit empty slice ("untrustedVars": []) across the
+		// JSON boundary so Validate distinguishes omitted from supplied-empty.
+		raw, err = json.Marshal(struct {
+			DispatchAgentEventPayload
+			UntrustedVars []string `json:"untrustedVars"`
+		}{
+			DispatchAgentEventPayload: dispatchPayload,
+			UntrustedVars:             spec.UntrustedVars,
+		})
+	} else {
+		raw, err = json.Marshal(dispatchPayload)
+	}
 	if err != nil {
 		InternalError(w)
-		return "", false
+		return "", false, dispatchRoleCauseNone, false
 	}
 
 	action := &dispatchAgentAction{srv: s}
+	var roleChanged bool
+	var roleChangeCause dispatchRoleChangeCause
 	authCtx := withDispatchAgentAuthoringOpts(ctx, dispatchAgentAuthoringOpts{
-		sourceKind: sourceKind,
-		endpoint:   ep,
-		ceiling:    &ceiling,
-		provenance: &prov,
+		sourceKind:     sourceKind,
+		prevSourceKind: prevSourceKind,
+		endpoint:       ep,
+		ceiling:        &ceiling,
+		provenance:     &prov,
+		prevPayload:    prevPayload,
+		pairingMode:    pairingMode,
+		outChanged:     &roleChanged,
+		outCause:       &roleChangeCause,
 	})
 	normalized, err := action.Validate(authCtx, identity, projectID, string(raw))
 	if err != nil {
@@ -512,145 +774,35 @@ func (s *Server) authorizeTriggerDispatchAgentAuthoring(
 		if errors.As(err, &ve) {
 			if ve.status == http.StatusUnauthorized {
 				Unauthorized(w)
-				return "", false
+				return "", false, dispatchRoleCauseNone, false
 			}
 			if ve.status == http.StatusForbidden && ve.reason != "" {
 				logAuthzDenial(r, identity, agentCreateResource(projectID), ActionCreate, ve.reason)
 			}
 			if ve.deniedBy != "" {
 				writeForbiddenDenialCause(w, ve.message, ve.deniedBy, ve.cause)
-				return "", false
+				return "", false, dispatchRoleCauseNone, false
 			}
 			writeError(w, ve.status, ve.code, ve.message, ve.details)
-			return "", false
+			return "", false, dispatchRoleCauseNone, false
 		}
 		slog.ErrorContext(ctx, "trigger dispatch_agent authoring failed", "project_id", projectID, "error", err)
 		InternalError(w)
-		return "", false
+		return "", false, dispatchRoleCauseNone, false
 	}
 
-	if sourceKind == store.TriggerSourceKindGitHub && spec.AckComment != nil {
-		if !s.authorizeGitHubCommentAuthoringPermission(w, r, projectID) {
-			return "", false
+	if spec.AckComment != nil {
+		reg, ok := LookupTriggerSourceHub(sourceKind)
+		if !ok || reg.AckComment == nil || reg.AckComment.AuthorizeAuthoring == nil {
+			Forbidden(w)
+			return "", false, dispatchRoleCauseNone, false
+		}
+		if !reg.AckComment.AuthorizeAuthoring(w, r, s, projectID) {
+			return "", false, dispatchRoleCauseNone, false
 		}
 	}
 
-	return normalized, true
-}
-
-func (s *Server) authorizeGitHubCommentAuthoringPermission(
-	w http.ResponseWriter,
-	r *http.Request,
-	projectID string,
-) bool {
-	ctx := r.Context()
-	identity := GetIdentityFromContext(ctx)
-	if identity == nil {
-		Unauthorized(w)
-		return false
-	}
-	res := Resource{
-		Type:       permissions.ResourceGitHubTrigger,
-		ID:         projectID,
-		ParentType: permissions.ResourceProject,
-		ParentID:   projectID,
-	}
-	switch identity.Type() {
-	case "user", "dev", "federated_user":
-		userIdent, ok := identity.(UserIdentity)
-		if !ok || s.authzService == nil {
-			writeForbidden(w, "You don't have permission to post GitHub comments through triggers in this project")
-			return false
-		}
-		decision := s.authzService.Decide(ctx, AuthzRequest{
-			Principal:  principalContextForIdentity(userIdent),
-			Credential: credentialContextForIdentity(userIdent),
-			Resource:   res,
-			Action:     Action(permissions.ActionComment),
-			Permission: githubTriggerCommentPermission,
-		})
-		if !decision.Allowed {
-			logAuthzDenial(r, identity, res, Action(permissions.ActionComment), decision.Reason)
-			writeForbidden(w, "You don't have permission to post GitHub comments through triggers in this project")
-			return false
-		}
-		return true
-
-	case "agent":
-		// Design rev 1.12 §8.1: in Stage 3, github_trigger.comment has no agent
-		// scope, so agents cannot author github.comment triggers or ackComment.
-		logAuthzDenial(r, identity, res, Action(permissions.ActionComment), "agent callers cannot author github.comment triggers or ackComment")
-		writeForbidden(w, "Agent callers cannot author github.comment triggers or ackComment")
-		return false
-
-	default:
-		logAuthzDenial(r, identity, res, Action(permissions.ActionComment), "identity type may not author github.comment triggers")
-		writeForbidden(w, "")
-		return false
-	}
-}
-
-// authorizeTriggerGitHubCommentAuthoring enforces Stage 3 §7.1 / §8.1 authoring
-// checks for a github.comment trigger action: source must be github, caller must
-// hold github_trigger.comment (users via authz policy + UAT scope/boundary;
-// agents via AgentRoleFull + delegation ceiling), replyInThread requires
-// pull_request_review_comment match types, and githubCommentAction.Validate
-// compiles and bounds the template and checks the project's GitHub association.
-func (s *Server) authorizeTriggerGitHubCommentAuthoring(
-	w http.ResponseWriter,
-	r *http.Request,
-	projectID string,
-	sourceKind string,
-	matchTypes []string,
-	spec *TriggerActionSpec,
-) (string, bool) {
-	ctx := r.Context()
-	identity := GetIdentityFromContext(ctx)
-	if identity == nil {
-		Unauthorized(w)
-		return "", false
-	}
-	if sourceKind != store.TriggerSourceKindGitHub {
-		ValidationError(w, "github.comment action requires a github trigger source", nil)
-		return "", false
-	}
-	if !s.authorizeGitHubCommentAuthoringPermission(w, r, projectID) {
-		return "", false
-	}
-
-	if err := validateGitHubCommentReplyInThreadMatchTypes(spec.ReplyInThread, matchTypes); err != nil {
-		ValidationError(w, err.Error(), nil)
-		return "", false
-	}
-
-	raw, err := json.Marshal(GitHubCommentActionPayload{
-		Body:          spec.Body,
-		Target:        spec.Target,
-		ReplyInThread: spec.ReplyInThread,
-		UntrustedVars: spec.UntrustedVars,
-	})
-	if err != nil {
-		InternalError(w)
-		return "", false
-	}
-
-	action := &githubCommentAction{srv: s}
-	normalized, err := action.Validate(ctx, identity, projectID, string(raw))
-	if err != nil {
-		switch {
-		case errors.Is(err, errGitHubCommentNotAssociated):
-			writeError(w, http.StatusConflict, ErrCodeGitHubNotAssociated,
-				"project does not have an authorized GitHub App association", nil)
-		case errors.Is(err, errGitHubCommentInvalid):
-			ValidationError(w, err.Error(), nil)
-		case errors.Is(err, store.ErrNotFound), errors.Is(err, store.ErrInvalidInput):
-			NotFound(w, "Project")
-		default:
-			writeErrorFromErr(w, err, "")
-		}
-		return "", false
-	}
-	return normalized, true
+	return normalized, roleChanged, roleChangeCause, true
 }
 
 // authorizeTriggerExecAuthoring validates a Stage 2 P8 exec trigger action
@@ -753,44 +905,86 @@ var (
 	errTriggerExecTargetCapExceeded  = errors.New("target agent active exec trigger limit exceeded")
 )
 
-// checkTriggerExecCapsInTx enforces P8's own per-trigger-exec authoring caps
+// checkTriggerExecCapsInTx enforces P8's per-trigger-exec authoring caps
 // inside WithTx under LockTriggerQuota, independent of exec-schedule quotas.
+// Caps count per exec action row across active triggers (action-arrays §4);
+// excludeTriggerID omits the trigger currently being updated or resumed so its
+// previous actions are not double-counted.
 func checkTriggerExecCapsInTx(
 	ctx context.Context,
 	tx store.Store,
 	projectID string,
-	targetAgentID string,
-	alreadyCountedInProject bool,
-	alreadyCountedOnTarget bool,
+	newActions []store.TriggerAction,
+	excludeTriggerID string,
 ) error {
-	projExecCount, err := tx.CountTriggers(ctx, store.TriggerFilter{
-		ProjectID:   projectID,
-		ActionTypes: []string{store.TriggerActionExec},
-		Status:      store.TriggerStatusActive,
-	})
-	if err != nil {
-		return err
+	newProjExecs := 0
+	newTargetExecs := make(map[string]int)
+	for _, act := range newActions {
+		if act.Type != store.TriggerActionExec {
+			continue
+		}
+		newProjExecs++
+		if tid := execPayloadTarget(act.Payload); tid != "" {
+			newTargetExecs[tid]++
+		}
 	}
-	if alreadyCountedInProject && projExecCount > 0 {
-		projExecCount--
+	if newProjExecs == 0 {
+		return nil
 	}
-	if projExecCount >= triggerExecMaxActivePerProject {
-		return errTriggerExecProjectCapExceeded
-	}
-	if targetAgentID != "" {
-		targetExecCount, err := tx.CountTriggers(ctx, store.TriggerFilter{
-			ProjectID:     projectID,
-			ActionTypes:   []string{store.TriggerActionExec},
-			TargetAgentID: targetAgentID,
-			Status:        store.TriggerStatusActive,
+
+	existingProjExecs := 0
+	existingTargetExecs := make(map[string]int)
+	cursor := ""
+	for {
+		page, err := tx.ListTriggers(ctx, store.TriggerFilter{
+			ProjectID:   projectID,
+			ActionTypes: []string{store.TriggerActionExec},
+			Status:      store.TriggerStatusActive,
+		}, store.ListOptions{
+			Limit:          store.MaxTriggersPerProject,
+			Cursor:         cursor,
+			SkipTotalCount: true,
 		})
 		if err != nil {
 			return err
 		}
-		if alreadyCountedOnTarget && targetExecCount > 0 {
-			targetExecCount--
+		for _, tr := range page.Items {
+			if excludeTriggerID != "" && tr.ID == excludeTriggerID {
+				continue
+			}
+			acts, aErr := triggerActions(tr)
+			if aErr != nil {
+				// O3 / O-d: count a corrupt active row as a floor of one exec when
+				// its scalar action_type or raw actions column matched the exec
+				// filter (a corrupt list could have held up to MaxTriggerActions).
+				if tr.ActionType == store.TriggerActionExec || tr.ActionsCorrupt {
+					existingProjExecs++
+					if tid := execPayloadTarget(tr.ActionPayload); tid != "" {
+						existingTargetExecs[tid]++
+					}
+				}
+				continue
+			}
+			for _, act := range acts {
+				if act.Type != store.TriggerActionExec {
+					continue
+				}
+				existingProjExecs++
+				if tid := execPayloadTarget(act.Payload); tid != "" {
+					existingTargetExecs[tid]++
+				}
+			}
 		}
-		if targetExecCount >= triggerExecMaxActivePerTarget {
+		if page.NextCursor == "" || len(page.Items) == 0 {
+			break
+		}
+		cursor = page.NextCursor
+	}
+	if existingProjExecs+newProjExecs > triggerExecMaxActivePerProject {
+		return errTriggerExecProjectCapExceeded
+	}
+	for tid, add := range newTargetExecs {
+		if existingTargetExecs[tid]+add > triggerExecMaxActivePerTarget {
 			return errTriggerExecTargetCapExceeded
 		}
 	}

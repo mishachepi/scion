@@ -104,7 +104,7 @@
     },
     "message_mode": {
       "type": "string",
-      "enum": ["none", "lineage", "branch", "project", "hub"],
+      "enum": ["none", "owner", "direct", "tree", "project", "hub"],
       "description": "Initial message mode for agents created from this template on a Hub, used when the create request names none."
     },
     "args": {
@@ -381,7 +381,7 @@
       "properties": {
         "key": { "type": "string", "description": "Secret key name." },
         "description": { "type": "string", "description": "Human-readable description." },
-        "type": { "type": "string", "enum": ["environment", "variable", "file"], "default": "environment" },
+        "type": { "type": "string", "enum": ["environment", "file"], "default": "environment" },
         "target": { "type": "string", "description": "Projection target (defaults to key for env type)." },
         "alternative_env_keys": {
           "type": "array",

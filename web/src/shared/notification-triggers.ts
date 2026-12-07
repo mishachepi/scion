@@ -33,6 +33,8 @@ export const DEFAULT_TRIGGERS: readonly string[] = [
   'STALLED',
   'ERROR',
   'HARNESS_ERROR',
+  'QUOTA_EXHAUSTED',
+  'DEGENERATE_OUTPUT',
   'HALTED',
   'SUSPENDED',
 ];
@@ -46,6 +48,8 @@ export const ALL_TRIGGERS: readonly string[] = [
   'STALLED',
   'ERROR',
   'HARNESS_ERROR',
+  'QUOTA_EXHAUSTED',
+  'DEGENERATE_OUTPUT',
   'HALTED',
   'SUSPENDED',
   'DELETED',
@@ -63,6 +67,10 @@ const TRIGGER_LABELS: Record<string, string> = {
   ERROR: 'Error',
   // A live harness reported a model, API or auth error (ptone/scion#7858).
   HARNESS_ERROR: 'Harness Error',
+  // A live harness hit model quota/rate-limit (429) exhaustion (ptone/scion#8911).
+  QUOTA_EXHAUSTED: 'Quota Exhausted',
+  // A live harness emitted degenerate repeated-token output (ptone/scion#8368).
+  DEGENERATE_OUTPUT: 'Degenerate Output',
   // The platform ended a run that should still be running (ptone/scion#4853).
   HALTED: 'Halted',
   // The agent was suspended manually or by auto-suspend (ptone/scion#8304).

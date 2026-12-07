@@ -86,6 +86,9 @@ type Service struct {
 	// reviewWakeOfferer, when set, checks before finalizing a review whether
 	// a user-suspended owning agent should trigger a wake-confirm offer.
 	reviewWakeOfferer func(context.Context, *Artifact) *ReviewWakeOffer
+	// transferNotifier, when set, sends best-effort system messages to the
+	// new owner (and a live former owner) after an ownership transfer.
+	transferNotifier func(context.Context, TransferNotice) TransferNoticeResult
 
 	// htmlNotice remembers, by entry digest, whether an HTML entry
 	// references remote images (see entryHasRemoteImages).
@@ -487,8 +490,8 @@ func (s *Service) RegisterRoutes(mux Mux, guard Guard) {
 // ServeHTTP routes a request:
 //
 //	POST /api/v1/artifacts?name=<file>[&title=][&scope=]    single-file publish
-//	POST /api/v1/artifacts                                  create a pending version (JSON manifest)
-//	GET  /api/v1/artifacts?mine=1[&q=][&review_pending=1][&owner=me][&limit=][&cursor=]
+//	POST /api/v1/artifacts                                  create a pending version (JSON manifest) or publish fromAttachment by reference
+//	GET  /api/v1/artifacts?mine=1[&q=][&review_on_latest=1][&owner=me][&limit=][&cursor=]
 //	                                                        artifacts the caller owns, is granted, or shares a project with
 //	GET  /api/v1/artifacts/{id}                             metadata of the current version
 //	GET  /api/v1/artifacts/{id}/files/{path}                a file of the current version
@@ -511,6 +514,7 @@ func (s *Service) RegisterRoutes(mux Mux, guard Guard) {
 //	DELETE /api/v1/artifacts/{id}/links/{linkId}            revoke a share link
 //	PUT  /api/v1/artifacts/{id}/review-sessions/{sid}       heartbeat of an open review tab
 //	DELETE /api/v1/artifacts/{id}/review-sessions/{sid}     the review was closed, or its page left
+//	GET  /api/v1/artifacts/review-drafts                    metadata list of the caller's saved review drafts
 //	GET  /api/v1/artifacts/{id}/review-draft                the caller's saved draft review of the artifact
 //	PUT  /api/v1/artifacts/{id}/review-draft                create or replace the caller's saved draft review
 //	DELETE /api/v1/artifacts/{id}/review-draft              delete the caller's saved draft review
@@ -556,6 +560,10 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleView(w, r, segs[1:])
+		return
+	}
+	if len(segs) == 1 && segs[0] == reviewDraftsSegment {
+		s.handleListReviewDrafts(w, r)
 		return
 	}
 	id := segs[0]
@@ -619,6 +627,39 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleReviewSession(w, r, id, segs[2])
 	case len(segs) == 2 && segs[1] == reviewDraftSegment:
 		s.handleReviewDraft(w, r, id)
+	case len(segs) == 2 && segs[1] == transferSegment:
+		if r.Method != http.MethodPost {
+			writeMethodNotAllowed(w, http.MethodPost)
+			return
+		}
+		s.handleTransfer(w, r, id)
+	case len(segs) == 2 && segs[1] == transferTargetsSegment:
+		if !isRead(r.Method) {
+			writeMethodNotAllowed(w, http.MethodGet, http.MethodHead)
+			return
+		}
+		s.handleTransferTargets(w, r, id)
+	case len(segs) == 2 && segs[1] == reviewRequestsSegment:
+		switch {
+		case isRead(r.Method):
+			s.handleListReviewRequests(w, r, id)
+		case r.Method == http.MethodPost:
+			s.handleCreateReviewRequests(w, r, id)
+		default:
+			writeMethodNotAllowed(w, http.MethodGet, http.MethodHead, http.MethodPost)
+		}
+	case len(segs) == 4 && segs[1] == reviewRequestsSegment && segs[3] == "withdraw":
+		if r.Method != http.MethodPost {
+			writeMethodNotAllowed(w, http.MethodPost)
+			return
+		}
+		s.handleWithdrawReviewRequest(w, r, id, segs[2])
+	case len(segs) == 3 && segs[1] == reviewRequestSegment && segs[2] == "dismiss":
+		if r.Method != http.MethodPost {
+			writeMethodNotAllowed(w, http.MethodPost)
+			return
+		}
+		s.handleDismissReviewRequest(w, r, id)
 	case len(segs) == 2 && segs[1] == "versions":
 		switch {
 		case isRead(r.Method):
@@ -739,6 +780,10 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func writeError(w http.ResponseWriter, status int, code, message string) {
 	writeJSON(w, status, errorResponse{Error: errorBody{Code: code, Message: message}})
+}
+
+func writeErrorDetails(w http.ResponseWriter, status int, code, message string, details map[string]any) {
+	writeJSON(w, status, errorResponse{Error: errorBody{Code: code, Message: message, Details: details}})
 }
 
 // writeNotFound answers 404. It is also the answer when the caller may not

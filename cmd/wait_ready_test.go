@@ -163,6 +163,24 @@ func TestWaitForAgentAcceptsInput_HarnessError(t *testing.T) {
 	assert.NotContains(t, err.Error(), "\x1b", "the agent-controlled reason is made safe for the terminal")
 }
 
+func TestWaitForAgentAcceptsInput_QuotaExhausted(t *testing.T) {
+	fastWaitReadyPoll(t)
+	_, err := waitForAgentAcceptsInput(context.Background(), waitReadyOptions{
+		AgentName: "a1",
+		Get: probeSequence(
+			readyProbe{Phase: "running", Activity: "initializing"},
+			readyProbe{Phase: "running", Activity: "quota_exhausted", Message: "model API: RESOURCE_EXHAUSTED (code 429) (retry after 5m)"},
+		),
+		Timeout: 5 * time.Second,
+	})
+	require.Error(t, err)
+	var te *waitReadyTimeoutError
+	assert.False(t, errors.As(err, &te), "a quota exhaustion error is not a timeout")
+	assert.Equal(t, 1, exitCodeFor(err))
+	assert.Contains(t, err.Error(), "agent 'a1' hit model quota/rate limit")
+	assert.Contains(t, err.Error(), "retry after 5m")
+}
+
 // The Hub's message reaches the probe, and a crash's reason is part of
 // the error when the agent leaves the running phase.
 func TestWaitForAgentAcceptsInput_ErrorPhaseCarriesReason(t *testing.T) {
@@ -211,19 +229,6 @@ func TestRemainingWaitReadyTimeout(t *testing.T) {
 	got := remainingWaitReadyTimeout(time.Now().Add(-20 * time.Second))
 	assert.InDelta(t, float64(40*time.Second), float64(got), float64(time.Second))
 	assert.Equal(t, minWaitReadyTimeout, remainingWaitReadyTimeout(time.Now().Add(-2*time.Minute)))
-}
-
-func TestPrintBroadcastAccepted_Starting(t *testing.T) {
-	out := captureStdout(t, func() {
-		printBroadcastAccepted(&hubclient.BroadcastResponse{Targeted: 3, Starting: 1})
-	})
-	assert.Contains(t, out, "Broadcast accepted (3 running agents targeted).")
-	assert.Contains(t, out, "1 targeted agent(s) still starting")
-
-	out = captureStdout(t, func() {
-		printBroadcastAccepted(&hubclient.BroadcastResponse{Targeted: 3})
-	})
-	assert.NotContains(t, out, "starting")
 }
 
 // Hub path: --wait-ready with JSON output. The agent reaches running but

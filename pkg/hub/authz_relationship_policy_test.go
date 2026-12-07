@@ -26,6 +26,7 @@ import (
 	"sort"
 	"testing"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/authz"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/permissions"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -60,8 +61,11 @@ var relationshipOwnerExcluded = map[relationshipAllowKey][]string{
 	{"owner", "user", "project"}: {
 		"project.create", "project.read", "project.update", "project.delete",
 		"project.manage", "project.register", "project.set_messaging_policy",
-		"project.clone", "project.list", "project.secret_read", "project.manage_visitors",
+		"project.clone", "project.export", "project.import", "project.list",
+		"project.secret_read", "project.manage_visitors",
 		"project.chat_post", "project.manage_message_policies", "project.read_message_policies",
+		"project.manage_system_one_instances", "project.manage_pre_start_hooks",
+		"project.trajectory.force_delete", "project.trajectory.read", "system_one.evaluate",
 	},
 	{"owner", "user", "template"}:       {"template.create_global", "template.update_global", "template.delete_global"},
 	{"owner", "user", "harness_config"}: {},
@@ -90,6 +94,16 @@ var relationshipOwnerExcluded = map[relationshipAllowKey][]string{
 	// Launcher status read (ptone/scion#3409): agent.read only.
 	{"launcher", "agent", "agent"}: {
 		"agent.create", "agent.list", "agent.update", "agent.delete", "agent.attach",
+		"agent.lifecycle", "agent.port_access", "agent.stop_all", "agent.message",
+		"agent.set_message_mode", "agent.grant_hub_mode", "agent.status_update",
+		"agent.log_append", "agent.notify", "agent.token_refresh", "agent.port_forward",
+		"agent.identity_token", "agent.delegation.create", "agent.delegation.exchange",
+		"agent.delegation.revoke", "agent.delegation.credential.revoke", "agent.delegation.list", "agent.delegation.read",
+		"agent.delegation.revoke_all",
+	},
+	// Creator direct-child label edit (ptone/scion#9867): agent.update only.
+	{"creator_label", "agent", "agent"}: {
+		"agent.create", "agent.read", "agent.list", "agent.delete", "agent.attach",
 		"agent.lifecycle", "agent.port_access", "agent.stop_all", "agent.message",
 		"agent.set_message_mode", "agent.grant_hub_mode", "agent.status_update",
 		"agent.log_append", "agent.notify", "agent.token_refresh", "agent.port_forward",
@@ -193,7 +207,7 @@ func TestRelationshipPolicy_Consistency(t *testing.T) {
 		registered[p.ID] = p
 	}
 	resolverUnregistered := map[string]bool{}
-	for _, id := range unregisteredResourcePermissions {
+	for _, id := range authz.UnregisteredResourcePermissions {
 		resolverUnregistered[id] = true
 	}
 
@@ -335,7 +349,7 @@ func TestProgenyExactPairs_TableMatchesRowsAndGate(t *testing.T) {
 			assert.True(t, used, "stale reviewed progeny pair %v %s", key, id)
 		}
 	}
-	assert.Equal(t, flat, progenyExactPairs, "reviewed table and runtime gate differ")
+	assert.Equal(t, flat, authz.ProgenyExactPairs, "reviewed table and runtime gate differ")
 }
 
 // A non-read-only progeny row naming a permission outside the reviewed
@@ -450,7 +464,7 @@ func TestRelationshipPolicy_AssociationRowsRequireRegistryIDs(t *testing.T) {
 // unregistered pair is really absent from the registry, so the registry
 // answer is never shadowed.
 func TestUnregisteredResourcePermissions_NotRegistered(t *testing.T) {
-	for k, id := range unregisteredResourcePermissions {
+	for k, id := range authz.UnregisteredResourcePermissions {
 		for _, p := range permissions.Registry {
 			assert.False(t, p.Resource == k.ResourceType && p.Action == string(k.Action),
 				"(%s, %s) is registered as %s", k.ResourceType, k.Action, p.ID)

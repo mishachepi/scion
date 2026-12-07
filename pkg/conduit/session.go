@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -35,6 +36,9 @@ type session struct {
 	// onCallQueued, when set (tests), runs after Call queued its request,
 	// before it waits for the answer.
 	onCallQueued func(requestID string)
+	// onSendInternal, when set (tests), runs synchronously in sendInternal
+	// before the frame is queued to the scheduler.
+	onSendInternal atomic.Pointer[func(*conduitv1.Frame)]
 
 	cfg      Config
 	clk      clock.Clock
@@ -47,6 +51,7 @@ type session struct {
 	cancel context.CancelFunc
 
 	done     chan struct{}
+	readDone chan struct{} // closed when readLoop returns
 	failOnce sync.Once
 	errMu    sync.Mutex
 	err      error
@@ -108,6 +113,7 @@ func newSession(cfg Config, conn transport.Conn, isDialer bool) *session {
 		isDialer:    isDialer,
 		sched:       newScheduler(cfg.BufferBudget),
 		done:        make(chan struct{}),
+		readDone:    make(chan struct{}),
 		openLock:    make(chan struct{}, 1),
 		streams:     map[uint32]*stream{},
 		goAwayRecv:  make(chan struct{}),
@@ -537,9 +543,17 @@ func (s *session) fail(err error) {
 			streams = append(streams, st)
 		}
 		s.streams = map[uint32]*stream{}
+		rpcCancels := make([]context.CancelFunc, 0, len(s.inboundRPC))
+		for _, c := range s.inboundRPC {
+			rpcCancels = append(rpcCancels, c)
+		}
+		s.inboundRPC = map[string]context.CancelFunc{}
 		timers := []clock.Timer{s.pingTimer, s.watchdog, s.drainTimer}
 		sessionID := s.info.SessionID
 		s.mu.Unlock()
+		for _, c := range rpcCancels {
+			c()
+		}
 		for _, t := range timers {
 			if t != nil {
 				t.Stop()
@@ -641,6 +655,9 @@ func (s *session) armWatchdog(d time.Duration) {
 // ---------------------------------------------------------------- writer
 
 func (s *session) sendInternal(f *conduitv1.Frame) {
+	if fn := s.onSendInternal.Load(); fn != nil {
+		(*fn)(f)
+	}
 	if err := s.sched.enqueueInternal(&outFrame{f: f, class: classControl, size: int64(proto.Size(f))}); err != nil && err != ErrSessionClosed {
 		s.fail(err)
 	}
@@ -676,6 +693,19 @@ func (s *session) writeLoop() {
 				err = s.conn.WriteFrame(b)
 				t.Stop()
 				if err != nil {
+					// When the transport is already closed (for example, the
+					// peer finished draining and closed the connection while we
+					// were writing a Pong), let readLoop finish draining any
+					// frames the peer wrote before closing (such as a final
+					// RpcResponse and GoAway) before ending the session. For
+					// other write errors (e.g. ErrFrameTooLarge) the peer has
+					// not closed, so fail immediately so readLoop unblocks.
+					if errors.Is(err, transport.ErrClosed) || errors.Is(err, net.ErrClosed) {
+						select {
+						case <-s.readDone:
+						case <-s.done:
+						}
+					}
 					s.fail(s.transportErr("write", err))
 					return
 				}
@@ -708,6 +738,7 @@ func (s *session) transportErr(op string, err error) error {
 // ---------------------------------------------------------------- reader
 
 func (s *session) readLoop() {
+	defer close(s.readDone)
 	for {
 		b, err := s.conn.ReadFrame()
 		if err != nil {
@@ -868,12 +899,19 @@ func (s *session) addRecvBuffered(n int64) {
 	}
 }
 
-// consumed is called when buffered stream data was read or discarded.
+func (s *session) subRecvBuffered(n int64) {
+	if n > 0 {
+		s.recvBuffered.Add(-n)
+	}
+}
+
+// consumed is called outside stream.mu when buffered stream data was read
+// or discarded. Callers must already have decremented recvBuffered via
+// subRecvBuffered while holding stream.mu.
 func (s *session) consumed(n int64) {
 	if n <= 0 {
 		return
 	}
-	s.recvBuffered.Add(-n)
 	s.adjustBuffered(-n)
 }
 
@@ -1619,12 +1657,22 @@ func (s *session) handleRPCRequest(req *conduitv1.RpcRequest) {
 	s.inboundRPC[id] = cancel
 	s.mu.Unlock()
 	go func() {
-		defer func() {
+		var released atomic.Bool
+		releaseSlot := func() {
+			if !released.CompareAndSwap(false, true) {
+				return
+			}
 			s.mu.Lock()
 			delete(s.inboundRPC, id)
 			s.mu.Unlock()
 			cancel()
-			s.closeIfDrained() // after the reply was queued
+			s.closeIfDrained()
+		}
+		queued := false
+		defer func() {
+			if !queued {
+				releaseSlot()
+			}
 		}()
 		resp := h.HandleRPC(ctx, req)
 		if ctx.Err() != nil {
@@ -1646,7 +1694,28 @@ func (s *session) handleRPCRequest(req *conduitv1.RpcRequest) {
 			s.cfg.Logger.Warn("conduit rpc response failed to encode; answering 500", "request_id", id, "error", err)
 			frame = &conduitv1.Frame{Body: &conduitv1.Frame_RpcResponse{RpcResponse: &conduitv1.RpcResponse{RequestId: id, Status: 500, Body: []byte(rpcResponseEncodeFailedBody)}}}
 		}
-		_ = s.sendControl(s.ctx, frame)
+		// Keep the request in s.inboundRPC until writeLoop claims the reply
+		// frame right before writing it to the transport:
+		//   - while the reply waits in the scheduler or blocks on BufferBudget,
+		//     the slot stays counted against MaxConcurrentRPCs so a slow or
+		//     stalled writer cannot let inbound handlers and reply memory grow
+		//     without bound;
+		//   - releasing inside claim runs before WriteFrame, so a caller that
+		//     immediately sends its next RPC upon receiving the reply cannot
+		//     race with cleanup and hit a spurious 429;
+		//   - closeIfDrained runs from claim (enqueueing the close-after-flush
+		//     sentinel behind this reply), so a draining session still writes
+		//     the reply before closing.
+		of := &outFrame{
+			f: frame, class: classControl, size: int64(proto.Size(frame)),
+			claim: func() bool {
+				releaseSlot()
+				return true
+			},
+		}
+		if err := s.sched.enqueue(of, s.ctx.Done(), s.ctx.Err); err == nil {
+			queued = true
+		}
 	}()
 }
 

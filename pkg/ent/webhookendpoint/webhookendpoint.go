@@ -30,12 +30,34 @@ const (
 	FieldOwnerPrincipalID = "owner_principal_id"
 	// FieldOwnerCredentialKind holds the string denoting the owner_credential_kind field in the database.
 	FieldOwnerCredentialKind = "owner_credential_kind"
+	// FieldAuthMode holds the string denoting the auth_mode field in the database.
+	FieldAuthMode = "auth_mode"
+	// FieldAllowProjectAgents holds the string denoting the allow_project_agents field in the database.
+	FieldAllowProjectAgents = "allow_project_agents"
+	// FieldMaxBodyBytes holds the string denoting the max_body_bytes field in the database.
+	FieldMaxBodyBytes = "max_body_bytes"
+	// FieldRatePerSecond holds the string denoting the rate_per_second field in the database.
+	FieldRatePerSecond = "rate_per_second"
+	// FieldRateBurst holds the string denoting the rate_burst field in the database.
+	FieldRateBurst = "rate_burst"
+	// FieldReplayWindowSeconds holds the string denoting the replay_window_seconds field in the database.
+	FieldReplayWindowSeconds = "replay_window_seconds"
 	// FieldSecretVersion holds the string denoting the secret_version field in the database.
 	FieldSecretVersion = "secret_version"
+	// FieldSecretRotatedAt holds the string denoting the secret_rotated_at field in the database.
+	FieldSecretRotatedAt = "secret_rotated_at"
+	// FieldConfigVersion holds the string denoting the config_version field in the database.
+	FieldConfigVersion = "config_version"
 	// FieldSignatureMode holds the string denoting the signature_mode field in the database.
 	FieldSignatureMode = "signature_mode"
+	// FieldRoutingHints holds the string denoting the routing_hints field in the database.
+	FieldRoutingHints = "routing_hints"
 	// FieldStatus holds the string denoting the status field in the database.
 	FieldStatus = "status"
+	// FieldBoundAgentID holds the string denoting the bound_agent_id field in the database.
+	FieldBoundAgentID = "bound_agent_id"
+	// FieldBoundLifetime holds the string denoting the bound_lifetime field in the database.
+	FieldBoundLifetime = "bound_lifetime"
 	// FieldCreatedBy holds the string denoting the created_by field in the database.
 	FieldCreatedBy = "created_by"
 	// FieldLastReceivedAt holds the string denoting the last_received_at field in the database.
@@ -63,9 +85,20 @@ var Columns = []string{
 	FieldOwnerPrincipalKind,
 	FieldOwnerPrincipalID,
 	FieldOwnerCredentialKind,
+	FieldAuthMode,
+	FieldAllowProjectAgents,
+	FieldMaxBodyBytes,
+	FieldRatePerSecond,
+	FieldRateBurst,
+	FieldReplayWindowSeconds,
 	FieldSecretVersion,
+	FieldSecretRotatedAt,
+	FieldConfigVersion,
 	FieldSignatureMode,
+	FieldRoutingHints,
 	FieldStatus,
+	FieldBoundAgentID,
+	FieldBoundLifetime,
 	FieldCreatedBy,
 	FieldLastReceivedAt,
 	FieldReceiveCount,
@@ -93,12 +126,30 @@ var (
 	OwnerPrincipalIDValidator func(string) error
 	// OwnerCredentialKindValidator is a validator for the "owner_credential_kind" field. It is called by the builders before save.
 	OwnerCredentialKindValidator func(string) error
+	// DefaultAuthMode holds the default value on creation for the "auth_mode" field.
+	DefaultAuthMode string
+	// DefaultAllowProjectAgents holds the default value on creation for the "allow_project_agents" field.
+	DefaultAllowProjectAgents bool
+	// DefaultMaxBodyBytes holds the default value on creation for the "max_body_bytes" field.
+	DefaultMaxBodyBytes int
+	// DefaultRatePerSecond holds the default value on creation for the "rate_per_second" field.
+	DefaultRatePerSecond int
+	// DefaultRateBurst holds the default value on creation for the "rate_burst" field.
+	DefaultRateBurst int
+	// DefaultReplayWindowSeconds holds the default value on creation for the "replay_window_seconds" field.
+	DefaultReplayWindowSeconds int
 	// DefaultSecretVersion holds the default value on creation for the "secret_version" field.
 	DefaultSecretVersion int
+	// DefaultConfigVersion holds the default value on creation for the "config_version" field.
+	DefaultConfigVersion int
 	// DefaultSignatureMode holds the default value on creation for the "signature_mode" field.
 	DefaultSignatureMode string
+	// DefaultRoutingHints holds the default value on creation for the "routing_hints" field.
+	DefaultRoutingHints string
 	// DefaultStatus holds the default value on creation for the "status" field.
 	DefaultStatus string
+	// DefaultBoundLifetime holds the default value on creation for the "bound_lifetime" field.
+	DefaultBoundLifetime string
 	// DefaultReceiveCount holds the default value on creation for the "receive_count" field.
 	DefaultReceiveCount int
 	// DefaultRejectCount holds the default value on creation for the "reject_count" field.
@@ -161,9 +212,49 @@ func ByOwnerCredentialKind(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldOwnerCredentialKind, opts...).ToFunc()
 }
 
+// ByAuthMode orders the results by the auth_mode field.
+func ByAuthMode(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldAuthMode, opts...).ToFunc()
+}
+
+// ByAllowProjectAgents orders the results by the allow_project_agents field.
+func ByAllowProjectAgents(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldAllowProjectAgents, opts...).ToFunc()
+}
+
+// ByMaxBodyBytes orders the results by the max_body_bytes field.
+func ByMaxBodyBytes(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldMaxBodyBytes, opts...).ToFunc()
+}
+
+// ByRatePerSecond orders the results by the rate_per_second field.
+func ByRatePerSecond(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldRatePerSecond, opts...).ToFunc()
+}
+
+// ByRateBurst orders the results by the rate_burst field.
+func ByRateBurst(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldRateBurst, opts...).ToFunc()
+}
+
+// ByReplayWindowSeconds orders the results by the replay_window_seconds field.
+func ByReplayWindowSeconds(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldReplayWindowSeconds, opts...).ToFunc()
+}
+
 // BySecretVersion orders the results by the secret_version field.
 func BySecretVersion(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldSecretVersion, opts...).ToFunc()
+}
+
+// BySecretRotatedAt orders the results by the secret_rotated_at field.
+func BySecretRotatedAt(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldSecretRotatedAt, opts...).ToFunc()
+}
+
+// ByConfigVersion orders the results by the config_version field.
+func ByConfigVersion(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldConfigVersion, opts...).ToFunc()
 }
 
 // BySignatureMode orders the results by the signature_mode field.
@@ -171,9 +262,24 @@ func BySignatureMode(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldSignatureMode, opts...).ToFunc()
 }
 
+// ByRoutingHints orders the results by the routing_hints field.
+func ByRoutingHints(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldRoutingHints, opts...).ToFunc()
+}
+
 // ByStatus orders the results by the status field.
 func ByStatus(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldStatus, opts...).ToFunc()
+}
+
+// ByBoundAgentID orders the results by the bound_agent_id field.
+func ByBoundAgentID(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldBoundAgentID, opts...).ToFunc()
+}
+
+// ByBoundLifetime orders the results by the bound_lifetime field.
+func ByBoundLifetime(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldBoundLifetime, opts...).ToFunc()
 }
 
 // ByCreatedBy orders the results by the created_by field.

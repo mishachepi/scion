@@ -24,7 +24,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -32,6 +31,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/authz"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
@@ -126,9 +126,6 @@ func newMDFixture(t *testing.T, n int) *mdFixture {
 	t.Helper()
 	s, err := newTestStore(t, ":memory:")
 	if err != nil {
-		if strings.Contains(err.Error(), "sqlite driver not registered") {
-			t.Skip("sqlite driver not registered")
-		}
 		t.Fatalf("test store: %v", err)
 	}
 	ctx := context.Background()
@@ -166,7 +163,7 @@ func newMDFixture(t *testing.T, n int) *mdFixture {
 	// Mostly project mode (reachable), with lineage and none agents mixed
 	// in so some decisions deny on mode before any standing check.
 	modes := []string{store.MessageModeProject, store.MessageModeProject, store.MessageModeProject,
-		store.MessageModeLineage, store.MessageModeNone}
+		store.MessageModeOwner, store.MessageModeNone}
 	for i := 0; i < n; i++ {
 		a := mk(fmt.Sprintf("md-alice-%d", i), f.alice, modes[i%len(modes)], i)
 		if i == 0 {
@@ -277,7 +274,7 @@ func (f *mdFixture) suspendCarol(t *testing.T) {
 	require.NoError(t, enqueueMembershipLossTx(ctx, f.raw, f.carol.ID, f.project.ID, store.MembershipLossTriggerMemberRemove, AuditActor{}))
 	f.srv.drainMembershipLossChecks(ctx)
 	err = f.srv.agentStanding(ctx, f.carolAgent.ID)
-	require.ErrorIs(t, err, errAgentNotInStanding, "carol's agent is out of standing after her removal")
+	require.ErrorIs(t, err, authz.ErrAgentNotInStanding, "carol's agent is out of standing after her removal")
 }
 
 // The agent GET's store reads and decisions do not grow with the number

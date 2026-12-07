@@ -101,6 +101,29 @@ const (
 	// by project members (a harness config's volumes). The synchronous
 	// refusal uses the same value (pkg/hostedguard.ErrorCode).
 	LaunchCodeHostedConfigRefused = "hosted_config_refused"
+	// LaunchCodeAgentPolicyRefused: the broker's operator agent_policy
+	// refused the agent's configuration (for example an image outside
+	// allowed_image_prefixes or resources above max_resources).
+	LaunchCodeAgentPolicyRefused = "agent_policy_refused"
+	// LaunchCodeWorkspaceNotPermitted: the agent's workspace path is not
+	// permitted on this hosted server or runtime broker.
+	LaunchCodeWorkspaceNotPermitted = "workspace_not_permitted"
+	// LaunchCodeLimitCeilingsUnsupported: the Hub has agent_limits ceilings
+	// configured, but the target runtime broker does not advertise the
+	// limitCeilings capability.
+	LaunchCodeLimitCeilingsUnsupported = "limit_ceilings_unsupported"
+	// LaunchCodeTelemetryEnforcementUnsupported: the hub enforces telemetry
+	// fleet-wide, but the target runtime broker does not report the
+	// templateTiers capability required to apply TelemetryPolicy.
+	LaunchCodeTelemetryEnforcementUnsupported = "telemetry_enforcement_unsupported"
+	// LaunchCodeGitSSHUnsupportedByBroker: the Hub would send a project's SSH
+	// git key for an SSH remote, but the target runtime broker does not
+	// advertise the gitSshKey capability (design §3.9.3, §9).
+	LaunchCodeGitSSHUnsupportedByBroker = "git_ssh_unsupported_by_broker"
+	// LaunchCodeGitSSHUnsupportedByRuntime: the broker received a project's
+	// SSH git key, but the target container runtime cannot deliver it to
+	// in-memory storage (design §3.9.4, D10(a)).
+	LaunchCodeGitSSHUnsupportedByRuntime = "git_ssh_unsupported_by_runtime"
 
 	// LaunchCodeImagePullFailed: the agent image could not be pulled
 	// (Kubernetes ImagePullBackOff or ErrImagePull, or a failed local
@@ -141,6 +164,10 @@ const (
 	// but is not usable from the agent container (not mounted there,
 	// read-only, unreadable, not writable, or not answering).
 	LaunchCodeVolumeUnhealthy = "volume_unhealthy"
+	// LaunchCodeUnsupportedVolumeType: a configured volume uses a type that
+	// the target runtime cannot realize (for example cloudrun-volume or
+	// gke-shared-volume on a bind runtime).
+	LaunchCodeUnsupportedVolumeType = "unsupported_volume_type"
 	// LaunchCodeUnschedulable: the pod cannot be scheduled and the cluster
 	// will not add capacity for it (not GKE).
 	LaunchCodeUnschedulable = "unschedulable"
@@ -155,4 +182,38 @@ const (
 	// refused it or could not be reached), or the broker acknowledged a
 	// different launch. The launch ends not_launched with this code.
 	LaunchCodeDispatchFailed = "dispatch_failed"
+	// LaunchCodeBudgetExhausted: a usage budget (tokens or estimated USD cost)
+	// covering the agent's project, billing user, user-project, or group scope
+	// is exhausted with a blocking action (pause_new or suspend_and_pause).
+	LaunchCodeBudgetExhausted = "budget_exhausted"
+	// LaunchCodeBudgetUnmeasured: the project sets usage.unmeasured_policy
+	// to deny while an active non-zero usage budget cap applies (tokens or
+	// estimated USD cost), and either the agent's harness does not report live
+	// token usage (unmeasured, unknown, or calls_only) or an active blocking
+	// USD cost budget has unpriced usage in the current window.
+	LaunchCodeBudgetUnmeasured = "budget_unmeasured"
+	// LaunchCodeInvalidMaxDuration: the agent's resolved max_duration (from
+	// agent config, template, project default, or hub default) failed strict
+	// duration parsing on the runtime broker.
+	LaunchCodeInvalidMaxDuration = "invalid_max_duration"
+	// LaunchCodeSkillSchemeUnsupportedByBroker: the agent's merged skill
+	// references include a multi-provider SCM skill scheme (gl://, ado://, or
+	// bb://, or its web URL) that the target runtime broker does not advertise
+	// in Capabilities.SCMSkillProviders (ptone/scion#1421).
+	LaunchCodeSkillSchemeUnsupportedByBroker = "skill_scheme_unsupported_by_broker"
+	// LaunchCodeAppMountNameConflict: a bound Scion Application's mountName
+	// collides with a configured shared directory name on the broker (ptone/scion#11027).
+	LaunchCodeAppMountNameConflict = "app_mount_name_conflict"
+	// LaunchCodeAppMountUnsupported: the broker's runtime and shared-dir
+	// backend cannot realize an immutable read-only application snapshot mount.
+	LaunchCodeAppMountUnsupported = "app_mount_unsupported"
+	// LaunchCodeAppCacheFull: the broker-local application snapshot cache
+	// cannot fit the requested snapshot after evicting all unleased entries.
+	LaunchCodeAppCacheFull = "app_cache_full"
+	// LaunchCodeRetiredProjectLayout: the project directory on the runtime
+	// broker still holds a retired regular-file .scion marker (ptone/scion#11151).
+	LaunchCodeRetiredProjectLayout = "retired_project_layout"
+	// LaunchCodePrivateStatePermissions: broker private-state directories are
+	// group- or world-writable and fail scionfs.PolicyPrivateState (ptone/scion#11152).
+	LaunchCodePrivateStatePermissions = "private_state_permissions"
 )

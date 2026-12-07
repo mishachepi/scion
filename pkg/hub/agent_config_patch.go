@@ -21,6 +21,7 @@ import (
 	"maps"
 	"net/http"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 
@@ -273,6 +274,19 @@ func withMergedEnv(cfg, base *api.ScionConfig, ep envPatch) *api.ScionConfig {
 // call when it is saved; the harness is fixed after create, so the check
 // still holds when the edit is applied.
 func (s *Server) validateAgentConfigPatch(ctx context.Context, w http.ResponseWriter, agent *store.Agent, cfg *api.ScionConfig, rawConfig map[string]json.RawMessage) bool {
+	if isShellAgent(agent) && cfg != nil && strings.TrimSpace(cfg.Task) != "" {
+		writeError(w, http.StatusBadRequest, ErrCodeTaskNotSupported, "execution containers do not support an initial task", nil)
+		return false
+	}
+	if cfg != nil {
+		if err := api.ValidateDurationLimit("max_duration", cfg.MaxDuration); err != nil {
+			writeError(w, http.StatusUnprocessableEntity, ErrCodeValidationError, err.Error(), map[string]interface{}{
+				"field":  "max_duration",
+				"fields": map[string]interface{}{"max_duration": err.Error()},
+			})
+			return false
+		}
+	}
 	resolvedHarness, harnessCaps := s.resolveAgentHarnessCapabilities(ctx, agent)
 	if issues := validateConfigAgainstHarnessCapabilities(cfg, harnessCaps); len(issues) > 0 {
 		ValidationError(w, "Config contains unsupported fields for harness "+resolvedHarness, map[string]interface{}{
@@ -320,6 +334,24 @@ func (s *Server) validateAgentConfigPatch(ctx context.Context, w http.ResponseWr
 	if cfg.ThinkingLevel != nil {
 		if tl := *cfg.ThinkingLevel; tl < 0 || tl > 100 {
 			BadRequest(w, "thinking_level must be between 0 and 100")
+			return false
+		}
+	}
+	if ceilings := s.agentLimitCeilings(); !ceilings.IsEmpty() {
+		if v := validateScionConfigAgainstCeilings(cfg, ceilings); v != nil {
+			writeLimitCeilingRefusal(w, v)
+			return false
+		}
+	}
+	if s.telemetryEnforced() {
+		patchCfg := withChangedEnvOnly(cfg, stored, ep)
+		if agentHasStoredTelemetryFalse(agent) && patchCfg != nil && patchCfg.Telemetry != nil && patchCfg.Telemetry.Enabled != nil && !*patchCfg.Telemetry.Enabled {
+			cp := *patchCfg
+			cp.Telemetry = nil
+			patchCfg = &cp
+		}
+		if field, disabled := configDisablesTelemetry(patchCfg); disabled {
+			writeTelemetryEnforcedRefusal(w, field)
 			return false
 		}
 	}
@@ -544,6 +576,7 @@ func (s *Server) applyAgentConfigPatch(ctx context.Context, agent *store.Agent, 
 	cfg := p.cfg
 	ep := envPatchFrom(p.raw, cfg)
 	var modelSize string
+	var modelThinkingLevel *int
 	if cfg.Model != "" {
 		// Resolved here, ahead of both recordExplicitEdits and the live
 		// write below, so both compare/store the same resolved value
@@ -558,7 +591,9 @@ func (s *Server) applyAgentConfigPatch(ctx context.Context, agent *store.Agent, 
 		// badge is display-only, and keeping the alias would change
 		// the reincarnate explicit-input contract.
 		modelSize = config.ModelSizeAlias(cfg.Model)
-		cfg.Model = s.resolveModelAliasForAgent(ctx, agent, cfg.Model)
+		resolved := s.resolveModelAliasWithLevelForAgent(ctx, agent, cfg.Model)
+		cfg.Model = resolved.Model
+		modelThinkingLevel = resolved.ThinkingLevel
 	}
 
 	// old is a snapshot of the live config exactly as it stood before
@@ -574,6 +609,19 @@ func (s *Server) applyAgentConfigPatch(ctx context.Context, agent *store.Agent, 
 	if stripEnvPatchTZ(&ep, cfg) {
 		res.warnings = append(res.warnings, configEnvTZIgnoredWarning)
 	}
+	// Compute post-PATCH alias/thinking-level delta before recordExplicitEdits
+	// mutates agent.AppliedConfig.CreateInputs (shared by live and held paths).
+	aliasDelta := evalAliasPatchDelta(
+		aliasPatchState{
+			modelSize:          old.ModelSize,
+			modelThinkingLevel: old.ModelThinkingLevel,
+			thinkingLevel:      old.ThinkingLevel,
+			thinkingExplicit:   thinkingLevelExplicit(&old),
+		},
+		cfg.Model != "", modelSize, modelThinkingLevel,
+		p.present["thinking_level"], cfg.ThinkingLevel,
+	)
+
 	// canAttachEnv is the same attach-equivalent-access gate the GET
 	// response's Env redaction uses (ResponseView). A caller who fails
 	// it never saw the live Env to begin with -- see recordExplicitEdits'
@@ -581,7 +629,7 @@ func (s *Server) applyAgentConfigPatch(ctx context.Context, agent *store.Agent, 
 	// (removedConfigEntries, nextClearedFields).
 	if agent.AppliedConfig.CreateInputs != nil {
 		recordExplicitEdits(agent.AppliedConfig.CreateInputs, &old, cfg, p.present, ep,
-			dispatchImageRegistry(s.GetDispatcher(), agent), canAttachEnv)
+			dispatchImageRegistry(s.GetDispatcher(), agent), canAttachEnv, aliasDelta.thinkingLevelBecomesExplicit)
 	}
 
 	if cfg.Image != "" {
@@ -590,13 +638,16 @@ func (s *Server) applyAgentConfigPatch(ctx context.Context, agent *store.Agent, 
 	if cfg.Model != "" {
 		agent.AppliedConfig.Model = cfg.Model
 		agent.AppliedConfig.ModelSize = modelSize
+		agent.AppliedConfig.ModelThinkingLevel = modelThinkingLevel
 	}
 	// Thinking level is applied only when the request names it; an
 	// explicit null unsets it, an absent key leaves it alone.
 	if p.present["thinking_level"] {
 		agent.AppliedConfig.ThinkingLevel = cfg.ThinkingLevel
 	}
-	if cfg.Task != "" {
+	// Task is applied only when the request names it; an explicit null or
+	// empty string clears the stored task, an absent key leaves it alone.
+	if p.present["task"] {
 		agent.AppliedConfig.Task = cfg.Task
 	}
 	if cfg.AuthSelectedType != "" {
@@ -635,42 +686,83 @@ func (s *Server) applyAgentConfigPatch(ctx context.Context, agent *store.Agent, 
 	// provision, cleared and removed are computed once and drive both
 	// the reincarnation warnings and the disposition, so a key warned
 	// as taking effect at the next reincarnation is the key reported
-	// held for it.
-	provision, cleared := reincarnateOnlyConfigEdits(p.raw, effectiveCfg, old.InlineConfig)
-	removed := removedConfigEntries(old.InlineConfig, effectiveCfg, p.present, canAttachEnv)
-	// The broker's start-time merge keeps a previous value the inline
-	// config leaves empty; the cleared paths it sends with each start
-	// let the broker remove them (ptone/scion#3906).
-	merged.ClearedFields = nextClearedFields(old.InlineConfig, effectiveCfg, p.raw, cleared, canAttachEnv)
-	// The provision-rendered keys changed since creation, which a
-	// broker with changedFields re-renders at start; for such a broker
-	// they take effect at the next start, not at the next
-	// reincarnation (ptone/scion#3982).
-	merged.ChangedFields = nextChangedFields(old.InlineConfig, provision)
-	// A resources edit that drops a stored sub-field is recorded above
-	// as a resources.<sub-field> clear (ptone/scion#5676); it counts as a
-	// clear of config.resources, which a broker with
-	// clearedResourceSubfields applies at the next start.
-	resDropped := droppedResourceSubPaths(old.InlineConfig, effectiveCfg, p.present)
-	cleared = withDroppedResourcesSubField(cleared, old.InlineConfig, effectiveCfg, p.present)
-	// A broker with clearedFields applies the clears recorded above at
-	// the next start (ptone/scion#4890), so only the rest are held.
-	// What is reported applied follows what was recorded above. With
-	// none of these, the disposition does not depend on the broker.
-	var sup brokerStartSupport
-	if len(provision) > 0 || len(cleared) > 0 || len(removed) > 0 {
-		var err error
-		if sup, err = supFor(); err != nil {
-			return res, err
+	// held for it. storedInline fills Task from old.Task when the task
+	// was set at creation (only on AppliedConfig.Task) so clearing it is
+	// detected as a change and reported in disposition.
+	storedInline := appliedInlineWithTask(&old)
+	if agentProvisionFailed(agent) {
+		// Nothing was provisioned on the broker yet: the first start
+		// provisions from scratch using the updated inline config, so
+		// every changed key applies directly without waiting for a
+		// reincarnation or needing start-time re-render/clear hints
+		// (ptone/scion#7546).
+		res.applied, res.heldForReincarnate = configEditDisposition(p.raw, effectiveCfg, storedInline, nil, nil, nil)
+	} else {
+		provision, cleared := reincarnateOnlyConfigEdits(p.raw, effectiveCfg, storedInline)
+		removed := removedConfigEntries(old.InlineConfig, effectiveCfg, p.present, canAttachEnv)
+		// The broker's start-time merge keeps a previous value the inline
+		// config leaves empty; the cleared paths it sends with each start
+		// let the broker remove them (ptone/scion#3906).
+		merged.ClearedFields = nextClearedFields(old.InlineConfig, effectiveCfg, p.raw, cleared, canAttachEnv)
+		// The provision-rendered keys changed since creation, which a
+		// broker with changedFields re-renders at start; for such a broker
+		// they take effect at the next start, not at the next
+		// reincarnation (ptone/scion#3982).
+		merged.ChangedFields = nextChangedFields(old.InlineConfig, provision)
+		// A resources edit that drops a stored sub-field is recorded above
+		// as a resources.<sub-field> clear (ptone/scion#5676); it counts as a
+		// clear of config.resources, which a broker with
+		// clearedResourceSubfields applies at the next start.
+		resDropped := droppedResourceSubPaths(old.InlineConfig, effectiveCfg, p.present)
+		cleared = withDroppedResourcesSubField(cleared, old.InlineConfig, effectiveCfg, p.present)
+		// A broker with clearedFields applies the clears recorded above at
+		// the next start (ptone/scion#4890), so only the rest are held.
+		// What is reported applied follows what was recorded above. With
+		// none of these, the disposition does not depend on the broker.
+		var sup brokerStartSupport
+		if len(provision) > 0 || len(cleared) > 0 || len(removed) > 0 {
+			var err error
+			if sup, err = supFor(); err != nil {
+				return res, err
+			}
 		}
+		provision = sup.heldProvisionEdits(provision, old.InlineConfig, effectiveCfg, merged.ClearedFields)
+		cleared = sup.heldClearEdits(cleared, merged.ClearedFields, droppedEnvKeys(old.InlineConfig, effectiveCfg, p.present), resDropped)
+		removed = sup.heldRemovals(removed, merged.ClearedFields)
+		res.warnings = append(res.warnings, sup.reincarnateOnlyEditWarnings(provision, cleared)...)
+		res.warnings = append(res.warnings, removedEntriesWarnings(removed)...)
+		res.applied, res.heldForReincarnate = configEditDisposition(p.raw, effectiveCfg, storedInline, provision, cleared, removed)
 	}
-	provision = sup.heldProvisionEdits(provision, old.InlineConfig, effectiveCfg, merged.ClearedFields)
-	cleared = sup.heldClearEdits(cleared, merged.ClearedFields, droppedEnvKeys(old.InlineConfig, effectiveCfg, p.present), resDropped)
-	removed = sup.heldRemovals(removed, merged.ClearedFields)
-	res.warnings = append(res.warnings, sup.reincarnateOnlyEditWarnings(provision, cleared)...)
-	res.warnings = append(res.warnings, removedEntriesWarnings(removed)...)
-	res.applied, res.heldForReincarnate = configEditDisposition(p.raw, effectiveCfg, old.InlineConfig, provision, cleared, removed)
+	// A model PATCH between aliases that share a base model ID (e.g.
+	// antigravity xl -> large) changes ModelSize / ModelThinkingLevel even
+	// though resolved Model is unchanged; report config.model as applied.
+	if aliasDelta.modelAliasChanged &&
+		!slices.Contains(res.applied, agentConfigKeyPrefix+"model") &&
+		!slices.Contains(res.heldForReincarnate, agentConfigKeyPrefix+"model") {
+		res.applied = append(res.applied, agentConfigKeyPrefix+"model")
+		sort.Strings(res.applied)
+	}
 	return res, nil
+}
+
+// appliedInlineWithTask returns ac.InlineConfig, or a shallow copy with Task
+// populated from ac.Task when ac.Task is non-empty and InlineConfig.Task is
+// empty (as happens when a task was set via CreateAgentRequest.Task rather
+// than config.task). Used as the stored baseline for PATCH diff/disposition
+// and held-edit classification so clearing a create-time task is detected.
+func appliedInlineWithTask(ac *store.AgentAppliedConfig) *api.ScionConfig {
+	if ac == nil {
+		return nil
+	}
+	if ac.Task == "" || (ac.InlineConfig != nil && ac.InlineConfig.Task != "") {
+		return ac.InlineConfig
+	}
+	var cp api.ScionConfig
+	if ac.InlineConfig != nil {
+		cp = *ac.InlineConfig
+	}
+	cp.Task = ac.Task
+	return &cp
 }
 
 // unlimitedCheckBase is the base validateUnlimitedCounts compares a request

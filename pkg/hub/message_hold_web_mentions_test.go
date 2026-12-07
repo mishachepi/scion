@@ -49,7 +49,7 @@ func connectAgentDeliverSession(t *testing.T, f *holdE2EFixture, target *store.A
 	tm := &recordingTmux{}
 	ctl := control.New(control.Options{
 		KickTokenRefresh: func() {},
-		Deliver:          &control.DeliverOptions{Runner: tm},
+		Deliver:          newHoldDeliverOptions(t, tm),
 	})
 	tok := f.agentToken(t, fresh)
 	admitted := make(chan *conduitv1.Welcome, 4)
@@ -496,7 +496,6 @@ func TestHoldA2_WebAgentMessageEndpointRedrivesVerbatim(t *testing.T) {
 	}, secondaryAgent.Slug)
 	heldDirectStored := f.waitMessageState(t, heldDirect.MessageID, store.MessageDispatchAwaitingSession)
 	assert.Equal(t, "web", heldDirectStored.Channel)
-	assert.Empty(t, heldDirectStored.ThreadID)
 
 	// 3. Held POST /api/v1/agents/{id}/message asserting the topic's conversation_id
 	//    (so processMentions creates a row with Channel="web", RecipientProjectID == nil,

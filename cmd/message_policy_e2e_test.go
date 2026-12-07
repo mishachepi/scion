@@ -249,6 +249,7 @@ func executeMessagePolicyE2ECLI(t *testing.T, mode CLIMode, args ...string) (str
 		SilenceUsage:  true,
 	}
 	tree.PersistentFlags().StringVarP(&outputFormat, "format", "", "", "Output format (json, plain)")
+	tree.PersistentFlags().BoolVar(&outputJSONFlag, "json", false, "Output in JSON format")
 	tree.PersistentFlags().StringVarP(&projectPath, "project", "p", "", "Target project")
 	tree.PersistentFlags().StringVar(&hubEndpoint, "hub", "", "Hub endpoint")
 	tree.PersistentFlags().BoolVarP(&globalMode, "global", "g", false, "Global scope")
@@ -338,7 +339,7 @@ func TestMessagePolicy_EndToEnd_EnforceRejectThenShadowDeliver(t *testing.T) {
 	for _, blocked := range []string{"create", "delete", "test", "decisions"} {
 		_, blockedErr := executeMessagePolicyE2ECLI(t, ModeAgent, blocked)
 		require.Error(t, blockedErr, "agent mode must block message-policy %s", blocked)
-		assert.Contains(t, blockedErr.Error(), fmt.Sprintf(`unknown command %q for "scion message-policy"`, blocked))
+		assert.Contains(t, blockedErr.Error(), fmt.Sprintf(`command "scion message-policy %s" is not available in agent mode`, blocked))
 	}
 
 	// 3. Agent sends a violating outbound message to user:alice-e2e@example.com via `scion message`.

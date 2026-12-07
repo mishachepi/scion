@@ -441,6 +441,16 @@ func DeletionRequest(v string) predicate.Agent {
 	return predicate.Agent(sql.FieldEQ(FieldDeletionRequest, v))
 }
 
+// DeletionRetryCount applies equality check predicate on the "deletion_retry_count" field. It's identical to DeletionRetryCountEQ.
+func DeletionRetryCount(v int) predicate.Agent {
+	return predicate.Agent(sql.FieldEQ(FieldDeletionRetryCount, v))
+}
+
+// DeletionNextRetryAt applies equality check predicate on the "deletion_next_retry_at" field. It's identical to DeletionNextRetryAtEQ.
+func DeletionNextRetryAt(v time.Time) predicate.Agent {
+	return predicate.Agent(sql.FieldEQ(FieldDeletionNextRetryAt, v))
+}
+
 // RunIntent applies equality check predicate on the "run_intent" field. It's identical to RunIntentEQ.
 func RunIntent(v string) predicate.Agent {
 	return predicate.Agent(sql.FieldEQ(FieldRunIntent, v))
@@ -521,9 +531,19 @@ func LastDeliveryAt(v time.Time) predicate.Agent {
 	return predicate.Agent(sql.FieldEQ(FieldLastDeliveryAt, v))
 }
 
+// LastAttachedAt applies equality check predicate on the "last_attached_at" field. It's identical to LastAttachedAtEQ.
+func LastAttachedAt(v time.Time) predicate.Agent {
+	return predicate.Agent(sql.FieldEQ(FieldLastAttachedAt, v))
+}
+
 // IdleSuspendClaimUntil applies equality check predicate on the "idle_suspend_claim_until" field. It's identical to IdleSuspendClaimUntilEQ.
 func IdleSuspendClaimUntil(v time.Time) predicate.Agent {
 	return predicate.Agent(sql.FieldEQ(FieldIdleSuspendClaimUntil, v))
+}
+
+// AutoSuspendClaimReason applies equality check predicate on the "auto_suspend_claim_reason" field. It's identical to AutoSuspendClaimReasonEQ.
+func AutoSuspendClaimReason(v string) predicate.Agent {
+	return predicate.Agent(sql.FieldEQ(FieldAutoSuspendClaimReason, v))
 }
 
 // FixtureRootIDEQ applies the EQ predicate on the "fixture_root_id" field.
@@ -1744,6 +1764,26 @@ func SuspendReasonEqualFold(v string) predicate.Agent {
 // SuspendReasonContainsFold applies the ContainsFold predicate on the "suspend_reason" field.
 func SuspendReasonContainsFold(v string) predicate.Agent {
 	return predicate.Agent(sql.FieldContainsFold(FieldSuspendReason, v))
+}
+
+// SuspendPolicyEQ applies the EQ predicate on the "suspend_policy" field.
+func SuspendPolicyEQ(v SuspendPolicy) predicate.Agent {
+	return predicate.Agent(sql.FieldEQ(FieldSuspendPolicy, v))
+}
+
+// SuspendPolicyNEQ applies the NEQ predicate on the "suspend_policy" field.
+func SuspendPolicyNEQ(v SuspendPolicy) predicate.Agent {
+	return predicate.Agent(sql.FieldNEQ(FieldSuspendPolicy, v))
+}
+
+// SuspendPolicyIn applies the In predicate on the "suspend_policy" field.
+func SuspendPolicyIn(vs ...SuspendPolicy) predicate.Agent {
+	return predicate.Agent(sql.FieldIn(FieldSuspendPolicy, vs...))
+}
+
+// SuspendPolicyNotIn applies the NotIn predicate on the "suspend_policy" field.
+func SuspendPolicyNotIn(vs ...SuspendPolicy) predicate.Agent {
+	return predicate.Agent(sql.FieldNotIn(FieldSuspendPolicy, vs...))
 }
 
 // CurrentTurnsEQ applies the EQ predicate on the "current_turns" field.
@@ -5261,6 +5301,96 @@ func DeletionRequestContainsFold(v string) predicate.Agent {
 	return predicate.Agent(sql.FieldContainsFold(FieldDeletionRequest, v))
 }
 
+// DeletionRetryCountEQ applies the EQ predicate on the "deletion_retry_count" field.
+func DeletionRetryCountEQ(v int) predicate.Agent {
+	return predicate.Agent(sql.FieldEQ(FieldDeletionRetryCount, v))
+}
+
+// DeletionRetryCountNEQ applies the NEQ predicate on the "deletion_retry_count" field.
+func DeletionRetryCountNEQ(v int) predicate.Agent {
+	return predicate.Agent(sql.FieldNEQ(FieldDeletionRetryCount, v))
+}
+
+// DeletionRetryCountIn applies the In predicate on the "deletion_retry_count" field.
+func DeletionRetryCountIn(vs ...int) predicate.Agent {
+	return predicate.Agent(sql.FieldIn(FieldDeletionRetryCount, vs...))
+}
+
+// DeletionRetryCountNotIn applies the NotIn predicate on the "deletion_retry_count" field.
+func DeletionRetryCountNotIn(vs ...int) predicate.Agent {
+	return predicate.Agent(sql.FieldNotIn(FieldDeletionRetryCount, vs...))
+}
+
+// DeletionRetryCountGT applies the GT predicate on the "deletion_retry_count" field.
+func DeletionRetryCountGT(v int) predicate.Agent {
+	return predicate.Agent(sql.FieldGT(FieldDeletionRetryCount, v))
+}
+
+// DeletionRetryCountGTE applies the GTE predicate on the "deletion_retry_count" field.
+func DeletionRetryCountGTE(v int) predicate.Agent {
+	return predicate.Agent(sql.FieldGTE(FieldDeletionRetryCount, v))
+}
+
+// DeletionRetryCountLT applies the LT predicate on the "deletion_retry_count" field.
+func DeletionRetryCountLT(v int) predicate.Agent {
+	return predicate.Agent(sql.FieldLT(FieldDeletionRetryCount, v))
+}
+
+// DeletionRetryCountLTE applies the LTE predicate on the "deletion_retry_count" field.
+func DeletionRetryCountLTE(v int) predicate.Agent {
+	return predicate.Agent(sql.FieldLTE(FieldDeletionRetryCount, v))
+}
+
+// DeletionNextRetryAtEQ applies the EQ predicate on the "deletion_next_retry_at" field.
+func DeletionNextRetryAtEQ(v time.Time) predicate.Agent {
+	return predicate.Agent(sql.FieldEQ(FieldDeletionNextRetryAt, v))
+}
+
+// DeletionNextRetryAtNEQ applies the NEQ predicate on the "deletion_next_retry_at" field.
+func DeletionNextRetryAtNEQ(v time.Time) predicate.Agent {
+	return predicate.Agent(sql.FieldNEQ(FieldDeletionNextRetryAt, v))
+}
+
+// DeletionNextRetryAtIn applies the In predicate on the "deletion_next_retry_at" field.
+func DeletionNextRetryAtIn(vs ...time.Time) predicate.Agent {
+	return predicate.Agent(sql.FieldIn(FieldDeletionNextRetryAt, vs...))
+}
+
+// DeletionNextRetryAtNotIn applies the NotIn predicate on the "deletion_next_retry_at" field.
+func DeletionNextRetryAtNotIn(vs ...time.Time) predicate.Agent {
+	return predicate.Agent(sql.FieldNotIn(FieldDeletionNextRetryAt, vs...))
+}
+
+// DeletionNextRetryAtGT applies the GT predicate on the "deletion_next_retry_at" field.
+func DeletionNextRetryAtGT(v time.Time) predicate.Agent {
+	return predicate.Agent(sql.FieldGT(FieldDeletionNextRetryAt, v))
+}
+
+// DeletionNextRetryAtGTE applies the GTE predicate on the "deletion_next_retry_at" field.
+func DeletionNextRetryAtGTE(v time.Time) predicate.Agent {
+	return predicate.Agent(sql.FieldGTE(FieldDeletionNextRetryAt, v))
+}
+
+// DeletionNextRetryAtLT applies the LT predicate on the "deletion_next_retry_at" field.
+func DeletionNextRetryAtLT(v time.Time) predicate.Agent {
+	return predicate.Agent(sql.FieldLT(FieldDeletionNextRetryAt, v))
+}
+
+// DeletionNextRetryAtLTE applies the LTE predicate on the "deletion_next_retry_at" field.
+func DeletionNextRetryAtLTE(v time.Time) predicate.Agent {
+	return predicate.Agent(sql.FieldLTE(FieldDeletionNextRetryAt, v))
+}
+
+// DeletionNextRetryAtIsNil applies the IsNil predicate on the "deletion_next_retry_at" field.
+func DeletionNextRetryAtIsNil() predicate.Agent {
+	return predicate.Agent(sql.FieldIsNull(FieldDeletionNextRetryAt))
+}
+
+// DeletionNextRetryAtNotNil applies the NotNil predicate on the "deletion_next_retry_at" field.
+func DeletionNextRetryAtNotNil() predicate.Agent {
+	return predicate.Agent(sql.FieldNotNull(FieldDeletionNextRetryAt))
+}
+
 // RunIntentEQ applies the EQ predicate on the "run_intent" field.
 func RunIntentEQ(v string) predicate.Agent {
 	return predicate.Agent(sql.FieldEQ(FieldRunIntent, v))
@@ -6261,6 +6391,56 @@ func LastDeliveryAtNotNil() predicate.Agent {
 	return predicate.Agent(sql.FieldNotNull(FieldLastDeliveryAt))
 }
 
+// LastAttachedAtEQ applies the EQ predicate on the "last_attached_at" field.
+func LastAttachedAtEQ(v time.Time) predicate.Agent {
+	return predicate.Agent(sql.FieldEQ(FieldLastAttachedAt, v))
+}
+
+// LastAttachedAtNEQ applies the NEQ predicate on the "last_attached_at" field.
+func LastAttachedAtNEQ(v time.Time) predicate.Agent {
+	return predicate.Agent(sql.FieldNEQ(FieldLastAttachedAt, v))
+}
+
+// LastAttachedAtIn applies the In predicate on the "last_attached_at" field.
+func LastAttachedAtIn(vs ...time.Time) predicate.Agent {
+	return predicate.Agent(sql.FieldIn(FieldLastAttachedAt, vs...))
+}
+
+// LastAttachedAtNotIn applies the NotIn predicate on the "last_attached_at" field.
+func LastAttachedAtNotIn(vs ...time.Time) predicate.Agent {
+	return predicate.Agent(sql.FieldNotIn(FieldLastAttachedAt, vs...))
+}
+
+// LastAttachedAtGT applies the GT predicate on the "last_attached_at" field.
+func LastAttachedAtGT(v time.Time) predicate.Agent {
+	return predicate.Agent(sql.FieldGT(FieldLastAttachedAt, v))
+}
+
+// LastAttachedAtGTE applies the GTE predicate on the "last_attached_at" field.
+func LastAttachedAtGTE(v time.Time) predicate.Agent {
+	return predicate.Agent(sql.FieldGTE(FieldLastAttachedAt, v))
+}
+
+// LastAttachedAtLT applies the LT predicate on the "last_attached_at" field.
+func LastAttachedAtLT(v time.Time) predicate.Agent {
+	return predicate.Agent(sql.FieldLT(FieldLastAttachedAt, v))
+}
+
+// LastAttachedAtLTE applies the LTE predicate on the "last_attached_at" field.
+func LastAttachedAtLTE(v time.Time) predicate.Agent {
+	return predicate.Agent(sql.FieldLTE(FieldLastAttachedAt, v))
+}
+
+// LastAttachedAtIsNil applies the IsNil predicate on the "last_attached_at" field.
+func LastAttachedAtIsNil() predicate.Agent {
+	return predicate.Agent(sql.FieldIsNull(FieldLastAttachedAt))
+}
+
+// LastAttachedAtNotNil applies the NotNil predicate on the "last_attached_at" field.
+func LastAttachedAtNotNil() predicate.Agent {
+	return predicate.Agent(sql.FieldNotNull(FieldLastAttachedAt))
+}
+
 // IdleSuspendClaimUntilEQ applies the EQ predicate on the "idle_suspend_claim_until" field.
 func IdleSuspendClaimUntilEQ(v time.Time) predicate.Agent {
 	return predicate.Agent(sql.FieldEQ(FieldIdleSuspendClaimUntil, v))
@@ -6309,6 +6489,81 @@ func IdleSuspendClaimUntilIsNil() predicate.Agent {
 // IdleSuspendClaimUntilNotNil applies the NotNil predicate on the "idle_suspend_claim_until" field.
 func IdleSuspendClaimUntilNotNil() predicate.Agent {
 	return predicate.Agent(sql.FieldNotNull(FieldIdleSuspendClaimUntil))
+}
+
+// AutoSuspendClaimReasonEQ applies the EQ predicate on the "auto_suspend_claim_reason" field.
+func AutoSuspendClaimReasonEQ(v string) predicate.Agent {
+	return predicate.Agent(sql.FieldEQ(FieldAutoSuspendClaimReason, v))
+}
+
+// AutoSuspendClaimReasonNEQ applies the NEQ predicate on the "auto_suspend_claim_reason" field.
+func AutoSuspendClaimReasonNEQ(v string) predicate.Agent {
+	return predicate.Agent(sql.FieldNEQ(FieldAutoSuspendClaimReason, v))
+}
+
+// AutoSuspendClaimReasonIn applies the In predicate on the "auto_suspend_claim_reason" field.
+func AutoSuspendClaimReasonIn(vs ...string) predicate.Agent {
+	return predicate.Agent(sql.FieldIn(FieldAutoSuspendClaimReason, vs...))
+}
+
+// AutoSuspendClaimReasonNotIn applies the NotIn predicate on the "auto_suspend_claim_reason" field.
+func AutoSuspendClaimReasonNotIn(vs ...string) predicate.Agent {
+	return predicate.Agent(sql.FieldNotIn(FieldAutoSuspendClaimReason, vs...))
+}
+
+// AutoSuspendClaimReasonGT applies the GT predicate on the "auto_suspend_claim_reason" field.
+func AutoSuspendClaimReasonGT(v string) predicate.Agent {
+	return predicate.Agent(sql.FieldGT(FieldAutoSuspendClaimReason, v))
+}
+
+// AutoSuspendClaimReasonGTE applies the GTE predicate on the "auto_suspend_claim_reason" field.
+func AutoSuspendClaimReasonGTE(v string) predicate.Agent {
+	return predicate.Agent(sql.FieldGTE(FieldAutoSuspendClaimReason, v))
+}
+
+// AutoSuspendClaimReasonLT applies the LT predicate on the "auto_suspend_claim_reason" field.
+func AutoSuspendClaimReasonLT(v string) predicate.Agent {
+	return predicate.Agent(sql.FieldLT(FieldAutoSuspendClaimReason, v))
+}
+
+// AutoSuspendClaimReasonLTE applies the LTE predicate on the "auto_suspend_claim_reason" field.
+func AutoSuspendClaimReasonLTE(v string) predicate.Agent {
+	return predicate.Agent(sql.FieldLTE(FieldAutoSuspendClaimReason, v))
+}
+
+// AutoSuspendClaimReasonContains applies the Contains predicate on the "auto_suspend_claim_reason" field.
+func AutoSuspendClaimReasonContains(v string) predicate.Agent {
+	return predicate.Agent(sql.FieldContains(FieldAutoSuspendClaimReason, v))
+}
+
+// AutoSuspendClaimReasonHasPrefix applies the HasPrefix predicate on the "auto_suspend_claim_reason" field.
+func AutoSuspendClaimReasonHasPrefix(v string) predicate.Agent {
+	return predicate.Agent(sql.FieldHasPrefix(FieldAutoSuspendClaimReason, v))
+}
+
+// AutoSuspendClaimReasonHasSuffix applies the HasSuffix predicate on the "auto_suspend_claim_reason" field.
+func AutoSuspendClaimReasonHasSuffix(v string) predicate.Agent {
+	return predicate.Agent(sql.FieldHasSuffix(FieldAutoSuspendClaimReason, v))
+}
+
+// AutoSuspendClaimReasonIsNil applies the IsNil predicate on the "auto_suspend_claim_reason" field.
+func AutoSuspendClaimReasonIsNil() predicate.Agent {
+	return predicate.Agent(sql.FieldIsNull(FieldAutoSuspendClaimReason))
+}
+
+// AutoSuspendClaimReasonNotNil applies the NotNil predicate on the "auto_suspend_claim_reason" field.
+func AutoSuspendClaimReasonNotNil() predicate.Agent {
+	return predicate.Agent(sql.FieldNotNull(FieldAutoSuspendClaimReason))
+}
+
+// AutoSuspendClaimReasonEqualFold applies the EqualFold predicate on the "auto_suspend_claim_reason" field.
+func AutoSuspendClaimReasonEqualFold(v string) predicate.Agent {
+	return predicate.Agent(sql.FieldEqualFold(FieldAutoSuspendClaimReason, v))
+}
+
+// AutoSuspendClaimReasonContainsFold applies the ContainsFold predicate on the "auto_suspend_claim_reason" field.
+func AutoSuspendClaimReasonContainsFold(v string) predicate.Agent {
+	return predicate.Agent(sql.FieldContainsFold(FieldAutoSuspendClaimReason, v))
 }
 
 // HasProject applies the HasEdge predicate on the "project" edge.

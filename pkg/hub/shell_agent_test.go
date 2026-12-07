@@ -38,6 +38,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/secret"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/store/entadapter"
+	"github.com/GoogleCloudPlatform/scion/pkg/testutil"
 	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -232,20 +233,20 @@ func TestShellAgentAuthzChokePointAndExecSchedules(t *testing.T) {
 	// 2. Project admin without attach -> ActionAttach denied (403), ActionLifecycle allowed.
 	denial := srv.authorizeAgentTargetAction(ctx, adminIdent, shellAgent, ActionAttach)
 	require.NotNil(t, denial)
-	assert.Equal(t, http.StatusForbidden, denial.status)
+	assert.Equal(t, http.StatusForbidden, denial.Status())
 	assert.Nil(t, srv.authorizeAgentTargetAction(ctx, adminIdent, shellAgent, ActionLifecycle))
 
 	// 3. Ancestor agent with ScopeAgentLifecycle -> ActionAttach (and ActionStop) denied with 403 "execution container: human principals only".
 	denial = srv.authorizeAgentTargetAction(ctx, ancestorIdent, shellAgent, ActionAttach)
 	require.NotNil(t, denial)
-	assert.Equal(t, http.StatusForbidden, denial.status)
-	assert.Equal(t, "execution container: human principals only", denial.reason)
+	assert.Equal(t, http.StatusForbidden, denial.Status())
+	assert.Equal(t, "execution container: human principals only", denial.Reason())
 
 	// 4. Same-project agent with ScopeAgentLifecycle -> ActionAttach denied with 403 "execution container: human principals only".
 	denial = srv.authorizeAgentTargetAction(ctx, siblingIdent, shellAgent, ActionAttach)
 	require.NotNil(t, denial)
-	assert.Equal(t, http.StatusForbidden, denial.status)
-	assert.Equal(t, "execution container: human principals only", denial.reason)
+	assert.Equal(t, http.StatusForbidden, denial.Status())
+	assert.Equal(t, "execution container: human principals only", denial.Reason())
 
 	// 5. Exec schedule authoring (S3): agent principal -> 403; owner human -> allowed.
 	payload := &scheduledExecPayload{AgentID: shellAgent.ID, Command: []string{"echo", "hi"}}
@@ -338,15 +339,6 @@ func TestShellAgentMessageDeliveryRefusedAndSkipped(t *testing.T) {
 	})
 	require.NotNil(t, dmErr)
 	assert.Equal(t, ErrCodeAgentNotMessageable, dmErr.Code)
-
-	// 4. Broadcast silently skips shell agent and delivers to normal agent.
-	bcastMsg := messages.NewInstruction("user:"+owner.Email, "project:all", "hello everyone")
-	rec := doRequestAsUser(t, srv, owner, http.MethodPost, "/api/v1/projects/"+project.ID+"/broadcast", map[string]interface{}{
-		"structured_message": bcastMsg,
-	})
-	require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
-	assert.Contains(t, recDisp.deliveredSlugs, normalAgent.Slug)
-	assert.NotContains(t, recDisp.deliveredSlugs, shellAgent.Slug)
 
 	// 5. Scheduled message and trigger message authoring targeting shell agent -> 422 agent_not_messageable.
 	ownerIdent := NewAuthenticatedUser(owner.ID, owner.Email, owner.DisplayName, owner.Role, "session")
@@ -502,7 +494,11 @@ func TestShellAgentBrokerInboundRefused(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(raw))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("X-Scion-Plugin-Name", "test-plugin")
-		req = req.WithContext(contextWithBrokerIdentity(req.Context(), NewBrokerIdentity("test-broker")))
+		var surf struct {
+			Surface string `json:"surface"`
+		}
+		_ = json.Unmarshal(raw, &surf)
+		req = req.WithContext(contextWithBrokerIdentity(req.Context(), testPluginBrokerIdentity(t, srv, surf.Surface)))
 		rec := httptest.NewRecorder()
 		srv.mux.ServeHTTP(rec, req)
 		return rec
@@ -510,7 +506,8 @@ func TestShellAgentBrokerInboundRefused(t *testing.T) {
 
 	// 1. Direct broker inbound -> 422 agent_not_messageable.
 	rec := postBroker("/api/v1/broker/inbound", inboundMessageRequest{
-		Topic: "scion.project." + project.ID + ".agent." + shellAgent.Slug + ".messages",
+		Surface: "slack",
+		Topic:   "scion.project." + project.ID + ".agent." + shellAgent.Slug + ".messages",
 		Message: &messages.StructuredMessage{
 			Version:   messages.Version,
 			Timestamp: time.Now().UTC().Format(time.RFC3339),
@@ -526,6 +523,7 @@ func TestShellAgentBrokerInboundRefused(t *testing.T) {
 
 	// 2. Routed broker inbound -> recipient status "not_messageable".
 	rec = postBroker("/api/v1/broker/inbound/routed", routedInboundRequest{
+		Surface:      "slack",
 		ProjectID:    project.ID,
 		DefaultAgent: shellAgent.Slug,
 		Message: &messages.StructuredMessage{
@@ -553,10 +551,12 @@ func TestIsHumanShellPrincipal_Allowlist(t *testing.T) {
 	assert.False(t, isHumanShellPrincipal(NewFederatedServiceIdentity("https://issuer.example", "svc", "svc@test.com", nil)))
 }
 
-// R2 (AC2 / §8 exit gate): an attached-terminal heartbeat on a shell agent in
-// running/idle refreshes activity_since so idle-suspend waits IdleSuspendAfter
-// after detach (not ~90s). Non-shell agents are unaffected.
-func TestShellAgentIdleSuspend_AttachedRefreshesActivitySince(t *testing.T) {
+// R2 (AC2 / §8 exit gate, ptone/scion#10336): an attached-terminal heartbeat on
+// a shell agent in running/idle records last_attached_at without refreshing
+// activity_since, so idle-suspend waits IdleSuspendAfter after detach (not ~90s)
+// while per-period IDLE notification deduplication remains intact. Non-shell
+// agents are unaffected.
+func TestShellAgentIdleSuspend_AttachedRefreshesLastAttachedAt(t *testing.T) {
 	ctx := context.Background()
 	srv, s := testServer(t)
 	disp := &recordingBroadcastDispatcher{}
@@ -606,7 +606,8 @@ func TestShellAgentIdleSuspend_AttachedRefreshesActivitySince(t *testing.T) {
 	shellAgent := seedIdleAgent("shell-idle-guard", config.ShellHarnessConfigName)
 	llmAgent := seedIdleAgent("llm-idle-guard", "claude")
 
-	// 1. Attached heartbeat at T=now refreshes activity_since on shell agent only.
+	// 1. Attached heartbeat at T=now stamps last_attached_at on shell agent only
+	//    and leaves activity_since untouched on both agents.
 	attachedUpdate := store.AgentStatusUpdate{
 		Heartbeat: true,
 		LiveWork:  &store.LiveWork{Kind: "attached", SuppressStall: false, Detail: "terminal attached"},
@@ -616,22 +617,28 @@ func TestShellAgentIdleSuspend_AttachedRefreshesActivitySince(t *testing.T) {
 
 	gotShell, err := s.GetAgent(ctx, shellAgent.ID)
 	require.NoError(t, err)
+	require.NotNil(t, gotShell.LastAttachedAt)
+	assert.True(t, gotShell.LastAttachedAt.After(now.Add(-5*time.Second)),
+		"attached heartbeat on shell agent must stamp last_attached_at to ~now; got %v", gotShell.LastAttachedAt)
 	require.NotNil(t, gotShell.ActivitySince)
-	assert.True(t, gotShell.ActivitySince.After(now.Add(-5*time.Second)),
-		"attached heartbeat on shell agent must refresh activity_since to ~now; got %v", gotShell.ActivitySince)
+	assert.True(t, gotShell.ActivitySince.Before(now.Add(-20*time.Minute)),
+		"attached heartbeat on shell agent must not refresh activity_since; got %v", gotShell.ActivitySince)
 
 	gotLLM, err := s.GetAgent(ctx, llmAgent.ID)
 	require.NoError(t, err)
+	assert.Nil(t, gotLLM.LastAttachedAt,
+		"attached heartbeat on non-shell agent must not stamp last_attached_at")
 	require.NotNil(t, gotLLM.ActivitySince)
 	assert.True(t, gotLLM.ActivitySince.Before(now.Add(-20*time.Minute)),
 		"attached heartbeat on non-shell agent must not refresh activity_since; got %v", gotLLM.ActivitySince)
 
-	// 2. Simulate T + 2 min after detach (last_live_process_at stale > 90s,
-	//    activity_since = now - 2m < IdleSuspendAfter 15m): sweep must NOT suspend.
+	// 2. Simulate T + 2 min after detach (activity_since still 30m ago,
+	//    last_live_process_at stale > 90s, last_attached_at = now - 2m < IdleSuspendAfter 15m):
+	//    sweep must NOT suspend.
 	db := s.(*entadapter.CompositeStore).DB()
 	twoMinAgo := now.Add(-2 * time.Minute)
 	_, err = db.ExecContext(ctx,
-		"UPDATE agents SET activity_since = ?, last_live_process_at = ?, last_seen = ? WHERE id = ?",
+		"UPDATE agents SET last_attached_at = ?, last_live_process_at = ?, last_seen = ? WHERE id = ?",
 		twoMinAgo, twoMinAgo, freshSeen, shellAgent.ID)
 	require.NoError(t, err)
 
@@ -645,7 +652,7 @@ func TestShellAgentIdleSuspend_AttachedRefreshesActivitySince(t *testing.T) {
 	// 3. Simulate T + IdleSuspendAfter + 1m after detach: sweep MUST suspend.
 	pastCutoff := now.Add(-(idleAfter + time.Minute))
 	_, err = db.ExecContext(ctx,
-		"UPDATE agents SET activity_since = ?, last_live_process_at = ?, last_seen = ? WHERE id = ?",
+		"UPDATE agents SET last_attached_at = ?, last_live_process_at = ?, last_seen = ? WHERE id = ?",
 		pastCutoff, pastCutoff, freshSeen, shellAgent.ID)
 	require.NoError(t, err)
 
@@ -910,11 +917,11 @@ func TestShellAgentEnvAndSecretIsolation_H2(t *testing.T) {
 	shellEnv, _, _, err := d.resolveEnvFromStorageWithSource(ctx, shellAgent)
 	require.NoError(t, err)
 	assert.Equal(t, "good-owner-val", shellEnv["OWNER_ENV"], "shell agent must receive owner user-scope env")
-	assert.NotContains(t, shellEnv, "PROMPT_COMMAND", "shell agent must not receive project env")
-	assert.NotContains(t, shellEnv, "HUB_ENV", "shell agent must not receive hub env")
-	assert.NotContains(t, shellEnv, "BROKER_ENV", "shell agent must not receive broker env")
-	assert.NotContains(t, shellEnv, "PROGENY_ENV", "shell agent must not receive progeny env")
-	assert.NotContains(t, shellEnv, "AGENT_ENV", "shell agent must not receive agent-scoped env")
+	testutil.AssertEnvMapNotContainsKey(t, shellEnv, "PROMPT_COMMAND", "shell agent must not receive project env")
+	testutil.AssertEnvMapNotContainsKey(t, shellEnv, "HUB_ENV", "shell agent must not receive hub env")
+	testutil.AssertEnvMapNotContainsKey(t, shellEnv, "BROKER_ENV", "shell agent must not receive broker env")
+	testutil.AssertEnvMapNotContainsKey(t, shellEnv, "PROGENY_ENV", "shell agent must not receive progeny env")
+	testutil.AssertEnvMapNotContainsKey(t, shellEnv, "AGENT_ENV", "shell agent must not receive agent-scoped env")
 
 	shellSecs, _, err := d.resolveSecrets(ctx, shellAgent)
 	require.NoError(t, err)
@@ -923,11 +930,11 @@ func TestShellAgentEnvAndSecretIsolation_H2(t *testing.T) {
 		shellSecMap[rs.Name] = rs.Value
 	}
 	assert.Equal(t, "owner-sec-val", shellSecMap["OWNER_SECRET"], "shell agent must receive owner user-scope secret")
-	assert.NotContains(t, shellSecMap, "PROJECT_SECRET", "shell agent must not receive project secret")
-	assert.NotContains(t, shellSecMap, "HUB_SECRET", "shell agent must not receive hub secret")
-	assert.NotContains(t, shellSecMap, "BROKER_SECRET", "shell agent must not receive broker secret")
-	assert.NotContains(t, shellSecMap, "PROGENY_SECRET", "shell agent must not receive progeny secret")
-	assert.NotContains(t, shellSecMap, "AGENT_SECRET", "shell agent must not receive agent-scoped secret")
+	testutil.AssertEnvMapNotContainsKey(t, shellSecMap, "PROJECT_SECRET", "shell agent must not receive project secret")
+	testutil.AssertEnvMapNotContainsKey(t, shellSecMap, "HUB_SECRET", "shell agent must not receive hub secret")
+	testutil.AssertEnvMapNotContainsKey(t, shellSecMap, "BROKER_SECRET", "shell agent must not receive broker secret")
+	testutil.AssertEnvMapNotContainsKey(t, shellSecMap, "PROGENY_SECRET", "shell agent must not receive progeny secret")
+	testutil.AssertEnvMapNotContainsKey(t, shellSecMap, "AGENT_SECRET", "shell agent must not receive agent-scoped secret")
 
 	asNeeded, err := d.resolveAsNeededForKeys(ctx, shellAgent, []string{
 		"PROJ_AS_NEEDED", "OWNER_AS_NEEDED", "PROJECT_AS_NEEDED_SEC", "OWNER_AS_NEEDED_SEC", "AGENT_AS_NEEDED_SEC",
@@ -935,20 +942,20 @@ func TestShellAgentEnvAndSecretIsolation_H2(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "good-owner-an", asNeeded["OWNER_AS_NEEDED"])
 	assert.Equal(t, "owner-an-sec", asNeeded["OWNER_AS_NEEDED_SEC"])
-	assert.NotContains(t, asNeeded, "PROJ_AS_NEEDED")
-	assert.NotContains(t, asNeeded, "PROJECT_AS_NEEDED_SEC")
-	assert.NotContains(t, asNeeded, "AGENT_AS_NEEDED_SEC")
+	testutil.AssertEnvMapNotContainsKey(t, asNeeded, "PROJ_AS_NEEDED")
+	testutil.AssertEnvMapNotContainsKey(t, asNeeded, "PROJECT_AS_NEEDED_SEC")
+	testutil.AssertEnvMapNotContainsKey(t, asNeeded, "AGENT_AS_NEEDED_SEC")
 
 	// 3. Start/resume/restart path: selectDeliveryEnv + selectDeliverySecretsWith.
 	sel := newDeliverySelector(nil, shellAgent, PurposeRestart)
 	startEnv, _, err := d.selectDeliveryEnv(ctx, sel, shellAgent, nil)
 	require.NoError(t, err)
 	assert.Equal(t, "good-owner-val", startEnv["OWNER_ENV"])
-	assert.NotContains(t, startEnv, "PROMPT_COMMAND")
-	assert.NotContains(t, startEnv, "HUB_ENV")
-	assert.NotContains(t, startEnv, "BROKER_ENV")
-	assert.NotContains(t, startEnv, "PROGENY_ENV")
-	assert.NotContains(t, startEnv, "AGENT_ENV")
+	testutil.AssertEnvMapNotContainsKey(t, startEnv, "PROMPT_COMMAND")
+	testutil.AssertEnvMapNotContainsKey(t, startEnv, "HUB_ENV")
+	testutil.AssertEnvMapNotContainsKey(t, startEnv, "BROKER_ENV")
+	testutil.AssertEnvMapNotContainsKey(t, startEnv, "PROGENY_ENV")
+	testutil.AssertEnvMapNotContainsKey(t, startEnv, "AGENT_ENV")
 
 	startSecs, _, _, err := d.selectDeliverySecretsWith(ctx, sel, shellAgent, nil)
 	require.NoError(t, err)
@@ -957,11 +964,11 @@ func TestShellAgentEnvAndSecretIsolation_H2(t *testing.T) {
 		startSecMap[rs.Name] = rs.Value
 	}
 	assert.Equal(t, "owner-sec-val", startSecMap["OWNER_SECRET"])
-	assert.NotContains(t, startSecMap, "PROJECT_SECRET")
-	assert.NotContains(t, startSecMap, "HUB_SECRET")
-	assert.NotContains(t, startSecMap, "BROKER_SECRET")
-	assert.NotContains(t, startSecMap, "PROGENY_SECRET")
-	assert.NotContains(t, startSecMap, "AGENT_SECRET")
+	testutil.AssertEnvMapNotContainsKey(t, startSecMap, "PROJECT_SECRET")
+	testutil.AssertEnvMapNotContainsKey(t, startSecMap, "HUB_SECRET")
+	testutil.AssertEnvMapNotContainsKey(t, startSecMap, "BROKER_SECRET")
+	testutil.AssertEnvMapNotContainsKey(t, startSecMap, "PROGENY_SECRET")
+	testutil.AssertEnvMapNotContainsKey(t, startSecMap, "AGENT_SECRET")
 
 	// 4. Control: an LLM agent in the same project still receives project env, project secret, and agent-scoped secret.
 	llmEnv, _, _, err := d.resolveEnvFromStorageWithSource(ctx, llmAgent)
@@ -1787,4 +1794,72 @@ func TestShellAgentBrokerReports_CannotOverwriteShellMarker(t *testing.T) {
 		assert.Equal(t, "img:hb-resolved", got.AppliedConfig.Image, "heartbeat backfill should have applied non-shell fields")
 		assert.Equal(t, "docker", got.Runtime)
 	})
+}
+
+func TestShellAgent_SkipsInjectedSkillsAndDispatchSkillRefs(t *testing.T) {
+	ctx := context.Background()
+	srv, s := testServer(t)
+	project, broker := seedShellTestProjectAndBroker(t, s)
+	owner := seedShellTestUser(t, s, "skills-shell@test.com", "Skills Shell")
+
+	// Seed hub, user, and project injected skills.
+	hubSettingJSON, err := json.Marshal(api.HubSkillInjectionSetting{
+		UserDefined: []api.SkillReference{{URI: "gh://org/repo/skills/hub-skill"}},
+	})
+	require.NoError(t, err)
+	_, err = s.UpsertHubSetting(ctx, "injected_skills", hubSettingJSON, owner.ID, -1, "managed")
+	require.NoError(t, err)
+	require.NoError(t, s.SetSkillInjections(ctx, store.SkillInjectionScopeUser, owner.ID, []store.SkillInjection{
+		{SkillURI: "gh://org/repo/skills/user-skill"},
+	}, owner.ID))
+	require.NoError(t, s.SetSkillInjections(ctx, store.SkillInjectionScopeProject, project.ID, []store.SkillInjection{
+		{SkillURI: "gh://org/repo/skills/project-skill"},
+	}, owner.ID))
+
+	shellAgent := &store.Agent{
+		ID:              api.NewUUID(),
+		Slug:            "shell-no-skills",
+		Name:            "shell-no-skills",
+		ProjectID:       project.ID,
+		RuntimeBrokerID: broker.ID,
+		OwnerID:         owner.ID,
+		CreatedBy:       owner.ID,
+		HarnessConfig:   config.ShellHarnessConfigName,
+		AppliedConfig: &store.AgentAppliedConfig{
+			HarnessConfig: config.ShellHarnessConfigName,
+			InlineConfig: &api.ScionConfig{
+				Skills: []api.SkillReference{{URI: "gh://org/repo/skills/preexisting"}},
+			},
+		},
+	}
+
+	srv.mergeInjectedSkills(ctx, shellAgent, project)
+	assert.Empty(t, shellAgent.AppliedConfig.InlineConfig.Skills, "shell agent must not inherit injected skills")
+
+	// Even if a pre-existing shell agent row still carries InlineConfig.Skills,
+	// dispatchSkillRefs must return nil so pre-resolution and gh credential
+	// derivation do not run for shell agents.
+	shellAgent.AppliedConfig.InlineConfig.Skills = []api.SkillReference{
+		{URI: "gh://org/repo/skills/legacy-persisted?token=SKILLS_TOKEN"},
+	}
+	assert.Nil(t, srv.dispatchSkillRefs(ctx, shellAgent), "dispatchSkillRefs must return nil for shell agents")
+
+	// Control: a non-shell agent receives the injected skills and exposes them to dispatch.
+	llmAgent := &store.Agent{
+		ID:              api.NewUUID(),
+		Slug:            "llm-gets-skills",
+		Name:            "llm-gets-skills",
+		ProjectID:       project.ID,
+		RuntimeBrokerID: broker.ID,
+		OwnerID:         owner.ID,
+		CreatedBy:       owner.ID,
+		HarnessConfig:   "claude",
+		AppliedConfig: &store.AgentAppliedConfig{
+			HarnessConfig: "claude",
+		},
+	}
+	srv.mergeInjectedSkills(ctx, llmAgent, project)
+	require.NotNil(t, llmAgent.AppliedConfig.InlineConfig)
+	assert.Len(t, llmAgent.AppliedConfig.InlineConfig.Skills, 3, "non-shell agent should inherit hub, user, and project injected skills")
+	assert.Len(t, srv.dispatchSkillRefs(ctx, llmAgent), 3, "dispatchSkillRefs should return injected skills for non-shell agent")
 }

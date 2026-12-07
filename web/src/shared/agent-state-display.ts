@@ -134,10 +134,14 @@ export function harnessErrorHint(
   agent: Pick<Agent, 'activity' | 'detail' | 'message'>,
   status: string
 ): string | undefined {
-  const isHarnessError =
+  const act = agent.activity?.toLowerCase();
+  const isHarnessFailure =
     status === 'harness_error' ||
-    (status === 'suspended' && agent.activity?.toLowerCase() === 'harness_error');
-  if (!isHarnessError) {
+    status === 'quota_exhausted' ||
+    status === 'degenerate_output' ||
+    (status === 'suspended' &&
+      (act === 'harness_error' || act === 'quota_exhausted' || act === 'degenerate_output'));
+  if (!isHarnessFailure) {
     return undefined;
   }
   return agent.detail?.message || agent.message || undefined;
@@ -235,6 +239,7 @@ export function agentStatusTooltip(
     | 'activity'
     | 'suspendReason'
     | 'provisionedOnly'
+    | 'projectSlug'
     | 'detail'
     | 'message'
     | 'taskSummary'
@@ -242,7 +247,11 @@ export function agentStatusTooltip(
   status?: string
 ): string | undefined {
   if (isProvisionedOnly(agent)) {
-    return `Not started yet. Use Start, or run: scion start ${agent.name}`;
+    const projectSlug = agent.projectSlug?.trim();
+    const startCmd = projectSlug
+      ? `scion start ${agent.name} --project ${projectSlug}`
+      : `scion start ${agent.name}`;
+    return `Not started yet. Use Start, or run: ${startCmd}`;
   }
   const displayStatus = getAgentDisplayStatus(agent as Agent);
   const effectiveStatus = status ?? displayStatus;
@@ -253,6 +262,22 @@ export function agentStatusTooltip(
     harnessErrorHint(agent, effectiveStatus) ?? stalledHint(agent, effectiveStatus),
     isDisplayStatus ? suspendReasonHint(agent) : undefined
   );
+}
+
+/**
+ * Resolve the status badge key for a lightweight agent member record
+ * (phase + activity), mirroring `getAgentDisplayStatus` (`shared/types.ts`).
+ * Returns `''` when neither phase nor a known running activity is present.
+ */
+export function agentMemberBadgeStatus(
+  member: { phase?: string; activity?: string } | undefined
+): string {
+  if (!member) return '';
+  const activity = (member.activity || '').toLowerCase();
+  if (member.phase === 'running' && Object.hasOwn(ACTIVITY_DISPLAY, activity)) {
+    return activity;
+  }
+  return member.phase || '';
 }
 
 /**

@@ -42,7 +42,19 @@ var (
 	_ provider.ModelLister       = (*Adapter)(nil)
 	_ provider.EndpointDefaulter = (*Adapter)(nil)
 	_ provider.InstanceValidator = (*Adapter)(nil)
+	_ provider.BatchAttester     = (*Adapter)(nil)
 )
+
+// BatchAttestations returns defensive copies of the profile's benchmark-attested
+// multi-question batching configurations (A2.1 §9.4, 4a–4b).
+func (a *Adapter) BatchAttestations() []provider.BatchAttestation {
+	if len(a.profile.BatchAttestations) == 0 {
+		return nil
+	}
+	out := make([]provider.BatchAttestation, len(a.profile.BatchAttestations))
+	copy(out, a.profile.BatchAttestations)
+	return out
+}
 
 // NewAdapter constructs a Jev-wire Adapter for the supplied Profile.
 func NewAdapter(p Profile) *Adapter {
@@ -122,7 +134,7 @@ func (a *Adapter) Invoke(ctx context.Context, t provider.Transport, inst provide
 		return provider.ModelResult{}, err
 	}
 
-	payload, selectedQuestions, err := EncodeRequest(inst.Model, req)
+	payload, selectedQuestions, err := encodeRequestWithCap(inst.Model, req, provider.CodecRequestQuestionCap(a.profile.Capabilities))
 	if err != nil {
 		return provider.ModelResult{}, err
 	}

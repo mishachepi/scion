@@ -29,12 +29,33 @@
 import { LitElement, html, css, nothing } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { apiFetch, extractApiError } from '../../client/api.js';
+import {
+  getUploadLimits,
+  legacyWorkspaceMaxFileSize,
+  validateWorkspaceUploadFiles,
+} from '../../client/upload-limits.js';
+import {
+  UploadCancelledError,
+  UploadHttpError,
+  uploadWorkspaceFiles,
+} from '../../client/chunked-upload.js';
+import { isFeatureEnabled } from '../../utils/feature-flags.js';
 import { showConfirm } from './confirm-dialog.js';
 import { formatNumber } from '../../utils/format-number.js';
 import { formatInstant, zoneLabel } from '../../utils/time.js';
 import { DisplayZoneController } from '../../utils/display-zone-controller.js';
 import './workspace-migration-notice.js';
 import type { WorkspaceMigrationNotice } from './workspace-migration-notice.js';
+import './filter-box/filter-box.js';
+import type { FilterCommitDetail, FilterInputDetail } from './filter-box/filter-box.js';
+import type { Query } from '../../shared/filter-query/index.js';
+import {
+  collectFileExtensions,
+  extractFileQueryText,
+  filterFilesByQuery,
+  isFileQueryEmpty,
+  postFilterFilesByQuery,
+} from './file-browser-filter.js';
 
 // ────────────────────────────────────────────────────────────
 // Types
@@ -83,7 +104,10 @@ export interface FileBrowserDataSource {
   deleteFile(path: string): Promise<void>;
 
   /** Upload one or more files. */
-  uploadFiles(files: FileList): Promise<void>;
+  uploadFiles(
+    files: FileList,
+    options?: { onProgress?: (sent: number, total: number) => void; signal?: AbortSignal }
+  ): Promise<void>;
 
   /** Get the download URL for a file (opened in a new tab). */
   getDownloadUrl(path: string): string;
@@ -112,11 +136,13 @@ function encodeFilePath(filePath: string): string {
  */
 export class WorkspaceFileBrowserDataSource implements FileBrowserDataSource {
   private readonly basePath: string;
+  private readonly uploadsPath: string;
   private readonly projectId: string;
 
   constructor(projectId: string) {
     this.projectId = projectId;
     this.basePath = `/api/v1/projects/${projectId}/workspace/files`;
+    this.uploadsPath = `/api/v1/projects/${projectId}/workspace/uploads`;
   }
 
   async listFiles(opts?: { limit?: number }): Promise<FileListResult> {
@@ -149,7 +175,28 @@ export class WorkspaceFileBrowserDataSource implements FileBrowserDataSource {
     }
   }
 
-  async uploadFiles(files: FileList): Promise<void> {
+  async uploadFiles(
+    files: FileList,
+    options?: { onProgress?: (sent: number, total: number) => void; signal?: AbortSignal }
+  ): Promise<void> {
+    if (isFeatureEnabled('hub.large_uploads')) {
+      await uploadWorkspaceFiles(
+        this.basePath,
+        this.uploadsPath,
+        Array.from(files).map((file) => ({ path: file.name, file })),
+        options
+      );
+      return;
+    }
+
+    const limits = await getUploadLimits();
+    const sizeErr = validateWorkspaceUploadFiles(
+      files,
+      legacyWorkspaceMaxFileSize(limits.maxWorkspaceFileSize)
+    );
+    if (sizeErr) {
+      throw new Error(sizeErr);
+    }
     const formData = new FormData();
     for (let i = 0; i < files.length; i++) {
       formData.append(files[i].name, files[i]);
@@ -182,13 +229,16 @@ export class WorkspaceFileBrowserDataSource implements FileBrowserDataSource {
  */
 export class SharedDirFileBrowserDataSource implements FileBrowserDataSource {
   private readonly basePath: string;
+  private readonly uploadsPath: string;
   private readonly projectId: string;
   private readonly dirName: string;
 
   constructor(projectId: string, dirName: string) {
     this.projectId = projectId;
     this.dirName = dirName;
-    this.basePath = `/api/v1/projects/${projectId}/shared-dirs/${encodeURIComponent(dirName)}/files`;
+    const encodedDir = encodeURIComponent(dirName);
+    this.basePath = `/api/v1/projects/${projectId}/shared-dirs/${encodedDir}/files`;
+    this.uploadsPath = `/api/v1/projects/${projectId}/shared-dirs/${encodedDir}/uploads`;
   }
 
   async listFiles(opts?: { limit?: number }): Promise<FileListResult> {
@@ -221,7 +271,28 @@ export class SharedDirFileBrowserDataSource implements FileBrowserDataSource {
     }
   }
 
-  async uploadFiles(files: FileList): Promise<void> {
+  async uploadFiles(
+    files: FileList,
+    options?: { onProgress?: (sent: number, total: number) => void; signal?: AbortSignal }
+  ): Promise<void> {
+    if (isFeatureEnabled('hub.large_uploads')) {
+      await uploadWorkspaceFiles(
+        this.basePath,
+        this.uploadsPath,
+        Array.from(files).map((file) => ({ path: file.name, file })),
+        options
+      );
+      return;
+    }
+
+    const limits = await getUploadLimits();
+    const sizeErr = validateWorkspaceUploadFiles(
+      files,
+      legacyWorkspaceMaxFileSize(limits.maxWorkspaceFileSize)
+    );
+    if (sizeErr) {
+      throw new Error(sizeErr);
+    }
     const formData = new FormData();
     for (let i = 0; i < files.length; i++) {
       formData.append(files[i].name, files[i]);
@@ -536,6 +607,12 @@ function isDotFile(path: string): boolean {
   return path.split('/').some((segment) => segment.startsWith('.'));
 }
 
+/** Matches server-side `.scion-upload-{sid}.partial` staging files (§3.6). */
+function isUploadPartialFile(filePath: string): boolean {
+  const base = filePath.split('/').pop() ?? '';
+  return base.startsWith('.scion-upload-') && base.endsWith('.partial');
+}
+
 function formatFileSize(bytes: number): string {
   if (bytes === 0) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB'];
@@ -572,9 +649,12 @@ export class ScionFileBrowser extends LitElement {
   @state() private initialHasMore = false;
   @state() private providerCount = 0;
   @state() private uploadProgress = false;
+  /** Percent of the current upload sent, or null when unknown / legacy single-request upload. */
+  @state() private uploadPercent: number | null = null;
   @state() private sortField: 'name' | 'size' | 'modified' = 'name';
   @state() private sortDir: 'asc' | 'desc' = 'asc';
   @state() private filterText = '';
+  @state() private activeQuery: Query = { mode: 'text', text: '' };
   @state() private showDotFiles = false;
 
   // Backend search state
@@ -585,7 +665,11 @@ export class ScionFileBrowser extends LitElement {
 
   private readonly initialLimit = 500;
   private _searchAbortController: AbortController | null = null;
-  private _searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private _uploadAbortController: AbortController | null = null;
+  /** The text query most recently committed / in flight for commit deduplication. */
+  private _committedBackendQuery = '';
+  /** The text query that `backendResults` actually answered (set only on successful response). */
+  private _backendResultsQuery = '';
 
   /**
    * The data source instance an initial load has already been requested for.
@@ -646,8 +730,9 @@ export class ScionFileBrowser extends LitElement {
       white-space: nowrap;
     }
 
-    .filter-input {
-      width: 14rem;
+    .filter-box {
+      min-width: 14rem;
+      max-width: 24rem;
     }
 
     .dot-files-toggle {
@@ -659,6 +744,12 @@ export class ScionFileBrowser extends LitElement {
       display: flex;
       gap: 0.5rem;
       align-items: center;
+    }
+
+    .upload-status {
+      font-size: 0.75rem;
+      color: var(--scion-text-muted);
+      white-space: nowrap;
     }
 
     .provider-warning {
@@ -856,6 +947,8 @@ export class ScionFileBrowser extends LitElement {
   override disconnectedCallback(): void {
     super.disconnectedCallback();
     this._cancelSearch();
+    this._uploadAbortController?.abort();
+    this._uploadAbortController = null;
     // Reset so a future reconnect (e.g. tab hidden/shown while cached) issues
     // exactly one fresh load rather than being treated as already-requested.
     this._requestedSource = null;
@@ -951,6 +1044,8 @@ export class ScionFileBrowser extends LitElement {
       this.backendResults = [];
       this.backendError = false;
       this.backendHasMore = false;
+      this._committedBackendQuery = '';
+      this._backendResultsQuery = '';
     } catch (err) {
       if (token !== this._loadToken) return;
       console.error('Failed to load files:', err);
@@ -977,34 +1072,45 @@ export class ScionFileBrowser extends LitElement {
       this._searchAbortController.abort();
       this._searchAbortController = null;
     }
-    if (this._searchDebounceTimer !== null) {
-      clearTimeout(this._searchDebounceTimer);
-      this._searchDebounceTimer = null;
-    }
   }
 
-  private handleFilterInput(value: string): void {
+  private isFilterActive(): boolean {
+    return !isFileQueryEmpty(this.activeQuery);
+  }
+
+  private fileValueSuggestions = (key: string): string[] => {
+    if (key.toLowerCase() !== 'ext') return [];
+    return collectFileExtensions([...this.getBaseFiles(), ...this.backendResults]);
+  };
+
+  private handleDialectFilterInput = (e: CustomEvent<FilterInputDetail>): void => {
+    this.filterText = e.detail.value;
+  };
+
+  private handleDialectFilterCommit = (e: CustomEvent<FilterCommitDetail>): void => {
+    const { value, query } = e.detail;
     this.filterText = value;
+    this.activeQuery = query;
+    const hadError = this.backendError;
     this.backendError = false;
 
-    if (!value) {
+    const textPart = extractFileQueryText(query);
+    if (!textPart) {
       this.backendResults = [];
       this.backendHasMore = false;
       this.backendSearching = false;
+      this._committedBackendQuery = '';
+      this._backendResultsQuery = '';
       this._cancelSearch();
       return;
     }
 
     if (!this.dataSource?.searchFiles) return;
+    if (textPart === this._committedBackendQuery && !hadError) return;
 
-    if (this._searchDebounceTimer !== null) {
-      clearTimeout(this._searchDebounceTimer);
-    }
-    this._searchDebounceTimer = setTimeout(() => {
-      this._searchDebounceTimer = null;
-      void this._runBackendSearch(value);
-    }, 250);
-  }
+    this._committedBackendQuery = textPart;
+    void this._runBackendSearch(textPart);
+  };
 
   private async _runBackendSearch(query: string): Promise<void> {
     if (!this.dataSource?.searchFiles) return;
@@ -1020,6 +1126,7 @@ export class ScionFileBrowser extends LitElement {
       const result = await this.dataSource.searchFiles(query, this.initialLimit, signal);
       if (signal.aborted) return;
       this.backendResults = result.files || [];
+      this._backendResultsQuery = query;
       this.backendHasMore = result.hasMore ?? false;
       this.backendError = false;
     } catch (err) {
@@ -1027,6 +1134,8 @@ export class ScionFileBrowser extends LitElement {
       console.warn('Backend search failed:', err);
       this.backendError = true;
       this.backendResults = [];
+      this._backendResultsQuery = '';
+      this._committedBackendQuery = '';
     } finally {
       if (!signal.aborted) {
         this.backendSearching = false;
@@ -1035,16 +1144,22 @@ export class ScionFileBrowser extends LitElement {
   }
 
   private getMergedFiles(): FileEntry[] {
-    if (!this.filterText) return this.getBaseFiles();
+    if (!this.isFilterActive()) return this.getBaseFiles();
 
     const base = this.getBaseFiles();
-    const localMatches = this.applyFilter(base);
+    const localMatches = filterFilesByQuery(base, this.activeQuery);
 
     if (this.backendResults.length === 0) return localMatches;
 
-    const filteredBackend = this.showDotFiles
+    let filteredBackend = this.showDotFiles
       ? this.backendResults
       : this.backendResults.filter((f) => !isDotFile(f.path));
+
+    const textPart = extractFileQueryText(this.activeQuery);
+    filteredBackend =
+      textPart === this._backendResultsQuery
+        ? postFilterFilesByQuery(filteredBackend, this.activeQuery)
+        : filterFilesByQuery(filteredBackend, this.activeQuery);
 
     const seen = new Set(localMatches.map((f) => f.path));
     const merged = [...localMatches];
@@ -1073,8 +1188,9 @@ export class ScionFileBrowser extends LitElement {
   }
 
   private getBaseFiles(): FileEntry[] {
-    if (this.showDotFiles) return this.files;
-    return this.files.filter((f) => !isDotFile(f.path));
+    const visible = this.files.filter((f) => !isUploadPartialFile(f.path));
+    if (this.showDotFiles) return visible;
+    return visible.filter((f) => !isDotFile(f.path));
   }
 
   private getFilteredAndSortedFiles(): FileEntry[] {
@@ -1099,31 +1215,6 @@ export class ScionFileBrowser extends LitElement {
     });
   }
 
-  private applyFilter(files: FileEntry[]): FileEntry[] {
-    const pattern = this.filterText;
-
-    // Try to use the input as a regex first (allows e.g. \.tsx?$ or ^src/)
-    try {
-      const re = new RegExp(pattern, 'i');
-      return files.filter((f) => re.test(f.path));
-    } catch {
-      // Not valid regex — fall back to fuzzy match
-    }
-
-    // Fuzzy match: every character in the pattern must appear in order (case-insensitive)
-    const lower = pattern.toLowerCase();
-    return files.filter((f) => {
-      const name = f.path.toLowerCase();
-      let ni = 0;
-      for (let pi = 0; pi < lower.length; pi++) {
-        ni = name.indexOf(lower[pi], ni);
-        if (ni === -1) return false;
-        ni++;
-      }
-      return true;
-    });
-  }
-
   // ── Actions ──
 
   private handleUploadClick(): void {
@@ -1131,20 +1222,44 @@ export class ScionFileBrowser extends LitElement {
     if (input) input.click();
   }
 
+  private handleCancelUpload(): void {
+    this._uploadAbortController?.abort();
+  }
+
   private async handleFileUpload(e: Event): Promise<void> {
     const input = e.target as HTMLInputElement;
     const fileList = input.files;
     if (!fileList || fileList.length === 0 || !this.dataSource) return;
 
+    this.error = null;
     this.uploadProgress = true;
+    this.uploadPercent = null;
+    const controller = new AbortController();
+    this._uploadAbortController = controller;
     try {
-      await this.dataSource.uploadFiles(fileList);
+      await this.dataSource.uploadFiles(fileList, {
+        onProgress: (sent, total) => {
+          this.uploadPercent = total > 0 ? Math.min(100, Math.floor((sent / total) * 100)) : 100;
+        },
+        signal: controller.signal,
+      });
       void this.loadFiles();
     } catch (err) {
+      if (err instanceof UploadCancelledError) {
+        return;
+      }
       console.error('Failed to upload files:', err);
-      this.error = err instanceof Error ? err.message : 'Upload failed';
+      if (err instanceof UploadHttpError && err.code === 'experiment_disabled') {
+        this.error = 'Large uploads were disabled.';
+      } else {
+        this.error = err instanceof Error ? err.message : 'Upload failed';
+      }
     } finally {
       this.uploadProgress = false;
+      this.uploadPercent = null;
+      if (this._uploadAbortController === controller) {
+        this._uploadAbortController = null;
+      }
       input.value = '';
     }
   }
@@ -1230,9 +1345,11 @@ export class ScionFileBrowser extends LitElement {
     const base = this.getBaseFiles();
     const hasDotFiles = this.files.some((f) => isDotFile(f.path));
 
+    const filterActive = this.isFilterActive();
+
     let countLabel;
-    if (this.filterText) {
-      const localMatches = this.applyFilter(base);
+    if (filterActive) {
+      const localMatches = filterFilesByQuery(base, this.activeQuery);
       const localCount = localMatches.length;
       if (this.backendSearching) {
         countLabel = html`${localCount} local match${localCount !== 1 ? 'es' : ''} ·
@@ -1244,9 +1361,17 @@ export class ScionFileBrowser extends LitElement {
           </sl-tooltip>`;
       } else {
         const mergedCount = this.getMergedFiles().length;
-        countLabel = this.backendHasMore
-          ? `${mergedCount} match${mergedCount !== 1 ? 'es' : ''} (more available — refine your filter)`
-          : `${mergedCount} match${mergedCount !== 1 ? 'es' : ''}`;
+        const localOnlyTruncated =
+          !extractFileQueryText(this.activeQuery) &&
+          this.initialHasMore &&
+          Boolean(this.dataSource?.searchFiles);
+        if (localOnlyTruncated) {
+          countLabel = `${mergedCount} match${mergedCount !== 1 ? 'es' : ''} in the ${formatNumber(this.files.length)} most recent files · add text to search the whole workspace`;
+        } else {
+          countLabel = this.backendHasMore
+            ? `${mergedCount} match${mergedCount !== 1 ? 'es' : ''} (more available — refine your filter)`
+            : `${mergedCount} match${mergedCount !== 1 ? 'es' : ''}`;
+        }
       }
     } else if (this.initialHasMore && this.totalCount > this.files.length) {
       const sizeStr = this.totalSize > 0 ? ` (${formatFileSize(this.totalSize)})` : '';
@@ -1264,21 +1389,15 @@ export class ScionFileBrowser extends LitElement {
           <span class="toolbar-meta">${countLabel}</span>
           ${this.files.length > 0
             ? html`
-                <sl-input
-                  class="filter-input"
-                  size="small"
-                  placeholder="Filter files…"
-                  clearable
+                <scion-filter-box
+                  class="filter-box"
+                  view="files"
                   .value=${this.filterText}
-                  @sl-input=${(e: Event) => {
-                    this.handleFilterInput((e.target as HTMLInputElement).value);
-                  }}
-                  @sl-clear=${() => {
-                    this.handleFilterInput('');
-                  }}
-                >
-                  <sl-icon name="funnel" slot="prefix"></sl-icon>
-                </sl-input>
+                  placeholder="Filter files… (try ext:ts)"
+                  .valueSuggestions=${this.fileValueSuggestions}
+                  @filter-input=${this.handleDialectFilterInput}
+                  @filter-commit=${this.handleDialectFilterCommit}
+                ></scion-filter-box>
               `
             : nothing}
           ${hasDotFiles
@@ -1346,6 +1465,20 @@ export class ScionFileBrowser extends LitElement {
                   <sl-icon slot="prefix" name="upload"></sl-icon>
                   Upload Files
                 </sl-button>
+                ${this.uploadProgress && this.uploadPercent !== null
+                  ? html`
+                      <span class="upload-status" role="status"
+                        >Uploading ${this.uploadPercent}%</span
+                      >
+                      <sl-button
+                        size="small"
+                        variant="default"
+                        @click=${() => this.handleCancelUpload()}
+                      >
+                        Cancel
+                      </sl-button>
+                    `
+                  : nothing}
               `
             : nothing}
         </div>
@@ -1365,7 +1498,7 @@ export class ScionFileBrowser extends LitElement {
         </div>
       `;
     }
-    if (this.files.length === 0 && !this.filterText) {
+    if (this.files.length === 0 && !this.isFilterActive()) {
       return html`
         <div class="empty-state">
           <sl-icon name="file-earmark"></sl-icon>
@@ -1394,7 +1527,7 @@ export class ScionFileBrowser extends LitElement {
     const displayFiles = this.getFilteredAndSortedFiles();
     return html`
       <div class="file-table-wrapper">
-        ${this.filterText && displayFiles.length === 0 && !this.backendSearching
+        ${this.isFilterActive() && displayFiles.length === 0 && !this.backendSearching
           ? html`<div class="empty-filter">No files match the current filter.</div>`
           : html`
               <table class="file-table">

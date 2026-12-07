@@ -24,8 +24,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
 	"github.com/GoogleCloudPlatform/scion/pkg/artifacts"
 	"github.com/GoogleCloudPlatform/scion/pkg/harness"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/eventfeed"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/eventstreams"
 	"github.com/GoogleCloudPlatform/scion/pkg/observability/ssemetrics"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
@@ -110,10 +112,17 @@ type EventPublisher interface {
 	// PublishChatMessageDeleted publishes a message-deleted event so SSE
 	// subscribers can show the "[deleted]" placeholder in real time.
 	PublishChatMessageDeleted(ctx context.Context, projectID, conversationKey string, evt ChatMessageDeletedEvent)
+	// PublishChatMessageReactions publishes a message-reactions event so SSE
+	// subscribers update reaction chips in real time (ptone/scion#1039, design §3.5).
+	PublishChatMessageReactions(ctx context.Context, projectID, conversationKey string, evt ChatMessageReactionsEvent)
 	// PublishDMPromotedEvent publishes a DM-promoted event to each user
 	// participant of the DM on user.<id>.chat.dm.promoted so the client
 	// can close the DM view and navigate to the new thread.
 	PublishDMPromotedEvent(ctx context.Context, dmKey string, topic WebChatTopic)
+	// PublishChatDMLifecycleEvent publishes a DM lifecycle event (deleted,
+	// archived, unarchived) to each user participant on
+	// user.<id>.chat.dm.lifecycle.
+	PublishChatDMLifecycleEvent(ctx context.Context, dmKey, action, conversationID string)
 	// PublishChatScheduledEvent publishes a change to one of a user's
 	// scheduled chat messages on user.<id>.chat.scheduled. Only the
 	// sender is ever told about a scheduled message.
@@ -127,14 +136,57 @@ type EventPublisher interface {
 	// user.<userID>.inbox when an inbox category changes. Only the owner is
 	// ever told.
 	PublishUserInboxHint(ctx context.Context, userID string, hint InboxHint)
+	// PublishChatSendProgress publishes a transient auto-resume progress
+	// update ("resuming" or "sending") to the sending user only, on
+	// user.<id>.send-progress.
+	PublishChatSendProgress(ctx context.Context, userID string, evt ChatSendProgressEvent)
 	// Subscribe returns a channel that receives events matching the given
 	// subject patterns, along with an unsubscribe function. Patterns use
 	// NATS-style wildcards: '*' matches a single token, '>' matches the
-	// remainder. The returned channel is buffered; implementations may drop
-	// events on a full buffer (backpressure).
+	// remainder. The returned channel is buffered; implementations drop
+	// events on a full buffer (backpressure) and never evict or close the
+	// channel because of a full buffer — it is closed only when Close() is
+	// called on the publisher. Long-lived internal background workers
+	// (NotificationDispatcher, LifecycleHookEvaluator, MessageBrokerProxy,
+	// trigger dispatch, webhook cache invalidation, operational settings,
+	// conduit receivers) MUST use Subscribe so transient stalls drop events
+	// rather than permanently shutting down the worker.
+	//
+	// Request-scoped streaming handlers (SSE endpoints whose clients
+	// reconnect and resync on EOF) may opt into stalled-subscriber eviction
+	// via EvictableEventPublisher.SubscribeEvictable (see subscribeEvictable).
 	Subscribe(patterns ...string) (<-chan Event, func())
 	PublishRaw(subject string, data interface{})
 	Close()
+}
+
+// EvictableEventPublisher is an optional interface implemented by
+// EventPublisher backends that support evicting stalled request-scoped
+// subscribers (such as ChannelEventPublisher).
+//
+// Callers should prefer subscribeEvictable, which uses SubscribeEvictable when
+// supported and falls back to drop-only Subscribe otherwise.
+type EvictableEventPublisher interface {
+	// SubscribeEvictable registers a subscription that may be evicted (removed
+	// and its channel closed) if its buffer remains full past the publisher's
+	// backpressure thresholds. Only request-scoped stream handlers whose
+	// clients reconnect and resync should opt in.
+	//
+	// wasEvicted reports whether ch was closed due to stalled-subscriber
+	// eviction (as opposed to publisher shutdown). It is safe to call after
+	// observing !ok on ch.
+	SubscribeEvictable(patterns ...string) (ch <-chan Event, wasEvicted func() bool, unsubscribe func())
+}
+
+// subscribeEvictable subscribes with stalled-subscriber eviction enabled when
+// ep implements EvictableEventPublisher, and falls back to drop-only Subscribe
+// (with wasEvicted returning false) otherwise.
+func subscribeEvictable(ep EventPublisher, patterns ...string) (<-chan Event, func() bool, func()) {
+	if ev, ok := ep.(EvictableEventPublisher); ok {
+		return ev.SubscribeEvictable(patterns...)
+	}
+	ch, unsub := ep.Subscribe(patterns...)
+	return ch, func() bool { return false }, unsub
 }
 
 // noopEventPublisher is a zero-value EventPublisher where all methods are no-ops.
@@ -171,7 +223,10 @@ func (noopEventPublisher) PublishChatMessageEdited(_ context.Context, _ string, 
 }
 func (noopEventPublisher) PublishChatMessageDeleted(_ context.Context, _ string, _ string, _ ChatMessageDeletedEvent) {
 }
+func (noopEventPublisher) PublishChatMessageReactions(_ context.Context, _ string, _ string, _ ChatMessageReactionsEvent) {
+}
 func (noopEventPublisher) PublishDMPromotedEvent(_ context.Context, _ string, _ WebChatTopic) {}
+func (noopEventPublisher) PublishChatDMLifecycleEvent(_ context.Context, _, _, _ string)      {}
 func (noopEventPublisher) PublishRaw(_ string, _ interface{})                                 {}
 func (noopEventPublisher) Close()                                                             {}
 
@@ -179,6 +234,8 @@ func (noopEventPublisher) PublishChatScheduledEvent(_ context.Context, _ string,
 }
 func (noopEventPublisher) PublishChatStarsChanged(_ context.Context, _ string)           {}
 func (noopEventPublisher) PublishUserInboxHint(_ context.Context, _ string, _ InboxHint) {}
+func (noopEventPublisher) PublishChatSendProgress(_ context.Context, _ string, _ ChatSendProgressEvent) {
+}
 
 // Subscribe on the no-op publisher returns a nil channel (which blocks forever
 // on receive) and a no-op unsubscribe. Callers that need real subscriptions
@@ -239,6 +296,9 @@ type AgentStatusEvent struct {
 	// must reach the web to clear a merged size.
 	HarnessVendor string `json:"harnessVendor,omitempty"`
 	ModelSize     string `json:"modelSize"`
+	// Forced is true when this status event records a forced manual suspend
+	// that overrode an active never-suspend policy.
+	Forced bool `json:"forced,omitempty"`
 }
 
 // AgentCreatedEvent is published when an agent is created.
@@ -247,6 +307,7 @@ type AgentStatusEvent struct {
 type AgentCreatedEvent struct {
 	AgentID         string   `json:"agentId"`
 	ProjectID       string   `json:"projectId"`
+	ProjectSlug     string   `json:"projectSlug,omitempty"`
 	Name            string   `json:"name"`
 	Slug            string   `json:"slug"`
 	Template        string   `json:"template,omitempty"`
@@ -357,10 +418,15 @@ type UserMessageEvent struct {
 	// ConversationID mirrors the stored message (and the REST message
 	// JSON). The agent messages stream filters on it when the conversation
 	// setting is on.
-	ConversationID string          `json:"conversationId,omitempty"`
-	Read           bool            `json:"read"`
-	DispatchState  string          `json:"dispatchState,omitempty"`
-	Attachments    []AttachmentRef `json:"attachments,omitempty"`
+	ConversationID string `json:"conversationId,omitempty"`
+	// Cursor is the per-conversation eventfeed cursor for this message
+	// (v1.<conversationID>.<seq>), populated when ConversationID and
+	// ConversationSeq are known at publish time so best-effort inbox
+	// stream consumers can reconcile via conversation watch/read.
+	Cursor        string          `json:"cursor,omitempty"`
+	Read          bool            `json:"read"`
+	DispatchState string          `json:"dispatchState,omitempty"`
+	Attachments   []AttachmentRef `json:"attachments,omitempty"`
 
 	// DispatchFailureReason and DispatchFailureCode carry the same failure
 	// detail as chatMessageResponse (nc-delivery-unreachable review R2), so
@@ -465,17 +531,28 @@ type DispatchDoneEvent struct {
 // one place guarantees both backends publish identical subjects and payloads.
 type eventBuilder struct {
 	sink func(subject string, event interface{})
-	// heartbeatSink, when set, is the sink for agent status events
-	// published with an eventstreams.WithHeartbeatTrigger context: it
-	// delivers exactly like sink and counts the event as trigger=heartbeat.
-	heartbeatSink func(subject string, event interface{})
 	// published counts scion.hub.events.published; the embedding
 	// publisher calls it once per event it publishes.
 	published eventstreams.PublishCounter
-	// inboxHintEnabled, when set, gates user.<ownerID>.inbox waiting hints
+	// inboxHintEnabled, when set, gates user.<userID>.inbox waiting hints
 	// emitted by PublishAgentStatus (design §5.2). Stored atomically so
 	// SetInboxHintEnabled is race-free with concurrent publishes.
 	inboxHintEnabled atomic.Pointer[func() bool]
+	// inboxWaitingRecipients, when set, resolves the user IDs that should
+	// receive waiting inbox hints for an agent in projectID owned by ownerID
+	// (owner plus project members, ptone/scion#9300).
+	inboxWaitingRecipients atomic.Pointer[func(ctx context.Context, projectID, ownerID string) []string]
+	// conversationResolver, when set, resolves a conversation's kind and
+	// native web chat projection key ("dm:..." or topic UUID) from its
+	// conversation ID for PublishUserMessage / PublishChatMemberMessage.
+	conversationResolver atomic.Pointer[func(ctx context.Context, conversationID string) (kind, chatKey string)]
+	// waitingMu guards waitingAgents, which tracks agent IDs whose last
+	// published status had activity == waiting_for_input so PublishAgentStatus
+	// resolves project members and fans out waiting hints whenever the current
+	// or previously published status is waiting_for_input (entering, leaving,
+	// or updating while waiting), while the owner hint remains unconditional.
+	waitingMu     sync.Mutex
+	waitingAgents map[string]struct{}
 }
 
 // inboxHintEnabledSetter is implemented by event publishers backed by
@@ -484,8 +561,21 @@ type inboxHintEnabledSetter interface {
 	SetInboxHintEnabled(fn func() bool)
 }
 
+// inboxWaitingRecipientsSetter is implemented by event publishers backed by
+// eventBuilder so Server.SetEventPublisher can wire project-member hint fanout.
+type inboxWaitingRecipientsSetter interface {
+	SetInboxWaitingRecipients(fn func(ctx context.Context, projectID, ownerID string) []string)
+}
+
+// conversationResolverSetter is implemented by event publishers backed by
+// eventBuilder so Server.SetEventPublisher can wire conversation-based SSE
+// subject fan-out and projection keys.
+type conversationResolverSetter interface {
+	SetConversationResolver(fn func(ctx context.Context, conversationID string) (kind, chatKey string))
+}
+
 // SetInboxHintEnabled sets the gate checked by PublishAgentStatus before
-// emitting a user.<ownerID>.inbox waiting hint. Passing nil disables hints.
+// emitting user.<userID>.inbox waiting hints. Passing nil disables hints.
 func (p *eventBuilder) SetInboxHintEnabled(fn func() bool) {
 	if fn == nil {
 		p.inboxHintEnabled.Store(nil)
@@ -494,9 +584,82 @@ func (p *eventBuilder) SetInboxHintEnabled(fn func() bool) {
 	p.inboxHintEnabled.Store(&fn)
 }
 
+// SetInboxWaitingRecipients sets the resolver used by PublishAgentStatus to
+// determine which users receive waiting inbox hints. Passing nil falls back to
+// owner-only delivery.
+func (p *eventBuilder) SetInboxWaitingRecipients(fn func(ctx context.Context, projectID, ownerID string) []string) {
+	if fn == nil {
+		p.inboxWaitingRecipients.Store(nil)
+		return
+	}
+	p.inboxWaitingRecipients.Store(&fn)
+}
+
+// SetConversationResolver sets the resolver used by PublishUserMessage and
+// PublishChatMemberMessage to derive conversation kind and native chat key
+// from store.Message.ConversationID.
+func (p *eventBuilder) SetConversationResolver(fn func(ctx context.Context, conversationID string) (kind, chatKey string)) {
+	if fn == nil {
+		p.conversationResolver.Store(nil)
+		return
+	}
+	p.conversationResolver.Store(&fn)
+}
+
+func (p *eventBuilder) resolveConversation(ctx context.Context, conversationID string) (kind, chatKey string) {
+	if conversationID == "" {
+		return "", ""
+	}
+	fn := p.conversationResolver.Load()
+	if fn == nil {
+		return "", ""
+	}
+	return (*fn)(ctx, conversationID)
+}
+
 func (p *eventBuilder) shouldEmitInboxHint() bool {
 	fn := p.inboxHintEnabled.Load()
 	return fn != nil && (*fn)()
+}
+
+func (p *eventBuilder) resolveInboxWaitingRecipients(ctx context.Context, projectID, ownerID string) []string {
+	if fn := p.inboxWaitingRecipients.Load(); fn != nil {
+		return (*fn)(ctx, projectID, ownerID)
+	}
+	if ownerID == "" {
+		return nil
+	}
+	return []string{ownerID}
+}
+
+// trackAgentWaiting records whether agentID is currently waiting_for_input and
+// reports whether its previously published status was waiting_for_input.
+func (p *eventBuilder) trackAgentWaiting(agentID string, isWaiting bool) bool {
+	if agentID == "" {
+		return false
+	}
+	p.waitingMu.Lock()
+	defer p.waitingMu.Unlock()
+	_, wasWaiting := p.waitingAgents[agentID]
+	if isWaiting {
+		if p.waitingAgents == nil {
+			p.waitingAgents = make(map[string]struct{})
+		}
+		p.waitingAgents[agentID] = struct{}{}
+	} else if wasWaiting {
+		delete(p.waitingAgents, agentID)
+	}
+	return wasWaiting
+}
+
+// clearAgentWaiting drops any tracked waiting state for a deleted agent.
+func (p *eventBuilder) clearAgentWaiting(agentID string) {
+	if agentID == "" {
+		return
+	}
+	p.waitingMu.Lock()
+	delete(p.waitingAgents, agentID)
+	p.waitingMu.Unlock()
 }
 
 // SetPublishMetrics wires the scion.hub.events.published counter
@@ -505,22 +668,116 @@ func (p *eventBuilder) SetPublishMetrics(rec ssemetrics.Recorder) {
 	p.published.SetMetrics(rec)
 }
 
-// statusSink returns the sink for an agent status event published with ctx.
-func (p *eventBuilder) statusSink(ctx context.Context) func(subject string, event interface{}) {
-	if p.heartbeatSink != nil && eventstreams.Trigger(ctx) == ssemetrics.TriggerHeartbeat {
-		return p.heartbeatSink
+const (
+	// DefaultSubscriberBufferSize is the channel buffer capacity for each
+	// ChannelEventPublisher subscriber.
+	DefaultSubscriberBufferSize = 64
+	// DefaultMaxConsecutiveDrops is the number of consecutive dropped events
+	// before a stalled subscriber is evicted and its channel closed. At 4x the
+	// 64-slot buffer, transient bursts can recover while a truly stalled
+	// subscriber under heavy event traffic is evicted promptly.
+	DefaultMaxConsecutiveDrops = 256
+	// DefaultMaxFullDuration is how long a subscriber's buffer may remain
+	// continuously full (receiving drops without draining) before the
+	// subscriber is evicted and its channel closed. Matches the 30s SSE
+	// heartbeat interval so low-traffic stalled subscribers are still evicted
+	// and reconnect to resync.
+	DefaultMaxFullDuration = 30 * time.Second
+	// DefaultDropLogInterval is the minimum interval between aggregated drop
+	// summary log lines for a single subscriber.
+	DefaultDropLogInterval = 30 * time.Second
+)
+
+// ChannelEventPublisherOption configures a ChannelEventPublisher.
+type ChannelEventPublisherOption func(*ChannelEventPublisher)
+
+// WithMaxConsecutiveDrops sets the consecutive dropped-event threshold for
+// evicting a stalled subscriber. Non-positive values use DefaultMaxConsecutiveDrops.
+func WithMaxConsecutiveDrops(n int) ChannelEventPublisherOption {
+	return func(p *ChannelEventPublisher) {
+		if n > 0 {
+			p.maxConsecutiveDrops = n
+		}
 	}
-	return p.sink
+}
+
+// WithMaxFullDuration sets how long a subscriber's buffer may stay continuously
+// full before eviction. Non-positive values use DefaultMaxFullDuration.
+func WithMaxFullDuration(d time.Duration) ChannelEventPublisherOption {
+	return func(p *ChannelEventPublisher) {
+		if d > 0 {
+			p.maxFullDuration = d
+		}
+	}
+}
+
+// WithDropLogInterval sets the minimum interval between aggregated drop log
+// summaries per subscriber. Non-positive values use DefaultDropLogInterval.
+func WithDropLogInterval(d time.Duration) ChannelEventPublisherOption {
+	return func(p *ChannelEventPublisher) {
+		if d > 0 {
+			p.dropLogInterval = d
+		}
+	}
+}
+
+// channelSubscriber holds the channel and backpressure tracking state for one
+// Subscribe registration on ChannelEventPublisher.
+type channelSubscriber struct {
+	ch       chan Event
+	patterns []string
+
+	// evictable opts this subscription into stalled-subscriber eviction.
+	// Immutable after construction.
+	evictable bool
+
+	// evicted is set to true immediately before closing ch during eviction so
+	// stream handlers can distinguish eviction from publisher shutdown.
+	evicted atomic.Bool
+
+	// dropping is true when consecutiveDrops > 0, allowing the healthy send
+	// fast path to skip dropMu.
+	dropping atomic.Bool
+
+	// dropMu guards drop-tracking fields updated under p.mu.RLock (where
+	// concurrent publishes may deliver to the same subscriber).
+	// Lock ordering: always acquire p.mu before dropMu; never acquire p.mu
+	// while holding dropMu.
+	dropMu           sync.Mutex
+	consecutiveDrops int
+	fullSince        time.Time
+	pendingLogDrops  int
+	lastDropLog      time.Time
+
+	// removed and closed are guarded exclusively by ChannelEventPublisher.mu.
+	removed bool
+	closed  bool
+}
+
+type evictionCandidate struct {
+	sub    *channelSubscriber
+	reason string
+}
+
+type evictionLog struct {
+	patterns         []string
+	reason           string
+	consecutiveDrops int
+	fullDuration     time.Duration
 }
 
 // ChannelEventPublisher is an in-process event publisher that fans out events
 // to Go channel subscribers using NATS-style subject matching.
 type ChannelEventPublisher struct {
 	eventBuilder
-	mu          sync.RWMutex
-	subscribers map[string][]chan Event
-	closed      bool
-	log         *slog.Logger
+	mu                  sync.RWMutex
+	subscribers         map[string][]*channelSubscriber
+	closed              bool
+	log                 *slog.Logger
+	maxConsecutiveDrops int
+	maxFullDuration     time.Duration
+	dropLogInterval     time.Duration
+	nowFn               func() time.Time
 }
 
 // logger returns the events subsystem logger, falling back to slog.Default()
@@ -533,60 +790,148 @@ func (p *ChannelEventPublisher) logger() *slog.Logger {
 	return slog.Default()
 }
 
-// NewChannelEventPublisher creates a new ChannelEventPublisher.
+func (p *ChannelEventPublisher) now() time.Time {
+	if p.nowFn != nil {
+		return p.nowFn()
+	}
+	return time.Now()
+}
+
+func (p *ChannelEventPublisher) effectiveMaxConsecutiveDrops() int {
+	if p.maxConsecutiveDrops > 0 {
+		return p.maxConsecutiveDrops
+	}
+	return DefaultMaxConsecutiveDrops
+}
+
+func (p *ChannelEventPublisher) effectiveMaxFullDuration() time.Duration {
+	if p.maxFullDuration > 0 {
+		return p.maxFullDuration
+	}
+	return DefaultMaxFullDuration
+}
+
+func (p *ChannelEventPublisher) effectiveDropLogInterval() time.Duration {
+	if p.dropLogInterval > 0 {
+		return p.dropLogInterval
+	}
+	return DefaultDropLogInterval
+}
+
+// NewChannelEventPublisher creates a new ChannelEventPublisher with default
+// subscriber buffer and eviction thresholds.
 func NewChannelEventPublisher() *ChannelEventPublisher {
+	return NewChannelEventPublisherWithOptions()
+}
+
+// NewChannelEventPublisherWithOptions creates a new ChannelEventPublisher with
+// the supplied options applied.
+func NewChannelEventPublisherWithOptions(opts ...ChannelEventPublisherOption) *ChannelEventPublisher {
 	p := &ChannelEventPublisher{
-		subscribers: make(map[string][]chan Event),
-		log:         logging.Subsystem("hub.events"),
+		subscribers:         make(map[string][]*channelSubscriber),
+		log:                 logging.Subsystem("hub.events"),
+		maxConsecutiveDrops: DefaultMaxConsecutiveDrops,
+		maxFullDuration:     DefaultMaxFullDuration,
+		dropLogInterval:     DefaultDropLogInterval,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(p)
+		}
 	}
 	p.sink = p.publish
-	p.heartbeatSink = func(subject string, event interface{}) {
-		p.publishTriggered(subject, event, ssemetrics.TriggerHeartbeat)
-	}
 	return p
 }
 
 // Subscribe returns a channel that receives events matching the given patterns,
-// and an unsubscribe function. The channel is buffered with capacity 64.
+// and an unsubscribe function. The channel is buffered with capacity
+// DefaultSubscriberBufferSize (64). Events are dropped when the buffer is full
+// (with aggregated drop logs and metrics), and the channel is never evicted on
+// backpressure — it is closed only when Close() is called on the publisher.
 // Patterns use NATS-style wildcards: * matches a single token, > matches the remainder.
 func (p *ChannelEventPublisher) Subscribe(patterns ...string) (<-chan Event, func()) {
-	ch := make(chan Event, 64)
+	ch, _, unsub := p.subscribe(false, patterns...)
+	return ch, unsub
+}
+
+// SubscribeEvictable registers a subscription that opts into stalled-subscriber
+// eviction: if its buffer remains full past the consecutive-drop or
+// full-duration thresholds, the subscriber is removed and its channel is
+// closed. Only request-scoped stream handlers whose clients reconnect and
+// resync should use this method.
+//
+// wasEvicted reports whether ch was closed due to eviction (as opposed to
+// publisher Close()). It is safe to call after observing !ok on ch.
+func (p *ChannelEventPublisher) SubscribeEvictable(patterns ...string) (<-chan Event, func() bool, func()) {
+	return p.subscribe(true, patterns...)
+}
+
+func (p *ChannelEventPublisher) subscribe(evictable bool, patterns ...string) (<-chan Event, func() bool, func()) {
+	ch := make(chan Event, DefaultSubscriberBufferSize)
+	copiedPatterns := append([]string(nil), patterns...)
+	sub := &channelSubscriber{
+		ch:        ch,
+		patterns:  copiedPatterns,
+		evictable: evictable,
+	}
 
 	p.mu.Lock()
-	for _, pattern := range patterns {
-		p.subscribers[pattern] = append(p.subscribers[pattern], ch)
+	if p.closed {
+		sub.removed = true
+		sub.closed = true
+		close(ch)
+		p.mu.Unlock()
+		return ch, func() bool { return false }, func() {}
+	}
+	if p.subscribers == nil {
+		p.subscribers = make(map[string][]*channelSubscriber)
+	}
+	for _, pattern := range copiedPatterns {
+		p.subscribers[pattern] = append(p.subscribers[pattern], sub)
 	}
 	p.mu.Unlock()
 
-	p.logger().Info("subscriber added", "patterns", patterns)
+	p.logger().Info("subscriber added", "patterns", copiedPatterns)
 
 	unsubscribe := func() {
 		p.mu.Lock()
-		defer p.mu.Unlock()
-		for _, pattern := range patterns {
-			subs := p.subscribers[pattern]
-			for i, s := range subs {
-				if s == ch {
-					p.subscribers[pattern] = append(subs[:i], subs[i+1:]...)
-					break
-				}
-			}
+		if sub.removed {
+			p.mu.Unlock()
+			return
 		}
-		p.logger().Info("subscriber removed", "patterns", patterns)
+		sub.removed = true
+		p.removeSubscriberLocked(sub)
+		p.mu.Unlock()
+		p.logger().Info("subscriber removed", "patterns", copiedPatterns)
 	}
 
-	return ch, unsubscribe
+	return ch, sub.evicted.Load, unsubscribe
+}
+
+// removeSubscriberLocked removes sub from every pattern slice it was
+// registered under. Caller must hold p.mu.Lock().
+func (p *ChannelEventPublisher) removeSubscriberLocked(sub *channelSubscriber) {
+	for _, pattern := range sub.patterns {
+		subs := p.subscribers[pattern]
+		for i, s := range subs {
+			if s == sub {
+				copy(subs[i:], subs[i+1:])
+				subs[len(subs)-1] = nil
+				subs = subs[:len(subs)-1]
+				if len(subs) == 0 {
+					delete(p.subscribers, pattern)
+				} else {
+					p.subscribers[pattern] = subs
+				}
+				break
+			}
+		}
+	}
 }
 
 // publish marshals the event to JSON and fans out to matching subscribers.
 // Sends are non-blocking: events are dropped if a subscriber's buffer is full.
 func (p *ChannelEventPublisher) publish(subject string, event interface{}) {
-	p.publishTriggered(subject, event, ssemetrics.TriggerChange)
-}
-
-// publishTriggered is publish, counting the event on
-// scion.hub.events.published with the given trigger.
-func (p *ChannelEventPublisher) publishTriggered(subject string, event interface{}, trigger string) {
 	data, err := json.Marshal(event)
 	if err != nil {
 		p.logger().Error("Failed to marshal event", "subject", subject, "error", err)
@@ -595,32 +940,170 @@ func (p *ChannelEventPublisher) publishTriggered(subject string, event interface
 
 	evt := Event{Subject: subject, Data: data}
 
+	matched, toEvict := p.fanOut(subject, evt)
+
+	if len(toEvict) > 0 {
+		p.evictSubscribers(toEvict)
+	}
+
+	if matched > 0 && !isAgentStatusSubject(subject) {
+		p.logger().Debug("event published", "subject", subject, "subscribers", matched)
+	}
+}
+
+// fanOut delivers evt to all matching subscribers under a defer-protected read
+// lock and returns the number of delivered sends plus any opt-in subscribers
+// that crossed eviction thresholds. Using a helper with defer p.mu.RUnlock()
+// ensures a panic inside fan-out never leaks the read lock.
+func (p *ChannelEventPublisher) fanOut(subject string, evt Event) (matched int, toEvict []evictionCandidate) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
 	if p.closed {
-		return
+		return 0, nil
 	}
-	p.published.Count(subject, trigger)
+	p.published.Count(subject, ssemetrics.TriggerChange)
 
-	matched := 0
+	// Deduplicate multi-pattern subscribers so overlapping or repeated patterns
+	// deliver each published event at most once and never inflate drop or
+	// eviction counters. Single-pattern subscribers appear under only one key,
+	// so the common path avoids allocating the visited set.
+	var visited map[*channelSubscriber]struct{}
 	for pattern, subs := range p.subscribers {
 		if subjectMatchesPattern(pattern, subject) {
-			for _, ch := range subs {
+			for _, sub := range subs {
+				if len(sub.patterns) > 1 {
+					if visited == nil {
+						visited = make(map[*channelSubscriber]struct{})
+					} else if _, seen := visited[sub]; seen {
+						continue
+					}
+					visited[sub] = struct{}{}
+				}
 				select {
-				case ch <- evt:
+				case sub.ch <- evt:
 					matched++
+					if sub.dropping.Load() {
+						sub.dropMu.Lock()
+						sub.consecutiveDrops = 0
+						sub.fullSince = time.Time{}
+						sub.dropping.Store(false)
+						sub.dropMu.Unlock()
+					}
 				default:
-					// Drop event on full buffer (backpressure)
-					p.logger().Debug("event dropped (subscriber buffer full)",
-						"subject", subject, "pattern", pattern)
+					// Drop event on full buffer (backpressure); track stall
+					// duration/count and aggregate drop logs. Never close
+					// sub.ch under RLock: queue opt-in eviction for after RUnlock.
+					now := p.now()
+					var (
+						evictReason     string
+						shouldLogDrop   bool
+						logDroppedCount int
+						logConsecDrops  int
+						logFullDuration time.Duration
+					)
+					sub.dropMu.Lock()
+					sub.dropping.Store(true)
+					if sub.fullSince.IsZero() {
+						sub.fullSince = now
+					}
+					sub.consecutiveDrops++
+					sub.pendingLogDrops++
+					fullDuration := now.Sub(sub.fullSince)
+					if sub.evictable {
+						if sub.consecutiveDrops >= p.effectiveMaxConsecutiveDrops() {
+							evictReason = ssemetrics.EvictReasonConsecutiveDrops
+						} else if fullDuration >= p.effectiveMaxFullDuration() {
+							evictReason = ssemetrics.EvictReasonFullDuration
+						}
+					}
+					if evictReason == "" {
+						if sub.lastDropLog.IsZero() || now.Sub(sub.lastDropLog) >= p.effectiveDropLogInterval() {
+							shouldLogDrop = true
+							logDroppedCount = sub.pendingLogDrops
+							logConsecDrops = sub.consecutiveDrops
+							logFullDuration = fullDuration
+							sub.pendingLogDrops = 0
+							sub.lastDropLog = now
+						}
+					}
+					sub.dropMu.Unlock()
+
+					p.published.CountDropped(subject)
+
+					if evictReason != "" {
+						toEvict = append(toEvict, evictionCandidate{sub: sub, reason: evictReason})
+					} else if shouldLogDrop {
+						p.logger().Debug("events dropped (subscriber buffer full)",
+							"subject", subject,
+							"pattern", pattern,
+							"dropped", logDroppedCount,
+							"consecutive_drops", logConsecDrops,
+							"full_duration", logFullDuration,
+						)
+					}
 				}
 			}
 		}
 	}
 
-	if matched > 0 && !isAgentStatusSubject(subject) {
-		p.logger().Debug("event published", "subject", subject, "subscribers", matched)
+	return matched, toEvict
+}
+
+// evictSubscribers removes stalled opt-in subscribers and closes their channels
+// under the exclusive write lock so no concurrent publish can send to
+// a closed channel and no concurrent unsubscribe/Close can double-close it.
+// Each candidate is rechecked under the write lock so a subscriber that drained
+// and recovered between RUnlock and Lock is not evicted.
+func (p *ChannelEventPublisher) evictSubscribers(candidates []evictionCandidate) {
+	var evicted []evictionLog
+
+	p.mu.Lock()
+	now := p.now()
+	for _, c := range candidates {
+		sub := c.sub
+		if !sub.evictable || sub.removed || sub.closed {
+			continue
+		}
+
+		sub.dropMu.Lock()
+		consec := sub.consecutiveDrops
+		var fullDur time.Duration
+		if !sub.fullSince.IsZero() {
+			fullDur = now.Sub(sub.fullSince)
+		}
+		stillOverThreshold := consec >= p.effectiveMaxConsecutiveDrops() ||
+			(!sub.fullSince.IsZero() && fullDur >= p.effectiveMaxFullDuration())
+		if !stillOverThreshold {
+			sub.dropMu.Unlock()
+			continue
+		}
+		sub.pendingLogDrops = 0
+		sub.dropMu.Unlock()
+
+		sub.removed = true
+		sub.closed = true
+		sub.evicted.Store(true)
+		p.removeSubscriberLocked(sub)
+		close(sub.ch)
+
+		evicted = append(evicted, evictionLog{
+			patterns:         sub.patterns,
+			reason:           c.reason,
+			consecutiveDrops: consec,
+			fullDuration:     fullDur,
+		})
+	}
+	p.mu.Unlock()
+
+	for _, ev := range evicted {
+		p.published.CountSubscriberEvicted(ev.reason)
+		p.logger().Warn("evicted stalled event subscriber (buffer full)",
+			"patterns", ev.patterns,
+			"reason", ev.reason,
+			"consecutive_drops", ev.consecutiveDrops,
+			"full_duration", ev.fullDuration,
+		)
 	}
 }
 
@@ -646,25 +1129,28 @@ func (p *ChannelEventPublisher) PublishRaw(subject string, data interface{}) {
 // Close marks the publisher as closed and closes all subscriber channels.
 func (p *ChannelEventPublisher) Close() {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-
 	if p.closed {
+		p.mu.Unlock()
 		return
 	}
 	p.closed = true
 
 	// Close all unique subscriber channels
-	seen := make(map[chan Event]bool)
+	closedCount := 0
 	for _, subs := range p.subscribers {
-		for _, ch := range subs {
-			if !seen[ch] {
-				close(ch)
-				seen[ch] = true
+		for _, sub := range subs {
+			if !sub.closed {
+				sub.closed = true
+				sub.removed = true
+				close(sub.ch)
+				closedCount++
 			}
 		}
 	}
+	p.subscribers = make(map[string][]*channelSubscriber)
+	p.mu.Unlock()
 
-	p.logger().Info("event publisher closed", "subscriber_channels", len(seen))
+	p.logger().Info("event publisher closed", "subscriber_channels", closedCount)
 }
 
 // agentStatusEvent builds the status event of agent, with the computed
@@ -711,38 +1197,63 @@ func agentStatusEvent(agent *store.Agent, now time.Time) AgentStatusEvent {
 // from before's, both built at the same instant: whether a status write
 // changed anything a subscriber sees. LastSeen and Updated are not in the
 // event, so a write that only bumps them reports false (ptone/scion#5233).
+// ContainerStatus is also excluded from the comparison: container runtimes
+// rewrite uptime strings ("Up 1 minute" -> "Up 2 minutes", "Exited (0) 2
+// minutes ago" -> "Exited (0) 3 minutes ago") on every broker heartbeat, and
+// no SSE or notification subscriber acts on ContainerStatus alone
+// (ptone/scion#10336). ContainerStatus is still carried on AgentStatusEvent
+// whenever another visible field changes.
 // A marshal failure reports true, so the event is published.
 func agentStatusVisiblyChanged(before, after *store.Agent) bool {
 	if before == nil || after == nil {
 		return true
 	}
 	now := time.Now()
-	a, errA := json.Marshal(agentStatusEvent(before, now))
-	b, errB := json.Marshal(agentStatusEvent(after, now))
+	evtBefore := agentStatusEvent(before, now)
+	evtAfter := agentStatusEvent(after, now)
+	evtBefore.ContainerStatus = ""
+	evtAfter.ContainerStatus = ""
+	a, errA := json.Marshal(evtBefore)
+	b, errB := json.Marshal(evtAfter)
 	return errA != nil || errB != nil || !bytes.Equal(a, b)
 }
 
 // PublishAgentStatus publishes an agent status event to both agent-specific
 // and project-scoped subjects (dual-publish pattern).
-//
-// An event published with an eventstreams.WithHeartbeatTrigger context
-// counts as trigger=heartbeat on scion.hub.events.published. Since
-// ptone/scion#5233 no production caller sets it (heartbeats that change
-// nothing visible publish nothing), so that series stays at zero as a
-// regression signal.
 func (p *eventBuilder) PublishAgentStatus(ctx context.Context, agent *store.Agent) {
 	evt := agentStatusEvent(agent, time.Now())
-	sink := p.statusSink(ctx)
-	sink("agent."+agent.ID+".status", evt)
-	if agent.ProjectID != "" {
-		sink("project."+agent.ProjectID+".agent.status", evt)
+	if lifecycleSuspendForcedFromContext(ctx) {
+		evt.Forced = true
 	}
-	if agent.OwnerID != "" && p.shouldEmitInboxHint() {
-		p.PublishUserInboxHint(ctx, agent.OwnerID, InboxHint{
+	p.sink("agent."+agent.ID+".status", evt)
+	if agent.ProjectID != "" {
+		p.sink("project."+agent.ProjectID+".agent.status", evt)
+	}
+	isWaiting := agent.Activity == string(state.ActivityWaitingForInput)
+	wasWaiting := p.trackAgentWaiting(agent.ID, isWaiting)
+	if p.shouldEmitInboxHint() {
+		ownerHint := InboxHint{
 			Category: InboxCategoryWaiting,
 			AgentID:  agent.ID,
 			Activity: agent.Activity,
-		})
+		}
+		if isWaiting || wasWaiting {
+			// Project members receive a content-free invalidation hint (no
+			// agentId or activity) so a member denied read on this agent never
+			// learns agent IDs or transitions from the hint stream.
+			memberHint := InboxHint{Category: InboxCategoryWaiting}
+			for _, uid := range p.resolveInboxWaitingRecipients(ctx, agent.ProjectID, agent.OwnerID) {
+				if uid == agent.OwnerID {
+					p.PublishUserInboxHint(ctx, uid, ownerHint)
+				} else {
+					p.PublishUserInboxHint(ctx, uid, memberHint)
+				}
+			}
+		} else if agent.OwnerID != "" {
+			// Always deliver the owner hint so a hub restart or cross-replica
+			// leave transition never drops the owner's live refresh.
+			p.PublishUserInboxHint(ctx, agent.OwnerID, ownerHint)
+		}
 	}
 }
 
@@ -764,6 +1275,7 @@ func newAgentCreatedEvent(agent *store.Agent) AgentCreatedEvent {
 	evt := AgentCreatedEvent{
 		AgentID:         agent.ID,
 		ProjectID:       agent.ProjectID,
+		ProjectSlug:     agent.ProjectSlug,
 		Name:            agent.Name,
 		Slug:            agent.Slug,
 		Template:        agent.Template,
@@ -796,6 +1308,7 @@ func (p *eventBuilder) publishAgentCreated(evt AgentCreatedEvent) {
 // PublishAgentDeleted publishes an agent deleted event to both agent-specific
 // and project-scoped subjects (dual-publish pattern).
 func (p *eventBuilder) PublishAgentDeleted(_ context.Context, agentID, projectID string) {
+	p.clearAgentWaiting(agentID)
 	evt := AgentDeletedEvent{
 		AgentID:   agentID,
 		ProjectID: projectID,
@@ -960,8 +1473,18 @@ func (p *eventBuilder) PublishUserMessage(ctx context.Context, msg *store.Messag
 	// project.<id>.user.message carry the AttachmentStore's attachments only:
 	// the hub's agent messages stream, which a user access token may open,
 	// reads agent.<id>.message (ptone/scion#4596).
-	evt := userMessageEvent(msg, legacyAttachmentRefs(attachments))
-	chatEvt := withChatDecisionPayload(withChatArtifactRefs(userMessageEvent(msg, attachments), artifactRefs), chatEventOptionsOf(opts).decision)
+	chatOpts := chatEventOptionsOf(opts)
+	convKind := chatOpts.conversationKind
+	var chatKey string
+	if msg.ConversationID != "" {
+		rKind, rKey := p.resolveConversation(ctx, msg.ConversationID)
+		if convKind == "" {
+			convKind = rKind
+		}
+		chatKey = rKey
+	}
+	evt := userMessageEvent(msg, legacyAttachmentRefs(attachments), chatKey)
+	chatEvt := withChatDecisionPayload(withChatArtifactRefs(userMessageEvent(msg, attachments, chatKey), artifactRefs), chatOpts.decision)
 	// Only fan out to user-inbox and project-level subjects when the
 	// recipient is actually a human user. For user→agent messages the
 	// RecipientID is the agent UUID, so publishing to user.<agentID>
@@ -977,27 +1500,36 @@ func (p *eventBuilder) PublishUserMessage(ctx context.Context, msg *store.Messag
 	if msg.AgentID != "" {
 		p.sink("agent."+msg.AgentID+".message", evt)
 	}
-	// Fan out to project-scoped chat subject for web-channel messages with
-	// topic thread_ids (UUID, not dm: prefixed). This enables shared-space
-	// SSE: all project members see the message, not just the direct
-	// recipient. Wave-2 §4.4.
-	if msg.Channel == "web" && msg.ProjectID != "" && msg.ThreadID != "" &&
-		!strings.HasPrefix(msg.ThreadID, "dm:") &&
-		!strings.HasPrefix(msg.ThreadID, "agent:") {
+	// Fan out to project-scoped chat subject for web-channel native topic
+	// conversations (not direct/DM). This enables shared-space SSE: all project
+	// members see the message, not just the direct recipient. Wave-2 §4.4.
+	if msg.Channel == "web" && msg.ProjectID != "" && chatKey != "" &&
+		convKind != "direct" &&
+		!strings.HasPrefix(chatKey, "dm:") &&
+		!strings.HasPrefix(chatKey, "agent:") {
 		p.sink("project."+msg.ProjectID+".chat.message", chatEvt)
 	}
 	// Fan out DM messages to user.<id>.chat.dm for both participants so the
 	// v2 frontend (which subscribes to user.<self>.chat.>) receives real-time
 	// DM updates. The wave-1 user.<id>.message subject above is kept for
 	// backward compat. Wave-2 §4.4.
-	if msg.Channel == "web" && msg.ThreadID != "" && strings.HasPrefix(msg.ThreadID, "dm:") {
-		// Publish to both participants extracted from the DM key.
-		dmParts := strings.Split(msg.ThreadID, ":")
-		if len(dmParts) >= 5 {
-			id1, id2 := dmParts[2], dmParts[4]
-			p.sink("user."+id1+".chat.dm", chatEvt)
-			if id2 != id1 {
-				p.sink("user."+id2+".chat.dm", chatEvt)
+	if msg.Channel == "web" && (convKind == "direct" || strings.HasPrefix(chatKey, "dm:")) {
+		if strings.HasPrefix(chatKey, "dm:") {
+			// Publish to both participants extracted from the DM key.
+			dmParts := strings.Split(chatKey, ":")
+			if len(dmParts) >= 5 {
+				id1, id2 := dmParts[2], dmParts[4]
+				p.sink("user."+id1+".chat.dm", chatEvt)
+				if id2 != id1 {
+					p.sink("user."+id2+".chat.dm", chatEvt)
+				}
+			}
+		} else if msg.ConversationID != "" &&
+			msg.SenderID != "" && msg.RecipientID != "" &&
+			(strings.HasPrefix(msg.Sender, "user:") || strings.HasPrefix(msg.Recipient, "user:")) {
+			p.sink("user."+msg.SenderID+".chat.dm", chatEvt)
+			if msg.RecipientID != msg.SenderID {
+				p.sink("user."+msg.RecipientID+".chat.dm", chatEvt)
 			}
 		}
 	}
@@ -1031,6 +1563,17 @@ type ChatEventOption func(*chatEventOptions)
 type chatEventOptions struct {
 	// decision is a decision prompt's decisions or a decision response.
 	decision *decisionEventPayload
+	// conversationKind is the resolved conversation kind ("direct", "group",
+	// etc.) when known by the caller.
+	conversationKind string
+}
+
+// WithChatConversationKind records the resolved conversation kind on a
+// PublishUserMessage call so DM SSE fan-out only fires for kind="direct".
+func WithChatConversationKind(kind string) ChatEventOption {
+	return func(o *chatEventOptions) {
+		o.conversationKind = kind
+	}
 }
 
 // chatEventOptionsOf applies opts.
@@ -1062,7 +1605,7 @@ func withChatDecisionPayload(evt UserMessageEvent, p *decisionEventPayload) User
 }
 
 // userMessageEvent builds the UserMessageEvent payload for msg.
-func userMessageEvent(msg *store.Message, attachments []AttachmentRef) UserMessageEvent {
+func userMessageEvent(msg *store.Message, attachments []AttachmentRef, chatKey string) UserMessageEvent {
 	evt := UserMessageEvent{
 		ID:             msg.ID,
 		ProjectID:      msg.ProjectID,
@@ -1077,12 +1620,15 @@ func userMessageEvent(msg *store.Message, attachments []AttachmentRef) UserMessa
 		AgentID:        msg.AgentID,
 		CreatedAt:      msg.CreatedAt.UTC().Format(time.RFC3339Nano),
 		Channel:        msg.Channel,
-		ThreadID:       msg.ThreadID,
+		ThreadID:       chatKey,
 		GroupID:        msg.GroupID,
 		ConversationID: msg.ConversationID,
 		Read:           msg.Read,
 		DispatchState:  msg.DispatchState,
 		Attachments:    attachments,
+	}
+	if msg.ConversationID != "" && msg.ConversationSeq > 0 {
+		evt.Cursor = string(eventfeed.EncodeCursor(msg.ConversationID, msg.ConversationSeq))
 	}
 	// nc-delivery-unreachable review R2: carry the failure reason/code onto
 	// the event for a row that is already known to be failed at publish
@@ -1105,7 +1651,12 @@ func (p *eventBuilder) PublishChatMemberMessage(ctx context.Context, msg *store.
 	if msg == nil || len(userIDs) == 0 {
 		return
 	}
-	evt := withChatDecisionPayload(withChatArtifactRefs(userMessageEvent(msg, attachments), artifactRefs), chatEventOptionsOf(opts).decision)
+	chatOpts := chatEventOptionsOf(opts)
+	var chatKey string
+	if msg.ConversationID != "" {
+		_, chatKey = p.resolveConversation(ctx, msg.ConversationID)
+	}
+	evt := withChatDecisionPayload(withChatArtifactRefs(userMessageEvent(msg, attachments, chatKey), artifactRefs), chatOpts.decision)
 	seen := make(map[string]bool, len(userIDs))
 	for _, id := range userIDs {
 		if id == "" || seen[id] {
@@ -1118,13 +1669,17 @@ func (p *eventBuilder) PublishChatMemberMessage(ctx context.Context, msg *store.
 
 // PublishChatTopicEvent publishes a topic lifecycle event on
 // project.<projectID>.chat.topic.
-func (p *eventBuilder) PublishChatTopicEvent(_ context.Context, projectID string, action string, topic WebChatTopic) {
+func (p *eventBuilder) PublishChatTopicEvent(ctx context.Context, projectID string, action string, topic WebChatTopic) {
 	if projectID == "" {
 		return
 	}
 	evt := TopicEvent{
 		Action: action,
 		Topic:  topic,
+	}
+	if actor := topicEventActorFromContext(ctx); actor.Kind != "" || actor.ID != "" {
+		evt.ActorKind = actor.Kind
+		evt.ActorID = actor.ID
 	}
 	p.sink("project."+projectID+".chat.topic", evt)
 }
@@ -1217,6 +1772,19 @@ func (p *eventBuilder) PublishChatMessageDeleted(_ context.Context, projectID, c
 	}
 }
 
+// PublishChatMessageReactions publishes a message-reactions event on the
+// project or DM user subjects so SSE subscribers can update reaction chips in
+// real time (ptone/scion#1039, design §3.5).
+func (p *eventBuilder) PublishChatMessageReactions(_ context.Context, projectID, conversationKey string, evt ChatMessageReactionsEvent) {
+	if strings.HasPrefix(conversationKey, "dm:") {
+		for _, participantID := range dmUserParticipants(conversationKey) {
+			p.sink("user."+participantID+".chat.message.reactions", evt)
+		}
+	} else if projectID != "" {
+		p.sink("project."+projectID+".chat.message.reactions", evt)
+	}
+}
+
 // PublishDMPromotedEvent publishes a DM-promoted event to each user participant
 // of the DM on user.<id>.chat.dm.promoted.
 func (p *eventBuilder) PublishDMPromotedEvent(_ context.Context, dmKey string, topic WebChatTopic) {
@@ -1226,6 +1794,19 @@ func (p *eventBuilder) PublishDMPromotedEvent(_ context.Context, dmKey string, t
 	}
 	for _, userID := range dmUserParticipants(dmKey) {
 		p.sink("user."+userID+".chat.dm.promoted", evt)
+	}
+}
+
+// PublishChatDMLifecycleEvent publishes a DM lifecycle event to each user
+// participant of the DM on user.<id>.chat.dm.lifecycle.
+func (p *eventBuilder) PublishChatDMLifecycleEvent(_ context.Context, dmKey, action, conversationID string) {
+	evt := ChatDMLifecycleEvent{
+		ConversationKey: dmKey,
+		ConversationID:  conversationID,
+		Action:          action,
+	}
+	for _, userID := range dmUserParticipants(dmKey) {
+		p.sink("user."+userID+".chat.dm.lifecycle", evt)
 	}
 }
 
@@ -1269,6 +1850,31 @@ func (p *eventBuilder) PublishUserInboxHint(_ context.Context, userID string, hi
 		return
 	}
 	p.sink("user."+userID+".inbox", hint)
+}
+
+// ChatSendProgressStage constants for ChatSendProgressEvent.Stage.
+const (
+	ChatSendProgressResuming = "resuming"
+	ChatSendProgressSending  = "sending"
+)
+
+// ChatSendProgressEvent is published on user.<userID>.send-progress while
+// a chat send is auto-resuming a suspended agent before broker dispatch.
+type ChatSendProgressEvent struct {
+	ConversationKey string `json:"conversationKey"`
+	IdempotencyKey  string `json:"idempotencyKey"`
+	Stage           string `json:"stage"`
+}
+
+// PublishChatSendProgress publishes a transient auto-resume progress update to
+// the sending user only, on user.<userID>.send-progress (outside user.<id>.chat.>
+// so older web bundles that subscribe only to user.<id>.chat.> ignore it without
+// triggering extra refetches).
+func (p *eventBuilder) PublishChatSendProgress(_ context.Context, userID string, evt ChatSendProgressEvent) {
+	if userID == "" || evt.IdempotencyKey == "" || evt.Stage == "" {
+		return
+	}
+	p.sink("user."+userID+".send-progress", evt)
 }
 
 // PublishDispatchDone emits a slim completion event when a broker_dispatch row

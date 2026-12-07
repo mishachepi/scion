@@ -116,6 +116,21 @@ func MapLegacyType(oldType, systemCategory string, hasAddressee bool) (MessageKi
 		intent := IntentInform
 		return KindText, &intent, nil
 
+	case messages.TypeCommandRequest:
+		// An agent proposes a command for a human to approve; the request
+		// travels as a row, the body is the markdown fallback.
+		intent := IntentQuestion
+		return KindText, &intent, nil
+
+	case messages.TypeCommandResponse:
+		// The hub-formatted outcome of an approved command run.
+		intent := IntentInform
+		return KindText, &intent, nil
+
+	case messages.TypeReaction, messages.TypeReactionNotice:
+		// Hub-minted chat reaction history entry or per-recipient push notice.
+		return KindReaction, nil, nil
+
 	default:
 		// Unknown type — treat as text/inform and log a warning.
 		slog.Warn("unknown legacy message type, defaulting to text/inform",
@@ -183,11 +198,11 @@ type PersistedIdentity struct {
 	ReplyToID string // a real reply target; "" means OMIT
 }
 
-// MapLegacyEnvelope converts a legacy StructuredMessage into the new Message
+// EnvelopeFromStructured converts a legacy StructuredMessage into the new Message
 // and Addressee types. The ident parameter supplies real identifiers from the
 // persisted message row; empty strings are treated as absent and the
 // corresponding fields are omitted rather than fabricated.
-func MapLegacyEnvelope(old *messages.StructuredMessage, ident PersistedIdentity) (*Message, []Addressee, error) {
+func EnvelopeFromStructured(old *messages.StructuredMessage, ident PersistedIdentity) (*Message, []Addressee, error) {
 	if old == nil {
 		return nil, nil, fmt.Errorf("cannot convert nil StructuredMessage")
 	}
@@ -223,7 +238,8 @@ func MapLegacyEnvelope(old *messages.StructuredMessage, ident PersistedIdentity)
 				parsed.Validate() == nil &&
 				parsed.Type == EventScheduleFired &&
 				parsed.External == nil &&
-				parsed.Trigger == nil {
+				parsed.Trigger == nil &&
+				len(parsed.Facts) == 0 {
 				event = &parsed
 			}
 		}

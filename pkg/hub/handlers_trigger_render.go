@@ -20,10 +20,12 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/gitref"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/hubfire"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/trigger"
 	"github.com/GoogleCloudPlatform/scion/pkg/labels"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/triggertemplate"
@@ -38,9 +40,8 @@ type TriggerRenderUsedVar struct {
 
 // TriggerRenderSlotResult holds the rendered text and used variables for one slot.
 type TriggerRenderSlotResult struct {
-	Rendered   string                 `json:"rendered"`
-	Used       []TriggerRenderUsedVar `json:"used"`
-	Templating string                 `json:"templating,omitempty"`
+	Rendered string                 `json:"rendered"`
+	Used     []TriggerRenderUsedVar `json:"used"`
 }
 
 // TriggerRenderSlots holds rendered slot outputs keyed by slot name.
@@ -66,9 +67,12 @@ type TriggerRenderError struct {
 // POST /api/v1/projects/{projectId}/triggers/{id}/render?eventId=<id> (Stage 2 §5.8).
 // Expanded event values appear only in this response and are never logged.
 type TriggerRenderResponse struct {
-	Slots  TriggerRenderSlots   `json:"slots"`
-	Errors []TriggerRenderError `json:"errors"`
-	Notes  []string             `json:"notes,omitempty"`
+	Slots              TriggerRenderSlots   `json:"slots"`
+	Errors             []TriggerRenderError `json:"errors"`
+	Notes              []string             `json:"notes,omitempty"`
+	EffectiveAgentRole string               `json:"effectiveAgentRole,omitempty"`
+	StoredAgentRole    string               `json:"storedAgentRole,omitempty"`
+	AgentRoleSource    string               `json:"agentRoleSource,omitempty"`
 }
 
 // renderTrigger handles POST /api/v1/projects/{projectId}/triggers/{id}/render?eventId=<id>.
@@ -130,16 +134,19 @@ func (s *Server) renderTrigger(w http.ResponseWriter, r *http.Request, projectID
 
 	sourceName := ""
 	signatureMode := ""
+	var ep *store.WebhookEndpoint
 	if ev.SourceKind == store.TriggerSourceKindWebhook && ev.SourceID != "" {
-		if ep, epErr := s.store.GetWebhookEndpoint(ctx, ev.SourceID); epErr == nil && ep != nil && ep.ProjectID == projectID {
-			sourceName = ep.Name
-			signatureMode = ep.SignatureMode
+		if loaded, epErr := s.store.GetWebhookEndpoint(ctx, ev.SourceID); epErr == nil && loaded != nil && loaded.ProjectID == projectID {
+			ep = loaded
+			sourceName = loaded.Name
 		}
 	}
 	if sourceName == "" && ev.Attributes != nil {
 		sourceName = ev.Attributes["endpoint_name"]
 	}
-	if signatureMode == "" && ev.Attributes != nil {
+	if ev.SourceKind == store.TriggerSourceKindWebhook {
+		signatureMode = trigger.WebhookEventVerificationMode(ev.Attributes, ep)
+	} else if ev.Attributes != nil {
 		signatureMode = ev.Attributes["signature_mode"]
 	}
 
@@ -149,23 +156,11 @@ func (s *Server) renderTrigger(w http.ResponseWriter, r *http.Request, projectID
 			DefinitionKind: hubfire.DefinitionKindTrigger,
 			DefinitionID:   tr.ID,
 		},
-		Event: &hubfire.FireEvent{
-			ID:         ev.ID,
-			SourceKind: ev.SourceKind,
-			SourceID:   ev.SourceID,
-			Type:       ev.Type,
-			Subject:    ev.Subject,
-			OccurredAt: ev.OccurredAt,
-			ReceivedAt: ev.ReceivedAt,
-			Attributes: ev.Attributes,
-			Lists:      ev.Lists,
-			Payload:    []byte(ev.Payload),
-			Trigger: &hubfire.FireTriggerRef{
-				ID:          tr.ID,
-				Name:        tr.Name,
-				SubjectMode: tr.SubjectMode,
-			},
-		},
+		Event: trigger.FireEventFromStored(ev, &hubfire.FireTriggerRef{
+			ID:          tr.ID,
+			Name:        tr.Name,
+			SubjectMode: tr.SubjectMode,
+		}),
 	}
 	vars := buildDispatchTemplateVars(fireReq, &dispatchAgentAuthorized{
 		projectName:   projectName,
@@ -177,10 +172,31 @@ func (s *Server) renderTrigger(w http.ResponseWriter, r *http.Request, projectID
 		Errors: []TriggerRenderError{},
 	}
 
-	switch tr.ActionType {
+	actions, actErr := triggerActions(*tr)
+	if actErr != nil || len(actions) == 0 {
+		resp.Errors = append(resp.Errors, TriggerRenderError{
+			Slot:    "action",
+			Kind:    "invalid_payload",
+			Message: "stored trigger actions could not be decoded",
+		})
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+	actionIdx := 0
+	if rawIdx := strings.TrimSpace(r.URL.Query().Get("actionIndex")); rawIdx != "" {
+		parsedIdx, pErr := strconv.Atoi(rawIdx)
+		if pErr != nil || parsedIdx < 0 || parsedIdx >= len(actions) {
+			ValidationError(w, "actionIndex out of range", map[string]any{"field": "actionIndex"})
+			return
+		}
+		actionIdx = parsedIdx
+	}
+	selectedAction := actions[actionIdx]
+
+	switch selectedAction.Type {
 	case store.TriggerActionDispatchAgent:
 		var p DispatchAgentEventPayload
-		if err := json.Unmarshal([]byte(tr.ActionPayload), &p); err != nil {
+		if err := json.Unmarshal([]byte(selectedAction.Payload), &p); err != nil {
 			resp.Errors = append(resp.Errors, TriggerRenderError{
 				Slot:    "action",
 				Kind:    "invalid_payload",
@@ -194,6 +210,29 @@ func (s *Server) renderTrigger(w http.ResponseWriter, r *http.Request, projectID
 		// note from the stored githubToken mode and the project's GitHub App
 		// installation without evaluating the trigger's recorded FireAuthority.
 		effectiveGitHubToken := resolveEffectiveDispatchGitHubToken(p.GithubToken, ev.SourceKind)
+		if p.NoAuth {
+			resp.EffectiveAgentRole = string(AgentRoleNone)
+			resp.StoredAgentRole = string(AgentRoleNone)
+			resp.AgentRoleSource = AgentRoleSourceExplicit
+		} else if p.AgentRole != "" {
+			resp.StoredAgentRole = p.AgentRole
+			src := p.AgentRoleSource
+			if src == "" {
+				src = AgentRoleSourceExplicit
+			}
+			resp.AgentRoleSource = src
+			if src == AgentRoleSourceInstallationDefault || src == AgentRoleSourceLadder {
+				resp.EffectiveAgentRole = string(minRole(AgentRole(p.AgentRole), s.effectiveMaxAgentRole(project)))
+			} else {
+				resp.EffectiveAgentRole = p.AgentRole
+			}
+		} else if effectiveGitHubToken == DispatchAgentGitHubTokenInstallation {
+			resp.EffectiveAgentRole = string(minRole(s.projectDefaultInstallationAgentRole(project), s.effectiveMaxAgentRole(project)))
+			resp.AgentRoleSource = AgentRoleSourceInstallationDefault
+		} else {
+			resp.EffectiveAgentRole = string(minRole(s.projectDefaultAgentRole(project), s.effectiveMaxAgentRole(project)))
+			resp.AgentRoleSource = AgentRoleSourceLadder
+		}
 		githubAccessUnavailable := effectiveGitHubToken == DispatchAgentGitHubTokenInstallation &&
 			!s.hasProjectGitHubMintInstallation(project)
 		frameOpt := triggertemplate.WithFrame(buildDispatchFrameContext(
@@ -204,7 +243,7 @@ func (s *Server) renderTrigger(w http.ResponseWriter, r *http.Request, projectID
 			githubAccessUnavailable,
 		))
 		resp.Notes = append(resp.Notes,
-			"Preview is authority-free: it does not evaluate the trigger's recorded author standing, parent-agent githubToken inheritance, or live GitHub App token minting.")
+			"Preview is authority-free: it does not evaluate the trigger's recorded author standing, parent-agent role/githubToken caps, delegation ceiling, or live GitHub App token minting.")
 
 		if res, rErr := renderSlotPreview(p.Task, triggertemplate.SlotTask, vars, p.UntrustedVars, frameOpt); rErr != nil {
 			resp.Errors = append(resp.Errors, toTriggerRenderError(triggertemplate.SlotTask, rErr))
@@ -287,7 +326,7 @@ func (s *Server) renderTrigger(w http.ResponseWriter, r *http.Request, projectID
 
 	case store.TriggerActionMessage:
 		var p MessageEventPayload
-		if err := json.Unmarshal([]byte(tr.ActionPayload), &p); err != nil {
+		if err := json.Unmarshal([]byte(selectedAction.Payload), &p); err != nil {
 			resp.Errors = append(resp.Errors, TriggerRenderError{
 				Slot:    "action",
 				Kind:    "invalid_payload",
@@ -296,17 +335,32 @@ func (s *Server) renderTrigger(w http.ResponseWriter, r *http.Request, projectID
 			writeJSON(w, http.StatusOK, resp)
 			return
 		}
-		// Message action fires deliver Message literally until Stage 2 §5.7 (P2b)
-		// lands message templating; mirror fire-path delivery verbatim here.
-		resp.Slots.Message = &TriggerRenderSlotResult{
-			Rendered:   p.Message,
-			Used:       []TriggerRenderUsedVar{},
-			Templating: "not_supported_until_P2b",
+		if res, rErr := renderSlotPreview(p.Message, triggertemplate.SlotMessage, vars, p.UntrustedVars); rErr != nil {
+			resp.Errors = append(resp.Errors, toTriggerRenderError(triggertemplate.SlotMessage, rErr))
+		} else {
+			if p.Plain {
+				hasUntrusted := false
+				for _, u := range res.Used {
+					if u.Class == string(triggertemplate.ClassUntrusted) {
+						hasUntrusted = true
+						break
+					}
+				}
+				if hasUntrusted {
+					resp.Errors = append(resp.Errors, TriggerRenderError{
+						Slot:    triggertemplate.SlotMessage,
+						Kind:    "plain_with_untrusted",
+						Message: "plain message delivery cannot be combined with untrusted event placeholders",
+					})
+					break
+				}
+			}
+			resp.Slots.Message = &res
 		}
 
 	case store.TriggerActionGitHubComment:
 		var p GitHubCommentActionPayload
-		if err := json.Unmarshal([]byte(tr.ActionPayload), &p); err != nil {
+		if err := json.Unmarshal([]byte(selectedAction.Payload), &p); err != nil {
 			resp.Errors = append(resp.Errors, TriggerRenderError{
 				Slot:    "action",
 				Kind:    "invalid_payload",

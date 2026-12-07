@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -45,9 +46,16 @@ func warnRemovedMode(source string) {
 // host's Runtime Broker identity, settings and Hub rows, which an agent in
 // a container must not change. cmd/platform_gate.go keeps it off Windows.
 //
-// Deliberately absent: "admin" and "admin.system-one.instance.*" (create,
-// list, delete, probe). Decision system-one-admin-cli v1 keeps Hub System One
-// provider instance and credential administration human-mode only.
+// Deliberately absent: "admin", "admin.promote", "admin.settings.reset",
+// "admin.system-one.instance.*" (create, list, delete, probe),
+// "admin.pricing.*" (export, import), and "admin.attachments.*" (backfill).
+// Hub administration (break-glass DB recovery, System One provider instances,
+// pricing configuration, attachment backfill) is human-mode only.
+//
+// Deliberately absent: "project.system-one.*" (list, add, remove, set).
+// Per-project System One instance allowlists (ptone/scion#8045 D1) control
+// external model egress and are managed by project owners/admins and Hub
+// admins only; agents must not be able to modify the allowlist.
 //
 // Deliberately absent: "exec-container" (show, set, clear). Human-mode only
 // per ptone/scion#8812 decision D4 (the Hub endpoint is session-only too);
@@ -56,21 +64,42 @@ func warnRemovedMode(source string) {
 // Deliberately absent: "inbox". Human-mode only (ptone/scion#9008, parent
 // ptone/scion#8962): GET /api/v1/users/me/inbox/summary refuses agent
 // identities, and agents already have scion decisions and scion notifications.
+//
+// Deliberately absent: "message.get". Human-mode only (ptone/scion#3672):
+// GET /api/v1/messages/{id} requires a user identity and refuses agent tokens
+// (agents read messages via scion conversation get-message).
+//
+// Deliberately absent: "login". Human-mode only (ptone/scion#9744): top-level
+// alias for 'scion hub auth login', which performs interactive user OAuth.
+//
+// Deliberately absent: "project.export" and "project.import" (ptone/scion#1174,
+// decision OQ-10). Human-mode only: export carries non-sensitive env values and
+// hook scripts; import creates projects and accepts executable content.
+//
+// Deliberately absent: "agent" and "agent.acknowledge-mounts"
+// (ptone/scion#7171). Human/admin-only: acknowledging an unverified bind-mount
+// hold must never be callable by an agent token; Hub also enforces session-only
+// admin authorization.
 var agentAllowed = map[string]bool{
 	"create":                      true,
 	"delete":                      true,
 	"expose":                      true, // acts only as the calling agent (ptone/scion#4728)
 	"keys":                        true,
+	"label":                       true, // direct children only, non-reserved keys; Hub enforces (ptone/scion#9867)
 	"list":                        true,
 	"logs":                        true,
 	"look":                        true,
 	"message":                     true,
+	"message.status":              true,
 	"reincarnate":                 true,
 	"resume":                      true,
+	"show":                        true, // read-only single-agent inspection (ptone/scion#8244)
 	"start":                       true,
 	"stop":                        true,
 	"suspend":                     true,
 	"unexpose":                    true, // acts only as the calling agent (ptone/scion#4728)
+	"usage":                       true, // own project or own agent usage; Hub enforces scope (ptone/scion#9239)
+	"usage.budgets":               true, // own project token budgets; Hub enforces scope (ptone/scion#9240); usage.budgets.override is deliberately absent (human/admin only)
 	"version":                     true,
 	"whoami":                      true,
 	"global-flags":                true,
@@ -90,6 +119,7 @@ var agentAllowed = map[string]bool{
 	"schedule.create-recurring":   true,
 	"schedule.pause":              true,
 	"schedule.resume":             true,
+	"schedule.run":                true,
 	"schedule.delete":             true,
 	"schedule.history":            true,
 	"shared-dir":                  true,
@@ -151,28 +181,64 @@ var agentAllowed = map[string]bool{
 	// (add, mint, verify, remove) and list stay out (ptone, ptone/scion#4018).
 	"project.service-accounts":      true,
 	"project.service-accounts.show": true,
-	"set-message-mode":              true,
-	"conversation":                  true,
-	"conversation.list":             true,
-	"conversation.messages":         true,
-	"conversation.get":              true,
-	"conversation.get-message":      true,
-	"conversation.create":           true,
-	"conversation.set-default":      true,
-	"conversation.participants":     true,
-	"conversation.join":             true,
-	"conversation.leave":            true,
-	"conversation.catch-up":         true,
-	"artifact":                      true,
-	"artifact.publish":              true,
-	"artifact.get":                  true,
-	"artifact.versions":             true,
-	"artifact.list":                 true,
-	"artifact.view":                 true,
-	"artifact.comments":             true,
-	// artifact share, artifact grants and artifact delete are human-only
-	// and deliberately absent (ptone/scion#4529, ptone/scion#4579): agents
-	// may not share or delete artifacts, or manage their grants.
+	// Read-only GitHub App status for the project (ptone/scion#9327, #9336).
+	// project.github.bind, unbind, permissions.set/reset, and repos.add/remove
+	// are deliberately absent: mutating GitHub integration settings is a
+	// human/admin operation.
+	"project.github":             true,
+	"project.github.status":      true,
+	"project.github.permissions": true,
+	"project.github.repos":       true,
+	"project.github.repos.list":  true,
+	// project.git-key.generate, set, remove, and pin-host are deliberately absent:
+	// project SSH key and known_hosts mutations require a human project admin
+	// (ptone/scion#1421, D8). Only read-only public metadata (show) is agent-allowed.
+	"project.git-key":      true,
+	"project.git-key.show": true,
+	// Offline, read-only local bundle structural validation (ptone/scion#1174, OQ-10):
+	// no Hub calls and no persistent state changes. project.export and project.import
+	// remain human-only.
+	"project.bundle":          true,
+	"project.bundle.validate": true,
+	// Read-only Jira Cloud status for the project (ptone/scion#10054, Q7).
+	// project.jira.bind, unbind, and verify are deliberately absent: mutating
+	// Jira bindings/verification is a human/admin session-only operation.
+	"project.jira":              true,
+	"project.jira.status":       true,
+	"set-message-mode":          true,
+	"conversation":              true,
+	"conversation.list":         true,
+	"conversation.messages":     true,
+	"conversation.get":          true,
+	"conversation.get-message":  true,
+	"conversation.link":         true,
+	"conversation.create":       true,
+	"conversation.set-default":  true,
+	"conversation.participants": true,
+	"conversation.join":         true,
+	"conversation.leave":        true,
+	"conversation.catch-up":     true,
+	"conversation.react":        true,
+	"conversation.reactions":    true,
+	"artifact":                  true,
+	"artifact.publish":          true,
+	"artifact.get":              true,
+	"artifact.versions":         true,
+	"artifact.list":             true,
+	"artifact.view":             true,
+	"artifact.comments":         true,
+	"artifact.request-review":   true,
+	"artifact.review-requests":  true,
+	"artifact.drafts":           true,
+	"artifact.drafts.list":      true,
+	"artifact.drafts.pull":      true,
+	"artifact.drafts.rm":        true,
+	// artifact share, artifact grants, artifact transfer and artifact delete
+	// are human-only and deliberately absent (ptone/scion#4529, ptone/scion#4579,
+	// ptone/scion#9337): agents may not share, transfer or delete artifacts, or
+	// manage their grants.
+	// artifact dismiss-review is human-only: agents are never requested reviewers
+	// (ptone/scion#9296).
 	// Target-hub profiles and test identities (ptone/scion#4240).
 	// These run in agent mode only against a target-hub profile whose
 	// endpoint is not the agent's own hub; the run-time refusal is in
@@ -213,16 +279,24 @@ var agentAllowed = map[string]bool{
 	"conversation.group.add":    true,
 	"conversation.group.remove": true,
 
-	// Project-scoped secret reads and agent self-service secret requests as
-	// the calling agent (ptone/scion#5013, ptone/scion#8747). secret.set stays
-	// out: agents write secrets with sciontool secret set. Hub routes enforce
-	// AgentIdentity and hub.agent_secrets on secret.request.*.
+	// Secret reads, writes, and agent self-service secret requests as the
+	// calling agent (ptone/scion#5013, ptone/scion#8747, ptone/scion#9297).
+	// Hub routes enforce AgentIdentity and hub.agent_secrets on --scope agent
+	// and secret.request.*.
 	"secret":                  true,
 	"secret.get":              true,
 	"secret.list":             true,
+	"secret.set":              true,
 	"secret.request":          true,
 	"secret.request.list":     true,
 	"secret.request.withdraw": true,
+
+	// Command-request self-service list for agents (ptone/scion#9278 §4.5).
+	// command.request.approve and command.request.dismiss are human-only and intentionally omitted.
+	"command":                  true,
+	"command.request":          true,
+	"command.request.list":     true,
+	"command.request.withdraw": true,
 
 	// Decision self-service as the calling agent (ptone/scion#7797,
 	// decision Q1; withdraw ptone/scion#8190). Hub routes enforce
@@ -235,32 +309,45 @@ var agentAllowed = map[string]bool{
 
 	// Event triggers and webhook endpoints (ptone/scion#8028, Stage 1 §12):
 	// Hub routes enforce hub.triggers and caller-scoped ownership for agents.
-	"trigger":         true,
-	"trigger.create":  true,
-	"trigger.get":     true,
-	"trigger.list":    true,
-	"trigger.delete":  true,
-	"trigger.pause":   true,
-	"trigger.resume":  true,
-	"trigger.render":  true,
-	"trigger.history": true,
+	"trigger":          true,
+	"trigger.create":   true,
+	"trigger.get":      true,
+	"trigger.list":     true,
+	"trigger.delete":   true,
+	"trigger.pause":    true,
+	"trigger.resume":   true,
+	"trigger.render":   true,
+	"trigger.simulate": true,
+	"trigger.history":  true,
 	// trigger.update is deliberately absent: agent callers cannot PATCH
 	// trigger definitions (agentTriggerEditAllowed = false).
-	"trigger.event":          true,
-	"trigger.event.list":     true,
-	"trigger.event.get":      true,
-	"trigger.webhook":        true,
-	"trigger.webhook.create": true,
-	"trigger.webhook.get":    true,
-	"trigger.webhook.list":   true,
-	"trigger.webhook.delete": true,
-	"trigger.preset":         true,
-	"trigger.preset.list":    true,
-	"trigger.preset.show":    true,
-	"trigger.preset.apply":   true,
+	"trigger.event":                 true,
+	"trigger.event.list":            true,
+	"trigger.event.get":             true,
+	"trigger.webhook":               true,
+	"trigger.webhook.create":        true,
+	"trigger.webhook.get":           true,
+	"trigger.webhook.list":          true,
+	"trigger.webhook.update":        true,
+	"trigger.webhook.disable":       true,
+	"trigger.webhook.enable":        true,
+	"trigger.webhook.rotate-secret": true,
+	"trigger.webhook.delete":        true,
+	"trigger.preset":                true,
+	"trigger.preset.list":           true,
+	"trigger.preset.show":           true,
+	"trigger.preset.apply":          true,
+	// R4-1 chat trigger bindings (ptone/scion#10048, decision card r4_1_cli_modes):
+	// trigger.chat and trigger.chat.bindings are agent-allowed (read-only);
+	// trigger.chat.bind and trigger.chat.unbind are human-only (API refuses agents 403).
+	"trigger.chat":          true,
+	"trigger.chat.bindings": true,
 	// trigger.github (status, settings, primary.*) are deliberately absent
 	// (ptone/scion#8092, Stage 3 rev 1.11 §9.5): human-mode only, as the
 	// project GitHub trigger settings route denies agent identities.
+	// trigger.jira (status, settings) are deliberately absent (ptone/scion#10055,
+	// Jira architecture §3.8): human-mode only, matching trigger.github, as the
+	// project Jira trigger settings route denies agent identities.
 
 	// Project message policy read-only inspection (ptone/scion#8047,
 	// maintainer decision m1-agent-cli v1): agents may inspect active project
@@ -270,6 +357,23 @@ var agentAllowed = map[string]bool{
 	"message-policy":      true,
 	"message-policy.list": true,
 	"message-policy.get":  true,
+
+	// Standalone System One evaluation (ptone/scion#10138, ptone/scion#10139, D7(a)):
+	// Hub enforces hub.system_one_evaluate, project opt-in, and project isolation.
+	"system-one":           true,
+	"system-one.evaluate":  true,
+	"system-one.instances": true,
+
+	// Rule authoring proposals (ptone/scion#10467; agent/Windows availability
+	// confirmed by ptone, decision rule_proposals_cli_modes):
+	// Agents may list, show, and withdraw their own proposals (Hub enforces
+	// hub.rule_proposals and caller-scoped ownership). rule.proposals.approve
+	// and rule.proposals.reject are human-only and deliberately absent.
+	"rule":                    true,
+	"rule.proposals":          true,
+	"rule.proposals.list":     true,
+	"rule.proposals.show":     true,
+	"rule.proposals.withdraw": true,
 }
 
 // resolveMode determines the active CLI mode from environment and settings.
@@ -367,7 +471,7 @@ func hideOtherModeFlags(root *cobra.Command, mode CLIMode) {
 func checkFlagsForMode(cmd *cobra.Command, mode CLIMode) error {
 	var err error
 	cmd.Flags().Visit(func(f *pflag.Flag) {
-		if err != nil {
+		if err != nil || !f.Changed {
 			return
 		}
 		if m := flagModeOf(f); m != "" && m != mode {
@@ -377,22 +481,148 @@ func checkFlagsForMode(cmd *cobra.Command, mode CLIMode) error {
 	return err
 }
 
+// agentRemovedSubcommandsAnnotation stores the direct subcommands removed from
+// a command in agent mode as newline-separated "name=canonical" entries (so
+// aliases map back to their canonical command name).
+const agentRemovedSubcommandsAnnotation = "scion_agent_removed_subcommands"
+
+type agentModeUnavailableError struct {
+	command string // full command path, e.g. "scion server"
+}
+
+func (e *agentModeUnavailableError) Error() string {
+	return fmt.Sprintf("command %q is not available in agent mode", e.command)
+}
+
+func isAgentModeUnavailableError(err error) bool {
+	var e *agentModeUnavailableError
+	return errors.As(err, &e)
+}
+
+func setRemovedSubcommands(cmd *cobra.Command, removed map[string]string) {
+	if len(removed) == 0 {
+		return
+	}
+	if cmd.Annotations == nil {
+		cmd.Annotations = map[string]string{}
+	}
+	parts := make([]string, 0, len(removed))
+	for k, v := range removed {
+		parts = append(parts, k+"="+v)
+	}
+	cmd.Annotations[agentRemovedSubcommandsAnnotation] = strings.Join(parts, "\n")
+}
+
+func lookupRemovedSubcommand(cmd *cobra.Command, name string) (string, bool) {
+	raw := cmd.Annotations[agentRemovedSubcommandsAnnotation]
+	if raw == "" {
+		return "", false
+	}
+	prefix := name + "="
+	for _, entry := range strings.Split(raw, "\n") {
+		if canonical, ok := strings.CutPrefix(entry, prefix); ok {
+			return canonical, true
+		}
+	}
+	return "", false
+}
+
+// agentModeGatedInvocationError checks whether args invoke a top-level command
+// that applyAgentMode removed from root. Keeping root non-Runnable preserves
+// Cobra's root usage block (no "scion [flags]") and "Unknown help topic"
+// behavior; Execute calls this check before ExecuteC so gated top-level
+// commands (and their --help forms) still report "not available in agent mode".
+func agentModeGatedInvocationError(root *cobra.Command, args []string) error {
+	positional := positionalArgs(root, args)
+	if len(positional) == 0 {
+		return nil
+	}
+	if canonical, ok := lookupRemovedSubcommand(root, positional[0]); ok {
+		return &agentModeUnavailableError{command: root.CommandPath() + " " + canonical}
+	}
+	return nil
+}
+
+// agentModeRemovedCommand walks command path tokens from root and returns an
+// agentModeUnavailableError if any segment names a command removed in agent
+// mode (including aliases). Used by the wrapped "help" command.
+func agentModeRemovedCommand(root *cobra.Command, args []string) error {
+	cur := root
+	for _, arg := range args {
+		if canonical, ok := lookupRemovedSubcommand(cur, arg); ok {
+			return &agentModeUnavailableError{command: cur.CommandPath() + " " + canonical}
+		}
+		var next *cobra.Command
+		for _, child := range cur.Commands() {
+			if child.Name() == arg || child.HasAlias(arg) {
+				next = child
+				break
+			}
+		}
+		if next == nil {
+			return nil
+		}
+		cur = next
+	}
+	return nil
+}
+
 func applyAgentMode(root *cobra.Command) {
 	// Prevent Cobra's ExecuteC from lazily re-adding the built-in "completion"
 	// command after removeCommands strips it in agent mode.
 	root.CompletionOptions.DisableDefaultCmd = true
-	removeCommands(root, "", func(path string) bool {
+	removed := removeCommands(root, "", func(path string) bool {
 		return !agentAllowed[path]
 	})
+	// Record Cobra's built-in "completion" command even when it has not been
+	// lazily added to root yet, so "scion completion" and "scion help completion"
+	// report unavailable rather than unknown.
+	if removed == nil {
+		removed = map[string]string{}
+	}
+	removed["completion"] = "completion"
+	setRemovedSubcommands(root, removed)
+	wrapHelpCommandForAgentMode(root)
+}
+
+// wrapHelpCommandForAgentMode wraps root's "help" subcommand (when present) so
+// "scion help <gated>" reports agentModeUnavailableError while "scion help
+// <allowed>" and "scion help <unknown>" keep Cobra's standard help behavior.
+func wrapHelpCommandForAgentMode(root *cobra.Command) {
+	var helpCmd *cobra.Command
+	for _, c := range root.Commands() {
+		if c.Name() == "help" {
+			helpCmd = c
+			break
+		}
+	}
+	if helpCmd == nil {
+		return
+	}
+	origRun := helpCmd.Run
+	origRunE := helpCmd.RunE
+	helpCmd.Run = nil
+	helpCmd.RunE = func(c *cobra.Command, args []string) error {
+		if err := agentModeRemovedCommand(c.Root(), args); err != nil {
+			return err
+		}
+		if origRunE != nil {
+			return origRunE(c, args)
+		}
+		if origRun != nil {
+			origRun(c, args)
+		}
+		return nil
+	}
 }
 
 // removeCommands walks the command tree and removes commands where shouldRemove
-// returns true. It processes children recursively before deciding whether to
-// remove a parent. Surviving non-Runnable command groups get
-// rejectUnknownSubcommands so that invoking a removed or unknown subcommand
-// fails with an unknown-command error instead of printing parent help and
-// exiting 0.
-func removeCommands(parent *cobra.Command, prefix string, shouldRemove func(string) bool) {
+// returns true, returning a map from each removed direct child's name (and
+// aliases) to its canonical name. It is currently called only by applyAgentMode,
+// so removed children are recorded as unavailable in agent mode on their
+// surviving parent.
+func removeCommands(parent *cobra.Command, prefix string, shouldRemove func(string) bool) map[string]string {
+	var removed map[string]string
 	for _, child := range parent.Commands() {
 		name := child.Name()
 		path := name
@@ -405,33 +635,75 @@ func removeCommands(parent *cobra.Command, prefix string, shouldRemove func(stri
 		}
 
 		hadSubcommands := child.HasSubCommands()
+		var childRemoved map[string]string
 		if hadSubcommands {
-			removeCommands(child, path, shouldRemove)
+			childRemoved = removeCommands(child, path, shouldRemove)
 		}
 
 		if shouldRemove(path) {
+			if removed == nil {
+				removed = map[string]string{}
+			}
+			removed[name] = name
+			for _, alias := range child.Aliases {
+				removed[alias] = name
+			}
 			parent.RemoveCommand(child)
 			parent.Long = dropCommandLines(parent.Long, parent.CommandPath()+" "+name)
-		} else if hadSubcommands && !child.Runnable() {
-			rejectUnknownSubcommands(child)
+		} else if hadSubcommands {
+			setRemovedSubcommands(child, childRemoved)
+			if !child.Runnable() {
+				rejectUnknownSubcommandsWithRemoved(child, childRemoved)
+			} else if len(childRemoved) > 0 {
+				wrapArgsWithRemoved(child, childRemoved)
+			}
 		}
 	}
+	return removed
 }
 
 // rejectUnknownSubcommands makes a non-Runnable command group Runnable with an
 // Args validator (matching hubCmd, configCmd, artifactCmd, and messagePolicyCmd)
-// so Cobra rejects removed or unknown subcommands with "unknown command" and a
-// non-zero exit instead of falling through to parent help with exit 0. Bare
-// "<group>" and "<group> help ..." still print help via pflag.ErrHelp before
+// so Cobra rejects unknown subcommands with "unknown command" and a non-zero
+// exit instead of falling through to parent help with exit 0. Bare "<group>"
+// and "<group> help ..." still print help via pflag.ErrHelp before
 // PersistentPreRunE runs.
 func rejectUnknownSubcommands(cmd *cobra.Command) {
+	rejectUnknownSubcommandsWithRemoved(cmd, nil)
+}
+
+func rejectUnknownSubcommandsWithRemoved(cmd *cobra.Command, removed map[string]string) {
 	cmd.Args = func(c *cobra.Command, args []string) error {
 		if len(args) == 0 || args[0] == "help" {
 			return pflag.ErrHelp
 		}
+		if canonical, ok := removed[args[0]]; ok {
+			return &agentModeUnavailableError{command: c.CommandPath() + " " + canonical}
+		}
 		return cobra.NoArgs(c, args)
 	}
 	cmd.Run = func(*cobra.Command, []string) {}
+}
+
+// wrapArgsWithRemoved wraps an already-Runnable command's Args validator so
+// that when the original validator rejects positional arguments (i.e. the
+// command does not accept positional args of its own) and args[0] names a
+// subcommand removed in agent mode, it reports errNotAvailableInAgentMode
+// instead of "unknown command".
+func wrapArgsWithRemoved(cmd *cobra.Command, removed map[string]string) {
+	origArgs := cmd.Args
+	cmd.Args = func(c *cobra.Command, args []string) error {
+		var origErr error
+		if origArgs != nil {
+			origErr = origArgs(c, args)
+		}
+		if origErr != nil && !errors.Is(origErr, pflag.ErrHelp) && len(args) > 0 {
+			if canonical, ok := removed[args[0]]; ok {
+				return &agentModeUnavailableError{command: c.CommandPath() + " " + canonical}
+			}
+		}
+		return origErr
+	}
 }
 
 // dropCommandLines removes the lines of a command's long help that show

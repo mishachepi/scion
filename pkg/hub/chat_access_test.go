@@ -61,7 +61,11 @@ func decodeChatCaps(t *testing.T, body []byte) chatCapsBody {
 // topicMessageCount counts the stored messages of a chat thread.
 func (f *chatFixture) topicMessageCount(t *testing.T, key string) int {
 	t.Helper()
-	rows, err := f.s.ListMessages(context.Background(), store.MessageFilter{ThreadID: key}, store.ListOptions{Limit: 200})
+	projID := f.projA
+	if key == f.topicB {
+		projID = f.projB
+	}
+	rows, err := f.s.ListMessages(context.Background(), store.MessageFilter{ConversationID: testConvIDForKey(t, f.s, projID, key)}, store.ListOptions{Limit: 200})
 	require.NoError(t, err)
 	return len(rows.Items)
 }
@@ -297,7 +301,7 @@ func TestChatThreadAccess_AgentBranchUsesMessageMode(t *testing.T) {
 		return a
 	}
 	conv := f.group(t, f.projA)
-	lineageIn := agent(store.MessageModeLineage, f.projA)
+	lineageIn := agent(store.MessageModeOwner, f.projA)
 	addConvParticipant(t, f.s, conv.ID, "agent", lineageIn.ID)
 	cases := []struct {
 		name     string
@@ -308,7 +312,7 @@ func TestChatThreadAccess_AgentBranchUsesMessageMode(t *testing.T) {
 		{"hub mode, other project", agent(store.MessageModeHub, f.projB), true},
 		{"none mode", agent(store.MessageModeNone, f.projA), false},
 		{"lineage mode, participant", lineageIn, true},
-		{"lineage mode, not a participant", agent(store.MessageModeLineage, f.projA), false},
+		{"lineage mode, not a participant", agent(store.MessageModeOwner, f.projA), false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -816,7 +820,7 @@ func TestProjectViewer_OwnAgentGrantsKept(t *testing.T) {
 	})
 	t.Run("messaging ancestry: project access admitted", func(t *testing.T) {
 		sender := NewAuthenticatedUser(user.ID, user.Email, user.DisplayName, user.Role, "web")
-		admitted, fault := f.a.messageAncestorProjectAccess(ctx, sender, f.projectID, agentResource(ag))
+		admitted, fault := f.a.MessageAncestorProjectAccess(ctx, sender, f.projectID, agentResource(ag))
 		assert.False(t, fault)
 		assert.True(t, admitted)
 	})

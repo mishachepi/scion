@@ -16,16 +16,13 @@ package agent
 
 import (
 	"fmt"
-	"regexp"
 	"strings"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/githubfetch"
+	"github.com/GoogleCloudPlatform/scion/pkg/scm"
+	"github.com/GoogleCloudPlatform/scion/pkg/scmauth"
 )
-
-var validGitHubComponent = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
-
-// validTokenSecretName matches uppercase env-var style names: [A-Z][A-Z0-9_]*
-var validTokenSecretName = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
 
 // GitHubSkillRef is the parsed representation of a GitHub skill URI.
 type GitHubSkillRef struct {
@@ -36,6 +33,16 @@ type GitHubSkillRef struct {
 	SkillPath       string // Full path within repo (default: "skills/{SkillName}")
 	Raw             string // Original URI for error messages
 	TokenSecretName string // Secret name from ?token= param; empty = use default credential
+}
+
+// Source converts r into a githubfetch.Source.
+func (r *GitHubSkillRef) Source() githubfetch.Source {
+	return githubfetch.Source{
+		Owner: r.Owner,
+		Repo:  r.Repo,
+		Ref:   r.Ref,
+		Path:  r.SkillPath,
+	}
 }
 
 // ParseGitHubSkillURI parses a gh:// shorthand or full GitHub URL
@@ -89,7 +96,7 @@ func parseGHShorthand(uri string) (*GitHubSkillRef, error) {
 		if tokenSecretName == "" {
 			return nil, fmt.Errorf("invalid gh:// URI %q: empty ?token= value", shown)
 		}
-		if !validTokenSecretName.MatchString(tokenSecretName) {
+		if !scmauth.ValidSecretName(tokenSecretName) {
 			return nil, fmt.Errorf("invalid gh:// URI %q: the token secret name must match [A-Z][A-Z0-9_]* (uppercase env-var style)", shown)
 		}
 	}
@@ -99,7 +106,7 @@ func parseGHShorthand(uri string) (*GitHubSkillRef, error) {
 	if idx := strings.LastIndex(rest, "@"); idx >= 0 {
 		ref = rest[idx+1:]
 		rest = rest[:idx]
-		if ref == "" || ref == "." || ref == ".." {
+		if ref == "" || ref == "." || ref == ".." || strings.Contains(ref, ":") {
 			return nil, fmt.Errorf("invalid gh:// URI %q: invalid ref %q", shown, ref)
 		}
 	}
@@ -113,10 +120,10 @@ func parseGHShorthand(uri string) (*GitHubSkillRef, error) {
 			return nil, fmt.Errorf("invalid gh:// URI %q: empty path component", shown)
 		}
 	}
-	if !validGitHubComponent.MatchString(parts[0]) || parts[0] == "." || parts[0] == ".." {
+	if !scm.ValidSegment(parts[0]) {
 		return nil, fmt.Errorf("invalid gh:// URI %q: invalid owner %q", shown, parts[0])
 	}
-	if !validGitHubComponent.MatchString(parts[1]) || parts[1] == "." || parts[1] == ".." {
+	if !scm.ValidSegment(parts[1]) {
 		return nil, fmt.Errorf("invalid gh:// URI %q: invalid repo %q", shown, parts[1])
 	}
 	if parts[2] == "." || strings.Contains(parts[2], "..") {
@@ -168,7 +175,7 @@ func parseGitHubFullURL(uri string) (*GitHubSkillRef, error) {
 		if tokenSecretName == "" {
 			return nil, fmt.Errorf("invalid GitHub URL %q: empty ?token= value", shown)
 		}
-		if !validTokenSecretName.MatchString(tokenSecretName) {
+		if !scmauth.ValidSecretName(tokenSecretName) {
 			return nil, fmt.Errorf("invalid GitHub URL %q: the token secret name must match [A-Z][A-Z0-9_]* (uppercase env-var style)", shown)
 		}
 	}
@@ -181,10 +188,10 @@ func parseGitHubFullURL(uri string) (*GitHubSkillRef, error) {
 
 	owner := parts[0]
 	repo := parts[1]
-	if !validGitHubComponent.MatchString(owner) || owner == "." || owner == ".." {
+	if !scm.ValidSegment(owner) {
 		return nil, fmt.Errorf("invalid GitHub URL %q: invalid owner %q", shown, owner)
 	}
-	if !validGitHubComponent.MatchString(repo) || repo == "." || repo == ".." {
+	if !scm.ValidSegment(repo) {
 		return nil, fmt.Errorf("invalid GitHub URL %q: invalid repo %q", shown, repo)
 	}
 	refAndPath := parts[3] + "/" + parts[4]
@@ -196,7 +203,7 @@ func parseGitHubFullURL(uri string) (*GitHubSkillRef, error) {
 		return nil, fmt.Errorf("invalid GitHub URL %q: missing skill path after ref", shown)
 	}
 	ref := refParts[0]
-	if ref == "." || ref == ".." {
+	if ref == "." || ref == ".." || strings.Contains(ref, ":") {
 		return nil, fmt.Errorf("invalid GitHub URL %q: invalid ref %q", shown, ref)
 	}
 	skillFullPath := refParts[1]

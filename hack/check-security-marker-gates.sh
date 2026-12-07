@@ -34,30 +34,19 @@
 #
 #   authenticatedSender in handlers_agent_messaging.go:
 #     REQUIRED: handleAgentMessage x1, handleGroupMessage x2,
-#               handleProjectBroadcast x1, func definition x1
+#               func definition x1
 #     INFORMATIONAL: doc comment x1
 #
 #   validateDefaultAgent in handlers_chat_v2.go:
 #     REQUIRED: handleCreateThread x1, handleTopicPatch x1, func definition x1
 #     INFORMATIONAL: doc comments x3
 #
-#   authorizeAgentMessage in handlers_agent_messaging.go:
-#     REQUIRED: handleProjectBroadcast x1 (per-recipient pre-filter)
-#
 #   authorizeAgentMessage in handlers_chat_v2.go:
 #     REQUIRED: sendAgentRouted x2 (primary path + mention fan-out)
 #
-#   SenderID in messagebroker.go:
-#     REQUIRED: fanOutToProject x3 (B5/R1 — broadcast self-skip by canonical ID)
-#     REQUIRED: fanOutGlobal x3 (B5/R1 — global broadcast self-skip by canonical ID)
-#
-#   Broadcasted in handlers_agent_messaging.go:
-#     REQUIRED: handleProjectBroadcast x1 (B5 — server-side broadcast forcing)
-#
-#   parseDMKeyIDs in handlers_agent_messaging.go:
-#     REQUIRED: resolveOutboundRouting x1 (#1322 — DM key ownership; conditional
-#               on DM-keyed thread_id with resolved recipientID)
-#     REQUIRED: handleAgentMessage x1 (#1322 — DM key ownership)
+#   CheckDMParticipantKey in handlers_agent_messaging.go:
+#     REQUIRED: resolveOutboundRouting x1 (DEF-49/P5e — direct conversation ownership)
+#     REQUIRED: handleAgentMessage x1 (DEF-49/P5d — direct conversation ownership)
 #
 #   parseDMKeyIDs in handlers_chat_v2.go:
 #     REQUIRED: func definition x1 (#1322 — must exist)
@@ -87,17 +76,14 @@
 #   resolveOutboundRouting delegation in handlers_agent_messaging.go:
 #     REQUIRED: handleAgentOutboundMessage must call resolveOutboundRouting x1
 #               (#1497 — routing delegation; guards parseDMKeyIDs,
-#               ValidateLegacyMessage, and ValidateAttributed which now live
+#               ValidateStructured, and ValidateAttributed which now live
 #               in the helper)
 #
 #   DEF-50 validation choke-points (relocated to resolveOutboundRouting):
-#     REQUIRED: ValidateLegacyMessage x1 in resolveOutboundRouting
+#     REQUIRED: ValidateStructured x1 in resolveOutboundRouting
 #               (unconditional within the helper, after S1-S2 resolution)
 #     REQUIRED: ValidateAttributed x1 in resolveOutboundRouting
 #               (conditional: derive-conversation path only)
-#
-#   COMPOSITE: handleProjectBroadcast in handlers_agent_messaging.go must
-#   contain BOTH authenticatedSender AND authorizeAgentMessage.
 #
 # EXIT CODES
 #   0  all gates pass
@@ -113,7 +99,7 @@
 #
 # The actual checking is done by a Go program (hack/checksecuritymarkergates)
 # that uses go/ast for exact identifier matching and function scoping. This
-# shell script compiles that program into a temp binary and exec's it.
+# shell script compiles that program into a temp binary and runs it.
 #
 # Why not `go run`? Because `go run` collapses all non-zero exit codes into 1,
 # destroying the exit-1/exit-2 distinction that the CI step depends on.
@@ -131,4 +117,4 @@ if ! go build -o "$tmpbin" ./hack/checksecuritymarkergates 2>&1; then
   exit 2
 fi
 
-exec "$tmpbin"
+"$tmpbin"

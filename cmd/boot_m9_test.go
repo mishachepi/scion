@@ -541,33 +541,27 @@ func TestM9_Gate4_PerCauseCoverage(t *testing.T) {
 	// The brief says "all four derive causes land in the permanent bucket"
 	// — let's verify the ones that can be triggered through the backfill.
 
-	// Cause 3: dm_key_parse — ThreadID starts with "dm:" but cannot be parsed.
+	// Cause 3: unknown principal kind — principal_pair failure.
+	legacyMsgID_550 := uuid.NewString()
 	err = s.CreateMessage(ctx, &store.Message{
-		ID:        uuid.NewString(),
-		ProjectID: projectID,
-		Msg:       "dm_key_parse cause",
-		Sender:    "user:alice@example.com",
-		Recipient: "agent:some-bot",
-		ThreadID:  "dm:invalid:key:format:too:many:parts",
+		ID:          legacyMsgID_550,
+		ProjectID:   projectID,
+		Msg:         "unknown principal kind cause",
+		Sender:      "robot:helper",
+		SenderID:    uuid.NewString(),
+		Recipient:   "agent:some-bot",
+		RecipientID: uuid.NewString(),
 	})
 	require.NoError(t, err)
 
-	// Cause 4: dm_key_not_canonical — ThreadID is dm: with valid parts but
-	// the IDs are in wrong order (not canonical).
-	id1 := uuid.NewString()
-	id2 := uuid.NewString()
-	// Ensure id1 > id2 so the key is not canonical (canonical requires id1 < id2).
-	if id1 < id2 {
-		id1, id2 = id2, id1
-	}
-	nonCanonicalKey := "dm:" + id1 + ":" + id2
+	// Cause 4: non-UUID principal — principal_pair failure.
+	legacyMsgID_569 := uuid.NewString()
 	err = s.CreateMessage(ctx, &store.Message{
-		ID:        uuid.NewString(),
+		ID:        legacyMsgID_569,
 		ProjectID: projectID,
-		Msg:       "dm_key_not_canonical cause",
+		Msg:       "non-uuid principal cause",
 		Sender:    "user:alice@example.com",
 		Recipient: "agent:some-bot",
-		ThreadID:  nonCanonicalKey,
 	})
 	require.NoError(t, err)
 
@@ -886,13 +880,13 @@ func TestM9_GateC_PerProjectIdentityFromLog(t *testing.T) {
 	// AddParticipant succeeds for non-UUID principals. This avoids the
 	// write failures that would prevent project completion (#1491) while
 	// still triggering hazardA (non-UUID principals detected by isValidUUID).
+	legacyMsgID_894 := uuid.NewString()
 	err = s.CreateMessage(ctx, &store.Message{
-		ID:        uuid.NewString(),
+		ID:        legacyMsgID_894,
 		ProjectID: pidA,
-		Msg:       "hazardA-inferred",
+		Msg:       "hazardA-unattributed",
 		Sender:    "user:alice@example.com",
 		Recipient: "agent:some-bot",
-		ThreadID:  "thread-gateC-hazardA",
 	})
 	require.NoError(t, err)
 
@@ -1011,18 +1005,16 @@ func TestM9_GateC_PerProjectIdentityFromLog(t *testing.T) {
 		"fixture: Project A must produce a 'project completed' log line "+
 			"(no write failures that would prevent completion under #1491)")
 
-	// Project A must have derive_failures > 0 (from the derive-refused message).
+	// Project A must have derive_failures > 0 (from the derive-refused messages).
 	df, _ := extractLoggedInt(lineA, "derive_failures")
 	require.Greater(t, df, 0,
 		"fixture: Project A must have derive_failures > 0")
 
-	// Project A must have inferred > 0 (gteam's hazardA population).
-	// The thread-keyed message with non-UUID principals triggers hazardA,
-	// which produces an Inferred count without AddParticipant write failures
-	// (group conversations don't enforce the DM participant-key check).
-	inf, _ := extractLoggedInt(lineA, "inferred")
-	require.Greater(t, inf, 0,
-		"fixture: Project A must have inferred > 0 to represent gteam's hazardA population")
+	// With messages.thread_id dropped in P6, non-UUID principals cannot be
+	// inferred via a legacy thread key and instead land in derive_failures.
+	inf, ok := extractLoggedInt(lineA, "inferred")
+	require.True(t, ok, "boot log must still record inferred field")
+	require.Equal(t, 0, inf)
 }
 
 // ---------------------------------------------------------------------------
@@ -1162,14 +1154,13 @@ func TestM9_BootLogPerCause(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// dm_key_parse: dm: prefix with invalid format.
+	legacyMsgID_1171 := uuid.NewString()
 	err = s.CreateMessage(ctx, &store.Message{
-		ID:        uuid.NewString(),
+		ID:        legacyMsgID_1171,
 		ProjectID: projectID,
-		Msg:       "dm_key_parse",
+		Msg:       "principal_pair_failure",
 		Sender:    "user:alice@example.com",
 		Recipient: "agent:some-bot",
-		ThreadID:  "dm:invalid:key:format:too:many:parts",
 	})
 	require.NoError(t, err)
 

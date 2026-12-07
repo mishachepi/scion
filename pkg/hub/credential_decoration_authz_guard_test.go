@@ -35,7 +35,7 @@ import (
 // scanned files named authz*.go/authorize*.go, and only matched the exact
 // identifier "CredentialDecoration" — so a reference through the
 // CredentialDecorationFromContext accessor, or a reference in any other file
-// (capabilities.go, authorized_list.go, audit_authz.go, auth.go, ...), passed
+// (authz_capabilities.go, authorized_list.go, authz_decision_audit.go, auth.go, ...), passed
 // silently. That version was fixed to scan every non-test production file in
 // pkg/hub.
 //
@@ -82,24 +82,25 @@ var decorationGuardAllowed = map[string]bool{
 	"internal/principal/identity.go:newScopedUserIdentity":                          true,
 	"internal/principal/identity.go:(*ScopedUserIdentity).Decoration":               true,
 	"useraccesstoken.go:(*UserAccessTokenService).ValidateToken":                    true,
-	"authz.go:credentialContextForIdentity":                                         true,
+	"internal/authz/authz.go:ClassifyCredential":                                    true,
 	"internal/principal/identity_credential.go:(CredentialDecoration).IsZero":       true,
 	"internal/principal/identity_credential.go:(CredentialDecoration).LogValue":     true,
 	"internal/principal/identity_credential.go:(CredentialDecoration).Clone":        true,
-	"credential_decoration.go:CredentialDecorationFromContext":                      true,
+	"internal/authz/authz_decision_audit.go:CredentialDecorationFromContext":        true,
+	"zz_alias_authz.go:var CredentialDecorationFromContext":                         true,
 
 	// E.2a (ptone/scion#2127, plan §3.1-§3.3): these are rendering/audit
 	// builders, not authorization decisions — they read decoration to log or
 	// snapshot it, never to decide anything. See plan §2.1's rule: decoration
 	// carriage/rendering is allowed; branching on it in authorization code is
 	// not. None of these are methods, so they need no receiver qualification.
-	"auth_identity_context.go:requestAuthAttrs": true,
-	"audit_actor.go:auditActorFromContext":      true,
-	"audit_authz.go:BuildDecisionAuditRecord":   true,
-	"audit.go:credentialLogAttr":                true,
+	"auth_identity_context.go:requestAuthAttrs":                           true,
+	"audit_actor.go:auditActorFromContext":                                true,
+	"internal/authz/authz_decision_audit.go:BuildDecisionAuditRecordWith": true,
+	"audit.go:credentialLogAttr":                                          true,
 	// Builds validated descriptive metadata for the typed audit envelope only;
 	// it neither receives nor returns an authorization decision.
-	"access_constraint_governance_auditevent.go:accessConstraintAuditCredential": true,
+	"deps_accessconstraint.go:accessConstraintAuditCredential": true,
 
 	// E.2b (ptone/scion#2127, plan §3.5): same rule as the E.2a group above —
 	// this renders a bounded, sanitized snapshot of decoration for the

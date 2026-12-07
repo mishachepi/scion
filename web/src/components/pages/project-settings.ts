@@ -20,18 +20,19 @@
  * Displays project-scoped templates, environment variables, secrets, and danger-zone actions (delete).
  */
 
-import { LitElement, html, css, nothing, type TemplateResult } from 'lit';
+import { LitElement, html, css, nothing, type PropertyValues, type TemplateResult } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 
 import type {
   PageData,
   Project,
+  ProjectGitHubInfo,
   Template,
-  GitHubAppProjectStatus,
-  GitHubTokenPermissions,
   RuntimeBroker,
   BrokerProfile,
   GCPServiceAccount,
+  GCPServiceAccountProfileMapping,
+  GCPServiceAccountStatus,
   PreStartHook,
   PreStartHookSummary,
   CrossProjectInboundPolicy,
@@ -42,10 +43,12 @@ import { current, projectTrail, projectsRoot, type Named } from '../../client/cr
 import { brokerPolicyStyles, renderPolicyBlockedTag } from '../shared/broker-policy-badges.js';
 import { projectDisplayName, projectLabelNow } from '../../client/project-label.js';
 import '../shared/breadcrumb.js';
+import { readSettingsSaveError, type SettingsConflict } from '../../shared/settings-save-errors.js';
 import { projectVisitorsVisible } from '../../shared/project-visitors.js';
 import { isBrokerKubernetesOnly } from '../../shared/runtime-kind.js';
 import { KUBERNETES_BLOCK_HINT } from '../../shared/gcp-identity-state.js';
 import { projectServiceAccountListUrl } from '../../shared/gcp-sa-assign-status.js';
+import { saDetailPath, saStatusUrl } from '../../shared/gcp-service-account-urls.js';
 import {
   BROKER_DEFAULTS_FIELD,
   brokerCollectionProblem,
@@ -85,10 +88,18 @@ import {
   type ProfileMessages,
 } from '../../shared/gcp-profile-defaults.js';
 import {
+  accessConstraintsEnabled,
   FEATURE_FLAGS_CHANGED_EVENT,
   FLAT_BROKERS_FLAG,
   isFeatureEnabled,
+  jiraIntegrationEnabled,
+  projectSshKeyEnabled,
+  scmMultiProviderEnabled,
+  systemOneEnabled,
+  tokenBudgetsEnabled,
+  trajectoryCaptureEnabled,
 } from '../../utils/feature-flags.js';
+import type { UsageBudgetEntry, UsageBudgetsResponse } from '../../shared/usage-budgets.js';
 import { normalizeModelAlias } from '../../shared/model-utils.js';
 import { KNOWN_HARNESS_NAMES, harnessDisplayName } from '../../shared/harness-utils.js';
 import type { AccessBoundarySummary } from '../../shared/access-boundaries.js';
@@ -111,10 +122,19 @@ import '../shared/resource-list.js';
 import '../shared/resource-import.js';
 import '../shared/injected-skills-panel.js';
 import '../shared/pre-start-hook-list.js';
+import '../shared/token-budgets-panel.js';
+import '../shared/project-system-one-instances-panel.js';
+import '../shared/project-git-access-card.js';
+import {
+  fetchProjectGitHub,
+  isProjectGitHubConnected,
+  isProjectGitHubVisible,
+  setProjectGitHubVisibility,
+} from '../../client/project-github.js';
 import { showToast } from '../../utils/toast.js';
 import { copyToClipboard, showCopyFailedToast } from '../../utils/clipboard.js';
 import { showConfirm } from '../shared/confirm-dialog.js';
-import { formatInstantWithZone, formatRelative } from '../../utils/time.js';
+import { formatRelative } from '../../utils/time.js';
 import { DisplayZoneController } from '../../utils/display-zone-controller.js';
 import { navigateTo, replaceSearch } from '../../client/navigation.js';
 import {
@@ -133,11 +153,19 @@ interface ProjectResourceSpec {
   disk?: string;
 }
 
+interface TrajectoryCapturePolicyStatus {
+  policy: 'full' | 'metadata_only' | 'off';
+  enforced_by_hub: boolean;
+}
+
 interface ProjectSettings {
   defaultTemplate?: string | undefined;
   defaultHarnessConfig?: string | undefined;
   defaultHarnessAuth?: string | undefined;
   telemetryEnabled?: boolean | null | undefined;
+  trajectoryCapture?: string | undefined;
+  trajectory_capture?: TrajectoryCapturePolicyStatus | undefined;
+  usageUnmeasuredPolicy?: string | undefined;
   autoExposePortsEnabled?: boolean | null | undefined;
   activeProfile?: string | undefined;
   /** null clears (inherit), 0 is Unlimited, n >= 1 a limit. */
@@ -153,6 +181,8 @@ interface ProjectSettings {
   defaultThinkingLevel?: number | null | undefined;
   maxAgentRole?: string | undefined;
   defaultAgentRole?: string | undefined;
+  revision?: number | undefined;
+  expected_revision?: number | undefined;
 }
 
 /**
@@ -174,11 +204,16 @@ interface ResolvedHubSetting {
   projectValue: string | null;
   hubDefault: 'present' | 'absent' | 'unknown';
   hubValue: any;
+  ceiling?: number | string | null;
+  lockedBy?: string | null;
+  effective?: unknown;
+  storedValue?: unknown;
 }
 
 interface ResolvedProjectSettings {
   project: ProjectSettings;
   settings: Record<string, ResolvedHubSetting>;
+  revision?: number | undefined;
 }
 
 interface HarnessConfigEntry {
@@ -222,6 +257,50 @@ export function parseCountLimitInput(text: string): { value: number | null; erro
     return { value: null, error: 'For no limit, tick Unlimited; a limit must be greater than 0.' };
   }
   return { value: null, error: 'Must be a whole number greater than 0, or Unlimited.' };
+}
+
+const LABEL_DEFAULT_BRANCH = 'scion.dev/default-branch';
+
+/**
+ * Client-side validation for scion.dev/default-branch mirroring pkg/gitref.ValidBranch.
+ * Empty/whitespace-only input is valid and clears the label back to the implicit "main" fallback.
+ */
+export function validateDefaultBranchInput(raw: string): string | null {
+  const name = raw.trim();
+  if (name === '') return null;
+  if (name.length > 200) {
+    return 'Branch name must be 200 characters or fewer.';
+  }
+  if (name.includes('..')) {
+    return "Branch name cannot contain '..'.";
+  }
+  if (name.includes('@{')) {
+    return "Branch name cannot contain '@{'.";
+  }
+  if (name.includes('//')) {
+    return "Branch name cannot contain '//'.";
+  }
+  if (!/^[A-Za-z0-9]/.test(name)) {
+    return 'Branch name must start with a letter or digit.';
+  }
+  if (/[^A-Za-z0-9._/-]/.test(name)) {
+    return "Branch name may only contain letters, digits, '.', '_', '/', and '-'.";
+  }
+  if (name.endsWith('/') || name.endsWith('.') || name.endsWith('.lock')) {
+    return "Branch name cannot end with '/', '.', or '.lock'.";
+  }
+  for (const part of name.split('/')) {
+    if (part.startsWith('.') || part.endsWith('.lock')) {
+      return "Path components cannot start with '.' or end with '.lock'.";
+    }
+  }
+  if (name === 'HEAD') {
+    return "'HEAD' is reserved and cannot be used as a branch name.";
+  }
+  if (/^[0-9a-fA-F]{40}$|^[0-9a-fA-F]{64}$/.test(name)) {
+    return 'A 40- or 64-character hex string is ambiguous with a commit hash.';
+  }
+  return null;
 }
 
 @customElement('scion-page-project-settings')
@@ -277,6 +356,24 @@ export class ScionPageProjectSettings extends LitElement {
   private settingsSuccess: string | null = null;
 
   @state()
+  private defaultBranchInput = '';
+
+  @state()
+  private defaultBranchSaving = false;
+
+  @state()
+  private defaultBranchError: string | null = null;
+
+  @state()
+  private defaultBranchSuccess: string | null = null;
+
+  @state()
+  private settingsRevision: number | null = null;
+
+  @state()
+  private settingsConflict: { message: string; conflicted: SettingsConflict[] } | null = null;
+
+  @state()
   private activeConfigTab = 'general';
 
   @state()
@@ -313,6 +410,30 @@ export class ScionPageProjectSettings extends LitElement {
 
   @state()
   private configTelemetryEnabled: boolean | null = null;
+
+  @state()
+  private configTrajectoryCapture = '';
+
+  @state()
+  private trajectoryCaptureStatus: TrajectoryCapturePolicyStatus | null = null;
+
+  @state()
+  private configUsageUnmeasuredPolicy = '';
+
+  @state()
+  private tokenBudgetsFlagEnabled = tokenBudgetsEnabled();
+
+  @state()
+  private systemOneFlagEnabled = systemOneEnabled();
+
+  @state()
+  private projectBudgets: UsageBudgetEntry[] = [];
+
+  @state()
+  private projectBudgetsLoading = false;
+
+  @state()
+  private projectBudgetsError: string | null = null;
 
   @state()
   private configAutoExposePortsEnabled: boolean | null = null;
@@ -415,8 +536,40 @@ export class ScionPageProjectSettings extends LitElement {
   private brokerDefaultWarnings: BrokerMessages = { byBroker: {}, general: [] };
 
   private readonly boundOnFeatureFlagsChanged = (): void => {
+    const nextBudgets = tokenBudgetsEnabled();
+    if (nextBudgets !== this.tokenBudgetsFlagEnabled) {
+      this.tokenBudgetsFlagEnabled = nextBudgets;
+      if (nextBudgets && this.projectId) {
+        void this.loadProjectBudgets();
+      } else if (!nextBudgets) {
+        this.projectBudgets = [];
+        this.projectBudgetsError = null;
+      }
+    }
+    this.systemOneFlagEnabled = systemOneEnabled();
+    if (jiraIntegrationEnabled()) {
+      this.ensureJiraCardLoaded();
+    }
     this.requestUpdate();
   };
+
+  private ensureJiraCardLoaded(): void {
+    if (this.jiraCardLoaded || this.jiraCardLoading) return;
+    this.jiraCardLoading = true;
+    void import('../shared/project-jira-card.js')
+      .then(() => {
+        this.jiraCardLoaded = true;
+      })
+      .catch(() => {
+        this.jiraCardLoading = false;
+      });
+  }
+
+  private get canManageSystemOneInstances(): boolean {
+    return (
+      this.systemOneFlagEnabled && can(this.project?._capabilities, 'manage_system_one_instances')
+    );
+  }
 
   // Agent authorization
   @state()
@@ -440,27 +593,27 @@ export class ScionPageProjectSettings extends LitElement {
   @state()
   private gcpServiceAccounts: GCPServiceAccount[] = [];
 
-  // GitHub App integration
-  @state()
-  private githubAppStatus: GitHubAppProjectStatus | null = null;
+  /** Shared per-account cache for GET .../gcp-service-accounts/{id}/status. */
+  private saStatusCache = new Map<
+    string,
+    | { state: 'loading' }
+    | { state: 'loaded'; status: GCPServiceAccountStatus }
+    | { state: 'forbidden' }
+    | { state: 'error' }
+  >();
+
+  private saStatusGeneration = 0;
 
   @state()
-  private githubAppInstallationId: number | null = null;
+  private saStatusVersion = 0;
 
   @state()
-  private githubAppPermissions: GitHubTokenPermissions | null = null;
+  private projectGitHub: ProjectGitHubInfo | null = null;
 
   @state()
-  private githubAppError: string | null = null;
+  private jiraCardLoaded = false;
 
-  @state()
-  private githubAppConfigured = false;
-
-  @state()
-  private githubAppInstallationUrl = '';
-
-  @state()
-  private githubAppLoading = false;
+  private jiraCardLoading = false;
 
   // Runtime Brokers (providers)
   @state()
@@ -745,6 +898,36 @@ export class ScionPageProjectSettings extends LitElement {
         margin-bottom: 1rem;
       }
 
+      .conflict-banner {
+        display: flex;
+        flex-direction: column;
+        gap: 0.5rem;
+        padding: 0.75rem 1rem;
+        margin-top: 1rem;
+        border-radius: var(--scion-radius, 0.5rem);
+        background: var(--sl-color-warning-50, #fffbeb);
+        border: 1px solid var(--sl-color-warning-200, #fde68a);
+        color: var(--sl-color-warning-800, #92400e);
+        font-size: 0.875rem;
+      }
+
+      .conflict-banner-title {
+        display: flex;
+        align-items: center;
+        gap: 0.5rem;
+        font-weight: 600;
+      }
+
+      .conflict-banner-title sl-icon {
+        font-size: 1rem;
+      }
+
+      .conflict-banner-actions {
+        display: flex;
+        gap: 0.5rem;
+        margin-top: 0.25rem;
+      }
+
       sl-tab-group {
         --indicator-color: var(--scion-primary, #3b82f6);
       }
@@ -782,6 +965,20 @@ export class ScionPageProjectSettings extends LitElement {
 
       .config-field .field-help-error {
         color: var(--sl-color-danger-600, #dc2626);
+      }
+
+      .default-branch-row {
+        display: flex;
+        align-items: flex-end;
+        gap: 0.5rem;
+      }
+
+      .default-branch-row sl-input {
+        flex: 1;
+      }
+
+      .config-field .field-help-success {
+        color: var(--scion-success-text);
       }
 
       .config-actions {
@@ -864,6 +1061,23 @@ export class ScionPageProjectSettings extends LitElement {
         border-bottom: 1px solid var(--scion-border, #e2e8f0);
       }
 
+      .effective-identity-cell {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.5rem;
+        flex-wrap: wrap;
+      }
+
+      .effective-sa-link {
+        color: var(--scion-primary);
+        text-decoration: none;
+        font-weight: 500;
+      }
+
+      .effective-sa-link:hover {
+        text-decoration: underline;
+      }
+
       .config-field.hub-inherited {
         border-left: 2px solid var(--sl-color-primary-300, #93c5fd);
         padding-left: 0.5rem;
@@ -879,91 +1093,33 @@ export class ScionPageProjectSettings extends LitElement {
         margin-top: 1rem;
       }
 
-      /* GitHub App section styles */
-      .github-no-install {
-        text-align: center;
-        padding: 1.5rem;
-      }
-
-      .github-no-install p {
-        margin: 0.5rem 0;
-      }
-
-      .github-status-row {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 1.5rem;
-        margin-bottom: 1rem;
-      }
-
-      .github-status-item {
-        display: flex;
-        flex-direction: column;
-        gap: 0.25rem;
-      }
-
-      .github-status-value {
-        display: flex;
-        align-items: center;
-        gap: 0.5rem;
-      }
-
-      .github-status-dot {
-        display: inline-block;
-        width: 10px;
-        height: 10px;
-        border-radius: 50%;
-      }
-
-      .github-status-dot.ok {
-        background: var(--sl-color-success-600, #16a34a);
-      }
-      .github-status-dot.degraded {
-        background: var(--sl-color-yellow-500, #eab308);
-      }
-      .github-status-dot.error {
-        background: var(--sl-color-danger-600, #dc2626);
-      }
-      .github-status-dot.unchecked {
-        background: var(--scion-text-disabled, #94a3b8);
-      }
-
-      .github-permissions {
-        margin-top: 1rem;
-      }
-
-      .github-perm-grid {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 0.375rem;
-        margin-top: 0.375rem;
-      }
-
-      .github-perm-badge {
-        font-size: 0.75rem;
-        padding: 0.125rem 0.5rem;
-        border-radius: 9999px;
-        border: 1px solid var(--scion-border, #e2e8f0);
-        background: var(--scion-bg-subtle, #f1f5f9);
-        color: var(--scion-text-muted, #64748b);
-      }
-
-      .github-perm-badge.write {
-        background: var(--scion-badge-primary-bg, #dbeafe);
-        border-color: var(--sl-color-primary-300, #93c5fd);
-        color: var(--scion-badge-primary-text, #1e40af);
-      }
-
-      .github-perm-badge.read {
-        background: var(--sl-color-success-50, #f0fdf4);
-        border-color: var(--scion-success-border, #86efac);
-        color: var(--scion-success-text, #166534);
-      }
-
       .status-message.warning {
         background: var(--scion-badge-warning-bg, #fef3c7);
         color: var(--scion-warning-text, #92400e);
         border: 1px solid var(--scion-warning-border, #fcd34d);
+      }
+
+      .github-settings-link-row {
+        display: flex;
+        align-items: center;
+        gap: 0.5rem;
+        flex-wrap: wrap;
+        font-size: 0.875rem;
+        color: var(--scion-text);
+      }
+
+      .github-settings-link-row sl-icon {
+        color: var(--scion-text-muted);
+      }
+
+      .github-settings-link-row a {
+        color: var(--scion-primary);
+        text-decoration: none;
+        font-weight: 500;
+      }
+
+      .github-settings-link-row a:hover {
+        text-decoration: underline;
       }
 
       /* Runtime Brokers tab */
@@ -1093,10 +1249,23 @@ export class ScionPageProjectSettings extends LitElement {
     // the resource detail pages' "back" links.
     if (typeof window !== 'undefined') {
       window.addEventListener(FEATURE_FLAGS_CHANGED_EVENT, this.boundOnFeatureFlagsChanged);
+      if (jiraIntegrationEnabled()) {
+        this.ensureJiraCardLoaded();
+      }
       const params = new URLSearchParams(window.location.search);
       const tab = params.get('tab');
       if (tab) {
         this.activeResourcesTab = tab;
+      }
+      const configTab = params.get('configTab');
+      if (
+        configTab === 'general' ||
+        configTab === 'auth-security' ||
+        configTab === 'limits' ||
+        configTab === 'resources' ||
+        configTab === 'brokers'
+      ) {
+        this.activeConfigTab = configTab;
       }
       // The leave dialog's Transfer ownership link from the project page.
       // Only that param is removed from the URL once read, so a reload or
@@ -1107,6 +1276,8 @@ export class ScionPageProjectSettings extends LitElement {
         replaceSearch(params);
       }
     }
+    this.tokenBudgetsFlagEnabled = tokenBudgetsEnabled();
+    this.systemOneFlagEnabled = systemOneEnabled();
     void this.loadProject();
     void this.loadHubPreStartHook();
     void this.loadDropdownTemplates();
@@ -1115,6 +1286,9 @@ export class ScionPageProjectSettings extends LitElement {
     void this.loadBrokers();
     void this.loadGCPServiceAccounts();
     void this.loadMessagingPolicy();
+    if (this.tokenBudgetsFlagEnabled) {
+      void this.loadProjectBudgets();
+    }
   }
 
   override disconnectedCallback(): void {
@@ -1126,7 +1300,16 @@ export class ScionPageProjectSettings extends LitElement {
     this.stopBrokerRelativeTimeTick = null;
   }
 
-  private async loadProject(skipGitHubCheck = false): Promise<void> {
+  override updated(changed: PropertyValues): void {
+    super.updated(changed);
+    if (changed.has('projectId')) {
+      this.saStatusGeneration++;
+      this.saStatusCache.clear();
+    }
+    this.syncReferencedSAStatuses();
+  }
+
+  private async loadProject(): Promise<void> {
     this.loading = true;
     this.error = null;
     this.noAccess = false;
@@ -1146,17 +1329,17 @@ export class ScionPageProjectSettings extends LitElement {
       }
 
       this.project = (await response.json()) as Project;
+      this.defaultBranchInput = this.project.labels?.[LABEL_DEFAULT_BRANCH] ?? '';
+      this.defaultBranchError = null;
+      this.defaultBranchSuccess = null;
       dispatchPageTitle(this, 'Settings', this.project.name || this.projectId);
       // The template/harness-config import forms prefill their URL from the
       // project's git remote (passed as the gitRemote property).
-      // Populate GitHub App fields from project data
-      this.githubAppInstallationId = this.project.githubInstallationId ?? null;
-      this.githubAppStatus = this.project.githubAppStatus ?? null;
-      this.githubAppPermissions = this.project.githubPermissions ?? null;
-
-      // Check if the hub has a GitHub App configured (only on initial load)
-      if (!skipGitHubCheck && this.project.gitRemote) {
-        void this.checkGitHubAppConfigured();
+      if (this.project.gitRemote) {
+        void this.loadProjectGitHubSummary();
+      } else {
+        this.projectGitHub = null;
+        setProjectGitHubVisibility(this.projectId, false);
       }
       // Load access boundaries affecting this project
       void this.loadBoundaries();
@@ -1169,6 +1352,7 @@ export class ScionPageProjectSettings extends LitElement {
   }
 
   private async loadBoundaries(): Promise<void> {
+    if (!accessConstraintsEnabled()) return;
     this.boundaryLoading = true;
     this.boundaryError = '';
 
@@ -1439,30 +1623,6 @@ export class ScionPageProjectSettings extends LitElement {
     }
   }
 
-  private async checkGitHubAppConfigured(): Promise<void> {
-    this.githubAppLoading = true;
-    try {
-      // suppressAccessDeniedToast: hub.github_app.read is admin-only; the
-      // section is hidden for everyone else (see the catch below).
-      const res = await apiFetch('/api/v1/github-app', { suppressAccessDeniedToast: true });
-      if (res.ok) {
-        const data = (await res.json()) as { configured: boolean; installation_url?: string };
-        this.githubAppConfigured = data.configured;
-        this.githubAppInstallationUrl = data.installation_url || '';
-
-        // Auto-discover if configured and project has no installation yet
-        if (data.configured && this.githubAppInstallationId == null && this.project?.gitRemote) {
-          await this.discoverGitHubInstallation();
-          return; // discoverGitHubInstallation handles githubAppLoading
-        }
-      }
-    } catch {
-      // Non-critical — just don't show the section
-    } finally {
-      this.githubAppLoading = false;
-    }
-  }
-
   /** Refresh the templates list component (e.g. after an import). */
   private refreshTemplatesList(): void {
     const list = this.shadowRoot?.querySelector('#templates-resource-list') as
@@ -1496,6 +1656,40 @@ export class ScionPageProjectSettings extends LitElement {
     }
   }
 
+  private async loadProjectBudgets(): Promise<void> {
+    if (!this.tokenBudgetsFlagEnabled || !this.projectId) return;
+    const projectId = this.projectId;
+    this.projectBudgetsLoading = true;
+    this.projectBudgetsError = null;
+    try {
+      const res = await apiFetch(
+        `/api/v1/projects/${encodeURIComponent(projectId)}/usage/budgets`,
+        {
+          suppressAccessDeniedToast: true,
+        }
+      );
+      if (!this.isConnected || this.projectId !== projectId || !this.tokenBudgetsFlagEnabled)
+        return;
+      if (res.status === 404) {
+        this.projectBudgets = [];
+        return;
+      }
+      if (!res.ok) {
+        throw new Error(await extractApiError(res, `HTTP ${res.status}`));
+      }
+      const data = (await res.json()) as UsageBudgetsResponse;
+      this.projectBudgets = data.budgets ?? [];
+    } catch (err) {
+      if (!this.isConnected) return;
+      this.projectBudgetsError =
+        err instanceof Error ? err.message : 'Failed to load project token budgets';
+    } finally {
+      if (this.isConnected) {
+        this.projectBudgetsLoading = false;
+      }
+    }
+  }
+
   /**
    * Loads project settings via the resolved endpoint, which includes per-setting
    * hub default information. Falls back to the plain /settings endpoint if the
@@ -1514,6 +1708,13 @@ export class ScionPageProjectSettings extends LitElement {
         // as GET /settings, so the PUT path is unchanged.
         this.settings = resolved.project || {};
         this.resolvedSettings = resolved.settings || {};
+        this.settingsRevision =
+          typeof resolved.revision === 'number'
+            ? resolved.revision
+            : typeof resolved.project?.revision === 'number'
+              ? resolved.project.revision
+              : null;
+        this.trajectoryCaptureStatus = this.settings.trajectory_capture ?? null;
 
         // Extract telemetry hub default from the resolved response, replacing
         // the separate /api/v1/settings/public fetch.
@@ -1541,7 +1742,10 @@ export class ScionPageProjectSettings extends LitElement {
         if (fallbackResponse.ok) {
           this.settings = (await fallbackResponse.json()) as ProjectSettings;
         }
+        this.settingsRevision =
+          typeof this.settings.revision === 'number' ? this.settings.revision : null;
         this.resolvedSettings = {};
+        this.trajectoryCaptureStatus = this.settings.trajectory_capture ?? null;
         // Also try loading telemetry default from public settings
         void this.loadHubTelemetryDefaultFallback();
       } else {
@@ -1550,14 +1754,22 @@ export class ScionPageProjectSettings extends LitElement {
         if (fallbackResponse.ok) {
           this.settings = (await fallbackResponse.json()) as ProjectSettings;
         }
+        this.settingsRevision =
+          typeof this.settings.revision === 'number' ? this.settings.revision : null;
         this.resolvedSettings = {};
       }
+      this.settingsConflict = null;
 
       // Populate form state from settings (same as before)
       this.configDefaultTemplate = this.settings.defaultTemplate || '';
       this.configDefaultHarnessConfig = this.settings.defaultHarnessConfig || '';
       this.configDefaultHarnessAuth = this.settings.defaultHarnessAuth || '';
       this.configTelemetryEnabled = this.settings.telemetryEnabled ?? null;
+      this.configTrajectoryCapture = this.settings.trajectoryCapture || '';
+      if (!this.trajectoryCaptureStatus && this.settings.trajectory_capture) {
+        this.trajectoryCaptureStatus = this.settings.trajectory_capture;
+      }
+      this.configUsageUnmeasuredPolicy = this.settings.usageUnmeasuredPolicy || '';
       this.configAutoExposePortsEnabled = this.settings.autoExposePortsEnabled ?? null;
       this.configDefaultMaxTurns = countLimitOrNull(this.settings.defaultMaxTurns);
       this.configDefaultMaxModelCalls = countLimitOrNull(this.settings.defaultMaxModelCalls);
@@ -1600,6 +1812,35 @@ export class ScionPageProjectSettings extends LitElement {
     } finally {
       this.settingsLoading = false;
     }
+  }
+
+  /** Whether the hub operator has locked telemetry on for all agents. */
+  private isTelemetryLockedByHub(): boolean {
+    return this.resolvedSettings?.['scion.io/telemetry-enabled']?.lockedBy === 'hub';
+  }
+
+  /** Whether a stored project telemetry=false is overridden by hub enforcement. */
+  private isTelemetryShadowedDisabled(): boolean {
+    if (!this.isTelemetryLockedByHub()) return false;
+    const entry = this.resolvedSettings?.['scion.io/telemetry-enabled'];
+    return entry?.storedValue === false || this.configTelemetryEnabled === false;
+  }
+
+  /** Whether the Hub opt-out lock forces trajectory capture to full. */
+  private isTrajectoryCaptureLockedByHub(): boolean {
+    return (
+      this.trajectoryCaptureStatus?.enforced_by_hub === true ||
+      this.resolvedSettings?.['scion.io/trajectory-capture']?.lockedBy === 'hub'
+    );
+  }
+
+  /** Whether a stored project trajectory capture opt-out is overridden by Hub policy. */
+  private isTrajectoryCaptureShadowedOptOut(): boolean {
+    if (!this.isTrajectoryCaptureLockedByHub()) return false;
+    const entry = this.resolvedSettings?.['scion.io/trajectory-capture'];
+    const stored =
+      typeof entry?.storedValue === 'string' ? entry.storedValue : this.configTrajectoryCapture;
+    return stored === 'metadata_only' || stored === 'off';
   }
 
   /** Fallback for loading hub telemetry default when /settings/resolved is unavailable. */
@@ -1646,11 +1887,19 @@ export class ScionPageProjectSettings extends LitElement {
     return !!entry && !entry.projectSet && entry.hubDefault === 'present';
   }
 
+  private hubCeiling(annotationKey: string): number | string | null {
+    const c = this.resolvedSettings?.[annotationKey]?.ceiling;
+    if (typeof c === 'number' && c > 0) return c;
+    if (typeof c === 'string' && c.trim() !== '') return c.trim();
+    return null;
+  }
+
   /**
    * A project default count limit: a number input plus an Unlimited box,
    * as on the agent Edit page. Empty with the box clear is Inherit (null);
    * the box sends 0 (Unlimited); a positive integer is a limit
-   * (ptone/scion#3925).
+   * (ptone/scion#3925). When a hub ceiling is active, Unlimited is hidden
+   * and the input carries `max` + a "Hub ceiling: N" helper note.
    */
   private renderCountLimitField(
     label: string,
@@ -1661,6 +1910,10 @@ export class ScionPageProjectSettings extends LitElement {
     canEdit: boolean
   ) {
     const unlimited = value === 0;
+    const rawCeiling = this.hubCeiling(annotationKey);
+    const maxCeiling = typeof rawCeiling === 'number' ? rawCeiling : null;
+    const ceilingNote = maxCeiling !== null ? ` Hub ceiling: ${maxCeiling}.` : '';
+    const storedUnlimitedOverridden = unlimited && maxCeiling !== null;
     return html`<div
       class="config-field ${this.isHubDefault(annotationKey) ? 'hub-inherited' : ''}"
     >
@@ -1668,15 +1921,24 @@ export class ScionPageProjectSettings extends LitElement {
       <sl-input
         type="number"
         inputmode="numeric"
-        placeholder=${unlimited ? 'Unlimited' : this.hubHint(annotationKey) || 'Inherit'}
+        max=${maxCeiling !== null ? String(maxCeiling) : nothing}
+        placeholder=${unlimited && maxCeiling === null
+          ? 'Unlimited'
+          : this.hubHint(annotationKey) || 'Inherit'}
         .value=${value && value > 0 ? String(value) : ''}
-        ?disabled=${!canEdit || unlimited}
+        ?disabled=${!canEdit || (unlimited && maxCeiling === null)}
         @sl-input=${(e: Event) => {
-          const parsed = parseCountLimitInput((e.target as HTMLInputElement).value);
+          const rawInput = (e.target as HTMLInputElement).value;
+          const parsed = parseCountLimitInput(rawInput);
           const errors = { ...this.countLimitErrors };
-          if (parsed.error) {
+          if (maxCeiling !== null && /^0+$/.test(rawInput.trim())) {
+            errors[annotationKey] =
+              `Unlimited (0) is not allowed while a hub ceiling (${maxCeiling}) is set.`;
+          } else if (parsed.error) {
             // Keep the current value: an invalid entry never clears a stored limit.
             errors[annotationKey] = parsed.error;
+          } else if (maxCeiling !== null && parsed.value !== null && parsed.value > maxCeiling) {
+            errors[annotationKey] = `Must be at most the hub ceiling (${maxCeiling}).`;
           } else {
             delete errors[annotationKey];
             set(parsed.value);
@@ -1684,24 +1946,30 @@ export class ScionPageProjectSettings extends LitElement {
           this.countLimitErrors = errors;
         }}
       ></sl-input>
-      <sl-checkbox
-        size="small"
-        class="unlimited"
-        ?checked=${unlimited}
-        ?disabled=${!canEdit}
-        @sl-change=${(e: Event) => {
-          const errors = { ...this.countLimitErrors };
-          delete errors[annotationKey];
-          this.countLimitErrors = errors;
-          set((e.target as HTMLInputElement).checked ? 0 : null);
-        }}
-        >Unlimited</sl-checkbox
-      >
+      ${maxCeiling === null
+        ? html`<sl-checkbox
+            size="small"
+            class="unlimited"
+            ?checked=${unlimited}
+            ?disabled=${!canEdit}
+            @sl-change=${(e: Event) => {
+              const errors = { ...this.countLimitErrors };
+              delete errors[annotationKey];
+              this.countLimitErrors = errors;
+              set((e.target as HTMLInputElement).checked ? 0 : null);
+            }}
+            >Unlimited</sl-checkbox
+          >`
+        : nothing}
       ${this.countLimitErrors[annotationKey]
         ? html`<span class="field-help count-limit-error" style="color: var(--sl-color-danger-600);"
             >${this.countLimitErrors[annotationKey]}</span
           >`
-        : html`<span class="field-help">${help}</span>`}
+        : html`<span class="field-help"
+            >${help}${ceilingNote}${storedUnlimitedOverridden
+              ? ' Stored Unlimited is overridden by the hub ceiling.'
+              : ''}</span
+          >`}
     </div>`;
   }
 
@@ -1909,6 +2177,23 @@ export class ScionPageProjectSettings extends LitElement {
     };
   }
 
+  private effectiveIdentitySourceSuffix(
+    source: (EffectiveIdentity | BrokerEffectiveIdentity)['source']
+  ): string {
+    switch (source) {
+      case 'broker':
+        return " (this broker's default)";
+      case 'profile':
+        return " (this profile's default)";
+      case 'project':
+        return ' (project default)';
+      case 'hub':
+        return ' (hub default)';
+      default:
+        return '';
+    }
+  }
+
   private describeEffectiveIdentity(
     e: EffectiveIdentity | BrokerEffectiveIdentity,
     kubernetes: boolean
@@ -1923,18 +2208,206 @@ export class ScionPageProjectSettings extends LitElement {
             : kubernetes
               ? 'No identity set (the Kubernetes runtime applies its default)'
               : 'No identity set (the runtime applies its default)';
-    switch (e.source) {
-      case 'broker':
-        return `${what} (this broker's default)`;
-      case 'profile':
-        return `${what} (this profile's default)`;
-      case 'project':
-        return `${what} (project default)`;
-      case 'hub':
-        return `${what} (hub default)`;
-      default:
-        return what;
+    return `${what}${this.effectiveIdentitySourceSuffix(e.source)}`;
+  }
+
+  private serviceAccountDetailHref(saId: string): string | null {
+    const sa = this.gcpServiceAccounts.find((s) => s.id === saId);
+    if (sa) return saDetailPath(sa);
+    const cached = this.saStatusCache.get(saId);
+    if (cached?.state === 'loaded' && cached.status?.account?.id) {
+      const acct = cached.status.account;
+      return saDetailPath({
+        id: acct.id,
+        scope: acct.scope,
+        scopeId: acct.scope === 'project' ? this.projectId : '',
+      });
     }
+    if (this.projectId) {
+      return saDetailPath({ id: saId, scope: 'project', scopeId: this.projectId });
+    }
+    return null;
+  }
+
+  private summarizeMappingStates(
+    mappings: readonly GCPServiceAccountProfileMapping[]
+  ): 'mapped' | 'creatable' | 'not_mapped' | 'unknown' | null {
+    if (mappings.length === 0) return null;
+    if (mappings.some((m) => m.state === 'not_mapped')) return 'not_mapped';
+    if (mappings.some((m) => m.state === 'unknown' || m.state === 'not_reported')) return 'unknown';
+    if (mappings.some((m) => m.state === 'creatable')) return 'creatable';
+    if (mappings.every((m) => m.state === 'mapped')) return 'mapped';
+    return 'unknown';
+  }
+
+  private effectiveMappingState(
+    saId: string,
+    predicate: (m: GCPServiceAccountProfileMapping) => boolean
+  ): 'mapped' | 'creatable' | 'not_mapped' | 'unknown' | 'error' | null {
+    // Reference reactive version so Lit tracks cache updates during render.
+    void this.saStatusVersion;
+    const entry = this.saStatusCache.get(saId);
+    if (!entry || entry.state === 'loading' || entry.state === 'forbidden') return null;
+    if (entry.state === 'error') return 'error';
+    const list = Array.isArray(entry.status?.mappings) ? entry.status.mappings : [];
+    return this.summarizeMappingStates(list.filter(predicate));
+  }
+
+  private renderEffectiveMappingBadge(
+    state: 'mapped' | 'creatable' | 'not_mapped' | 'unknown' | 'error' | null
+  ): TemplateResult | typeof nothing {
+    if (!state) return nothing;
+    switch (state) {
+      case 'mapped':
+        return html`<sl-badge
+          class="effective-mapping-badge"
+          data-mapping-state="mapped"
+          variant="success"
+          >Mapped</sl-badge
+        >`;
+      case 'creatable':
+        return html`<sl-badge
+          class="effective-mapping-badge"
+          data-mapping-state="creatable"
+          variant="primary"
+          >KSA created at start</sl-badge
+        >`;
+      case 'not_mapped':
+        return html`<sl-badge
+          class="effective-mapping-badge"
+          data-mapping-state="not_mapped"
+          variant="warning"
+          >Not mapped</sl-badge
+        >`;
+      case 'unknown':
+        return html`<sl-badge
+          class="effective-mapping-badge"
+          data-mapping-state="unknown"
+          variant="neutral"
+          >Unknown</sl-badge
+        >`;
+      case 'error':
+        return html`<sl-badge
+          class="effective-mapping-badge"
+          data-mapping-state="error"
+          variant="danger"
+          >Status error</sl-badge
+        >`;
+    }
+  }
+
+  private renderEffectiveIdentity(
+    e: EffectiveIdentity | BrokerEffectiveIdentity,
+    kubernetes: boolean,
+    mappingPredicate: (m: GCPServiceAccountProfileMapping) => boolean
+  ): TemplateResult | string {
+    if (e.mode !== 'assign' || !e.serviceAccountId) {
+      return this.describeEffectiveIdentity(e, kubernetes);
+    }
+    const label = this.serviceAccountLabel(e.serviceAccountId);
+    const href = this.serviceAccountDetailHref(e.serviceAccountId);
+    const saNode = href
+      ? html`<a class="effective-sa-link" href=${href}>${label}</a>`
+      : html`${label}`;
+    const suffix = this.effectiveIdentitySourceSuffix(e.source);
+    const badge = this.renderEffectiveMappingBadge(
+      this.effectiveMappingState(e.serviceAccountId, mappingPredicate)
+    );
+    return html`<span class="effective-identity-cell"
+      ><span>Assign ${saNode}${suffix}</span>${badge}</span
+    >`;
+  }
+
+  private syncReferencedSAStatuses(): void {
+    const projectId = this.projectId;
+    if (!projectId) return;
+
+    const project = {
+      mode: this.configDefaultGCPIdentityMode,
+      serviceAccountId:
+        this.configDefaultGCPIdentityMode === 'assign' ? this.configDefaultGCPIdentitySAID : '',
+    };
+    const hub = this.hubGCPIdentityDefault;
+    const referenced = new Set<string>();
+
+    const profileMap = mapFromRows(this.profileDefaultRows);
+    const knownProfileNames = new Set(this.knownBrokerProfiles.map((p) => p.name));
+    const profileNames = [
+      ...this.knownBrokerProfiles.map((p) => p.name),
+      ...this.profileDefaultRows
+        .filter((r) => r.profile && !knownProfileNames.has(r.profile))
+        .map((r) => r.profile),
+    ];
+    for (const name of profileNames) {
+      const eff = effectiveIdentityForProfile(name, profileMap, project, hub);
+      if (eff.mode === 'assign' && eff.serviceAccountId) {
+        referenced.add(eff.serviceAccountId);
+      }
+    }
+
+    if (isFeatureEnabled(FLAT_BROKERS_FLAG)) {
+      const brokerMap = brokerMapFromRows(this.brokerDefaultRows);
+      const knownBrokerIds = new Set(this.knownFlatProjectBrokers.map((b) => b.id));
+      const brokerIds = [
+        ...this.knownFlatProjectBrokers.map((b) => b.id),
+        ...this.brokerDefaultRows
+          .filter((r) => r.brokerId && !knownBrokerIds.has(r.brokerId))
+          .map((r) => r.brokerId),
+      ];
+      for (const id of brokerIds) {
+        const eff = effectiveIdentityForBroker(id, brokerMap, project, hub);
+        if (eff.mode === 'assign' && eff.serviceAccountId) {
+          referenced.add(eff.serviceAccountId);
+        }
+      }
+    }
+
+    const generation = this.saStatusGeneration;
+    for (const saId of referenced) {
+      if (this.saStatusCache.has(saId)) continue;
+      const pending: { state: 'loading' } = { state: 'loading' };
+      this.saStatusCache.set(saId, pending);
+      void this.fetchSAStatus(projectId, saId, generation, pending);
+    }
+  }
+
+  private async fetchSAStatus(
+    projectId: string,
+    saId: string,
+    generation: number,
+    pending: { state: 'loading' }
+  ): Promise<void> {
+    const isCurrent = (): boolean =>
+      this.isConnected &&
+      generation === this.saStatusGeneration &&
+      this.projectId === projectId &&
+      this.saStatusCache.get(saId) === pending;
+
+    try {
+      const response = await apiFetch(saStatusUrl(projectId, saId), {
+        suppressAccessDeniedToast: true,
+      });
+      if (!isCurrent()) {
+        return;
+      }
+      if (response.status === 401 || response.status === 403) {
+        this.saStatusCache.set(saId, { state: 'forbidden' });
+      } else if (!response.ok) {
+        this.saStatusCache.set(saId, { state: 'error' });
+      } else {
+        const status = (await response.json()) as GCPServiceAccountStatus;
+        if (!isCurrent()) {
+          return;
+        }
+        this.saStatusCache.set(saId, { state: 'loaded', status });
+      }
+    } catch {
+      if (!isCurrent()) {
+        return;
+      }
+      this.saStatusCache.set(saId, { state: 'error' });
+    }
+    this.saStatusVersion++;
   }
 
   private loadBrokerDefaultRows(map: Record<string, string> | null | undefined): void {
@@ -2090,9 +2563,10 @@ export class ScionPageProjectSettings extends LitElement {
                         <tr data-broker=${b.id}>
                           <td>${b.name}</td>
                           <td>
-                            ${this.describeEffectiveIdentity(
+                            ${this.renderEffectiveIdentity(
                               effectiveIdentityForBroker(b.id, currentMap, project, hub),
-                              b.kubernetes
+                              b.kubernetes,
+                              (m) => m.brokerId === b.id
                             )}
                           </td>
                         </tr>
@@ -2314,9 +2788,10 @@ export class ScionPageProjectSettings extends LitElement {
                         <tr data-profile=${p.name}>
                           <td>${p.name}</td>
                           <td>
-                            ${this.describeEffectiveIdentity(
+                            ${this.renderEffectiveIdentity(
                               effectiveIdentityForProfile(p.name, currentMap, project, hub),
-                              p.kubernetes
+                              p.kubernetes,
+                              (m) => m.profile === p.name
                             )}
                           </td>
                         </tr>
@@ -2470,11 +2945,18 @@ export class ScionPageProjectSettings extends LitElement {
 
     if (action === 'deleted') {
       this.gcpServiceAccounts = this.gcpServiceAccounts.filter((sa) => sa.id !== account.id);
+      this.saStatusCache.delete(account.id);
+      this.saStatusVersion++;
       // Clear the default SA selection if the deleted account was selected.
       if (this.configDefaultGCPIdentitySAID === account.id) {
         this.configDefaultGCPIdentitySAID = '';
       }
       return;
+    }
+
+    // Refresh cached mapping status when an account is added or re-verified.
+    if (this.saStatusCache.delete(account.id)) {
+      this.saStatusVersion++;
     }
 
     // Only add verified accounts to the dropdown
@@ -2497,9 +2979,41 @@ export class ScionPageProjectSettings extends LitElement {
     return html`<span class="config-status error" role="alert">${this.settingsError}</span>`;
   }
 
+  private renderSettingsConflictBanner(): TemplateResult | typeof nothing {
+    if (!this.settingsConflict) return nothing;
+    return html`
+      <div class="conflict-banner" role="alert" data-conflict-banner="project_settings">
+        <div class="conflict-banner-title">
+          <sl-icon name="exclamation-triangle"></sl-icon>
+          Project settings have been changed since you loaded this page
+        </div>
+        <div>
+          Reload to see the latest values, then make your changes again. Unsaved edits on this page
+          will be discarded.
+        </div>
+        <div class="conflict-banner-actions">
+          <sl-button
+            size="small"
+            variant="warning"
+            @click=${() => {
+              this.settingsConflict = null;
+              this.settingsError = null;
+              this.settingsSuccess = null;
+              void this.loadResolvedSettings();
+            }}
+          >
+            <sl-icon slot="prefix" name="arrow-clockwise"></sl-icon>
+            Reload
+          </sl-button>
+        </div>
+      </div>
+    `;
+  }
+
   private async handleSaveConfig(): Promise<void> {
     this.settingsError = null;
     this.settingsSuccess = null;
+    this.settingsConflict = null;
     this.profileDefaultErrors = { byProfile: {}, general: [] };
     this.profileDefaultWarnings = { byProfile: {}, general: [] };
     this.brokerDefaultErrors = { byBroker: {}, general: [] };
@@ -2586,7 +3100,6 @@ export class ScionPageProjectSettings extends LitElement {
         defaultHarnessConfig: this.configDefaultHarnessConfig || '',
         defaultHarnessAuth: this.configDefaultHarnessAuth || '',
         defaultModel: defaultModel || '',
-        telemetryEnabled: this.configTelemetryEnabled,
         autoExposePortsEnabled: this.configAutoExposePortsEnabled,
         defaultMaxDuration: this.configDefaultMaxDuration || '',
         defaultResources: defaultResources ?? {},
@@ -2599,6 +3112,15 @@ export class ScionPageProjectSettings extends LitElement {
         maxAgentRole: this.configMaxAgentRole || '',
         defaultAgentRole: this.configDefaultAgentRole || '',
       };
+      if (!this.isTelemetryLockedByHub()) {
+        body.telemetryEnabled = this.configTelemetryEnabled;
+      }
+      if (trajectoryCaptureEnabled() && !this.isTrajectoryCaptureLockedByHub()) {
+        body.trajectoryCapture = this.configTrajectoryCapture || '';
+      }
+      if (tokenBudgetsEnabled()) {
+        body.usageUnmeasuredPolicy = this.configUsageUnmeasuredPolicy || '';
+      }
       if (this.configDefaultMaxTurns !== this.loadedDefaultMaxTurns) {
         body.defaultMaxTurns = this.configDefaultMaxTurns;
       }
@@ -2611,6 +3133,9 @@ export class ScionPageProjectSettings extends LitElement {
       if (brokerDefaultsDirty) {
         body.defaultGCPIdentityServiceAccountIDByBroker = brokerMapFromRows(this.brokerDefaultRows);
       }
+      if (this.settingsRevision !== null) {
+        body.expected_revision = this.settingsRevision;
+      }
 
       const response = await apiFetch(`/api/v1/projects/${this.projectId}/settings`, {
         method: 'PUT',
@@ -2619,6 +3144,15 @@ export class ScionPageProjectSettings extends LitElement {
       });
 
       if (!response.ok) {
+        const saveErr = await readSettingsSaveError(response.clone());
+        if (saveErr.kind === 'conflict') {
+          this.settingsConflict = {
+            message:
+              saveErr.message || 'Project settings changed concurrently; reload and save again.',
+            conflicted: saveErr.conflicted,
+          };
+          return;
+        }
         if (profileDefaultsDirty || brokerDefaultsDirty) {
           try {
             const errBody: unknown = await response.clone().json();
@@ -2638,8 +3172,14 @@ export class ScionPageProjectSettings extends LitElement {
         throw new Error(await extractApiError(response, `Failed to save: HTTP ${response.status}`));
       }
 
-      const saved = (await response.json()) as ProjectSettings & { warnings?: unknown };
-      const { warnings, ...savedSettings } = saved;
+      const saved = (await response.json()) as ProjectSettings & {
+        revision?: unknown;
+        warnings?: unknown;
+      };
+      const { warnings, revision, ...savedSettings } = saved;
+      if (typeof revision === 'number') {
+        this.settingsRevision = revision;
+      }
       this.settings = savedSettings;
       this.loadProfileDefaultRows(savedSettings.defaultGCPIdentityServiceAccountIDByProfile);
       this.loadBrokerDefaultRows(savedSettings.defaultGCPIdentityServiceAccountIDByBroker);
@@ -2767,15 +3307,32 @@ export class ScionPageProjectSettings extends LitElement {
 
       ${this.renderConfigSection()} ${this.renderMembersSection()} ${this.renderResourcesSection()}
       ${this.renderMessagingPolicySection()} ${this.renderGitHubAppSection()}
-      <scion-boundary-summary-notice
-        label="Access constraints affecting this project"
-        .groups=${this.boundaryGroups}
-        ?loading=${this.boundaryLoading}
-        error=${this.boundaryError}
-        filterUrl="/admin/access-boundaries?scopeType=project&scopeId=${encodeURIComponent(
-          this.projectId
-        )}"
-      ></scion-boundary-summary-notice>
+      ${projectSshKeyEnabled() || scmMultiProviderEnabled()
+        ? html`
+            <scion-project-git-access-card
+              .projectId=${this.project.id}
+              .gitRemote=${this.project.gitRemote || ''}
+              ?canEdit=${canAny(this.project._capabilities, 'update', 'manage')}
+              .showSSHKey=${projectSshKeyEnabled()}
+              .showProviderTokens=${scmMultiProviderEnabled()}
+              @manage-secrets=${() => this.openSecretsTab()}
+            ></scion-project-git-access-card>
+          `
+        : nothing}
+      ${this.renderJiraSection()}
+      ${accessConstraintsEnabled()
+        ? html`
+            <scion-boundary-summary-notice
+              label="Access constraints affecting this project"
+              .groups=${this.boundaryGroups}
+              ?loading=${this.boundaryLoading}
+              error=${this.boundaryError}
+              filterUrl="/admin/access-boundaries?scopeType=project&scopeId=${encodeURIComponent(
+                this.projectId
+              )}"
+            ></scion-boundary-summary-notice>
+          `
+        : nothing}
       ${this.pageData?.user
         ? html`
             <scion-subscription-manager
@@ -2811,321 +3368,50 @@ export class ScionPageProjectSettings extends LitElement {
     `;
   }
 
-  private isGitHubRemote(): boolean {
-    const remote = this.project?.gitRemote || '';
-    return /github\.com[/:]/.test(remote);
+  private async loadProjectGitHubSummary(): Promise<void> {
+    const projectId = this.projectId;
+    const info = await fetchProjectGitHub(projectId);
+    if (!this.isConnected || this.projectId !== projectId) return;
+    this.projectGitHub = info;
   }
 
   private renderGitHubAppSection() {
-    if (!this.project?.gitRemote) return '';
-    if (!this.isGitHubRemote()) return '';
-    if (!this.githubAppLoading && !this.githubAppConfigured) return '';
-
-    const status = this.githubAppStatus;
-    const hasInstallation = this.githubAppInstallationId != null;
-
-    const stateIcon = (s: string | undefined) => {
-      switch (s) {
-        case 'ok':
-          return html`<span class="github-status-dot ok"></span>`;
-        case 'degraded':
-          return html`<span class="github-status-dot degraded"></span>`;
-        case 'error':
-          return html`<span class="github-status-dot error"></span>`;
-        case 'unchecked':
-          return html`<span class="github-status-dot unchecked"></span>`;
-        default:
-          return '';
-      }
-    };
-
-    const stateLabel = (s: string | undefined) => {
-      switch (s) {
-        case 'ok':
-          return 'Active';
-        case 'degraded':
-          return 'Degraded';
-        case 'error':
-          return 'Error';
-        case 'unchecked':
-          return 'Unchecked';
-        default:
-          return 'Not configured';
-      }
-    };
+    const info = this.projectGitHub;
+    if (!isProjectGitHubVisible(info)) return '';
+    const connected = isProjectGitHubConnected(info);
+    const repo =
+      info!.remote.owner && info!.remote.repo ? `${info!.remote.owner}/${info!.remote.repo}` : '';
+    const href = `/projects/${encodeURIComponent(this.projectId)}/github`;
 
     return html`
-      <div class="section">
-        <h2>GitHub App Integration</h2>
-        <p>Automatic token management for GitHub operations via GitHub App installation tokens.</p>
-
-        ${this.githubAppError
-          ? html` <div class="status-message error">${this.githubAppError}</div> `
-          : ''}
-        ${!hasInstallation
-          ? html`
-              <div class="github-no-install">
-                <sl-icon
-                  name="github"
-                  style="font-size: 2rem; color: var(--scion-text-muted, #64748b);"
-                ></sl-icon>
-                ${this.githubAppLoading
-                  ? html` <p>Checking for GitHub App installation…</p> `
-                  : !this.githubAppConfigured
-                    ? html`
-                        <p>No GitHub App has been configured on this Hub.</p>
-                        <p class="field-help">
-                          Ask your Hub admin to configure the GitHub App integration, then install
-                          it on your organization or account.
-                        </p>
-                      `
-                    : html`
-                        <p>No GitHub App installation found for this project's repository.</p>
-
-                        ${this.githubAppInstallationUrl
-                          ? html`
-                              <p class="field-help">
-                                <a
-                                  href=${this.githubAppInstallationUrl}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                >
-                                  Install the GitHub App
-                                </a>
-                                on your organization or account, then click Discover.
-                              </p>
-                            `
-                          : html`
-                              <p class="field-help">
-                                Install the GitHub App on your organization or account, then click
-                                Discover.
-                              </p>
-                            `}
-                        <sl-button
-                          variant="default"
-                          size="small"
-                          @click=${() => this.discoverGitHubInstallation()}
-                        >
-                          <sl-icon slot="prefix" name="search"></sl-icon>
-                          Discover Installation
-                        </sl-button>
-                      `}
-              </div>
-            `
-          : html`
-              <div class="github-status-row">
-                <div class="github-status-item">
-                  <span class="field-help">Status</span>
-                  <div class="github-status-value">
-                    ${stateIcon(status?.state)}
-                    <strong>${stateLabel(status?.state)}</strong>
-                  </div>
-                </div>
-                <div class="github-status-item">
-                  <span class="field-help">Installation ID</span>
-                  <code>${this.githubAppInstallationId}</code>
-                </div>
-                ${status?.last_token_mint
-                  ? html`
-                      <div class="github-status-item">
-                        <span class="field-help">Last Token Mint</span>
-                        <span>${formatInstantWithZone(status.last_token_mint)}</span>
-                      </div>
-                    `
-                  : ''}
-              </div>
-
-              ${status?.state === 'error' || status?.state === 'degraded'
-                ? html`
-                    <div class="status-message ${status.state === 'error' ? 'error' : 'warning'}">
-                      <strong>${this.formatGitHubErrorCode(status.error_code)}:</strong>
-                      ${status.error_message}
-                      ${status.state === 'error' && this.project?.gitRemote
-                        ? html` <br /><small>Agents will use PAT fallback if available.</small> `
-                        : ''}
-                    </div>
-                  `
-                : ''}
-
-              <div class="github-permissions">
-                <span class="field-help">Token Permissions</span>
-                <div class="github-perm-grid">
-                  ${this.renderPermBadge('Contents', this.githubAppPermissions?.contents)}
-                  ${this.renderPermBadge('Pull Requests', this.githubAppPermissions?.pull_requests)}
-                  ${this.renderPermBadge('Issues', this.githubAppPermissions?.issues)}
-                  ${this.renderPermBadge('Metadata', this.githubAppPermissions?.metadata)}
-                  ${this.renderPermBadge('Checks', this.githubAppPermissions?.checks)}
-                  ${this.renderPermBadge('Actions', this.githubAppPermissions?.actions)}
-                </div>
-              </div>
-
-              <div style="margin-top: 1rem; display: flex; align-items: center; gap: 0.5rem;">
-                <sl-button
-                  variant="default"
-                  size="small"
-                  ?loading=${this.githubAppLoading}
-                  ?disabled=${this.githubAppLoading}
-                  @click=${() => this.checkGitHubStatus()}
+      <div class="section" data-testid="project-settings-github-link">
+        <div class="github-settings-link-row">
+          <sl-icon name="github"></sl-icon>
+          ${connected
+            ? html`
+                <span
+                  >GitHub: connected to <code>${repo}</code> —
+                  <a href=${href} data-testid="project-settings-github-manage-link"
+                    >Manage →</a
+                  ></span
                 >
-                  <sl-icon slot="prefix" name="arrow-clockwise"></sl-icon>
-                  ${status?.state === 'unchecked' ? 'Check Status' : 'Recheck Status'}
-                </sl-button>
-                <a
-                  href=${`https://github.com/settings/installations/${this.githubAppInstallationId}`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  style="text-decoration: none;"
+              `
+            : html`
+                <span
+                  >GitHub: Not connected —
+                  <a href=${href} data-testid="project-settings-github-connect-link"
+                    >Set up →</a
+                  ></span
                 >
-                  <sl-button variant="text" size="small">
-                    <sl-icon slot="prefix" name="gear"></sl-icon>
-                    Configure Installation
-                  </sl-button>
-                </a>
-                <sl-button
-                  variant="text"
-                  size="small"
-                  @click=${() => this.removeGitHubInstallation()}
-                >
-                  <sl-icon slot="prefix" name="x-circle"></sl-icon>
-                  Remove
-                </sl-button>
-              </div>
-            `}
+              `}
+        </div>
       </div>
     `;
   }
 
-  private renderPermBadge(label: string, value: string | undefined) {
-    if (!value) return '';
-    return html` <span class="github-perm-badge ${value}"> ${label}: ${value} </span> `;
-  }
-
-  private formatGitHubErrorCode(code?: string): string {
-    switch (code) {
-      case 'private_key_invalid':
-        return 'Private Key Invalid';
-      case 'app_not_found':
-        return 'App Not Found';
-      case 'installation_revoked':
-        return 'Installation Revoked';
-      case 'installation_suspended':
-        return 'Installation Suspended';
-      case 'repo_not_accessible':
-        return 'Repository Not Accessible';
-      case 'permission_denied':
-        return 'Permission Denied';
-      case 'token_mint_failed':
-        return 'Token Mint Failed';
-      default:
-        return code ?? 'Error';
-    }
-  }
-
-  private async checkGitHubStatus(): Promise<void> {
-    this.githubAppError = null;
-    this.githubAppLoading = true;
-    try {
-      // Actively verify the installation by minting a test token
-      const res = await apiFetch(`/api/v1/projects/${this.projectId}/github-status`, {
-        method: 'POST',
-      });
-      if (!res.ok) {
-        const data = (await res.json().catch(() => ({}))) as { message?: string };
-        throw new Error(data.message || `Check failed (${res.status})`);
-      }
-      const result = (await res.json()) as {
-        status?: GitHubAppProjectStatus;
-        permissions?: GitHubTokenPermissions;
-        installation_id?: number;
-      };
-      // Update local state from the check response
-      this.githubAppStatus = result.status ?? null;
-      this.githubAppPermissions = result.permissions ?? null;
-      this.githubAppInstallationId = result.installation_id ?? this.githubAppInstallationId;
-      if (this.project) {
-        this.project = {
-          ...this.project,
-          githubAppStatus: result.status,
-          githubPermissions: result.permissions,
-        };
-      }
-    } catch (err) {
-      this.githubAppError = err instanceof Error ? err.message : 'Check failed';
-    } finally {
-      this.githubAppLoading = false;
-    }
-  }
-
-  private async discoverGitHubInstallation(): Promise<void> {
-    this.githubAppLoading = true;
-    this.githubAppError = null;
-    try {
-      const res = await apiFetch('/api/v1/github-app/installations/discover', { method: 'POST' });
-      if (!res.ok) {
-        const data = (await res.json().catch(() => ({}))) as { message?: string };
-        throw new Error(data.message || `Failed to discover installations (${res.status})`);
-      }
-      // Refresh just the project's GitHub App state without a full reload
-      await this.refreshGitHubAppState();
-    } catch (err) {
-      this.githubAppError = err instanceof Error ? err.message : 'Discovery failed';
-    } finally {
-      this.githubAppLoading = false;
-    }
-  }
-
-  private async refreshGitHubAppState(): Promise<void> {
-    const res = await apiFetch(`/api/v1/projects/${this.projectId}`);
-    if (res.ok) {
-      const project = (await res.json()) as Project;
-      this.githubAppInstallationId = project.githubInstallationId ?? null;
-      this.githubAppStatus = project.githubAppStatus ?? null;
-      this.githubAppPermissions = project.githubPermissions ?? null;
-      // Update the project object in place so renderProjectIcon and other parts reflect the change
-      if (this.project) {
-        this.project = {
-          ...this.project,
-          githubInstallationId: project.githubInstallationId,
-          githubAppStatus: project.githubAppStatus,
-          githubPermissions: project.githubPermissions,
-        };
-      }
-    }
-  }
-
-  private async removeGitHubInstallation(): Promise<void> {
-    if (
-      !(await showConfirm(
-        'Remove GitHub App installation from this project? Agents will fall back to PAT authentication.'
-      ))
-    )
-      return;
-    this.githubAppLoading = true;
-    this.githubAppError = null;
-    try {
-      const res = await apiFetch(`/api/v1/projects/${this.projectId}/github-installation`, {
-        method: 'DELETE',
-      });
-      if (!res.ok) {
-        const data = (await res.json().catch(() => ({}))) as { message?: string };
-        throw new Error(data.message || `Failed to remove installation (${res.status})`);
-      }
-      this.githubAppInstallationId = null;
-      this.githubAppStatus = null;
-      this.githubAppPermissions = null;
-      if (this.project) {
-        this.project = {
-          ...this.project,
-          githubInstallationId: undefined,
-          githubAppStatus: undefined,
-          githubPermissions: undefined,
-        };
-      }
-    } catch (err) {
-      this.githubAppError = err instanceof Error ? err.message : 'Remove failed';
-    } finally {
-      this.githubAppLoading = false;
-    }
+  private renderJiraSection() {
+    if (!jiraIntegrationEnabled() || !this.project || !this.jiraCardLoaded) return nothing;
+    return html`<scion-project-jira-card .projectId=${this.project.id}></scion-project-jira-card>`;
   }
 
   private renderConfigSection() {
@@ -3172,6 +3458,7 @@ export class ScionPageProjectSettings extends LitElement {
 
           <sl-tab-panel name="general">
             <div class="config-form">
+              ${this.renderDefaultBranchField()}
               <div
                 class="config-field ${this.isHubDefault('scion.io/default-template')
                   ? 'hub-inherited'
@@ -3354,16 +3641,26 @@ export class ScionPageProjectSettings extends LitElement {
                 class="config-field ${this.isHubDefault('scion.io/telemetry-enabled')
                   ? 'hub-inherited'
                   : ''}"
+                data-testid="project-telemetry-field"
               >
                 <label>Telemetry ${this.renderHubIndicator('scion.io/telemetry-enabled')}</label>
                 <sl-select
-                  value=${this.configTelemetryEnabled === true
+                  data-testid="project-telemetry-select"
+                  value=${this.isTelemetryLockedByHub()
                     ? 'enabled'
-                    : this.configTelemetryEnabled === false
-                      ? 'disabled'
-                      : 'inherit'}
-                  ?disabled=${!canEdit}
+                    : this.configTelemetryEnabled === true
+                      ? 'enabled'
+                      : this.configTelemetryEnabled === false
+                        ? 'disabled'
+                        : 'inherit'}
+                  help-text=${this.isTelemetryLockedByHub()
+                    ? this.isTelemetryShadowedDisabled()
+                      ? 'Required by hub operator. Project setting (Disabled) is overridden.'
+                      : 'Required by hub operator'
+                    : nothing}
+                  ?disabled=${!canEdit || this.isTelemetryLockedByHub()}
                   @sl-change=${(e: Event) => {
+                    if (this.isTelemetryLockedByHub()) return;
                     const val = (e.target as HTMLSelectElement).value;
                     this.configTelemetryEnabled =
                       val === 'enabled' ? true : val === 'disabled' ? false : null;
@@ -3380,11 +3677,45 @@ export class ScionPageProjectSettings extends LitElement {
                   <sl-option value="enabled">Enabled</sl-option>
                   <sl-option value="disabled">Disabled</sl-option>
                 </sl-select>
-                <span class="field-help"
-                  >Controls telemetry for agents in this project. "Use hub default" inherits the
-                  server-level setting.</span
-                >
+                ${this.isTelemetryLockedByHub()
+                  ? nothing
+                  : html`<span class="field-help"
+                      >Controls telemetry for agents in this project. "Use hub default" inherits the
+                      server-level setting.</span
+                    >`}
               </div>
+
+              ${trajectoryCaptureEnabled()
+                ? html`<div class="config-field" data-testid="project-trajectory-capture-field">
+                    <label>Trajectory Capture</label>
+                    <sl-select
+                      data-testid="project-trajectory-capture-select"
+                      value=${this.isTrajectoryCaptureLockedByHub()
+                        ? 'full'
+                        : this.configTrajectoryCapture || 'full'}
+                      help-text=${this.isTrajectoryCaptureLockedByHub()
+                        ? this.isTrajectoryCaptureShadowedOptOut()
+                          ? 'Enforced by Hub policy. Stored project opt-out is overridden.'
+                          : 'Enforced by Hub policy'
+                        : nothing}
+                      ?disabled=${!canEdit || this.isTrajectoryCaptureLockedByHub()}
+                      @sl-change=${(e: Event) => {
+                        if (this.isTrajectoryCaptureLockedByHub()) return;
+                        this.configTrajectoryCapture = (e.target as HTMLSelectElement).value;
+                      }}
+                    >
+                      <sl-option value="full">Full (default)</sl-option>
+                      <sl-option value="metadata_only">Metadata only</sl-option>
+                      <sl-option value="off">Off</sl-option>
+                    </sl-select>
+                    ${this.isTrajectoryCaptureLockedByHub()
+                      ? nothing
+                      : html`<span class="field-help"
+                          >Controls raw harness trajectory capture for agents in this project.
+                          Defaults to Full.</span
+                        >`}
+                  </div>`
+                : nothing}
 
               <div
                 class="config-field ${this.isHubDefault('scion.io/auto-expose-ports-enabled')
@@ -3637,7 +3968,8 @@ export class ScionPageProjectSettings extends LitElement {
           <sl-tab-panel name="limits">
             <div class="config-form">
               <span class="field-help" style="display: block; margin-bottom: 0.25rem;"
-                >Applied to new agents unless overridden by template or agent config.</span
+                >Applied to new agents unless overridden by template or agent config. Turn and
+                model-call limits are cooperative budget guardrails, not a security boundary.</span
               >
 
               ${this.renderCountLimitField(
@@ -3684,8 +4016,59 @@ export class ScionPageProjectSettings extends LitElement {
                     this.configDefaultMaxDuration = (e.target as HTMLInputElement).value;
                   }}
                 ></sl-input>
-                <span class="field-help">Maximum execution time (Go duration format).</span>
+                <span class="field-help"
+                  >Maximum execution time (Go duration
+                  format).${this.hubCeiling('scion.io/default-max-duration')
+                    ? ` Hub ceiling: ${this.hubCeiling('scion.io/default-max-duration')}.`
+                    : ''}</span
+                >
               </div>
+
+              ${this.tokenBudgetsFlagEnabled
+                ? html`
+                    <div class="config-field" data-testid="project-unmeasured-policy-field">
+                      <label>Unmeasured Harness Policy</label>
+                      <sl-select
+                        data-testid="project-unmeasured-policy-select"
+                        value=${this.configUsageUnmeasuredPolicy || 'allow'}
+                        ?disabled=${!canEdit}
+                        @sl-change=${(e: Event) => {
+                          this.configUsageUnmeasuredPolicy = (e.target as HTMLSelectElement).value;
+                        }}
+                      >
+                        <sl-option value="allow">Allow (default)</sl-option>
+                        <sl-option value="deny">Deny</sl-option>
+                      </sl-select>
+                      <span class="field-help"
+                        >Controls whether agents using an unmeasured harness (or windows with
+                        unpriced metered events on USD cost budgets) may launch when an active
+                        blocking budget cap applies. <strong>Allow</strong> proceeds with a coverage
+                        warning; <strong>Deny</strong> refuses launches until measured or priced
+                        (notify-only shadow caps and shell execution containers are
+                        unaffected).</span
+                      >
+                    </div>
+
+                    <div
+                      style="margin-top: 1.25rem;"
+                      data-testid="project-settings-token-budgets-section"
+                    >
+                      <scion-token-budgets-panel
+                        heading="Project Budgets"
+                        emptyMessage="No project budgets configured."
+                        .budgets=${this.projectBudgets}
+                        .unmeasuredPolicy=${this.settings?.usageUnmeasuredPolicy || 'allow'}
+                        ?loading=${this.projectBudgetsLoading}
+                        .error=${this.projectBudgetsError}
+                        ?canOverride=${canEdit}
+                        overrideEndpointBase="/api/v1/projects/${encodeURIComponent(
+                          this.projectId
+                        )}/usage/budgets"
+                        @budgets-refresh=${() => this.loadProjectBudgets()}
+                      ></scion-token-budgets-panel>
+                    </div>
+                  `
+                : nothing}
             </div>
           </sl-tab-panel>
 
@@ -3802,6 +4185,7 @@ export class ScionPageProjectSettings extends LitElement {
 
         ${canEdit && this.activeConfigTab !== 'brokers'
           ? html`
+              ${this.renderSettingsConflictBanner()}
               <div class="config-actions">
                 ${this.renderSettingsError()}
                 ${this.settingsSuccess
@@ -3823,53 +4207,80 @@ export class ScionPageProjectSettings extends LitElement {
     `;
   }
 
+  private openSecretsTab(): void {
+    this.activeResourcesTab = 'secrets';
+    void this.updateComplete.then(() => {
+      const tabGroup = this.shadowRoot?.querySelector<
+        HTMLElement & { show?: (panel: string) => void }
+      >('#project-resources-tabs');
+      tabGroup?.show?.('secrets');
+      this.shadowRoot
+        ?.querySelector<HTMLElement>('#project-resources-section')
+        ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  }
+
   private renderResourcesSection() {
     const canEdit = canAny(this.project!._capabilities, 'update', 'manage');
     if (!canEdit) return '';
 
+    const effectiveResourcesTab =
+      this.activeResourcesTab === 'system-one-instances' && !this.canManageSystemOneInstances
+        ? 'env-vars'
+        : this.activeResourcesTab;
+
     return html`
-      <div class="section">
+      <div class="section" id="project-resources-section">
         <h2>Project Resources</h2>
         <p>Project-scoped resources available to agents.</p>
 
         <sl-tab-group
+          id="project-resources-tabs"
           @sl-tab-show=${(e: CustomEvent) => {
             this.activeResourcesTab = (e.detail as { name: string }).name;
           }}
         >
-          <sl-tab slot="nav" panel="env-vars" ?active=${this.activeResourcesTab === 'env-vars'}
+          <sl-tab slot="nav" panel="env-vars" ?active=${effectiveResourcesTab === 'env-vars'}
             >Environment Variables</sl-tab
           >
-          <sl-tab slot="nav" panel="secrets" ?active=${this.activeResourcesTab === 'secrets'}
+          <sl-tab slot="nav" panel="secrets" ?active=${effectiveResourcesTab === 'secrets'}
             >Secrets</sl-tab
           >
-          <sl-tab
-            slot="nav"
-            panel="shared-dirs"
-            ?active=${this.activeResourcesTab === 'shared-dirs'}
+          <sl-tab slot="nav" panel="shared-dirs" ?active=${effectiveResourcesTab === 'shared-dirs'}
             >Shared Directories</sl-tab
           >
-          <sl-tab slot="nav" panel="templates" ?active=${this.activeResourcesTab === 'templates'}
+          <sl-tab slot="nav" panel="templates" ?active=${effectiveResourcesTab === 'templates'}
             >Templates</sl-tab
           >
           <sl-tab
             slot="nav"
             panel="harness-configs"
-            ?active=${this.activeResourcesTab === 'harness-configs'}
+            ?active=${effectiveResourcesTab === 'harness-configs'}
             >Harness Configs</sl-tab
           >
           <sl-tab
             slot="nav"
             panel="pre-start-hooks"
-            ?active=${this.activeResourcesTab === 'pre-start-hooks'}
+            ?active=${effectiveResourcesTab === 'pre-start-hooks'}
             >Pre-Start Hooks</sl-tab
           >
-          <sl-tab slot="nav" panel="gcp-sa" ?active=${this.activeResourcesTab === 'gcp-sa'}
+          <sl-tab slot="nav" panel="gcp-sa" ?active=${effectiveResourcesTab === 'gcp-sa'}
             >GCP Service Accounts</sl-tab
           >
-          <sl-tab slot="nav" panel="skills" ?active=${this.activeResourcesTab === 'skills'}
+          <sl-tab slot="nav" panel="skills" ?active=${effectiveResourcesTab === 'skills'}
             >Skills</sl-tab
           >
+          ${this.canManageSystemOneInstances
+            ? html`
+                <sl-tab
+                  slot="nav"
+                  panel="system-one-instances"
+                  ?active=${effectiveResourcesTab === 'system-one-instances'}
+                  data-tab-system-one-instances
+                  >System One instances</sl-tab
+                >
+              `
+            : nothing}
 
           <sl-tab-panel name="env-vars">
             <scion-env-var-list
@@ -3916,6 +4327,20 @@ export class ScionPageProjectSettings extends LitElement {
               scopeId=${this.projectId}
             ></scion-injected-skills-panel>
           </sl-tab-panel>
+
+          ${this.canManageSystemOneInstances
+            ? html`
+                <sl-tab-panel name="system-one-instances">
+                  ${effectiveResourcesTab === 'system-one-instances'
+                    ? html`
+                        <scion-project-system-one-instances-panel
+                          projectId=${this.projectId}
+                        ></scion-project-system-one-instances-panel>
+                      `
+                    : nothing}
+                </sl-tab-panel>
+              `
+            : nothing}
         </sl-tab-group>
       </div>
     `;
@@ -3995,7 +4420,7 @@ export class ScionPageProjectSettings extends LitElement {
   }
 
   private renderPreStartHooksContent() {
-    const canEdit = canAny(this.project!._capabilities, 'update', 'manage');
+    const canEdit = can(this.project!._capabilities, 'manage_pre_start_hooks');
     return html`
       <div class="section-header" style="margin-bottom: 1rem;">
         <div class="section-header-text">
@@ -4068,6 +4493,123 @@ export class ScionPageProjectSettings extends LitElement {
     }
   }
 
+  private renderDefaultBranchField(): TemplateResult | typeof nothing {
+    if (!this.project?.gitRemote) return nothing;
+    const canUpdate = can(this.project._capabilities, 'update');
+    const stored = (this.project.labels?.[LABEL_DEFAULT_BRANCH] ?? '').trim();
+    const trimmed = this.defaultBranchInput.trim();
+    const clientError = validateDefaultBranchInput(this.defaultBranchInput);
+    const unchanged = trimmed === stored;
+
+    return html`
+      <div class="config-field default-branch-field" data-testid="default-branch-field">
+        <div class="default-branch-row">
+          <sl-input
+            label="Default Branch"
+            placeholder="main"
+            .value=${this.defaultBranchInput}
+            ?disabled=${!canUpdate || this.defaultBranchSaving}
+            clearable
+            @sl-input=${(e: Event): void => {
+              this.defaultBranchInput = (e.target as HTMLInputElement).value;
+              this.defaultBranchError = null;
+              this.defaultBranchSuccess = null;
+            }}
+            @sl-clear=${(): void => {
+              this.defaultBranchInput = '';
+              this.defaultBranchError = null;
+              this.defaultBranchSuccess = null;
+            }}
+            @keydown=${(e: KeyboardEvent): void => {
+              if (
+                e.key === 'Enter' &&
+                canUpdate &&
+                !this.defaultBranchSaving &&
+                !unchanged &&
+                clientError === null
+              ) {
+                e.preventDefault();
+                void this.handleSaveDefaultBranch();
+              }
+            }}
+          ></sl-input>
+          ${canUpdate
+            ? html`
+                <sl-button
+                  variant="primary"
+                  size="small"
+                  ?loading=${this.defaultBranchSaving}
+                  ?disabled=${this.defaultBranchSaving || unchanged || clientError !== null}
+                  @click=${(): void => {
+                    void this.handleSaveDefaultBranch();
+                  }}
+                >
+                  Save
+                </sl-button>
+              `
+            : nothing}
+        </div>
+        ${clientError
+          ? html`<span class="field-help field-help-error" role="alert">${clientError}</span>`
+          : this.defaultBranchError
+            ? html`<span class="field-help field-help-error" role="alert"
+                >${this.defaultBranchError}</span
+              >`
+            : this.defaultBranchSuccess
+              ? html`<span class="field-help field-help-success" role="status"
+                  >${this.defaultBranchSuccess}</span
+                >`
+              : html`<span class="field-help"
+                  >Branch cloned for new agents (defaults to <code>main</code> when empty). Existing
+                  agents and an already-cloned shared workspace keep their current branch.</span
+                >`}
+      </div>
+    `;
+  }
+
+  private async handleSaveDefaultBranch(): Promise<void> {
+    if (!this.project?.gitRemote) return;
+    const clientError = validateDefaultBranchInput(this.defaultBranchInput);
+    if (clientError) {
+      this.defaultBranchError = clientError;
+      return;
+    }
+
+    const trimmed = this.defaultBranchInput.trim();
+    this.defaultBranchSaving = true;
+    this.defaultBranchError = null;
+    this.defaultBranchSuccess = null;
+
+    try {
+      const response = await apiFetch(`/api/v1/projects/${this.projectId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          labels: {
+            [LABEL_DEFAULT_BRANCH]: trimmed || null,
+          },
+        }),
+      });
+      if (!response.ok) {
+        throw new Error(await extractApiError(response, 'Failed to update default branch'));
+      }
+      const updated = (await response.json()) as Project;
+      // Prefer _capabilities from the PATCH response when present; fall back to current
+      // project capabilities when the response omits them.
+      const caps = updated._capabilities ?? this.project?._capabilities;
+      this.project = caps ? { ...updated, _capabilities: caps } : updated;
+      this.defaultBranchInput = this.project.labels?.[LABEL_DEFAULT_BRANCH] ?? '';
+      this.defaultBranchSuccess = trimmed
+        ? `Default branch saved (${trimmed}).`
+        : 'Default branch cleared (defaults to main).';
+    } catch (err) {
+      this.defaultBranchError =
+        err instanceof Error ? err.message : 'Failed to update default branch';
+    } finally {
+      this.defaultBranchSaving = false;
+    }
+  }
+
   private async handleSetDefaultBroker(brokerId: string): Promise<void> {
     try {
       const response = await apiFetch(`/api/v1/projects/${this.projectId}`, {
@@ -4079,8 +4621,9 @@ export class ScionPageProjectSettings extends LitElement {
         throw new Error(await extractApiError(response, 'Failed to set default broker'));
       }
       const updated = (await response.json()) as Project;
-      // Preserve _capabilities from the current project since PATCH responses may omit them
-      const caps = this.project?._capabilities || updated._capabilities;
+      // Prefer _capabilities from the PATCH response when present; fall back to current
+      // project capabilities when the response omits them.
+      const caps = updated._capabilities ?? this.project?._capabilities;
       this.project = caps ? { ...updated, _capabilities: caps } : updated;
     } catch (err) {
       console.error('Failed to set default broker:', err);
@@ -4306,7 +4849,7 @@ export class ScionPageProjectSettings extends LitElement {
 
   /** After a leave that kept access, reload: the capabilities may have changed. */
   private onProjectLeft(e: CustomEvent<ProjectLeftDetail>): void {
-    if (e.detail.result.remainingAccess !== 'none') void this.loadProject(true);
+    if (e.detail.result.remainingAccess !== 'none') void this.loadProject();
   }
 
   /** The leave dialog's Transfer ownership link: the members editor's transfer dialog. */

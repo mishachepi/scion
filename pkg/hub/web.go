@@ -282,6 +282,11 @@ type WebServerConfig struct {
 	// event. Defaults to config.SSEDefaultHeartbeatInterval (30s) when zero
 	// or negative.
 	SSEHeartbeatInterval time.Duration
+	// SSEMaxStreamsPerUser is the maximum concurrent events streams one user
+	// may hold on this hub instance (ptone/scion#5232). Defaults to
+	// config.SSEDefaultMaxStreamsPerUser (8) when zero; negative disables
+	// the cap (tests).
+	SSEMaxStreamsPerUser int
 
 	// PerfTrace turns on performance tracing for the SSE endpoint
 	// (server.hub.perf_trace): connect-time wildcard expansion and subject
@@ -323,9 +328,9 @@ type WebServer struct {
 	startTime      time.Time
 	log            *slog.Logger // subsystem logger for hub.web
 
-	// contentHostGuard is the mounted hub's content host guard, applied
-	// outermost by buildHandler (SetContentHostGuard), or nil.
-	contentHostGuard func(http.Handler) http.Handler
+	// hostRoleGuard is the mounted hub's host-role guard, applied
+	// outermost by buildHandler (SetHostRoleGuard), or nil.
+	hostRoleGuard func(http.Handler) http.Handler
 
 	// sessionCodecs are sessionStore's codecs, active generation first.
 	sessionCodecs []securecookie.Codec
@@ -362,7 +367,7 @@ type WebServer struct {
 	// test identity row (kind test_fixture or a reserved-domain email),
 	// for classifyTestIdentitySession's fast path; see the soundness note
 	// there.
-	testIdentityKinds testFixtureClampCache
+	testIdentityKinds webTestIdentityKindCache
 
 	// fingerprintedAssets holds the request paths (/assets/x-<hash>.js) of
 	// the files Vite fingerprinted, read from its build manifest when assets
@@ -891,6 +896,14 @@ func NewWebServer(cfg WebServerConfig) *WebServer {
 		ws.devSignIn = newDevSignInCodes()
 	}
 
+	maxStreamsPerUser := cfg.SSEMaxStreamsPerUser
+	if maxStreamsPerUser == 0 {
+		maxStreamsPerUser = config.SSEDefaultMaxStreamsPerUser
+	} else if maxStreamsPerUser < 0 {
+		maxStreamsPerUser = 0
+	}
+	ws.streams.SetMaxStreamsPerUser(maxStreamsPerUser)
+
 	// Initialize session store
 	ring := cfg.SigningRing
 	if ring == nil {
@@ -1075,7 +1088,7 @@ func (ws *WebServer) resaveUnderActiveGeneration(w http.ResponseWriter, r *http.
 // suspended-user checks run first.
 func (ws *WebServer) keyringResaveMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if len(ws.sessionCodecs) > 1 && !isPublicRoute(r.URL.Path) && getWebSessionUser(r.Context()) != nil {
+		if len(ws.sessionCodecs) > 1 && !isPublicRequest(r) && getWebSessionUser(r.Context()) != nil {
 			if session, err := ws.sessionStore.Get(r, webSessionName); err == nil {
 				ws.resaveUnderActiveGeneration(w, r, session)
 			}
@@ -1308,10 +1321,21 @@ func (ws *WebServer) MountHubAPI(hubHandler http.Handler, hubShutdown func(conte
 	// (hub + web on the same port). Without this, the SPA catch-all "/"
 	// intercepts /.well-known/ requests and returns HTML instead of JSON.
 	ws.mux.Handle("/.well-known/", hubHandler)
+	// Forward SCIM 2.0 provisioning endpoints (both bare /scim/v2 and
+	// /scim/v2/*) directly to the Hub handler without sessionToBearerMiddleware
+	// or gzip compression so RFC 7644 application/scim+json traffic stays
+	// strictly isolated from web sessions.
+	ws.mux.Handle("/scim/v2", hubHandler)
+	ws.mux.Handle("/scim/v2/", hubHandler)
 	// Forward /readyz to the hub handler so readiness checks work via the
 	// public URL. The hub mux already has handleReadyz registered, and
 	// /readyz is in isHealthEndpoint() so auth middleware allows it through.
 	ws.mux.Handle("/readyz", hubHandler)
+	// Forward /github-app/setup (exact path) to the hub handler so GitHub's
+	// post-install redirect reaches handleGitHubAppSetup on the combined
+	// web+hub server instead of falling through to the SPA catch-all.
+	// /github-app/installed and any other /github-app/* paths stay on the SPA.
+	ws.mux.Handle("/github-app/setup", hubHandler)
 }
 
 // sessionToBearerMiddleware bridges cookie-based web sessions to the
@@ -1664,6 +1688,7 @@ func (ws *WebServer) registerRoutes() {
 	ws.mux.HandleFunc("/brand/", ws.handleBrandAsset)
 	ws.mux.HandleFunc("/manifest.webmanifest", ws.handleWebManifest)
 	// Auth routes (no session auth required)
+	ws.mux.HandleFunc("/auth/login", ws.handleOAuthLogin)
 	ws.mux.HandleFunc("/auth/login/", ws.handleOAuthLogin)
 	ws.mux.HandleFunc("/auth/callback/", ws.handleOAuthCallback)
 	ws.mux.HandleFunc("/auth/logout", ws.handleLogout)
@@ -2167,29 +2192,41 @@ func (ws *WebServer) prefetchPageData(r *http.Request) template.JS {
 		}
 	}
 
-	// Prefetch API data if Hub is mounted and the route maps to an API path.
-	if apiPath := resolveAPIPath(r.URL.Path); apiPath != "" && ws.hubHandler != nil {
-		if body, ok := ws.prefetchHubGET(r.Context(), apiPath, accessToken); ok {
-			var apiData interface{}
-			if err := json.Unmarshal(body, &apiData); err == nil {
-				envelope.Data = apiData
+	// Prefetch API data and resolved experiments under one shared 2-second
+	// deadline (ptone/scion#5699) so the worst-case shell delay stays bounded
+	// at 2 seconds across both in-process calls.
+	const prefetchBudget = 2 * time.Second
+	apiPath := resolveAPIPath(r.URL.Path)
+	wantPageData := apiPath != "" && ws.hubHandler != nil
+	wantExperiments := envelope.User != nil && accessToken != "" && ws.hubHandler != nil
+	if wantPageData || wantExperiments {
+		prefetchCtx, cancel := context.WithTimeout(r.Context(), prefetchBudget)
+		defer cancel()
+
+		// Prefetch API data if Hub is mounted and the route maps to an API path.
+		if wantPageData {
+			if body, ok := ws.prefetchHubGET(prefetchCtx, apiPath, accessToken); ok {
+				var apiData interface{}
+				if err := json.Unmarshal(body, &apiData); err == nil {
+					envelope.Data = apiData
+				}
 			}
 		}
-	}
 
-	// Embed the resolved experiment map (ptone/scion#2489), so the client
-	// can skip its boot request for GET /api/v1/experiments. Only for a
-	// signed-in shell with a session hub token, and only through that
-	// endpoint itself, called in-process as the session user: the hub's own
-	// route authorization decides, exactly as for the client's request. An
-	// anonymous shell (login, invite, a visitor without a session) never
-	// carries it; any non-200 answer leaves it out and the client falls
-	// back to its own request.
-	if envelope.User != nil && accessToken != "" && ws.hubHandler != nil {
-		if body, ok := ws.prefetchHubGET(r.Context(), "/api/v1/experiments", accessToken); ok {
-			var exp experimentsResponse
-			if err := json.Unmarshal(body, &exp); err == nil && exp.Experiments != nil {
-				envelope.Experiments = exp.Experiments
+		// Embed the resolved experiment map (ptone/scion#2489), so the client
+		// can skip its boot request for GET /api/v1/experiments. Only for a
+		// signed-in shell with a session hub token, and only through that
+		// endpoint itself, called in-process as the session user: the hub's own
+		// route authorization decides, exactly as for the client's request. An
+		// anonymous shell (login, invite, a visitor without a session) never
+		// carries it; any non-200 answer leaves it out and the client falls
+		// back to its own request.
+		if wantExperiments {
+			if body, ok := ws.prefetchHubGET(prefetchCtx, "/api/v1/experiments", accessToken); ok {
+				var exp experimentsResponse
+				if err := json.Unmarshal(body, &exp); err == nil && exp.Experiments != nil {
+					envelope.Experiments = exp.Experiments
+				}
 			}
 		}
 	}
@@ -2205,15 +2242,18 @@ func (ws *WebServer) prefetchPageData(r *http.Request) template.JS {
 
 // prefetchHubGET serves a synthetic GET for apiPath through the mounted Hub
 // API in-process, with accessToken (if any) as the bearer token, and
-// returns the body of a 200 answer. It has a 2-second deadline. The shell
-// head is already sent when this runs (spaHandler), so a panic here must
-// not cut the document short: it degrades to no data, like a timeout or an
-// error status. parent is used for cancellation only: the request's
-// identity comes from the Authorization header alone (the web session user
-// lives under a context key the hub does not read), so the token decides.
-func (ws *WebServer) prefetchHubGET(parent context.Context, apiPath, accessToken string) ([]byte, bool) {
-	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
-	defer cancel()
+// returns the body of a 200 answer. Callers supply the deadline on ctx
+// (prefetchPageData shares one 2-second deadline across all prefetches for a
+// shell). The shell head is already sent when this runs (spaHandler), so a
+// panic here must not cut the document short: it degrades to no data, like a
+// timeout or an error status. ctx is used for cancellation and deadline only:
+// the request's identity comes from the Authorization header alone (the web
+// session user lives under a context key the hub does not read), so the token
+// decides.
+func (ws *WebServer) prefetchHubGET(ctx context.Context, apiPath, accessToken string) ([]byte, bool) {
+	if ctx.Err() != nil {
+		return nil, false
+	}
 
 	apiReq, err := http.NewRequestWithContext(ctx, http.MethodGet, apiPath, nil)
 	if err != nil {
@@ -2227,7 +2267,7 @@ func (ws *WebServer) prefetchHubGET(parent context.Context, apiPath, accessToken
 		defer func() {
 			if p := recover(); p != nil {
 				panicked = true
-				ws.logger().Error("SPA shell page data prefetch panicked; rendering the shell without it", "path", apiPath, "panic", p)
+				ws.logger().Error("SPA shell page data prefetch panicked; rendering the shell without it", "path", apiPath, "panic_type", fmt.Sprintf("%T", p))
 			}
 		}()
 		ws.hubHandler.ServeHTTP(rec, apiReq)
@@ -2427,6 +2467,27 @@ func (ws *WebServer) sseMaxAge() time.Duration {
 	return config.JitterLifetime(base, 1, u())
 }
 
+// sseWriteTimeout bounds a single SSE frame write + flush so an abandoned
+// proxy or stalled TCP connection fails promptly instead of blocking the
+// handler goroutine indefinitely (ptone/scion#5109).
+const sseWriteTimeout = 10 * time.Second
+
+// writeSSEFrame writes frame to w and flushes it under a bounded per-write
+// deadline, clearing the deadline afterward so idle intervals remain
+// unbounded. ResponseWriters that do not support deadlines (such as
+// httptest.ResponseRecorder) are handled transparently.
+func writeSSEFrame(w http.ResponseWriter, flusher http.Flusher, rc *http.ResponseController, frame string) (int, error) {
+	deadlineSet := rc != nil && rc.SetWriteDeadline(time.Now().Add(sseWriteTimeout)) == nil
+	n, err := fmt.Fprint(w, frame)
+	if err == nil {
+		flusher.Flush()
+	}
+	if deadlineSet {
+		_ = rc.SetWriteDeadline(time.Time{})
+	}
+	return n, err
+}
+
 // handleSSE serves the Server-Sent Events endpoint. It subscribes to the
 // configured EventPublisher and streams matching events to the browser.
 //
@@ -2559,17 +2620,22 @@ func (ws *WebServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 		ws.logger().Debug("Failed to clear write deadline for SSE", "error", err)
 	}
 
-	// Install the subscription before flushing headers: EventSource can start
-	// its metadata snapshot as soon as the client observes the open stream.
-	ch, unsubscribe := ws.events.Subscribe(subjects...)
-	defer unsubscribe()
-
-	// Register the stream (ptone/scion#5227) and close it on every exit
-	// path below, with the reason set where the loop returns. A panic is
-	// reported as a client close.
-	stream := ws.streams.Register(eventStreamKeyFromRequest(r), len(subjects))
+	// Register the stream before subscribing (ptone/scion#5227, #5231, #5232):
+	// if this request supersedes an earlier stream with the same
+	// (user, browser, tab, kind) key or exceeds the per-user cap, the older
+	// stream is signaled to close before the new subscription is installed.
+	// Close runs on every exit path below, with the reason set where the loop
+	// returns; a panic is reported as a client close.
+	stream := ws.streams.RegisterWithLogger(eventStreamKeyFromRequest(r), len(subjects), ws.logger())
 	closeReason := eventstreams.CloseClient
 	defer func() { stream.Close(closeReason, ws.logger()) }()
+
+	// Install the subscription before flushing headers: EventSource can start
+	// its metadata snapshot as soon as the client observes the open stream.
+	// Opt into stalled-subscriber eviction: browser SSE clients reconnect and
+	// resync on EOF.
+	ch, wasEvicted, unsubscribe := subscribeEvictable(ws.events, subjects...)
+	defer unsubscribe()
 
 	// The stream also ends when the server begins shutting down, so it
 	// does not hold the HTTP drain (ptone/scion#5054).
@@ -2674,8 +2740,12 @@ func (ws *WebServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 		select {
 		case evt, ok := <-ch:
 			if !ok {
-				// Publisher closed
-				closeReason = eventstreams.ClosePublisher
+				if wasEvicted() {
+					closeReason = eventstreams.CloseEvicted
+				} else {
+					// Publisher closed
+					closeReason = eventstreams.ClosePublisher
+				}
 				return
 			}
 			if drainMembership() {
@@ -2694,9 +2764,15 @@ func (ws *WebServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 			//   data: {"subject":"project.xxx.agent.created","data":{...}}
 			// The client's SSEClient listens for event type "update" and
 			// the StateManager parses the subject to route the event.
-			n, _ := fmt.Fprintf(w, "id: %d\nevent: update\ndata: {\"subject\":%q,\"data\":%s}\n\n",
-				eventID, evt.Subject, evt.Data)
-			flusher.Flush()
+			n, writeErr := writeSSEFrame(w, flusher, rc, fmt.Sprintf("id: %d\nevent: update\ndata: {\"subject\":%q,\"data\":%s}\n\n",
+				eventID, evt.Subject, evt.Data))
+			if writeErr != nil {
+				if n > 0 {
+					stream.RecordBytes(n)
+				}
+				closeReason = eventstreams.CloseClient
+				return
+			}
 			stream.RecordEvent(n)
 			if trace != nil {
 				trace.addSSEEvent(time.Since(writeStart))
@@ -2705,6 +2781,17 @@ func (ws *WebServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 			if recheckMembership(evt, ok) {
 				return
 			}
+		case reason := <-stream.Evicted():
+			supersededReason := "tab"
+			if reason == eventstreams.CloseCap {
+				supersededReason = "cap"
+			}
+			n, _ := writeSSEFrame(w, flusher, rc, fmt.Sprintf("event: superseded\ndata: {\"reason\":%q}\n\n", supersededReason))
+			if n > 0 {
+				stream.RecordBytes(n)
+			}
+			closeReason = reason
+			return
 		case <-heartbeat.C:
 			if tiSession && !ws.sseTestIdentitySessionStillValid(r) {
 				closeReason = eventstreams.CloseSessionEnded
@@ -2713,9 +2800,14 @@ func (ws *WebServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 			// A named event rather than an SSE comment: browsers never pass
 			// comments to page code, so the client could not observe them.
 			// No id line, so Last-Event-ID and update ids are unaffected.
-			n, _ := fmt.Fprintf(w, "event: heartbeat\ndata: %d\n\n", time.Now().UnixMilli())
-			flusher.Flush()
-			stream.RecordBytes(n)
+			n, writeErr := writeSSEFrame(w, flusher, rc, fmt.Sprintf("event: heartbeat\ndata: %d\n\n", time.Now().UnixMilli()))
+			if n > 0 {
+				stream.RecordBytes(n)
+			}
+			if writeErr != nil {
+				closeReason = eventstreams.CloseClient
+				return
+			}
 		case <-tiDeadline:
 			closeReason = eventstreams.CloseSessionEnded
 			return
@@ -2723,9 +2815,10 @@ func (ws *WebServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 			// Send a reconnect hint so clients can distinguish a
 			// server-initiated close from an error, then return to
 			// close the connection cleanly.
-			n, _ := fmt.Fprintf(w, "event: reconnect\ndata: {}\n\n")
-			flusher.Flush()
-			stream.RecordBytes(n)
+			n, _ := writeSSEFrame(w, flusher, rc, "event: reconnect\ndata: {}\n\n")
+			if n > 0 {
+				stream.RecordBytes(n)
+			}
 			closeReason = eventstreams.CloseMaxAge
 			return
 		case <-streamCtx.Done():
@@ -2788,10 +2881,11 @@ func sseUserMessageSubject(subject string) (subjectAgentID string, agentSubject,
 // sseUserMessage holds the UserMessageEvent fields the visibility rules
 // read.
 type sseUserMessage struct {
-	ThreadID    string `json:"threadId"`
-	AgentID     string `json:"agentId"`
-	SenderID    string `json:"senderId"`
-	RecipientID string `json:"recipientId"`
+	ThreadID       string `json:"threadId"`
+	ConversationID string `json:"conversationId"`
+	AgentID        string `json:"agentId"`
+	SenderID       string `json:"senderId"`
+	RecipientID    string `json:"recipientId"`
 }
 
 // decodeSSEUserMessage decodes a user message payload. ok is false when it
@@ -2801,8 +2895,10 @@ func decodeSSEUserMessage(data []byte) (msg sseUserMessage, ok bool) {
 	return msg, json.Unmarshal(data, &msg) == nil
 }
 
-// sseDMRuleAllows applies the DM rule: a "dm:" thread goes only to users
-// named in the DM key; any other thread passes.
+// sseDMRuleAllows applies the DM rule for events without a conversationId:
+// a "dm:" thread goes only to users named in the DM key; any other thread
+// passes. When conversationId is present, sseMessageViewer.dmAllows resolves
+// the conversation and checks its kind and participants instead.
 func sseDMRuleAllows(msg sseUserMessage, userID string) bool {
 	if !strings.HasPrefix(msg.ThreadID, "dm:") {
 		return true
@@ -2832,10 +2928,17 @@ type sseMessageViewer struct {
 	// attach anywhere.
 	decideAttach func(agentID string) (allowed, cacheable bool)
 	attach       map[string]bool
+	// decideDM reports whether the caller passes the DM privacy rule for
+	// conversationID and whether that answer may be cached.
+	decideDM  func(conversationID string) (allowed, cacheable bool)
+	dmAllowed map[string]bool
 }
 
 func (ws *WebServer) newSSEMessageViewer(r *http.Request) *sseMessageViewer {
-	v := &sseMessageViewer{attach: map[string]bool{}}
+	v := &sseMessageViewer{
+		attach:    map[string]bool{},
+		dmAllowed: map[string]bool{},
+	}
 	su := getWebSessionUser(r.Context())
 	if su == nil {
 		return v
@@ -2855,6 +2958,31 @@ func (ws *WebServer) newSSEMessageViewer(r *http.Request) *sseMessageViewer {
 		}
 		return agentFullHistoryDecide(ctx, ws.authzService, identity, agent).Allowed, true
 	}
+	v.decideDM = func(conversationID string) (bool, bool) {
+		conv, err := ws.store.GetConversation(ctx, conversationID)
+		if err != nil || conv == nil {
+			return false, errors.Is(err, store.ErrNotFound)
+		}
+		if conv.Kind != "direct" {
+			return true, true
+		}
+		if v.userID == "" {
+			return false, true
+		}
+		if isDMParticipant(conv.ExternalRef, v.userID) {
+			return true, true
+		}
+		participants, err := ws.store.ListParticipants(ctx, conv.ID)
+		if err != nil {
+			return false, false
+		}
+		for _, p := range participants {
+			if p.PrincipalKind == "user" && p.PrincipalID == v.userID && p.LeftAt == nil {
+				return true, true
+			}
+		}
+		return false, true
+	}
 	return v
 }
 
@@ -2868,7 +2996,7 @@ func (v *sseMessageViewer) visible(evt Event) bool {
 		return true
 	}
 	msg, ok := decodeSSEUserMessage(evt.Data)
-	if !ok || !sseDMRuleAllows(msg, v.userID) {
+	if !ok || !v.dmAllows(msg) {
 		return false
 	}
 	if v.userID != "" && (msg.SenderID == v.userID || msg.RecipientID == v.userID) {
@@ -2883,6 +3011,26 @@ func (v *sseMessageViewer) visible(evt Event) bool {
 		agentID = subjectAgentID
 	}
 	return agentID != "" && v.hasAttach(agentID)
+}
+
+func (v *sseMessageViewer) dmAllows(msg sseUserMessage) bool {
+	if msg.ConversationID == "" {
+		return sseDMRuleAllows(msg, v.userID)
+	}
+	if allowed, ok := v.dmAllowed[msg.ConversationID]; ok {
+		return allowed
+	}
+	if v.decideDM == nil {
+		return false
+	}
+	allowed, cacheable := v.decideDM(msg.ConversationID)
+	if cacheable {
+		if v.dmAllowed == nil {
+			v.dmAllowed = map[string]bool{}
+		}
+		v.dmAllowed[msg.ConversationID] = allowed
+	}
+	return allowed
 }
 
 func (v *sseMessageViewer) hasAttach(agentID string) bool {
@@ -3339,29 +3487,78 @@ func isStaticAssetPath(p string) bool {
 	return strings.HasPrefix(clean, "/assets/") || strings.HasPrefix(clean, "/shoelace/")
 }
 
+// normalizePublicRoutePath validates rawPath (the escaped request path that
+// http.ServeMux routes on) and returns both rawPath and its percent-decoded
+// form. It returns ok == false for empty or non-rooted paths, literal
+// backslashes, NUL bytes (raw or decoded), malformed percent-encoding, or
+// non-clean escaped paths (dot or empty segments that http.ServeMux would
+// redirect rather than dispatch directly).
+func normalizePublicRoutePath(rawPath string) (raw, decoded string, ok bool) {
+	if rawPath == "" || rawPath[0] != '/' || strings.ContainsAny(rawPath, "\\\x00") {
+		return "", "", false
+	}
+	if cleanStaticPath(rawPath) != rawPath {
+		return "", "", false
+	}
+	dec, err := url.PathUnescape(rawPath)
+	if err != nil || dec == "" || dec[0] != '/' || strings.IndexByte(dec, 0) >= 0 {
+		return "", "", false
+	}
+	return rawPath, dec, true
+}
+
+// isPublicRequest reports whether r targets a public web route, checking the
+// escaped request path that http.ServeMux routes on so auth middleware and
+// routing cannot disagree.
+func isPublicRequest(r *http.Request) bool {
+	if r == nil || r.URL == nil {
+		return false
+	}
+	return isPublicRoute(r.URL.EscapedPath())
+}
+
 // isPublicRoute returns true for routes that do not require authentication.
+//
+// The path is validated in its escaped form (the form http.ServeMux routes on)
+// before matching. For /api/v1/, any clean rooted escaped path routes to the
+// Hub API handler and its own UnifiedAuth middleware, so encoded characters in
+// sub-path parameters (for example port-proxied app URLs) pass through to Hub
+// auth. For all other public routes, the percent-decoded path must also be
+// clean and free of backslashes.
 func isPublicRoute(path string) bool {
+	raw, decoded, ok := normalizePublicRoutePath(path)
+	if !ok {
+		return false
+	}
+	if strings.HasPrefix(raw, "/api/v1/") || raw == "/scim/v2" || strings.HasPrefix(raw, "/scim/v2/") {
+		// Hub API and SCIM 2.0 routes have their own auth (UnifiedAuth
+		// middleware). Let them pass through the Web session auth layer
+		// untouched.
+		return true
+	}
+	if strings.Contains(decoded, "\\") || cleanStaticPath(decoded) != decoded {
+		return false
+	}
 	switch {
-	case path == "/healthz" || path == "/health" || path == "/readyz":
+	case raw == "/healthz" || raw == "/health" || raw == "/readyz":
 		return true
-	case isStaticAssetPath(path):
+	case isStaticAssetPath(raw) && isStaticAssetPath(decoded):
 		return true
-	case strings.HasPrefix(path, "/brand/"):
+	case strings.HasPrefix(raw, "/brand/"):
 		return true
-	case strings.HasPrefix(path, "/auth/"):
+	case strings.HasPrefix(raw, "/auth/"):
 		return true
-	case strings.HasPrefix(path, "/api/v1/"):
-		// Hub API routes have their own auth (UnifiedAuth middleware).
-		// Let them pass through the Web session auth layer untouched.
-		return true
-	case strings.HasPrefix(path, "/.well-known/"):
+	case strings.HasPrefix(raw, "/.well-known/"):
 		// OIDC discovery endpoints must be publicly accessible (unauthenticated).
 		return true
-	case path == "/login":
+	case raw == "/github-app/setup":
+		// GitHub App post-installation callback (public route on the hub).
 		return true
-	case path == "/invite":
+	case raw == "/login":
 		return true
-	case isRootLevelStaticFile(path): // e.g. /favicon.ico, /scion-notification-icon.png
+	case raw == "/invite":
+		return true
+	case isRootLevelStaticFile(raw): // e.g. /favicon.ico, /scion-notification-icon.png
 		return true
 	default:
 		return false
@@ -3444,6 +3641,7 @@ func isCompressBypassPath(path string) bool {
 		"/api/v1/agent/",
 		"/api/v1/test-identities",
 		"/api/v1/admin/invites",
+		"/api/v1/admin/scim/tokens",
 		"/api/v1/artifacts/view/",
 		"/api/v1/artifacts/shared/",
 		"/api/v1/portview/",
@@ -3457,11 +3655,16 @@ func isCompressBypassPath(path string) bool {
 	case "/api/v1/auth", "/api/v1/agent", "/api/v1/brokers", "/api/v1/brokers/join", "/api/v1/projects/register":
 		return true
 	}
+	// /events is a suffix bypass for SSE event streams, except /usage/events
+	// (usage ingest POST routes return a small JSON ack, not an event stream).
+	if strings.HasSuffix(trimmed, "/events") && !strings.HasSuffix(trimmed, "/usage/events") {
+		return true
+	}
 	for _, suffix := range []string{
 		"/stream",
-		"/events",
 		"/token/refresh",
 		"/refresh-token",
+		"/jira-token",
 		"/exchange",
 		"/rotate-secret",
 	} {
@@ -3481,9 +3684,17 @@ func isCompressBypassPath(path string) bool {
 	if len(segs) >= 2 && segs[0] == "secret-requests" {
 		return true
 	}
-	// POST /api/v1/projects/{projectId}/webhook-endpoints returns the
-	// one-time HMAC signing secret for the newly created endpoint.
+	// Command request output returns captured execution container output.
+	if len(segs) == 3 && segs[0] == "command-requests" && segs[2] == "output" {
+		return true
+	}
+	// POST /api/v1/projects/{projectId}/webhook-endpoints and
+	// POST /api/v1/projects/{projectId}/webhook-endpoints/{id}/rotate-secret
+	// return one-time HMAC signing secrets.
 	if len(segs) == 3 && segs[0] == "projects" && segs[2] == "webhook-endpoints" {
+		return true
+	}
+	if len(segs) == 5 && segs[0] == "projects" && segs[2] == "webhook-endpoints" && segs[4] == "rotate-secret" {
 		return true
 	}
 	for i, seg := range segs {
@@ -3492,20 +3703,41 @@ func isCompressBypassPath(path string) bool {
 			return true
 		case "agents":
 			// Agent item responses (GET/PATCH /api/v1/agents/{id} and the
-			// project-scoped form) stay uncompressed, as does the agent
-			// returned by DELETE /api/v1/agents/{id}/pending-config.
+			// project-scoped form) stay uncompressed, as do the agents
+			// returned by DELETE /api/v1/agents/{id}/pending-config and
+			// PATCH /api/v1/agents/{id}/labels.
 			if i+2 == len(segs) {
 				return true
 			}
 			if i+2 < len(segs) {
 				switch segs[i+2] {
-				case "pty", "ports", "workspace", "pending-config":
+				case "pty", "ports", "workspace", "pending-config", "labels":
 					return true
 				case "workspace-download":
 					// The broker-self signed workspace download
 					// (/api/v1/runtime-brokers/{id}/agents/{agentId}/workspace-download)
 					// answers with signed object URLs.
 					return true
+				case "move-bundle":
+					// The broker-self move-bundle signed URL endpoints
+					// (/api/v1/runtime-brokers/{id}/agents/{agentId}/move-bundle/{rid}/{upload-url,download-urls})
+					// answer with signed object URLs.
+					return true
+				case "trajectory":
+					// POST /api/v1/agents/{id}/trajectory/segments:prepare
+					// returns a signed or capability upload URL;
+					// GET /api/v1/agents/{id}/trajectory/segments/{segmentId}/download
+					// and GET /api/v1/agents/{id}/trajectory/runs/{runId}/sessions/{sessionId}/download
+					// return short-lived signed GET download URLs.
+					if i+3 < len(segs) && segs[i+3] == "segments:prepare" {
+						return true
+					}
+					if i+5 < len(segs) && segs[i+3] == "segments" && segs[i+5] == "download" {
+						return true
+					}
+					if i+7 < len(segs) && segs[i+3] == "runs" && segs[i+5] == "sessions" && segs[i+7] == "download" {
+						return true
+					}
 				}
 			}
 		}
@@ -3584,6 +3816,12 @@ func (ws *WebServer) devAuthMiddleware(next http.Handler) http.Handler {
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Never inspect or mutate web/dev/test-identity session cookies on
+		// SCIM 2.0 paths; they are authenticated solely by serveSCIMAuth.
+		if isSCIMPath(r.URL.Path) {
+			next.ServeHTTP(w, r)
+			return
+		}
 		session, err := ws.sessionStore.Get(r, webSessionName)
 		if err != nil {
 			// Session decode error — create fresh session
@@ -3661,8 +3899,15 @@ func (ws *WebServer) proxyAuthMiddleware(next http.Handler) http.Handler {
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Layer 4 hard-stop (ptone/scion#11037): never execute proxy
+		// authentication or session lookup on public-ingress requests.
+		if IsPublicIngressRequest(r.Context()) {
+			next.ServeHTTP(w, r)
+			return
+		}
+
 		// Skip public routes (login page, assets, API, etc.)
-		if isPublicRoute(r.URL.Path) {
+		if isPublicRequest(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -3956,7 +4201,6 @@ func (ws *WebServer) proxyAuthMiddleware(next http.Handler) http.Handler {
 				} else if user.Role == "admin" {
 					bindingSuperAdmin = "ensure"
 				}
-				ws.logger().Info("invite audit: user_activated", "email", proxyUser.Email, "user_id", user.ID)
 			} else {
 				// Update last login and backfill profile
 				user.LastLogin = time.Now()
@@ -3989,6 +4233,9 @@ func (ws *WebServer) proxyAuthMiddleware(next http.Handler) http.Handler {
 				ws.logger().Warn("Failed to update user via proxy auth", "email", proxyUser.Email, "error", err)
 				syncGrants = false
 			} else {
+				if activating {
+					LogInviteAudit(ctx, ws.auditLogger(), InviteAuditUserActivated, proxyUser.Email, "", user.ID, proxyUser.Email, nil)
+				}
 				// Apply binding changes only after UpdateUser has succeeded.
 				switch bindingSuperAdmin {
 				case "ensure":
@@ -4073,7 +4320,7 @@ func (ws *WebServer) proxyAuthMiddleware(next http.Handler) http.Handler {
 func (ws *WebServer) sessionAuthMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Skip auth for public routes
-		if isPublicRoute(r.URL.Path) {
+		if isPublicRequest(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -4228,9 +4475,12 @@ func (ws *WebServer) saveReturnTo(w http.ResponseWriter, r *http.Request, sessio
 // Route: GET /auth/login/{provider}
 // Also handles GET /auth/login (redirects to /login page).
 func (ws *WebServer) handleOAuthLogin(w http.ResponseWriter, r *http.Request) {
-	// Extract provider from path: /auth/login/{provider}
-	provider := strings.TrimPrefix(r.URL.Path, "/auth/login/")
-	provider = strings.TrimSuffix(provider, "/")
+	// Extract provider from path: /auth/login/{provider} (or empty for /auth/login)
+	var provider string
+	if p := r.URL.Path; p != "/auth/login" {
+		provider = strings.TrimPrefix(p, "/auth/login/")
+		provider = strings.TrimSuffix(provider, "/")
+	}
 
 	// If no provider specified, redirect to SPA login page
 	if provider == "" {
@@ -4461,9 +4711,6 @@ func (ws *WebServer) handleOAuthCallback(w http.ResponseWriter, r *http.Request)
 			} else if user.Role == "admin" {
 				bindingSuperAdmin = "ensure"
 			}
-			// Log the activation via slog (WebServer does not have a structured
-			// audit logger; the hub.Server audit path covers API/CLI auth).
-			ws.logger().Info("invite audit: user_activated", "email", userInfo.Email, "user_id", user.ID)
 		} else {
 			// Update last login
 			user.LastLogin = time.Now()
@@ -4500,6 +4747,9 @@ func (ws *WebServer) handleOAuthCallback(w http.ResponseWriter, r *http.Request)
 			ws.logger().Warn("Failed to update user on login", "email", userInfo.Email, "error", err)
 			syncGrants = false
 		} else {
+			if activating {
+				LogInviteAudit(ctx, ws.auditLogger(), InviteAuditUserActivated, userInfo.Email, "", user.ID, userInfo.Email, nil)
+			}
 			// Apply binding changes only after UpdateUser has succeeded.
 			switch bindingSuperAdmin {
 			case "ensure":
@@ -4949,47 +5199,59 @@ func (ws *WebServer) buildHandler() http.Handler {
 		handler = ws.loggingMiddleware(handler)
 	}
 
-	// Outermost: the mounted hub's content host guard, so a request on
-	// server.hub.content_url reaches neither the web app nor the session
-	// bridge unless it is a share or view read, and never with a
-	// credential. It comes from SetContentHostGuard, or else from the access
-	// settings provider when that is the hub (contentHostGuardSource), so a
-	// combined server that wires the hub as its provider cannot leave it out.
-	if guard := ws.contentHostGuardFor(); guard != nil {
+	// Outermost: the mounted hub's host-role guard, so a request on a
+	// configured non-IAP role host (content host, public ingress) reaches
+	// neither the web app nor the session bridge unless admitted by that
+	// role, and never with a credential. It comes from SetHostRoleGuard, or
+	// else from the access settings provider when that is the hub
+	// (hostRoleGuardSource), so a combined server that wires the hub as its
+	// provider cannot leave it out.
+	if guard := ws.hostRoleGuardFor(); guard != nil {
 		handler = guard(handler)
 	}
 
 	return handler
 }
 
-// errContentHostGuardMissing refuses to start a web server that mounts the
-// hub API without the hub's content host guard.
-var errContentHostGuardMissing = errors.New("web server: the hub API is mounted but no content host guard is set (set the hub as the access settings provider, or SetContentHostGuard)")
+// errHostRoleGuardMissing refuses to start a web server that mounts the
+// hub API without the hub's host-role guard.
+var errHostRoleGuardMissing = errors.New("web server: the hub API is mounted but no host-role guard is set (set the hub as the access settings provider, or SetHostRoleGuard)")
 
-// contentHostGuardSource is implemented by the hub Server: its content host
-// guard.
-type contentHostGuardSource interface {
-	ContentHostGuard(http.Handler) http.Handler
+// errContentHostGuardMissing is an alias for errHostRoleGuardMissing retained
+// for existing content-host tests.
+//
+//nolint:unused // Referenced by pkg/hub/content_host_test.go (unmodified on Commit 1).
+var errContentHostGuardMissing = errHostRoleGuardMissing
+
+// hostRoleGuardSource is implemented by the hub Server: its host-role guard.
+type hostRoleGuardSource interface {
+	HostRoleGuard(http.Handler) http.Handler
 }
 
-// contentHostGuardFor returns the guard buildHandler applies outermost: the
-// one SetContentHostGuard set, else the access settings provider's when it
-// is a contentHostGuardSource (the hub), else nil.
-func (ws *WebServer) contentHostGuardFor() func(http.Handler) http.Handler {
-	if ws.contentHostGuard != nil {
-		return ws.contentHostGuard
+// hostRoleGuardFor returns the guard buildHandler applies outermost: the
+// one SetHostRoleGuard set, else the access settings provider's when it
+// is a hostRoleGuardSource (the hub), else nil.
+func (ws *WebServer) hostRoleGuardFor() func(http.Handler) http.Handler {
+	if ws.hostRoleGuard != nil {
+		return ws.hostRoleGuard
 	}
-	if src, ok := ws.accessSettings.(contentHostGuardSource); ok {
-		return src.ContentHostGuard
+	if src, ok := ws.accessSettings.(hostRoleGuardSource); ok {
+		return src.HostRoleGuard
 	}
 	return nil
 }
 
-// SetContentHostGuard sets the middleware buildHandler applies outermost,
-// overriding the access settings provider's (contentHostGuardFor). Call it
+// SetHostRoleGuard sets the middleware buildHandler applies outermost,
+// overriding the access settings provider's (hostRoleGuardFor). Call it
 // before Start.
+func (ws *WebServer) SetHostRoleGuard(guard func(http.Handler) http.Handler) {
+	ws.hostRoleGuard = guard
+}
+
+// SetContentHostGuard is an alias for SetHostRoleGuard retained for callers
+// and existing content-host tests.
 func (ws *WebServer) SetContentHostGuard(guard func(http.Handler) http.Handler) {
-	ws.contentHostGuard = guard
+	ws.SetHostRoleGuard(guard)
 }
 
 // Start starts the web frontend HTTP server.
@@ -4999,11 +5261,11 @@ func (ws *WebServer) SetContentHostGuard(guard func(http.Handler) http.Handler) 
 // long-lived SSE streams. When deployed behind a TLS-terminating reverse
 // proxy (e.g. Caddy), the proxy negotiates HTTP/2 with the browser natively.
 func (ws *WebServer) Start(ctx context.Context) error {
-	// A mounted hub API is served only behind the hub's content host guard
-	// (contentHostGuardFor): fail closed rather than serve the web app and
+	// A mounted hub API is served only behind the hub's host-role guard
+	// (hostRoleGuardFor): fail closed rather than serve the web app and
 	// the session bridge unguarded.
-	if ws.hubHandler != nil && ws.contentHostGuardFor() == nil {
-		return errContentHostGuardMissing
+	if ws.hubHandler != nil && ws.hostRoleGuardFor() == nil {
+		return errHostRoleGuardMissing
 	}
 	handler := ws.buildHandler()
 

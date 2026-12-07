@@ -32,7 +32,7 @@ import { LitElement, html, css, nothing } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import type { PropertyValues, TemplateResult } from 'lit';
 import {
-  ACTIVITY_DISPLAY,
+  agentMemberBadgeStatus,
   activityTooltip,
   stateLabel,
   suspendReasonHint,
@@ -79,6 +79,8 @@ const TERMINAL_STATUSES = new Set([
   'waiting_for_input',
   'limits_exceeded',
   'harness_error',
+  'quota_exhausted',
+  'degenerate_output',
   'offline',
   'stopped',
   'suspended',
@@ -463,13 +465,21 @@ export class ScionChatMembers extends LitElement {
       max-width: 260px;
     }
 
-    /* Sort toolbar */
-    .members-toolbar {
+    /* Members heading row (title + sort control) */
+    .members-header {
       display: flex;
       align-items: center;
-      justify-content: flex-end;
-      padding: 0.375rem 0.75rem;
+      gap: 0.25rem;
+      padding: 0.5rem 0.75rem;
       border-bottom: 1px solid var(--scion-border, #e2e8f0);
+      font-size: var(--chat-fs-md);
+      font-weight: 600;
+      color: var(--scion-text, #1e293b);
+    }
+
+    .members-title {
+      flex: 1;
+      min-width: 0;
     }
 
     .people-search {
@@ -633,6 +643,10 @@ export class ScionChatMembers extends LitElement {
     }
 
     @media (max-width: 768px) {
+      .members-header {
+        padding: 0.375rem 0.75rem;
+      }
+
       .sort-btn::part(base) {
         width: 44px;
         height: 44px;
@@ -781,7 +795,7 @@ export class ScionChatMembers extends LitElement {
 
   override render() {
     return html`
-      ${this.renderToolbar()} ${this.renderPeopleSearch()}
+      ${this.renderHeader()} ${this.renderPeopleSearch()}
       <div class="members-body">${this.renderHumans()} ${this.renderAgents()}</div>
       ${this.contextMenuTarget && !this.menuAsSheet ? this.renderContextMenu() : nothing}
       ${this.renderMenuSheet()}
@@ -914,11 +928,13 @@ export class ScionChatMembers extends LitElement {
     }
   }
 
-  /** Render the sort toolbar at the top of the members sidebar. */
-  private renderToolbar() {
+  /** Render the Members heading row with the right-aligned sort menu. */
+  private renderHeader() {
     return html`
-      <div class="members-toolbar">
-        <sl-dropdown>
+      <div class="members-header">
+        <slot name="header-prefix"></slot>
+        <span class="members-title">Members</span>
+        <sl-dropdown placement="bottom-end">
           <sl-icon-button
             slot="trigger"
             name="sort-down"
@@ -1136,13 +1152,7 @@ export class ScionChatMembers extends LitElement {
 
   /** Map an agent's phase/activity to a StatusType for the badge. */
   private resolveAgentStatus(a: ChatAgentMember): string {
-    // Mirror getAgentDisplayStatus (shared/types.ts) so the sidebar shows the
-    // same fine-grained state as the agent list: while an agent is running its
-    // activity ("thinking", "executing", "blocked", ...) is the real status;
-    // otherwise the phase is.
-    const activity = (a.activity || '').toLowerCase();
-    if (a.phase === 'running' && Object.hasOwn(ACTIVITY_DISPLAY, activity)) return activity;
-    return a.phase || 'unknown';
+    return agentMemberBadgeStatus(a) || 'unknown';
   }
 
   private renderAgent(a: ChatAgentMember) {

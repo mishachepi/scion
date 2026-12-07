@@ -38,6 +38,9 @@ const (
 	// hubInstanceStaleAfter is how long a row may go without a write before
 	// it is shown as stale: 3 registry ticks.
 	hubInstanceStaleAfter = 3 * hubInstanceTickInterval
+	// HubInstanceStaleAfter exports the Hub instance liveness lease window so
+	// callers such as servermigrate reuse the same threshold without duplicating it.
+	HubInstanceStaleAfter = hubInstanceStaleAfter
 	// hubInstanceDisplayWindow lists rows whose last write (or stop) is
 	// within this window.
 	hubInstanceDisplayWindow = time.Hour
@@ -119,9 +122,10 @@ type HealthHubInstance struct {
 type HealthHubInstanceIntegration struct {
 	Name string `json:"name"`
 	// Health is healthy, degraded, unhealthy or unknown.
-	Health    string `json:"health"`
-	Connected bool   `json:"connected"`
-	Version   string `json:"version"`
+	Health          string `json:"health"`
+	Connected       bool   `json:"connected"`
+	Version         string `json:"version"`
+	MinScionVersion string `json:"min_scion_version,omitempty"`
 }
 
 // HealthHubInstanceDB is one hub instance's database connection pool.
@@ -174,7 +178,7 @@ func hubInstanceIntegrationItems(list []api.HubInstanceIntegration) []HealthHubI
 	out := make([]HealthHubInstanceIntegration, 0, len(list))
 	for _, in := range list {
 		out = append(out, HealthHubInstanceIntegration{
-			Name: in.Name, Health: in.Health, Connected: in.Connected, Version: in.Version,
+			Name: in.Name, Health: in.Health, Connected: in.Connected, Version: in.Version, MinScionVersion: in.MinScionVersion,
 		})
 	}
 	return out

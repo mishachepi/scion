@@ -34,7 +34,7 @@ import (
 
 func TestK8sWorkloadIdentitySetupExperiment_Dispatched(t *testing.T) {
 	on := dispatchExperimentsServer(t, `{"overrides":{"hub.k8s_workload_identity_setup":true}}`)
-	assert.Equal(t, []string{experiments.K8sWorkloadIdentitySetup}, on.dispatchExperiments())
+	assert.True(t, slices.Contains(on.dispatchExperiments(), experiments.K8sWorkloadIdentitySetup))
 
 	off := dispatchExperimentsServer(t, "")
 	assert.False(t, slices.Contains(off.dispatchExperiments(), experiments.K8sWorkloadIdentitySetup))
@@ -292,7 +292,8 @@ func TestHandleListAndStatusGCPServiceAccounts_CreatableHTTP(t *testing.T) {
 
 	// Once roles/iam.workloadIdentityUser is granted to the conventional KSA
 	// member, the status view reports bound and nextStep becomes none.
-	require.NoError(t, srv.addWorkloadIdentityMembers(ctx, minted.Email, []string{expectedMember}))
+	gcpSvc := srv.gcpSvc()
+	require.NoError(t, gcpSvc.addWorkloadIdentityMembers(ctx, minted.Email, []string{expectedMember}))
 	statusRec = doRequest(t, srv, http.MethodGet, "/api/v1/projects/"+projectID+"/gcp-service-accounts/"+mintedID+"/status", nil)
 	require.Equal(t, http.StatusOK, statusRec.Code, statusRec.Body.String())
 	st = GCPServiceAccountStatus{}

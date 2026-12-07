@@ -115,18 +115,25 @@ func TestCreateProject_HubManaged_NoGitRemote(t *testing.T) {
 	assert.Equal(t, "hub-managed-project", project.Slug)
 	assert.Empty(t, project.GitRemote, "hub-managed project should have no git remote")
 
-	// Verify the filesystem was initialized
+	// Verify the local hub-managed workspace has no .scion regular file, and
+	// resolves via ~/.scion/broker-workspaces/<slug> to its external config dir.
 	workspacePath, err := localProjectPath(project.Slug)
 	require.NoError(t, err)
 
-	scionDir := filepath.Join(workspacePath, ".scion")
-	settingsPath := filepath.Join(scionDir, "settings.yaml")
+	scionEntry := filepath.Join(workspacePath, ".scion")
+	_, err = os.Lstat(scionEntry)
+	assert.True(t, os.IsNotExist(err), "local hub-managed project should not write a .scion file in workspace")
+
+	configDir := config.GetProjectConfigDir(workspacePath)
+	require.NotEqual(t, workspacePath, configDir, "broker workspace record should resolve to an external project config dir")
+	settingsPath := filepath.Join(configDir, "settings.yaml")
 
 	_, err = os.Stat(settingsPath)
 	assert.NoError(t, err, "settings.yaml should exist for hub-managed project")
 
 	// Cleanup
 	t.Cleanup(func() {
+		_ = os.RemoveAll(filepath.Dir(configDir))
 		_ = os.RemoveAll(workspacePath)
 	})
 }
@@ -1329,12 +1336,12 @@ func TestProjectRegister_CreatesMembershipGroup(t *testing.T) {
 	require.NoError(t, err, "members group should have been created")
 	assert.Equal(t, resp.Project.ID, group.ProjectID)
 
-	// The dev user should be an owner
+	// The dev user should be a flat collaboration member (no role=owner semantics, ptone/scion#2723)
 	members, err := s.GetGroupMembers(ctx, group.ID)
 	require.NoError(t, err)
 	require.Len(t, members, 1, "should have exactly one member (the creator)")
 	assert.Equal(t, DevUserID, members[0].MemberID)
-	assert.Equal(t, store.GroupMemberRoleOwner, members[0].Role)
+	assert.Equal(t, store.GroupMemberRoleMember, members[0].Role)
 }
 
 // TestProjectRegister_ExistingProject_BackfillsGroupWithoutAddingCaller
@@ -1348,8 +1355,8 @@ func TestProjectRegister_ExistingProject_BackfillsGroupWithoutAddingCaller(t *te
 	ctx := context.Background()
 
 	// Create a project directly in the store (simulating one created before
-	// membership group support was added — no group exists yet). The creator is
-	// backfilled as a group owner, so it must reference an existing user.
+	// membership group support was added — no group exists yet), with its
+	// canonical project-owner role binding for the original creator.
 	creatorID := tid("original-creator-id")
 	permSeedUser(t, ctx, s, creatorID)
 	project := &store.Project{
@@ -1360,6 +1367,7 @@ func TestProjectRegister_ExistingProject_BackfillsGroupWithoutAddingCaller(t *te
 		CreatedBy: creatorID,
 	}
 	require.NoError(t, s.CreateProject(ctx, project))
+	require.NoError(t, srv.createProjectOwnerRoleBinding(ctx, project.ID, creatorID))
 
 	// Verify no members group exists yet
 	_, err := s.GetGroupBySlug(ctx, "project:"+project.Slug+":members")
@@ -1384,19 +1392,19 @@ func TestProjectRegister_ExistingProject_BackfillsGroupWithoutAddingCaller(t *te
 	require.NoError(t, err, "members group should have been created on link")
 	assert.Equal(t, project.ID, group.ProjectID)
 
-	// Only the original creator should be an owner — the caller who merely
-	// linked the already-existing project is not granted membership.
+	// Only the original creator (who holds the project role binding) should be
+	// synced as a collaboration member — the caller who merely linked the
+	// already-existing project is not granted membership.
 	members, err := s.GetGroupMembers(ctx, group.ID)
 	require.NoError(t, err)
 
-	ownerIDs := make(map[string]bool)
+	memberRoles := make(map[string]string)
 	for _, m := range members {
-		if m.Role == store.GroupMemberRoleOwner {
-			ownerIDs[m.MemberID] = true
-		}
+		memberRoles[m.MemberID] = m.Role
 	}
-	assert.True(t, ownerIDs[creatorID], "original creator should be an owner")
-	assert.False(t, ownerIDs[DevUserID], "linking caller should not be granted membership")
+	assert.Equal(t, store.GroupMemberRoleMember, memberRoles[creatorID], "original creator should be synced as a flat member")
+	_, devAdded := memberRoles[DevUserID]
+	assert.False(t, devAdded, "linking caller should not be granted membership")
 }
 
 // ==========================================================================
@@ -2245,6 +2253,51 @@ func TestCloneSharedWorkspaceProject_IgnoreRuleFailure_CleansUpWithoutPath(t *te
 	assert.True(t, os.IsNotExist(statErr), "workspace directory should be cleaned up when the ignore rule cannot be set up")
 }
 
+func TestCloneSharedWorkspaceProject_InitProjectFailure_CleansUpWithoutPath(t *testing.T) {
+	srv, _ := testServer(t)
+
+	// Make .scion/project-id a directory in the source repository so
+	// config.InitProject fails when reading the project-id file.
+	sourceDir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(sourceDir, ".scion", "project-id"), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(sourceDir, ".scion", "project-id", "keep"), []byte("block\n"), 0644))
+	for _, args := range [][]string{
+		{"init"},
+		{"config", "user.email", "test@test.com"},
+		{"config", "user.name", "Test"},
+		{"add", ".scion/project-id/keep"},
+		{"commit", "-m", "init"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = sourceDir
+		require.NoError(t, cmd.Run(), "git %v", args)
+	}
+
+	allowLocalCloneFixture(t, sourceDir)
+
+	project := &store.Project{
+		ID:        "project-clone-init-fail",
+		Name:      "Clone Init Fail",
+		Slug:      "clone-init-fail-" + api.NewUUID()[:8],
+		GitRemote: "local/test/init-fail",
+		Labels: map[string]string{
+			store.LabelWorkspaceMode:   store.WorkspaceModeShared,
+			"scion.dev/clone-url":      sourceDir,
+			"scion.dev/default-branch": "master",
+		},
+	}
+	workspacePath, err := localProjectPath(project.Slug)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(workspacePath) })
+
+	err = srv.cloneSharedWorkspaceProject(context.Background(), project)
+	require.Error(t, err)
+	assert.Equal(t, "shared workspace clone failed: could not initialize .scion project", err.Error())
+	assert.NotContains(t, err.Error(), workspacePath, "the error reaches API responses and must not name the host path")
+	_, statErr := os.Stat(workspacePath)
+	assert.True(t, os.IsNotExist(statErr), "workspace directory should be cleaned up when .scion init fails")
+}
+
 func TestCloneSharedWorkspaceProject_Failure_CleansUp(t *testing.T) {
 	srv, _ := testServer(t)
 
@@ -2291,6 +2344,62 @@ func TestCreateProject_SharedWorkspace_CloneFailure_RollsBackProject(t *testing.
 	assert.Empty(t, result.Items, "project record should be rolled back on clone failure")
 }
 
+func TestCreateProject_SharedWorkspace_InitProjectFailure_RollsBackProject(t *testing.T) {
+	srv, st := testServer(t)
+
+	// Make .scion/project-id a directory in the source repository so
+	// config.InitProject fails during the shared-workspace clone.
+	sourceDir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(sourceDir, ".scion", "project-id"), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(sourceDir, ".scion", "project-id", "keep"), []byte("block\n"), 0644))
+	for _, args := range [][]string{
+		{"init"},
+		{"config", "user.email", "test@test.com"},
+		{"config", "user.name", "Test"},
+		{"add", ".scion/project-id/keep"},
+		{"commit", "-m", "init"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = sourceDir
+		require.NoError(t, cmd.Run(), "git %v", args)
+	}
+
+	allowLocalCloneFixture(t, sourceDir)
+
+	slug := "init-fail-" + api.NewUUID()[:8]
+	workspacePath, err := localProjectPath(slug)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(workspacePath) })
+
+	body := CreateProjectRequest{
+		Name:          "Init Fail Project",
+		Slug:          slug,
+		GitRemote:     "github.com/test/init-fail",
+		WorkspaceMode: "shared",
+		Labels: map[string]string{
+			"scion.dev/clone-url":      sourceDir,
+			"scion.dev/default-branch": "master",
+		},
+	}
+
+	rec := doRequest(t, srv, http.MethodPost, "/api/v1/projects", body)
+	assert.Equal(t, http.StatusInternalServerError, rec.Code,
+		"shared workspace project creation should fail when .scion init fails (got %d): %s", rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), "shared workspace clone failed: could not initialize .scion project")
+	assert.NotContains(t, rec.Body.String(), workspacePath, "API error must not leak host workspace path")
+
+	// Verify no project record was left behind
+	result, err := st.ListProjects(context.Background(), store.ProjectFilter{
+		Name: "Init Fail Project",
+	}, store.ListOptions{})
+	require.NoError(t, err)
+	assert.Empty(t, result.Items, "project record should be rolled back when .scion init fails")
+
+	// Verify no workspace directory was left behind
+	_, statErr := os.Stat(workspacePath)
+	assert.True(t, os.IsNotExist(statErr), "workspace directory should be cleaned up when .scion init fails")
+}
+
 func TestResolveCloneToken_NoCredentials(t *testing.T) {
 	srv, _ := testServer(t)
 
@@ -2299,7 +2408,7 @@ func TestResolveCloneToken_NoCredentials(t *testing.T) {
 		GitRemote: "github.com/test/repo",
 	}
 
-	token := srv.resolveCloneToken(context.Background(), project)
+	_, token := srv.resolveGitCredential(context.Background(), project)
 	assert.Empty(t, token, "should return empty when no credentials available")
 }
 
@@ -2326,7 +2435,7 @@ func TestResolveCloneToken_FallsBackToCreatorUserToken(t *testing.T) {
 		CreatedBy: "creator-user-1",
 	}
 
-	token := srv.resolveCloneToken(ctx, project)
+	_, token := srv.resolveGitCredential(ctx, project)
 	assert.Equal(t, "ghp_user_token_123", token, "should fall back to creator's user-scoped GITHUB_TOKEN")
 }
 
@@ -2362,7 +2471,7 @@ func TestResolveCloneToken_PrefersProjectTokenOverUserToken(t *testing.T) {
 		CreatedBy: "creator-user-2",
 	}
 
-	token := srv.resolveCloneToken(ctx, project)
+	_, token := srv.resolveGitCredential(ctx, project)
 	assert.Equal(t, "ghp_project_token", token, "should prefer project-scoped token over user-scoped token")
 }
 

@@ -92,3 +92,48 @@ func TestSenderTimezone_AgentSenderSpoofStripped(t *testing.T) {
 	assert.NotContains(t, sm.Metadata, messages.MetadataSenderTimezone)
 	assert.NotContains(t, sm.DeliveryText, "sender_timezone")
 }
+
+// Native chat sends support client_timezone when the sender is on Auto,
+// give precedence to a pinned profile zone, and ignore invalid client values.
+func TestSenderTimezone_NativeChatClientTimezone(t *testing.T) {
+	f := newSendFixture(t)
+	enableWriteDenySwitch(t, f.srv)
+	agentDM := dmKeyFor(t, "user", f.ua.ID, "agent", f.target.ID)
+
+	// Auto (no pinned zone) + valid client_timezone -> stamped with source="auto".
+	got := f.send(t, f.ua, agentDM, map[string]interface{}{
+		"content":         "auto zone message",
+		"client_timezone": "America/Chicago",
+		"metadata":        map[string]string{messages.MetadataSenderTimezone: "Pacific/Fake"},
+	})
+	require.Equal(t, http.StatusCreated, got.status, got.body)
+	sm := f.lastDispatch(t, f.target).StructuredMessage
+	require.NotNil(t, sm)
+	assert.Equal(t, "America/Chicago", sm.Metadata[messages.MetadataSenderTimezone])
+	assert.Equal(t, messages.SenderTimezoneSourceAuto, sm.Metadata[messages.MetadataSenderTimezoneSource])
+	assert.Contains(t, sm.DeliveryText, `"sender_timezone": "America/Chicago"`)
+	assert.Contains(t, sm.DeliveryText, `"sender_timezone_source": "auto"`)
+
+	// Auto + invalid client_timezone -> neither key set.
+	got = f.send(t, f.ua, agentDM, map[string]interface{}{
+		"content":         "bad zone message",
+		"client_timezone": "Local",
+	})
+	require.Equal(t, http.StatusCreated, got.status, got.body)
+	sm = f.lastDispatch(t, f.target).StructuredMessage
+	require.NotNil(t, sm)
+	assert.NotContains(t, sm.Metadata, messages.MetadataSenderTimezone)
+	assert.NotContains(t, sm.Metadata, messages.MetadataSenderTimezoneSource)
+
+	// Pinned profile zone wins over client_timezone and omits source.
+	setUserTimezone(t, f.st, f.ua, "Asia/Tokyo")
+	got = f.send(t, f.ua, agentDM, map[string]interface{}{
+		"content":         "pinned beats auto",
+		"client_timezone": "America/Chicago",
+	})
+	require.Equal(t, http.StatusCreated, got.status, got.body)
+	sm = f.lastDispatch(t, f.target).StructuredMessage
+	require.NotNil(t, sm)
+	assert.Equal(t, "Asia/Tokyo", sm.Metadata[messages.MetadataSenderTimezone])
+	assert.NotContains(t, sm.Metadata, messages.MetadataSenderTimezoneSource)
+}

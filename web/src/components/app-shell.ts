@@ -34,9 +34,17 @@ import { showAccessDeniedToast } from '../utils/access-denied.js';
 import { performLogout } from '../utils/auth.js';
 import { setDocumentTitle, PAGE_TITLE_EVENT } from '../client/page-title.js';
 import type { PageTitleDetail } from '../client/page-title.js';
+import { stateManager } from '../client/state.js';
 import { enterAppFrame, exitAppFrame } from './shared/app-frame.js';
-import { agentSecretsEnabled, decisionsEnabled, isFeatureEnabled } from '../utils/feature-flags.js';
-import { ARTIFACTS_FLAG } from '../client/artifacts-flag.js';
+import {
+  agentSecretsEnabled,
+  ARTIFACTS_FLAG,
+  commandRequestsEnabled,
+  decisionsEnabled,
+  isFeatureEnabled,
+  messagePoliciesEnabled,
+  triggersEnabled,
+} from '../utils/feature-flags.js';
 import {
   TestHubBannerController,
   renderTestHubBanner,
@@ -69,25 +77,37 @@ function loadViewAsMemberBanner(): Promise<ViewAsMemberBannerModule> {
  * Page title configuration
  */
 const PAGE_TITLES: Record<string, string> = {
-  '/': 'Dashboard',
+  '/': 'Home',
   '/projects': 'Projects',
   '/agents': 'Agents',
   '/terminals': 'Terminals',
   '/brokers': 'Brokers',
-  '/settings': 'Settings',
+  '/settings': 'Hub Resources',
   '/admin/scheduler': 'Scheduler',
   '/admin/users': 'Users',
   '/admin/groups': 'Groups',
   '/admin/server-config': 'Server Config',
+  '/admin/access-settings': 'Access Settings',
+  '/admin/operations-settings': 'Operations Settings',
   '/admin/branding': 'Branding',
   '/admin/federation': 'Federation',
   '/admin/integrations': 'Integrations',
+  '/admin/integrations/chat': 'Integrations',
+  '/admin/integrations/github': 'Integrations',
+  '/admin/integrations/jira': 'Integrations',
+  '/admin/integrations/scm-providers': 'Integrations',
+  '/admin/integrations/skill-registries': 'Integrations',
   '/admin/system-one': 'System One Providers',
   '/admin/roles': 'Roles',
   '/admin/role-bindings': 'Role Bindings',
+  '/admin/access-boundaries': 'Access Constraints',
   '/admin/quotas': 'Quotas',
-  '/metrics': 'Metrics',
-  '/admin/skill-registries': 'Skill Registries',
+  '/admin/pricing': 'Pricing',
+  '/admin/monitoring': 'Monitoring',
+  '/admin/monitoring/health': 'Monitoring',
+  '/admin/monitoring/metrics': 'Monitoring',
+  '/admin/monitoring/diagnostics': 'Monitoring',
+  '/admin/maintenance': 'Maintenance',
   '/skills': 'Skills',
   '/github-app/installed': 'GitHub App Setup',
   '/onboarding': 'Setup',
@@ -122,6 +142,12 @@ export class ScionApp extends LitElement {
   /** Bound listener references for cleanup */
   private _accessDeniedHandler = this.handleAccessDenied.bind(this);
   private _pageTitleHandler = this.handlePageTitle.bind(this);
+  private _ssePausedHandler = (): void => {
+    this._ssePaused = stateManager.isSsePaused;
+  };
+
+  @state()
+  private _ssePaused = false;
 
   /** The test-hub banner's status (shared/test-hub-banner.ts). */
   private _testHubBanner = new TestHubBannerController(this);
@@ -135,6 +161,33 @@ export class ScionApp extends LitElement {
       height: var(--scion-app-height, 100dvh);
       background: var(--scion-bg, #f8fafc);
       touch-action: manipulation;
+    }
+
+    .sse-paused-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      padding: 0.375rem 1rem;
+      background: var(--scion-surface);
+      border-bottom: 1px solid var(--scion-border);
+      color: var(--scion-text-muted);
+      font-size: 0.8125rem;
+    }
+
+    .sse-paused-resume {
+      background: transparent;
+      border: 1px solid var(--scion-border);
+      border-radius: var(--scion-radius);
+      color: var(--scion-text);
+      font-size: 0.75rem;
+      padding: 0.1875rem 0.625rem;
+      cursor: pointer;
+    }
+
+    .sse-paused-resume:hover {
+      border-color: var(--scion-primary);
+      color: var(--scion-primary);
     }
 
     /* Desktop sidebar */
@@ -279,6 +332,8 @@ export class ScionApp extends LitElement {
   override connectedCallback(): void {
     super.connectedCallback();
     enterAppFrame();
+    this._ssePaused = stateManager.isSsePaused;
+    stateManager.addEventListener('sse-paused', this._ssePausedHandler);
     window.addEventListener('scion:access-denied', this._accessDeniedHandler as EventListener);
     this.addEventListener(PAGE_TITLE_EVENT, this._pageTitleHandler as EventListener);
     this.updateDocumentTitle();
@@ -292,6 +347,7 @@ export class ScionApp extends LitElement {
   override disconnectedCallback(): void {
     super.disconnectedCallback();
     exitAppFrame();
+    stateManager.removeEventListener('sse-paused', this._ssePausedHandler);
     window.removeEventListener('scion:access-denied', this._accessDeniedHandler as EventListener);
     this.removeEventListener(PAGE_TITLE_EVENT, this._pageTitleHandler as EventListener);
   }
@@ -383,6 +439,18 @@ export class ScionApp extends LitElement {
               >${this._viewAsMemberBanner.renderViewAsMemberBanner(this.user)}`
           : nothing}
         ${renderTestIdentityChip(this.user)}
+        ${this._ssePaused
+          ? html`<div class="sse-paused-banner" role="status" aria-live="polite">
+              <span>Live updates paused (stream limit reached). Refreshing every 60s.</span>
+              <button
+                type="button"
+                class="sse-paused-resume"
+                @click=${(): void => stateManager.resumeSseFromPause()}
+              >
+                Resume
+              </button>
+            </div>`
+          : nothing}
         <scion-header
           .user=${this.user}
           .currentPath=${this.currentPath}
@@ -423,11 +491,23 @@ export class ScionApp extends LitElement {
     if (path.match(/^\/projects\/[^/]+\/schedules$/)) {
       return 'Schedules';
     }
+    if (path.match(/^\/projects\/[^/]+\/github$/)) {
+      return 'GitHub';
+    }
+    if (path.match(/^\/projects\/[^/]+\/triggers$/)) {
+      return triggersEnabled() ? 'Triggers' : 'Page Not Found';
+    }
+    if (path.match(/^\/projects\/[^/]+\/message-policies$/)) {
+      return messagePoliciesEnabled() ? 'Message Policies' : 'Page Not Found';
+    }
     if (path.match(/^\/projects\/[^/]+\/decisions$/)) {
       return decisionsEnabled() ? 'Decisions' : 'Page Not Found';
     }
     if (path.match(/^\/secret-requests\/[^/]+$/)) {
       return agentSecretsEnabled() ? 'Secret Request' : 'Page Not Found';
+    }
+    if (path.match(/^\/command-requests\/[^/]+$/)) {
+      return commandRequestsEnabled() ? 'Command Request' : 'Page Not Found';
     }
     if (path.match(/^\/projects\/[^/]+\/metrics$/)) {
       return 'Project Metrics';
@@ -471,8 +551,23 @@ export class ScionApp extends LitElement {
     if (path.match(/^\/admin\/groups\/[^/]+$/)) {
       return 'Group';
     }
-    if (path === '/admin/maintenance') {
-      return 'Maintenance';
+    if (path.match(/^\/admin\/roles\/[^/]+$/)) {
+      return 'Role';
+    }
+    if (path === '/admin/access-boundaries/new') {
+      return 'New Access Constraint';
+    }
+    if (path.match(/^\/admin\/access-boundaries\/[^/]+\/edit$/)) {
+      return 'Edit Access Constraint';
+    }
+    if (path.match(/^\/admin\/access-boundaries\/[^/]+$/)) {
+      return 'Access Constraint';
+    }
+    if (path.match(/^\/admin\/integrations\/chat\/[^/]+$/)) {
+      return 'Integration';
+    }
+    if (path.match(/^\/admin\/integrations\/skill-registries\/[^/]+$/)) {
+      return 'Skill Registry';
     }
     if (path.match(/^\/admin\/integrations\/[^/]+$/)) {
       return 'Integration';
@@ -482,9 +577,6 @@ export class ScionApp extends LitElement {
     }
     if (path.startsWith('/skills/')) {
       return 'Skill';
-    }
-    if (path.match(/^\/admin\/skill-registries\/[^/]+$/)) {
-      return 'Skill Registry';
     }
 
     return 'Page Not Found';

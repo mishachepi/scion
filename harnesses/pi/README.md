@@ -1,7 +1,7 @@
 # pi Harness Bundle
 
 Scion harness configuration for [pi](https://pi.dev), a multi-provider terminal
-coding agent (npm package `@earendil-works/pi-coding-agent`, pinned to 1.3.0).
+coding agent (npm package `@earendil-works/pi-coding-agent`, pinned to 1.6.1).
 
 > Status: the bundle is covered by unit tests for the provisioner and the
 > bridge extension. It has not been exercised against a live pi under Scion;
@@ -67,8 +67,8 @@ system-prompt files from a repository's `.pi/` directory. Those run with the
 agent's privileges, so the default is `never`. Set
 `SCION_PI_PROJECT_TRUST=always` only for repositories you control.
 
-What the policy does and does not cover (pi v1.3.0,
-[security.md](https://github.com/earendil-works/pi/blob/v1.3.0/packages/coding-agent/docs/security.md)):
+What the policy does and does not cover (pi v1.6.1,
+[security.md](https://github.com/earendil-works/pi/blob/v1.6.1/packages/coding-agent/docs/security.md)):
 
 - pi decides in this order: command-line `--approve`/`--no-approve`; the
   `project_trust` event of a user-level extension; a saved decision in
@@ -148,6 +148,8 @@ pi/
   capture_auth.py    # Captures ~/.pi/agent/auth.json as the PI_AUTH secret
   dialect.yaml       # Hook dialect for the bridge's events
   Dockerfile         # Image build (FROM scion-base), pinned pi version
+  package.json       # Pinned @earendil-works/pi-coding-agent version for npm ci
+  package-lock.json  # Locked transitive dependency graph and integrity hashes
   cloudbuild.yaml    # Cloud Build configuration
   scion-bridge.test.mjs, provision_test.py
   home/.pi/agent/
@@ -165,9 +167,14 @@ docker build --build-arg BASE_IMAGE=scion-base:latest -t scion-pi:latest -f Dock
 gcloud builds submit --config cloudbuild.yaml .
 ```
 
-The pi version is the `PI_VERSION` build arg (default `1.3.0`); never use a
-floating tag. The install uses `--ignore-scripts`; transitive dependencies are
-not pinned by npm's global install.
+The pi version is the `PI_VERSION` build arg (default `1.6.1`); never use a
+floating tag. The install uses `--ignore-scripts` and installs from the
+committed `package.json` and `package-lock.json` via `npm ci` when `PI_VERSION`
+matches the lockfile, pinning every transitive dependency and its integrity
+hash. Overriding `--build-arg PI_VERSION=...` to a version that differs from
+`package.json` falls back to an unlocked global `npm install -g`. When bumping
+`PI_VERSION`, regenerate `package-lock.json` (`npm install --package-lock-only
+--ignore-scripts`) in the same commit.
 
 ## Tests
 
@@ -183,7 +190,10 @@ SCIONTOOL_BIN=/path/to/sciontool node --test scion-bridge.test.mjs
 
 - **MCP:** pi supports stdio and streamable HTTP; SSE servers are skipped
   with a warning.
-- **Usage/tokens:** no token mapping, so `SCION_USAGE_SOURCE` is not set.
+- **Usage/tokens:** `SCION_USAGE_SOURCE` is set to `hooks` via the
+  `scion-bridge.js` assistant `message_end` hook (input, output, cache read,
+  cache write, reasoning, and failed calls); compaction and branch-summary
+  calls are not visible to Track 1, and zero or missing fields are omitted.
 - **In-session `/new`, `/resume`, `/fork` are new sessions; `/reload` is in
   place:** the bridge forwards pi's `session_start` reason as the
   session-start source. Scion classifies `reload` as an in-place restart,

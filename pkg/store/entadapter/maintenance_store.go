@@ -19,11 +19,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"sort"
 	"time"
 
 	entsql "entgo.io/ent/dialect/sql"
 	"github.com/google/uuid"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/maintenanceoperation"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/maintenanceoperationrun"
@@ -55,21 +57,23 @@ var abortTextJSON, _ = json.Marshal(abortText)
 // migration of secrets stored in the Hub database into GCP Secret Manager.
 const SecretHubIDMigrationKey = "secret-hub-id-migration"
 
-// secretHubIDMigrationPreDecodeDescription is the description the
+// SecretHubIDMigrationPreDecodeDescription is the description the
 // secret-hub-id-migration row was seeded with before the migration decoded
 // and verified values (ptone/scion#6989). A row that still carries it was
 // seeded by a release whose migration copied stored forms without
 // decoding them; reopenPreDecodeSecretMigration uses it as the one-time
 // marker.
-const secretHubIDMigrationPreDecodeDescription = `Migrates hub-scoped secrets from the legacy fixed "hub" scope ID to the per-instance hub ID. Required when upgrading a hub that was created before the hub ID namespacing feature. Only needed for GCP Secret Manager backend.`
+const SecretHubIDMigrationPreDecodeDescription = `Migrates hub-scoped secrets from the legacy fixed "hub" scope ID to the per-instance hub ID. Required when upgrading a hub that was created before the hub ID namespacing feature. Only needed for GCP Secret Manager backend.`
 
-// AppliedConfigTZCleanupKey is the maintenance operation key of the
-// applied-config TZ cleanup.
-const AppliedConfigTZCleanupKey = "applied-config-tz-cleanup"
-
-// AutoExposeEnvNormalizeKey is the maintenance operation key of the
-// auto-expose env normalization.
-const AutoExposeEnvNormalizeKey = "auto-expose-env-normalize"
+// IsPreDecodeSecretMigration reports whether op is a secret-hub-id-migration
+// row still carrying the pre-decode description marker (ptone/scion#6989).
+// Such a row was seeded by a release whose migration copied stored forms
+// without decoding them and must not be treated as a completed decoding
+// migration until SeedMaintenanceOperations reopens it and the migration
+// completes again.
+func IsPreDecodeSecretMigration(op *store.MaintenanceOperation) bool {
+	return op != nil && op.Key == SecretHubIDMigrationKey && op.Description == SecretHubIDMigrationPreDecodeDescription
+}
 
 // TemplateBlobGCKey is the maintenance operation key of the template blob
 // garbage collection (ptone/scion#4221).
@@ -79,18 +83,9 @@ const TemplateBlobGCKey = "template-blob-gc"
 // sandbox passthrough translation review.
 const PassthroughTranslationReviewKey = "passthrough-translation-review"
 
-// GroupParticipantModeCleanupKey is the maintenance operation key of the
-// one-time cleanup of legacy group conversation participant rows
-// (ptone/scion#5520).
-const GroupParticipantModeCleanupKey = "group-participant-mode-cleanup"
-
 // ProjectStorageMigrateKey is the maintenance operation key of the one-shot
 // project storage migration.
 const ProjectStorageMigrateKey = "project-storage-migrate"
-
-// ChatStarReconcileKey is the maintenance operation key of the starred
-// messages reconciliation.
-const ChatStarReconcileKey = "chat-star-reconcile"
 
 // ChatRetentionPreviewKey is the maintenance operation key of the chat
 // retention preview (a dry run of the chat retention sweep).
@@ -99,6 +94,14 @@ const ChatRetentionPreviewKey = "chat-retention-preview"
 // ChatRetentionRunKey is the maintenance operation key of a manual chat
 // retention sweep.
 const ChatRetentionRunKey = "chat-retention-run"
+
+// DecisionRetentionPreviewKey is the maintenance operation key of the
+// settled-decision retention preview (dry run with per-project counts).
+const DecisionRetentionPreviewKey = "decision-retention-preview"
+
+// DecisionRetentionRunKey is the maintenance operation key of a manual
+// settled-decision retention sweep.
+const DecisionRetentionRunKey = "decision-retention-run"
 
 // NFSOrphanScanKey is the maintenance operation key of an on-demand
 // report-only scan for orphaned agent directories on NFS project storage
@@ -112,26 +115,8 @@ const NFSOrphanScanKey = "nfs-orphan-scan"
 var defaultSeedOperations = []store.MaintenanceOperation{
 	{
 		Key:         SecretHubIDMigrationKey,
-		Title:       "Secret Hub ID Namespace Migration",
-		Description: `Moves secrets whose value is stored in the Hub database into GCP Secret Manager, under the per-instance hub ID namespace. Each value is decoded with the Hub's local key, written, and read back before the secret is switched to Secret Manager; a secret that is not verified keeps its local copy. Secrets already in Secret Manager are checked, and a value that an earlier run copied in its encoded form is decoded and rewritten; this repair needs the local key that encoded it, so keep that key until the migration completes. A run that leaves any secret undecoded or unverified fails and can be run again. Values are never logged. Supports a dry run. Only needed for GCP Secret Manager backend.`,
-		Category:    store.MaintenanceCategoryMigration,
-	},
-	{
-		Key:         "applied-config-env-cleanup",
-		Title:       "Applied Config Env Cleanup",
-		Description: `Removes env entries that a since-fixed merge-back could have saved into agents' applied config. From agent.appliedConfig.env it removes GITHUB_TOKEN, any key named like a secret or secret-flagged env var in the agent's user, project, runtime broker or hub scope, and any other key whose saved value no longer matches a live plain source (the template's default env, the agent's explicit config, or a plain env var in one of those scopes). From the agent's explicit config env (inline config and the saved create inputs) it removes only GITHUB_TOKEN and secret-named keys. The same rules apply to the config snapshots of finished reincarnation records; records still in progress are skipped until a later run. Values are never logged. Supports a dry run. Safe to re-run; agents with nothing to remove are left untouched.`,
-		Category:    store.MaintenanceCategoryMigration,
-	},
-	{
-		Key:         AppliedConfigTZCleanupKey,
-		Title:       "Applied Config TZ Cleanup",
-		Description: `Optional. Converts the TZ that older hubs saved in agent.appliedConfig.env into an explicit timezone pin (source "legacy") in one pass and reports how many agents it converted. On its own, skipping this changes nothing, because the hub already does this for each agent the next time that agent's timezone is read; it matters only relative to applied-config-env-cleanup. Safe to re-run; a second run converts 0. A re-run replaces the stored result of the previous run, including its list of adopted agents; adopted pins stay identifiable by timezone source "legacy". Order with applied-config-env-cleanup: both orders are safe. Run this first to keep every saved TZ as a pin. If applied-config-env-cleanup runs first, it removes saved TZ values that match no live plain source (for example a TZ copied in from a runtime profile or the hub default); those agents then follow the user, project or hub timezone settings instead of being pinned. A TZ that matches the agent's explicit config is kept by that cleanup and converted here.`,
-		Category:    store.MaintenanceCategoryMigration,
-	},
-	{
-		Key:         AutoExposeEnvNormalizeKey,
-		Title:       "Auto-Expose Env Normalize",
-		Description: `Re-derives SCION_AUTO_EXPOSE_PORTS for agents whose inline config still holds a value an older hub stamped there (the agent's create inputs do not set it). The stamp is removed from the agent's inline and applied env, then the project annotation or template value, if any, is applied exactly as reincarnate would; with neither, the agent inherits the hub default at its next start. Explicit values, agents created before create inputs were recorded, and every other env key are left untouched. A running agent's container keeps the old value until the agent is next provisioned or reincarnated. Safe to re-run; a second run changes nothing.`,
+		Title:       "Migrate Local Secrets to GCP Secret Manager",
+		Description: `When to run: run once when moving database-stored secrets to GCP Secret Manager (GCP Secret Manager backend only; safe while serving traffic once all Hub replicas run this release), or to repair encoded values left by an earlier release (keep the Hub's local encryption key until this completes). What it changes: serializes per secret, decodes each locally stored secret with the Hub's local key, writes it to GCP Secret Manager under the per-instance hub ID namespace, reads it back to verify, and switches the database row to Secret Manager; any secret that fails verification or changes concurrently keeps its database state and fails the run. Also decodes and rewrites Secret Manager values copied in encoded form by an earlier release. Values are never logged. Dry run: supported (decodes and checks every secret without writing or taking secret locks; rejected after completion). Re-run safety: safe to re-run; already-verified secrets are skipped.`,
 		Category:    store.MaintenanceCategoryMigration,
 	},
 	{
@@ -141,45 +126,39 @@ var defaultSeedOperations = []store.MaintenanceOperation{
 		Category:    store.MaintenanceCategoryMigration,
 	},
 	{
-		Key:         GroupParticipantModeCleanupKey,
-		Title:       "Group Conversation Participant Cleanup",
-		Description: `One-time cleanup of legacy conversation participant rows. In group conversations it removes active agent participant rows whose agent's message mode does not allow group membership without a human adding the agent (none, lineage, branch, or an unrecognized mode), and rows of agents that are deleted or missing. Rows of lineage and branch agents are removed even if a human added them, because older rows do not record who added them. Project and hub mode agents, users, direct conversations and rows already left are untouched. A removed row is marked as left, as when a participant leaves. Only lineage and branch agents can be added back this way, by a human allowed to message them: scion conversation join conv:<conversation-id> agent <agent-id> (or POST /api/v1/conversations/{id}/participants); a none mode agent cannot. Report only by default: the log lists each matching conversation and agent ID and counts by reason, and a run without dryRun is still marked completed. To remove the rows, run it through the API with {"params":{"apply":"true"}}; apply must be the string "true" (a boolean true is ignored and the run only reports). Safe to re-run; a second applied run removes 0.`,
-		Category:    store.MaintenanceCategoryMigration,
-	},
-	{
 		Key:         ProjectStorageMigrateKey,
 		Title:       "Project Storage Migration",
-		Description: `Run once on a hub whose workspace storage is shared (nfs, cloudrun-volume or gke-shared-volume); on local storage it does nothing. For each project it moves the files the hub kept in its legacy trees into the project storage layout the agents mount: the hub-managed project tree on the share and the hub's local ~/.scion/projects/<slug> go to projects/<project id>/workspace, the project configuration in the old .scion (settings.yaml, project-id, project-slug, templates/ and harness-configs/; for a git checkout only untracked entries; never broker records) is copied to projects/<project id>/.scion first, and the hub's local project-configs/<slug>__<id>/shared-dirs/<name> go to projects/<project id>/shared-dirs/<name>. A tree is renamed when its target does not exist; otherwise only files missing from the target are copied, no file in the target is ever overwritten, each conflict is listed, and the source is kept beside itself as <name>.migrated-<time>. Symlinks and special files in a source are never followed or copied; they are listed. Migrated entries are given the agents' uid:gid from the storage config (shared-dir content also gets group write); where the export refuses the change (root squash) the project is reported as migrated with ownership not normalised. While it moves a project's files it holds the project's provisioning locks, so agent starts for that project wait and may fail cleanly; run it before starting agents. A git checkout's .git is copied last under a temporary name and renamed into place only when complete; an interrupted run resumes when run again. Old trees are migrated only when the project ID they record matches (a tree recording another project is never migrated; one recording none only with {"params":{"adoptUnverified":"<slug>,..."}} or "true"). After every step of a project succeeded and its workspace on the shared storage holds content, the project's legacy copy in object storage (the project-level copy under hubs/<hub>/workspaces/<project id>/) is deleted; per-agent sync objects are kept. Supports a dry run that changes nothing and lists the plan. Safe to re-run: a second run reports moves=0. The project Files tab shows a notice until this has run.`,
+		Description: `When to run: run once before starting agents on a Hub using shared workspace storage (nfs, cloudrun-volume, or gke-shared-volume) when the project Files tab shows a migration notice (no-op on local storage). What it changes: moves legacy project workspaces (shared tree and ~/.scion/projects/<slug>), .scion config (settings.yaml, project-id, project-slug, templates/, harness-configs/; never broker records), local shared-dirs, and stopped Cloud Run agent home/secrets directories into projects/<project id>/ on shared storage, normalizes uid:gid ownership where supported, holds per-project provisioning locks while moving, and deletes the project's legacy object-storage workspace copy once migrated (keeping per-agent sync objects). Existing target files are never overwritten (conflicts are listed and sources kept as <name>.migrated-<time>), symlinks/special files are listed and skipped, and trees with no recorded project ID require API param {"params":{"adoptUnverified":"<slug>,..."}} or "true". Dry run: supported (lists the plan without changing anything; rejected after completion). Re-run safety: safe to re-run; interrupted runs resume cleanly and a second run reports moves=0.`,
 		Category:    store.MaintenanceCategoryMigration,
 	},
 	{
 		Key:         "pull-images",
 		Title:       "Pull Container Images",
-		Description: "Pulls the latest container images for all configured harnesses from the image registry.",
+		Description: `When to run: run on single-node or co-located Hub hosts with a local container runtime and configured runtime.image_registry after new harness images are published. What it changes: pulls {registry}/scion-{harness}:{tag} into the Hub host's local container image cache (does not pull images on remote Runtime Brokers; running containers are unaffected until recreated). Optional API parameters: registry and tag (default latest). Dry run: not supported. Re-run safety: safe to re-run; unchanged layers are reused.`,
 		Category:    store.MaintenanceCategoryOperation,
 	},
 	{
 		Key:         "rebuild-server",
 		Title:       "Rebuild Server from Git",
-		Description: "Pulls latest code from the repository, rebuilds the server binary and web assets, then restarts the hub service. Equivalent to the fast-deploy mode of gce-start-hub.sh.",
+		Description: `When to run: run on source-tier Hubs configured with a git checkout to deploy the latest commit from the configured or selected branch. What it changes: fetches and hard-resets the configured git checkout (git reset --hard, discarding uncommitted local changes in repo_path), rebuilds web assets and the scion binary, snapshots the SQLite database and settings.yaml (skipped on Postgres), installs the binary as git-<sha12>, and restarts the Hub service (briefly interrupting connectivity). Dry run: not supported (use Check for Updates first; preflight checks block before building on errors unless explicitly forced). Re-run safety: safe to re-run; serialized with update-binary and Restart Hub (409 Conflict while another is active).`,
 		Category:    store.MaintenanceCategoryOperation,
 	},
 	{
 		Key:         "rebuild-web",
 		Title:       "Rebuild Web Frontend",
-		Description: "Rebuilds only the web frontend assets from source without restarting the server binary. Changes take effect on the next page load.",
+		Description: `When to run: run on source-tier Hubs when only web frontend assets changed and you do not need to rebuild or restart the Go server binary. What it changes: fetches and hard-resets the configured git checkout (git reset --hard, discarding uncommitted local changes in repo_path) and runs make web to rebuild frontend assets on disk without restarting the Hub; changes take effect on the next page load. Dry run: not supported. Re-run safety: safe to re-run.`,
 		Category:    store.MaintenanceCategoryOperation,
 	},
 	{
 		Key:         "rebuild-container-binaries",
 		Title:       "Rebuild Container Binaries",
-		Description: "Rebuilds scion and sciontool binaries for Linux containers (make container-binaries). Only available when SCION_DEV_BINARIES is set. Binaries are written to .build/container/ in the source checkout.",
+		Description: `When to run: run on source-tier developer Hubs with SCION_DEV_BINARIES set after updating Go source in repo_path so newly started agent containers mount updated binaries. What it changes: runs make container-binaries in repo_path and overwrites Linux scion and sciontool binaries in .build/container/ (does not pull from git and does not restart the Hub; running containers keep their existing binaries until recreated). Dry run: not supported. Re-run safety: safe to re-run.`,
 		Category:    store.MaintenanceCategoryOperation,
 	},
 	{
 		Key:         "build-harness-config-image",
 		Title:       "Build Harness Config Image",
-		Description: "Builds a container image from a harness-config's bundled Dockerfile. The base image is resolved from the configured image registry.",
+		Description: `When to run: run from a harness config's detail page (or via API with required parameter harness_config_id) after creating or editing a harness config's bundled Dockerfile. What it changes: materializes the harness config's files and builds a container image via the local container runtime (or GCP Cloud Build when builder=cloud-build) against the configured image registry. Dry run: not supported. Re-run safety: safe to re-run; rebuilds and overwrites the target image tag.`,
 		Category:    store.MaintenanceCategoryOperation,
 	},
 	{
@@ -191,25 +170,31 @@ var defaultSeedOperations = []store.MaintenanceOperation{
 	{
 		Key:         PassthroughTranslationReviewKey,
 		Title:       "Sandbox Passthrough Translation Review",
-		Description: `Reviews agents whose GCP identity passthrough was translated to the broker's host service account on a cloudrun-sandbox profile: agents annotated scion.dev/gcp-identity-translated-from=passthrough whose GCP identity is in assign mode with a translation service account record (others are reported as skipped). For each agent it checks whether the principal recorded as the source of the agent's service account assignment (the agent's creator when none is recorded) currently passes the passthrough requirements on the agent's broker: broker owner or admin, and iam.serviceAccounts.actAs on the broker's host service account. It also reports whether the agent holds the broker's current host service account, whether its service account record is the one bound to that broker, and when that record was created. Report only by default. With the block parameter set to the string "true", each agent whose review is fail has its GCP identity set to block, its service account assignment deactivated and the annotation scion.dev/gcp-identity-review=blocked added; a blocked agent is restored by recreating it. Agents whose review is error (the check could not be made, or the principal's account is not active) or skipped are never changed. Requires gcpIamCheckMode=enforce. Safe to re-run.`,
-		Category:    store.MaintenanceCategoryOperation,
-	},
-	{
-		Key:         ChatStarReconcileKey,
-		Title:       "Starred Messages Reconciliation",
-		Description: `Checks every starred message association in batches until a full pass finds nothing to change. A star whose message moved to another conversation (a direct message promoted by an older release) is updated to the message's current conversation and project, keeping its owner and save time. A star whose owner, message, project or conversation no longer exists, or whose message or conversation was deleted, is removed. Permissions and account status are never considered, so a star hidden by an access change is kept. The hub does the same work in small steps every 10 minutes; run this to completion before enabling the starred messages experiment again after the hub ran an older release. The run fails, and should be run again, if stars were still changing after 3 full passes. Works with the experiment on or off. Takes no parameters. Safe to re-run.`,
+		Description: `When to run: run on Hubs with gcpIamCheckMode=enforce after broker IAM or role changes to audit cloudrun-sandbox agents whose GCP identity passthrough was translated to the broker's host service account (annotated scion.dev/gcp-identity-translated-from=passthrough with a translation service account record). What it changes: nothing in default report-only mode (including runs from the UI); via API with {"params":{"block":"true"}}, sets each failing agent's GCP identity to block, deactivates its service account assignment, and adds scion.dev/gcp-identity-review=blocked (recreate the agent to restore). Agents with error or skipped outcomes are never changed. Dry run: default mode is report-only. Re-run safety: safe to re-run.`,
 		Category:    store.MaintenanceCategoryOperation,
 	},
 	{
 		Key:         ChatRetentionPreviewKey,
 		Title:       "Chat Retention Preview",
-		Description: `Shows what the chat retention sweep would delete, without deleting anything. It walks the same selections as the sweep, with the same chunk size and pause: first the messages of conversations and topics deleted more than deleted_conversation_grace_days ago, then, when a retention window is set, the messages older than the window. Pending and deferred messages are skipped, as the sweep skips them. The result is recorded as a dry-run preview in the chat retention run history (Admin > Server Config), with the number of messages per project and phase, the policy and who ran it; it never holds a message ID or content. Optional parameter: messages_retention_days, as a string of whole days from 7 to 36500, previews that window instead of the saved one, for example {"params":{"messages_retention_days":"365"}}. Works whether or not the sweep is enabled. Available only while the hub.chat_retention experiment is on. Safe to re-run.`,
+		Description: `When to run: run from Admin > Operations Settings > Lifecycle & Retention (Chat retention) or via API before enabling chat retention or tightening the retention window (works whether or not retention is enabled; requires hub.chat_retention). What it changes: deletes nothing; records a dry-run preview summary row in chat_retention_runs with per-project message counts only (never message IDs or content). Optional API parameter messages_retention_days ("7" to "36500") previews an alternate window. Dry run: this operation is itself a dry run. Re-run safety: safe to re-run.`,
 		Category:    store.MaintenanceCategoryOperation,
 	},
 	{
 		Key:         ChatRetentionRunKey,
 		Title:       "Chat Retention Run",
-		Description: `Runs the chat retention sweep once, now, with the saved settings: it permanently deletes the messages of conversations and topics deleted more than deleted_conversation_grace_days ago and, when a retention window is set, the messages older than the window, with their dependent rows and the bytes of attachments left with no message. It is the same sweep as the background ticks, without their per-tick time budget; the pause between chunks stays, so a large backlog takes hours. It waits for a running sweep tick to finish first. The run is recorded in the chat retention run history (Admin > Server Config) with the counts per project, the policy and who ran it. Refused while the retention sweep is not enabled. Takes no parameters. Take a database backup first. Available only while the hub.chat_retention experiment is on.`,
+		Description: `When to run: run from Admin > Operations Settings > Lifecycle & Retention (Chat retention) or via API after previewing with chat-retention-preview and taking a database backup, to drain a large retention backlog faster than the background sweep ticks (refused while disabled; requires hub.chat_retention). What it changes: permanently deletes messages from conversations/topics deleted past deleted_conversation_grace_days and messages older than the saved retention window, along with dependent rows and unreferenced attachment bytes, and records a chat_retention_runs row. Runs without per-tick time budgets (chunk pauses stay; 24h cap) after waiting for any active tick. Dry run: no dry-run flag; use chat-retention-preview first. Re-run safety: safe to re-run (idempotent).`,
+		Category:    store.MaintenanceCategoryOperation,
+	},
+	{
+		Key:         DecisionRetentionPreviewKey,
+		Title:       "Decision Retention Preview",
+		Description: `When to run: run from Admin > Operations Settings > Lifecycle & Retention (Decision retention) or via API before enabling settled-decision retention or changing windows/overrides (works whether or not retention is enabled; requires hub.decision_retention). What it changes: deletes nothing; records a dry-run preview summary row in decision_retention_runs with per-project decision and answer counts only (never IDs or content). Dry run: this operation is itself a dry run. Re-run safety: safe to re-run.`,
+		Category:    store.MaintenanceCategoryOperation,
+	},
+	{
+		Key:         DecisionRetentionRunKey,
+		Title:       "Decision Retention Run",
+		Description: `When to run: run from Admin > Operations Settings > Lifecycle & Retention (Decision retention) or via API after previewing with decision-retention-preview and taking a database backup, to drain a large settled-decision backlog (refused while disabled or with no active window; requires hub.decision_retention). What it changes: permanently deletes whole prompt messages whose decisions are all settled and inactive past their project's effective window, along with their answers, updates the decision facet summary, and records a decision_retention_runs row. Runs without per-tick time budgets (24h cap) after waiting for any active tick. Dry run: no dry-run flag; use decision-retention-preview first. Re-run safety: safe to re-run (idempotent).`,
 		Category:    store.MaintenanceCategoryOperation,
 	},
 	{
@@ -221,7 +206,7 @@ var defaultSeedOperations = []store.MaintenanceOperation{
 	{
 		Key:         "update-binary",
 		Title:       "Update Binary from Release",
-		Description: "Downloads the latest release binary from GitHub, verifies it, swaps the current binary, and restarts the hub service. Only available for binary-tier deployments.",
+		Description: `When to run: run from the Server Version & Updates card (or via API) on binary-tier Hubs to upgrade or downgrade to a GitHub release (daily auto-update handles routine upgrades when enabled). What it changes: downloads and verifies the target scion binary and installed Runtime Broker plugins against SHA256SUMS, snapshots the SQLite database and settings.yaml (skipped on Postgres; downgrades require SQLite and confirm_downgrade), swaps the binaries atomically, and restarts the Hub service (briefly interrupting connectivity). Dry run: not supported (use Check for Updates first; preflight and downgrade-floor checks refuse invalid targets before installing). Re-run safety: safe to re-run; refuses the already-running version and serializes with rebuild-server and Restart Hub (409 Conflict while another is active).`,
 		Category:    store.MaintenanceCategoryOperation,
 	},
 }
@@ -232,31 +217,33 @@ var defaultSeedOperations = []store.MaintenanceOperation{
 
 func entMaintenanceOpToStore(e *ent.MaintenanceOperation) *store.MaintenanceOperation {
 	return &store.MaintenanceOperation{
-		ID:          e.ID.String(),
-		Key:         e.Key,
-		Title:       e.Title,
-		Description: e.Description,
-		Category:    e.Category,
-		Status:      e.Status,
-		CreatedAt:   e.Created,
-		StartedAt:   e.StartedAt,
-		CompletedAt: e.CompletedAt,
-		StartedBy:   e.StartedBy,
-		Result:      e.Result,
-		Metadata:    e.Metadata,
+		ID:                e.ID.String(),
+		Key:               e.Key,
+		Title:             e.Title,
+		Description:       e.Description,
+		Category:          e.Category,
+		Status:            e.Status,
+		CreatedAt:         e.Created,
+		StartedAt:         e.StartedAt,
+		CompletedAt:       e.CompletedAt,
+		StartedBy:         e.StartedBy,
+		ClaimedByInstance: e.ClaimedByInstance,
+		Result:            e.Result,
+		Metadata:          e.Metadata,
 	}
 }
 
 func entMaintenanceRunToStore(e *ent.MaintenanceOperationRun) *store.MaintenanceOperationRun {
 	return &store.MaintenanceOperationRun{
-		ID:           e.ID.String(),
-		OperationKey: e.OperationKey,
-		Status:       e.Status,
-		StartedAt:    e.StartedAt,
-		CompletedAt:  e.CompletedAt,
-		StartedBy:    e.StartedBy,
-		Result:       e.Result,
-		Log:          e.Log,
+		ID:                e.ID.String(),
+		OperationKey:      e.OperationKey,
+		Status:            e.Status,
+		StartedAt:         e.StartedAt,
+		CompletedAt:       e.CompletedAt,
+		StartedBy:         e.StartedBy,
+		ClaimedByInstance: e.ClaimedByInstance,
+		Result:            e.Result,
+		Log:               e.Log,
 	}
 }
 
@@ -264,8 +251,28 @@ func entMaintenanceRunToStore(e *ent.MaintenanceOperationRun) *store.Maintenance
 // Seed
 // ============================================================================
 
+// retiredMaintenanceOperationKeys lists built-in maintenance operation keys
+// that have been retired (for example, converted to automatic boot migrations
+// or obsolete one-off cleanups) and should be pruned from existing databases
+// during SeedMaintenanceOperations so upgraded Hubs do not surface dead cards
+// without an executor. Pruning uses an explicit KeyIn list rather than
+// KeyNotIn(defaultSeedOperations) so that an older replica booting during an
+// HA rolling upgrade cannot delete newly introduced operations. Deleting rows
+// is downgrade-safe because older binaries re-seed missing keys via
+// ON CONFLICT (key) DO NOTHING.
+var retiredMaintenanceOperationKeys = []string{
+	"applied-config-env-cleanup",
+	"applied-config-tz-cleanup",
+	"auto-expose-env-normalize",
+	"chat-star-reconcile",
+	"group-participant-mode-cleanup",
+}
+
 // SeedMaintenanceOperations inserts the built-in operations and migrations that
-// are missing from the store. It is idempotent and replaces the SQLite
+// are missing from the store, prunes any explicitly retired operation keys, and
+// syncs the title and description of existing built-in rows to the current Go
+// catalog without touching other row state (status, timestamps, actor, claim,
+// result, metadata, or run history). It is idempotent and replaces the SQLite
 // randomblob() UUID seeds with Go-side ids generated by the Ent default.
 //
 // Existing keys are skipped with INSERT ... ON CONFLICT (key) DO NOTHING
@@ -302,12 +309,77 @@ func (s *MaintenanceStore) SeedMaintenanceOperations(ctx context.Context) error 
 		Exec(ctx); err != nil {
 		return err
 	}
-	return s.reopenPreDecodeSecretMigration(ctx)
+	if err := s.pruneRetiredMaintenanceOperations(ctx); err != nil {
+		return err
+	}
+	if err := s.reopenPreDecodeSecretMigration(ctx); err != nil {
+		return err
+	}
+	return s.syncMaintenanceOperationCatalog(ctx)
+}
+
+// syncMaintenanceOperationCatalog updates the stored title and description of
+// every built-in operation whose persisted text differs from
+// defaultSeedOperations, leaving all other row fields (status, timestamps,
+// actor, claim, result, metadata, created) and run history untouched.
+//
+// It runs after reopenPreDecodeSecretMigration so the one-time pre-decode
+// description marker is checked and reopened before its text is overwritten.
+func (s *MaintenanceStore) syncMaintenanceOperationCatalog(ctx context.Context) error {
+	existing, err := s.client.MaintenanceOperation.Query().
+		Select(
+			maintenanceoperation.FieldKey,
+			maintenanceoperation.FieldTitle,
+			maintenanceoperation.FieldDescription,
+		).
+		All(ctx)
+	if err != nil {
+		return fmt.Errorf("reading maintenance operations for catalog sync: %w", mapError(err))
+	}
+	byKey := make(map[string]*ent.MaintenanceOperation, len(existing))
+	for _, row := range existing {
+		byKey[row.Key] = row
+	}
+	for _, op := range defaultSeedOperations {
+		row, ok := byKey[op.Key]
+		if !ok || (row.Title == op.Title && row.Description == op.Description) {
+			continue
+		}
+		if _, err := s.client.MaintenanceOperation.Update().
+			Where(
+				maintenanceoperation.KeyEQ(op.Key),
+				maintenanceoperation.Or(
+					maintenanceoperation.TitleNEQ(op.Title),
+					maintenanceoperation.DescriptionNEQ(op.Description),
+				),
+			).
+			SetTitle(op.Title).
+			SetDescription(op.Description).
+			Save(ctx); err != nil {
+			return fmt.Errorf("syncing maintenance operation %q catalog text: %w", op.Key, mapError(err))
+		}
+	}
+	return nil
+}
+
+// pruneRetiredMaintenanceOperations removes rows for retired built-in
+// operations that older releases seeded so upgraded Hubs do not surface dead
+// cards without an executor.
+func (s *MaintenanceStore) pruneRetiredMaintenanceOperations(ctx context.Context) error {
+	if len(retiredMaintenanceOperationKeys) == 0 {
+		return nil
+	}
+	if _, err := s.client.MaintenanceOperation.Delete().
+		Where(maintenanceoperation.KeyIn(retiredMaintenanceOperationKeys...)).
+		Exec(ctx); err != nil {
+		return fmt.Errorf("pruning retired maintenance operations: %w", mapError(err))
+	}
+	return nil
 }
 
 // reopenPreDecodeSecretMigration runs once per database, the first time a
 // release with the decoding secret-hub-id-migration starts on it. A row
-// still carrying secretHubIDMigrationPreDecodeDescription gets the current
+// still carrying SecretHubIDMigrationPreDecodeDescription gets the current
 // description, and if that earlier migration had completed, the row is
 // also moved back to pending, without the earlier run's start, end,
 // starter and result: the earlier run may have left encoded values
@@ -322,13 +394,13 @@ func (s *MaintenanceStore) reopenPreDecodeSecretMigration(ctx context.Context) e
 			current = op.Description
 		}
 	}
-	if current == "" || current == secretHubIDMigrationPreDecodeDescription {
+	if current == "" || current == SecretHubIDMigrationPreDecodeDescription {
 		return nil
 	}
 	if _, err := s.client.MaintenanceOperation.Update().
 		Where(
 			maintenanceoperation.KeyEQ(SecretHubIDMigrationKey),
-			maintenanceoperation.DescriptionEQ(secretHubIDMigrationPreDecodeDescription),
+			maintenanceoperation.DescriptionEQ(SecretHubIDMigrationPreDecodeDescription),
 			maintenanceoperation.StatusEQ(store.MaintenanceStatusCompleted),
 		).
 		SetStatus(store.MaintenanceStatusPending).
@@ -343,7 +415,7 @@ func (s *MaintenanceStore) reopenPreDecodeSecretMigration(ctx context.Context) e
 	if _, err := s.client.MaintenanceOperation.Update().
 		Where(
 			maintenanceoperation.KeyEQ(SecretHubIDMigrationKey),
-			maintenanceoperation.DescriptionEQ(secretHubIDMigrationPreDecodeDescription),
+			maintenanceoperation.DescriptionEQ(SecretHubIDMigrationPreDecodeDescription),
 		).
 		SetDescription(current).
 		Save(ctx); err != nil {
@@ -391,6 +463,7 @@ func (s *MaintenanceStore) UpdateMaintenanceOperation(ctx context.Context, op *s
 		Where(maintenanceoperation.KeyEQ(op.Key)).
 		SetStatus(op.Status).
 		SetStartedBy(op.StartedBy).
+		SetClaimedByInstance(op.ClaimedByInstance).
 		SetResult(op.Result).
 		SetMetadata(op.Metadata)
 
@@ -411,6 +484,90 @@ func (s *MaintenanceStore) UpdateMaintenanceOperation(ctx context.Context, op *s
 	}
 	if n == 0 {
 		return store.ErrNotFound
+	}
+	return nil
+}
+
+// ClaimMaintenanceOperationRunning atomically transitions a maintenance
+// operation to "running" only if it is not already "running" (and, when
+// allowCompleted is false, not already "completed"), recording instanceID as
+// the claiming hub instance.
+func (s *MaintenanceStore) ClaimMaintenanceOperationRunning(ctx context.Context, key, startedBy, instanceID string, startedAt time.Time, allowCompleted bool) error {
+	update := s.client.MaintenanceOperation.Update().
+		Where(
+			maintenanceoperation.KeyEQ(key),
+			maintenanceoperation.StatusNEQ(store.MaintenanceStatusRunning),
+		)
+	if !allowCompleted {
+		update = update.Where(maintenanceoperation.StatusNEQ(store.MaintenanceStatusCompleted))
+	}
+
+	n, err := update.
+		SetStatus(store.MaintenanceStatusRunning).
+		SetStartedBy(startedBy).
+		SetClaimedByInstance(instanceID).
+		SetStartedAt(startedAt).
+		Save(ctx)
+	if err != nil {
+		return mapError(err)
+	}
+	if n == 0 {
+		exists, existsErr := s.client.MaintenanceOperation.Query().
+			Where(maintenanceoperation.KeyEQ(key)).
+			Exist(ctx)
+		if existsErr != nil {
+			return mapError(existsErr)
+		}
+		if !exists {
+			return store.ErrNotFound
+		}
+		return store.ErrVersionConflict
+	}
+	return nil
+}
+
+// FinishMaintenanceOperation conditionally records the terminal outcome of a
+// running maintenance operation only if it is still "running" and owned by
+// ownerInstanceID, clearing claimed_by_instance.
+func (s *MaintenanceStore) FinishMaintenanceOperation(ctx context.Context, op *store.MaintenanceOperation, ownerInstanceID string) error {
+	update := s.client.MaintenanceOperation.Update().
+		Where(
+			maintenanceoperation.KeyEQ(op.Key),
+			maintenanceoperation.StatusEQ(store.MaintenanceStatusRunning),
+			maintenanceoperation.ClaimedByInstanceEQ(ownerInstanceID),
+		).
+		SetStatus(op.Status).
+		SetStartedBy(op.StartedBy).
+		SetClaimedByInstance("").
+		SetResult(op.Result).
+		SetMetadata(op.Metadata)
+
+	if op.StartedAt != nil {
+		update.SetStartedAt(*op.StartedAt)
+	} else {
+		update.ClearStartedAt()
+	}
+	if op.CompletedAt != nil {
+		update.SetCompletedAt(*op.CompletedAt)
+	} else {
+		update.ClearCompletedAt()
+	}
+
+	n, err := update.Save(ctx)
+	if err != nil {
+		return mapError(err)
+	}
+	if n == 0 {
+		exists, existsErr := s.client.MaintenanceOperation.Query().
+			Where(maintenanceoperation.KeyEQ(op.Key)).
+			Exist(ctx)
+		if existsErr != nil {
+			return mapError(existsErr)
+		}
+		if !exists {
+			return store.ErrNotFound
+		}
+		return store.ErrVersionConflict
 	}
 	return nil
 }
@@ -441,6 +598,9 @@ func (s *MaintenanceStore) CreateMaintenanceRun(ctx context.Context, run *store.
 	}
 	if run.StartedBy != "" {
 		create.SetStartedBy(run.StartedBy)
+	}
+	if run.ClaimedByInstance != "" {
+		create.SetClaimedByInstance(run.ClaimedByInstance)
 	}
 	if run.Result != "" {
 		create.SetResult(run.Result)
@@ -487,6 +647,124 @@ func (s *MaintenanceStore) UpdateMaintenanceRun(ctx context.Context, run *store.
 	return nil
 }
 
+// UpdateRunningMaintenanceRun conditionally updates an in-progress run's
+// result and log only if it is still "running" and owned by ownerInstanceID,
+// without modifying status, completed_at, or claimed_by_instance.
+func (s *MaintenanceStore) UpdateRunningMaintenanceRun(ctx context.Context, run *store.MaintenanceOperationRun, ownerInstanceID string) error {
+	uid, err := parseUUID(run.ID)
+	if err != nil {
+		return err
+	}
+
+	n, err := s.client.MaintenanceOperationRun.Update().
+		Where(
+			maintenanceoperationrun.IDEQ(uid),
+			maintenanceoperationrun.StatusEQ(store.MaintenanceStatusRunning),
+			maintenanceoperationrun.ClaimedByInstanceEQ(ownerInstanceID),
+		).
+		SetResult(run.Result).
+		SetLog(run.Log).
+		Save(ctx)
+	if err != nil {
+		return mapError(err)
+	}
+	if n == 0 {
+		exists, existsErr := s.client.MaintenanceOperationRun.Query().
+			Where(maintenanceoperationrun.IDEQ(uid)).
+			Exist(ctx)
+		if existsErr != nil {
+			return mapError(existsErr)
+		}
+		if !exists {
+			return store.ErrNotFound
+		}
+		return store.ErrVersionConflict
+	}
+	return nil
+}
+
+// MarkMaintenanceRunRestarting conditionally transitions a maintenance run
+// from "running" to "restarting" only if it is still "running" and owned by
+// ownerInstanceID, updating result and log while keeping claimed_by_instance.
+func (s *MaintenanceStore) MarkMaintenanceRunRestarting(ctx context.Context, run *store.MaintenanceOperationRun, ownerInstanceID string) error {
+	uid, err := parseUUID(run.ID)
+	if err != nil {
+		return err
+	}
+
+	n, err := s.client.MaintenanceOperationRun.Update().
+		Where(
+			maintenanceoperationrun.IDEQ(uid),
+			maintenanceoperationrun.StatusEQ(store.MaintenanceStatusRunning),
+			maintenanceoperationrun.ClaimedByInstanceEQ(ownerInstanceID),
+		).
+		SetStatus(store.MaintenanceStatusRestarting).
+		SetResult(run.Result).
+		SetLog(run.Log).
+		Save(ctx)
+	if err != nil {
+		return mapError(err)
+	}
+	if n == 0 {
+		exists, existsErr := s.client.MaintenanceOperationRun.Query().
+			Where(maintenanceoperationrun.IDEQ(uid)).
+			Exist(ctx)
+		if existsErr != nil {
+			return mapError(existsErr)
+		}
+		if !exists {
+			return store.ErrNotFound
+		}
+		return store.ErrVersionConflict
+	}
+	return nil
+}
+
+// FinishMaintenanceRun conditionally records the terminal outcome of an
+// in-flight ("running" or "restarting") maintenance run only if it is still
+// owned by ownerInstanceID, clearing claimed_by_instance.
+func (s *MaintenanceStore) FinishMaintenanceRun(ctx context.Context, run *store.MaintenanceOperationRun, ownerInstanceID string) error {
+	uid, err := parseUUID(run.ID)
+	if err != nil {
+		return err
+	}
+
+	update := s.client.MaintenanceOperationRun.Update().
+		Where(
+			maintenanceoperationrun.IDEQ(uid),
+			maintenanceoperationrun.StatusIn(store.MaintenanceStatusRunning, store.MaintenanceStatusRestarting),
+			maintenanceoperationrun.ClaimedByInstanceEQ(ownerInstanceID),
+		).
+		SetStatus(run.Status).
+		SetClaimedByInstance("").
+		SetResult(run.Result).
+		SetLog(run.Log)
+
+	if run.CompletedAt != nil {
+		update.SetCompletedAt(*run.CompletedAt)
+	} else {
+		update.ClearCompletedAt()
+	}
+
+	n, err := update.Save(ctx)
+	if err != nil {
+		return mapError(err)
+	}
+	if n == 0 {
+		exists, existsErr := s.client.MaintenanceOperationRun.Query().
+			Where(maintenanceoperationrun.IDEQ(uid)).
+			Exist(ctx)
+		if existsErr != nil {
+			return mapError(existsErr)
+		}
+		if !exists {
+			return store.ErrNotFound
+		}
+		return store.ErrVersionConflict
+	}
+	return nil
+}
+
 // GetMaintenanceRun returns a single run by ID.
 func (s *MaintenanceStore) GetMaintenanceRun(ctx context.Context, id string) (*store.MaintenanceOperationRun, error) {
 	uid, err := parseGetID(id)
@@ -521,10 +799,77 @@ func (s *MaintenanceStore) ListMaintenanceRuns(ctx context.Context, operationKey
 	return runs, nil
 }
 
-// AbortRunningMaintenanceOps transitions any "running" operation runs to
+// hubInstanceHasFeature reports whether a hub_instances stats payload decodes
+// cleanly and advertises feature. Missing or unparseable stats conservatively
+// return false (treated as lacking the feature).
+func hubInstanceHasFeature(raw json.RawMessage, feature string) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var stats api.HubInstanceStats
+	if err := json.Unmarshal(raw, &stats); err != nil {
+		return false
+	}
+	for _, f := range stats.Features {
+		if f == feature {
+			return true
+		}
+	}
+	return false
+}
+
+// liveHubInstanceSet computes the set of live hub instance IDs from the rows
+// returned by ListHubInstances at store clock now, and reports whether any
+// live instance other than selfID lacks HubInstanceFeatureMaintenanceClaimOwnerV1
+// (including rows with missing or unparseable stats). An instance is live iff
+// stopped_at is null and now - last_seen <= staleAfter.
+func liveHubInstanceSet(rows []store.HubInstance, now time.Time, selfID string, staleAfter time.Duration) (map[string]struct{}, bool) {
+	live := make(map[string]struct{}, len(rows))
+	otherLiveLacksOwnerToken := false
+	for _, r := range rows {
+		if r.StoppedAt == nil && now.Sub(r.LastSeen) <= staleAfter {
+			live[r.ID] = struct{}{}
+			if r.ID != selfID && !hubInstanceHasFeature(r.Stats, api.HubInstanceFeatureMaintenanceClaimOwnerV1) {
+				otherLiveLacksOwnerToken = true
+			}
+		}
+	}
+	return live, otherLiveLacksOwnerToken
+}
+
+// maintenanceOwnerLive reports whether ownerID is live according to the
+// hub_instances snapshot. The sweeper's own instance ID (selfID, when
+// non-empty) is always treated as live because the caller is running now (even
+// before its first registry tick or if a heartbeat write was delayed). Empty
+// ownerID (legacy row written by an older binary) is treated as live only while
+// some other live hub instance lacks HubInstanceFeatureMaintenanceClaimOwnerV1,
+// protecting mixed-version rolling upgrades while letting multi-hub steady
+// state recover orphaned legacy rows once all live hubs are upgraded.
+func maintenanceOwnerLive(ownerID, selfID string, liveOwners map[string]struct{}, otherLiveLacksOwnerToken bool) bool {
+	if ownerID == "" {
+		return otherLiveLacksOwnerToken
+	}
+	if selfID != "" && ownerID == selfID {
+		return true
+	}
+	_, ok := liveOwners[ownerID]
+	return ok
+}
+
+// AbortRunningMaintenanceOps transitions stalled "running" operation runs to
 // "failed" and resets stalled "running" migrations back to "pending" so they
-// can be retried. Called at server startup to clean up operations interrupted
-// by a restart.
+// can be retried, skipping rows whose claiming hub instance is still live
+// according to hub_instances (stopped_at IS NULL and now - last_seen <=
+// staleAfter on the store clock). Called at server startup and by the periodic
+// maintenance-claim-reaper singleton.
+//
+// Each update is conditional on the claimed_by_instance value read (so a fresh
+// claim made in between is never reset) and clears claimed_by_instance.
+//
+// Residual risk (accepted): a hub declared stale while its executor is still
+// running can lead to a second run; FinishMaintenanceOperation /
+// FinishMaintenanceRun fencing stops the first run's outcome from overwriting
+// the second's, and migrations are expected to be idempotent.
 //
 // A run whose Result is a JSON object keeps its keys (what the run recorded
 // before the restart, for example a checkpoint) and gains "error" (the
@@ -532,74 +877,140 @@ func (s *MaintenanceStore) ListMaintenanceRuns(ctx context.Context, operationKey
 // abort text alone. Each run is updated on its own, only while it is still
 // running and its Result is the one read, so a Result written in between is
 // never overwritten: the run is then read again and updated once more if it
-// is still running (a run that changes again is left for the next start, with
+// is still running (a run that changes again is left for the next sweep, with
 // a warning). The returned run count is the number of those updates
 // that matched.
-func (s *MaintenanceStore) AbortRunningMaintenanceOps(ctx context.Context) (int64, int64, error) {
-	now := time.Now()
+func (s *MaintenanceStore) AbortRunningMaintenanceOps(ctx context.Context, selfID string, staleAfter time.Duration) (store.MaintenanceAbortResult, error) {
+	if staleAfter <= 0 {
+		staleAfter = store.DefaultHubInstanceStaleAfter
+	}
 
-	running, err := s.client.MaintenanceOperationRun.Query().
+	instances, storeNow, err := NewHubInstanceStore(s.client).ListHubInstances(ctx, staleAfter)
+	if err != nil {
+		return store.MaintenanceAbortResult{}, err
+	}
+	liveOwners, otherLive := liveHubInstanceSet(instances, storeNow, selfID, staleAfter)
+	skippedOwnerSet := make(map[string]struct{})
+	recordSkippedOwner := func(owner string) {
+		if owner == "" {
+			skippedOwnerSet["(legacy)"] = struct{}{}
+			return
+		}
+		skippedOwnerSet[owner] = struct{}{}
+	}
+
+	var res store.MaintenanceAbortResult
+
+	runningRuns, err := s.client.MaintenanceOperationRun.Query().
 		Where(maintenanceoperationrun.StatusEQ(store.MaintenanceStatusRunning)).
-		Select(maintenanceoperationrun.FieldID, maintenanceoperationrun.FieldResult).
+		Select(
+			maintenanceoperationrun.FieldID,
+			maintenanceoperationrun.FieldResult,
+			maintenanceoperationrun.FieldClaimedByInstance,
+		).
 		All(ctx)
 	if err != nil {
-		return 0, 0, err
+		return res, err
 	}
-	var runs int64
-	for _, r := range running {
-		n, err := s.abortRunningRun(ctx, r.ID, r.Result, now)
+	for _, r := range runningRuns {
+		if maintenanceOwnerLive(r.ClaimedByInstance, selfID, liveOwners, otherLive) {
+			res.SkippedRuns++
+			recordSkippedOwner(r.ClaimedByInstance)
+			continue
+		}
+		n, err := s.abortRunningRun(ctx, r.ID, r.Result, r.ClaimedByInstance, storeNow)
 		if err != nil {
-			return runs, 0, err
+			return res, err
 		}
 		if n == 0 {
-			// The run finished, or its Result changed, after it was read.
+			// The run finished, its owner changed, or its Result changed after it was read.
 			cur, err := s.client.MaintenanceOperationRun.Query().
 				Where(
 					maintenanceoperationrun.IDEQ(r.ID),
 					maintenanceoperationrun.StatusEQ(store.MaintenanceStatusRunning),
 				).
-				Select(maintenanceoperationrun.FieldID, maintenanceoperationrun.FieldResult).
+				Select(
+					maintenanceoperationrun.FieldID,
+					maintenanceoperationrun.FieldResult,
+					maintenanceoperationrun.FieldClaimedByInstance,
+				).
 				Only(ctx)
 			switch {
 			case ent.IsNotFound(err):
 				// No longer running: nothing to abort.
 			case err != nil:
-				return runs, 0, err
+				return res, err
+			case maintenanceOwnerLive(cur.ClaimedByInstance, selfID, liveOwners, otherLive):
+				res.SkippedRuns++
+				recordSkippedOwner(cur.ClaimedByInstance)
 			default:
-				if n, err = s.abortRunningRun(ctx, cur.ID, cur.Result, now); err != nil {
-					return runs, 0, err
+				if n, err = s.abortRunningRun(ctx, cur.ID, cur.Result, cur.ClaimedByInstance, storeNow); err != nil {
+					return res, err
 				}
 				if n == 0 {
 					// Changed again after the re-read: left running for the
-					// next start to abort.
-					slog.Warn("maintenance run changed while being aborted; left for the next start", "run_id", r.ID.String())
+					// next sweep to abort.
+					slog.Warn("maintenance run changed while being aborted; left for the next sweep", "run_id", r.ID.String())
 				}
 			}
 		}
-		runs += int64(n)
+		res.Runs += int64(n)
 	}
 
-	migrations, err := s.client.MaintenanceOperation.Update().
+	runningMigrations, err := s.client.MaintenanceOperation.Query().
 		Where(
 			maintenanceoperation.StatusEQ(store.MaintenanceStatusRunning),
 			maintenanceoperation.CategoryEQ(store.MaintenanceCategoryMigration),
 		).
-		SetStatus(store.MaintenanceStatusPending).
-		ClearStartedAt().
-		ClearCompletedAt().
-		SetResult(abortResult).
-		Save(ctx)
+		Select(
+			maintenanceoperation.FieldID,
+			maintenanceoperation.FieldKey,
+			maintenanceoperation.FieldClaimedByInstance,
+		).
+		All(ctx)
 	if err != nil {
-		return runs, 0, err
+		return res, err
+	}
+	for _, m := range runningMigrations {
+		if maintenanceOwnerLive(m.ClaimedByInstance, selfID, liveOwners, otherLive) {
+			res.SkippedMigrations++
+			recordSkippedOwner(m.ClaimedByInstance)
+			continue
+		}
+		n, err := s.client.MaintenanceOperation.Update().
+			Where(
+				maintenanceoperation.KeyEQ(m.Key),
+				maintenanceoperation.StatusEQ(store.MaintenanceStatusRunning),
+				maintenanceoperation.ClaimedByInstanceEQ(m.ClaimedByInstance),
+			).
+			SetStatus(store.MaintenanceStatusPending).
+			ClearStartedAt().
+			ClearCompletedAt().
+			SetResult(abortResult).
+			SetClaimedByInstance("").
+			Save(ctx)
+		if err != nil {
+			return res, err
+		}
+		res.Migrations += int64(n)
 	}
 
-	return runs, int64(migrations), nil
+	if len(skippedOwnerSet) > 0 {
+		res.LiveOwners = make([]string, 0, len(skippedOwnerSet))
+		for owner := range skippedOwnerSet {
+			res.LiveOwners = append(res.LiveOwners, owner)
+		}
+		sort.Strings(res.LiveOwners)
+	}
+
+	return res, nil
 }
 
 // abortRunningRun marks run id failed with the abort Result built from
-// result, only while the run is still running and its Result is still
-// result. It returns the number of rows updated (0 or 1).
-func (s *MaintenanceStore) abortRunningRun(ctx context.Context, id uuid.UUID, result string, now time.Time) (int, error) {
+// result, only while the run is still running, still owned by owner, and its
+// Result is still result. It clears claimed_by_instance and returns the number
+// of rows updated (0 or 1).
+func (s *MaintenanceStore) abortRunningRun(ctx context.Context, id uuid.UUID, result, owner string, now time.Time) (int, error) {
 	resultIs := maintenanceoperationrun.ResultEQ(result)
 	if result == "" {
 		// An unset Result reads as "" whether the column is NULL or empty.
@@ -609,11 +1020,13 @@ func (s *MaintenanceStore) abortRunningRun(ctx context.Context, id uuid.UUID, re
 		Where(
 			maintenanceoperationrun.IDEQ(id),
 			maintenanceoperationrun.StatusEQ(store.MaintenanceStatusRunning),
+			maintenanceoperationrun.ClaimedByInstanceEQ(owner),
 			resultIs,
 		).
 		SetStatus(store.MaintenanceStatusFailed).
 		SetCompletedAt(now).
 		SetResult(abortedRunResult(result)).
+		SetClaimedByInstance("").
 		Save(ctx)
 }
 

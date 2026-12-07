@@ -22,13 +22,604 @@
         "multiValued": false
       },
       {
+        "name": "activity",
+        "help": "Agent runtime activity",
+        "kind": "enum",
+        "exec": "server",
+        "enum": [
+          "initializing",
+          "working",
+          "thinking",
+          "executing",
+          "waiting_for_input",
+          "blocked",
+          "idle",
+          "completed",
+          "limits_exceeded",
+          "stalled",
+          "offline",
+          "crashed",
+          "harness_error",
+          "quota_exhausted",
+          "degenerate_output"
+        ],
+        "multiValued": false
+      },
+      {
         "name": "label",
         "help": "Label key or key=value pair",
         "kind": "label",
         "exec": "server",
         "multiValued": true
+      },
+      {
+        "name": "project",
+        "help": "Project slug or ID",
+        "kind": "ref",
+        "exec": "server",
+        "multiValued": false
+      },
+      {
+        "name": "harness",
+        "help": "Harness configuration name",
+        "kind": "string",
+        "exec": "server",
+        "multiValued": false
+      },
+      {
+        "name": "broker",
+        "help": "Runtime broker name or ID",
+        "kind": "ref",
+        "exec": "server",
+        "multiValued": false
+      },
+      {
+        "name": "template",
+        "help": "Agent template name",
+        "kind": "string",
+        "exec": "server",
+        "multiValued": false
+      },
+      {
+        "name": "owner",
+        "help": "Owner ID, email, or 'me'",
+        "kind": "ref",
+        "exec": "server",
+        "multiValued": false
+      },
+      {
+        "name": "suspendPolicy",
+        "help": "Automatic suspension policy",
+        "kind": "enum",
+        "exec": "server",
+        "enum": [
+          "auto",
+          "never"
+        ],
+        "multiValued": false
+      },
+      {
+        "name": "is",
+        "help": "Scope filter (mine or shared)",
+        "kind": "flag_set",
+        "exec": "server",
+        "enum": [
+          "mine",
+          "shared"
+        ],
+        "exclusive": [
+          [
+            "mine",
+            "shared"
+          ]
+        ],
+        "multiValued": false
+      },
+      {
+        "name": "mode",
+        "help": "Messaging mode or reachability (client-side)",
+        "kind": "enum",
+        "exec": "client",
+        "enum": [
+          "hub",
+          "project",
+          "tree",
+          "direct",
+          "owner",
+          "none",
+          "can_message",
+          "cannot_message"
+        ],
+        "multiValued": false
       }
     ],
     "textHelp": "Matches agent name or slug"
+  },
+  {
+    "view": "project_agents",
+    "keys": [
+      {
+        "name": "phase",
+        "help": "Agent lifecycle phase",
+        "kind": "enum",
+        "exec": "server",
+        "enum": [
+          "created",
+          "provisioning",
+          "cloning",
+          "starting",
+          "running",
+          "suspended",
+          "stopping",
+          "stopped",
+          "error",
+          "halted"
+        ],
+        "multiValued": false
+      },
+      {
+        "name": "activity",
+        "help": "Agent runtime activity",
+        "kind": "enum",
+        "exec": "server",
+        "enum": [
+          "initializing",
+          "working",
+          "thinking",
+          "executing",
+          "waiting_for_input",
+          "blocked",
+          "idle",
+          "completed",
+          "limits_exceeded",
+          "stalled",
+          "offline",
+          "crashed",
+          "harness_error",
+          "quota_exhausted",
+          "degenerate_output"
+        ],
+        "multiValued": false
+      },
+      {
+        "name": "label",
+        "help": "Label key or key=value pair",
+        "kind": "label",
+        "exec": "server",
+        "multiValued": true
+      },
+      {
+        "name": "harness",
+        "help": "Harness configuration name",
+        "kind": "string",
+        "exec": "server",
+        "multiValued": false
+      },
+      {
+        "name": "broker",
+        "help": "Runtime broker name or ID",
+        "kind": "ref",
+        "exec": "server",
+        "multiValued": false
+      },
+      {
+        "name": "template",
+        "help": "Agent template name",
+        "kind": "string",
+        "exec": "server",
+        "multiValued": false
+      },
+      {
+        "name": "owner",
+        "help": "Owner ID, email, or 'me'",
+        "kind": "ref",
+        "exec": "server",
+        "multiValued": false
+      },
+      {
+        "name": "suspendPolicy",
+        "help": "Automatic suspension policy",
+        "kind": "enum",
+        "exec": "server",
+        "enum": [
+          "auto",
+          "never"
+        ],
+        "multiValued": false
+      },
+      {
+        "name": "mode",
+        "help": "Messaging mode (client-side)",
+        "kind": "enum",
+        "exec": "client",
+        "enum": [
+          "hub",
+          "project",
+          "tree",
+          "direct",
+          "owner",
+          "none"
+        ],
+        "multiValued": false
+      }
+    ],
+    "textHelp": "Matches agent name or slug"
+  },
+  {
+    "view": "artifacts",
+    "keys": [
+      {
+        "name": "is",
+        "help": "Artifact state or access",
+        "kind": "flag_set",
+        "exec": "server",
+        "enum": [
+          "reviewed",
+          "requested",
+          "draft",
+          "mine",
+          "shared"
+        ],
+        "exclusive": [
+          [
+            "mine",
+            "shared"
+          ]
+        ],
+        "multiValued": true
+      },
+      {
+        "name": "project",
+        "help": "Home project slug or ID",
+        "kind": "ref",
+        "exec": "server",
+        "multiValued": false
+      }
+    ],
+    "textHelp": "Matches artifact title or key"
+  },
+  {
+    "view": "artifacts-project",
+    "keys": [
+      {
+        "name": "is",
+        "help": "Artifact state or shared with this project",
+        "kind": "flag_set",
+        "exec": "server",
+        "enum": [
+          "shared",
+          "reviewed",
+          "requested",
+          "draft"
+        ],
+        "multiValued": true
+      }
+    ],
+    "textHelp": "Matches artifact title or key"
+  },
+  {
+    "view": "decisions",
+    "keys": [
+      {
+        "name": "agent",
+        "help": "Asking agent name or ID",
+        "kind": "ref",
+        "exec": "server",
+        "multiValued": false
+      },
+      {
+        "name": "conversation",
+        "help": "Conversation label or chat key",
+        "kind": "ref",
+        "exec": "server",
+        "multiValued": false
+      },
+      {
+        "name": "by",
+        "help": "me, email, ID, or display name · Made tab only",
+        "kind": "ref",
+        "exec": "server",
+        "multiValued": false
+      },
+      {
+        "name": "provenance",
+        "help": "How it was answered · Made tab only",
+        "kind": "enum",
+        "exec": "server",
+        "enum": [
+          "direct",
+          "interpreted",
+          "confirmed",
+          "overridden",
+          "dismissed"
+        ],
+        "multiValued": false
+      }
+    ],
+    "textHelp": "Matches question, answer, conversation label, or agent name"
+  },
+  {
+    "view": "profile-decisions",
+    "keys": [
+      {
+        "name": "agent",
+        "help": "Asking agent name or ID",
+        "kind": "ref",
+        "exec": "server",
+        "multiValued": false
+      },
+      {
+        "name": "conversation",
+        "help": "Conversation label or chat key",
+        "kind": "ref",
+        "exec": "server",
+        "multiValued": false
+      },
+      {
+        "name": "by",
+        "help": "me, email, ID, or display name · Made tab only",
+        "kind": "ref",
+        "exec": "server",
+        "multiValued": false
+      },
+      {
+        "name": "provenance",
+        "help": "How it was answered · Made tab only",
+        "kind": "enum",
+        "exec": "server",
+        "enum": [
+          "direct",
+          "interpreted",
+          "confirmed",
+          "overridden",
+          "dismissed"
+        ],
+        "multiValued": false
+      },
+      {
+        "name": "project",
+        "help": "Project slug or ID (your projects)",
+        "kind": "ref",
+        "exec": "server",
+        "multiValued": false
+      }
+    ],
+    "textHelp": "Matches question, answer, conversation label, or agent name"
+  },
+  {
+    "view": "files",
+    "keys": [
+      {
+        "name": "ext",
+        "help": "File extension without leading dot (e.g. ts, go)",
+        "kind": "string",
+        "exec": "client",
+        "multiValued": false
+      }
+    ],
+    "textHelp": "Matches file path by regex, falling back to fuzzy match"
+  },
+  {
+    "view": "graph",
+    "keys": [
+      {
+        "name": "phase",
+        "help": "Agent lifecycle phase",
+        "kind": "enum",
+        "exec": "client",
+        "enum": [
+          "created",
+          "provisioning",
+          "cloning",
+          "starting",
+          "running",
+          "suspended",
+          "stopping",
+          "stopped",
+          "error",
+          "halted"
+        ],
+        "multiValued": false
+      },
+      {
+        "name": "activity",
+        "help": "Current agent activity",
+        "kind": "enum",
+        "exec": "client",
+        "enum": [
+          "initializing",
+          "working",
+          "thinking",
+          "executing",
+          "waiting_for_input",
+          "blocked",
+          "idle",
+          "completed",
+          "limits_exceeded",
+          "stalled",
+          "offline",
+          "crashed",
+          "harness_error",
+          "quota_exhausted",
+          "degenerate_output"
+        ],
+        "multiValued": false
+      },
+      {
+        "name": "label",
+        "help": "Label key or key=value pair",
+        "kind": "label",
+        "exec": "client",
+        "multiValued": true
+      },
+      {
+        "name": "project",
+        "help": "Project slug, name, or ID",
+        "kind": "ref",
+        "exec": "client",
+        "multiValued": false
+      },
+      {
+        "name": "template",
+        "help": "Agent template name",
+        "kind": "string",
+        "exec": "client",
+        "multiValued": false
+      },
+      {
+        "name": "harness",
+        "help": "Harness config name",
+        "kind": "string",
+        "exec": "client",
+        "multiValued": false
+      },
+      {
+        "name": "mode",
+        "help": "Messaging mode or messageability",
+        "kind": "enum",
+        "exec": "client",
+        "enum": [
+          "hub",
+          "project",
+          "tree",
+          "direct",
+          "owner",
+          "none",
+          "can_message",
+          "cannot_message"
+        ],
+        "multiValued": false
+      }
+    ],
+    "textHelp": "Matches agent name or slug"
+  },
+  {
+    "view": "trigger_events",
+    "keys": [
+      {
+        "name": "status",
+        "help": "Event processing status",
+        "kind": "enum",
+        "exec": "server",
+        "enum": [
+          "pending",
+          "processed",
+          "failed"
+        ],
+        "multiValued": false
+      },
+      {
+        "name": "type",
+        "help": "Event type (loaded page)",
+        "kind": "string",
+        "exec": "client",
+        "multiValued": false
+      },
+      {
+        "name": "source",
+        "help": "Source kind (queries ?source=) or webhook endpoint name/ID (queries ?sourceId=)",
+        "kind": "string",
+        "exec": "server",
+        "multiValued": false
+      },
+      {
+        "name": "subject",
+        "help": "Event subject (loaded page)",
+        "kind": "string",
+        "exec": "client",
+        "multiValued": false
+      },
+      {
+        "name": "since",
+        "help": "Received within time window",
+        "kind": "enum",
+        "exec": "server",
+        "enum": [
+          "1h",
+          "24h",
+          "7d"
+        ],
+        "multiValued": false
+      },
+      {
+        "name": "is",
+        "help": "Match state (is:matched or -is:matched, loaded page)",
+        "kind": "flag_set",
+        "exec": "client",
+        "enum": [
+          "matched"
+        ],
+        "multiValued": false
+      }
+    ],
+    "textHelp": "Matches event type, subject, source, or ID"
+  },
+  {
+    "view": "trigger_fires",
+    "keys": [
+      {
+        "name": "status",
+        "help": "Trigger fire status",
+        "kind": "enum",
+        "exec": "server",
+        "enum": [
+          "fired",
+          "waiting",
+          "coalescing",
+          "deferred",
+          "firing",
+          "failed",
+          "refused",
+          "skipped",
+          "expired"
+        ],
+        "multiValued": false
+      },
+      {
+        "name": "rule",
+        "help": "Trigger rule name or ID",
+        "kind": "ref",
+        "exec": "server",
+        "multiValued": false
+      },
+      {
+        "name": "event",
+        "help": "Trigger event ID",
+        "kind": "ref",
+        "exec": "server",
+        "multiValued": false
+      },
+      {
+        "name": "source",
+        "help": "Event source kind or ID (loaded page)",
+        "kind": "string",
+        "exec": "client",
+        "multiValued": false
+      },
+      {
+        "name": "since",
+        "help": "Started within time window",
+        "kind": "enum",
+        "exec": "server",
+        "enum": [
+          "1h",
+          "24h",
+          "7d"
+        ],
+        "multiValued": false
+      },
+      {
+        "name": "dialect",
+        "help": "Decided match dialect (loaded page)",
+        "kind": "enum",
+        "exec": "client",
+        "enum": [
+          "cel",
+          "system_one"
+        ],
+        "multiValued": false
+      }
+    ],
+    "textHelp": "Matches rule name, event ID, status, outcome, dialect, error, or result"
   }
 ]

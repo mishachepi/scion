@@ -29,19 +29,6 @@
         "emptyDir": {
           "medium": "Memory"
         }
-      },
-      {
-        "name": "shared-dir-0",
-        "persistentVolumeClaim": {
-          "claimName": "scion-workspaces"
-        }
-      },
-      {
-        "name": "shared-dir-1",
-        "persistentVolumeClaim": {
-          "claimName": "scion-workspaces",
-          "readOnly": true
-        }
       }
     ],
     "initContainers": [
@@ -186,12 +173,12 @@
             "subPath": "projects/proj-123/provision"
           },
           {
-            "name": "shared-dir-0",
+            "name": "workspace",
             "mountPath": "/scion-volumes/notes",
             "subPath": "projects/proj-123/shared-dirs/notes"
           },
           {
-            "name": "shared-dir-1",
+            "name": "workspace",
             "mountPath": "/workspace/.scion-volumes/cache",
             "subPath": "projects/proj-123/shared-dirs/cache"
           }
@@ -222,13 +209,13 @@
         "command": [
           "sh",
           "-c",
-          "while [ ! -f /tmp/.scion-home-ready ]; do sleep 0.2; done; exec sciontool init -- sh -c \"$SCION_START_CMD\""
+          "while [ ! -f /tmp/.scion-home-ready ]; do sleep 0.2; done; exec sciontool init -- sh \"$SCION_START_CMD\""
         ],
         "workingDir": "/workspace",
         "env": [
           {
             "name": "SCION_START_CMD",
-            "value": "tmux new-session -d -s scion -n agent sh -c 'sleep infinity; scion_hrc=$?; (umask 077; tmux capture-pane -p -J -S -40 -t \"$TMUX_PANE\" \u003e /tmp/scion-harness-tail) 2\u003e/dev/null; echo $scion_hrc \u003e /tmp/scion-harness-exit-code' \\; set-option -g window-size latest \\; new-window -t scion -n shell \\; select-window -t scion:agent \\; attach-session -t scion"
+            "value": "/home/scion/.scion/start-cmd"
           },
           {
             "name": "SCION_WORKSPACE_GIT",
@@ -292,12 +279,12 @@
             "mountPath": "/run/scion/mem"
           },
           {
-            "name": "shared-dir-0",
+            "name": "workspace",
             "mountPath": "/scion-volumes/notes",
             "subPath": "projects/proj-123/shared-dirs/notes"
           },
           {
-            "name": "shared-dir-1",
+            "name": "workspace",
             "readOnly": true,
             "mountPath": "/workspace/.scion-volumes/cache",
             "subPath": "projects/proj-123/shared-dirs/cache"

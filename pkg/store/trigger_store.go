@@ -20,21 +20,53 @@ import (
 	"time"
 )
 
-// Trigger and webhook endpoint resource caps (Stage 1 §4.1, §4.2, F5; Stage 3 §4.3).
+// Trigger and webhook endpoint resource caps (Stage 1 §4.1, §4.2, F5; Stage 2 §4.3; Stage 3 §4.3).
 const (
-	MaxWebhookEndpointsPerProject = 20
-	MaxActiveTriggersPerSource    = 50
-	MaxTriggersPerProject         = 200
-	MaxTriggerEventListsBytes     = 8 * 1024
+	MaxWebhookEndpointsPerProject    = 20
+	MaxBoundWebhookEndpointsPerAgent = 5
+	MaxActiveTriggersPerSource       = 50
+	MaxTriggersPerProject            = 200
+	MaxTriggerEventListsBytes        = 8 * 1024
+	// MaxTriggerEventFactsBytes is the maximum byte size of a persisted
+	// trigger_events.facts JSON snapshot (64 KiB; triggers-arch O4 FINAL ruling).
+	MaxTriggerEventFactsBytes = 64 * 1024
+	MaxTriggerActions         = 8
+	MaxTriggerActionsBytes    = 64 * 1024
 )
 
-// WebhookEndpoint signature modes and statuses (§4.1, §8.1a).
+// WebhookEndpoint auth modes, signature modes, statuses, bound lifetimes,
+// rotation grace window, and bounds (Stage 1 §4.1, §8.1a; Stage 2 §4.1, §4.4, §7.1, §7.3, §7.4).
 const (
+	WebhookAuthModeHMAC     = "hmac"
+	WebhookAuthModeHubToken = "hub_token"
+
 	WebhookSignatureModeScionV1  = "scion_v1"
+	WebhookSignatureModeGitHubV1 = "github_v1"
+	WebhookSignatureModeStripeV1 = "stripe_v1"
 	WebhookSignatureModeBodyOnly = "body_only"
 
 	WebhookEndpointStatusActive   = "active"
 	WebhookEndpointStatusDisabled = "disabled"
+
+	WebhookBoundLifetimeNone       = ""
+	WebhookBoundLifetimeAgent      = "agent"
+	WebhookBoundLifetimePersistent = "persistent"
+
+	WebhookSecretRotationGraceWindow = 24 * time.Hour
+
+	// DefaultWebhookMaxBodyBytes is the default per-endpoint body limit (64 KiB).
+	DefaultWebhookMaxBodyBytes = 64 * 1024
+	// DefaultWebhookReplayWindowSeconds is the default timestamp tolerance (300 s).
+	DefaultWebhookReplayWindowSeconds = 300
+	// MinWebhookReplayWindowSeconds and MaxWebhookReplayWindowSeconds bound replay_window_seconds (§7.3).
+	MinWebhookReplayWindowSeconds = 30
+	MaxWebhookReplayWindowSeconds = 900
+
+	// Trigger fire and dispatch limits (§7.4).
+	MaxTriggerFiresPerMinute              = 600
+	DefaultTriggerMaxConcurrentDispatches = 5
+	MaxTriggerConcurrentDispatches        = 50
+	MaxLiveTriggerAgentsPerProject        = 25
 )
 
 // Trigger source kinds, rule dialects, action types, subject modes, statuses,
@@ -42,6 +74,8 @@ const (
 const (
 	TriggerSourceKindWebhook = "webhook"
 	TriggerSourceKindGitHub  = "github"
+	TriggerSourceKindJira    = "jira"
+	TriggerSourceKindChat    = "chat"
 
 	TriggerDialectCEL = "cel"
 
@@ -49,6 +83,20 @@ const (
 	TriggerActionDispatchAgent = "dispatch_agent"
 	TriggerActionExec          = "exec"
 	TriggerActionGitHubComment = "github.comment"
+	// TriggerActionNotify marks a hub-authored failure-notification fire row
+	// recorded in trigger_fires (Stage 2 §10). Notify rows never re-notify and
+	// are excluded from per-trigger fire-rate limits.
+	TriggerActionNotify = "notify"
+
+	// TriggerFireActionIndexNotify is the reserved action_index stored on
+	// action_type = "notify" trigger_fires rows for the agent-message sink.
+	// TriggerFireActionIndexNotifyUser is the reserved action_index stored on
+	// action_type = "notify" trigger_fires rows for the user-notice sink.
+	// Real actions always use non-negative indices (0..MaxTriggerActions-1), so
+	// negative indices can never collide with real actions on the unique
+	// (event_id, trigger_id, action_index) key.
+	TriggerFireActionIndexNotify     = -1
+	TriggerFireActionIndexNotifyUser = -2
 
 	TriggerSubjectModeNew   = "new"
 	TriggerSubjectModeSkip  = "skip"
@@ -74,15 +122,27 @@ const (
 	TriggerEventStatusFailed    = "failed"
 )
 
-// TriggerFire statuses (§4.4, §5.5, Stage 3 §6.2, §6.3).
+// TriggerFire statuses (§4.4, §5.5; Stage 2 §6.2; Stage 3 §6.2, §6.3).
 const (
 	TriggerFireStatusCoalescing = "coalescing"
 	TriggerFireStatusDeferred   = "deferred"
 	TriggerFireStatusFiring     = "firing"
+	TriggerFireStatusWaiting    = "waiting"
 	TriggerFireStatusFired      = "fired"
 	TriggerFireStatusFailed     = "failed"
 	TriggerFireStatusRefused    = "refused"
 	TriggerFireStatusSkipped    = "skipped"
+	TriggerFireStatusExpired    = "expired"
+)
+
+// TriggerFire rate-limit decision markers (action-arrays §3.5).
+// Persisted once per (trigger_id, event_id) inside LockTriggerQuota so all
+// sibling actions across dispatcher passes share the exact same rate decision
+// without inferring from outcome status or error text.
+const (
+	TriggerFireRateDecisionNone     = ""
+	TriggerFireRateDecisionAdmitted = "admitted"
+	TriggerFireRateDecisionLimited  = "limited"
 )
 
 // TriggerSubjectClaim states (Stage 2 §5.6).
@@ -99,10 +159,28 @@ const (
 // MaxTriggerSubjectBytes is the maximum byte length of a trigger subject claim key (§5.6).
 const MaxTriggerSubjectBytes = 256
 
+// Message action offline queue TTL bounds in seconds (Stage 2 §6.1).
+const (
+	DefaultMessageQueueTTLSeconds = 86_400
+	MinMessageQueueTTLSeconds     = 60
+	MaxMessageQueueTTLSeconds     = 172_800
+)
+
 // TriggerSubjectAbandonedClaimTTL is the age after which an unbound active
 // claim (agent_id IS NULL) is considered abandoned and eligible for takeover
 // or maintenance release (Stage 2 §5.6, §18 S16).
 const TriggerSubjectAbandonedClaimTTL = 5 * time.Minute
+
+// TriggerFireExecutorKindTriggerRetryDrainer identifies the offline retry
+// drainer executor on trigger_fires rows (ptone/scion#10607).
+const TriggerFireExecutorKindTriggerRetryDrainer = "trigger_retry_drainer"
+
+// ReapTriggerFiresOptions controls optional behaviors of ReapExpiredTriggerFiresWithOptions.
+type ReapTriggerFiresOptions struct {
+	// ReclaimUndelivered enables pre-delivery marker reclaim of expired-lease
+	// retry-drainer firing rows (gated by hub.trigger_fire_reclaim, ptone/scion#10607).
+	ReclaimUndelivered bool
+}
 
 // WebhookEndpointSecretKeyPrefix returns the hub-scoped internal secret key
 // prefix for an endpoint's versioned HMAC secrets (§4.1, R1).
@@ -122,27 +200,52 @@ func WebhookEndpointProjectSecretKeyPrefix(projectID string) string {
 	return fmt.Sprintf("webhook_endpoint.%s.", projectID)
 }
 
+// WebhookRoutingHints configures optional RFC 6901 JSON pointers (<= 128 bytes
+// each) that extract event type, subject, and dedup key from a verified webhook
+// JSON body (Stage 2 §7.2, §18 S20).
+type WebhookRoutingHints struct {
+	TypePath    string `json:"typePath,omitempty"`
+	SubjectPath string `json:"subjectPath,omitempty"`
+	DedupPath   string `json:"dedupPath,omitempty"`
+}
+
+// IsEmpty reports whether all routing hint paths are unset.
+func (h *WebhookRoutingHints) IsEmpty() bool {
+	return h == nil || (h.TypePath == "" && h.SubjectPath == "" && h.DedupPath == "")
+}
+
 // WebhookEndpoint represents a project-owned receiving webhook address (§4.1).
 // Its signing secret is stored out of band as a hub-scoped SecretTypeInternal
 // row in secrets, never on this struct.
 type WebhookEndpoint struct {
-	ID                  string            `json:"id"`
-	ProjectID           string            `json:"projectId"`
-	Name                string            `json:"name"`
-	Description         string            `json:"description,omitempty"`
-	OwnerPrincipalKind  string            `json:"ownerPrincipalKind"`
-	OwnerPrincipalID    string            `json:"ownerPrincipalId"`
-	OwnerCredentialKind string            `json:"ownerCredentialKind"`
-	SecretVersion       int               `json:"secretVersion"`
-	SignatureMode       string            `json:"signatureMode"`
-	Status              string            `json:"status"`
-	CreatedBy           string            `json:"createdBy,omitempty"`
-	LastReceivedAt      *time.Time        `json:"lastReceivedAt,omitempty"`
-	ReceiveCount        int               `json:"receiveCount"`
-	RejectCount         int               `json:"rejectCount"`
-	CreatedAt           time.Time         `json:"createdAt"`
-	UpdatedAt           time.Time         `json:"updatedAt"`
-	Fixture             FixtureProvenance `json:"-"`
+	ID                  string               `json:"id"`
+	ProjectID           string               `json:"projectId"`
+	Name                string               `json:"name"`
+	Description         string               `json:"description,omitempty"`
+	OwnerPrincipalKind  string               `json:"ownerPrincipalKind"`
+	OwnerPrincipalID    string               `json:"ownerPrincipalId"`
+	OwnerCredentialKind string               `json:"ownerCredentialKind"`
+	AuthMode            string               `json:"authMode"`
+	AllowProjectAgents  bool                 `json:"allowProjectAgents"`
+	MaxBodyBytes        int                  `json:"maxBodyBytes"`
+	RatePerSecond       int                  `json:"ratePerSecond"`
+	RateBurst           int                  `json:"rateBurst"`
+	ReplayWindowSeconds int                  `json:"replayWindowSeconds"`
+	SecretVersion       int                  `json:"secretVersion"`
+	SecretRotatedAt     *time.Time           `json:"secretRotatedAt,omitempty"`
+	ConfigVersion       int                  `json:"configVersion"`
+	SignatureMode       string               `json:"signatureMode"`
+	RoutingHints        *WebhookRoutingHints `json:"routingHints,omitempty"`
+	Status              string               `json:"status"`
+	BoundAgentID        string               `json:"boundAgentId,omitempty"`
+	BoundLifetime       string               `json:"boundLifetime,omitempty"`
+	CreatedBy           string               `json:"createdBy,omitempty"`
+	LastReceivedAt      *time.Time           `json:"lastReceivedAt,omitempty"`
+	ReceiveCount        int                  `json:"receiveCount"`
+	RejectCount         int                  `json:"rejectCount"`
+	CreatedAt           time.Time            `json:"createdAt"`
+	UpdatedAt           time.Time            `json:"updatedAt"`
+	Fixture             FixtureProvenance    `json:"-"`
 }
 
 // WebhookEndpointFilter selects webhook endpoints in ListWebhookEndpoints.
@@ -152,6 +255,27 @@ type WebhookEndpointFilter struct {
 	Status             string
 	OwnerPrincipalKind string
 	OwnerPrincipalID   string
+	BoundAgentID       string
+	// VisibleToAgentID matches endpoints either owned by this agent OR bound
+	// to this agent (Stage 2 §4.1). Mutually exclusive with OwnerPrincipal* filters.
+	VisibleToAgentID string
+}
+
+// WebhookEndpointFieldMask names the mutable columns an UpdateWebhookEndpoint
+// call intends to write (Stage 2 §4.4, §7.1, §7.3, §7.4).
+type WebhookEndpointFieldMask struct {
+	Description bool
+	Status      bool
+	// Binding writes both bound_agent_id and bound_lifetime together.
+	Binding             bool
+	AuthMode            bool
+	AllowProjectAgents  bool
+	SignatureMode       bool
+	RoutingHints        bool
+	MaxBodyBytes        bool
+	RatePerSecond       bool
+	RateBurst           bool
+	ReplayWindowSeconds bool
 }
 
 // TriggerMatchRule is one ordered element of a trigger's match_rules list (§4.2, mixed-rule-arrays §2.1).
@@ -160,35 +284,62 @@ type TriggerMatchRule struct {
 	Expr    string `json:"expr"`
 }
 
+// TriggerAction is one ordered action element of a trigger's actions list
+// (action-arrays-design §1). Payload holds the canonical JSON object string
+// for the action type.
+type TriggerAction struct {
+	Type    string `json:"type"`
+	Payload string `json:"payload"`
+}
+
+// TriggerNotifyPolicy configures failure notifications on a trigger definition
+// (Stage 2 §10, §12). Stored as JSON text in triggers.notify.
+type TriggerNotifyPolicy struct {
+	OnOutcomes []string `json:"onOutcomes,omitempty"`
+	UserNotice *bool    `json:"userNotice,omitempty"`
+	AgentID    string   `json:"agentId,omitempty"`
+	AgentName  string   `json:"agentName,omitempty"`
+}
+
+// IsEmpty reports whether all notify policy fields are unset.
+func (p *TriggerNotifyPolicy) IsEmpty() bool {
+	return p == nil || (len(p.OnOutcomes) == 0 && p.UserNotice == nil && p.AgentID == "" && p.AgentName == "")
+}
+
 // Trigger represents a project-scoped event trigger definition (§4.2).
 type Trigger struct {
-	ID                    string             `json:"id"`
-	ProjectID             string             `json:"projectId"`
-	Name                  string             `json:"name"`
-	Description           string             `json:"description,omitempty"`
-	SourceKind            string             `json:"sourceKind"`
-	SourceID              string             `json:"sourceId"`
-	MatchTypes            []string           `json:"matchTypes"`
-	MatchDialect          string             `json:"matchDialect,omitempty"`
-	MatchRule             string             `json:"matchRule,omitempty"`
-	MatchRules            []TriggerMatchRule `json:"matchRules"`
-	MatchForm             string             `json:"matchForm,omitempty"`
-	ActionType            string             `json:"actionType"`
-	ActionPayload         string             `json:"actionPayload"`
-	SubjectDialect        string             `json:"subjectDialect"`
-	SubjectRule           string             `json:"subjectRule,omitempty"`
-	SubjectMode           string             `json:"subjectMode"`
-	CoalesceWindowSeconds int                `json:"coalesceWindowSeconds,omitempty"`
-	Status                string             `json:"status"`
-	StatusReason          string             `json:"statusReason,omitempty"`
-	LastFireAt            *time.Time         `json:"lastFireAt,omitempty"`
-	LastFireStatus        string             `json:"lastFireStatus,omitempty"`
-	LastFireError         string             `json:"lastFireError,omitempty"`
-	FireCount             int                `json:"fireCount"`
-	ErrorCount            int                `json:"errorCount"`
-	CreatedBy             string             `json:"createdBy,omitempty"`
-	CreatedAt             time.Time          `json:"createdAt"`
-	UpdatedAt             time.Time          `json:"updatedAt"`
+	ID                      string               `json:"id"`
+	ProjectID               string               `json:"projectId"`
+	Name                    string               `json:"name"`
+	Description             string               `json:"description,omitempty"`
+	SourceKind              string               `json:"sourceKind"`
+	SourceID                string               `json:"sourceId"`
+	MatchTypes              []string             `json:"matchTypes"`
+	MatchDialect            string               `json:"matchDialect,omitempty"`
+	MatchRule               string               `json:"matchRule,omitempty"`
+	MatchRules              []TriggerMatchRule   `json:"matchRules"`
+	MatchForm               string               `json:"matchForm,omitempty"`
+	ActionType              string               `json:"actionType"`
+	ActionPayload           string               `json:"actionPayload"`
+	Actions                 []TriggerAction      `json:"actions"`
+	SubjectDialect          string               `json:"subjectDialect"`
+	SubjectRule             string               `json:"subjectRule,omitempty"`
+	SubjectMode             string               `json:"subjectMode"`
+	CoalesceWindowSeconds   int                  `json:"coalesceWindowSeconds,omitempty"`
+	MaxFiresPerMinute       int                  `json:"maxFiresPerMinute"`
+	MaxConcurrentDispatches int                  `json:"maxConcurrentDispatches"`
+	IncludeAgentMessages    bool                 `json:"includeAgentMessages,omitempty"`
+	Notify                  *TriggerNotifyPolicy `json:"notify,omitempty"`
+	Status                  string               `json:"status"`
+	StatusReason            string               `json:"statusReason,omitempty"`
+	LastFireAt              *time.Time           `json:"lastFireAt,omitempty"`
+	LastFireStatus          string               `json:"lastFireStatus,omitempty"`
+	LastFireError           string               `json:"lastFireError,omitempty"`
+	FireCount               int                  `json:"fireCount"`
+	ErrorCount              int                  `json:"errorCount"`
+	CreatedBy               string               `json:"createdBy,omitempty"`
+	CreatedAt               time.Time            `json:"createdAt"`
+	UpdatedAt               time.Time            `json:"updatedAt"`
 
 	InitiatorAttribution `json:"-"`
 	AuthorityCeiling     EffectCeiling     `json:"-"`
@@ -197,6 +348,10 @@ type Trigger struct {
 	// unparseable JSON. Callers must fail closed rather than treating an empty
 	// MatchRules slice as a Types-only trigger.
 	MatchRulesCorrupt bool `json:"-"`
+	// ActionsCorrupt is true when the stored actions column contains
+	// unparseable or invalid JSON. Callers must fail closed rather than
+	// silently dropping actions or falling back to legacy scalar columns.
+	ActionsCorrupt bool `json:"-"`
 }
 
 // TriggerFilter selects triggers in ListTriggers and CountTriggers.
@@ -218,22 +373,27 @@ type TriggerFilter struct {
 // write. Status writes both status and status_reason together, matching
 // ScheduleFieldMask.
 type TriggerFieldMask struct {
-	Name                  bool
-	Description           bool
-	SourceKind            bool
-	SourceID              bool
-	MatchTypes            bool
-	MatchDialect          bool
-	MatchRule             bool
-	MatchRules            bool
-	MatchForm             bool
-	ActionType            bool
-	ActionPayload         bool
-	SubjectDialect        bool
-	SubjectRule           bool
-	SubjectMode           bool
-	CoalesceWindowSeconds bool
-	Status                bool
+	Name                    bool
+	Description             bool
+	SourceKind              bool
+	SourceID                bool
+	MatchTypes              bool
+	MatchDialect            bool
+	MatchRule               bool
+	MatchRules              bool
+	MatchForm               bool
+	ActionType              bool
+	ActionPayload           bool
+	Actions                 bool
+	SubjectDialect          bool
+	SubjectRule             bool
+	SubjectMode             bool
+	CoalesceWindowSeconds   bool
+	MaxFiresPerMinute       bool
+	MaxConcurrentDispatches bool
+	IncludeAgentMessages    bool
+	Notify                  bool
+	Status                  bool
 }
 
 // TriggerEvent represents a durable inbox event record (§4.3).
@@ -252,7 +412,10 @@ type TriggerEvent struct {
 	Lists        map[string][]string `json:"lists,omitempty"`
 	Headers      map[string]string   `json:"headers"`
 	Payload      string              `json:"payload,omitempty"`
+	PayloadRef   string              `json:"payloadRef,omitempty"`
 	PayloadBytes int                 `json:"payloadBytes"`
+	Facts        string              `json:"facts,omitempty"`
+	Origin       string              `json:"origin,omitempty"`
 	Status       string              `json:"status"`
 	MatchCount   int                 `json:"matchCount"`
 	FireCount    int                 `json:"fireCount"`
@@ -273,44 +436,54 @@ type TriggerEventFilter struct {
 
 // TriggerFire represents one per-(event, trigger) claim and history row (§4.4).
 type TriggerFire struct {
-	ID             string     `json:"id"`
-	ProjectID      string     `json:"projectId"`
-	TriggerID      string     `json:"triggerId"`
-	EventID        string     `json:"eventId"`
-	Subject        string     `json:"subject"`
-	ActionType     string     `json:"actionType"`
-	Status         string     `json:"status"`
-	Error          string     `json:"error,omitempty"`
-	ResultRef      string     `json:"resultRef,omitempty"`
-	TargetAgentID  string     `json:"targetAgentId,omitempty"`
-	MatchedThrough string     `json:"matchedThrough,omitempty"`
-	DecidedDialect string     `json:"decidedDialect,omitempty"`
-	RuleTrace      string     `json:"ruleTrace,omitempty"`
-	ExecutorKind   string     `json:"executorKind,omitempty"`
-	ExecutorID     string     `json:"executorId,omitempty"`
-	LeaseUntil     time.Time  `json:"leaseUntil"`
-	NotBefore      *time.Time `json:"notBefore,omitempty"`
-	DeferredAt     *time.Time `json:"deferredAt,omitempty"`
-	StartedAt      time.Time  `json:"startedAt"`
-	FinishedAt     *time.Time `json:"finishedAt,omitempty"`
-	CreatedAt      time.Time  `json:"createdAt"`
+	ID                string     `json:"id"`
+	ProjectID         string     `json:"projectId"`
+	TriggerID         string     `json:"triggerId"`
+	EventID           string     `json:"eventId"`
+	Subject           string     `json:"subject"`
+	ActionType        string     `json:"actionType"`
+	ActionIndex       int        `json:"actionIndex"`
+	Status            string     `json:"status"`
+	RateDecision      string     `json:"-"`
+	CounterFlushed    bool       `json:"-"`
+	Error             string     `json:"error,omitempty"`
+	ResultRef         string     `json:"resultRef,omitempty"`
+	TargetAgentID     string     `json:"targetAgentId,omitempty"`
+	WaitUntil         *time.Time `json:"waitUntil,omitempty"`
+	Attempts          int        `json:"attempts,omitempty"`
+	MatchedThrough    string     `json:"matchedThrough,omitempty"`
+	DecidedDialect    string     `json:"decidedDialect,omitempty"`
+	RuleTrace         string     `json:"ruleTrace,omitempty"`
+	ExecutorKind      string     `json:"executorKind,omitempty"`
+	ExecutorID        string     `json:"executorId,omitempty"`
+	LeaseUntil        time.Time  `json:"leaseUntil"`
+	NotBefore         *time.Time `json:"notBefore,omitempty"`
+	DeferredAt        *time.Time `json:"deferredAt,omitempty"`
+	StartedAt         time.Time  `json:"startedAt"`
+	DeliveryStartedAt *time.Time `json:"-"`
+	FinishedAt        *time.Time `json:"finishedAt,omitempty"`
+	CreatedAt         time.Time  `json:"createdAt"`
 
 	InitiatorAttribution `json:"-"`
 }
 
 // TriggerFireFilter selects trigger fire rows in ListTriggerFires.
 type TriggerFireFilter struct {
-	ProjectID string
-	TriggerID string
-	EventID   string
-	Status    string
+	ProjectID        string
+	TriggerID        string
+	EventID          string
+	Status           string
+	Since            *time.Time
+	VisibleToAgentID string
 }
 
-// TriggerSubjectClaim represents the per-(trigger, subject) live-subject claim
-// row used by dispatch_agent triggers in mode "skip" (Stage 2 §5.6) and Stage 3 "reuse".
+// TriggerSubjectClaim represents the per-(trigger, action_index, subject)
+// live-subject claim row used by dispatch_agent triggers in mode "skip"
+// (Stage 2 §5.6) and Stage 3 "reuse", and exec triggers in mode "skip" (P8).
 type TriggerSubjectClaim struct {
 	ID            string     `json:"id"`
 	TriggerID     string     `json:"triggerId"`
+	ActionIndex   int        `json:"actionIndex"`
 	Subject       string     `json:"subject"`
 	State         string     `json:"state"`
 	AgentID       string     `json:"agentId,omitempty"`
@@ -342,11 +515,35 @@ type TriggerStore interface {
 	GetWebhookEndpointByName(ctx context.Context, projectID, name string) (*WebhookEndpoint, error)
 	ListWebhookEndpoints(ctx context.Context, filter WebhookEndpointFilter, opts ListOptions) (*ListResult[WebhookEndpoint], error)
 	CountWebhookEndpoints(ctx context.Context, projectID string) (int, error)
+	CountBoundWebhookEndpoints(ctx context.Context, projectID, agentID string) (int, error)
+	UpdateWebhookEndpoint(ctx context.Context, ep *WebhookEndpoint, fields WebhookEndpointFieldMask) error
+	RotateWebhookEndpointSecret(ctx context.Context, projectID, id string, nextVersion int, rotatedAt time.Time) (*WebhookEndpoint, error)
 	FlushWebhookEndpointCounters(ctx context.Context, id string, receiveDelta, rejectDelta int, lastReceivedAt *time.Time) error
 	// DeleteWebhookEndpoint pauses dependent triggers in projectID with
 	// status_reason = "source_deleted", deletes the endpoint's hub-scoped
 	// internal secret rows, and deletes the endpoint row in one transaction.
 	DeleteWebhookEndpoint(ctx context.Context, projectID, id string) (pausedTriggerIDs []string, deletedSecretKeys []string, err error)
+	// DeleteWebhookEndpointForBoundAgent atomically deletes an agent-lifetime
+	// endpoint bound to boundAgentID, its internal secret rows, and any triggers
+	// on it authored by boundAgentID; triggers on it authored by others are
+	// paused with status_reason = "source_deleted" (Stage 2 §4.2). Returns
+	// ErrNotFound if the endpoint is absent, no longer bound with lifetime
+	// "agent" to boundAgentID, or if a live (non-deleted) agent with
+	// id = boundAgentID still exists.
+	DeleteWebhookEndpointForBoundAgent(ctx context.Context, projectID, id, boundAgentID string) (deletedTriggerIDs []string, pausedTriggerIDs []string, deletedSecretKeys []string, err error)
+	// UnbindWebhookEndpointForAgent atomically clears bound_agent_id and
+	// bound_lifetime on a persistent endpoint currently bound to boundAgentID
+	// when no live (non-deleted) agent with id = boundAgentID exists (Stage 2 §4.2).
+	// Returns false when the endpoint is absent, no longer bound, or the agent is live.
+	UnbindWebhookEndpointForAgent(ctx context.Context, projectID, id, boundAgentID string) (unbound bool, err error)
+	// PurgeExpiredRotatedWebhookSecrets deletes hub-scoped internal secret rows
+	// for webhook endpoints whose secret version is retired and past graceWindow
+	// (or superseded by a newer rotation, Stage 2 §4.4).
+	PurgeExpiredRotatedWebhookSecrets(ctx context.Context, now time.Time, graceWindow time.Duration) (int, error)
+	// ListOrphanedBoundWebhookEndpoints returns up to limit webhook endpoints
+	// with bound_lifetime in ("agent", "persistent") whose bound_agent_id
+	// references a soft-deleted or missing agent row (hourly maintenance cascade backstop).
+	ListOrphanedBoundWebhookEndpoints(ctx context.Context, limit int) ([]WebhookEndpoint, error)
 
 	// Triggers
 	CreateTrigger(ctx context.Context, tr *Trigger) error
@@ -357,7 +554,17 @@ type TriggerStore interface {
 	ProjectsWithTriggersBySourceKind(ctx context.Context, projectIDs []string, sourceKind string) (map[string]bool, error)
 	UpdateTrigger(ctx context.Context, tr *Trigger, fields TriggerFieldMask, prevRevision int, prevRevisionKnown bool, attribution *InitiatorAttribution) error
 	UpdateTriggerStatus(ctx context.Context, id, status, reason string) error
+	// RecordTriggerFire is a low-level unconditional counter increment on a
+	// trigger row. All event-scoped fire lifecycle paths must use
+	// FlushTriggerEventCounters so trigger_fires.counter_flushed prevents
+	// double-counting across revivals and multi-action siblings.
 	RecordTriggerFire(ctx context.Context, id string, firedAt time.Time, status, errMsg string) error
+	// FlushTriggerEventCounters atomically updates a trigger's fire_count,
+	// error_count, and last_fire_* once per matched (trigger_id, event_id)
+	// using the durable counter_flushed marker on trigger_fires rows, and
+	// flushes a single error_count delta when a later pass records the event's
+	// first error outcome (action-arrays §3.5).
+	FlushTriggerEventCounters(ctx context.Context, triggerID, eventID string, firedAt time.Time, status, errMsg string) error
 	DeleteTrigger(ctx context.Context, id string) error
 	DeleteTriggersByProject(ctx context.Context, projectID string) (int, error)
 
@@ -368,6 +575,13 @@ type TriggerStore interface {
 	GetTriggerEventByBodySHA256(ctx context.Context, projectID, sourceKind, bodySHA256 string) (*TriggerEvent, error)
 	ListTriggerEvents(ctx context.Context, filter TriggerEventFilter, opts ListOptions) (*ListResult[TriggerEvent], error)
 	CountPendingTriggerEvents(ctx context.Context, projectID string) (int, error)
+	// SumTriggerEventOverflowBytes returns the total payload_bytes of trigger_events
+	// in projectID with non-empty payload_ref created at or after since (Stage 2 §8).
+	SumTriggerEventOverflowBytes(ctx context.Context, projectID string, since time.Time) (int64, error)
+	// ExistingTriggerEventPayloadRefs returns the subset of refs belonging to
+	// projectID that currently exist in trigger_events.payload_ref (uses the
+	// (project_id, payload_ref) index during the hourly orphan sweep, Stage 2 §8).
+	ExistingTriggerEventPayloadRefs(ctx context.Context, projectID string, refs []string) (map[string]bool, error)
 	// UpdateTriggerEventAttributes is enrichment-only (Stage 3 §5.5): it updates
 	// attributes and lists on a pending event row before rule evaluation and
 	// never modifies payload, type, subject, headers, dedup_key, or body_sha256.
@@ -381,25 +595,58 @@ type TriggerStore interface {
 	ClaimTriggerFire(ctx context.Context, fire *TriggerFire) (claimed bool, existing *TriggerFire, err error)
 	ClaimTriggerFireSubjectSkip(ctx context.Context, fire *TriggerFire, skipError string, now time.Time) (claimed bool, skippedBusy bool, existing *TriggerFire, err error)
 	ClaimTriggerFireCoalescing(ctx context.Context, fire *TriggerFire, coalesceError string, now, notBefore time.Time) (claimed bool, promoted bool, superseded []TriggerFire, existing *TriggerFire, err error)
-	DeferTriggerFire(ctx context.Context, id string, deferredAt, notBefore, leaseUntil time.Time) (bool, error)
+	DeferTriggerFire(ctx context.Context, id string, deferredAt, notBefore, leaseUntil time.Time, errMsg string) (bool, error)
 	FinishPendingTriggerFire(ctx context.Context, id, status, errMsg, matchedThrough, decidedDialect, ruleTrace string, finishedAt time.Time) (bool, error)
 	FinishTriggerFire(ctx context.Context, id, status, resultRef, targetAgentID, errMsg string, finishedAt time.Time) (bool, error)
+	FinishClaimedTriggerFire(ctx context.Context, id, status, resultRef, targetAgentID, errMsg string, finishedAt time.Time, expectedAttempts int) (bool, error)
+	ParkTriggerFireWaiting(ctx context.Context, id, projectID, targetAgentID, errMsg string, waitUntil time.Time, maxPerTarget, maxPerProject int) (parked bool, capExceeded bool, err error)
+	ClaimWaitingTriggerFire(ctx context.Context, id string, attempts int, leaseUntil time.Time) (bool, error)
+	StartTriggerFireDelivery(ctx context.Context, id string, expectedAttempts int, now time.Time) (bool, error)
+	ReturnFiringTriggerFireToWaiting(ctx context.Context, id string, expectedAttempts int, errMsg string) (bool, error)
+	FinishWaitingTriggerFire(ctx context.Context, id, status, resultRef, targetAgentID, errMsg string, finishedAt time.Time, attempts int) (bool, error)
+	ListWaitingFiresForTarget(ctx context.Context, targetAgentID string, limit int) ([]string, error)
 	GetTriggerFire(ctx context.Context, id string) (*TriggerFire, error)
 	ListTriggerFires(ctx context.Context, filter TriggerFireFilter, opts ListOptions) (*ListResult[TriggerFire], error)
 	CountTriggerFiresSince(ctx context.Context, triggerID string, since time.Time, excludeStatuses ...string) (int, error)
-	HasLiveTriggerFireForSubject(ctx context.Context, triggerID, subject string, now time.Time) (bool, error)
-	HasLiveTriggerFireForSubjectExcluding(ctx context.Context, triggerID, subject, excludeFireID string, includeFiring bool, now time.Time) (bool, error)
+	// CountTriggerActionFiresSince counts trigger_fires rows for triggerID with
+	// action_type == actionType (when non-empty), event_id != excludeEventID
+	// (when non-empty), created >= since, and status not in excludeStatuses.
+	CountTriggerActionFiresSince(ctx context.Context, triggerID, actionType, excludeEventID string, since time.Time, excludeStatuses ...string) (int, error)
+	// CountRecentTriggerFires counts distinct matched events in trigger_fires
+	// for triggerID with created > since and status <> 'skipped', excluding
+	// the caller's own event (derived from excludeFireID when non-empty) so
+	// sibling actions of the same matched event never count against each other
+	// and an in-flight firing row does not count against its own
+	// max_fires_per_minute budget (Stage 2 §7.4, action-arrays §3.5).
+	// When any sibling row for (trigger_id, event_id) already has an explicit
+	// rate_decision marker ("admitted" or "limited"), returns 0 or
+	// MaxTriggerFiresPerMinute respectively without inspecting status or error text.
+	// A decision is visible to siblings and later passes only once the caller
+	// persists it with RecordTriggerFireRateDecision in the same LockTriggerQuota
+	// transaction.
+	CountRecentTriggerFires(ctx context.Context, triggerID string, since time.Time, excludeFireID string) (int, error)
+	// RecordTriggerFireRateDecision persists the per-(trigger, event) rate-limit
+	// decision ("admitted" or "limited") on fireID if not already set. Must be
+	// called inside the same LockTriggerQuota transaction as CountRecentTriggerFires.
+	RecordTriggerFireRateDecision(ctx context.Context, fireID, decision string) error
+	HasLiveTriggerFireForSubject(ctx context.Context, triggerID string, actionIndex int, subject string, now time.Time) (bool, error)
+	HasLiveTriggerFireForSubjectExcluding(ctx context.Context, triggerID string, actionIndex int, subject, excludeFireID string, includeFiring bool, now time.Time) (bool, error)
 	HasPendingTriggerFiresForEvent(ctx context.Context, eventID string) (bool, error)
 	AgentHasFiredTriggerForEvent(ctx context.Context, eventID, agentID string) (bool, error)
 	EventHasTriggerFireForResultRef(ctx context.Context, eventID, resultRef string) (bool, error)
 	ReapExpiredTriggerFires(ctx context.Context, now time.Time, limit int) (int, error)
+	ReapExpiredTriggerFiresWithOptions(ctx context.Context, now time.Time, limit int, opts ReapTriggerFiresOptions) (int, error)
 	PurgeOldTriggerHistory(ctx context.Context, olderThan time.Time) (eventsDeleted int, firesDeleted int, err error)
+	// PurgeOldTriggerHistoryWithPayloadRefs purges terminal trigger_fires and
+	// trigger_events older than olderThan and returns the non-empty payload_ref
+	// values of the purged event rows so the caller can delete their overflow objects.
+	PurgeOldTriggerHistoryWithPayloadRefs(ctx context.Context, olderThan time.Time) (eventsDeleted int, firesDeleted int, payloadRefs []string, err error)
 
-	// Trigger subject claims (Stage 2 §5.6)
-	ClaimTriggerSubject(ctx context.Context, triggerID, subject, eventID, fireID string, now, abandonedBefore time.Time) (claimed *TriggerSubjectClaim, existing *TriggerSubjectClaim, err error)
+	// Trigger subject claims (Stage 2 §5.6, action-arrays §1)
+	ClaimTriggerSubject(ctx context.Context, triggerID string, actionIndex int, subject, eventID, fireID string, now, abandonedBefore time.Time) (claimed *TriggerSubjectClaim, existing *TriggerSubjectClaim, err error)
 	BindTriggerSubjectClaim(ctx context.Context, claimID, fireID, agentID string, boundAt time.Time) (bool, error)
 	ReleaseTriggerSubjectClaim(ctx context.Context, claimID, fireID string, releasedAt time.Time) (bool, error)
-	GetActiveTriggerSubjectClaim(ctx context.Context, triggerID, subject string) (*TriggerSubjectClaim, error)
+	GetActiveTriggerSubjectClaim(ctx context.Context, triggerID string, actionIndex int, subject string) (*TriggerSubjectClaim, error)
 	ReleaseTriggerSubjectClaimsForAgent(ctx context.Context, agentID string, releasedAt time.Time) (int, error)
 	ReleaseTriggerSubjectClaimsForProjectBySourceKind(ctx context.Context, projectID, sourceKind, reason string, releasedAt time.Time) (int, error)
 	ReleaseTerminalTriggerSubjectClaims(ctx context.Context, now time.Time) (int, error)

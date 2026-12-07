@@ -55,28 +55,36 @@ type TriggerPreset struct {
 	ActionKinds []string             `json:"action_kinds"`
 }
 
+// TriggerPresetFieldOptions points a preset field at a provider-backed option source.
+type TriggerPresetFieldOptions struct {
+	Source string `json:"source"`
+}
+
 // TriggerPresetField describes one configurable field in a TriggerPreset.
 type TriggerPresetField struct {
-	Name     string   `json:"name"`
-	Type     string   `json:"type"`
-	Enum     []string `json:"enum,omitempty"`
-	Default  any      `json:"default,omitempty"`
-	Required bool     `json:"required"`
-	Help     string   `json:"help"`
+	Name     string                     `json:"name"`
+	Type     string                     `json:"type"`
+	Enum     []string                   `json:"enum,omitempty"`
+	Default  any                        `json:"default,omitempty"`
+	Required bool                       `json:"required"`
+	Help     string                     `json:"help"`
+	Options  *TriggerPresetFieldOptions `json:"options,omitempty"`
 }
 
 // CompileTriggerPresetRequest is the request body for TriggerPresetService.Compile.
 type CompileTriggerPresetRequest struct {
-	Preset string         `json:"preset"`
-	Fields map[string]any `json:"fields,omitempty"`
+	Preset    string         `json:"preset"`
+	Fields    map[string]any `json:"fields,omitempty"`
+	ProjectID string         `json:"project_id,omitempty"`
 }
 
 // CompiledTriggerPreset is the compiled output returned by TriggerPresetService.Compile.
 type CompiledTriggerPreset struct {
-	Match           CompiledTriggerMatch    `json:"match"`
-	Subject         CompiledTriggerSubject  `json:"subject"`
-	Form            CompiledTriggerForm     `json:"form"`
-	SuggestedAction *SuggestedTriggerAction `json:"suggested_action,omitempty"`
+	Match            CompiledTriggerMatch     `json:"match"`
+	Subject          CompiledTriggerSubject   `json:"subject"`
+	Form             CompiledTriggerForm      `json:"form"`
+	SuggestedAction  *SuggestedTriggerAction  `json:"suggested_action,omitempty"`
+	SuggestedActions []SuggestedTriggerAction `json:"suggested_actions,omitempty"`
 }
 
 // CompiledTriggerMatch holds the event-type filter and ordered match rule list.
@@ -110,19 +118,22 @@ type SuggestedTriggerAckComment struct {
 	Body string `json:"body"`
 }
 
-// SuggestedTriggerAction holds the suggested dispatch_agent action emitted by a preset.
+// SuggestedTriggerAction holds the suggested action emitted by a preset
+// (dispatch_agent or message).
 type SuggestedTriggerAction struct {
 	Type          string                      `json:"type"`
 	AgentName     string                      `json:"agentName,omitempty"`
-	Template      string                      `json:"template"`
-	Task          string                      `json:"task"`
+	Template      string                      `json:"template,omitempty"`
+	Task          string                      `json:"task,omitempty"`
 	Branch        string                      `json:"branch,omitempty"`
 	Labels        map[string]string           `json:"labels,omitempty"`
-	Ephemeral     bool                        `json:"ephemeral"`
-	GitHubToken   string                      `json:"githubToken"`
+	Ephemeral     bool                        `json:"ephemeral,omitempty"`
+	GitHubToken   string                      `json:"githubToken,omitempty"`
 	ReuseMessage  string                      `json:"reuseMessage,omitempty"`
 	AckComment    *SuggestedTriggerAckComment `json:"ackComment,omitempty"`
-	UntrustedVars []string                    `json:"untrustedVars"`
+	Message       string                      `json:"message,omitempty"`
+	Wake          bool                        `json:"wake,omitempty"`
+	UntrustedVars []string                    `json:"untrustedVars,omitempty"`
 }
 
 func (s *triggerPresetService) List(ctx context.Context, source string) ([]TriggerPreset, error) {

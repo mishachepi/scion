@@ -25,19 +25,32 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
+	"sync"
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/apiclient"
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
+	"github.com/GoogleCloudPlatform/scion/pkg/plugin"
 )
 
 // HubClient delivers inbound messages to the Scion Hub.
 type HubClient struct {
-	hubURL     string
-	hmacKey    string
-	brokerID   string
-	httpClient *http.Client
-	log        *slog.Logger
+	mu                     sync.RWMutex
+	hubURL                 string
+	hmacKey                string
+	brokerID               string
+	hubInboundConversation bool
+	httpClient             *http.Client
+	log                    *slog.Logger
+}
+
+// SetHubInboundConversation toggles whether DeliverInbound emits top-level
+// Phase 11 / P5 conversation addressing (surface, external_ref, parent_ref,
+// legacy_ref).
+func (c *HubClient) SetHubInboundConversation(enabled bool) {
+	c.mu.Lock()
+	c.hubInboundConversation = enabled
+	c.mu.Unlock()
 }
 
 // NewHubClient creates a new HubClient for delivering messages to the hub.
@@ -55,13 +68,84 @@ func NewHubClient(hubURL, hmacKey, brokerID string, log *slog.Logger) *HubClient
 type inboundPayload struct {
 	Topic   string                      `json:"topic"`
 	Message *messages.StructuredMessage `json:"message"`
+	plugin.InboundConversation
+}
+
+// teamsInboundConversation derives the Phase 11 / P5 top-level conversation
+// addressing (surface, external_ref, parent_ref, legacy_ref) for an inbound
+// Teams message. Surface is always set to "teams" when msg is non-nil, and
+// LegacyRef carries the exact pre-P4 message.thread_id value.
+func teamsInboundConversation(msg *messages.StructuredMessage) plugin.InboundConversation {
+	if msg == nil {
+		return plugin.InboundConversation{}
+	}
+	var convID, replyToID, legacyOverride string
+	if msg.Metadata != nil {
+		convID = msg.Metadata["teams_conversation_id"]
+		replyToID = msg.Metadata["teams_reply_to_id"]
+		legacyOverride = msg.Metadata["teams_legacy_ref"]
+	}
+	legacyRef := replyToID
+	if legacyRef == "" {
+		legacyRef = legacyOverride
+	}
+	if legacyRef == "" {
+		legacyRef = convID
+	}
+	ic := plugin.InboundConversation{
+		Surface:   "teams",
+		LegacyRef: legacyRef,
+	}
+	if convID != "" {
+		ic.ExternalRef = convID
+		if parentID := stripThreadSuffix(convID); parentID != "" && parentID != convID {
+			ic.ParentRef = parentID
+		}
+		return ic
+	}
+	if replyToID != "" {
+		ic.ExternalRef = replyToID
+	}
+	return ic
+}
+
+// stripPrivateMetadata returns a shallow copy of msg with key removed from a
+// cloned Metadata map so plugin-private keys used to derive InboundConversation
+// do not leak into the agent delivery envelope.
+func stripPrivateMetadata(msg *messages.StructuredMessage, key string) *messages.StructuredMessage {
+	if msg == nil || len(msg.Metadata) == 0 {
+		return msg
+	}
+	if _, ok := msg.Metadata[key]; !ok {
+		return msg
+	}
+	cp := *msg
+	meta := make(map[string]string, len(msg.Metadata)-1)
+	for k, v := range msg.Metadata {
+		if k != key {
+			meta[k] = v
+		}
+	}
+	if len(meta) > 0 {
+		cp.Metadata = meta
+	} else {
+		cp.Metadata = nil
+	}
+	return &cp
 }
 
 // DeliverInbound sends a structured message to the hub's inbound endpoint.
 func (c *HubClient) DeliverInbound(ctx context.Context, topic string, msg *messages.StructuredMessage) error {
+	c.mu.RLock()
+	hubInboundConv := c.hubInboundConversation
+	c.mu.RUnlock()
+
 	payload := inboundPayload{
 		Topic:   topic,
-		Message: msg,
+		Message: stripPrivateMetadata(msg, "teams_legacy_ref"),
+	}
+	if hubInboundConv {
+		payload.InboundConversation = teamsInboundConversation(msg)
 	}
 
 	body, err := json.Marshal(payload)

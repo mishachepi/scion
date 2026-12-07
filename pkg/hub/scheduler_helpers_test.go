@@ -155,6 +155,25 @@ func (m *mockScheduledEventStore) GetMessage(_ context.Context, id string) (*sto
 	return nil, store.ErrNotFound
 }
 
+func (m *mockScheduledEventStore) ListMessages(_ context.Context, filter store.MessageFilter, opts store.ListOptions) (*store.ListResult[store.Message], error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var items []store.Message
+	for _, msg := range m.messages {
+		if filter.RecipientID != "" && msg.RecipientID != filter.RecipientID {
+			continue
+		}
+		if filter.ExcludeFanoutCopies && msg.FanoutCopy {
+			continue
+		}
+		items = append(items, *msg)
+	}
+	if opts.Limit > 0 && len(items) > opts.Limit {
+		items = items[:opts.Limit]
+	}
+	return &store.ListResult[store.Message]{Items: items, TotalCount: len(items)}, nil
+}
+
 func (m *mockScheduledEventStore) MarkMessageFailed(_ context.Context, id, reason string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -165,7 +184,7 @@ func (m *mockScheduledEventStore) MarkMessageFailed(_ context.Context, id, reaso
 	return nil
 }
 
-func (m *mockScheduledEventStore) PrepareOrHoldMessage(_ context.Context, agentID, _ string, _ int) (store.PrepareOrHoldResult, error) {
+func (m *mockScheduledEventStore) PrepareOrHoldMessage(_ context.Context, agentID, _ string, _ int, _ store.HoldQueueMode) (store.PrepareOrHoldResult, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var runID string
@@ -245,18 +264,24 @@ func (m *mockScheduledEventStore) CompleteFiringScheduledEvent(_ context.Context
 	evt.Error = errMsg
 	if scheduleID != "" {
 		if sc, ok := m.schedules[scheduleID]; ok {
+			runStatus := store.ScheduleRunSuccess
+			switch {
+			case status == store.ScheduledEventSkipped:
+				runStatus = store.ScheduleRunSkipped
+			case status == store.ScheduledEventFailed || errMsg != "":
+				runStatus = store.ScheduleRunError
+			}
 			sc.RunCount++
-			if errMsg != "" {
+			if runStatus == store.ScheduleRunError {
 				sc.ErrorCount++
 			}
 			if sc.LastRunAt == nil || sc.LastRunAt.Before(ranAt) {
 				cpRan := ranAt
 				sc.LastRunAt = &cpRan
-				if errMsg != "" {
-					sc.LastRunStatus = store.ScheduleRunError
+				sc.LastRunStatus = runStatus
+				if errMsg != "" && runStatus != store.ScheduleRunSuccess {
 					sc.LastRunError = errMsg
 				} else {
-					sc.LastRunStatus = store.ScheduleRunSuccess
 					sc.LastRunError = ""
 				}
 			}
@@ -390,6 +415,14 @@ func (m *mockScheduledEventStore) GetProject(_ context.Context, id string) (*sto
 		cp := *g
 		return &cp, nil
 	}
+	return nil, store.ErrNotFound
+}
+
+func (m *mockScheduledEventStore) GetProjectForUpdate(ctx context.Context, id string) (*store.Project, error) {
+	return m.GetProject(ctx, id)
+}
+
+func (m *mockScheduledEventStore) GetActiveProjectWorkspaceMigration(_ context.Context, _ string) (*store.ProjectWorkspaceMigration, error) {
 	return nil, store.ErrNotFound
 }
 

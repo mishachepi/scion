@@ -78,6 +78,17 @@ env:
   # Consequence: ANTHROPIC_MODEL now reaches the supervised harness process
   # (and what it spawns) rather than every process in the container.
   ANTHROPIC_DEFAULT_HAIKU_MODEL: "claude-haiku-4-5"
+  # No D-Bus session bus in the container: without an address, every libsecret
+  # lookup by a tool the agent runs autolaunches a private dbus-daemon plus a
+  # gnome-keyring-daemon that are never reaped. "disabled:" makes such a
+  # lookup fail at once instead.
+  DBUS_SESSION_BUS_ADDRESS: "disabled:"
+  # Claude Code can miss background-shell completion notifications when a long
+  # background job finishes while the agent is blocked, leaving the TUI idle
+  # ("1 shell still running") until nudged (ptone/scion#10929). Tell sciontool
+  # to deliver a short wake nudge if a tracked background process exits while
+  # blocked and no turn activity follows.
+  HARNESS_HINT_WAKE_ON_BG_EXIT: "true"
 command:
   base: ["claude", "--no-chrome", "--permission-mode", "bypassPermissions"]
   resume_flag: "--continue"

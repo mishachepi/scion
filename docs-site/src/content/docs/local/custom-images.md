@@ -22,12 +22,20 @@ core-base          System dependencies on node:24-trixie-slim (Go, Node, Python,
         ├── scion-gemini-cli Gemini CLI harness
         ├── scion-opencode   OpenCode harness
         ├── scion-codex      Codex harness
-        └── scion-hub        Scion hub server
+        └── scion-hub-dev    Scion hub dev server (root, no embedded web UI)
 ```
 
 The `core-base` layer changes infrequently, but needs to be built at least once as it is a prerequisite for all other layers. Most rebuilds only need `scion-base`, the harness layers, and the hub layer (the `common` build target).
 
 Besides the language runtimes, `core-base` installs the command-line tools agents commonly use, through `image-build/lib/install-core-toolchain.sh`: `gh`, `gcloud`, `gcsfuse`, `kubectl`, `golangci-lint`, Chromium, and `helm`, plus the npm tools `chrome-devtools-mcp` and `@playwright/cli`. `core-base` and `thick-prep` also install the distro `ffmpeg` and a read-only copy of it for Playwright. On every start, `sciontool init` links that copy into Playwright's browser registry in the agent home (`~/.cache/ms-playwright`), so Playwright uses it instead of downloading its own `ffmpeg`. Browsers you install with `npx playwright install` are kept in the same directory across restarts and suspend/resume; if a newer Playwright needs an `ffmpeg` revision the image does not include, Playwright downloads it there. `helm` is pinned to an exact version, v3.17.3, the version used by the chart's CI, so agents that work on the `deploy/helm/scion-hub` chart render the same output as CI without downloading `helm` at run time. To change the version, set the `HELM_VERSION`, `HELM_SHA256_AMD64`, and `HELM_SHA256_ARM64` build args together; the build fails if the downloaded archive does not match the checksum for the build architecture. The `thick-prep` layer installs the same pinned `helm`.
+
+### Optional Build Arguments
+
+Downstream builders can pin base images, core tools, and harness CLIs via `--build-arg` without forking the Dockerfiles. Leaving these unset preserves the default build behavior:
+
+- **`core-base` base images:** `NODE_IMAGE` (default `node:24-trixie-slim`), `BUN_IMAGE` (default `oven/bun:latest`), and `GIT_IMAGE` (default `chainguard/git:latest`).
+- **`core-base` optional tool pins:** `KUBECTL_VERSION` + `KUBECTL_SHA256_AMD64` / `KUBECTL_SHA256_ARM64`, and `GOLANGCI_LINT_VERSION` + `GOLANGCI_LINT_SHA256_AMD64` / `GOLANGCI_LINT_SHA256_ARM64`. Setting any variable in a group enables fail-closed pin mode: both a concrete `X.Y.Z` version and the 64-hex SHA-256 for the target architecture are required and verified before installation.
+- **Harness CLI versions:** `CLAUDE_CLI_VERSION` (`harnesses/claude/Dockerfile`, default `latest`) and `OPENCODE_VERSION` (`harnesses/opencode/Dockerfile`, default `latest`), alongside existing harness ARGs (`CODEX_CLI_VERSION`, `COPILOT_CLI_VERSION`, `GEMINI_CLI_VERSION`, `GROK_VERSION`, `HERMES_VERSION`, `PI_VERSION`).
 
 ### Non-Root Requirement
 
@@ -116,7 +124,7 @@ scion config set image_registry ghcr.io/myorg
 
 The images are tagged `:<version>` and `:<short-sha>`. A release build of `scion` (`vX.Y.Z`, `vX.Y.Z-preview.N`, `vX.Y.Z-rc.N` or `nightly-YYYYMMDD`) uses its own version as the image tag when `image_tag` is unset (the `hub.image_tag_version_default` [experiment](/scion/reference/experiments/), on by default), so it runs these `:<version>` images directly. An explicit `--image scion-<harness>:latest`, or a bare `scion-<harness>`, is retagged the same way. Development builds use `scion-<harness>:latest`. For those, or to keep `:latest` on a release build:
 
-- add `--also-tag latest` to the driver so the release images are also tagged `:latest` (with a registry this moves that registry's `:latest`, so the driver also requires `--force-latest`), and set `image_tag: latest` on a release build to opt out of the version default (or disable the experiment: `scion hub experiments disable hub.image_tag_version_default`, or **Admin → Server Config → Experiments**); or
+- add `--also-tag latest` to the driver so the release images are also tagged `:latest` (with a registry this moves that registry's `:latest`, so the driver also requires `--force-latest`), and set `image_tag: latest` on a release build to opt out of the version default (or disable the experiment: `scion hub experiments disable hub.image_tag_version_default`, or **Admin → Operations Settings → Experiments**); or
 - with the `hub.image_tag_setting` experiment enabled, set `image_tag: version` or a literal tag (see [Image tag](/scion/reference/settings-precedence/#image-tag-experimental)).
 
 A release build uses the same recipe, not the same bits: inputs such as harness CLIs installed at `@latest` and apt packages resolve at build time. The driver's `--help` and the "Build images for a release" section of `image-build/README.md` cover every option, including staged builds and Cloud Build.
@@ -285,6 +293,10 @@ If any higher-priority override specifies a full image path, `image_registry` do
 `image_registry` only rewrites images whose name starts with `scion-`. Fully custom images (e.g., `mycompany/custom-agent:v2`) are never rewritten.
 :::
 
+:::note[Custom images and ready strategies]
+Custom images passed with `--image` must ship a `sciontool` binary new enough to support the harness's ready strategy (for example, execution containers started with `--harness shell` require a `sciontool` that supports the `idle` ready strategy).
+:::
+
 ## Build Script Reference
 
 The `image-build/scripts/build-images.sh` orchestrator supports the following options:
@@ -308,7 +320,7 @@ Targets resolve to an ordered list of step IDs (one step per image):
 | `core-base` | `core-base` | Foundation tools layer. |
 | `scion-base` | `scion-base` | Adds sciontool. Reuses existing `core-base:<tag>`. |
 | `harnesses` | All catalog harness images with a `harnesses/<name>/Dockerfile` | Reuses existing `scion-base:<tag>`. |
-| `hub` | `scion-hub` | Hub server image. Reuses existing `scion-base:<tag>`. |
+| `hub` | `scion-hub-dev` | Root-running hub dev image. Reuses existing `scion-base:<tag>`. |
 | `common` (default) | `scion-base` + harnesses + hub | Skips `core-base`. Most common rebuild. |
 | `all` | Full DAG | Rebuilds everything from `core-base`. |
 

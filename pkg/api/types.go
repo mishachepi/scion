@@ -17,6 +17,8 @@ package api
 import (
 	"context"
 	"fmt"
+	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -24,16 +26,23 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/firewallpolicy"
 )
 
-// ParseDuration parses a duration string, returning 0 for empty or invalid input.
-func ParseDuration(s string) time.Duration {
+// ParseDuration strictly parses a non-negative Go duration string with no
+// silent whitespace trimming. An empty string returns (0, nil) meaning
+// unset/no limit; "0" and zero-valued durations (e.g. "0s") also return
+// (0, nil) meaning an explicit no-limit. Negative, whitespace-padded,
+// whitespace-only, and malformed strings return a non-nil error.
+func ParseDuration(s string) (time.Duration, error) {
 	if s == "" {
-		return 0
+		return 0, nil
 	}
 	d, err := time.ParseDuration(s)
 	if err != nil {
-		return 0
+		return 0, fmt.Errorf("invalid duration %q: %w", s, err)
 	}
-	return d
+	if d < 0 {
+		return 0, fmt.Errorf("invalid duration %q: must be non-negative", s)
+	}
+	return d, nil
 }
 
 // ServiceSpec defines a sidecar process to run alongside the main harness.
@@ -223,6 +232,25 @@ type AgentK8sMetadata struct {
 	UID string `json:"uid,omitempty"`
 }
 
+// AgentKubernetesIdentity holds the broker-resolved Kubernetes pod identity
+// reported at launch for an agent running on a Kubernetes runtime.
+// Display-only; treated as untrusted broker input and never used for authorization.
+type AgentKubernetesIdentity struct {
+	Namespace          string `json:"namespace,omitempty"`
+	ServiceAccountName string `json:"serviceAccountName,omitempty"`
+	GCPServiceAccount  string `json:"gcpServiceAccount,omitempty"`
+	MetadataMode       string `json:"metadataMode,omitempty"`
+}
+
+// Clone returns a shallow copy of id, or nil when id is nil.
+func (id *AgentKubernetesIdentity) Clone() *AgentKubernetesIdentity {
+	if id == nil {
+		return nil
+	}
+	cp := *id
+	return &cp
+}
+
 // SharedDir defines a project-level shared directory available to all agents.
 type SharedDir struct {
 	Name        string `json:"name" yaml:"name" koanf:"name"`
@@ -322,21 +350,46 @@ func (v VolumeMount) Validate() error {
 	return nil
 }
 
-// validMessageModes are the agent message modes a scion-agent config may name
-// in message_mode. They match the hub's store.MessageMode* constants
-// (TestValidateMessageMode_MatchesStore pins that).
-var validMessageModes = map[string]struct{}{
-	"none": {}, "lineage": {}, "branch": {}, "project": {}, "hub": {},
+// validMessageModesOrder lists the agent message modes in canonical order.
+// They match the hub's store.MessageModes() (TestValidateMessageMode_MatchesStore pins that).
+var validMessageModesOrder = []string{
+	"none", "owner", "direct", "tree", "project", "hub",
+}
+
+// retiredMessageModeHints maps retired message mode names to their replacements
+// for actionable error messages. Retired names are never accepted as aliases.
+var retiredMessageModeHints = map[string]string{
+	"lineage": "owner",
+	"branch":  "direct",
+}
+
+// ValidMessageModes returns a copy of the valid agent message modes in canonical order.
+func ValidMessageModes() []string {
+	out := make([]string, len(validMessageModesOrder))
+	copy(out, validMessageModesOrder)
+	return out
+}
+
+// RetiredMessageModeHint reports whether mode is a retired message mode name
+// and returns its replacement identifier.
+func RetiredMessageModeHint(mode string) (string, bool) {
+	repl, ok := retiredMessageModeHints[mode]
+	return repl, ok
 }
 
 // ValidateMessageMode returns an error when mode is set and is not one of the
-// five agent message modes. An empty mode is valid (unset).
+// six agent message modes. An empty mode is valid (unset).
 func ValidateMessageMode(mode string) error {
 	if mode == "" {
 		return nil
 	}
-	if _, ok := validMessageModes[mode]; !ok {
-		return fmt.Errorf("invalid message_mode %q: must be one of none, lineage, branch, project, hub", mode)
+	if !slices.Contains(validMessageModesOrder, mode) {
+		if repl, retired := RetiredMessageModeHint(mode); retired {
+			return fmt.Errorf("invalid message_mode %q (%q was renamed to %q): must be one of %s",
+				mode, mode, repl, strings.Join(validMessageModesOrder, ", "))
+		}
+		return fmt.Errorf("invalid message_mode %q: must be one of %s",
+			mode, strings.Join(validMessageModesOrder, ", "))
 	}
 	return nil
 }
@@ -418,12 +471,29 @@ type AgentHubConfig struct {
 // TelemetryConfig holds telemetry/observability settings at the agent/template level.
 // These are merged with settings-level telemetry config (last write wins).
 type TelemetryConfig struct {
-	Enabled  *bool                  `json:"enabled,omitempty" yaml:"enabled,omitempty"`
-	Cloud    *TelemetryCloudConfig  `json:"cloud,omitempty" yaml:"cloud,omitempty"`
-	Hub      *TelemetryHubConfig    `json:"hub,omitempty" yaml:"hub,omitempty"`
-	Local    *TelemetryLocalConfig  `json:"local,omitempty" yaml:"local,omitempty"`
-	Filter   *TelemetryFilterConfig `json:"filter,omitempty" yaml:"filter,omitempty"`
-	Resource map[string]string      `json:"resource,omitempty" yaml:"resource,omitempty"`
+	Enabled   *bool                     `json:"enabled,omitempty" yaml:"enabled,omitempty"`
+	Cloud     *TelemetryCloudConfig     `json:"cloud,omitempty" yaml:"cloud,omitempty"`
+	Hub       *TelemetryHubConfig       `json:"hub,omitempty" yaml:"hub,omitempty"`
+	Local     *TelemetryLocalConfig     `json:"local,omitempty" yaml:"local,omitempty"`
+	Filter    *TelemetryFilterConfig    `json:"filter,omitempty" yaml:"filter,omitempty"`
+	Retention *TelemetryRetentionConfig `json:"retention,omitempty" yaml:"retention,omitempty"`
+	Resource  map[string]string         `json:"resource,omitempty" yaml:"resource,omitempty"`
+}
+
+// TelemetryRetentionConfig holds Hub DB usage-ledger retention settings.
+// Pointer *int fields distinguish unset (use compiled default) from explicit 0
+// (opt-in unlimited retention). Consumed only by the Hub; not emitted to agent
+// container environment variables by TelemetryConfigToEnv.
+type TelemetryRetentionConfig struct {
+	UsageEventsDays   *int   `json:"usage_events_days,omitempty" yaml:"usage_events_days,omitempty"`
+	HourlyRollupsDays *int   `json:"hourly_rollups_days,omitempty" yaml:"hourly_rollups_days,omitempty"`
+	DailyRollupsDays  *int   `json:"daily_rollups_days,omitempty" yaml:"daily_rollups_days,omitempty"`
+	ScopeCountersDays *int   `json:"scope_counters_days,omitempty" yaml:"scope_counters_days,omitempty"`
+	GroupRollupsDays  *int   `json:"group_rollups_days,omitempty" yaml:"group_rollups_days,omitempty"`
+	BudgetStateDays   *int   `json:"budget_state_days,omitempty" yaml:"budget_state_days,omitempty"`
+	MeterHealthDays   *int   `json:"meter_health_days,omitempty" yaml:"meter_health_days,omitempty"`
+	SweepInterval     string `json:"sweep_interval,omitempty" yaml:"sweep_interval,omitempty"`
+	BatchSize         *int   `json:"batch_size,omitempty" yaml:"batch_size,omitempty"`
 }
 
 // TelemetryCloudConfig holds cloud OTLP forwarding settings.
@@ -621,8 +691,14 @@ type ScionConfig struct {
 	Info *AgentInfo `json:"-" yaml:"-"`
 }
 
-// ParseMaxDuration returns the parsed max duration, or 0 for empty/invalid values.
-func (c *ScionConfig) ParseMaxDuration() time.Duration {
+// ParseMaxDuration strictly parses c.MaxDuration via ParseDuration. It returns
+// (0, nil) when c is nil or c.MaxDuration is empty ("") or zero ("0", "0s"),
+// (d, nil) for a positive duration, and a non-nil error for negative,
+// whitespace-padded, whitespace-only, or malformed values.
+func (c *ScionConfig) ParseMaxDuration() (time.Duration, error) {
+	if c == nil {
+		return 0, nil
+	}
 	return ParseDuration(c.MaxDuration)
 }
 
@@ -740,9 +816,14 @@ type AgentInfo struct {
 	ContainerStatus string       `json:"containerStatus,omitempty"` // Container status (e.g., Up 2 hours)
 	Phase           string       `json:"phase,omitempty"`           // Lifecycle phase (created, provisioning, running, stopped, error)
 	Activity        string       `json:"activity,omitempty"`        // Runtime activity (working, thinking, executing, waiting_for_input, completed)
+	InitRunID       string       `json:"initRunId,omitempty"`       // Per-run nonce written by sciontool init alongside Activity (ptone/scion#10319)
 	ExitCode        *int         `json:"exitCode,omitempty"`        // Structured exit code from runtime (nil = unknown)
 	ExitReason      string       `json:"exitReason,omitempty"`      // Terminal reason (see state.ExitReason), e.g. "crashed", "preempted", "oom_killed"; "signaled" is agent-reported
 	SuspendReason   string       `json:"suspendReason,omitempty"`   // Why a suspended agent was suspended (see state.SuspendReason): user, idle or stalled
+	SuspendPolicy   string       `json:"suspendPolicy,omitempty"`   // Automatic suspension policy ("auto" or "never")
+	DeletionState   string       `json:"deletionState,omitempty"`   // Active/held/failed deletion state from Hub
+	DeletionCode    string       `json:"deletionCode,omitempty"`    // Deletion failure/hold code from Hub (e.g. capture_pending)
+	DeletionError   string       `json:"deletionError,omitempty"`   // Deletion error/hold summary from Hub
 	Detail          *AgentDetail `json:"detail,omitempty"`          // Freeform context about the current activity
 	// StalledFromActivity is the activity the agent had when the Hub marked
 	// it stalled; empty when it is not stalled (Hub agents only).
@@ -752,12 +833,13 @@ type AgentInfo struct {
 	Launch *AgentLaunch `json:"launch,omitempty"`
 
 	// Runtime configuration
-	Image      string            `json:"image,omitempty"`
-	Generation int               `json:"generation,omitempty"` // Reincarnation generation (starts at 1; 0 when unknown)
-	Detached   bool              `json:"detached,omitempty"`
-	Runtime    string            `json:"runtime,omitempty"`
-	Profile    string            `json:"profile,omitempty"`
-	Kubernetes *AgentK8sMetadata `json:"kubernetes,omitempty"`
+	Image              string            `json:"image,omitempty"`
+	Generation         int               `json:"generation,omitempty"`         // Reincarnation generation (starts at 1; 0 when unknown)
+	LastReincarnatedAt *time.Time        `json:"lastReincarnatedAt,omitempty"` // Most recent completed reincarnation timestamp (Hub agents only)
+	Detached           bool              `json:"detached,omitempty"`
+	Runtime            string            `json:"runtime,omitempty"`
+	Profile            string            `json:"profile,omitempty"`
+	Kubernetes         *AgentK8sMetadata `json:"kubernetes,omitempty"`
 	// VanishedPodReport marks an entry a Kubernetes runtime List() reports
 	// for an agent pod already removed by a preemption or eviction, rather
 	// than for a pod that still exists (see runtime.IsVanishedPodReport).
@@ -795,6 +877,15 @@ type AgentInfo struct {
 	// metadata mode that is not enforced under the agent's network mode. They
 	// are also included in Warnings.
 	RelayedWarnings []string `json:"relayedWarnings,omitempty"`
+	// Effective run limits resolved by Start for this run (after filling
+	// defaults and clamping to any Hub LimitCeilings). Not persisted to
+	// scion-agent.json.
+	EffectiveMaxTurns      int                      `json:"effectiveMaxTurns,omitempty"`
+	EffectiveMaxModelCalls int                      `json:"effectiveMaxModelCalls,omitempty"`
+	EffectiveMaxDuration   string                   `json:"effectiveMaxDuration,omitempty"`
+	EffectiveRunDeadline   string                   `json:"effectiveRunDeadline,omitempty"`
+	LimitsClampedBy        []string                 `json:"limitsClampedBy,omitempty"`
+	KubernetesIdentity     *AgentKubernetesIdentity `json:"kubernetesIdentity,omitempty"`
 	// StartNotice is a fact about this start for the agent's status
 	// message, for example the repository git config keys left out of the
 	// agent's private copy. The broker reports it with a successful launch.
@@ -860,6 +951,9 @@ type AgentLaunch struct {
 	Error     string `json:"error,omitempty"` // launch error code, e.g. image_pull_failed
 	Cause     string `json:"cause,omitempty"` // runtime cause code behind a runtime_error, e.g. runtime_forbidden
 	EndReason string `json:"endReason,omitempty"`
+	// PriorPhase is the effective resting phase a start or restart launch
+	// began from (empty for a create launch).
+	PriorPhase string `json:"priorPhase,omitempty"`
 	// ResumePhase is the resume memory of a failed start (ptone/scion#4669):
 	// the resting phase the agent is treated as being in for a later start or
 	// resume (store.EffectiveRestingPhase), set only when it differs from the
@@ -883,7 +977,7 @@ type AgentDetail struct {
 type RequiredSecret struct {
 	Key         string `json:"key" yaml:"key" koanf:"key"`
 	Description string `json:"description,omitempty" yaml:"description,omitempty" koanf:"description"`
-	Type        string `json:"type,omitempty" yaml:"type,omitempty" koanf:"type"`       // "environment" (default), "variable", "file"
+	Type        string `json:"type,omitempty" yaml:"type,omitempty" koanf:"type"`       // "environment" (default), "file"
 	Target      string `json:"target,omitempty" yaml:"target,omitempty" koanf:"target"` // Projection target (defaults to Key for env type)
 	// AlternativeEnvKeys lists env var names that can satisfy this secret
 	// requirement as an alternative. If any of these env vars are present,
@@ -942,15 +1036,15 @@ type HubSkillInjectionSetting struct {
 type SecretKeyInfo struct {
 	Description string `json:"description,omitempty"`
 	Source      string `json:"source"`         // "harness", "template", "settings"
-	Type        string `json:"type,omitempty"` // "environment" (default), "variable", "file"
+	Type        string `json:"type,omitempty"` // "environment" (default), "file"
 }
 
 // ResolvedSecret represents a secret that has been resolved from the Hub
 // and is ready for projection into an agent container.
 type ResolvedSecret struct {
 	Name   string `json:"name"`          // Secret key name
-	Type   string `json:"type"`          // environment, variable, file
-	Target string `json:"target"`        // Projection target (env var name, json key, or file path)
+	Type   string `json:"type"`          // environment, file
+	Target string `json:"target"`        // Projection target (env var name or file path)
 	Value  string `json:"value"`         // Decrypted secret value
 	Source string `json:"source"`        // Scope that provided this secret (user, project, runtime_broker)
 	Ref    string `json:"ref,omitempty"` // External secret reference (e.g., "gcpsm:projects/123/secrets/name")
@@ -1045,6 +1139,38 @@ type GitCloneConfig struct {
 	// unchanged: to the agent container and to the Kubernetes provisioning
 	// init container as EnvGitTokenRemote.
 	TokenRemote string `json:"tokenRemote,omitempty"`
+}
+
+// ProvisionGitSSH carries a project's verified SSH private key, pinned
+// known_hosts lines, and bound project remote over the authenticated
+// Hub-to-Broker dispatch channel for an SSH project remote (design §3.9.3,
+// P7b). Key material is held in memory only and redacted in String, GoString,
+// and LogValue so it never leaks into logs or formatted errors.
+type ProvisionGitSSH struct {
+	Key        string `json:"key"`         // OpenSSH private key PEM; never logged
+	KnownHosts string `json:"known_hosts"` // known_hosts lines for the bound remote host only
+	Remote     string `json:"remote"`      // bound project.GitRemote; broker fails closed when empty or unbound
+	Version    int    `json:"version"`     // row key_version, for diagnostics only
+}
+
+// String implements fmt.Stringer with the private key redacted.
+func (p ProvisionGitSSH) String() string {
+	return fmt.Sprintf("ProvisionGitSSH{Key:[REDACTED], KnownHostsLen:%d, Remote:%q, Version:%d}", len(p.KnownHosts), p.Remote, p.Version)
+}
+
+// GoString implements fmt.GoStringer with the private key redacted.
+func (p ProvisionGitSSH) GoString() string {
+	return fmt.Sprintf("api.ProvisionGitSSH{Key:\"[REDACTED]\", KnownHostsLen:%d, Remote:%q, Version:%d}", len(p.KnownHosts), p.Remote, p.Version)
+}
+
+// LogValue implements slog.LogValuer with the private key redacted.
+func (p ProvisionGitSSH) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.Bool("has_key", p.Key != ""),
+		slog.Int("known_hosts_bytes", len(p.KnownHosts)),
+		slog.String("remote", p.Remote),
+		slog.Int("version", p.Version),
+	)
 }
 
 // EnvGitTokenRemote is the container environment variable that carries
@@ -1167,6 +1293,39 @@ func ContextWithHubProjectID(ctx context.Context, projectID string) context.Cont
 // ContextWithHubProjectID, or "" (e.g. a local CLI start).
 func HubProjectIDFromContext(ctx context.Context) string {
 	v, _ := ctx.Value(hubProjectIDContextKey{}).(string)
+	return v
+}
+
+type forceDeleteContextKey struct{}
+
+// ContextWithForceDelete marks ctx as a forced agent delete (ptone/scion#5597).
+func ContextWithForceDelete(ctx context.Context) context.Context {
+	return context.WithValue(ctx, forceDeleteContextKey{}, true)
+}
+
+// IsForceDeleteFromContext reports whether ctx was marked by ContextWithForceDelete.
+func IsForceDeleteFromContext(ctx context.Context) bool {
+	v, _ := ctx.Value(forceDeleteContextKey{}).(bool)
+	return v
+}
+
+type deleteRuntimeImageContextKey struct{}
+
+// ContextWithDeleteRuntimeImage attaches the image of the runtime entry a
+// delete resolved (the broker's resolveDeleteTarget), so a delete-time agent
+// home ownership repair can run its helper on that image without listing
+// the runtime again.
+func ContextWithDeleteRuntimeImage(ctx context.Context, image string) context.Context {
+	if image == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, deleteRuntimeImageContextKey{}, image)
+}
+
+// DeleteRuntimeImageFromContext returns the image attached by
+// ContextWithDeleteRuntimeImage, or "".
+func DeleteRuntimeImageFromContext(ctx context.Context) string {
+	v, _ := ctx.Value(deleteRuntimeImageContextKey{}).(string)
 	return v
 }
 
@@ -1429,6 +1588,10 @@ type HubAgentDefaults struct {
 	// account was minted by the Hub (Managed == true), never for BYO
 	// accounts.
 	CreateKSA bool `json:"createKSA,omitempty"`
+	// LimitCeilings carries the Hub's operational agent_limits ceilings
+	// (ptone/scion#9371). Applied per start on the broker after
+	// FillDefaultLimits and never persisted to scion-agent.json.
+	LimitCeilings *LimitCeilings `json:"limitCeilings,omitempty"`
 }
 
 // ResolvedImageTag returns the hub-resolved image tag, or "" when the hub
@@ -1470,7 +1633,8 @@ func (d *HubAgentDefaults) IsEmpty() bool {
 		return true
 	}
 	return d.MaxTurns == 0 && d.MaxModelCalls == 0 && d.MaxDuration == "" && d.Resources == nil &&
-		d.AutoExposePorts == nil && len(d.Experiments) == 0 && d.Telemetry == nil && d.ImageTag == "" && !d.CreateKSA
+		d.AutoExposePorts == nil && len(d.Experiments) == 0 && d.Telemetry == nil && d.ImageTag == "" &&
+		!d.CreateKSA && d.LimitCeilings.IsEmpty()
 }
 
 // EnvAutoExposePorts is the env key that enables in-container port
@@ -1520,21 +1684,25 @@ type PriorStatus struct {
 }
 
 type StartOptions struct {
-	Name              string
-	Task              string
-	PriorStatus       *PriorStatus
-	Template          string
-	TemplateName      string // Human-friendly template slug (overrides Template for labels when hydration replaces Template with a cache path)
-	Profile           string
-	HarnessConfig     string
-	HarnessConfigPath string // Resolved local dir for the harness-config (set when hydrated from the Hub); bypasses on-disk FindHarnessConfigDir lookup
-	HarnessConfigID   string // Hub harness-config record ID of the hydrated HarnessConfigPath (set with it by the broker); empty otherwise
-	HarnessAuth       string // Late-binding override for auth_selected_type (api-key, oauth-token, auth-file, vertex-ai)
-	Image             string
-	ProjectPath       string
-	Env               map[string]string
-	ResolvedSecrets   []ResolvedSecret
-	BrokerMode        bool // When true, auth gathering skips local sources (broker env + filesystem)
+	Name                    string
+	Task                    string
+	PriorStatus             *PriorStatus
+	WakeForMessage          bool                                           // start was triggered by a waking message
+	OnDeferredResumePrepare func(wake, standalone string, ready ReadySpec) `json:"-"` // broker hook: register unarmed entry before Runtime.Run; nil outside the broker
+	OnDeferredResume        func(wake, standalone string)                  `json:"-"` // broker hook: arm TTL timer after Runtime.Run succeeds; nil outside the broker
+	OnDeferredResumeCancel  func()                                         `json:"-"` // broker hook: drop pending entry on Run failure or memory restore; nil outside the broker
+	Template                string
+	TemplateName            string // Human-friendly template slug (overrides Template for labels when hydration replaces Template with a cache path)
+	Profile                 string
+	HarnessConfig           string
+	HarnessConfigPath       string // Resolved local dir for the harness-config (set when hydrated from the Hub); bypasses on-disk FindHarnessConfigDir lookup
+	HarnessConfigID         string // Hub harness-config record ID of the hydrated HarnessConfigPath (set with it by the broker); empty otherwise
+	HarnessAuth             string // Late-binding override for auth_selected_type (api-key, oauth-token, auth-file, vertex-ai)
+	Image                   string
+	ProjectPath             string
+	Env                     map[string]string
+	ResolvedSecrets         []ResolvedSecret
+	BrokerMode              bool // When true, auth gathering skips local sources (broker env + filesystem)
 	// HostedMode is true when the Runtime Broker serving this start runs
 	// on a hosted server (not workstation mode). Member-written config is
 	// then checked by pkg/hostedguard. Unlike BrokerMode, which is true for
@@ -1584,6 +1752,10 @@ type StartOptions struct {
 	// so the workspace-provision init container clones into an NFS-backed
 	// shared workspace that has not been cloned yet.
 	SharedWorkspaceClone *GitCloneConfig
+	// GitSSH carries the project's verified SSH key and pinned known_hosts for
+	// an SSH project remote, sent by the Hub when the git.project_ssh_key
+	// experiment is enabled (design §3.9.3). Held in memory only.
+	GitSSH *ProvisionGitSSH `json:"-"`
 	// FreshProvision marks this dispatch as a create, not a start or restart:
 	// GetAgent wipes and re-clones an existing populated workspace only when
 	// this is set, so a same-named leftover agent directory is not confused
@@ -1594,6 +1766,12 @@ type StartOptions struct {
 	InlineConfig      *ScionConfig // Inline config from --config flag, merged over template config
 	SharedDirs        []SharedDir  // Project-level shared directories (from Hub, merged with settings)
 	ExtraHosts        []string     // Extra --add-host entries for container networking (e.g. "example.com:host-gateway")
+
+	// AppSnapshot carries the bound Scion Application snapshot to mount RO at
+	// /scion-volumes/<mountName> along with its materialized host directory
+	// (ptone/scion#11027).
+	AppSnapshot        *AppSnapshotMount
+	AppSnapshotHostDir string
 
 	// EmptyPerAgentWorkspace gives the agent a private, initially empty,
 	// non-git workspace at <projectDir>/agents/<slug>/workspace (design
@@ -1610,6 +1788,15 @@ type StartOptions struct {
 	// directory during fresh provisioning before the harness starts. Ignored on
 	// resume, start, restart, and reprovision.
 	HomeFiles []HomeFile
+
+	// GitHubTokenInstallationOnly, set by the Hub on create/start/restart for
+	// agents with GitHubTokenPreference == "installation" (Stage 2 §5.1a),
+	// instructs the broker/agent env builder to refuse broker-host env
+	// passthrough and non-Hub config/bundle/settings injection for blocked
+	// GitHub token env keys (api.IsBlockedInstallationGitHubEnvKey). Only the
+	// Hub-minted installation token carried in ResolvedEnv may supply
+	// GITHUB_TOKEN.
+	GitHubTokenInstallationOnly bool
 
 	// Checkpoint, when set, is called by the runtime immediately before each
 	// resource-creating call (an async launch's pre-create gate, design
@@ -1726,6 +1913,12 @@ type StartOptions struct {
 	// marker, before anything else; a rollback delete removes only
 	// directories marked with it.
 	MoveReincarnationID string
+
+	// WorkspaceSource, when set to WorkspaceSourceMoveBundle ("move-bundle"),
+	// instructs a marker-guarded fresh provision to leave the workspace
+	// directory empty (no clone, no worktree, no empty-repo init) while
+	// rendering $HOME normally so move-bundle/import can populate it.
+	WorkspaceSource string
 
 	// ResetHome, on a reprovision only (Manager.Reprovision), moves the
 	// agent's existing home aside after every precondition has passed, so

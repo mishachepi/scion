@@ -39,22 +39,26 @@ import (
 // notification subscriptions, stores notification records, and dispatches
 // messages to subscriber agents.
 type NotificationDispatcher struct {
-	store            store.Store
-	events           EventPublisher
-	getDispatcher    func() AgentDispatcher // lazy getter; dispatcher may be set after startup
-	log              *slog.Logger
-	messageLog       *slog.Logger        // dedicated message audit logger (nil = disabled)
-	brokerProxy      *MessageBrokerProxy // broker plugin proxy (nil = no broker, use ChannelRegistry)
-	writeDenyEnabled func() bool         // G2 write-deny switch callback (nil = OFF)
-	stopCh           chan struct{}
-	stopOnce         sync.Once
-	wg               sync.WaitGroup
+	store         store.Store
+	events        EventPublisher
+	getDispatcher func() AgentDispatcher // lazy getter; dispatcher may be set after startup
+	log           *slog.Logger
+	messageLog    *slog.Logger        // dedicated message audit logger (nil = disabled)
+	brokerProxy   *MessageBrokerProxy // broker plugin proxy (nil = no broker, use ChannelRegistry)
+	stopCh        chan struct{}
+	stopOnce      sync.Once
+	wg            sync.WaitGroup
 
 	// channelRegistryFn returns the external notification channel registry
 	// in use (nil fn or nil registry = disabled). The Server sets it so a
 	// registry rebuilt from saved settings is used without restarting the
 	// dispatcher (ptone/scion#3904).
 	channelRegistryFn func() *ChannelRegistry
+
+	// webChatStoreFn returns the WebChatStore in use (nil fn or nil store =
+	// disabled). Used by createInboxMessage to stamp DM watermarks on the
+	// non-broker / broker-fallback path (ptone/scion#9641).
+	webChatStoreFn func() WebChatStore
 
 	// autoWakeFn, when set, is offered each suspended subscriber whose
 	// notification is parked. It reports whether it queued a background
@@ -63,6 +67,12 @@ type NotificationDispatcher struct {
 	// Server sets it (autoWakeNotificationSubscriber); nil = no auto-wake.
 	autoWakeFn func(subscriber *store.Agent) bool
 
+	// hasActiveAutoWakeFn, when set, reports whether a background auto-wake
+	// run is currently in flight for agentID (either waking the agent or
+	// draining its queued items). Used to suppress stale IDLE notifications
+	// while a waking message is still in flight (ptone/scion#11238).
+	hasActiveAutoWakeFn func(agentID string) bool
+
 	// idleSuspendGateFn reports whether lifecycle.idle_suspend is enabled;
 	// nil means off (AC 8).
 	idleSuspendGateFn func() bool
@@ -70,6 +80,27 @@ type NotificationDispatcher struct {
 	// autoSuspendThresholdFn returns the configured threshold duration for
 	// an automatic suspension reason (idle or stalled); nil means unknown.
 	autoSuspendThresholdFn func(reason state.SuspendReason) time.Duration
+
+	// recentNotices deduplicates identical state-change notices on this
+	// dispatcher (e.g., same ActivitySince across overlapping subscriptions
+	// or rapid wake flaps producing identical timestamps; ptone/scion#11238).
+	recentNoticesMu  sync.Mutex
+	recentNotices    map[dispatchedNoticeKey]dispatchedNoticeRecord
+	transitionalFlap map[string]bool
+	lastCleanupAt    time.Time
+}
+
+type dispatchedNoticeKey struct {
+	subscriberType string
+	subscriberID   string
+	agentID        string
+	status         string
+}
+
+type dispatchedNoticeRecord struct {
+	activitySince time.Time
+	message       string
+	dispatchedAt  time.Time
 }
 
 func (nd *NotificationDispatcher) deliveryMarker() agentDeliveryMarker {
@@ -167,6 +198,8 @@ func (nd *NotificationDispatcher) handleEvent(evt Event) {
 		return
 	}
 
+	nd.trackAgentTransition(statusEvt)
+
 	ctx, span := tracer.Start(context.Background(), "hub.notification.evaluate")
 	defer span.End()
 	span.SetAttributes(
@@ -207,10 +240,13 @@ func (nd *NotificationDispatcher) handleEvent(evt Event) {
 
 	var watchedAgent *store.Agent
 	var watchedLoaded bool
+	var idleChecked bool
+	var idleSuppressed bool
 
 	// Deduplicate: one notification per (subscriber_type, subscriber_id).
 	// Agent-scoped subscriptions are checked first since they are more specific.
 	seen := make(map[string]bool)
+	dispatched := false
 	for i := range allSubs {
 		sub := &allSubs[i]
 
@@ -224,20 +260,39 @@ func (nd *NotificationDispatcher) handleEvent(evt Event) {
 			continue
 		}
 
-		// Deduplicate repeated notifications:
-		//   - For IDLE and COMPLETED, the stored agent row is authoritative:
-		//     a new period notifies only when the current row is running, its
-		//     activity matches matchStatus, and its activity_since is strictly
-		//     after the subscription's last notification. Heartbeats and stale
-		//     same-period re-reports (even if delivered after an intermediate
-		//     working event or a Hub restart) remain deduplicated.
-		//   - Every other trigger (WAITING_FOR_INPUT, STALLED, HARNESS_ERROR,
-		//     LIMITS_EXCEEDED, ERROR, SUSPENDED, STOPPED, ...) keeps status-based
-		//     deduplication against the subscription's previous notification.
-		lastNotif, err := nd.store.GetLastNotification(ctx, sub.ID)
+		if strings.EqualFold(matchStatus, string(state.ActivityIdle)) {
+			if !idleChecked {
+				idleChecked = true
+				var reason string
+				idleSuppressed, reason = nd.shouldSuppressIdleNotification(ctx, statusEvt.AgentID, &watchedAgent, &watchedLoaded)
+				if idleSuppressed {
+					nd.log.Debug("Suppressing stale IDLE notification",
+						"agent_id", statusEvt.AgentID, "reason", reason)
+				}
+			}
+			if idleSuppressed {
+				return
+			}
+		}
+
+		// Deduplicate repeated notifications per (subscription, agent) so one
+		// agent's notification on a project-scoped subscription never suppresses
+		// another agent's:
+		//   - For IDLE, COMPLETED, and WAITING_FOR_INPUT, the stored agent row
+		//     is authoritative: a new period notifies only when the current row
+		//     is running, its activity matches matchStatus, and its
+		//     activity_since is strictly after the agent's last notification on
+		//     this subscription. Heartbeats and stale same-period re-reports
+		//     (even if delivered after an intermediate working event or a Hub
+		//     restart) remain deduplicated.
+		//   - Every other trigger (STALLED, HARNESS_ERROR, QUOTA_EXHAUSTED,
+		//     DEGENERATE_OUTPUT, LIMITS_EXCEEDED, ERROR, SUSPENDED, STOPPED, ...)
+		//     keeps status-based deduplication against the agent's previous
+		//     notification on this subscription.
+		lastNotif, err := nd.store.GetLastNotification(ctx, sub.ID, statusEvt.AgentID)
 		if err != nil {
 			nd.log.Error("Failed to get last notification",
-				"subscriptionID", sub.ID, "error", err)
+				"subscriptionID", sub.ID, "agent_id", statusEvt.AgentID, "error", err)
 			continue
 		}
 		if lastNotif != nil && strings.EqualFold(lastNotif.Status, matchStatus) {
@@ -249,23 +304,65 @@ func (nd *NotificationDispatcher) handleEvent(evt Event) {
 		}
 
 		seen[dedupeKey] = true
+		dispatched = true
 		nd.storeAndDispatch(ctx, sub, statusEvt)
+	}
+	if dispatched &&
+		state.Phase(statusEvt.Phase) != state.PhaseStarting &&
+		state.Activity(statusEvt.Activity) != state.ActivityInitializing {
+		nd.clearTransitionalFlap(statusEvt.AgentID)
 	}
 }
 
-func isPerPeriodNotificationStatus(status string) bool {
-	return strings.EqualFold(status, string(state.ActivityIdle)) ||
-		strings.EqualFold(status, string(state.ActivityCompleted))
+func (nd *NotificationDispatcher) clearTransitionalFlap(agentID string) {
+	if agentID == "" {
+		return
+	}
+	nd.recentNoticesMu.Lock()
+	delete(nd.transitionalFlap, agentID)
+	nd.recentNoticesMu.Unlock()
 }
 
-func (nd *NotificationDispatcher) activityEnteredAfter(
+// trackAgentTransition records whether an agent passed through a transitional
+// startup/wake phase (starting or initializing) vs. a real work or stopped
+// phase, so rapid wake flaps that emit duplicate identical state-change notices
+// within the same second are deduplicated without suppressing genuine
+// idle -> working -> idle transitions (ptone/scion#11238).
+func (nd *NotificationDispatcher) trackAgentTransition(evt AgentStatusEvent) {
+	if evt.AgentID == "" {
+		return
+	}
+	phase := state.Phase(evt.Phase)
+	activity := state.Activity(evt.Activity)
+
+	nd.recentNoticesMu.Lock()
+	defer nd.recentNoticesMu.Unlock()
+
+	switch {
+	case phase == state.PhaseStarting || activity == state.ActivityInitializing:
+		if nd.transitionalFlap == nil {
+			nd.transitionalFlap = make(map[string]bool)
+		}
+		nd.transitionalFlap[evt.AgentID] = true
+	case phase == state.PhaseRunning &&
+		(activity == state.ActivityWorking || activity == state.ActivityThinking || activity == state.ActivityExecuting):
+		delete(nd.transitionalFlap, evt.AgentID)
+		for k := range nd.recentNotices {
+			if k.agentID == evt.AgentID {
+				delete(nd.recentNotices, k)
+			}
+		}
+	case phase == state.PhaseSuspended || phase == state.PhaseStopped:
+		delete(nd.transitionalFlap, evt.AgentID)
+	}
+}
+
+func (nd *NotificationDispatcher) loadWatchedAgent(
 	ctx context.Context,
 	agentID string,
-	matchStatus string,
-	notifCreatedAt time.Time,
 	cached **store.Agent,
 	loaded *bool,
-) bool {
+) *store.Agent {
 	if !*loaded {
 		*loaded = true
 		a, err := nd.store.GetAgent(ctx, agentID)
@@ -276,7 +373,155 @@ func (nd *NotificationDispatcher) activityEnteredAfter(
 			*cached = a
 		}
 	}
-	a := *cached
+	return *cached
+}
+
+// shouldSuppressIdleNotification reports whether an IDLE notification for
+// agentID is stale because a message is pending, held, or in flight for the
+// agent (including an active wake), or because the agent has already moved on
+// from idle (ptone/scion#11238).
+func (nd *NotificationDispatcher) shouldSuppressIdleNotification(
+	ctx context.Context,
+	agentID string,
+	cached **store.Agent,
+	loaded *bool,
+) (bool, string) {
+	if nd.hasActiveAutoWakeFn != nil && nd.hasActiveAutoWakeFn(agentID) {
+		return true, "auto_wake_in_flight"
+	}
+
+	agent := nd.loadWatchedAgent(ctx, agentID, cached, loaded)
+	if agent != nil {
+		if !strings.EqualFold(agent.Phase, string(state.PhaseRunning)) ||
+			(agent.Activity != "" && !strings.EqualFold(agent.Activity, string(state.ActivityIdle))) {
+			return true, "agent_no_longer_idle"
+		}
+		if claim := store.HeldClaimFromAgent(agent); claim != nil &&
+			claim.Kind == store.StartClaimWake &&
+			claim.State == store.StartClaimLive &&
+			(claim.LeaseUntil == nil || !claim.LeaseUntil.Before(time.Now())) {
+			return true, "wake_start_claim_active"
+		}
+		if agent.LastDeliveryAt != nil && agent.ActivitySince != nil &&
+			!agent.LastDeliveryAt.Before(*agent.ActivitySince) {
+			return true, "delivery_since_idle"
+		}
+	}
+
+	held, err := nd.store.HasAgentDeliveryHold(ctx, agentID)
+	if err != nil {
+		nd.log.Warn("Failed to check delivery hold for IDLE notification suppression",
+			"agent_id", agentID, "error", err)
+	} else if held {
+		return true, "delivery_hold_active"
+	}
+
+	res, err := nd.store.ListMessages(ctx, store.MessageFilter{RecipientID: agentID}, store.ListOptions{Limit: 10, SkipTotalCount: true})
+	if err != nil {
+		nd.log.Warn("Failed to list messages for IDLE notification suppression",
+			"agent_id", agentID, "error", err)
+	} else if res != nil {
+		for i := range res.Items {
+			msg := &res.Items[i]
+			switch msg.DispatchState {
+			case store.MessageDispatchPending,
+				store.MessageDispatchAwaitingSession,
+				store.MessageDispatchDelivering:
+				return true, "message_" + msg.DispatchState
+			case store.MessageDispatchDispatched,
+				store.MessageDispatchDelivered:
+				if agent != nil && agent.ActivitySince != nil {
+					msgTime := msg.CreatedAt
+					if msg.DispatchedAt != nil && msg.DispatchedAt.After(msgTime) {
+						msgTime = *msg.DispatchedAt
+					}
+					if !msgTime.Before(*agent.ActivitySince) {
+						return true, "message_sent_since_idle"
+					}
+				}
+			}
+		}
+	}
+
+	return false, ""
+}
+
+// claimStateChangeNotice checks whether a state-change notice with the same
+// subscriber, agent, status, and content is a duplicate of a notice already
+// dispatched by this dispatcher (same ActivitySince across overlapping
+// subscriptions or clock skew, or identical RFC3339 timestamp after a
+// transitional wake flap or without ActivitySince). If not a duplicate, it
+// records the notice and returns true.
+func (nd *NotificationDispatcher) claimStateChangeNotice(
+	sub *store.NotificationSubscription,
+	evt AgentStatusEvent,
+	agent *store.Agent,
+	message string,
+	now time.Time,
+) bool {
+	status := strings.ToUpper(notificationEventStatus(evt))
+	if status == "DELETED" {
+		return true
+	}
+	key := dispatchedNoticeKey{
+		subscriberType: sub.SubscriberType,
+		subscriberID:   sub.SubscriberID,
+		agentID:        evt.AgentID,
+		status:         status,
+	}
+	var curActivitySince time.Time
+	if agent != nil && agent.ActivitySince != nil {
+		curActivitySince = *agent.ActivitySince
+	}
+
+	nd.recentNoticesMu.Lock()
+	defer nd.recentNoticesMu.Unlock()
+
+	if prev, ok := nd.recentNotices[key]; ok {
+		if !curActivitySince.IsZero() && !prev.activitySince.IsZero() && curActivitySince.Equal(prev.activitySince) {
+			return false
+		}
+		sameSecond := prev.dispatchedAt.UTC().Truncate(time.Second).Equal(now.UTC().Truncate(time.Second))
+		if prev.message == message && sameSecond && (curActivitySince.IsZero() || nd.transitionalFlap[evt.AgentID]) {
+			return false
+		}
+	}
+
+	if nd.recentNotices == nil {
+		nd.recentNotices = make(map[dispatchedNoticeKey]dispatchedNoticeRecord)
+	}
+	if len(nd.recentNotices) > 1024 && (nd.lastCleanupAt.IsZero() || now.Sub(nd.lastCleanupAt) >= time.Minute) {
+		nd.lastCleanupAt = now
+		cutoff := now.Add(-1 * time.Hour)
+		for k, v := range nd.recentNotices {
+			if v.dispatchedAt.Before(cutoff) {
+				delete(nd.recentNotices, k)
+			}
+		}
+	}
+	nd.recentNotices[key] = dispatchedNoticeRecord{
+		activitySince: curActivitySince,
+		message:       message,
+		dispatchedAt:  now,
+	}
+	return true
+}
+
+func isPerPeriodNotificationStatus(status string) bool {
+	return strings.EqualFold(status, string(state.ActivityIdle)) ||
+		strings.EqualFold(status, string(state.ActivityCompleted)) ||
+		strings.EqualFold(status, string(state.ActivityWaitingForInput))
+}
+
+func (nd *NotificationDispatcher) activityEnteredAfter(
+	ctx context.Context,
+	agentID string,
+	matchStatus string,
+	notifCreatedAt time.Time,
+	cached **store.Agent,
+	loaded *bool,
+) bool {
+	a := nd.loadWatchedAgent(ctx, agentID, cached, loaded)
 	return a != nil &&
 		strings.EqualFold(a.Phase, string(state.PhaseRunning)) &&
 		strings.EqualFold(a.Activity, matchStatus) &&
@@ -365,7 +610,7 @@ func (nd *NotificationDispatcher) deliverDeletedNotification(ctx context.Context
 	defer func() {
 		if rec := recover(); rec != nil {
 			nd.log.Error("DELETED notification delivery panicked",
-				"agent_id", p.agent.ID, "subscriptionID", p.sub.ID, "panic", fmt.Sprint(rec))
+				"agent_id", p.agent.ID, "subscriptionID", p.sub.ID, "panic_type", fmt.Sprintf("%T", rec))
 		}
 	}()
 	evt := AgentStatusEvent{
@@ -417,7 +662,16 @@ func (nd *NotificationDispatcher) storeAndDispatch(ctx context.Context, sub *sto
 		}
 	}
 
-	nd.storeAndDispatchForAgent(ctx, sub, evt, agent)
+	message := nd.formatEventMessage(evt, agent)
+	if !nd.claimStateChangeNotice(sub, evt, agent, message, time.Now()) {
+		nd.log.Debug("Deduplicating identical state-change notification",
+			"subscriptionID", sub.ID, "agent_id", evt.AgentID,
+			"subscriber", sub.SubscriberType+":"+sub.SubscriberID,
+			"status", strings.ToUpper(notificationEventStatus(evt)))
+		return
+	}
+
+	nd.storeAndDispatchMessage(ctx, sub, evt, agent, message)
 }
 
 // storeAndDispatchForAgent persists a notification for evt and dispatches it
@@ -631,21 +885,20 @@ func (nd *NotificationDispatcher) dispatchToAgent(ctx context.Context, sub *stor
 	structuredMsg.RecipientID = subscriber.ID
 	structuredMsg.Status = strings.ToUpper(notif.Status)
 
-	// Phase 9f: render delivery envelope for notification dispatches.
+	// Render delivery envelope for notification dispatches.
 	// No persisted row and no conversation exist for agent-to-agent
 	// state-change notifications, so MessageID and ConvResult are
 	// honestly absent.
-	if nd.writeDenyEnabled != nil && nd.writeDenyEnabled() {
-		var ts time.Time
-		if t, err := time.Parse(time.RFC3339, structuredMsg.Timestamp); err == nil {
-			ts = t
-		}
-		structuredMsg.DeliveryText = messaging.RenderDeliveryText(messaging.RenderDeliveryInput{
-			ConvResult: nil,
-			Msg:        structuredMsg,
-			CreatedAt:  ts,
-		})
+	var ts time.Time
+	if t, err := time.Parse(time.RFC3339, structuredMsg.Timestamp); err == nil {
+		ts = t
 	}
+	structuredMsg.DeliveryText = messaging.RenderDeliveryText(messaging.RenderDeliveryInput{
+		ConvResult:    nil,
+		Msg:           structuredMsg,
+		CreatedAt:     ts,
+		FirstDelivery: isFirstDeliveryForAgent(ctx, nd.store, subscriber, ""),
+	})
 
 	retryCtx, retryCancel := context.WithTimeout(ctx, 30*time.Second)
 	defer retryCancel()
@@ -747,19 +1000,25 @@ func (nd *NotificationDispatcher) currentChannelRegistry() *ChannelRegistry {
 	return nd.channelRegistryFn()
 }
 
+func (nd *NotificationDispatcher) currentWebChatStore() WebChatStore {
+	if nd.webChatStoreFn == nil {
+		return nil
+	}
+	return nd.webChatStoreFn()
+}
+
 // persistsViaInbox reports whether the notifier itself must write the inbox
 // row for sub. Without a broker it always does. With a broker, the broker's
 // deliverToUser persists the published message instead — except for a
-// federated (non-UUID) subscriber while G2 write-deny is ON: deliverToUser
-// cannot resolve a DM conversation for a non-UUID principal and, under
-// write-deny, drops the message, whereas createInboxMessage carries the G2
-// exemption for exactly this population. The rule is canPersistUserDM,
-// shared with deliverToUser.
+// federated (non-UUID) subscriber: deliverToUser cannot resolve a DM
+// conversation for a non-UUID principal and drops the message, whereas
+// createInboxMessage carries the exemption for this population. The rule is
+// canPersistUserDM, shared with deliverToUser.
 func (nd *NotificationDispatcher) persistsViaInbox(sub *store.NotificationSubscription) bool {
 	if nd.brokerProxy == nil {
 		return true
 	}
-	return !canPersistUserDM(sub.SubscriberID, nd.writeDenyEnabled != nil && nd.writeDenyEnabled())
+	return !canPersistUserDM(sub.SubscriberID)
 }
 
 // notificationMessageBody picks the body for a user notification message.
@@ -901,14 +1160,10 @@ func (nd *NotificationDispatcher) createInboxMessage(ctx context.Context, sub *s
 		convResult, convErr := messaging.ResolveOrCreateDMConversation(ctx, nd.store, nd.store, nd.log,
 			"agent", agent.ID, "user", sub.SubscriberID)
 		if convErr != nil {
-			if nd.writeDenyEnabled != nil && nd.writeDenyEnabled() {
-				messaging.WriteDenialMetrics.Inc("notif.inbox")
-				nd.log.Error("conversation resolution failed for inbox notification",
-					"notification_id", notif.ID, "subscriber_id", sub.SubscriberID, "error", convErr)
-				return
-			}
-			nd.log.Warn("conversation resolution failed for inbox notification (write-deny OFF, continuing)",
+			messaging.WriteDenialMetrics.Inc("notif.inbox")
+			nd.log.Error("conversation resolution failed for inbox notification",
 				"notification_id", notif.ID, "subscriber_id", sub.SubscriberID, "error", convErr)
+			return
 		} else {
 			storeMsg.ConversationID = convResult.ConversationID
 			recordMsg.ConversationID = convResult.ConversationID
@@ -921,6 +1176,7 @@ func (nd *NotificationDispatcher) createInboxMessage(ctx context.Context, sub *s
 		return
 	}
 
+	stampUserMessageWatermarks(ctx, nd.currentWebChatStore(), nd.store, storeMsg, nd.log)
 	nd.events.PublishUserMessage(ctx, storeMsg, nil, nil)
 	if nd.messageLog != nil {
 		attrs := []any{
@@ -949,6 +1205,17 @@ func (nd *NotificationDispatcher) createInboxMessage(ctx context.Context, sub *s
 // ERROR, which matches only phase error (the harness process is dead).
 const NotificationStatusHarnessError = "HARNESS_ERROR"
 
+// NotificationStatusQuotaExhausted is the notification trigger and status of a
+// running agent whose model API calls failed with HTTP 429 /
+// RESOURCE_EXHAUSTED quota or rate-limit exhaustion (activity quota_exhausted,
+// ptone/scion#8911).
+const NotificationStatusQuotaExhausted = "QUOTA_EXHAUSTED"
+
+// NotificationStatusDegenerateOutput is the notification trigger and status of
+// a running agent whose harness emitted degenerate repeated-token output
+// (activity degenerate_output, ptone/scion#8368).
+const NotificationStatusDegenerateOutput = "DEGENERATE_OUTPUT"
+
 // formatNotificationMessage formats a notification message based on agent state and status.
 func formatNotificationMessage(agent *store.Agent, status string) string {
 	upper := strings.ToUpper(status)
@@ -966,11 +1233,9 @@ func formatNotificationMessage(agent *store.Agent, status string) string {
 		}
 		return msg
 	case "IDLE":
-		msg := fmt.Sprintf("%s is IDLE", agent.Slug)
-		if agent.Message != "" {
-			msg += ": " + agent.Message
-		}
-		return msg
+		// Pre-idle or unrelated status messages (startup/refusal/error text)
+		// are stale and would mislead, matching STALLED (ptone/scion#11061).
+		return fmt.Sprintf("%s is IDLE", agent.Slug)
 	case "LIMITS_EXCEEDED":
 		msg := fmt.Sprintf("%s has reached a state of LIMITS_EXCEEDED", agent.Slug)
 		if agent.Message != "" {
@@ -986,7 +1251,11 @@ func formatNotificationMessage(agent *store.Agent, status string) string {
 			msg += " (was " + agent.StalledFromActivity + ")"
 		}
 		if !agent.LastActivityEvent.IsZero() {
-			msg += ": no activity for " + formatStallAge(time.Since(agent.LastActivityEvent))
+			since := agent.LastActivityEvent
+			if !agent.StartedAt.IsZero() && agent.StartedAt.After(since) {
+				since = agent.StartedAt
+			}
+			msg += ": no activity for " + formatStallAge(time.Since(since))
 			if agent.Message == state.StalledNoHookActivityHint {
 				msg += " (" + agent.Message + ")"
 			}
@@ -996,6 +1265,18 @@ func formatNotificationMessage(agent *store.Agent, status string) string {
 		return msg
 	case NotificationStatusHarnessError:
 		msg := fmt.Sprintf("%s has a HARNESS_ERROR (harness alive; a new message retries)", agent.Slug)
+		if agent.Message != "" {
+			msg += ": " + agent.Message
+		}
+		return msg
+	case NotificationStatusQuotaExhausted:
+		msg := fmt.Sprintf("%s hit model quota/rate limit (QUOTA_EXHAUSTED; harness alive; retry later or run `scion reincarnate %s --harness <other>`)", agent.Slug, agent.Slug)
+		if agent.Message != "" {
+			msg += ": " + agent.Message
+		}
+		return msg
+	case NotificationStatusDegenerateOutput:
+		msg := fmt.Sprintf("%s emitted degenerate repeated-token output (DEGENERATE_OUTPUT; harness alive; sending \"continue\" rarely recovers — stop or run `scion reincarnate %s`)", agent.Slug, agent.Slug)
 		if agent.Message != "" {
 			msg += ": " + agent.Message
 		}
@@ -1038,6 +1319,8 @@ func formatSuspendedNotificationMessage(agent *store.Agent, reason state.Suspend
 			return fmt.Sprintf("%s was automatically SUSPENDED (%s for %s; %s)", agent.Slug, reason, dur, wakeHint)
 		}
 		return fmt.Sprintf("%s was automatically SUSPENDED (%s; %s)", agent.Slug, reason, wakeHint)
+	case state.SuspendReasonBudgetExhausted:
+		return fmt.Sprintf("%s was SUSPENDED (token budget exhausted; resume with 'scion resume %s' after override, cap raise, or window reset)", agent.Slug, agent.Slug)
 	default:
 		return fmt.Sprintf("%s has reached status: SUSPENDED", agent.Slug)
 	}

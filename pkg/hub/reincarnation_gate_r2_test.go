@@ -81,7 +81,7 @@ func TestHandleGroupMessage_F1_PersistFailureOnMigratingRecipientIsFailedNotDefe
 	// Swap in a failing store AFTER setup, so CreateProject/CreateAgent above
 	// succeeded on the real store, but the group[] handler's own
 	// CreateMessage call fails.
-	srv.store = &createMessageFailStore{Store: s}
+	srv.store = newCreateMessageFailStore(s)
 
 	body := map[string]interface{}{
 		"structured_message": &messages.StructuredMessage{
@@ -141,10 +141,11 @@ func TestHandleBrokerInbound_F1_PersistFailureOnMigratingRecipientIs5xx(t *testi
 
 	dispatcher := &brokerMockDispatcher{}
 	srv.SetDispatcher(dispatcher)
-	srv.store = &createMessageFailStore{Store: s}
+	srv.store = newCreateMessageFailStore(s)
 
 	reqBody := inboundMessageRequest{
-		Topic: "scion.project." + project.ID + ".agent." + target.Slug + ".messages",
+		Surface: "slack",
+		Topic:   "scion.project." + project.ID + ".agent." + target.Slug + ".messages",
 		Message: &messages.StructuredMessage{
 			Sender: "user:" + senderEmail, Recipient: "agent:" + target.Slug,
 			Msg: "hello from discord", Type: messages.TypeInstruction,
@@ -154,7 +155,7 @@ func TestHandleBrokerInbound_F1_PersistFailureOnMigratingRecipientIs5xx(t *testi
 	require.NoError(t, err)
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/broker/inbound", bytes.NewReader(bodyBytes))
 	req.Header.Set("Content-Type", "application/json")
-	req = req.WithContext(contextWithBrokerIdentity(req.Context(), NewBrokerIdentity(broker.ID)))
+	req = req.WithContext(contextWithBrokerIdentity(req.Context(), testPluginBrokerIdentity(t, srv, "slack")))
 	rec := httptest.NewRecorder()
 
 	srv.handleBrokerInbound(rec, req)
@@ -228,7 +229,7 @@ func TestProcessMentions_F3_DeferredMentionGetsDMConversation(t *testing.T) {
 	orig := messages.NewInstruction("user:tester", "agent:"+primary.Slug, "hey @"+mentioned.Slug)
 	orig.SenderID = tid("f3-user")
 
-	res := srv.processMentions(mctx, []string{mentioned.Slug}, primary, orig, "", "")
+	res := srv.processMentions(mctx, []string{mentioned.Slug}, primary, orig, "")
 	require.Len(t, res, 1)
 	assert.Equal(t, "deferred", res[0].Status)
 
@@ -260,7 +261,7 @@ func TestProcessMentions_F3_NonDeferredMentionStillHasNoConversation(t *testing.
 
 	orig := messages.NewInstruction("user:tester", "agent:f3n-primary", "hey @f3n-target")
 	orig.SenderID = tid("f3n-user")
-	res := srv.processMentions(mctx, []string{"f3n-target"}, primary, orig, "", "")
+	res := srv.processMentions(mctx, []string{"f3n-target"}, primary, orig, "")
 	require.Len(t, res, 1)
 	assert.Equal(t, "delivered", res[0].Status)
 
@@ -275,11 +276,11 @@ func TestProcessMentions_F3_NonDeferredMentionStillHasNoConversation(t *testing.
 // folded in as an assertion-based test.
 func TestProcessMentions_F1_PersistFailureOnDeferredMentionIsErrorNotDeferred(t *testing.T) {
 	srv, s, primary, _, mctx := rev2MentionSetup(t)
-	srv.store = &createMessageFailStore{Store: s}
+	srv.store = newCreateMessageFailStore(s)
 	orig := messages.NewInstruction("user:tester", "agent:"+primary.Slug, "hey @target")
 	orig.SenderID = tid("f1m-user")
 
-	res := srv.processMentions(mctx, []string{"rvm-target"}, primary, orig, "", "")
+	res := srv.processMentions(mctx, []string{"rvm-target"}, primary, orig, "")
 	require.Len(t, res, 1)
 	assert.Equal(t, "error", res[0].Status,
 		"an unpersisted deferred mention must be reported as error, never deferred")

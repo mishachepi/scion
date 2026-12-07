@@ -79,32 +79,6 @@ func resolveRegisterWorkspaceModeLabels(labels map[string]string, isGit bool) er
 	return nil
 }
 
-// mergePatchWorkspaceModeLabel applies the server-owned workspace-mode rule
-// to a PATCH that replaces a project's labels map wholesale. A replacement
-// map without the key keeps the stored value; one that repeats the stored
-// value is accepted; any other value (including removing a stored mode by
-// setting it empty) is rejected.
-func mergePatchWorkspaceModeLabel(stored, updates map[string]string) (map[string]string, error) {
-	storedMode, storedHas := stored[store.LabelWorkspaceMode]
-	newMode, newHas := updates[store.LabelWorkspaceMode]
-	if newHas {
-		if !storedHas || newMode != storedMode {
-			return nil, fmt.Errorf("label %s is immutable after project creation", store.LabelWorkspaceMode)
-		}
-		return updates, nil
-	}
-	if !storedHas {
-		return updates, nil
-	}
-	out := maps.Clone(updates)
-	if out == nil {
-		// maps.Clone(nil) is nil; a nil updates map still keeps the label.
-		out = make(map[string]string, 1)
-	}
-	out[store.LabelWorkspaceMode] = storedMode
-	return out, nil
-}
-
 // rejectProjectOriginLabel refuses a client-supplied project-origin label
 // (store.LabelProjectOrigin is server-owned) on create and register.
 func rejectProjectOriginLabel(labels map[string]string) error {
@@ -112,30 +86,6 @@ func rejectProjectOriginLabel(labels map[string]string) error {
 		return fmt.Errorf("label %s is server-owned and cannot be set", store.LabelProjectOrigin)
 	}
 	return nil
-}
-
-// mergePatchProjectOriginLabel keeps the stored project-origin label across
-// a PATCH that replaces the labels map: a replacement that repeats the
-// stored value (or omits the key) keeps it; any other value, or setting it
-// on a project without one, is rejected.
-func mergePatchProjectOriginLabel(stored, updates map[string]string) (map[string]string, error) {
-	storedVal, storedHas := stored[store.LabelProjectOrigin]
-	newVal, newHas := updates[store.LabelProjectOrigin]
-	if newHas {
-		if !storedHas || newVal != storedVal {
-			return nil, fmt.Errorf("label %s is server-owned and cannot be changed", store.LabelProjectOrigin)
-		}
-		return updates, nil
-	}
-	if !storedHas {
-		return updates, nil
-	}
-	out := maps.Clone(updates)
-	if out == nil {
-		out = make(map[string]string, 1)
-	}
-	out[store.LabelProjectOrigin] = storedVal
-	return out, nil
 }
 
 // deriveCloneWorkspaceMode returns the workspace-mode label a project clone
@@ -263,6 +213,9 @@ func checkEmptyPerAgentBrokerCapability(project *store.Project, broker *store.Ru
 // without emptyPerAgentWorkspace, or worktree-per-agent on Cloud Run) and
 // reports whether it did.
 func writeWorkspaceModeCapabilityError(w http.ResponseWriter, err error) bool {
+	if writeAppDispatchError(w, err) {
+		return true
+	}
 	if !isUnsupportedWorkspaceModeError(err) {
 		return false
 	}
@@ -416,7 +369,9 @@ func (s *Server) requireWorkspaceModeBrokerCapabilityForAgent(ctx context.Contex
 // (registered from an existing checkout) on a local-backend hub. Each remote
 // broker keeps that workspace in its own project directory, populated by the
 // CLI workspace bootstrap and `scion sync to`, so a remote broker without a
-// path for it is not refused, and the hub's Files tab answers 409 for it
+// local path is not refused by remoteBrokerWorkspaceRefusal (creates with
+// nothing to upload are refused earlier with a 400 validation error in
+// createAgent, ptone/scion#6935), and the hub's Files tab answers 409 for it
 // unless the co-located broker serves it. On a shared backend the project
 // resolves to its projects/<uuid>/workspace like any other.
 func (s *Server) workspaceOnRemoteBrokers(project *store.Project) bool {

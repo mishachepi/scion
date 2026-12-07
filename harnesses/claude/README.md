@@ -42,6 +42,44 @@ claude/
     .claude/settings.json       # Claude Code settings (hooks, permissions)
 ```
 
+## Permissions and Unattended Safety
+
+The Claude harness launches Claude Code with `--dangerously-skip-permissions`
+(`bypassPermissions` mode) and sets
+`CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS=1` by default in the
+provisioner env overlay (`provision.py`, merged into the supervised `claude`
+process environment). Claude Code ignores this variable in `settings.json`, so
+it must be present in the launch process environment.
+
+This suppresses Claude Code's Layer 2 critical-path `rm`/`rmdir` confirmation
+prompts (for example, dynamic or globbed `/tmp` cleanup commands) that would
+otherwise still fire in `bypassPermissions` mode and stall unattended container
+agents in `WAITING_FOR_INPUT`.
+
+- **Shared-volume / worktree blast radius:** Enabling
+  `CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS=1` disables Claude Code's
+  final guardrail against destructive `rm`/`rmdir` commands (such as `rm -rf`
+  against `~`, `/workspace`, or mounted shared volumes like
+  `/scion-volumes/...`). Keep this trade-off in mind when mounting shared
+  volumes or running in `shared-plain` / `worktree-per-agent` workspace modes.
+- **Opting out:** Because container/runtime environment variables take
+  precedence over the provisioner's env overlay, operators or templates can opt
+  out by explicitly setting `CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS`
+  to `"0"` in `profiles.<profile>.harness_overrides.claude.env`,
+  `harness_configs.claude.env`, or a template's `env:` block. Do not use an
+  empty string (`""`): Scion treats an empty value in those layers as a
+  host-env passthrough / required variable rather than an explicit override (so
+  it is omitted under a broker—leaving the default `"1"` active—or fails local
+  startup).
+- **`SHELL=/bin/zsh` and Layer 2 shell-expansion caveat:** `Dockerfile` sets
+  `ENV SHELL=/bin/zsh`, so Claude Code's `Bash` tool executes under `zsh` by
+  default. `CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS=1` specifically
+  targets critical-path `rm`/`rmdir` checks and may not suppress non-`rm`
+  Layer 2 prompts triggered by ambiguous or indirect shell parameter expansions
+  (such as zsh expansion flags like `${(P)...}` / `${(e)...}`). If those
+  prompts occur, you can switch Claude Code's shell to bash by setting
+  `CLAUDE_CODE_SHELL=/bin/bash` in harness-config or template `env:`.
+
 ## Egress Firewall
 
 `init-firewall.sh` restricts outbound traffic to GitHub, the npm registry,
@@ -71,18 +109,24 @@ Key rules enforced by `init-firewall.sh`:
   continues to work because the `allowed-domains` ipset rule permits all ports
   to allowlisted IPs. Operators can restore outbound `tcp/22` to any IPv4 host
   by setting `server.broker.init_firewall.allow_ssh: true` in the broker's
+  `settings.yaml` or `server.hub.init_firewall.allow_ssh: true` in the Hub's
   `settings.yaml`.
 - **Operator domain allowlist:** Operators can add extra allowed hostnames
   without rebuilding the image via `server.broker.init_firewall.allow_domains`
-  in the broker's `settings.yaml` (up to 64 unique lowercase DNS hostnames;
-  wildcards, IP literals, CIDRs, `localhost`, and metacharacters are rejected
-  at broker startup). The allowlist is operator-authoritative: the runtime
-  passes `SCION_INIT_FIREWALL_ALLOW_DOMAINS` and `SCION_INIT_FIREWALL_ALLOW_SSH`
-  only into the short-lived `sciontool netns-setup` container's argv from
-  broker configuration, strips all `SCION_INIT_FIREWALL_*` variables from the
-  agent container environment, and ignores them on in-container `sciontool init`
-  fallback paths. Users, templates, harness-configs, secrets, and parent agents
-  cannot widen the allowlist.
+  on the broker and/or `server.hub.init_firewall.allow_domains` on the Hub
+  (up to 64 unique lowercase DNS hostnames per source, 128 combined when
+  unioned; wildcards, IP literals, CIDRs, `localhost`, and metacharacters are
+  rejected at startup and re-validated on dispatch). The allowlist is
+  operator-authoritative: the Hub seals its policy onto the top-level
+  `initFirewall` dispatch field, the Runtime Broker unions it with its own
+  broker policy and passes `SCION_INIT_FIREWALL_ALLOW_DOMAINS` and
+  `SCION_INIT_FIREWALL_ALLOW_SSH` only into the short-lived
+  `sciontool netns-setup` container's argv, strips all `SCION_INIT_FIREWALL_*`
+  variables from the agent container environment, and ignores them on
+  in-container `sciontool init` fallback paths. Users, templates,
+  harness-configs, secrets, and parent agents cannot widen the allowlist.
+  Both the Hub and Runtime Broker must support `initFirewall` for hub-sourced
+  domains to apply (older brokers ignore the field and fail safe).
 - **IP-set limitation and CDN warning:** Domain names are resolved at container
   startup via `getent ahostsv4` into an IPv4 ipset (IPv6 AAAA records are not
   allowlisted). Adding a domain hosted behind a shared CDN or multi-tenant

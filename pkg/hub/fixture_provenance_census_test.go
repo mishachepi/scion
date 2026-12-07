@@ -179,7 +179,11 @@ var fixtureCreateSites = []fixtureCreateSite{
 		"exec schedule API create; stampSchedule from the request principal"},
 	{"pkg/store/entadapter/scheduled_exec_run_store.go", "return tx.CreateSchedule(ctx, sc)", false,
 		"CreateScheduleChecked: store quota-checked wrapper delegating to tx.CreateSchedule; every non-test caller is classified in fixtureCreateSites and stamps sc"},
-	{"pkg/hub/handlers_triggers.go", "tx.CreateTrigger(ctx, &trigger)", true,
+	{"pkg/store/entadapter/composite.go", "return tx.CreateProject(ctx, p)", false,
+		"CompositeStore.CreateProject: transaction wrapper delegating to tx.CreateProject; every non-test caller is classified in fixtureCreateSites and stamps p"},
+	{"pkg/store/entadapter/composite.go", "c.ProjectStore.CreateProject(ctx, p)", false,
+		"CompositeStore.CreateProject: store wrapper delegating to ProjectStore.CreateProject before pruning leftover decision_retention overrides; every non-test caller is classified in fixtureCreateSites and stamps p"},
+	{"pkg/hub/handlers_triggers.go", "tx.CreateTrigger(ctx, &tr)", true,
 		"trigger API create; stampTrigger from the request principal, in the create transaction"},
 	{"pkg/hub/handlers_webhook_endpoints.go", "tx.CreateWebhookEndpoint(ctx, &ep)", true,
 		"webhook endpoint API create; stampWebhookEndpoint from the request principal, in the create transaction"},
@@ -191,6 +195,8 @@ var fixtureCreateSites = []fixtureCreateSite{
 		"ensure the global project at startup/broker registration; system-created, no principal"},
 	{"pkg/hub/seed.go", "s.CreateGroup(ctx, group)", false,
 		"hub seeding of built-in groups at startup; system-created, no principal"},
+	{"pkg/hub/scimserver/groups.go", "tx.CreateGroup(ctx, g)", false,
+		"SCIM 2.0 IdP group provisioning (AuthTypeSCIM bearer token, never a test identity fixture)"},
 	{"cmd/server_broker.go", "s.CreateProject(ctx, globalProject)", false,
 		"combo-server bootstrap of the global project; system-created, no principal"},
 	{"perf/bench/seed/main.go", "s.CreateProject(ctx, project)", false,
@@ -201,6 +207,8 @@ var fixtureCreateSites = []fixtureCreateSite{
 	// ── Test support outside _test.go files ───────────────────────────
 	{"pkg/hub/internal/hubtestutil/authz_sqlite.go", "s.CreateProject(ctx, &store.Project{", false,
 		"CreateDelegateTestProject: test fixture helper writing a store directly; hubtestutil is imported only by _test.go files (TestOnlyTestCodeImportsHubtestutil)"},
+	{"pkg/hub/internal/hubstorefakes/hook_store.go", "return h.Store.CreateAgent(ctx, agent)", false,
+		"HookStore.CreateAgent: test-only store.Store pass-through wrapper; hubstorefakes is declared testsupport in hack/areadag/dag.txt and never imported by production code"},
 
 	// ── Not store creates (broker / hub client RPCs of the same name) ─
 	{"pkg/hub/brokerclient.go", "c.transport.CreateAgent(", false, "broker RPC: starts an agent already created by commitAgentCreate"},

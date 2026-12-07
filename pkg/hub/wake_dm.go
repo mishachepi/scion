@@ -64,6 +64,11 @@ const (
 type WakeResult struct {
 	// Outcome is the wake result state.
 	Outcome WakeOutcome
+	// StillInitializing is true when waitForAgentReady timed out with
+	// errStillInitializing (the agent is running/initializing, not yet ready
+	// to accept input). Callers hold the message with hold_kind=ready instead
+	// of dispatching into broker memory (ptone/scion#10319).
+	StillInitializing bool
 }
 
 // wakeReadyTimeout bounds a wake's wait for the resumed agent's first
@@ -94,12 +99,53 @@ func wakeDeleteWonError(agentID string) *AgentDMError {
 // Returns (*WakeResult, nil) on success or (nil, *AgentDMError) on failure.
 // On failure, no message should be dispatched (AC-4).
 func (s *Server) wakeAgentForDM(ctx context.Context, agent *store.Agent) (*WakeResult, *AgentDMError) {
+	return s.wakeAgentForDMAuthorized(ctx, agent, nil)
+}
+
+// explicitWakeAuthorize returns a post-settle authorization callback for
+// wakeAgentForDMAuthorized on explicit --wake paths. After waiting for an
+// in-flight hub auto-suspend to settle and refreshing the target row, it
+// re-checks deletion, holds, and lifecycle permission on the freshly settled
+// row so a sender who could not wake the settled target cannot bypass those
+// checks across the settle window.
+func (s *Server) explicitWakeAuthorize(ctx context.Context, identity Identity) func(*store.Agent) *AgentDMError {
+	return func(settled *store.Agent) *AgentDMError {
+		if settled == nil {
+			return nil
+		}
+		if !settled.DeletedAt.IsZero() {
+			return agentDeletedRefusal(settled.ID).dmError()
+		}
+		if deletionActive(settled) {
+			return deleteInProgressRefusal(settled.ID).dmError()
+		}
+		if dmErr := s.heldTargetRefusal(ctx, settled); dmErr != nil {
+			return dmErr
+		}
+		if denial := s.wakeResumeDenial(ctx, identity, settled); denial != nil {
+			return denial
+		}
+		return nil
+	}
+}
+
+// wakeAgentForDMAuthorized is wakeAgentForDM with an optional post-settle
+// authorize callback invoked on the freshly re-read row whenever
+// waitForHubAutoSuspendToSettle runs. Explicit --wake callers pass
+// s.explicitWakeAuthorize so lifecycle permission, holds, and deletions are
+// enforced after any settle wait.
+func (s *Server) wakeAgentForDMAuthorized(ctx context.Context, agent *store.Agent, authorize func(*store.Agent) *AgentDMError) (*WakeResult, *AgentDMError) {
 	if isShellAgent(agent) {
 		return nil, shellAgentNotMessageableError(agent)
 	}
-	if agent != nil && agent.IdleSuspendClaimActive {
-		if err := s.waitForIdleSuspendToSettle(ctx, agent); err != nil {
+	if s.isHubAutoSuspending(agent) || (agent != nil && agent.IdleSuspendClaimUntil != nil && !deletionActive(agent) && !reincarnationInFlight(agent)) {
+		if err := s.waitForHubAutoSuspendToSettle(ctx, agent); err != nil {
 			return nil, startInProgressDMError(agent, err)
+		}
+		if authorize != nil {
+			if dmErr := authorize(agent); dmErr != nil {
+				return nil, dmErr
+			}
 		}
 	}
 	// The effective resting phase (ptone/scion#4669): an error row that
@@ -207,18 +253,19 @@ func (s *Server) wakeAgentForDM(ctx context.Context, agent *store.Agent) (*WakeR
 		// (SyncDispatchBound) and, when the caller has a deadline, by that
 		// deadline too (KeepCallerDeadline; the earlier wins). The caller's
 		// deadline also shortens the readiness wait below. This path is
-		// shared by the user and agent direct messages and the live and
-		// scheduled chat wakes; only the chat wakes carry a deadline today
-		// (their resume budget).
+		// shared by the user and agent direct messages (whose callers pass a
+		// detached context bounded by dmWakeWriteBudget, or a tighter caller
+		// deadline, ptone/scion#9757) and the live and scheduled chat wakes
+		// (whose callers carry their resume budget deadline).
 		//
 		// A wake request that already ended (cancelled, or its time budget
 		// ran out) during the admission checks or the start gate gets no
-		// resume. On the direct-message and scheduled-chat paths the
-		// message is persisted on the caller's context after the wake, so
-		// nobody would receive it; the live chat wake persists on a
-		// detached context (DetachWake) but answers the sender with an
-		// error once its wake budget is spent. Either way the resume would
-		// serve nobody. Nothing is claimed, dispatched or written.
+		// resume. Direct-message callers also pre-check ctx.Err() before
+		// detaching from client cancellation, and scheduled-chat wakes
+		// persist on the caller's context after the wake; the live chat wake
+		// persists on a detached context (DetachWake) but answers the sender
+		// with an error once its wake budget is spent. Either way the resume
+		// would serve nobody. Nothing is claimed, dispatched or written.
 		if err := ctx.Err(); err != nil {
 			s.messageLog.Info("wake: skipped, the wake request ended or its time budget ran out before the resume",
 				"agent_id", agent.ID, "error", err)
@@ -227,6 +274,7 @@ func (s *Server) wakeAgentForDM(ctx context.Context, agent *store.Agent) (*WakeR
 		launchCtx, cancelLaunch := detachLaunchKeepDeadline(ctx)
 		defer cancelLaunch()
 		callerDeadline, hasCallerDeadline := launchCtx.Deadline()
+		var stillInitializing bool
 		err := s.startAgentCore(launchCtx, agent, StartOpts{Kind: store.StartClaimWake, Resume: true, KeepCallerDeadline: true, SyncDispatchBound: true, AfterStart: func(ctx context.Context, st startedState) error {
 			// deleteWon reports whether a delete won after the resume
 			// landed (the dispatch has already removed the landed run,
@@ -298,7 +346,10 @@ func (s *Server) wakeAgentForDM(ctx context.Context, agent *store.Agent) (*WakeR
 				}
 			}
 			readyActivity, readyErr = s.waitForAgentReady(ctx, agent.ID, wait)
-			if readyErr != nil {
+			if errors.Is(readyErr, errStillInitializing) {
+				stillInitializing = true
+				readyErr = nil
+			} else if readyErr != nil {
 				// A delete that wins during the wait usually ends it with
 				// an unexpected phase (its claim writes stopping) or a
 				// gone row. That is the delete's answer, not a runtime
@@ -335,6 +386,9 @@ func (s *Server) wakeAgentForDM(ctx context.Context, agent *store.Agent) (*WakeR
 			return nil
 		}})
 		if err != nil {
+			if dmErr := tokenBudgetAdmissionDMError(err); dmErr != nil {
+				return nil, dmErr
+			}
 			if dmErr := brokerPolicyDMError(launchCtx, err); dmErr != nil {
 				return nil, dmErr
 			}
@@ -485,7 +539,7 @@ func (s *Server) wakeAgentForDM(ctx context.Context, agent *store.Agent) (*WakeR
 		// launch context: a sender that left must not suppress it.
 		s.publishAgentStatusFresh(launchCtx, agent)
 
-		return &WakeResult{Outcome: WakeResumed}, nil
+		return &WakeResult{Outcome: WakeResumed, StillInitializing: stillInitializing}, nil
 
 	case state.PhaseRunning:
 		// Already running — no-op. Do not restart.
@@ -539,7 +593,7 @@ func validateGroupMemberDeliverable(agent *store.Agent) *AgentDMError {
 // agent automatically without --wake, so the hint omits "--wake".
 func (s *Server) groupMemberDeliverableError(agent *store.Agent) *AgentDMError {
 	err := s.validateAgentDeliverable(agent)
-	claimSuspending := agent != nil && agent.IdleSuspendClaimActive
+	claimSuspending := s.isHubAutoSuspending(agent)
 	if err != nil && (state.Phase(store.EffectiveRestingPhase(agent)) == state.PhaseSuspended || claimSuspending) {
 		err.Message = fmt.Sprintf("agent %q is suspended; group messages do not wake agents — message it directly with --wake", agent.Slug)
 	}
@@ -550,8 +604,19 @@ func (s *Server) groupMemberDeliverableError(agent *store.Agent) *AgentDMError {
 }
 
 // validateAgentDeliverable checks target deliverability, always honouring an
-// active idle-suspend claim on the target row regardless of current settings.
+// active idle-suspend claim or in-flight hub auto-suspend on this replica
+// regardless of current settings.
 func (s *Server) validateAgentDeliverable(agent *store.Agent) *AgentDMError {
+	if isShellAgent(agent) {
+		return shellAgentNotMessageableError(agent)
+	}
+	if agent != nil && s != nil && s.autoSuspending.isActive(agent.ID) {
+		return &AgentDMError{
+			Code:       ErrCodeAgentNotRunning,
+			Message:    fmt.Sprintf("agent %q is suspending; use --wake to resume and deliver", agentTargetLabel(agent)),
+			HTTPStatus: http.StatusConflict,
+		}
+	}
 	return validateAgentDeliverable(agent)
 }
 
@@ -643,7 +708,7 @@ func (s *Server) deferredReason(agent *store.Agent) string {
 	if reincarnationInFlight(agent) {
 		return "agent is reincarnating"
 	}
-	if agent != nil && agent.IdleSuspendClaimActive {
+	if s.isHubAutoSuspending(agent) {
 		return "agent is suspending"
 	}
 	if agent != nil && agent.StartClaimKind == store.StartClaimStop {

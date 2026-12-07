@@ -38,20 +38,128 @@ import { chatConversationPath } from '../../client/chat-routes.js';
 import { navigateTo, replaceSearch } from '../../client/navigation.js';
 import {
   DecisionsApiError,
+  MIN_DECISIONS_SEARCH_RUNES,
   buildDecisionsUrlSearch,
+  extractRawDecisionsQueryParam,
   hasDecisionsSearchCapability,
   isDecisionsSearchTimeoutError,
-  normalizeDecisionsSearchQuery,
+  normalizeDecisionsFilterQuery,
   parseDecisionsUrlState,
   type MadeDecisionsProvenanceFilter,
   type ProjectDecisionConversationView,
   type ProjectDecisionCounts,
+  type ProjectDecisionFacetsTruncated,
   type ProjectDecisionLogEntryView,
   type ProjectDecisionProjectRef,
   type ProjectDecisionPromptView,
   type ProjectMadeDecisionsResponse,
   type ProjectPendingDecisionsResponse,
 } from '../../client/project-decisions.js';
+import {
+  canonical,
+  getViewSchema,
+  knownKeysFor,
+  parse as parseFilterQuery,
+  validate as validateFilterQuery,
+} from '../../shared/filter-query/index.js';
+import { formatValue } from '../../shared/filter-query/canonical.js';
+
+/** Schema view name used to validate Decisions filter query URLs. */
+export type DecisionsFilterView = 'decisions' | 'profile-decisions';
+
+/**
+ * Validates a `q=` query string against `view` (`decisions` or
+ * `profile-decisions`) plus the text-mode 2-rune minimum (and 200-rune text
+ * cap). Kept here rather than in `client/project-decisions.ts` or
+ * `client/profile-decisions.ts` so profile-shell/profile-nav closures do not
+ * pull `shared/filter-query`.
+ */
+export function isValidDecisionsDialectQuery(
+  raw: string,
+  view: DecisionsFilterView = 'decisions'
+): boolean {
+  const schema = getViewSchema(view);
+  if (!schema) {
+    const trimmed = normalizeDecisionsFilterQuery(raw);
+    return [...trimmed].length >= MIN_DECISIONS_SEARCH_RUNES;
+  }
+  const parsed = parseFilterQuery(raw, knownKeysFor(schema));
+  if (parsed.error || !parsed.query) return false;
+  const validation = validateFilterQuery(parsed.query, schema, raw);
+  if (validation.error) return false;
+  if (parsed.query.mode === 'text' && [...parsed.query.text].length < MIN_DECISIONS_SEARCH_RUNES) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Reports whether `raw` produces a parse or schema-validation error that
+ * `<scion-filter-box>` will surface inline (e.g. `provenance:bogus`, `agent:`,
+ * or >200-rune plain text), as opposed to sub-minimum plain text like `a`.
+ */
+function hasDecisionsDialectInlineError(
+  raw: string,
+  view: DecisionsFilterView = 'decisions'
+): boolean {
+  const schema = getViewSchema(view);
+  if (!schema) return false;
+  const parsed = parseFilterQuery(raw, knownKeysFor(schema));
+  if (parsed.error || !parsed.query) return true;
+  return Boolean(validateFilterQuery(parsed.query, schema, raw).error);
+}
+
+/**
+ * Builds the filter query string when drilling down into a single project from
+ * the profile Made `sort=project` overview (O2): drops any existing positive
+ * `project:` terms (the drilled group already satisfies them), preserves
+ * negated `-project:` terms, all other keys, and text, and inserts the single
+ * positive `project:<slugOrId>` term in canonical form. Kept here so
+ * `client/profile-decisions.ts` does not import `shared/filter-query`.
+ */
+export function buildProfileProjectDrillDownQuery(
+  existingQ: string,
+  projectSlugOrId: string
+): string {
+  const target = projectSlugOrId.trim();
+  if (!target) return existingQ.trim();
+  const newTerm = {
+    key: 'project',
+    values: [target],
+    negate: false,
+    offset: 0,
+    length: 0,
+  };
+  const trimmed = existingQ.trim();
+  if (!trimmed) {
+    return `project:${formatValue(target)}`;
+  }
+  const schema = getViewSchema('profile-decisions');
+  if (!schema) {
+    return `project:${formatValue(target)} ${trimmed}`;
+  }
+  const parsed = parseFilterQuery(trimmed, knownKeysFor(schema));
+  if (parsed.error || !parsed.query) {
+    return `project:${formatValue(target)}`;
+  }
+  if (parsed.query.mode === 'text') {
+    return canonical({
+      mode: 'structured',
+      terms: [newTerm],
+      text: parsed.query.text,
+    });
+  }
+  const keptTerms = parsed.query.terms.filter(
+    (t) => !(t.key.toLowerCase() === 'project' && !t.negate)
+  );
+  return canonical({
+    mode: 'structured',
+    terms: [...keptTerms, newTerm],
+    ...(parsed.query.text ? { text: parsed.query.text } : {}),
+    ...(parsed.query.excludeText?.length ? { excludeText: parsed.query.excludeText } : {}),
+  });
+}
+
 import {
   buildProfileDecisionsUrlSearch,
   cleanProfileProjectValue,
@@ -67,7 +175,12 @@ import {
   type ProfileSharedDecisionsFilter,
 } from '../../client/profile-decisions.js';
 import { stateManager } from '../../client/state.js';
-import { FEATURE_FLAGS_CHANGED_EVENT, decisionsEnabled } from '../../utils/feature-flags.js';
+import {
+  DECISION_RETENTION_FLAG,
+  FEATURE_FLAGS_CHANGED_EVENT,
+  decisionsEnabled,
+  isFeatureEnabled,
+} from '../../utils/feature-flags.js';
 import { DISPLAY_TIMEZONE_CHANGED_EVENT } from '../../utils/time.js';
 import { showToast } from '../../utils/toast.js';
 import { deepActiveElement } from './deep-active-element.js';
@@ -141,6 +254,7 @@ export class DecisionsPageController implements ReactiveController {
   private readonly adapter: DecisionsPageAdapter;
 
   enabled = false;
+  decisionRetentionEnabled = false;
   hubNotFound = false;
   currentUserId = '';
   activeTab: 'pending' | 'made' = 'pending';
@@ -171,10 +285,16 @@ export class DecisionsPageController implements ReactiveController {
   /** Answer IDs of Made entries whose detail panel is open (ptone/scion#8443). */
   madeExpanded: ReadonlySet<string> = new Set<string>();
 
+  /** Effective settled-decision retention policy for project scope (design-8984 §3.5). */
+  projectRetention: { active: boolean; days: number } | null = null;
+  /** Per-project effective settled-decision retention policies for profile scope. */
+  profileRetention: Record<string, { active: boolean; days: number }> | null = null;
+
   facetsAgents: ProfileDecisionActorView[] = [];
   facetsAnswerers: ProfileDecisionActorView[] = [];
   facetsConversations: ProjectDecisionConversationView[] = [];
   facetsProjects: ProjectDecisionProjectRef[] = [];
+  facetsTruncated: ProjectDecisionFacetsTruncated = {};
 
   filterProject = '';
   filterQ = '';
@@ -262,7 +382,15 @@ export class DecisionsPageController implements ReactiveController {
 
   private readonly boundOnFlagsChanged = (): void => {
     const next = decisionsEnabled();
-    if (next === this.enabled) return;
+    const nextRetention = isFeatureEnabled(DECISION_RETENTION_FLAG);
+    const retentionChanged = nextRetention !== this.decisionRetentionEnabled;
+    this.decisionRetentionEnabled = nextRetention;
+    if (next === this.enabled) {
+      if (retentionChanged) {
+        this.notify();
+      }
+      return;
+    }
     this.enabled = next;
     this.notify();
     if (!next) {
@@ -339,6 +467,7 @@ export class DecisionsPageController implements ReactiveController {
   };
 
   hostConnected(): void {
+    this.decisionRetentionEnabled = isFeatureEnabled(DECISION_RETENTION_FLAG);
     this.extractRouteState();
     this.enabled = decisionsEnabled();
     this.notify();
@@ -416,7 +545,9 @@ export class DecisionsPageController implements ReactiveController {
 
     const search = query ? `?${query}` : window.location.search;
     if (this.adapter.scope === 'profile') {
-      const parsed = parseProfileDecisionsUrlState(search);
+      const parsed = parseProfileDecisionsUrlState(search, {
+        validateQuery: this.validateDialectQuery,
+      });
       this.activeTab = parsed.tab;
       this.sort = parsed.sort;
       if (parsed.tab === 'pending') {
@@ -430,7 +561,14 @@ export class DecisionsPageController implements ReactiveController {
       }
       this.filterProject = parsed.project;
       this.filterQ = parsed.q;
-      this.searchDraft = parsed.q;
+      // Keep a malformed raw q= (parse/validate
+      // error) in searchDraft so <scion-filter-box> shows its inline error
+      // while filterQ stays empty and loads the unfiltered list without a 400.
+      // Sub-minimum text like `?q=a` has no inline error, so clear searchDraft
+      // so the box never displays text that isn't filtering.
+      const rawQ = extractRawDecisionsQueryParam(search);
+      this.searchDraft =
+        parsed.q || (rawQ && hasDecisionsDialectInlineError(rawQ, 'profile-decisions') ? rawQ : '');
       this.filterConversation = parsed.conversation;
       this.filterAgent = parsed.agent;
       this.filterUser = parsed.user;
@@ -438,12 +576,20 @@ export class DecisionsPageController implements ReactiveController {
       this.filterFrom = parsed.from;
       this.filterTo = parsed.to;
     } else {
-      const parsed = parseDecisionsUrlState(search);
+      const parsed = parseDecisionsUrlState(search, {
+        validateQuery: isValidDecisionsDialectQuery,
+      });
       this.activeTab = parsed.tab;
       this.sort = 'recent';
       this.filterProject = '';
       this.filterQ = parsed.q;
-      this.searchDraft = parsed.q;
+      // Keep a malformed raw q= (parse/validate error) in searchDraft so
+      // <scion-filter-box> shows its inline error while filterQ stays empty
+      // and loads the unfiltered list without a 400. Sub-minimum text like
+      // `?q=a` has no inline error, so clear searchDraft so the box never
+      // displays text that isn't filtering (Opt3).
+      const rawQ = extractRawDecisionsQueryParam(search);
+      this.searchDraft = parsed.q || (rawQ && hasDecisionsDialectInlineError(rawQ) ? rawQ : '');
       this.filterConversation = parsed.conversation;
       this.filterAgent = parsed.agent;
       this.filterUser = parsed.user;
@@ -457,28 +603,34 @@ export class DecisionsPageController implements ReactiveController {
   syncUrlState(): void {
     const nextQs =
       this.adapter.scope === 'profile'
-        ? buildProfileDecisionsUrlSearch({
-            tab: this.activeTab,
-            sort: this.sort,
-            project: this.filterProject,
-            q: this.filterQ,
-            conversation: this.filterConversation,
-            agent: this.filterAgent,
-            user: this.filterUser,
-            provenance: this.filterProvenance,
-            from: this.filterFrom,
-            to: this.filterTo,
-          })
-        : buildDecisionsUrlSearch({
-            tab: this.activeTab,
-            q: this.filterQ,
-            conversation: this.filterConversation,
-            agent: this.filterAgent,
-            user: this.filterUser,
-            provenance: this.filterProvenance,
-            from: this.filterFrom,
-            to: this.filterTo,
-          });
+        ? buildProfileDecisionsUrlSearch(
+            {
+              tab: this.activeTab,
+              sort: this.sort,
+              project: this.filterProject,
+              q: this.filterQ,
+              conversation: this.filterConversation,
+              agent: this.filterAgent,
+              user: this.filterUser,
+              provenance: this.filterProvenance,
+              from: this.filterFrom,
+              to: this.filterTo,
+            },
+            { validateQuery: this.validateDialectQuery }
+          )
+        : buildDecisionsUrlSearch(
+            {
+              tab: this.activeTab,
+              q: this.filterQ,
+              conversation: this.filterConversation,
+              agent: this.filterAgent,
+              user: this.filterUser,
+              provenance: this.filterProvenance,
+              from: this.filterFrom,
+              to: this.filterTo,
+            },
+            { validateQuery: isValidDecisionsDialectQuery }
+          );
     const curQs = window.location.search.replace(/^\?/, '');
     if (nextQs !== curQs) {
       replaceSearch(nextQs);
@@ -601,8 +753,10 @@ export class DecisionsPageController implements ReactiveController {
     answerers: ProfileDecisionActorView[];
     conversations?: ProjectDecisionConversationView[] | undefined;
     projects?: ProjectDecisionProjectRef[] | undefined;
+    facetsTruncated?: ProjectDecisionFacetsTruncated | undefined;
   }): void {
     this.facetsHydrated = true;
+    this.facetsTruncated = opts.facetsTruncated ?? {};
     if (opts.projects) {
       this.recordKnownProjects(opts.projects);
       if (opts.projects.length > 0 || this.facetsProjects.length === 0) {
@@ -656,20 +810,56 @@ export class DecisionsPageController implements ReactiveController {
     };
   }
 
+  private get dialectView(): DecisionsFilterView {
+    return this.adapter.scope === 'profile' ? 'profile-decisions' : 'decisions';
+  }
+
+  readonly validateDialectQuery = (raw: string): boolean =>
+    isValidDecisionsDialectQuery(raw, this.dialectView);
+
+  get hasPositiveProjectDialectFilter(): boolean {
+    if (this.adapter.scope !== 'profile') return false;
+    const raw = normalizeDecisionsFilterQuery(this.filterQ, this.validateDialectQuery);
+    if (!raw) return false;
+    const schema = getViewSchema('profile-decisions');
+    if (!schema) return false;
+    const parsed = parseFilterQuery(raw, knownKeysFor(schema));
+    if (parsed.error || !parsed.query || parsed.query.mode !== 'structured') return false;
+    return parsed.query.terms.some((t) => t.key.toLowerCase() === 'project' && !t.negate);
+  }
+
+  private hasPendingDialectFilter(): boolean {
+    const raw = normalizeDecisionsFilterQuery(this.filterQ, this.validateDialectQuery);
+    if (!raw) return false;
+    const schema = getViewSchema(this.dialectView);
+    if (!schema) return [...raw].length >= MIN_DECISIONS_SEARCH_RUNES;
+    const parsed = parseFilterQuery(raw, knownKeysFor(schema));
+    if (parsed.error || !parsed.query) return false;
+    if (parsed.query.mode === 'text') {
+      return [...parsed.query.text].length >= MIN_DECISIONS_SEARCH_RUNES;
+    }
+    if (parsed.query.text || (parsed.query.excludeText?.length ?? 0) > 0) return true;
+    return parsed.query.terms.some((t) => {
+      const k = t.key.toLowerCase();
+      // 'project' is used by the profile-decisions schema in Phase 3 (ptone/scion#9348).
+      return k === 'agent' || k === 'conversation' || k === 'project';
+    });
+  }
+
   get isPendingFiltered(): boolean {
     if (this.adapter.scope === 'project' && !this.supportsSearch) return false;
+    const qActive = this.hasPendingDialectFilter();
     return Boolean(
-      (this.supportsSearch &&
-        (normalizeDecisionsSearchQuery(this.filterQ) || this.filterConversation)) ||
+      (this.supportsSearch && (qActive || this.filterConversation)) ||
       this.filterAgent ||
       this.filterProject
     );
   }
 
   get isMadeFiltered(): boolean {
+    const qActive = Boolean(normalizeDecisionsFilterQuery(this.filterQ, this.validateDialectQuery));
     return Boolean(
-      (this.supportsSearch &&
-        (normalizeDecisionsSearchQuery(this.filterQ) || this.filterConversation)) ||
+      (this.supportsSearch && (qActive || this.filterConversation)) ||
       this.filterAgent ||
       this.filterProject ||
       this.filterUser ||
@@ -746,6 +936,9 @@ export class DecisionsPageController implements ReactiveController {
       this.filteredCounts = res.filteredCounts ?? null;
       if ('truncatedProjects' in res) {
         this.truncatedProjects = res.truncatedProjects;
+        this.profileRetention = res.retention ?? null;
+      } else {
+        this.projectRetention = res.retention ?? null;
       }
       this.pendingSearchTimeout = false;
       this.recordKnownProjectsFromPrompts(res.prompts);
@@ -786,6 +979,7 @@ export class DecisionsPageController implements ReactiveController {
         answerers: res.answerers,
         conversations: res.conversations,
         projects: 'projects' in res ? res.projects : undefined,
+        facetsTruncated: 'facetsTruncated' in res ? res.facetsTruncated : undefined,
       });
       if (opts.mode !== 'live') {
         this.error = null;
@@ -875,6 +1069,7 @@ export class DecisionsPageController implements ReactiveController {
           answerers: res.answerers,
           conversations: res.conversations,
           projects: 'projects' in res ? res.projects : undefined,
+          facetsTruncated: 'facetsTruncated' in res ? res.facetsTruncated : undefined,
         });
         this.notify();
       } else {
@@ -901,6 +1096,7 @@ export class DecisionsPageController implements ReactiveController {
           answerers: res.answerers,
           conversations: res.conversations,
           projects: 'projects' in res ? res.projects : undefined,
+          facetsTruncated: 'facetsTruncated' in res ? res.facetsTruncated : undefined,
         });
         this.notify();
       }
@@ -954,6 +1150,9 @@ export class DecisionsPageController implements ReactiveController {
       this.updateCounts(res.counts);
       if ('truncatedProjects' in res) {
         this.truncatedProjects = res.truncatedProjects;
+        this.profileRetention = res.retention ?? null;
+      } else {
+        this.projectRetention = res.retention ?? null;
       }
       this.madeLoaded = true;
       this.madeError = null;
@@ -997,6 +1196,7 @@ export class DecisionsPageController implements ReactiveController {
         answerers: res.answerers,
         conversations: res.conversations,
         projects: 'projects' in res ? res.projects : undefined,
+        facetsTruncated: 'facetsTruncated' in res ? res.facetsTruncated : undefined,
       });
       this.notify();
     } catch (err) {
@@ -1166,7 +1366,7 @@ export class DecisionsPageController implements ReactiveController {
     if (this.searchDebounceTimer === null) return false;
     clearTimeout(this.searchDebounceTimer);
     this.searchDebounceTimer = null;
-    const nextQ = normalizeDecisionsSearchQuery(this.searchDraft);
+    const nextQ = normalizeDecisionsFilterQuery(this.searchDraft, this.validateDialectQuery);
     if (nextQ !== this.filterQ) {
       this.filterQ = nextQ;
       return true;
@@ -1338,16 +1538,52 @@ export class DecisionsPageController implements ReactiveController {
     }
   }
 
+  private buildDrillDownMadeProjectState(projectId: string): { project: string; q: string } {
+    const cleaned = cleanProfileProjectValue(projectId);
+    if (!cleaned) return { project: this.filterProject, q: this.filterQ };
+    const proj = this.knownProjectsById.get(cleaned);
+    const uniqueSlug =
+      proj !== undefined &&
+      Boolean(proj.slug) &&
+      Array.from(this.knownProjectsById.values()).filter(
+        (p) => p.slug.toLowerCase() === proj.slug.toLowerCase()
+      ).length === 1;
+    const nextQ = buildProfileProjectDrillDownQuery(this.filterQ, uniqueSlug ? proj.slug : cleaned);
+    return { project: '', q: nextQ };
+  }
+
+  buildDrillDownMadeProjectSearch(projectId: string): string {
+    const next = this.buildDrillDownMadeProjectState(projectId);
+    return buildProfileDecisionsUrlSearch(
+      {
+        tab: 'made',
+        sort: 'recent',
+        project: next.project,
+        q: next.q,
+        conversation: this.filterConversation,
+        agent: this.filterAgent,
+        user: this.filterUser,
+        provenance: this.filterProvenance,
+        from: this.filterFrom,
+        to: this.filterTo,
+      },
+      { validateQuery: this.validateDialectQuery }
+    );
+  }
+
   drillDownMadeProject(projectId: string): void {
     if (this.adapter.scope !== 'profile') return;
     const cleaned = cleanProfileProjectValue(projectId);
     if (!cleaned) return;
     const flushedSearch = this.flushDebouncedSearchIfPending();
-    const projectChanged = cleaned !== this.filterProject;
-    this.filterProject = cleaned;
+    const next = this.buildDrillDownMadeProjectState(cleaned);
+    const changed = next.project !== this.filterProject || next.q !== this.filterQ || flushedSearch;
+    this.filterProject = next.project;
+    this.filterQ = next.q;
+    this.searchDraft = next.q;
     this.sort = 'recent';
     this.madeSortOverride = null;
-    if (projectChanged || flushedSearch) {
+    if (changed) {
       this.invalidateInFlightPendingLoad();
     }
     this.madeNextCursor = '';
@@ -1413,7 +1649,7 @@ export class DecisionsPageController implements ReactiveController {
     }
 
     const commitSearch = (): void => {
-      const nextQ = normalizeDecisionsSearchQuery(this.searchDraft);
+      const nextQ = normalizeDecisionsFilterQuery(this.searchDraft, this.validateDialectQuery);
       if (nextQ === this.filterQ && !this.pendingSearchTimeout && !this.madeSearchTimeout) {
         return;
       }
@@ -1431,6 +1667,33 @@ export class DecisionsPageController implements ReactiveController {
     }, SEARCH_DEBOUNCE_MS);
   }
 
+  applyDialectQueryCommit(rawQ: string): void {
+    if (this.searchDebounceTimer !== null) {
+      clearTimeout(this.searchDebounceTimer);
+      this.searchDebounceTimer = null;
+    }
+    const nextQ = normalizeDecisionsFilterQuery(rawQ, this.validateDialectQuery);
+    const hadLegacy = Boolean(
+      this.filterProject ||
+      this.filterConversation ||
+      this.filterAgent ||
+      this.filterUser ||
+      this.filterProvenance
+    );
+    const changed = nextQ !== this.filterQ || hadLegacy;
+    this.filterQ = nextQ;
+    this.searchDraft = nextQ;
+    this.filterProject = '';
+    this.filterConversation = '';
+    this.filterAgent = '';
+    this.filterUser = '';
+    this.filterProvenance = '';
+    this.notify();
+    if (changed || this.pendingSearchTimeout || this.madeSearchTimeout) {
+      this.onFiltersUpdated({ sharedChanged: true });
+    }
+  }
+
   applyFilterPatch(patch: DecisionsFilterPatch): void {
     let sharedChanged = false;
     let madeOnlyChanged = false;
@@ -1440,7 +1703,7 @@ export class DecisionsPageController implements ReactiveController {
         clearTimeout(this.searchDebounceTimer);
         this.searchDebounceTimer = null;
       }
-      const nextQ = normalizeDecisionsSearchQuery(patch.q);
+      const nextQ = normalizeDecisionsFilterQuery(patch.q, this.validateDialectQuery);
       this.searchDraft = nextQ;
       if (nextQ !== this.filterQ) {
         this.filterQ = nextQ;

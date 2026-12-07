@@ -70,11 +70,6 @@ type AgentDelegationSharedKeyExemption struct {
 // §13).
 var AgentDelegationSharedKeyExemptions = []AgentDelegationSharedKeyExemption{
 	{
-		Permission: "project.read",
-		Operation:  "project.broadcast",
-		Reason:     "broadcast sends a message to every agent of a project; it shares project.read but is not a delegable use of it",
-	},
-	{
 		Permission: "agent.attach",
 		Operation:  "chat.secretrequest.fulfill",
 		Reason:     "fulfilling a secret request is session-only (human user supply of secret values); it shares agent.attach but is never admitted for an agent delegated credential",
@@ -83,6 +78,16 @@ var AgentDelegationSharedKeyExemptions = []AgentDelegationSharedKeyExemption{
 		Permission: "agent.attach",
 		Operation:  "chat.secretrequest.dismiss",
 		Reason:     "dismissing a secret request is session-only (human user dismissal); it shares agent.attach but is never admitted for an agent delegated credential",
+	},
+	{
+		Permission: "agent.attach",
+		Operation:  "chat.commandrequest.approve",
+		Reason:     "approving a command request is session-only (human user approval to run in their execution container); it shares agent.attach (checked via ResolveExecContainer) but is never admitted for an agent delegated credential",
+	},
+	{
+		Permission: "agent.attach",
+		Operation:  "chat.commandrequest.frommessage",
+		Reason:     "executing a fenced shell block from a chat message is session-only (human user create-and-approve in their execution container); it shares agent.attach (checked via ResolveExecContainer) but is never admitted for an agent delegated credential",
 	},
 }
 

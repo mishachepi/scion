@@ -103,10 +103,11 @@ func (r ReincarnateAgentRequest) hasUnsupportedOverrides() bool {
 // ReincarnateAgentResponse is the response body for a reincarnate request:
 // 202 for a persisted (pending) reincarnation, or 200 for a dry run.
 type ReincarnateAgentResponse struct {
-	AgentID    string            `json:"agentId"`
-	Generation int               `json:"generation"` // target generation
-	State      string            `json:"state"`      // pending|planned (Phase 1)
-	Plan       ReincarnationPlan `json:"plan"`
+	AgentID         string            `json:"agentId"`
+	ReincarnationID string            `json:"reincarnationId,omitempty"`
+	Generation      int               `json:"generation"` // target generation
+	State           string            `json:"state"`      // pending|planned (Phase 1)
+	Plan            ReincarnationPlan `json:"plan"`
 	// SourceBrokerID and TargetBrokerID are set when the request named a
 	// target broker. They are equal for a plain reincarnation.
 	SourceBrokerID string `json:"sourceBrokerId,omitempty"`
@@ -252,6 +253,23 @@ func (s *Server) handleReincarnateAgent(w http.ResponseWriter, r *http.Request, 
 		ValidationError(w, fmt.Sprintf("handoff exceeds %d bytes", maxHandoffBytes), nil)
 		return
 	}
+	// S7 (ptone/scion#8812 §3.4): refuse any harness switch to or from a shell
+	// execution container outright, regardless of experiment flags.
+	if msg := shellReincarnateHarnessSwitchError(agent, req.HarnessConfig); msg != "" {
+		ValidationError(w, msg, nil)
+		return
+	}
+	// S7 (ptone/scion#8812 §3.4): on a shell execution container, fail closed
+	// so only plain governance reincarnate (all fields zero except DryRun)
+	// stays on agent.lifecycle (S10). Any other non-zero ReincarnateAgentRequest
+	// field requires owner-human authorization via authorizeAgentTargetAction
+	// (ActionAttach), blocking project admins without attach and all agent
+	// principals.
+	if isShellAgent(agent) && reincarnateRequestHasNonGovernanceFields(req) {
+		if !s.authorizeAgentLifecycle(w, r, agent, ActionAttach) {
+			return
+		}
+	}
 	// A harness switch (ptone/scion#7757) is gated by its experiment, ahead
 	// of every other check, so a disabled hub gives a clear reason.
 	if req.HarnessConfig != "" && !s.experimentEnabled(experiments.ReincarnateHarnessSwitch) {
@@ -301,6 +319,18 @@ func (s *Server) handleReincarnateAgent(w http.ResponseWriter, r *http.Request, 
 			return
 		}
 	}
+	// Changing an agent's image via reincarnate --image or switching its
+	// harness config via --harness (which drops any explicit image and adopts
+	// the target harness config's image) requires agent.attach
+	// (ptone/scion#3402), matching the PATCH config.image gate and the
+	// agent.attach rule for every caller kind (user, UAT, or agent). Runs
+	// before any comparison, plan work, or side effect, for a dry run too,
+	// without disclosing whether the image differs.
+	if req.Image != "" || req.HarnessConfig != "" {
+		if !s.authorizeAgentLifecycle(w, r, agent, ActionAttach) {
+			return
+		}
+	}
 
 	project, err := s.store.GetProject(ctx, agent.ProjectID)
 	if err != nil {
@@ -327,8 +357,11 @@ func (s *Server) handleReincarnateAgent(w http.ResponseWriter, r *http.Request, 
 	// typo would otherwise reset the home for nothing (ptone/scion#7757).
 	var targetHC *store.HarnessConfig
 	if req.HarnessConfig != "" {
-		hc, err := s.resolveHarnessConfigBySlug(ctx, project.ID, req.HarnessConfig)
+		hc, err := s.resolveActiveHarnessConfigBySlug(ctx, project.ID, req.HarnessConfig)
 		if err != nil {
+			if writeHarnessConfigNotActive(w, err) {
+				return
+			}
 			writeErrorFromErr(w, err, "")
 			return
 		}
@@ -506,6 +539,9 @@ func (s *Server) handleReincarnateAgent(w http.ResponseWriter, r *http.Request, 
 	}
 	fresh, warnings, err := s.buildPatchedAppliedConfig(buildCtx, agent, project, resolveRegistry, resolveTag, patch)
 	if err != nil {
+		if writeHarnessConfigNotActive(w, err) {
+			return
+		}
 		if writeWorkspaceStorageUnavailable(w, err) {
 			return
 		}
@@ -515,6 +551,10 @@ func (s *Server) handleReincarnateAgent(w http.ResponseWriter, r *http.Request, 
 		}
 		writeError(w, http.StatusInternalServerError, ErrCodeInternalError,
 			"failed to resolve new configuration: "+err.Error(), nil)
+		return
+	}
+	if isShellAgent(agent) != (fresh.HarnessConfig == config.ShellHarnessConfigName) {
+		ValidationError(w, shellHarnessSwitchRefusalMessage, nil)
 		return
 	}
 	if from, to, ok := implicitHarnessSwitch(agent.AppliedConfig, fresh, patch); ok {
@@ -655,6 +695,21 @@ func (s *Server) startReincarnation(w http.ResponseWriter, r *http.Request, agen
 		TransferMode:          moveTransferMode(move),
 		HomeReset:             plan.HomeReset,
 	}
+	// Raw-token budget & unmeasured-harness admission gate (Tokenomics P3.2 B1)
+	// before reserving capacity or claiming the reincarnation, so a refused
+	// reincarnation leaves the running agent untouched. Evaluated against the
+	// post-reincarnation AppliedConfig (fresh) so harness switches are checked
+	// against the target harness rather than the pre-reincarnation one.
+	nextAgent := *agent
+	nextAgent.AppliedConfig = fresh
+	nextAgent.HarnessConfig = ""
+	if err := s.checkTokenBudgetAdmission(ctx, &nextAgent, nil); err != nil {
+		if !writeTokenBudgetAdmissionError(w, err) {
+			writeErrorFromErr(w, err, "")
+		}
+		return
+	}
+
 	// A reincarnation starts the agent, so it is admitted like a start
 	// (ptone/scion#6033): reserve its project slot, and unless it moves its
 	// broker slot, with the cap check, before anything is claimed. Both
@@ -678,6 +733,10 @@ func (s *Server) startReincarnation(w http.ResponseWriter, r *http.Request, agen
 		// or a concurrent reincarnation that now owns the agent keeps it.
 		s.rollbackReincarnationCapacity(ctx, agent, capHold)
 		var held *store.ClaimHeldError
+		if errors.Is(err, store.ErrWorkspaceMigrationInProgress) {
+			writeErrorFromErr(w, err, "")
+			return
+		}
 		if errors.Is(err, store.ErrVersionConflict) {
 			Conflict(w, "agent was concurrently modified; retry")
 			return
@@ -735,13 +794,14 @@ func (s *Server) startReincarnation(w http.ResponseWriter, r *http.Request, agen
 	go s.runReincarnationWorker(context.Background(), agent.ID, rec.ID, rec.PreviousAppliedConfig, fresh, handoff, claimedAt, requestedBy, &plan, targetGeneration, admittedDeletionClaim, move, capHold)
 
 	writeJSON(w, http.StatusAccepted, ReincarnateAgentResponse{
-		AgentID:        agent.ID,
-		Generation:     targetGeneration,
-		State:          store.AgentReincarnationStatePending,
-		Plan:           plan,
-		SourceBrokerID: sourceBrokerID,
-		TargetBrokerID: targetBrokerID,
-		TransferMode:   moveTransferMode(move),
+		AgentID:         agent.ID,
+		ReincarnationID: rec.ID,
+		Generation:      targetGeneration,
+		State:           store.AgentReincarnationStatePending,
+		Plan:            plan,
+		SourceBrokerID:  sourceBrokerID,
+		TargetBrokerID:  targetBrokerID,
+		TransferMode:    moveTransferMode(move),
 	})
 }
 
@@ -803,17 +863,19 @@ func (s *Server) planReincarnateMove(w http.ResponseWriter, r *http.Request, req
 		return
 	}
 	in := moveEligibilityInput{
-		Agent:              agent,
-		Src:                src,
-		Dst:                dst,
-		WorkspaceModeError: workspaceModeErr,
-		CloneMode:          cloneMode,
-		SelfMove:           isSelfRequest(ctx, agent),
-		Probes:             s.moveProbesFor(r, project, agent.AppliedConfig),
-		Force:              req.ForceMove,
-		EmptyPerAgent:      project.IsEmptyPerAgent(),
-		WorkspaceMode:      string(project.SharingMode()),
-		GitRemote:          project.GitRemote,
+		Agent:                   agent,
+		Src:                     src,
+		Dst:                     dst,
+		WorkspaceModeError:      workspaceModeErr,
+		CloneMode:               cloneMode,
+		SelfMove:                isSelfRequest(ctx, agent),
+		Probes:                  s.moveProbesFor(r, project, agent.AppliedConfig),
+		Force:                   req.ForceMove,
+		EmptyPerAgent:           project.IsEmptyPerAgent(),
+		WorkspaceMode:           string(project.SharingMode()),
+		GitRemote:               project.GitRemote,
+		BundleExperimentEnabled: s.experimentEnabled(experiments.AgentMoveBundle),
+		BundleStorageError:      moveBundleStorageCheck(s.GetStorage()),
 	}
 	if workspaceModeErr != "" {
 		v, ref := evaluateMoveEligibility(in)
@@ -841,11 +903,18 @@ func (s *Server) planReincarnateMove(w http.ResponseWriter, r *http.Request, req
 	buildCtx, buildDispatchWarnings := withDispatchWarnings(ctx)
 	fresh, warnings, err := s.buildPatchedAppliedConfig(buildCtx, agent, project, resolveRegistry, resolveTag, patch)
 	if err != nil {
+		if writeHarnessConfigNotActive(w, err) {
+			return
+		}
 		if writeWorkspaceStorageUnavailable(w, err) {
 			return
 		}
 		writeError(w, http.StatusInternalServerError, ErrCodeInternalError,
 			"failed to resolve new configuration: "+err.Error(), nil)
+		return
+	}
+	if isShellAgent(agent) != (fresh.HarnessConfig == config.ShellHarnessConfigName) {
+		ValidationError(w, shellHarnessSwitchRefusalMessage, nil)
 		return
 	}
 	if from, to, ok := implicitHarnessSwitch(agent.AppliedConfig, fresh, patch); ok {
@@ -1094,7 +1163,7 @@ func (s *Server) reincarnateAuthorityFor(w http.ResponseWriter, r *http.Request,
 		return nil, false
 	}
 
-	ceiling, prov, err := s.authzService.sourceEffectCeiling(ctx, identity)
+	ceiling, prov, err := s.authzService.SourceEffectCeiling(ctx, identity)
 	if err != nil {
 		cause, structural := ceilingDenyCauseForError(err)
 		if !structural {
@@ -1144,7 +1213,7 @@ func (s *Server) reincarnateAuthorityFor(w http.ResponseWriter, r *http.Request,
 			// Owner reclaim: the agent's owner keeping the role of an agent
 			// whose recorded chain ends at another user re-records the edge
 			// with the owner as delegator, so the owner's unshared material
-			// follows the chain again (start_owner_material_chain.go).
+			// follows the chain again (authz_owner_material_chain.go).
 			reclaim, err := s.reincarnateOwnerReclaims(ctx, identity, agent)
 			if err != nil {
 				s.agentLifecycleLog.Error("handleReincarnateAgent: delegation chain lookup failed",
@@ -1204,11 +1273,11 @@ func (s *Server) reincarnateOwnerReclaims(ctx context.Context, identity Identity
 	if identity == nil || agent.OwnerID == "" || identity.ID() != agent.OwnerID {
 		return false, nil
 	}
-	v := s.authzService.ownerChainVerdict(ctx, agent)
+	v := s.authzService.OwnerChainVerdict(ctx, agent)
 	switch {
-	case v.outcome == ownerChainWithhold && v.reason == ownerChainReasonLookupError:
+	case v.Outcome() == ownerChainWithhold && v.Reason() == ownerChainReasonLookupError:
 		return false, fmt.Errorf("owner material chain lookup for agent %s failed", agent.ID)
-	case v.outcome == ownerChainEndsAtUser && v.terminalUserID != agent.OwnerID:
+	case v.Outcome() == ownerChainEndsAtUser && v.TerminalUserID() != agent.OwnerID:
 		return true, nil
 	}
 	return false, nil
@@ -1237,12 +1306,12 @@ func (s *Server) ownerMaterialReRecordNotice(ctx context.Context, agent *store.A
 	var v ownerChainVerdict
 	switch delegatorType {
 	case store.DelegationPrincipalUser:
-		v = ownerChainVerdict{outcome: ownerChainEndsAtUser, terminalUserID: delegatorID}
+		v = newOwnerChainVerdict(ownerChainEndsAtUser, delegatorID, "")
 	case store.DelegationPrincipalAgent:
-		v = s.authzService.ownerChainVerdict(ctx, &store.Agent{ID: delegatorID, ProjectID: agent.ProjectID})
-		if v.outcome == ownerChainLegacy {
+		v = s.authzService.OwnerChainVerdict(ctx, &store.Agent{ID: delegatorID, ProjectID: agent.ProjectID})
+		if v.Outcome() == ownerChainLegacy {
 			// The delegator's own hop is unrecorded: above the agent.
-			v = ownerChainVerdict{outcome: ownerChainWithhold, reason: ownerChainReasonUnrecordedAbove}
+			v = newOwnerChainVerdict(ownerChainWithhold, "", ownerChainReasonUnrecordedAbove)
 		}
 	default:
 		return ownerMaterialReRecordNoticeText
@@ -1275,12 +1344,12 @@ func (s *Server) runtimeReadReRecordNotice(ctx context.Context, agent *store.Age
 	if agent == nil || len(agent.Ancestry) == 0 || s.authzService == nil || delegatorType != store.DelegationPrincipalAgent {
 		return ""
 	}
-	v := s.authzService.ownerChainVerdict(ctx, &store.Agent{ID: delegatorID, ProjectID: agent.ProjectID})
+	v := s.authzService.OwnerChainVerdict(ctx, &store.Agent{ID: delegatorID, ProjectID: agent.ProjectID})
 	switch {
-	case v.outcome == ownerChainLegacy:
+	case v.Outcome() == ownerChainLegacy:
 		// The delegator's own hop is unrecorded: above the agent.
 		return runtimeReadReRecordNoticeText
-	case v.outcome == ownerChainWithhold && v.reason == ownerChainReasonUnrecordedAbove:
+	case v.Outcome() == ownerChainWithhold && v.Reason() == ownerChainReasonUnrecordedAbove:
 		return runtimeReadReRecordNoticeText
 	}
 	return ""
@@ -1309,7 +1378,7 @@ func (s *Server) runtimeReadReRecordNotice(ctx context.Context, agent *store.Age
 // first and already refuses (409) such an agent, and one whose chain has a
 // missing ancestor edge or a loop. Only a lookup fault is an error.
 func (s *Server) reincarnateChainUnrecorded(ctx context.Context, agent *store.Agent) (bool, error) {
-	own, err := s.authzService.activeProjectEdges(ctx, agent.ID, agent.ProjectID)
+	own, err := s.authzService.ActiveProjectEdges(ctx, agent.ID, agent.ProjectID)
 	if err != nil {
 		return false, err
 	}
@@ -1322,7 +1391,7 @@ func (s *Server) reincarnateChainUnrecorded(ctx context.Context, agent *store.Ag
 	case hopUnrecorded(own[0]):
 		return true, nil
 	}
-	chain, unrecordedBelow, err := s.authzService.chainEffectCeilingWalk(ctx, agent)
+	chain, unrecordedBelow, err := s.authzService.ChainEffectCeilingWalk(ctx, agent)
 	if err != nil {
 		if isStructuralProvenanceError(err) {
 			return unrecordedBelow > 0, nil
@@ -1361,7 +1430,7 @@ func (s *Server) requesterDescendsFrom(ctx context.Context, requesterID string, 
 			return false, nil
 		}
 		visited[delegateID] = true
-		active, err := s.authzService.activeProjectEdges(ctx, delegateID, agent.ProjectID)
+		active, err := s.authzService.ActiveProjectEdges(ctx, delegateID, agent.ProjectID)
 		if err != nil {
 			return false, err
 		}
@@ -1448,11 +1517,11 @@ func (s *Server) reincarnateWorkspaceGate(ctx context.Context, agent *store.Agen
 	// place, gated below on a local-disk runtime and the broker's
 	// ReprovisionEmptyPerAgent capability. Any other empty-per-agent
 	// request (a move whose workspace is not movable) is still refused,
-	// unless it is a forced move (ptone/scion#5441): then the move checks
-	// decide, and a workspace the export cannot carry is recreated empty on
-	// the target.
+	// unless it is a forced move (ptone/scion#5441) or the AgentMoveBundle
+	// experiment is enabled (ptone/scion#10733): then the move checks
+	// decide whether the bundle path or forced recreate applies.
 	emptyPerAgentMove := moveTarget != nil && project.IsEmptyPerAgent() &&
-		(forceMove || s.emptyPerAgentWorkspaceMovable(ctx, agent, moveTarget))
+		(forceMove || s.experimentEnabled(experiments.AgentMoveBundle) || s.emptyPerAgentWorkspaceMovable(ctx, agent, moveTarget))
 	sameBrokerEmptyPerAgent := project.IsEmptyPerAgent() && moveTarget == nil
 	workspaceModeErr := ""
 	if project.IsEmptyPerAgent() && !emptyPerAgentMove && !sameBrokerEmptyPerAgent {

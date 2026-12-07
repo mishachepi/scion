@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"slices"
@@ -140,21 +141,26 @@ func expiryLengthens(current, target *time.Time) bool {
 	return target.After(*current)
 }
 
-// applyPublishExpiry applies an explicit publish-time expiry to a, recording
-// the artifact_event with actor_kind = kind and authority = owner and writing
-// the decision log entry.
-func (s *Service) applyPublishExpiry(ctx context.Context, r *http.Request, b backend, a *Artifact, exp *time.Time, kind, ref string) (*Artifact, error) {
-	actor := &Actor{Kind: kind, Ref: ref, Authority: AuthorityOwner}
-	updated, err := b.store.SetExpiry(ctx, a.ID, exp, actor)
-	if err != nil {
-		return nil, err
+// publishExpiryOption returns the PublishExpiry to pass into a store create or
+// version-append call when an explicit publish-time expiry was requested.
+func publishExpiryOption(explicit bool, exp *time.Time, kind, ref string) *PublishExpiry {
+	if !explicit {
+		return nil
 	}
+	return &PublishExpiry{
+		ExpiresAt: exp,
+		Actor:     &Actor{Kind: kind, Ref: ref, Authority: AuthorityOwner},
+	}
+}
+
+// logPublishExpiry writes the decision log entry for an explicit publish-time
+// expiry that committed with the artifact or version.
+func (s *Service) logPublishExpiry(r *http.Request, a *Artifact, exp *time.Time) {
 	action := logActionExpirySet
 	if exp == nil {
 		action = logActionExpiryCleared
 	}
-	s.logAllowed(r, logEntry{action: action, artifact: updated, authority: AuthorityOwner})
-	return updated, nil
+	s.logAllowed(r, logEntry{action: action, artifact: a, authority: AuthorityOwner})
 }
 
 // HeaderContentSHA256 optionally carries the hex SHA-256 of the request
@@ -264,6 +270,7 @@ func (s *Service) handlePublish(w http.ResponseWriter, r *http.Request) {
 		writeTooLarge(w, limit)
 		return
 	}
+	ExtendUploadDeadlines(ctx, w, ExpectedUploadBytes(r.ContentLength, limit))
 	spool, err := spoolBody(r.Body, limit)
 	if errors.Is(err, errTooLarge) {
 		writeTooLarge(w, limit)
@@ -313,7 +320,7 @@ func (s *Service) handlePublish(w http.ResponseWriter, r *http.Request) {
 	a := &Artifact{
 		ID: uuid.NewString(), ScopeKind: ScopeKindProject, ScopeRef: scope,
 		OwnerKind: kind, OwnerRef: ref, Title: title, CurrentSeq: 1,
-		CreatedAt: now, UpdatedAt: now, ExpiresAt: retentionExpiry(limits, now),
+		CreatedAt: now, UpdatedAt: now, ExpiresAt: expiresAt,
 	}
 	// The delegating user of an agent creating the artifact, resolved by
 	// the host from the agent's delegation chain (ptone/scion#6028); never
@@ -336,24 +343,372 @@ func (s *Service) handlePublish(w http.ResponseWriter, r *http.Request) {
 	if sg, ok := s.sponsorReviewGrant(r, a, now); ok {
 		grants = append(grants, sg)
 	}
-	if err := b.store.CreatePublished(ctx, a, v, files, grants); err != nil {
+	if err := b.store.CreatePublished(ctx, a, v, files, grants, publishExpiryOption(explicitExpiry, expiresAt, kind, ref)); err != nil {
 		slog.ErrorContext(ctx, "artifacts: publish failed", "error", err)
 		s.logVersionError(r, a, 1, logReasonStoreError)
 		writeError(w, http.StatusInternalServerError, "internal", "could not record the artifact")
 		return
 	}
 	if explicitExpiry {
-		updated, err := s.applyPublishExpiry(ctx, r, b, a, expiresAt, kind, ref)
-		if err != nil {
-			slog.ErrorContext(ctx, "artifacts: set publish expiry failed", "error", err)
-			writeError(w, http.StatusInternalServerError, "internal", "could not set the artifact expiry")
-			return
-		}
-		a = updated
+		s.logPublishExpiry(r, a, expiresAt)
 	}
 	s.logAllowed(r, logEntry{action: logActionPublished, artifact: a, seq: 1, authority: logAuthorityOwner})
 	s.logSponsorReviewGrants(r, a, grants)
 	writeJSON(w, http.StatusCreated, ArtifactResponse{Artifact: artifactInfo(a), Version: versionInfo(v, files), Warnings: warnings})
+}
+
+// handlePublishFromAttachment implements POST /api/v1/artifacts with a JSON
+// body containing fromAttachment (ptone/scion#4599). It creates a new artifact
+// (or appends a ready version when key matches an existing artifact owned by
+// the caller in scope) pointing directly at the attachment's existing blob,
+// copying no bytes and leaving the attachment unchanged.
+func (s *Service) handlePublishFromAttachment(w http.ResponseWriter, r *http.Request, req *CreateVersionRequest) {
+	ctx := r.Context()
+	if len(req.Files) > 0 || req.Entry != "" || req.Kind != "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "fromAttachment cannot be combined with files, entry or kind")
+		return
+	}
+	key := req.Key
+	if err := validKey(key); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	if !utf8.ValidString(req.Note) || utf8.RuneCountInString(req.Note) > maxNoteRunes {
+		writeError(w, http.StatusBadRequest, "bad_request", fmt.Sprintf("note must be valid UTF-8 of at most %d characters", maxNoteRunes))
+		return
+	}
+	title := strings.TrimSpace(req.Title)
+	if title != "" && (!utf8.ValidString(title) || utf8.RuneCountInString(title) > maxTitleRunes) {
+		writeError(w, http.StatusBadRequest, "bad_request", fmt.Sprintf("title must be valid UTF-8 of at most %d characters", maxTitleRunes))
+		return
+	}
+	scope := strings.TrimSpace(req.ScopeRef)
+	if s2 := strings.TrimSpace(req.Scope); s2 != "" {
+		if scope != "" && scope != s2 {
+			writeError(w, http.StatusBadRequest, "bad_request", "scope and scopeRef must match when both are set")
+			return
+		}
+		scope = s2
+	}
+
+	kind, ref, home, ok := s.host.Principal(ctx)
+	if !ok {
+		if s.writeMissingScope(w, r) {
+			return
+		}
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+	if scope == "" {
+		scope = home
+	}
+	if scope == "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "scope is required")
+		return
+	}
+	b, ok := s.backend()
+	if !ok {
+		writeBackendUnavailable(w, b, "artifact storage is not configured")
+		return
+	}
+	now := time.Now().UTC()
+	limits := b.currentLimits(ctx)
+	expiresAt, explicitExpiry, expErr := resolvePublishExpiry(kind, req.ExpiresIn, limits, now)
+	if expErr != "" {
+		writeError(w, http.StatusBadRequest, "bad_request", expErr)
+		return
+	}
+
+	// Gate 1: caller must be able to read the attachment (phase 1 message rule).
+	// Absent, malformed, or unreadable attachments all return the exact same 404.
+	attID := strings.TrimPrefix(strings.TrimSpace(req.FromAttachment), AttachmentRefScheme)
+	if !canonicalID(attID) {
+		writeNotFound(w)
+		return
+	}
+	att, err := b.store.GetAttachment(ctx, attID)
+	if errors.Is(err, ErrNotFound) {
+		writeNotFound(w)
+		return
+	}
+	if err != nil {
+		slog.ErrorContext(ctx, "artifacts: get attachment failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal", "could not read the attachment")
+		return
+	}
+	readable, err := s.canReadErr(ctx, b, att)
+	if err != nil {
+		slog.ErrorContext(ctx, "artifacts: attachment read check failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal", "could not read the attachment")
+		return
+	}
+	if !readable {
+		writeNotFound(w)
+		return
+	}
+	attFile, err := attachmentFile(ctx, b, att)
+	if errors.Is(err, ErrNotFound) {
+		writeNotFound(w)
+		return
+	}
+	if err != nil {
+		slog.ErrorContext(ctx, "artifacts: read attachment file failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal", "could not read the attachment")
+		return
+	}
+
+	// Gate 2: caller must pass the publish gate in the target scope
+	// (artifact.create, or write on the existing keyed artifact).
+	var existing *Artifact
+	if key != "" {
+		existing, err = b.store.GetArtifactByKey(ctx, ScopeKindProject, scope, kind, ref, key)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			slog.ErrorContext(ctx, "artifacts: key lookup failed", "error", err)
+			writeError(w, http.StatusInternalServerError, "internal", "could not read the artifact")
+			return
+		}
+	}
+	if existing == nil && !canCreateIn(ctx, s.host, scope) {
+		s.logCreateRefusal(r, scope)
+		if !s.host.Permits(ctx, scope, PermissionCreate) && s.writeMissingScope(w, r) {
+			return
+		}
+		writeError(w, http.StatusForbidden, "forbidden", "not allowed to publish artifacts in this scope")
+		return
+	}
+	if attFile.Size > limits.MaxFileBytes {
+		writeTooLarge(w, limits.MaxFileBytes)
+		return
+	}
+
+	srcMsgID := ""
+	if att.ScopeKind == ScopeKindMessage {
+		srcMsgID = att.ScopeRef
+	}
+	versionID := uuid.NewString()
+	baseFile := File{
+		VersionID: versionID,
+		Path:      attFile.Path,
+		Size:      attFile.Size,
+		SHA256:    attFile.SHA256,
+		MediaType: attFile.MediaType,
+	}
+	files := []File{baseFile}
+	totalBytes := attFile.Size
+	var warnings []string
+
+	// Helper to append to an existing keyed artifact, checking write access,
+	// expiry, and open reviews before committing.
+	appendToExisting := func(target *Artifact) {
+		access, werr := s.canWriteErr(ctx, b, target)
+		if werr != nil {
+			writeGrantsReadFailed(w, r, werr)
+			return
+		}
+		if access == accessNone {
+			s.logWriteRefusal(r, target)
+			if !s.host.Permits(ctx, target.ScopeRef, PermissionCreate) && s.writeMissingScope(w, r) {
+				return
+			}
+			writeError(w, http.StatusForbidden, "forbidden", "not allowed to publish versions of this artifact")
+			return
+		}
+		if refuseKind(w, access, VersionKindPublish) {
+			s.logRefusal(r, logActionWrite, logReasonReviewOnly, target)
+			return
+		}
+		if explicitExpiry {
+			if target.OwnerKind != kind || target.OwnerRef != ref {
+				writeError(w, http.StatusForbidden, "forbidden", "only the artifact owner may set expiry at publish time")
+				return
+			}
+			if kind == PrincipalKindAgent && limits.DefaultRetention > 0 && expiryLengthens(target.ExpiresAt, expiresAt) {
+				writeError(w, http.StatusBadRequest, "bad_request", "cannot lengthen an artifact's expiry when the hub has a default retention")
+				return
+			}
+		}
+		openWarn, ok := s.checkOpenReviews(w, r, b, target, req.Force)
+		if !ok {
+			return
+		}
+		allWarnings := append(append([]string(nil), openWarn...), warnings...)
+		priorWasReview := false
+		if target.OwnerKind == PrincipalKindUser && target.CurrentSeq > 0 && s.inboxHintsActive(ctx) {
+			if prior, perr := b.store.GetVersion(ctx, target.ID, target.CurrentSeq); perr == nil && prior.Kind == VersionKindReview {
+				priorWasReview = true
+			}
+		}
+		v := &Version{
+			ID:                 versionID,
+			ArtifactID:         target.ID,
+			Kind:               VersionKindPublish,
+			EntryPath:          attFile.Path,
+			Note:               strings.TrimSpace(req.Note),
+			TotalBytes:         totalBytes,
+			FileCount:          len(files),
+			CreatedByKind:      kind,
+			CreatedByRef:       ref,
+			CreatedAt:          now,
+			State:              VersionStateReady,
+			SourceAttachmentID: att.ID,
+			SourceMessageID:    srcMsgID,
+		}
+		updated, aerr := b.store.AppendPublishedVersion(ctx, v, files, publishExpiryOption(explicitExpiry, expiresAt, kind, ref))
+		switch {
+		case errors.Is(aerr, ErrAttachmentNotShareable):
+			writeAttachmentNotShareable(w)
+			return
+		case errors.Is(aerr, ErrNotFound):
+			writeNotFound(w)
+			return
+		case aerr != nil:
+			slog.ErrorContext(ctx, "artifacts: append published version failed", "error", aerr)
+			s.logVersionError(r, target, v.Seq, logReasonStoreError)
+			writeError(w, http.StatusInternalServerError, "internal", "could not record the version")
+			return
+		}
+		if explicitExpiry {
+			s.logPublishExpiry(r, updated, expiresAt)
+		}
+		s.logVersion(r, logActionVersionFinalized, updated, v.Seq, access)
+		if priorWasReview && updated.CurrentSeq == v.Seq && updated.OwnerKind == PrincipalKindUser {
+			s.notifyInboxChanged(ctx, updated.OwnerRef)
+		}
+		vi := versionInfo(v, files)
+		if v.SourceMessageID != "" {
+			s.populateSourceMessageRoute(ctx, vi, v.SourceMessageID)
+		}
+		writeJSON(w, http.StatusCreated, ArtifactResponse{Artifact: artifactInfo(updated), Version: vi, Warnings: allWarnings})
+	}
+
+	// Run Markdown remote-image fetching / HTML remote-image warning before
+	// committing (for an existing artifact, check write access first so a
+	// refused caller triggers no remote fetches).
+	if existing != nil {
+		access, werr := s.canWriteErr(ctx, b, existing)
+		if werr != nil {
+			writeGrantsReadFailed(w, r, werr)
+			return
+		}
+		if access == accessNone {
+			s.logWriteRefusal(r, existing)
+			if !s.host.Permits(ctx, existing.ScopeRef, PermissionCreate) && s.writeMissingScope(w, r) {
+				return
+			}
+			writeError(w, http.StatusForbidden, "forbidden", "not allowed to publish versions of this artifact")
+			return
+		}
+	}
+	extra, warn := s.attachmentPublishExtras(w, r, b, versionID, &baseFile)
+	warnings = warn
+	for _, rf := range extra {
+		files = append(files, rf)
+		totalBytes += rf.Size
+	}
+
+	if existing != nil {
+		appendToExisting(existing)
+		return
+	}
+
+	if title == "" {
+		title = attFile.Path
+	}
+	a := &Artifact{
+		ID:         uuid.NewString(),
+		ScopeKind:  ScopeKindProject,
+		ScopeRef:   scope,
+		OwnerKind:  kind,
+		OwnerRef:   ref,
+		Key:        key,
+		Title:      title,
+		CurrentSeq: 1,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+		ExpiresAt:  expiresAt,
+	}
+	a.SponsorRef = s.sponsorFor(ctx, kind, ref, a.ScopeKind)
+	v := &Version{
+		ID:                 versionID,
+		ArtifactID:         a.ID,
+		Seq:                1,
+		Kind:               VersionKindPublish,
+		EntryPath:          attFile.Path,
+		Note:               strings.TrimSpace(req.Note),
+		TotalBytes:         totalBytes,
+		FileCount:          len(files),
+		CreatedByKind:      kind,
+		CreatedByRef:       ref,
+		CreatedAt:          now,
+		State:              VersionStateReady,
+		SourceAttachmentID: att.ID,
+		SourceMessageID:    srcMsgID,
+	}
+	g := Grant{
+		ID:           uuid.NewString(),
+		ArtifactID:   a.ID,
+		SubjectKind:  SubjectScope,
+		SubjectRef:   scope,
+		Permission:   GrantRead,
+		CreatedByRef: PrincipalRef(kind, ref),
+		CreatedAt:    now,
+	}
+	grants := []Grant{g}
+	if sg, ok := s.sponsorReviewGrant(r, a, now); ok {
+		grants = append(grants, sg)
+	}
+	err = b.store.CreatePublished(ctx, a, v, files, grants, publishExpiryOption(explicitExpiry, expiresAt, kind, ref))
+	if errors.Is(err, ErrConflict) {
+		// Another publish took the key first: append to its artifact.
+		if raced, lookErr := b.store.GetArtifactByKey(ctx, ScopeKindProject, scope, kind, ref, key); lookErr == nil {
+			appendToExisting(raced)
+			return
+		}
+	}
+	if err != nil {
+		slog.ErrorContext(ctx, "artifacts: publish from attachment failed", "error", err)
+		s.logVersionError(r, a, 1, logReasonStoreError)
+		writeError(w, http.StatusInternalServerError, "internal", "could not record the artifact")
+		return
+	}
+	if explicitExpiry {
+		s.logPublishExpiry(r, a, expiresAt)
+	}
+	s.logAllowed(r, logEntry{action: logActionPublished, artifact: a, seq: 1, authority: logAuthorityOwner})
+	s.logSponsorReviewGrants(r, a, grants)
+	vi := versionInfo(v, files)
+	if v.SourceMessageID != "" {
+		s.populateSourceMessageRoute(ctx, vi, v.SourceMessageID)
+	}
+	writeJSON(w, http.StatusCreated, ArtifactResponse{Artifact: artifactInfo(a), Version: vi, Warnings: warnings})
+}
+
+// attachmentPublishExtras runs remote-image fetching for Markdown entries and
+// remote-image warnings for HTML entries when publishing from an existing
+// attachment blob.
+func (s *Service) attachmentPublishExtras(w http.ResponseWriter, r *http.Request, b backend, versionID string, entry *File) ([]File, []string) {
+	ctx := r.Context()
+	if entry.MediaType == mediaTypeHTML {
+		if window, _, err := s.entryWindow(r, b, entry); err == nil && htmlHasRemoteImages(window) {
+			return nil, []string{WarnHTMLRemoteImages}
+		}
+		return nil, nil
+	}
+	if entry.MediaType != mediaTypeMarkdown {
+		return nil, nil
+	}
+	rc, _, err := b.blobs.Download(ctx, BlobPath(b.hubID, entry.SHA256))
+	if err != nil {
+		slog.ErrorContext(ctx, "artifacts: read markdown attachment failed", "error", err)
+		return nil, nil
+	}
+	window, err := readWindow(rc, entry.Size)
+	_ = rc.Close()
+	if err != nil {
+		slog.ErrorContext(ctx, "artifacts: read markdown attachment failed", "error", err)
+		return nil, nil
+	}
+	return s.remoteImages(ctx, w, b, versionID, window, entry.Size > imageScanWindow, versionUsage{files: 1, bytes: entry.Size})
 }
 
 // CodeMissingScope is the error code of a 403 answered to a publish whose
@@ -420,7 +775,7 @@ func (s *Service) writeMissingScope(w http.ResponseWriter, r *http.Request) bool
 
 // putBlob stores the spooled body at its content address (see storeBlob).
 func (s *Service) putBlob(ctx context.Context, b backend, sp *spooled, mediaType string) error {
-	return storeBlob(ctx, b, sp.digest, mediaType, func() (io.Reader, error) {
+	return storeBlob(ctx, b, sp.digest, mediaType, sp.size, func() (io.Reader, error) {
 		if _, err := sp.file.Seek(0, io.SeekStart); err != nil {
 			return nil, fmt.Errorf("rewind spool: %w", err)
 		}
@@ -432,15 +787,49 @@ func (s *Service) putBlob(ctx context.Context, b backend, sp *spooled, mediaType
 // can run publishes and sweeps on one simulated clock.
 var blobClock = time.Now
 
-// Blob write retries: a blob write is idempotent (the object always gets
-// the same bytes), so a failed write is retried, at most blobWriteAttempts
-// times in all and within blobWriteDeadline, with a growing pause; the
-// last error is returned. Variables so tests can shorten them.
+// Blob write retries and large-blob scaling: a blob write is idempotent (the
+// object always gets the same bytes), so a failed write is retried, at most
+// blobWriteAttempts times in all and within blobDeadline(size), with a
+// growing pause; the last error is returned. Blobs larger than
+// blobResumableThreshold clear UploadOptions.Idempotent so GCS uses its
+// chunked resumable writer instead of a single non-resumable PUT. Variables
+// so tests can shorten them.
 var (
-	blobWriteAttempts = 5
-	blobWriteDeadline = 60 * time.Second
-	blobWriteBackoff  = 200 * time.Millisecond
+	blobWriteAttempts      = 5
+	blobWriteDeadline      = 60 * time.Second
+	blobWriteMaxDeadline   = 30 * time.Minute
+	blobWriteBytesPerSec   = int64(1 << 20) // 1 MiB/s conservative floor
+	blobWriteBackoff       = 200 * time.Millisecond
+	blobResumableThreshold = int64(32 << 20) // 32 MiB
 )
+
+// blobDeadline returns the write deadline for a blob of size bytes: at least
+// blobWriteDeadline, scaled linearly at blobWriteBytesPerSec, and capped at
+// blobWriteMaxDeadline (well below MinGCGrace so the pre-upload touch keeps
+// the blob sweep off the object for the entire write).
+func blobDeadline(size int64) time.Duration {
+	d := blobWriteDeadline
+	if size > 0 && blobWriteBytesPerSec > 0 {
+		maxExtra := time.Duration(math.MaxInt64) - d
+		if blobWriteMaxDeadline > d {
+			maxExtra = blobWriteMaxDeadline - d
+		} else if blobWriteMaxDeadline > 0 {
+			return d
+		}
+		secs := size / blobWriteBytesPerSec
+		rem := size % blobWriteBytesPerSec
+		if secs > int64(maxExtra/time.Second) {
+			d += maxExtra
+		} else {
+			extra := time.Duration(secs)*time.Second + time.Duration(rem)*time.Second/time.Duration(blobWriteBytesPerSec)
+			if extra > maxExtra {
+				extra = maxExtra
+			}
+			d += extra
+		}
+	}
+	return d
+}
 
 // storeBlob stores the bytes open yields at digest's content address. It
 // is the only way bytes are written. It touches the blob first (waiting
@@ -450,12 +839,21 @@ var (
 // there, so a delete the sweep issued earlier (which names the generation
 // it saw) can never remove the bytes this write stores. There is still
 // one object per digest. open is called again for each attempt.
-func storeBlob(ctx context.Context, b backend, digest, mediaType string, open func() (io.Reader, error)) error {
+//
+// Blobs up to blobResumableThreshold are uploaded with Idempotent: true
+// (a single non-resumable PUT on GCS); larger blobs leave Idempotent false
+// so GCS uses its resumable chunked writer, while still overwriting any
+// existing object and keeping the touch-before-upload sweep protocol intact.
+func storeBlob(ctx context.Context, b backend, digest, mediaType string, size int64, open func() (io.Reader, error)) error {
 	if err := b.store.TouchBlob(ctx, digest, blobClock()); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, blobWriteDeadline)
+	ctx, cancel := context.WithTimeout(ctx, blobDeadline(size))
 	defer cancel()
+	opts := storage.UploadOptions{
+		ContentType: mediaType,
+		Idempotent:  size <= blobResumableThreshold,
+	}
 	pause := blobWriteBackoff
 	var err error
 	for attempt := 1; attempt <= blobWriteAttempts; attempt++ {
@@ -471,7 +869,7 @@ func storeBlob(ctx context.Context, b backend, digest, mediaType string, open fu
 		if body, err = open(); err != nil {
 			return err
 		}
-		if _, err = b.blobs.Upload(ctx, BlobPath(b.hubID, digest), body, storage.UploadOptions{ContentType: mediaType, Idempotent: true}); err == nil {
+		if _, err = b.blobs.Upload(ctx, BlobPath(b.hubID, digest), body, opts); err == nil {
 			return nil
 		}
 	}

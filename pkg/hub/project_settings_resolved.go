@@ -15,13 +15,17 @@
 package hub
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/config/opsettings"
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/hubclient"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/telemetrycontract"
 )
 
 // GET /api/v1/projects/{projectId}/settings/resolved
@@ -126,6 +130,27 @@ type ResolvedProjectSetting struct {
 	// the settings UI can display it as a placeholder hint. It is NOT an
 	// effective value and does not account for template or harness-config layers.
 	HubValue any `json:"hubValue"`
+
+	// Ceiling is the active Hub run-limit ceiling for this setting (int for
+	// turn/model-call limits, string for duration) when the
+	// agent_policy.limit_ceilings experiment is enabled and a ceiling is
+	// configured; null otherwise.
+	Ceiling any `json:"ceiling"`
+
+	// LockedBy reports the layer that locks this setting ("hub" when enforced
+	// by the hub operator), or null when the setting is not locked.
+	LockedBy *string `json:"lockedBy"`
+
+	// Effective is the enforced effective value when LockedBy is non-null
+	// (e.g. true when telemetry is locked by the hub operator), and null for
+	// all unlocked settings (this endpoint still does not resolve precedence
+	// for unlocked settings).
+	Effective any `json:"effective"`
+
+	// StoredValue holds the shadowed project value (e.g. false when the project
+	// had telemetryEnabled=false stored before hub enforcement was enabled), or
+	// null when unlocked or no shadowed project value exists.
+	StoredValue any `json:"storedValue"`
 }
 
 // ResolvedProjectSettings is the GET .../settings/resolved response body.
@@ -145,6 +170,11 @@ type ResolvedProjectSettings struct {
 	// Settings is keyed by annotation key. Its key set is exactly
 	// projectSettingKeys — enforced by TestResolvedSettings_RegistryNoDrift.
 	Settings map[string]ResolvedProjectSetting `json:"settings"`
+
+	// Revision is the project's optimistic concurrency settings revision,
+	// matching GET /settings so callers can send expected_revision on PUT
+	// without a second round trip.
+	Revision int64 `json:"revision"`
 }
 
 // hubDefaultSource identifies which hub-side configuration source is consulted
@@ -257,6 +287,9 @@ var resolvedSettingDescriptors = map[string]resolvedSettingDescriptor{
 	projectSettingTelemetryEnabled: {
 		source: hubSourceTelemetryDefault,
 	},
+	projectSettingTrajectoryCapture: {
+		source: hubSourceNone,
+	},
 	projectSettingAutoExposePortsEnabled: {
 		source: hubSourceAutoExposePortsDefault,
 	},
@@ -342,6 +375,27 @@ var resolvedSettingDescriptors = map[string]resolvedSettingDescriptor{
 		path:              []string{"default_agent_role"},
 		absentWhenMissing: false,
 	},
+	projectSettingDefaultInstallationAgentRole: {
+		source:            hubSourceAgentDefaults,
+		path:              []string{"default_installation_agent_role"},
+		absentWhenMissing: false,
+	},
+
+	// Usage / token budget policy
+	projectSettingUsageUnmeasuredPolicy: {
+		source: hubSourceNone,
+	},
+
+	// Standalone System One evaluation opt-in (project-only, no hub default)
+	projectSettingSystemOneEvaluation: {
+		source: hubSourceNone,
+	},
+	projectSettingSystemOneEvaluationInstances: {
+		source: hubSourceNone,
+	},
+	projectSettingSystemOneEvaluationDefaultInstance: {
+		source: hubSourceNone,
+	},
 }
 
 // handleProjectSettingsResolved serves GET
@@ -408,14 +462,19 @@ func (s *Server) handleProjectSettingsResolved(w http.ResponseWriter, r *http.Re
 // prevent.
 func (s *Server) resolvedProjectSettings(project *store.Project) *ResolvedProjectSettings {
 	agentDefaults, agentDefaultsReadable := s.hubAgentDefaultsDoc()
+	ceilings := s.agentLimitCeilings()
 
+	trajCaptureOn := s.experimentEnabled(experiments.TokenomicsTrajectoryCapture)
 	settings := make(map[string]ResolvedProjectSetting, len(projectSettingKeys))
 	for _, key := range projectSettingKeys {
+		if key == projectSettingUsageUnmeasuredPolicy && !s.tokenBudgetsEnabled() {
+			continue
+		}
 		entry := ResolvedProjectSetting{
 			HubDefault: ResolvedHubDefaultUnknown,
 		}
 
-		if project.Annotations != nil {
+		if project.Annotations != nil && (key != projectSettingTrajectoryCapture || trajCaptureOn) {
 			if val, ok := project.Annotations[key]; ok && projectAnnotationInEffect(key, val) {
 				v := val
 				entry.ProjectSet = true
@@ -432,13 +491,54 @@ func (s *Server) resolvedProjectSettings(project *store.Project) *ResolvedProjec
 		}
 
 		entry.HubDefault, entry.HubValue = s.hubDefaultFor(desc, agentDefaults, agentDefaultsReadable)
+		entry.Ceiling = limitCeilingForSetting(key, ceilings)
+		if key == projectSettingTelemetryEnabled && s.telemetryEnforced() {
+			lockedBy := "hub"
+			entry.LockedBy = &lockedBy
+			entry.Effective = true
+			if pol := projectTelemetryPolicy(project); pol != nil && !*pol {
+				entry.StoredValue = false
+			}
+		}
+		if key == projectSettingTrajectoryCapture && trajCaptureOn {
+			status := s.resolveTrajectoryCapturePolicy(context.Background(), project)
+			if status.EnforcedByHub {
+				lockedBy := "hub"
+				entry.LockedBy = &lockedBy
+				entry.Effective = status.Policy
+				if project.Annotations != nil {
+					if raw := strings.TrimSpace(project.Annotations[projectSettingTrajectoryCapture]); raw == telemetrycontract.TrajectoryCapturePolicyMetadataOnly || raw == telemetrycontract.TrajectoryCapturePolicyOff {
+						entry.StoredValue = raw
+					}
+				}
+			}
+		}
 		settings[key] = entry
 	}
 
 	return &ResolvedProjectSettings{
-		Project:  projectSettingsFromAnnotations(project),
+		Project:  s.projectSettingsForResponse(project),
 		Settings: settings,
+		Revision: project.SettingsRevision,
 	}
+}
+
+func limitCeilingForSetting(key string, ceilings opsettings.AgentLimitsSettings) any {
+	switch key {
+	case projectSettingDefaultMaxTurns:
+		if ceilings.MaxTurns > 0 {
+			return ceilings.MaxTurns
+		}
+	case projectSettingDefaultMaxModelCalls:
+		if ceilings.MaxModelCalls > 0 {
+			return ceilings.MaxModelCalls
+		}
+	case projectSettingDefaultMaxDuration:
+		if ceilings.MaxDuration != "" {
+			return ceilings.MaxDuration
+		}
+	}
+	return nil
 }
 
 // projectAnnotationInEffect reports whether a stored project annotation is
@@ -452,6 +552,9 @@ func projectAnnotationInEffect(key, val string) bool {
 	if key == projectSettingDefaultThinkingLevel {
 		n, err := strconv.Atoi(val)
 		return err == nil && validDefaultThinkingLevel(n)
+	}
+	if key == projectSettingTrajectoryCapture {
+		return telemetrycontract.IsValidTrajectoryCapturePolicy(strings.TrimSpace(val))
 	}
 	return true
 }

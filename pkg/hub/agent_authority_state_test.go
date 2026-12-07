@@ -234,7 +234,7 @@ func TestAgentAuthorityState_SoftDeletedAgent(t *testing.T) {
 func TestAgentAuthorityState_LookupFault(t *testing.T) {
 	f := newProvenanceFixture(t, "auth-fault", false)
 	ag := f.userChild(t, "auth-fault", ceilPrincip)
-	a := f.authz(&faultStore{Store: f.store, edges: true}, false, false)
+	a := f.authz((&faultStore{edges: true}).wrap(f.store), false, false)
 	_, err := a.AgentAuthorityState(context.Background(), ag)
 	assert.ErrorIs(t, err, errProvenanceStoreFault)
 }
@@ -509,7 +509,7 @@ func TestAgentAuthority_ListQueryCount(t *testing.T) {
 		return &authorityCountingStore{Store: inner, fault: fs}
 	})
 	// The authority state reads through the authorization service's store.
-	srv.authzService.store = counting
+	srv.setTestAuthzStore(counting)
 	f := newAuthorityHTTPFixture(t, srv, s)
 
 	parent := f.agent(t, "qc-parent")

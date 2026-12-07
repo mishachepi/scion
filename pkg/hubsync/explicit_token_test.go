@@ -62,7 +62,7 @@ func TestCreateHubClient_ExplicitTokenOutranksAgentToken_Wire(t *testing.T) {
 	assert.Equal(t, "Bearer scion_pat_explicit", gotAuth)
 	assert.Empty(t, gotAgent)
 
-	_, otherKind := selectHubCredential("https://other.example.com")
-	assert.Equal(t, CredentialKindAgentToken, otherKind, "another endpoint keeps the usual order")
+	other := SelectHubCredential("https://other.example.com")
+	assert.Equal(t, CredentialKindAgentToken, other.Kind, "another endpoint keeps the usual order")
 	assert.Empty(t, ExplicitHubToken("https://other.example.com"))
 }

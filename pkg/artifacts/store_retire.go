@@ -24,6 +24,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/GoogleCloudPlatform/scion/pkg/observability/txdiag"
 )
 
 // Event actions recorded in artifact_event (design section 3.5, plus moved,
@@ -40,9 +42,17 @@ const (
 	// EventGrantCreated, EventGrantChanged and EventLinkCreated record who
 	// gave access, and by what authority (ptone/scion#4882). A link_created
 	// event carries the link id and expiry, never the token or its hash.
-	EventGrantCreated = "grant_created"
-	EventGrantChanged = "grant_changed"
-	EventLinkCreated  = "link_created"
+	EventGrantCreated     = "grant_created"
+	EventGrantChanged     = "grant_changed"
+	EventLinkCreated      = "link_created"
+	EventOwnerTransferred = "owner_transferred"
+	// Review request lifecycle events (ptone/scion#9296).
+	EventReviewRequestCreated   = "review_request.created"
+	EventReviewRequestReminded  = "review_request.reminded"
+	EventReviewRequestDismissed = "review_request.dismissed"
+	EventReviewRequestWithdrawn = "review_request.withdrawn"
+	EventReviewRequestFulfilled = "review_request.fulfilled"
+	EventReviewRequestExpired   = "review_request.expired"
 )
 
 // Event actor kinds: the principal kinds, and system for the hub's own
@@ -56,6 +66,10 @@ const (
 	AuthorityCustodianProjectAdmin = "custodian_project_admin"
 	AuthorityRetention             = "retention"
 	AuthorityReconciler            = "reconciler"
+	// AuthorityAncestorSuccession is the hub's automatic transfer of a deleted
+	// agent's artifacts to its nearest live eligible ancestor agent
+	// (ptone/scion#9846).
+	AuthorityAncestorSuccession = "ancestor_succession"
 	// AuthorityMigration is a store migration's own change, such as
 	// 0014_review_ladder's conversions (see applyReviewLadder).
 	AuthorityMigration = "migration"
@@ -71,6 +85,10 @@ const (
 	// creates (ptone/scion#7134; see sponsor_review.go). Only the creation
 	// path records it.
 	AuthoritySponsorReview = "sponsor_review"
+	// AuthorityPublisher and AuthorityReviewer are the authorities recorded
+	// for review request lifecycle events (ptone/scion#9296).
+	AuthorityPublisher = "publisher"
+	AuthorityReviewer  = "reviewer"
 )
 
 // isSteward reports whether authority is a steward clause. A steward may
@@ -211,9 +229,12 @@ type DeleteOptions struct {
 
 // DeleteResult reports what DeleteArtifact removed with the artifact.
 type DeleteResult struct {
-	Grants int
-	Links  int
-	Drafts int
+	Grants               int
+	Links                int
+	Drafts               int
+	ReviewRequests       int
+	OpenRequestReviewers []string
+	DraftHolders         []string
 }
 
 // insertEvent writes one artifact_event row inside tx.
@@ -246,7 +267,7 @@ func (s *sqlStore) DeleteArtifact(ctx context.Context, artifactID string, opts D
 	if now.IsZero() {
 		now = time.Now()
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := txdiag.BeginTx(ctx, s.db, nil)
 	if err != nil {
 		return DeleteResult{}, fmt.Errorf("artifacts: begin delete: %w", err)
 	}
@@ -323,6 +344,25 @@ func (s *sqlStore) deleteArtifactTx(ctx context.Context, tx *sql.Tx, artifactID 
 	if _, err := tx.ExecContext(ctx, s.rebind(`DELETE FROM artifact_review_session WHERE artifact_id = ?`), artifactID); err != nil {
 		return DeleteResult{}, fmt.Errorf("artifacts: drop review sessions: %w", err)
 	}
+	draftRows, err := tx.QueryContext(ctx, s.rebind(`SELECT DISTINCT principal_ref FROM artifact_review_draft
+		WHERE artifact_id = ? AND principal_kind = ? ORDER BY principal_ref`),
+		artifactID, PrincipalKindUser)
+	if err != nil {
+		return DeleteResult{}, fmt.Errorf("artifacts: list review draft holders: %w", err)
+	}
+	for draftRows.Next() {
+		var uid string
+		if err := draftRows.Scan(&uid); err != nil {
+			_ = draftRows.Close()
+			return DeleteResult{}, fmt.Errorf("artifacts: scan review draft holder: %w", err)
+		}
+		res.DraftHolders = append(res.DraftHolders, uid)
+	}
+	if err := draftRows.Err(); err != nil {
+		_ = draftRows.Close()
+		return DeleteResult{}, fmt.Errorf("artifacts: list review draft holders: %w", err)
+	}
+	_ = draftRows.Close()
 	dr, err := tx.ExecContext(ctx, s.rebind(`DELETE FROM artifact_review_draft WHERE artifact_id = ?`), artifactID)
 	if err != nil {
 		return DeleteResult{}, fmt.Errorf("artifacts: drop review drafts: %w", err)
@@ -332,8 +372,41 @@ func (s *sqlStore) deleteArtifactTx(ctx context.Context, tx *sql.Tx, artifactID 
 		return DeleteResult{}, fmt.Errorf("artifacts: drop review drafts: %w", err)
 	}
 	res.Drafts = int(draftsRemoved)
+	openRows, err := tx.QueryContext(ctx, s.rebind(`SELECT DISTINCT reviewer_ref FROM artifact_review_request
+		WHERE artifact_id = ? AND state = ? AND reviewer_kind = ? ORDER BY reviewer_ref`),
+		artifactID, ReviewRequestStateOpen, PrincipalKindUser)
+	if err != nil {
+		return DeleteResult{}, fmt.Errorf("artifacts: list open review request reviewers: %w", err)
+	}
+	for openRows.Next() {
+		var uid string
+		if err := openRows.Scan(&uid); err != nil {
+			_ = openRows.Close()
+			return DeleteResult{}, fmt.Errorf("artifacts: scan open review request reviewer: %w", err)
+		}
+		res.OpenRequestReviewers = append(res.OpenRequestReviewers, uid)
+	}
+	if err := openRows.Err(); err != nil {
+		_ = openRows.Close()
+		return DeleteResult{}, fmt.Errorf("artifacts: list open review request reviewers: %w", err)
+	}
+	_ = openRows.Close()
+	rr, err := tx.ExecContext(ctx, s.rebind(`DELETE FROM artifact_review_request WHERE artifact_id = ?`), artifactID)
+	if err != nil {
+		return DeleteResult{}, fmt.Errorf("artifacts: drop review requests: %w", err)
+	}
+	requestsRemoved, err := rr.RowsAffected()
+	if err != nil {
+		return DeleteResult{}, fmt.Errorf("artifacts: drop review requests: %w", err)
+	}
+	res.ReviewRequests = int(requestsRemoved)
 	if err := s.insertEvent(ctx, tx, artifactID, EventDeleted, opts.Actor, now,
-		map[string]any{"grantsRemoved": res.Grants, "linksRevoked": res.Links, "draftsRemoved": res.Drafts}); err != nil {
+		map[string]any{
+			"grantsRemoved":         res.Grants,
+			"linksRevoked":          res.Links,
+			"draftsRemoved":         res.Drafts,
+			"reviewRequestsRemoved": res.ReviewRequests,
+		}); err != nil {
 		return DeleteResult{}, err
 	}
 	return res, nil
@@ -364,6 +437,34 @@ func (s *sqlStore) ListLiveOwners(ctx context.Context, after *Owner, limit int) 
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("artifacts: list owners: %w", err)
+	}
+	return out, nil
+}
+
+// ListLiveOwnedArtifacts implements Store.
+func (s *sqlStore) ListLiveOwnedArtifacts(ctx context.Context, owner Owner, scopeKind, scopeRef, afterID string, limit int) ([]ArtifactRef, error) {
+	if limit <= 0 {
+		return nil, errors.New("artifacts: ListLiveOwnedArtifacts needs a positive limit")
+	}
+	rows, err := s.db.QueryContext(ctx, s.rebind(`SELECT id, scope_ref FROM artifact
+		WHERE owner_kind = ? AND owner_ref = ? AND scope_kind = ? AND scope_ref = ?
+		AND deleted_at IS NULL AND `+notAttachmentScope("scope_kind")+` AND id > ?
+		ORDER BY id LIMIT `+strconv.Itoa(limit)),
+		owner.Kind, owner.Ref, scopeKind, scopeRef, afterID)
+	if err != nil {
+		return nil, fmt.Errorf("artifacts: list live owned artifacts: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []ArtifactRef
+	for rows.Next() {
+		var ref ArtifactRef
+		if err := rows.Scan(&ref.ID, &ref.ScopeRef); err != nil {
+			return nil, fmt.Errorf("artifacts: scan owned artifact: %w", err)
+		}
+		out = append(out, ref)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("artifacts: list live owned artifacts: %w", err)
 	}
 	return out, nil
 }
@@ -405,16 +506,15 @@ func (s *sqlStore) setOwnerOrphaned(ctx context.Context, owner Owner, orphaned b
 	if limit <= 0 {
 		return 0, errors.New("artifacts: SetOwnerOrphaned needs a positive limit")
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, fmt.Errorf("artifacts: begin orphan mark: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
 	cond, action := `orphaned_at IS NULL`, EventOrphaned
 	if !orphaned {
 		cond, action = `orphaned_at IS NOT NULL`, EventUnorphaned
 	}
-	rows, err := tx.QueryContext(ctx, s.rebind(`SELECT id, scope_ref FROM artifact
+	// Select candidate IDs outside the write transaction so SQLite does not
+	// acquire a SHARED lock inside a DEFERRED transaction and fail immediately
+	// with SQLITE_BUSY (bypassing busy_timeout) when upgrading to a write lock
+	// on the subsequent UPDATE.
+	rows, err := s.db.QueryContext(ctx, s.rebind(`SELECT id, scope_ref FROM artifact
 		WHERE owner_kind = ? AND owner_ref = ? AND deleted_at IS NULL AND `+notAttachmentScope("scope_kind")+` AND `+cond+`
 		ORDER BY id LIMIT `+strconv.Itoa(limit)), owner.Kind, owner.Ref)
 	if err != nil {
@@ -435,16 +535,31 @@ func (s *sqlStore) setOwnerOrphaned(ctx context.Context, owner Owner, orphaned b
 	if err := rows.Err(); err != nil {
 		return 0, fmt.Errorf("artifacts: find owner's artifacts: %w", err)
 	}
+	if len(ids) == 0 && s.beforeOrphanUpdate == nil {
+		return 0, nil
+	}
+	tx, err := txdiag.BeginTx(ctx, s.db, nil)
+	if err != nil {
+		return 0, fmt.Errorf("artifacts: begin orphan mark: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if s.beforeOrphanUpdate != nil {
+		if err := s.beforeOrphanUpdate(tx); err != nil {
+			return 0, err
+		}
+	}
 	var value any
 	if orphaned {
 		value = s.timeArg(now)
 	}
 	n := 0
 	for _, id := range ids {
-		// The condition is checked again so a concurrent pass cannot mark
-		// one artifact twice.
+		// The owner and condition are checked again so a concurrent pass cannot
+		// mark one artifact twice, and a concurrent ownership transfer cannot
+		// be re-marked orphaned under the old owner.
 		r, err := tx.ExecContext(ctx, s.rebind(`UPDATE artifact SET orphaned_at = ?
-			WHERE id = ? AND deleted_at IS NULL AND `+notAttachmentScope("scope_kind")+` AND `+cond), value, id)
+			WHERE id = ? AND owner_kind = ? AND owner_ref = ? AND deleted_at IS NULL AND `+notAttachmentScope("scope_kind")+` AND `+cond),
+			value, id, owner.Kind, owner.Ref)
 		if err != nil {
 			return 0, fmt.Errorf("artifacts: mark orphan: %w", err)
 		}

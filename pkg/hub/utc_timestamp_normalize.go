@@ -15,44 +15,23 @@
 package hub
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
+	"entgo.io/ent/dialect"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/store/entadapter"
 )
-
-// UTCTimestampNormalizeExecutor runs the utc-timestamp-normalize maintenance
-// migration: it rewrites stored timestamps to canonical UTC text so that
-// SQL ordering and comparison are exact and rows with four-digit numeric
-// zone abbreviations become readable. See entadapter.NormalizeUTCTimestamps.
-// It honours the dryRun parameter and is safe to run again after it has
-// completed: canonical values are skipped.
-type UTCTimestampNormalizeExecutor struct {
-	DB *sql.DB
-	// Dialect is the ent dialect of DB.
-	Dialect string
-}
-
-// Run implements MaintenanceExecutor.
-func (e *UTCTimestampNormalizeExecutor) Run(ctx context.Context, logger io.Writer, params map[string]string) error {
-	if e.DB == nil {
-		return errors.New("the store has no SQL database handle; cannot normalize timestamps")
-	}
-	_, err := entadapter.NormalizeUTCTimestamps(ctx, e.DB, e.Dialect, logger, entadapter.TimestampNormalizeOptions{
-		DryRun: params["dryRun"] == "true",
-	})
-	return err
-}
 
 // rerunnableMigrations lists migration-category operations that may run
 // again after completing. Each one is idempotent: a second run changes
@@ -63,30 +42,12 @@ func (e *UTCTimestampNormalizeExecutor) Run(ctx context.Context, logger io.Write
 //     completed run must not block the run that checks and repairs them. A
 //     second run verifies the secrets already moved and rewrites none of
 //     them.
-//   - utc-timestamp-normalize: the startup check keeps reporting rows it has
-//     not yet rewritten (rows written by an older binary, restored from a
-//     backup, or written by a later migration), so the remedy it names must
-//     stay available.
-//   - applied-config-tz-cleanup: its description promises a safe re-run that
-//     converts 0. A run strips TZ from both env copies, so a second run
-//     skips every agent it already handled and writes no agent row.
-//   - auto-expose-env-normalize: a run removes every stamp it re-derives, so
-//     a second run finds nothing to do; an agent skipped because a lookup
-//     failed is retried by the next run.
-//   - group-participant-mode-cleanup: a run without apply only reports but
-//     still completes the migration, so the applied run must be allowed
-//     afterwards; an applied run marks the rows it removes as left, so a
-//     second run removes 0.
 //   - project-storage-migrate: a run moves every legacy tree away (renamed
 //     or kept as <name>.migrated-<ts>), so a second run reports moves=0; a
 //     run that failed for one project is completed by the next.
 var rerunnableMigrations = map[string]bool{
-	entadapter.SecretHubIDMigrationKey:        true,
-	entadapter.UTCTimestampNormalizeKey:       true,
-	entadapter.AppliedConfigTZCleanupKey:      true,
-	entadapter.AutoExposeEnvNormalizeKey:      true,
-	entadapter.GroupParticipantModeCleanupKey: true,
-	entadapter.ProjectStorageMigrateKey:       true,
+	entadapter.SecretHubIDMigrationKey:  true,
+	entadapter.ProjectStorageMigrateKey: true,
 }
 
 // storeDB returns the store's *sql.DB and ent dialect, or nil and "" when
@@ -133,13 +94,13 @@ const timestampAutoRunStartedBy = "system:hub-start"
 // release note and docs use the same wording.
 const (
 	msgTimestampsNeedNormalize = "stored timestamps are not in canonical UTC form and the " +
-		entadapter.UTCTimestampNormalizeKey + " run at hub start did not complete; the hub retries it at the next start, " +
-		"or run the operation now (Admin -> Maintenance). Until it completes, ordering and paging over the listed tables can be wrong"
+		entadapter.UTCTimestampNormalizeKey + " run at hub start did not complete; the hub retries it at the next start. " +
+		"Until it completes, ordering and paging over the listed tables can be wrong"
 	msgTimestampsStillNonCanonical = "stored timestamps are still not in canonical UTC form after the " +
-		entadapter.UTCTimestampNormalizeKey + " run at hub start; its run log (Admin -> Maintenance) lists what it did. " +
+		entadapter.UTCTimestampNormalizeKey + " run at hub start; the hub startup run log lists what it did. " +
 		"Ordering and paging over the listed tables can be wrong"
 	msgTimestampsUnparseable = "stored timestamps that the " + entadapter.UTCTimestampNormalizeKey +
-		" operation cannot parse remain; its run log (Admin -> Maintenance) lists them by table, column and rowid; " +
+		" pass cannot parse remain; the hub startup run log lists them by table, column and row; " +
 		"correct or clear those values. Every read of a table listed in tables_unreadable fails until then"
 )
 
@@ -152,15 +113,16 @@ type timestampAutoRunner struct {
 	running sync.WaitGroup
 }
 
-// startStoredTimestampCheck runs the stored-timestamp check, and on a SQLite
-// store that needs it one run of utc-timestamp-normalize, in the background.
-// On a canonical store every ent time column is one full scan, so running it
-// inline would add a cost that grows with the database to every start, and
-// nothing at start depends on its result. Each column is its own query, and
-// the rewrite works in short batches, so on SQLite's single connection other
-// work waits at most for one query or batch (or, once, for the snapshot
-// copy). A panic is logged and does not take the hub down.
-// stopStoredTimestampCheck stops and joins it.
+// startStoredTimestampCheck runs the stored-timestamp check, and when the
+// store needs it one run of utc-timestamp-normalize, in the background. On
+// SQLite this covers scalar ent/webchat time columns and JSON-embedded times;
+// on Postgres it covers JSON-embedded times. On a canonical store each checked
+// column is one scan, so running it inline would add a cost that grows with
+// the database to every start, and nothing at start depends on its result.
+// Each column is its own query, and the rewrite works in short batches, so on
+// SQLite's single connection other work waits at most for one query or batch
+// (or, once, for the snapshot copy). A panic is logged and does not take the
+// hub down. stopStoredTimestampCheck stops and joins it.
 func (s *Server) startStoredTimestampCheck(ctx context.Context) {
 	rt := &s.timestampAutoRun
 	runCtx, cancel := context.WithCancel(ctx)
@@ -179,7 +141,7 @@ func (s *Server) startStoredTimestampCheck(ctx context.Context) {
 		defer cancel()
 		defer func() {
 			if r := recover(); r != nil {
-				slog.Error("timestamp check: recovered from panic", "panic", fmt.Sprint(r))
+				slog.Error("timestamp check: recovered from panic", "panic_type", fmt.Sprintf("%T", r))
 			}
 		}()
 		check(s, runCtx)
@@ -219,13 +181,12 @@ func (s *Server) stopStoredTimestampCheck() {
 // variable so tests can observe that it runs in the background.
 var storedTimestampCheck = (*Server).checkStoredTimestamps
 
-// checkStoredTimestamps checks whether a SQLite store holds ent time values
-// that are not canonical UTC text. Such rows misorder in SQL comparisons, and
-// those with a four-digit numeric zone abbreviation (e.g. "+0545 +0545") make
-// every ent read of their table fail. When some can be rewritten it runs
-// utc-timestamp-normalize once (see autoNormalizeTimestamps); a young
-// snapshot temporary file defers that run once, until the file is stale. It
-// logs table names only, never values.
+// checkStoredTimestamps checks whether the store holds timestamp values that
+// are not canonical UTC text (scalar ent columns and JSON-embedded times on
+// SQLite; JSON-embedded times on Postgres). When some can be rewritten it runs
+// utc-timestamp-normalize once (see autoNormalizeTimestamps); on SQLite a
+// young snapshot temporary file defers that run once, until the file is stale.
+// It logs table names only, never values.
 func (s *Server) checkStoredTimestamps(ctx context.Context) {
 	if out, youngTmp := s.checkAndNormalizeTimestamps(ctx); out == autoRunYoungTmp {
 		delay := rearmDelay(youngTmp, timestampNow(), timestampStaleTmpAge)
@@ -319,17 +280,19 @@ func logUnparseableTimestamps(ctx context.Context, chk entadapter.TimestampCheck
 	slog.Log(ctx, level, msgTimestampsUnparseable, "tables", chk.UnparseableOnly, "tables_unreadable", unreadable)
 }
 
-// autoNormalizeTimestamps runs utc-timestamp-normalize once at hub start, on
-// a SQLite store whose check found values it rewrites, so that an upgraded
-// hub needs no manual step. The run is recorded on the operation's row, as a
-// manual run is, so Admin -> Maintenance shows it: running with StartedBy
-// system:hub-start and UTCTimestampAutoRunIncompleteKey set before anything
-// is written, then completed (key removed) or failed (key kept). If that
-// first write fails, or a run is already in flight, nothing runs. Before the
-// first rewrite it takes, or reuses, the database snapshot (the boot repair's
-// label) and refuses to write without one. The rewrite is idempotent and
-// compare-and-set per value, so a failed or stopped run resumes at the next
-// start. A stop by shutdown or by the budget is a warning, not an error.
+// autoNormalizeTimestamps runs utc-timestamp-normalize once at hub start when
+// the check found values it rewrites, so that an upgraded hub (SQLite or
+// Postgres) needs no manual step. The run is tracked on the internal
+// maintenance operation row (not exposed in the manual Admin -> Maintenance
+// UI) for cross-instance claim fencing and snapshot retention: running with
+// StartedBy system:hub-start and UTCTimestampAutoRunIncompleteKey set before
+// anything is written, then completed (key removed) or failed (key kept). If
+// that first write fails, or a run is already in flight, nothing runs. On
+// SQLite, before the first rewrite it takes, or reuses, the database snapshot
+// (the boot repair's label) and refuses to write without one. The rewrite is
+// idempotent and compare-and-set per value, so a failed or stopped run resumes
+// at the next start. A stop by shutdown or by the budget is a warning, not an
+// error.
 func (s *Server) autoNormalizeTimestamps(ctx context.Context, db *sql.DB, dbDialect string, chk entadapter.TimestampCheck) (out autoRunOutcome, youngTmp time.Time) {
 	key := entadapter.UTCTimestampNormalizeKey
 	tables := chk.NeedsRun
@@ -344,14 +307,35 @@ func (s *Server) autoNormalizeTimestamps(ctx context.Context, db *sql.DB, dbDial
 		return autoRunSkipped, time.Time{}
 	}
 	started := timestampNow()
+	ownerID := s.InstanceID()
+	if err := s.store.ClaimMaintenanceOperationRunning(ctx, key, timestampAutoRunStartedBy, ownerID, started, true); err != nil {
+		if errors.Is(err, store.ErrVersionConflict) {
+			slog.Info("timestamp normalize: a run of the operation is in progress; not started at hub start", "tables", tables)
+			return autoRunSkipped, time.Time{}
+		}
+		slog.Warn("timestamp normalize: could not record the run; not started, the hub retries at the next start",
+			"tables", tables, "error", err)
+		return autoRunSkipped, time.Time{}
+	}
 	op.Status = store.MaintenanceStatusRunning
 	op.StartedAt = &started
 	op.CompletedAt = nil
 	op.StartedBy = timestampAutoRunStartedBy
+	op.ClaimedByInstance = ownerID
 	op.Metadata = entadapter.WithAutoRunIncomplete(op.Metadata, true)
 	if err := s.store.UpdateMaintenanceOperation(ctx, op); err != nil {
 		slog.Warn("timestamp normalize: could not record the run; not started, the hub retries at the next start",
 			"tables", tables, "error", err)
+		finished := timestampNow()
+		op.Status = store.MaintenanceStatusFailed
+		op.CompletedAt = &finished
+		if ferr := s.store.FinishMaintenanceOperation(context.WithoutCancel(ctx), op, ownerID); ferr != nil {
+			if errors.Is(ferr, store.ErrVersionConflict) {
+				slog.Warn("timestamp normalize: claim was reclaimed; outcome not recorded", "status", op.Status)
+			} else {
+				slog.Warn("timestamp normalize: could not record failed startup claim", "status", op.Status, "error", ferr)
+			}
+		}
 		return autoRunSkipped, time.Time{}
 	}
 
@@ -369,14 +353,19 @@ func (s *Server) autoNormalizeTimestamps(ctx context.Context, db *sql.DB, dbDial
 		if status == store.MaintenanceStatusCompleted {
 			op.Metadata = entadapter.WithAutoRunIncomplete(op.Metadata, false)
 		}
-		if err := s.store.UpdateMaintenanceOperation(context.WithoutCancel(ctx), op); err != nil {
-			slog.Warn("timestamp normalize: could not record the outcome of the run", "status", status, "error", err)
+		if err := s.store.FinishMaintenanceOperation(context.WithoutCancel(ctx), op, ownerID); err != nil {
+			if errors.Is(err, store.ErrVersionConflict) {
+				slog.Warn("timestamp normalize: claim was reclaimed; outcome not recorded", "status", status)
+			} else {
+				slog.Warn("timestamp normalize: could not record the outcome of the run", "status", status, "error", err)
+			}
 		}
 	}
 	defer func() {
 		if r := recover(); r != nil {
-			finalize(store.MaintenanceStatusFailed, fmt.Sprintf("panic: %v", r))
-			slog.Error("timestamp normalize: recovered from panic; the hub retries at the next start", "panic", fmt.Sprint(r))
+			finalize(store.MaintenanceStatusFailed, "panic")
+			slog.Error("timestamp normalize: recovered from panic; the hub retries at the next start",
+				"tables", tables, "panic_type", fmt.Sprintf("%T", r))
 			out, youngTmp = autoRunFailed, time.Time{}
 		}
 	}()
@@ -396,50 +385,64 @@ func (s *Server) autoNormalizeTimestamps(ctx context.Context, db *sql.DB, dbDial
 		return autoRunFailed, time.Time{}
 	}
 
-	label := entadapter.UTCTimestampSnapshotLabel
-	slog.Info("timestamp normalize: rewriting non-canonical stored timestamps at hub start; taking (or reusing) a database snapshot first",
-		"tables", tables)
-	removed, tmpMod, err := entadapter.RemoveStaleSnapshotTemp(runCtx, db, label, timestampStaleTmpAge, timestampNow())
-	switch {
-	case err != nil && runCtx.Err() != nil:
-		return stopped("snapshot", err)
-	case err != nil:
-		return failed("snapshot", err)
-	case removed:
-		slog.Warn("timestamp normalize: removed the temporary file of an interrupted snapshot", "older_than", timestampStaleTmpAge)
+	isSQLite := dbDialect == dialect.SQLite || dbDialect == "sqlite"
+	var snap entadapter.SQLiteSnapshot
+	if isSQLite {
+		label := entadapter.UTCTimestampSnapshotLabel
+		slog.Info("timestamp normalize: rewriting non-canonical stored timestamps at hub start; taking (or reusing) a database snapshot first",
+			"tables", tables)
+		removed, tmpMod, err := entadapter.RemoveStaleSnapshotTemp(runCtx, db, label, timestampStaleTmpAge, timestampNow())
+		switch {
+		case err != nil && runCtx.Err() != nil:
+			return stopped("snapshot", err)
+		case err != nil:
+			return failed("snapshot", err)
+		case removed:
+			slog.Warn("timestamp normalize: removed the temporary file of an interrupted snapshot", "older_than", timestampStaleTmpAge)
+		}
+		snap, err = timestampSnapshot(runCtx, db, label, timestampNow())
+		switch {
+		case errors.Is(err, entadapter.ErrSnapshotInProgress):
+			finalize(store.MaintenanceStatusFailed, "snapshot: "+err.Error())
+			slog.Warn("timestamp normalize: a snapshot is in progress or was recently interrupted; nothing was written, "+
+				"the hub retries later", "tables", tables)
+			if tmpMod.IsZero() {
+				tmpMod = timestampNow()
+			}
+			return autoRunYoungTmp, tmpMod
+		case err != nil && runCtx.Err() != nil:
+			return stopped("snapshot", err)
+		case err != nil:
+			return failed("snapshot", err)
+		case snap.Reused:
+			age := "unknown"
+			if t, ok := entadapter.SnapshotTimeFromName(snap.Path, label); ok {
+				age = timestampNow().Sub(t).Round(time.Second).String()
+			}
+			slog.Info("timestamp normalize: reusing the database snapshot from an earlier run; no new snapshot written",
+				"path", snap.Path, "age", age)
+		default:
+			slog.Info("timestamp normalize: database snapshot written; it is a full copy of the database, "+
+				"store it like the database. Start-up removes it automatically no earlier than 7 days after its last use", "path", snap.Path)
+		}
+	} else {
+		slog.Info("timestamp normalize: rewriting non-canonical stored timestamps at hub start", "tables", tables)
 	}
-	snap, err := timestampSnapshot(runCtx, db, label, timestampNow())
-	switch {
-	case errors.Is(err, entadapter.ErrSnapshotInProgress):
-		finalize(store.MaintenanceStatusFailed, "snapshot: "+err.Error())
-		slog.Warn("timestamp normalize: a snapshot is in progress or was recently interrupted; nothing was written, "+
-			"the hub retries later", "tables", tables)
-		if tmpMod.IsZero() {
-			tmpMod = timestampNow()
-		}
-		return autoRunYoungTmp, tmpMod
-	case err != nil && runCtx.Err() != nil:
-		return stopped("snapshot", err)
-	case err != nil:
-		return failed("snapshot", err)
-	case snap.Reused:
-		age := "unknown"
-		if t, ok := entadapter.SnapshotTimeFromName(snap.Path, label); ok {
-			age = timestampNow().Sub(t).Round(time.Second).String()
-		}
-		slog.Info("timestamp normalize: reusing the database snapshot from an earlier run; no new snapshot written",
-			"path", snap.Path, "age", age)
-	default:
-		slog.Info("timestamp normalize: database snapshot written; it is a full copy of the database, "+
-			"store it like the database. Start-up removes it automatically no earlier than 7 days after its last use", "path", snap.Path)
+
+	var snapAttrs []any
+	if snap.Path != "" {
+		snapAttrs = []any{"snapshot", snap.Path}
 	}
 
 	rep, err := entadapter.NormalizeUTCTimestamps(runCtx, db, dbDialect, &logs, entadapter.TimestampNormalizeOptions{})
+	if rep.Unparseable > 0 {
+		logUnparseableAutoRunLines(&logs)
+	}
 	switch {
 	case err != nil && runCtx.Err() != nil:
 		return stopped("rewrite", err)
 	case err != nil:
-		return failed("rewrite", err, "snapshot", snap.Path)
+		return failed("rewrite", err, snapAttrs...)
 	}
 
 	after, err := s.timestampCheck(ctx, db, dbDialect)
@@ -447,18 +450,46 @@ func (s *Server) autoNormalizeTimestamps(ctx context.Context, db *sql.DB, dbDial
 	case err != nil && ctx.Err() != nil:
 		return stopped("re-check", err)
 	case err != nil:
-		return failed("re-check", err, "snapshot", snap.Path)
+		return failed("re-check", err, snapAttrs...)
 	}
 	finalize(store.MaintenanceStatusCompleted, "")
 	if len(after.NeedsRun) > 0 {
 		slog.Error(msgTimestampsStillNonCanonical, "tables", after.NeedsRun,
 			"tables_unreadable", intersectTables(after.Unreadable, after.NeedsRun))
 	} else {
-		slog.Info("timestamp normalize: stored timestamps normalized at hub start", "tables", tables,
-			"rewritten", rep.Rewritten, "unparseable", rep.Unparseable, "snapshot", snap.Path)
+		attrs := append([]any{"tables", tables, "rewritten", rep.Rewritten, "unparseable", rep.Unparseable}, snapAttrs...)
+		slog.Info("timestamp normalize: stored timestamps normalized at hub start", attrs...)
 	}
 	logUnparseableTimestamps(ctx, after)
 	return autoRunDone, time.Time{}
+}
+
+// maxAutoRunUnparseableLogLines caps the per-row unparseable warnings emitted
+// by autoNormalizeTimestamps to the hub log so a store with many bad rows
+// cannot flood startup logs.
+const maxAutoRunUnparseableLogLines = 20
+
+// logUnparseableAutoRunLines emits bounded slog.Warn lines for unparseable
+// timestamp entries recorded by NormalizeUTCTimestamps (which only logs table,
+// column, and rowid/id, never values).
+func logUnparseableAutoRunLines(buf *bytes.Buffer) {
+	sc := bufio.NewScanner(bytes.NewReader(buf.Bytes()))
+	emitted, suppressed := 0, 0
+	for sc.Scan() {
+		line := sc.Text()
+		if !strings.HasPrefix(line, "unparseable value") {
+			continue
+		}
+		emitted++
+		if emitted > maxAutoRunUnparseableLogLines {
+			suppressed++
+			continue
+		}
+		slog.Warn("timestamp normalize: " + line)
+	}
+	if suppressed > 0 {
+		slog.Warn("timestamp normalize: further unparseable values not logged", "count", suppressed)
+	}
 }
 
 // intersectTables returns the names in a that are also in b, in a's order.

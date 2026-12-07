@@ -71,9 +71,6 @@ func newPerfPairWith(t *testing.T, agentCount int, independent bool) *perfPair {
 	t.Helper()
 	s, err := newTestStore(t, ":memory:") // closes the store at test end
 	if err != nil {
-		if strings.Contains(err.Error(), "sqlite driver not registered") {
-			t.Skip("sqlite driver not registered")
-		}
 		t.Fatalf("test store: %v", err)
 	}
 	ctx := context.Background()
@@ -230,16 +227,16 @@ func TestPerfTrace_OffInstallsNothing(t *testing.T) {
 	p := newPerfPair(t, 3)
 
 	srv := newPerfServer(t, p.store, false)
-	assert.Same(t, p.store, unwrapTestFixtureClamp(srv.authzService.store), "off: authorization store must be the original (under the test-identity grant clamp)")
+	assert.Same(t, p.store, unwrapTestFixtureClamp(srv.authzService.Store()), "off: authorization store must be the original (under the test-identity grant clamp)")
 	require.NotNil(t, srv.decisionAuditLogger)
-	assert.Same(t, srv.decisionAuditLogger, srv.authzService.decisionAuditEmitter, "off: decorator must return the exact decision logger")
+	assert.Same(t, srv.decisionAuditLogger, srv.authzService.DecisionAuditEmitter(), "off: decorator must return the exact decision logger")
 	assert.Nil(t, srv.perfTraceLog)
 	assert.False(t, DefaultServerConfig().PerfTrace, "default must be off")
 
 	srvOn := newPerfServer(t, p.store, true)
-	assert.IsType(t, perfAuthzStore{}, unwrapTestFixtureClamp(srvOn.authzService.store))
-	require.IsType(t, perfAuditEmitter{}, srvOn.authzService.decisionAuditEmitter)
-	decorator := srvOn.authzService.decisionAuditEmitter.(perfAuditEmitter)
+	assert.IsType(t, perfAuthzStore{}, unwrapTestFixtureClamp(srvOn.authzService.Store()))
+	require.IsType(t, perfAuditEmitter{}, srvOn.authzService.DecisionAuditEmitter())
+	decorator := srvOn.authzService.DecisionAuditEmitter().(perfAuditEmitter)
 	require.NotNil(t, srvOn.decisionAuditLogger)
 	assert.Same(t, srvOn.decisionAuditLogger, decorator.next, "on: decorator must retain the exact decision logger")
 	assert.NotNil(t, srvOn.perfTraceLog)

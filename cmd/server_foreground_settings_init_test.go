@@ -17,6 +17,7 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -24,6 +25,7 @@ import (
 	"go/parser"
 	"go/printer"
 	"go/token"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -32,7 +34,9 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub"
+	scionplugin "github.com/GoogleCloudPlatform/scion/pkg/plugin"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/google/uuid"
 )
 
 // --- test doubles ---
@@ -270,17 +274,16 @@ func TestInitOperationalSettings_SeedEnvReachesHubOnSQLite(t *testing.T) {
 	}
 }
 
-// TestInitOperationalSettings_MaintenanceBreakGlassByMode: a workstation hub
-// started in admin mode (SCION_SERVER_ADMIN_MODE=true / settings.yaml
-// admin_mode) stays in maintenance over a DB maintenance row that says
-// otherwise; a hosted hub follows the row (ptone/scion#1091 option C).
+// TestInitOperationalSettings_MaintenanceBreakGlassByMode: on DB tier (both
+// workstation and hosted hubs), the stored DB maintenance row wins over
+// startup config (no workstation maintenance break-glass override).
 func TestInitOperationalSettings_MaintenanceBreakGlassByMode(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		workstation bool
 		want        bool
 	}{
-		{"workstation", true, true},
+		{"workstation", true, false},
 		{"hosted", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -410,6 +413,71 @@ func TestInitHubServer_CallsInitOperationalSettingsUnconditionally(t *testing.T)
 	}
 }
 
+// TestInitHubServer_InitsOperationalSettingsBeforeResourceBootstrap guards the
+// startup ordering in initHubServer: operational settings (including stored
+// experiment overrides such as hub.content_hash_v2) must be loaded before
+// bundled/workstation resource bootstrap or storage sync runs, so disabling
+// hub.content_hash_v2 and restarting converges built-ins back to v1.
+func TestInitHubServer_InitsOperationalSettingsBeforeResourceBootstrap(t *testing.T) {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "server_foreground.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fn *ast.FuncDecl
+	for _, d := range f.Decls {
+		if fd, ok := d.(*ast.FuncDecl); ok && fd.Name.Name == "initHubServer" {
+			fn = fd
+		}
+	}
+	if fn == nil {
+		t.Fatal("initHubServer not found in server_foreground.go")
+	}
+
+	var opsPos token.Pos
+	afterTargets := map[string]token.Pos{
+		"BootstrapBundledResources":        token.NoPos,
+		"bootstrapWorkstationResources":    token.NoPos,
+		"SyncAllHarnessConfigsFromStorage": token.NoPos,
+		"SyncAllTemplatesFromStorage":      token.NoPos,
+	}
+
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		var name string
+		switch fun := call.Fun.(type) {
+		case *ast.Ident:
+			name = fun.Name
+		case *ast.SelectorExpr:
+			name = fun.Sel.Name
+		}
+		if name == "initOperationalSettingsWithRetry" && !opsPos.IsValid() {
+			opsPos = call.Pos()
+		}
+		if pos, want := afterTargets[name]; want && !pos.IsValid() {
+			afterTargets[name] = call.Pos()
+		}
+		return true
+	})
+
+	if !opsPos.IsValid() {
+		t.Fatal("initHubServer does not call initOperationalSettingsWithRetry")
+	}
+	for name, pos := range afterTargets {
+		if !pos.IsValid() {
+			t.Errorf("initHubServer does not call %s", name)
+			continue
+		}
+		if opsPos >= pos {
+			t.Errorf("initOperationalSettingsWithRetry (%s) must run before %s (%s)",
+				fset.Position(opsPos), name, fset.Position(pos))
+		}
+	}
+}
+
 // TestInitOperationalSettings_TelemetryGCPProjectIDFromDB verifies that a
 // DB-saved telemetry.cloud.gcp_project_id is loaded at startup by
 // initOperationalSettings (which runs after hub.New and applies the snapshot
@@ -459,4 +527,541 @@ func TestInitOperationalSettings_TelemetryGCPProjectIDFromDB(t *testing.T) {
 	if got := *snap.TelemetryConfig.Cloud.GCPProjectID; got != "proj-db-startup" {
 		t.Fatalf("snapshot telemetry.cloud.gcp_project_id = %q, want %q", got, "proj-db-startup")
 	}
+}
+
+// TestInitOperationalSettings_AdminEmailsResolutionAndReconciliation verifies
+// all three admin_emails resolution paths (SCION_SERVER_HUB_ADMINEMAILS env,
+// settings.yaml server.hub.admin_emails, and SCION_SEED_SERVER_HUB_ADMINEMAILS)
+// through the deferred-reconciliation hub.New -> initOperationalSettings flow
+// (ptone/scion#9143).
+func TestInitOperationalSettings_AdminEmailsResolutionAndReconciliation(t *testing.T) {
+	tests := []struct {
+		name              string
+		serverEnv         string
+		seedEnv           string
+		seedDefaultRole   string
+		settingsYAML      string
+		promoteEmail      string
+		wantDemotedRole   string
+		wantDeprecationLn bool
+	}{
+		{
+			name:            "settings.yaml server.hub.admin_emails",
+			settingsYAML:    "schema_version: \"1\"\nserver:\n  hub:\n    admin_emails:\n      - yaml-admin@example.com\n",
+			promoteEmail:    "yaml-admin@example.com",
+			wantDemotedRole: store.UserRoleMember,
+		},
+		{
+			name:            "SCION_SEED_SERVER_HUB_ADMINEMAILS seed env",
+			seedEnv:         "seed-admin@example.com",
+			seedDefaultRole: store.UserRoleViewer,
+			settingsYAML:    "schema_version: \"1\"\n",
+			promoteEmail:    "seed-admin@example.com",
+			wantDemotedRole: store.UserRoleViewer,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("SCION_SERVER_HUB_ADMINEMAILS", tc.serverEnv)
+			t.Setenv("SCION_SEED_SERVER_HUB_ADMINEMAILS", tc.seedEnv)
+			t.Setenv("SCION_SEED_SERVER_AUTH_DEFAULTUSERROLE", tc.seedDefaultRole)
+
+			globalDir := filepath.Join(home, ".scion")
+			if err := os.MkdirAll(globalDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			settingsPath := filepath.Join(globalDir, "settings.yaml")
+			if err := os.WriteFile(settingsPath, []byte(tc.settingsYAML), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			st := newTestStore(t)
+			if err := st.CreateUser(ctx, &store.User{
+				ID:          uuid.NewString(),
+				Email:       tc.promoteEmail,
+				DisplayName: "To Promote",
+				Role:        store.UserRoleMember,
+				Status:      "active",
+			}); err != nil {
+				t.Fatalf("CreateUser(promote): %v", err)
+			}
+			if err := st.CreateUser(ctx, &store.User{
+				ID:          uuid.NewString(),
+				Email:       "former-admin@example.com",
+				DisplayName: "Former Admin",
+				Role:        store.UserRoleAdmin,
+				Status:      "active",
+			}); err != nil {
+				t.Fatalf("CreateUser(demote): %v", err)
+			}
+
+			var logBuf bytes.Buffer
+			origLogger := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+			t.Cleanup(func() { slog.SetDefault(origLogger) })
+
+			srv, err := hub.New(hub.ServerConfig{DeferAdminReconciliation: true}, st)
+			if err != nil {
+				t.Fatalf("hub.New: %v", err)
+			}
+			defer func() { _ = srv.Shutdown(ctx) }()
+
+			if srv.GetDemotionSafe().Load() {
+				t.Fatal("expected demotionSafe to remain false before initOperationalSettings")
+			}
+
+			cfg := &config.GlobalConfig{}
+			cfg.Database.Driver = "sqlite3"
+			if err := initOperationalSettings(ctx, cfg, srv, st, globalDir); err != nil {
+				t.Fatalf("initOperationalSettings: %v", err)
+			}
+
+			gotEmails := srv.AdminEmails()
+			if len(gotEmails) != 1 || gotEmails[0] != tc.promoteEmail {
+				t.Fatalf("AdminEmails() = %v, want [%s]", gotEmails, tc.promoteEmail)
+			}
+			if !srv.GetDemotionSafe().Load() {
+				t.Fatal("expected demotionSafe == true after initOperationalSettings")
+			}
+
+			promoted, err := st.GetUserByEmail(ctx, tc.promoteEmail)
+			if err != nil {
+				t.Fatalf("GetUserByEmail(promoted): %v", err)
+			}
+			if promoted.Role != store.UserRoleAdmin {
+				t.Errorf("promoted user role = %q, want %q", promoted.Role, store.UserRoleAdmin)
+			}
+
+			demoted, err := st.GetUserByEmail(ctx, "former-admin@example.com")
+			if err != nil {
+				t.Fatalf("GetUserByEmail(demoted): %v", err)
+			}
+			if demoted.Role != tc.wantDemotedRole {
+				t.Errorf("demoted user role = %q, want %q", demoted.Role, tc.wantDemotedRole)
+			}
+
+			if tc.wantDeprecationLn && !strings.Contains(logBuf.String(), "SCION_SERVER_* is deprecated") {
+				t.Errorf("expected deprecation warning in logs, got:\n%s", logBuf.String())
+			}
+		})
+	}
+}
+
+// TestInitOperationalSettings_EmptyAdminEmailsWarningWhenManagedSupersedesSeed
+// verifies that when hub_settings["access"] is managed with empty admin_emails
+// and SCION_SEED_SERVER_HUB_ADMINEMAILS is set while SCION_SERVER_HUB_ADMINEMAILS
+// is unset, the effective runtime list stays empty, demotionSafe stays false
+// (lockout guard), and a clear warning is logged without leaking the email value.
+func TestInitOperationalSettings_EmptyAdminEmailsWarningWhenManagedSupersedesSeed(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("SCION_SERVER_HUB_ADMINEMAILS", "")
+	t.Setenv("SCION_SEED_SERVER_HUB_ADMINEMAILS", "seed-admin@example.com")
+
+	globalDir := filepath.Join(home, ".scion")
+	if err := os.MkdirAll(globalDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(globalDir, "settings.yaml"), []byte("schema_version: \"1\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st := newTestStore(t)
+	hss, ok := st.(store.HubSettingStore)
+	if !ok {
+		t.Fatal("test store does not implement HubSettingStore")
+	}
+	if _, err := hss.UpsertHubSetting(ctx, "access", json.RawMessage(`{"admin_emails":[]}`), "admin@example.com", -1, "managed"); err != nil {
+		t.Fatalf("UpsertHubSetting(access): %v", err)
+	}
+	if err := st.CreateUser(ctx, &store.User{
+		ID:          uuid.NewString(),
+		Email:       "existing-admin@example.com",
+		DisplayName: "Existing Admin",
+		Role:        store.UserRoleAdmin,
+		Status:      "active",
+	}); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	var logBuf bytes.Buffer
+	origLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(origLogger) })
+
+	srv, err := hub.New(hub.ServerConfig{DeferAdminReconciliation: true}, st)
+	if err != nil {
+		t.Fatalf("hub.New: %v", err)
+	}
+	defer func() { _ = srv.Shutdown(ctx) }()
+
+	cfg := &config.GlobalConfig{}
+	cfg.Database.Driver = "sqlite3"
+	if err := initOperationalSettings(ctx, cfg, srv, st, globalDir); err != nil {
+		t.Fatalf("initOperationalSettings: %v", err)
+	}
+
+	if got := srv.AdminEmails(); len(got) != 0 {
+		t.Fatalf("AdminEmails() = %v, want empty", got)
+	}
+	if srv.GetDemotionSafe().Load() {
+		t.Fatal("expected demotionSafe == false when effective admin_emails is empty")
+	}
+
+	existing, err := st.GetUserByEmail(ctx, "existing-admin@example.com")
+	if err != nil {
+		t.Fatalf("GetUserByEmail: %v", err)
+	}
+	if existing.Role != store.UserRoleAdmin {
+		t.Errorf("existing admin role = %q, want %q (lockout guard must prevent demotion)", existing.Role, store.UserRoleAdmin)
+	}
+
+	logs := logBuf.String()
+	if strings.Contains(logs, "seed-admin@example.com") {
+		t.Errorf("logs must not leak email address value, got:\n%s", logs)
+	}
+}
+
+// TestInitOperationalSettings_DevAuthPreservesSuperAdminBindingAcrossBoots
+// is a two-boot regression test for ptone/scion#9143 R1: on a dev-auth hub
+// with a non-empty admin_emails matching a real user (so demotionSafe=true),
+// deferred startup reconciliation via initOperationalSettings must preserve
+// the dev user's system super-admin binding on both the first and second boot
+// of the same store.
+func TestInitOperationalSettings_DevAuthPreservesSuperAdminBindingAcrossBoots(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("SCION_SERVER_HUB_ADMINEMAILS", "")
+	t.Setenv("SCION_SEED_SERVER_HUB_ADMINEMAILS", "")
+
+	globalDir := filepath.Join(home, ".scion")
+	if err := os.MkdirAll(globalDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	settingsYAML := "schema_version: \"1\"\nserver:\n  hub:\n    admin_emails:\n      - real@example.com\n"
+	if err := os.WriteFile(filepath.Join(globalDir, "settings.yaml"), []byte(settingsYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st := newTestStore(t)
+	if err := st.CreateUser(ctx, &store.User{
+		ID:          uuid.NewString(),
+		Email:       "real@example.com",
+		DisplayName: "Real Admin",
+		Role:        store.UserRoleMember,
+		Status:      "active",
+	}); err != nil {
+		t.Fatalf("CreateUser(real): %v", err)
+	}
+
+	cfg := &config.GlobalConfig{}
+	cfg.Database.Driver = "sqlite3"
+
+	for boot := 1; boot <= 2; boot++ {
+		srv, err := hub.New(hub.ServerConfig{
+			DeferAdminReconciliation: true,
+			DevAuthToken:             "scion_dev_testtoken",
+		}, st)
+		if err != nil {
+			t.Fatalf("boot %d: hub.New: %v", boot, err)
+		}
+
+		if err := initOperationalSettings(ctx, cfg, srv, st, globalDir); err != nil {
+			_ = srv.Shutdown(ctx)
+			t.Fatalf("boot %d: initOperationalSettings: %v", boot, err)
+		}
+
+		if !srv.GetDemotionSafe().Load() {
+			_ = srv.Shutdown(ctx)
+			t.Fatalf("boot %d: expected demotionSafe == true", boot)
+		}
+
+		superAdminRD, err := st.GetRoleDefinitionByName(ctx, store.SystemRoleSuperAdmin, store.RoleScopeSystem)
+		if err != nil {
+			_ = srv.Shutdown(ctx)
+			t.Fatalf("boot %d: GetRoleDefinitionByName(super-admin): %v", boot, err)
+		}
+
+		bindings, err := st.ListRoleBindingsForPrincipal(ctx, store.RoleBindingPrincipalUser, hub.DevUserID)
+		if err != nil {
+			_ = srv.Shutdown(ctx)
+			t.Fatalf("boot %d: ListRoleBindingsForPrincipal(dev): %v", boot, err)
+		}
+		var superAdminCount int
+		for _, b := range bindings {
+			if b.ScopeType == store.RoleScopeSystem && b.RoleDefinitionID == superAdminRD.ID {
+				superAdminCount++
+			}
+		}
+		if superAdminCount != 1 {
+			_ = srv.Shutdown(ctx)
+			t.Fatalf("boot %d: dev user super-admin bindings = %d, want 1", boot, superAdminCount)
+		}
+
+		if err := srv.Shutdown(ctx); err != nil {
+			t.Fatalf("boot %d: Shutdown: %v", boot, err)
+		}
+	}
+}
+
+// TestInitHubServer_DefersAdminReconciliationForHubSettingStore verifies that
+// initHubServer sets DeferAdminReconciliation=true when the store implements
+// store.HubSettingStore, so hub.New does not run a transient reconcile against
+// a stale CLI/settings.yaml adminEmailList before initOperationalSettings loads
+// the DB-managed access row.
+func TestInitHubServer_DefersAdminReconciliationForHubSettingStore(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("SCION_SERVER_HUB_ADMINEMAILS", "")
+	t.Setenv("SCION_SEED_SERVER_HUB_ADMINEMAILS", "")
+
+	globalDir := filepath.Join(home, ".scion")
+	if err := os.MkdirAll(globalDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(globalDir, "settings.yaml"), []byte("schema_version: \"1\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st := newTestStore(t)
+	hss, ok := st.(store.HubSettingStore)
+	if !ok {
+		t.Fatal("test store does not implement HubSettingStore")
+	}
+	if _, err := hss.UpsertHubSetting(ctx, "access", json.RawMessage(`{"admin_emails":["db-admin@example.com"]}`), "admin@example.com", -1, "managed"); err != nil {
+		t.Fatalf("UpsertHubSetting(access): %v", err)
+	}
+
+	// Seed built-in role definitions once so we can attach a known super-admin
+	// binding to db-admin@example.com before calling initHubServer.
+	seedSrv, err := hub.New(hub.ServerConfig{DeferAdminReconciliation: true}, st)
+	if err != nil {
+		t.Fatalf("seed hub.New: %v", err)
+	}
+	if err := seedSrv.Shutdown(ctx); err != nil {
+		t.Fatalf("seed Shutdown: %v", err)
+	}
+
+	dbAdmin := &store.User{
+		ID:          uuid.NewString(),
+		Email:       "db-admin@example.com",
+		DisplayName: "DB Admin",
+		Role:        store.UserRoleAdmin,
+		Status:      "active",
+	}
+	staleAdmin := &store.User{
+		ID:          uuid.NewString(),
+		Email:       "stale-admin@example.com",
+		DisplayName: "Stale Admin",
+		Role:        store.UserRoleMember,
+		Status:      "active",
+	}
+	if err := st.CreateUser(ctx, dbAdmin); err != nil {
+		t.Fatalf("CreateUser(dbAdmin): %v", err)
+	}
+	if err := st.CreateUser(ctx, staleAdmin); err != nil {
+		t.Fatalf("CreateUser(staleAdmin): %v", err)
+	}
+
+	superAdminRD, err := st.GetRoleDefinitionByName(ctx, store.SystemRoleSuperAdmin, store.RoleScopeSystem)
+	if err != nil {
+		t.Fatalf("GetRoleDefinitionByName(super-admin): %v", err)
+	}
+	origBinding, err := st.CreateRoleBinding(ctx, &store.RoleBinding{
+		RoleDefinitionID: superAdminRD.ID,
+		PrincipalType:    store.RoleBindingPrincipalUser,
+		PrincipalID:      dbAdmin.ID,
+		ScopeType:        store.RoleScopeSystem,
+		ScopeID:          "",
+		CreatedBy:        store.SystemReconcileCreatedBy,
+	})
+	if err != nil {
+		t.Fatalf("CreateRoleBinding(dbAdmin): %v", err)
+	}
+
+	cfg := &config.GlobalConfig{}
+	cfg.Database.Driver = "sqlite3"
+
+	// Pass a stale adminEmailList matching staleAdmin. If initHubServer did not
+	// set DeferAdminReconciliation=true, hub.New would transiently demote
+	// dbAdmin and delete origBinding before initOperationalSettings re-created
+	// a new binding with a different ID.
+	srv, err := initHubServer(ctx, cfg, st, nil, hub.HubEndpoints{}, "", []string{"stale-admin@example.com"}, false, "", nil, nil, nil, globalDir, scionplugin.NewManager(slog.Default()), nil)
+	if err != nil {
+		t.Fatalf("initHubServer: %v", err)
+	}
+	defer func() { _ = srv.Shutdown(ctx) }()
+
+	bindings, err := st.ListRoleBindingsForPrincipal(ctx, store.RoleBindingPrincipalUser, dbAdmin.ID)
+	if err != nil {
+		t.Fatalf("ListRoleBindingsForPrincipal(dbAdmin): %v", err)
+	}
+	foundOrig := false
+	for _, b := range bindings {
+		if b.ID == origBinding.ID {
+			foundOrig = true
+			break
+		}
+	}
+	if !foundOrig {
+		t.Fatalf("db-admin@example.com lost its original super-admin binding %s during initHubServer; DeferAdminReconciliation was not honored", origBinding.ID)
+	}
+
+	gotStale, err := st.GetUserByEmail(ctx, staleAdmin.Email)
+	if err != nil {
+		t.Fatalf("GetUserByEmail(staleAdmin): %v", err)
+	}
+	if gotStale.Role != store.UserRoleMember {
+		t.Errorf("stale-admin role = %q, want %q", gotStale.Role, store.UserRoleMember)
+	}
+}
+
+// TestInitOperationalSettings_Phase1SliceValidation verifies the Phase 1
+// vertical slice end-to-end on a SQLite workstation hub:
+//   - SCION_SEED_SERVER_HUB_ADMINEMAILS seeds the access row (origin=seeded)
+//     and reconciles an existing member user to admin.
+//   - SCION_SERVER_HUB_ADMINEMAILS alone seeds no env value into the access
+//     row (origin=seeded, empty admin_emails), logs an ERROR naming the
+//     SCION_SEED_SERVER_HUB_ADMINEMAILS replacement and scion admin promote,
+//     and does not promote the user.
+func TestInitOperationalSettings_Phase1SliceValidation(t *testing.T) {
+	t.Run("SCION_SEED seeds access and reconciles admin", func(t *testing.T) {
+		ctx := context.Background()
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		globalDir := filepath.Join(home, ".scion")
+		if err := os.MkdirAll(globalDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("SCION_SEED_SERVER_HUB_ADMINEMAILS", "seed-admin@example.com")
+
+		st := newTestStore(t)
+		u := &store.User{
+			ID:          uuid.NewString(),
+			Email:       "seed-admin@example.com",
+			DisplayName: "Seed Admin",
+			Role:        store.UserRoleMember,
+			Status:      "active",
+		}
+		if err := st.CreateUser(ctx, u); err != nil {
+			t.Fatalf("CreateUser: %v", err)
+		}
+
+		srv, err := hub.New(hub.ServerConfig{DeferAdminReconciliation: true}, st)
+		if err != nil {
+			t.Fatalf("hub.New: %v", err)
+		}
+		if err := initOperationalSettings(ctx, &config.GlobalConfig{}, srv, st, globalDir); err != nil {
+			t.Fatalf("initOperationalSettings: %v", err)
+		}
+
+		row, err := st.GetHubSetting(ctx, "access")
+		if err != nil {
+			t.Fatalf("GetHubSetting(access): %v", err)
+		}
+		if row.Origin != "seeded" {
+			t.Errorf("access origin = %q, want seeded", row.Origin)
+		}
+		var accessDoc struct {
+			AdminEmails []string `json:"admin_emails"`
+		}
+		if err := json.Unmarshal(row.Value, &accessDoc); err != nil {
+			t.Fatalf("unmarshal access row: %v", err)
+		}
+		if len(accessDoc.AdminEmails) != 1 || accessDoc.AdminEmails[0] != "seed-admin@example.com" {
+			t.Errorf("access admin_emails = %v, want [seed-admin@example.com]", accessDoc.AdminEmails)
+		}
+
+		gotUser, err := st.GetUserByEmail(ctx, u.Email)
+		if err != nil {
+			t.Fatalf("GetUserByEmail: %v", err)
+		}
+		if gotUser.Role != store.UserRoleAdmin {
+			t.Errorf("user role = %q, want %q", gotUser.Role, store.UserRoleAdmin)
+		}
+	})
+
+	t.Run("SCION_SERVER alone seeds nothing, logs ERROR with seed name, and does not promote", func(t *testing.T) {
+		ctx := context.Background()
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		globalDir := filepath.Join(home, ".scion")
+		if err := os.MkdirAll(globalDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("SCION_SERVER_HUB_ADMINEMAILS", "env-admin@example.com")
+
+		var logBuf bytes.Buffer
+		prevLogger := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo})))
+		t.Cleanup(func() { slog.SetDefault(prevLogger) })
+
+		st := newTestStore(t)
+		u := &store.User{
+			ID:          uuid.NewString(),
+			Email:       "env-admin@example.com",
+			DisplayName: "Env Admin",
+			Role:        store.UserRoleMember,
+			Status:      "active",
+		}
+		if err := st.CreateUser(ctx, u); err != nil {
+			t.Fatalf("CreateUser: %v", err)
+		}
+
+		srv, err := hub.New(hub.ServerConfig{DeferAdminReconciliation: true}, st)
+		if err != nil {
+			t.Fatalf("hub.New: %v", err)
+		}
+		if err := initOperationalSettings(ctx, &config.GlobalConfig{}, srv, st, globalDir); err != nil {
+			t.Fatalf("initOperationalSettings: %v", err)
+		}
+
+		row, err := st.GetHubSetting(ctx, "access")
+		if err != nil {
+			t.Fatalf("GetHubSetting(access): %v", err)
+		}
+		if row.Origin != "seeded" {
+			t.Errorf("access origin = %q, want seeded", row.Origin)
+		}
+		var accessDoc struct {
+			AdminEmails []string `json:"admin_emails"`
+		}
+		if err := json.Unmarshal(row.Value, &accessDoc); err != nil {
+			t.Fatalf("unmarshal access row: %v", err)
+		}
+		if len(accessDoc.AdminEmails) != 0 {
+			t.Errorf("access admin_emails = %v, want empty (SCION_SERVER_* must not seed)", accessDoc.AdminEmails)
+		}
+
+		gotUser, err := st.GetUserByEmail(ctx, u.Email)
+		if err != nil {
+			t.Fatalf("GetUserByEmail: %v", err)
+		}
+		if gotUser.Role != store.UserRoleMember {
+			t.Errorf("user role = %q, want %q (SCION_SERVER_* must not promote)", gotUser.Role, store.UserRoleMember)
+		}
+
+		err = checkLayer1ServerEnv(slog.Default(), os.Environ(), serverRoleHub, true)
+		if err == nil {
+			t.Fatal("expected checkLayer1ServerEnv to refuse hub startup when SCION_SERVER_HUB_ADMINEMAILS is set")
+		}
+		errText := err.Error()
+		for _, want := range []string{
+			"hub startup refused:",
+			"SCION_SERVER_HUB_ADMINEMAILS",
+			"SCION_SEED_SERVER_HUB_ADMINEMAILS",
+			"scion admin promote --email <you>",
+		} {
+			if !strings.Contains(errText, want) {
+				t.Errorf("expected startup refusal error to contain %q, got:\n%s", want, errText)
+			}
+		}
+	})
 }

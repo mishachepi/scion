@@ -21,15 +21,21 @@ import (
 	"database/sql"
 	"errors"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/entc"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/hubstorefakes"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/store/entadapter"
+	"github.com/GoogleCloudPlatform/scion/pkg/store/enttest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -412,7 +418,8 @@ func TestUTCTimestampAutoRun_PanicFinalizesRow(t *testing.T) {
 	assert.Contains(t, logs.String(), "timestamp normalize: recovered from panic")
 	op := normOp(t, s)
 	assert.Equal(t, store.MaintenanceStatusFailed, op.Status)
-	assert.Contains(t, op.Result, "panic: boom")
+	assert.Contains(t, op.Result, `"error":"panic"`)
+	assert.NotContains(t, op.Result, "boom")
 	assert.True(t, normIncomplete(t, s))
 }
 
@@ -601,7 +608,8 @@ func TestUTCTimestampAutoRun_BudgetFromOuterContext(t *testing.T) {
 }
 
 // TestUTCTimestampAutoRun_UnparseableLeftover: after a run only values that
-// do not parse remain: one warning, no error, row completed.
+// do not parse remain: bounded per-row warning plus summary warning, no error,
+// row completed, and the stored value is never logged.
 func TestUTCTimestampAutoRun_UnparseableLeftover(t *testing.T) {
 	srv, s, db, _ := newFileNormServer(t)
 	_ = seedNormMsg(t, s, db, "good", "2026-10-01 13:00:00 +0900 JST")
@@ -611,7 +619,8 @@ func TestUTCTimestampAutoRun_UnparseableLeftover(t *testing.T) {
 	srv.checkStoredTimestamps(context.Background())
 	out := logs.String()
 	assert.NotContains(t, out, "level=ERROR")
-	assert.Equal(t, 1, strings.Count(out, "level=WARN"), out)
+	assert.Equal(t, 2, strings.Count(out, "level=WARN"), out)
+	assert.Contains(t, out, "unparseable value left unchanged: table=messages column=created")
 	assert.Contains(t, out, "cannot parse remain")
 	assert.NotContains(t, out, "garbage-auto-7f3a")
 	op := normOp(t, s)
@@ -665,14 +674,17 @@ type dialectStore struct {
 func (d *dialectStore) DB() *sql.DB     { return d.db }
 func (d *dialectStore) Dialect() string { return d.dialect }
 
-// TestUTCTimestampAutoRun_NonSQLiteDialect: nothing runs on other dialects.
-func TestUTCTimestampAutoRun_NonSQLiteDialect(t *testing.T) {
+// TestUTCTimestampAutoRun_UnsupportedDialect: an unsupported dialect logs a
+// warning, writes nothing, and takes no snapshot. (Real Postgres is covered by
+// TestUTCTimestampAutoRun_JSONAndRetiredCard.)
+func TestUTCTimestampAutoRun_UnsupportedDialect(t *testing.T) {
 	_, s, db, path := newFileNormServer(t)
 	const legacy = "2026-10-01 13:00:00 +0900 JST"
-	id := seedNormMsg(t, s, db, "pg", legacy)
+	id := seedNormMsg(t, s, db, "unsupported", legacy)
 	logs := captureSlog(t)
-	(&Server{store: &dialectStore{Store: s, db: db, dialect: "postgres"}}).checkStoredTimestamps(context.Background())
-	assert.Empty(t, logs.String())
+	(&Server{store: &dialectStore{Store: s, db: db, dialect: "mysql"}}).checkStoredTimestamps(context.Background())
+	assert.Contains(t, logs.String(), "could not inspect stored timestamps")
+	assert.NotContains(t, logs.String(), "level=ERROR")
 	assert.Equal(t, legacy, msgCreated(t, db, id))
 	assert.Empty(t, normSnapshots(t, path))
 	assert.Equal(t, store.MaintenanceStatusPending, normOp(t, s).Status)
@@ -724,4 +736,257 @@ func TestUTCTimestampAutoRun_CanonicalCheckKeyClear(t *testing.T) {
 	assert.Equal(t, "system:hub-start", op.StartedBy)
 	assert.False(t, entadapter.AutoRunIncompleteSet(op.Metadata))
 	assert.Empty(t, normSnapshots(t, path))
+}
+
+// TestUTCTimestampAutoRun_ConcurrentStartupClaimsOnlyOneRuns checks that two
+// hubs starting together and reading pending before either writes cannot both
+// run utc-timestamp-normalize: only the hub that wins the atomic claim runs,
+// and the other skips.
+func TestUTCTimestampAutoRun_ConcurrentStartupClaimsOnlyOneRuns(t *testing.T) {
+	_, s, db, _ := newFileNormServer(t)
+	ctx := context.Background()
+	id := seedNormMsg(t, s, db, "concurrent-start", "2026-10-01 13:00:00 +0900 JST")
+
+	var barrierMu sync.Mutex
+	arrived := 0
+	release := make(chan struct{})
+	var barrierTimedOut atomic.Bool
+	hooked := &dialectStore{
+		Store: &hubstorefakes.HookStore{
+			Store: s,
+			OnGetMaintenanceOperation: func(callCtx context.Context, key string) (*store.MaintenanceOperation, error) {
+				op, err := s.GetMaintenanceOperation(callCtx, key)
+				if err == nil && key == entadapter.UTCTimestampNormalizeKey {
+					barrierMu.Lock()
+					arrived++
+					if arrived == 2 {
+						close(release)
+					}
+					barrierMu.Unlock()
+					select {
+					case <-release:
+					case <-time.After(5 * time.Second):
+						barrierTimedOut.Store(true)
+					}
+				}
+				return op, err
+			},
+		},
+		db:      db,
+		dialect: "sqlite3",
+	}
+
+	var snapshotCalls atomic.Int32
+	oneDone := make(chan struct{})
+	var closeOneDone sync.Once
+	secondEntered := make(chan struct{})
+	var closeSecond sync.Once
+	origSnap := timestampSnapshot
+	setVar(t, &timestampSnapshot, func(ctx context.Context, db *sql.DB, label string, now time.Time) (entadapter.SQLiteSnapshot, error) {
+		n := snapshotCalls.Add(1)
+		if n == 1 {
+			// Keep the first claimant in running state until the peer either
+			// skips (oneDone) or also enters snapshot (secondEntered).
+			select {
+			case <-oneDone:
+			case <-secondEntered:
+			case <-time.After(5 * time.Second):
+			}
+		} else {
+			closeSecond.Do(func() { close(secondEntered) })
+		}
+		return origSnap(ctx, db, label, now)
+	})
+
+	logs := syncSlog(t)
+	srv1 := &Server{store: hooked}
+	srv2 := &Server{store: hooked}
+	var outcomes [2]autoRunOutcome
+	var wg sync.WaitGroup
+	for i, srv := range []*Server{srv1, srv2} {
+		wg.Add(1)
+		go func(idx int, hubSrv *Server) {
+			defer wg.Done()
+			defer closeOneDone.Do(func() { close(oneDone) })
+			outcomes[idx], _ = hubSrv.checkAndNormalizeTimestamps(ctx)
+		}(i, srv)
+	}
+	wg.Wait()
+
+	assert.False(t, barrierTimedOut.Load(), "barrier timed out waiting for both hubs to read the operation")
+	assert.Equal(t, int32(1), snapshotCalls.Load(), "only one hub may claim and run normalization")
+	assert.ElementsMatch(t, []autoRunOutcome{autoRunDone, autoRunSkipped}, outcomes[:])
+	assert.Contains(t, logs.String(), "run of the operation is in progress")
+	assert.Contains(t, logs.String(), "stored timestamps normalized at hub start")
+	assert.NotContains(t, logs.String(), "level=ERROR")
+	assert.Equal(t, "2026-10-01 04:00:00 +0000 UTC", msgCreated(t, db, id))
+	op := normOp(t, s)
+	assert.Equal(t, store.MaintenanceStatusCompleted, op.Status)
+	assert.False(t, normIncomplete(t, s))
+}
+
+// TestUTCTimestampAutoRun_LosesRaceToConcurrentClaim checks that if another
+// caller claims utc-timestamp-normalize between autoNormalizeTimestamps's
+// read and its claim, the auto-run skips without overwriting the winner's
+// claim or running normalization.
+func TestUTCTimestampAutoRun_LosesRaceToConcurrentClaim(t *testing.T) {
+	_, s, db, path := newFileNormServer(t)
+	ctx := context.Background()
+	const legacy = "2026-10-01 13:00:00 +0900 JST"
+	id := seedNormMsg(t, s, db, "admin-race", legacy)
+
+	var snapshotCalls atomic.Int32
+	origSnap := timestampSnapshot
+	setVar(t, &timestampSnapshot, func(ctx context.Context, db *sql.DB, label string, now time.Time) (entadapter.SQLiteSnapshot, error) {
+		snapshotCalls.Add(1)
+		return origSnap(ctx, db, label, now)
+	})
+
+	var claimed atomic.Bool
+	var claimErr error
+	hooked := &dialectStore{
+		Store: &hubstorefakes.HookStore{
+			Store: s,
+			OnGetMaintenanceOperation: func(callCtx context.Context, key string) (*store.MaintenanceOperation, error) {
+				op, err := s.GetMaintenanceOperation(callCtx, key)
+				if err == nil && key == entadapter.UTCTimestampNormalizeKey && claimed.CompareAndSwap(false, true) {
+					claimErr = s.ClaimMaintenanceOperationRunning(callCtx, key, "admin@example.com", "other-hub", timestampNow(), true)
+				}
+				return op, err
+			},
+		},
+		db:      db,
+		dialect: "sqlite3",
+	}
+	logs := captureSlog(t)
+	out, _ := (&Server{store: hooked}).checkAndNormalizeTimestamps(ctx)
+
+	require.True(t, claimed.Load(), "interleaved claim should have fired")
+	require.NoError(t, claimErr)
+	assert.Equal(t, autoRunSkipped, out)
+	assert.Zero(t, snapshotCalls.Load(), "losing auto-run must not start a snapshot or rewrite")
+	assert.Contains(t, logs.String(), "run of the operation is in progress")
+	assert.NotContains(t, logs.String(), "level=ERROR")
+	assert.Equal(t, legacy, msgCreated(t, db, id))
+	assert.Empty(t, normSnapshots(t, path))
+	op := normOp(t, s)
+	assert.Equal(t, store.MaintenanceStatusRunning, op.Status)
+	assert.Equal(t, "admin@example.com", op.StartedBy)
+	assert.False(t, entadapter.AutoRunIncompleteSet(op.Metadata))
+}
+
+// TestUTCTimestampAutoRun_JSONAndRetiredCard verifies that startup timestamp
+// normalization automatically detects and rewrites JSON-embedded timestamps on
+// both SQLite and Postgres (via enttest.NewClient) without taking a SQLite
+// snapshot on Postgres, and that the manual Maintenance card and HTTP
+// endpoints for utc-timestamp-normalize are retired on both backends.
+func TestUTCTimestampAutoRun_JSONAndRetiredCard(t *testing.T) {
+	ctx := context.Background()
+	client := enttest.NewClient(t)
+	drv, ok := entc.SQLDriver(client.Driver())
+	require.True(t, ok, "test client is not backed by database/sql")
+	cs := entadapter.NewCompositeStore(client)
+	require.NoError(t, cs.SeedMaintenanceOperations(ctx))
+	srv, _ := testServerWithStore(t, cs)
+
+	isPostgres := enttest.Active()
+	var snapshotCalls atomic.Int32
+	if isPostgres {
+		setVar(t, &timestampSnapshot, func(context.Context, *sql.DB, string, time.Time) (entadapter.SQLiteSnapshot, error) {
+			snapshotCalls.Add(1)
+			return entadapter.SQLiteSnapshot{}, errors.New("SQLite snapshot must not run on Postgres")
+		})
+	} else {
+		setVar(t, &timestampSnapshot, func(context.Context, *sql.DB, string, time.Time) (entadapter.SQLiteSnapshot, error) {
+			snapshotCalls.Add(1)
+			return entadapter.SQLiteSnapshot{Path: filepath.Join(t.TempDir(), "hub.db.pre-utc-timestamp-normalize-20261001T000000Z.bak")}, nil
+		})
+	}
+
+	proj := normProject(t, cs, "auto-json-backend")
+	agentID := tid("auto-json-agent")
+	require.NoError(t, cs.CreateAgent(ctx, &store.Agent{
+		ID:        agentID,
+		Slug:      "auto-json-agent",
+		Name:      "auto-json-agent",
+		ProjectID: proj.ID,
+		Phase:     "stopped",
+	}))
+	pol, err := client.AccessPolicy.Create().
+		SetName("auto-json-policy").
+		SetScopeType("hub").
+		SetResourceType("*").
+		SetActions([]string{"read"}).
+		SetEffect("allow").
+		Save(ctx)
+	require.NoError(t, err)
+	policyID := pol.ID.String()
+
+	setJSON := func(table, column, id, raw string) {
+		t.Helper()
+		q := "UPDATE " + table + " SET " + column + " = ? WHERE id = ?"
+		if isPostgres {
+			q = "UPDATE " + table + " SET " + column + " = $1::jsonb WHERE id = $2"
+		}
+		res, err := drv.DB().ExecContext(ctx, q, raw, id)
+		require.NoError(t, err)
+		n, err := res.RowsAffected()
+		require.NoError(t, err)
+		require.Equal(t, int64(1), n)
+	}
+	rawJSON := func(table, column, id string) string {
+		t.Helper()
+		q := "SELECT CAST(" + column + " AS TEXT) FROM " + table + " WHERE id = ?"
+		if isPostgres {
+			q = "SELECT " + column + "::text FROM " + table + " WHERE id = $1"
+		}
+		var s string
+		require.NoError(t, drv.DB().QueryRowContext(ctx, q, id).Scan(&s))
+		return s
+	}
+
+	setJSON("agents", "exposed_ports", agentID,
+		`[{"port":8080,"label":"web","exposedAt":"2026-10-01T18:00:00.5+09:00","exposedBy":"u"}]`)
+	setJSON("access_policies", "conditions", policyID,
+		`{"validFrom":"2026-10-01T09:45:00+05:45","validUntil":"2026-10-02T02:00:00+02:00"}`)
+
+	logs := captureSlog(t)
+	out, _ := srv.checkAndNormalizeTimestamps(ctx)
+	assert.Equal(t, autoRunDone, out, logs.String())
+	if isPostgres {
+		assert.Zero(t, snapshotCalls.Load(), "Postgres auto-run must skip SQLite snapshots")
+	} else {
+		assert.Equal(t, int32(1), snapshotCalls.Load())
+	}
+
+	ports := rawJSON("agents", "exposed_ports", agentID)
+	assert.Contains(t, ports, `"2026-10-01T09:00:00.5Z"`)
+	assert.NotContains(t, ports, "+09:00")
+	cond := rawJSON("access_policies", "conditions", policyID)
+	assert.Contains(t, cond, `"2026-10-01T04:00:00Z"`)
+	assert.Contains(t, cond, `"2026-10-02T00:00:00Z"`)
+
+	op := normOp(t, cs)
+	assert.Equal(t, store.MaintenanceStatusCompleted, op.Status)
+	assert.Equal(t, timestampAutoRunStartedBy, op.StartedBy)
+	assert.False(t, entadapter.AutoRunIncompleteSet(op.Metadata))
+
+	// A second startup check finds nothing to rewrite.
+	out, _ = srv.checkAndNormalizeTimestamps(ctx)
+	assert.Equal(t, autoRunNothing, out)
+
+	// Manual card and HTTP endpoints are retired on this backend too.
+	admin := NewAuthenticatedUser("u-auto-json", "admin@example.com", "Admin", "admin", "cli")
+	listReq := httptest.NewRequest(http.MethodGet, "/api/v1/admin/maintenance/operations", nil)
+	listReq = listReq.WithContext(contextWithIdentity(listReq.Context(), admin))
+	listRR := httptest.NewRecorder()
+	srv.handleAdminMaintenanceOps(listRR, listReq)
+	require.Equal(t, http.StatusOK, listRR.Code, listRR.Body.String())
+	assert.NotContains(t, listRR.Body.String(), entadapter.UTCTimestampNormalizeKey)
+
+	runReq := httptest.NewRequest(http.MethodPost, "/api/v1/admin/maintenance/migrations/"+entadapter.UTCTimestampNormalizeKey+"/run", strings.NewReader(`{}`))
+	runReq = runReq.WithContext(contextWithIdentity(runReq.Context(), admin))
+	runRR := httptest.NewRecorder()
+	srv.handleAdminMaintenanceMigrations(runRR, runReq)
+	assert.Equal(t, http.StatusNotFound, runRR.Code, runRR.Body.String())
 }

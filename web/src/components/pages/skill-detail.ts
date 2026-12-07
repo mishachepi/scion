@@ -22,11 +22,13 @@
 
 import { LitElement, html, css, nothing } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
+import { DialogKeyboardController, keyboardSafeDialogStyles } from '../shared/dialog-keyboard.js';
 
 import type { PageData, Skill, SkillVersion, SkillDownloadUrl } from '../../shared/types.js';
 import { can } from '../../shared/types.js';
 import type { StatusType } from '../shared/status-badge.js';
 import { apiFetch, extractApiError } from '../../client/api.js';
+import { current } from '../../client/crumbs.js';
 import '../shared/status-badge.js';
 import '../shared/detail-header.js';
 import '../shared/hash-display.js';
@@ -40,6 +42,7 @@ import { visibleInterval } from '../../client/visible-interval.js';
 
 @customElement('scion-page-skill-detail')
 export class ScionPageSkillDetail extends LitElement {
+  readonly _dialogKeyboard = new DialogKeyboardController(this);
   @property({ type: Object }) pageData: PageData | null = null;
   @property({ type: String }) skillId = '';
 
@@ -71,6 +74,8 @@ export class ScionPageSkillDetail extends LitElement {
   @state() private filesLoading = false;
 
   static override styles = css`
+    ${keyboardSafeDialogStyles}
+
     :host {
       display: block;
     }
@@ -608,8 +613,11 @@ export class ScionPageSkillDetail extends LitElement {
     // prettier-ignore
     return html`
       <scion-detail-header heading=${skill.name}>
-        <scion-back-link slot="back" href="/skills">Back to Skills</scion-back-link>
-        <sl-icon slot="icon" name="lightning-charge"></sl-icon>
+        <scion-breadcrumb
+          slot="back"
+          .crumbs=${[{ label: 'Skills', href: '/skills' }, current(skill.name || this.skillId)]}
+        ></scion-breadcrumb>
+        <sl-icon slot="icon" name="book"></sl-icon>
         <scion-status-badge
           status=${skill.status}
           label=${skill.status}
@@ -1074,6 +1082,7 @@ export class ScionPageSkillDetail extends LitElement {
 
   private renderLoading() {
     return html`
+      <scion-breadcrumb .crumbs=${[{ label: 'Skills', href: '/skills' }]}></scion-breadcrumb>
       <div class="loading-state">
         <sl-spinner></sl-spinner>
         <p>Loading skill...</p>
@@ -1083,7 +1092,7 @@ export class ScionPageSkillDetail extends LitElement {
 
   private renderError() {
     return html`
-      <scion-back-link href="/skills">Back to Skills</scion-back-link>
+      <scion-breadcrumb .crumbs=${[{ label: 'Skills', href: '/skills' }]}></scion-breadcrumb>
       <div class="error-state">
         <sl-icon name="exclamation-triangle"></sl-icon>
         <h2>Failed to Load Skill</h2>

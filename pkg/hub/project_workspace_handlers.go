@@ -52,8 +52,17 @@ const errWorkspaceWritesUnavailable = "Workspace writes are not available in thi
 // maxUploadTotalSize is the maximum total request body size for file uploads (100MB).
 const maxUploadTotalSize = 100 * 1024 * 1024
 
-// maxUploadFileSize is the maximum size for a single uploaded file (50MB).
+// maxUploadFileSize is the maximum size for a single uploaded template or
+// harness-config file (50MB). Project workspace and shared directory uploads
+// use server.hub.uploads.max_workspace_file_size instead.
 const maxUploadFileSize = 50 * 1024 * 1024
+
+// WorkspaceUploadMaxFileBytes returns the effective per-file size limit for
+// workspace and shared-dir uploads, backed by live Layer-1 opsettings
+// (server.hub.uploads.max_workspace_file_size, ptone/scion#9619).
+func (s *Server) WorkspaceUploadMaxFileBytes(_ context.Context) int64 {
+	return s.ResolvedUploads().EffectiveMaxWorkspaceFileSize()
+}
 
 // maxEditableFileSize is the maximum file size the editor will serve for inline editing (1MB).
 const maxEditableFileSize = 1 * 1024 * 1024
@@ -316,6 +325,9 @@ func (walkDirSearcher) Search(root *os.Root, query string, limit int) (FileSearc
 			return err
 		}
 		if path == "." || d.IsDir() {
+			return nil
+		}
+		if isUploadPartialName(d.Name()) {
 			return nil
 		}
 		info, infoErr := d.Info()
@@ -728,14 +740,18 @@ func (s *Server) handleProjectWorkspaceUpload(w http.ResponseWriter, r *http.Req
 
 	// Validate every file (the field name is its relative path) before
 	// writing any, so a refused file leaves the workspace unchanged.
+	// Legacy single-request multipart uploads remain clamped to 100 MiB
+	// (config.MaxUploadFileSize) regardless of max_workspace_file_size; larger
+	// files use resumable chunked uploads.
+	maxFile := min(s.ResolvedUploads().EffectiveMaxWorkspaceFileSize(), config.MaxUploadFileSize)
 	for relPath, fileHeaders := range r.MultipartForm.File {
 		if err := validateWorkspaceWritePath(relPath); err != nil {
 			BadRequest(w, fmt.Sprintf("Invalid file path %q: %s", relPath, err.Error()))
 			return
 		}
 		for _, fh := range fileHeaders {
-			if fh.Size > maxUploadFileSize {
-				BadRequest(w, fmt.Sprintf("File %q exceeds 50MB limit", relPath))
+			if fh.Size > maxFile {
+				writeFileTooLarge(w, relPath, maxFile)
 				return
 			}
 		}
@@ -777,6 +793,13 @@ func (s *Server) handleProjectWorkspaceUpload(w http.ResponseWriter, r *http.Req
 	writeJSON(w, http.StatusOK, ProjectWorkspaceUploadResponse{
 		Files: uploaded,
 	})
+}
+
+// writeFileTooLarge answers 413 for a file above the per-file upload limit.
+func writeFileTooLarge(w http.ResponseWriter, name string, limit int64) {
+	writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large",
+		fmt.Sprintf("File %q exceeds the maximum size of %s (%d bytes)", name, formatByteSize(limit), limit),
+		map[string]interface{}{"maxSize": limit})
 }
 
 // handleProjectWorkspaceDownload serves a single file from a project workspace.
@@ -909,6 +932,9 @@ func writeDirectoryToZip(zw *zip.Writer, root *os.Root) error {
 		}
 
 		if path == "." || d.IsDir() {
+			return nil
+		}
+		if isUploadPartialName(d.Name()) {
 			return nil
 		}
 
@@ -1378,6 +1404,10 @@ func (s *Server) projectStorageLayout() (projectfs.Layout, error) {
 // declare (projectfs.ErrNoMount). Its message is fixed and carries no path.
 var errSharedDirNotDeclared = errors.New("shared directory is not declared on this project")
 
+// errSharedDirRequiresColocatedBroker is returned on the local layout for a
+// git-backed project that has no co-located runtime broker provider.
+var errSharedDirRequiresColocatedBroker = errors.New("shared directory file browsing requires a co-located runtime broker")
+
 // resolveSharedDirPath resolves where a project's shared directory lives,
 // through the layout authority (pkg/projectfs) on the Layout from
 // sharedDirLayout.
@@ -1466,7 +1496,7 @@ func (s *Server) resolveSharedDirMount(ctx context.Context, project *store.Proje
 		return localSharedDirResolution(sdPath, providerCount, mount), nil
 	}
 
-	return nil, fmt.Errorf("shared directory file browsing requires a co-located runtime broker")
+	return nil, errSharedDirRequiresColocatedBroker
 }
 
 // localSharedDirResolution wraps a local-layout shared dir path, already
@@ -1600,15 +1630,11 @@ func resolveHubProjectSharedDirPath(project *store.Project, dirName string) (str
 	return expected, nil
 }
 
-// workspaceRecordsProjectIdentity reports whether the .scion entry at
-// scionPath records a project identity: either it is a marker file, or it is
-// a directory holding a project-id. Only a project-id that does not exist
-// counts as no identity; an empty project-id or any other error reading it is
-// returned as an error.
+// workspaceRecordsProjectIdentity reports whether the .scion directory at
+// scionPath records a project identity (a project-id file). Only a missing
+// .scion directory or missing project-id file counts as no identity; an empty
+// project-id or any other error reading it is returned as an error.
 func workspaceRecordsProjectIdentity(scionPath string) (bool, error) {
-	if config.IsProjectMarkerFile(scionPath) {
-		return true, nil
-	}
 	id, err := config.ReadProjectID(scionPath)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -1644,9 +1670,9 @@ func validateWorkspaceFilePath(path string) error {
 }
 
 // validateWorkspaceWritePath is validateWorkspaceFilePath for the handlers
-// that create, change, remove or download workspace files (write, upload,
-// delete, download). It also refuses a path with a .git component under
-// util.IsDotGitComponent.
+// that create, change or remove workspace files (write, upload, delete). It
+// also refuses any path with a .git component under util.IsDotGitComponent or
+// a .scion component under util.IsDotScionComponent.
 func validateWorkspaceWritePath(path string) error {
 	if err := validateWorkspaceFilePath(path); err != nil {
 		return err
@@ -1655,27 +1681,34 @@ func validateWorkspaceWritePath(path string) error {
 		if util.IsDotGitComponent(c) {
 			return errDotGitComponent
 		}
+		if util.IsDotScionComponent(c) {
+			return errDotScionComponent
+		}
 	}
 	return nil
 }
 
 // writeWorkspaceRefusal answers a policy refusal (err wraps
-// errWorkspaceWriteRefused): the .git refusal when the path reaches a .git
-// directory, otherwise a neutral text that neither states the reason nor
-// echoes the path.
+// errWorkspaceWriteRefused): the .git or .scion refusal when the path reaches
+// one of those directories, otherwise a neutral text that neither states the
+// reason nor echoes the path.
 func writeWorkspaceRefusal(w http.ResponseWriter, relPath string, err error) {
 	if errors.Is(err, errWorkspaceThroughDotGit) {
 		BadRequest(w, fmt.Sprintf("Invalid file path %q: %s", relPath, errDotGitComponent.Error()))
+		return
+	}
+	if errors.Is(err, errWorkspaceThroughDotScion) {
+		BadRequest(w, fmt.Sprintf("Invalid file path %q: %s", relPath, errDotScionComponent.Error()))
 		return
 	}
 	BadRequest(w, "Invalid file path: path is not accessible")
 }
 
 // writeWorkspaceWalkError answers a failed download or delete walk: the .git
-// refusal (400) when the path reaches a .git directory, a neutral 400 that
-// does not echo the path for every other refusal (a symlink target, a
-// non-directory on the way, an entry that changed), 404 for a missing entry,
-// and notAccessible otherwise.
+// or .scion refusal (400) when the path reaches one of those directories, a
+// neutral 400 that does not echo the path for every other refusal (a symlink
+// target, a non-directory on the way, an entry that changed), 404 for a
+// missing entry, and notAccessible otherwise.
 func writeWorkspaceWalkError(w http.ResponseWriter, kind, relPath string, err error) {
 	switch {
 	case errors.Is(err, errWorkspaceWriteRefused):
@@ -1691,8 +1724,25 @@ func writeWorkspaceWalkError(w http.ResponseWriter, kind, relPath string, err er
 // given to a download or delete whose walk reaches a .git directory.
 var errDotGitComponent = errors.New("paths with a .git component are not allowed")
 
-// validateWorkspaceReadPath is validateWorkspaceWritePath for downloads.
-func validateWorkspaceReadPath(path string) error { return validateWorkspaceWritePath(path) }
+// errDotScionComponent is the refusal of a write, upload, or delete path with
+// a .scion component, also given when a write or delete walk reaches a .scion
+// directory.
+var errDotScionComponent = errors.New("paths with a .scion component are not allowed")
+
+// validateWorkspaceReadPath is validateWorkspaceFilePath for downloads. It
+// refuses .git components (like writes) but allows .scion so downloading and
+// inspecting project config files remains possible.
+func validateWorkspaceReadPath(path string) error {
+	if err := validateWorkspaceFilePath(path); err != nil {
+		return err
+	}
+	for _, c := range strings.FieldsFunc(path, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if util.IsDotGitComponent(c) {
+			return errDotGitComponent
+		}
+	}
+	return nil
+}
 
 // skipDotGitEntry reports whether a listing or archive walk leaves out d, an
 // entry named .git under util.IsDotGitComponent (a directory or a gitfile),
@@ -1723,8 +1773,8 @@ func writeWorkspaceFileError(w http.ResponseWriter, kind, relPath string, err er
 	}
 }
 
-// workspaceBodyLimit returns the request body cap for workspace file writes
-// and uploads: maxUploadTotalSize, unless a test lowered it through
+// workspaceBodyLimit returns the request body cap for file writes and uploads:
+// maxUploadTotalSize, unless a test lowered it through
 // workspaceBodyLimitForTest.
 func (s *Server) workspaceBodyLimit() int64 {
 	if s.workspaceBodyLimitForTest > 0 {
@@ -1734,15 +1784,14 @@ func (s *Server) workspaceBodyLimit() int64 {
 }
 
 // writeWorkspaceBodyTooLarge answers 413 when err is, or wraps, the error
-// http.MaxBytesReader returns past the workspace body limit, and reports
-// whether it did.
+// http.MaxBytesReader returns past the body limit, and reports whether it did.
 func writeWorkspaceBodyTooLarge(w http.ResponseWriter, err error) bool {
 	var tooLarge *http.MaxBytesError
 	if !errors.As(err, &tooLarge) {
 		return false
 	}
 	writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large",
-		fmt.Sprintf("Request body exceeds the %d byte limit", tooLarge.Limit), nil)
+		fmt.Sprintf("Request body exceeds the %s limit", formatByteSize(tooLarge.Limit)), nil)
 	return true
 }
 
@@ -1816,10 +1865,22 @@ func (s *Server) handleProjectWorkspacePull(w http.ResponseWriter, r *http.Reque
 		pullResult, err = util.PullSharedWorkspace(workspacePath, cloneURL, "")
 	} else {
 		if refuseErr := s.refuseSSHCloneURL(ctx, project, cloneURL); refuseErr != nil {
-			writeError(w, http.StatusUnprocessableEntity, ErrCodeInvalidRequest, refuseErr.Error(), nil)
+			if !writeSharedCloneSourceRefused(w, refuseErr) {
+				slog.Warn("shared workspace pull: failed to check ssh clone URL",
+					"project_id", project.ID, "error", refuseErr.Error())
+				InternalError(w)
+			}
 			return
 		}
-		token, hardening := s.hostGitAccess(ctx, project, cloneURL)
+		token, hardening, accessErr := s.resolveHostGitAccess(ctx, project, cloneURL)
+		if accessErr != nil {
+			if !writeSharedCloneSourceRefused(w, accessErr) {
+				slog.Warn("shared workspace pull: failed to resolve git access",
+					"project_id", project.ID, "error", accessErr.Error())
+				InternalError(w)
+			}
+			return
+		}
 		pullResult, err = util.PullSharedWorkspaceHardened(workspacePath, cloneURL, token, hardening)
 	}
 	if err != nil {
@@ -1957,6 +2018,11 @@ func (s *Server) handleProjectWorkspaceRoutes(w http.ResponseWriter, r *http.Req
 		filePath := strings.TrimPrefix(subPath, "workspace/files")
 		filePath = strings.TrimPrefix(filePath, "/")
 		s.handleProjectWorkspace(w, r, project, filePath)
+
+	case subPath == "workspace/uploads" || strings.HasPrefix(subPath, "workspace/uploads/"):
+		uploadSubPath := strings.TrimPrefix(subPath, "workspace/uploads")
+		uploadSubPath = strings.TrimPrefix(uploadSubPath, "/")
+		s.handleProjectWorkspaceUploads(w, r, project, uploadSubPath)
 
 	default:
 		// Reached only for a workspace subpath with no handler, e.g.

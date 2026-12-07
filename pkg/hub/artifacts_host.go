@@ -27,8 +27,10 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/artifacts"
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/authz"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/permissions"
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
+	"github.com/GoogleCloudPlatform/scion/pkg/messaging"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/google/uuid"
 )
@@ -40,7 +42,27 @@ type artifactHost struct {
 	server *Server
 }
 
-var _ artifacts.Host = (*artifactHost)(nil)
+var (
+	_ artifacts.Host          = (*artifactHost)(nil)
+	_ artifacts.InboxNotifier = (*artifactHost)(nil)
+)
+
+// InboxHintsActive implements artifacts.InboxNotifier: reports whether the
+// web.inbox_dashboard experiment is enabled on this server so pkg/artifacts
+// can skip extra reads (such as prior version kind on publish) when hints are
+// inactive.
+func (h *artifactHost) InboxHintsActive(context.Context) bool {
+	return h.server != nil && h.server.experimentEnabled(experiments.InboxDashboard)
+}
+
+// InboxChanged implements artifacts.InboxNotifier: it publishes a content-free
+// reviews invalidation hint to userID when web.inbox_dashboard is enabled.
+func (h *artifactHost) InboxChanged(ctx context.Context, userID string) {
+	if h.server == nil || userID == "" {
+		return
+	}
+	h.server.publishInboxHint(ctx, userID, InboxHint{Category: InboxCategoryReviews})
+}
 
 // newArtifactHost returns the artifacts.Host for s. The authz service is read
 // per call, not captured, so a host built at route registration sees the
@@ -158,7 +180,7 @@ func (h *artifactHost) agentChainAllowsErr(ctx context.Context, agent *agentIden
 		return false, nil
 	}
 	resource := Resource{Type: permissions.ResourceArtifact, ParentType: permissions.ResourceProject, ParentID: project}
-	allowed, _, err := h.server.authzService.walkDelegationChainWithCause(ctx, resource, Action(perm.Action), perm.ID,
+	allowed, _, err := h.server.authzService.WalkDelegationChainWithCause(ctx, resource, Action(perm.Action), perm.ID,
 		agent.ID(), AncestryIsHubAttested(agent), store.RoleScopeProject, project, nil, nil)
 	if err != nil {
 		return false, err
@@ -302,30 +324,30 @@ func (h *artifactHost) recordedDelegator(ctx context.Context, userID, sponsorRef
 		return false
 	}
 	authz := h.server.authzService
-	if authz.store == nil {
+	if authz.Store() == nil {
 		return false
 	}
 	// A deleted home project ends the clause (as it ends every steward
 	// clause): admission alone does not show that the project exists (a
 	// system role, or role bindings not yet removed, may still admit to a
 	// deleted project's id).
-	if project, err := authz.store.GetProject(ctx, homeScope); err != nil || project == nil {
+	if project, err := authz.Store().GetProject(ctx, homeScope); err != nil || project == nil {
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			slog.WarnContext(ctx, "artifacts: home project lookup for the recorded delegating user failed", "error", err)
 		}
 		return false
 	}
-	user, err := authz.store.GetUser(ctx, sponsorRef)
+	user, err := authz.Store().GetUser(ctx, sponsorRef)
 	if err != nil || user == nil {
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			slog.WarnContext(ctx, "artifacts: recorded delegating user lookup failed", "error", err)
 		}
 		return false
 	}
-	if user.Status != store.UserStatusActive {
+	if !userAccountActive(user) {
 		return false
 	}
-	if user.ID == DevUserID && !authz.devLocalAuthorityEnabled() {
+	if user.ID == DevUserID && !authz.DevLocalAuthorityEnabled() {
 		return false
 	}
 	res, err := authz.ProjectAdmissionForClass(maskAuthzInputs(ctx), PrincipalContext{
@@ -388,7 +410,7 @@ func (h *artifactHost) SponsorReviewGrant(ctx context.Context, scopeRef, sponsor
 // clause's role read and the automatic form's read-time check
 // (grantAllows), and such a user already reads the artifact.
 func (h *artifactHost) sponsorReadsHomeThroughRole(ctx context.Context, userID, homeScope string) (bool, error) {
-	if h.server == nil || h.server.authzService == nil || h.server.authzService.store == nil || userID == "" || homeScope == "" {
+	if h.server == nil || h.server.authzService == nil || h.server.authzService.Store() == nil || userID == "" || homeScope == "" {
 		return false, errors.New("artifacts: automatic review grant: authorization not available")
 	}
 	authz := h.server.authzService
@@ -398,26 +420,26 @@ func (h *artifactHost) sponsorReadsHomeThroughRole(ctx context.Context, userID, 
 	}
 	// A deleted home project's id can still be admitted through a system
 	// role, so its existence is checked first.
-	if project, err := authz.store.GetProject(ctx, homeScope); err != nil || project == nil {
+	if project, err := authz.Store().GetProject(ctx, homeScope); err != nil || project == nil {
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			return false, err
 		}
 		return false, nil
 	}
-	user, err := authz.store.GetUser(ctx, userID)
+	user, err := authz.Store().GetUser(ctx, userID)
 	if errors.Is(err, store.ErrNotFound) || (err == nil && user == nil) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	if user.Status != store.UserStatusActive {
+	if !userAccountActive(user) {
 		return false, nil
 	}
 	if testFixtureRejection(user, h.server.testIdentities.enabled, h.server.testIdentities.clock()) != "" {
 		return false, nil
 	}
-	if user.ID == DevUserID && !authz.devLocalAuthorityEnabled() {
+	if user.ID == DevUserID && !authz.DevLocalAuthorityEnabled() {
 		return false, nil
 	}
 	identity := NewAuthenticatedUser(user.ID, user.Email, user.DisplayName, user.Role, "")
@@ -472,8 +494,8 @@ func (h *artifactHost) DelegatingUser(ctx context.Context, agentID string) (stri
 // find out: every provenance sentinel except ErrProvenanceRequest.
 func isProvenanceDenial(err error) bool {
 	for _, target := range []error{
-		ErrProvenanceInactive, ErrProvenanceMissing, ErrProvenanceAmbiguous, ErrProvenanceChain,
-		ErrProvenanceUnrecorded, ErrProvenanceMismatch, ErrProvenanceNotAdmitted, ErrProvenanceSourceNotAllowed,
+		authz.ErrProvenanceInactive, authz.ErrProvenanceMissing, authz.ErrProvenanceAmbiguous, authz.ErrProvenanceChain,
+		authz.ErrProvenanceUnrecorded, authz.ErrProvenanceMismatch, authz.ErrProvenanceNotAdmitted, authz.ErrProvenanceSourceNotAllowed,
 	} {
 		if errors.Is(err, target) {
 			return true
@@ -508,7 +530,7 @@ func (h *artifactHost) MemberScopes(ctx context.Context) ([]string, error) {
 	if h.server == nil || h.server.authzService == nil {
 		return nil, nil
 	}
-	in := h.server.authzService.inputsFor(ctx, identity)
+	in := h.server.authzService.InputsFor(ctx, identity)
 	if _, err := in.Principals(); err != nil {
 		return nil, err
 	}
@@ -597,6 +619,32 @@ func (h *artifactHost) CrossScopeSharingAllowed(context.Context) bool {
 }
 
 var _ artifacts.ScopeChecker = (*artifactHost)(nil)
+
+var _ artifacts.ScopeResolver = (*artifactHost)(nil)
+
+// ResolveScope implements artifacts.ScopeResolver: resolves a project slug or
+// UUID from a filter query `project:` term to a project ID within the caller's
+// authorized scope. Unknown or unauthorized slugs return ("", nil) so the
+// lookup never acts as an existence oracle.
+func (h *artifactHost) ResolveScope(ctx context.Context, slugOrID string) (string, error) {
+	if h.server == nil || h.server.store == nil || slugOrID == "" {
+		return "", nil
+	}
+	if uuid.Validate(slugOrID) == nil {
+		return strings.ToLower(slugOrID), nil
+	}
+	project, err := h.server.store.GetProjectBySlug(ctx, slugOrID)
+	if errors.Is(err, store.ErrNotFound) || (err == nil && project == nil) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if !h.Authorize(ctx, project.ID, artifacts.PermissionRead) {
+		return "", nil
+	}
+	return project.ID, nil
+}
 
 // ScopesExist implements artifacts.ScopeChecker: a project exists while the
 // store has it. The hub deletes projects outright, so a missing one is
@@ -859,7 +907,7 @@ func (h *artifactHost) PrincipalsExist(ctx context.Context, refs []string) (map[
 		}
 		live := make(map[string]bool, len(users))
 		for _, u := range users {
-			if u != nil && u.Status == store.UserStatusActive {
+			if userAccountActive(u) {
 				live[strings.ToLower(u.ID)] = true
 			}
 		}
@@ -938,7 +986,7 @@ func (h *artifactHost) PermitsMessageRead(ctx context.Context) bool {
 		if token == nil || h.server == nil {
 			return false
 		}
-		return h.server.newSelfScopeCheck(ctx, token, permInboxRead).allows(tokenBoundaryProject(token))
+		return h.server.newSelfScopeCheck(ctx, token, permInboxRead).Allows(tokenBoundaryProject(token))
 	default:
 		return false
 	}
@@ -989,6 +1037,51 @@ func (h *artifactHost) MayReadMessage(ctx context.Context, messageID string, mes
 	default:
 		return false
 	}
+}
+
+var _ artifacts.MessageRouteHost = (*artifactHost)(nil)
+
+// MessageRoute implements artifacts.MessageRouteHost: resolves a live message
+// to its web chat conversation route (conversation key and, for project
+// threads, project ID). The artifacts service calls this only after
+// MayReadMessage succeeds for the viewer.
+func (h *artifactHost) MessageRoute(ctx context.Context, messageID string) (artifacts.SourceMessageRoute, bool) {
+	if h.server == nil || messageID == "" {
+		return artifacts.SourceMessageRoute{}, false
+	}
+	s := h.server
+	msg, ok := s.liveMessageForAttachments(ctx, messageID)
+	if !ok || msg.ConversationID == "" {
+		return artifacts.SourceMessageRoute{}, false
+	}
+	conv, err := s.store.GetConversation(ctx, msg.ConversationID)
+	if err != nil || conv == nil {
+		return artifacts.SourceMessageRoute{}, false
+	}
+	if conv.Surface != "" && conv.Surface != "native" {
+		return artifacts.SourceMessageRoute{}, false
+	}
+	if conv.Kind == "direct" {
+		if strings.HasPrefix(conv.ExternalRef, "dm:") {
+			return artifacts.SourceMessageRoute{ConversationKey: conv.ExternalRef}, true
+		}
+		return artifacts.SourceMessageRoute{}, false
+	}
+	if conv.ProjectID != nil && *conv.ProjectID != "" {
+		refProjectID, topicID, parseErr := messaging.ParseThreadConversationExternalRef(conv.ExternalRef)
+		if parseErr != nil || topicID == "" {
+			return artifacts.SourceMessageRoute{}, false
+		}
+		projectID := *conv.ProjectID
+		if refProjectID != "" {
+			projectID = refProjectID
+		}
+		return artifacts.SourceMessageRoute{
+			ConversationKey: topicID,
+			ProjectID:       projectID,
+		}, true
+	}
+	return artifacts.SourceMessageRoute{}, false
 }
 
 // liveMessageForAttachments returns message messageID when it exists and
@@ -1089,7 +1182,7 @@ func (s *Server) tokenMayReadAttachmentMessage(ctx context.Context, msg *store.M
 	if !s.canReadNativeMessage(ctx, token, msg) && !s.attachmentUserAddressee(ctx, msg.ID, token.ID()) {
 		return false
 	}
-	if messageProjectID == nil || !s.newSelfScopeCheck(ctx, token, permInboxRead).allows(*messageProjectID) {
+	if messageProjectID == nil || !s.newSelfScopeCheck(ctx, token, permInboxRead).Allows(*messageProjectID) {
 		return false
 	}
 	conv, err := s.attachmentMessageConversation(ctx, msg)
@@ -1116,16 +1209,11 @@ func (s *Server) tokenMayReadAttachmentMessage(ctx context.Context, msg *store.M
 	return true
 }
 
-// attachmentMessageConversation returns the conversation of msg: its
-// stored conversation, or for a message without one in a DM thread, a
-// direct conversation of the thread's key. It returns nil when neither
-// applies.
+// attachmentMessageConversation returns the stored conversation of msg, or nil
+// when msg has no ConversationID.
 func (s *Server) attachmentMessageConversation(ctx context.Context, msg *store.Message) (*store.Conversation, error) {
 	if msg.ConversationID != "" {
 		return s.store.GetConversation(ctx, msg.ConversationID)
-	}
-	if strings.HasPrefix(msg.ThreadID, "dm:") {
-		return &store.Conversation{Kind: "direct", ExternalRef: msg.ThreadID}, nil
 	}
 	return nil, nil
 }
@@ -1146,7 +1234,7 @@ func (h *artifactHost) PermitsUploadRead(ctx context.Context) bool {
 		if token == nil || h.server == nil {
 			return false
 		}
-		return h.PermitsMessageRead(ctx) && h.server.newSelfScopeCheck(ctx, token, permInboxRead).allows("")
+		return h.PermitsMessageRead(ctx) && h.server.newSelfScopeCheck(ctx, token, permInboxRead).Allows("")
 	}
 	return false
 }

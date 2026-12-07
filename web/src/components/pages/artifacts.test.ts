@@ -16,7 +16,7 @@
 
 /**
  * Artifacts list page: gated on hub.artifacts, lists GET
- * /api/v1/artifacts?mine=1 with search, review-pending and owned-by-me
+ * /api/v1/artifacts?mine=1 with search, review-on-latest and owned-by-me
  * filters and "Load more" paging; rows open the artifact page; the empty
  * state offers buttons, not CLI commands.
  */
@@ -29,6 +29,12 @@ import {
   type ArtifactListResponse,
 } from '../../client/artifacts.js';
 import type { ScionPageArtifacts } from './artifacts.js';
+import {
+  getViewSchema,
+  hasIsFlagInQuery,
+  toggleIsFlagInQuery,
+  type ViewSchema,
+} from '../../shared/filter-query/index.js';
 import { requestUrl } from '../../client/__fixtures__/request-url.js';
 
 const ME = 'user-me';
@@ -46,7 +52,7 @@ function item(n: number, extra: Partial<ArtifactListItem> = {}): ArtifactListIte
     currentSeq: 1,
     createdAt: '2026-10-05T12:00:00Z',
     updatedAt: '2026-10-05T12:00:00Z',
-    reviewPending: false,
+    reviewOnLatest: false,
     ...extra,
   };
 }
@@ -142,6 +148,7 @@ describe('artifacts list page', () => {
     document.body.innerHTML = '';
     vi.unstubAllGlobals();
     vi.useRealTimers();
+    window.history.replaceState({}, '', '/artifacts');
     delete window.__SCION_FEATURES__;
   });
 
@@ -160,7 +167,7 @@ describe('artifacts list page', () => {
       key: 'weekly-report',
       title: 'Weekly',
     });
-    const review = item(2, { reviewPending: true, title: 'Design notes' });
+    const review = item(2, { reviewOnLatest: true, title: 'Design notes' });
     const m = mockFetch(
       { '': { artifacts: [mine, review] } },
       {
@@ -186,7 +193,7 @@ describe('artifacts list page', () => {
     expect(r[1].textContent).toContain('docs-writer');
     expect(r[1].textContent).toContain('(agent)');
     expect(r[1].textContent).toContain('Web Frontend');
-    expect(r[1].querySelector('sl-badge')!.textContent).toContain('Review pending');
+    expect(r[1].querySelector('sl-badge')!.textContent).toContain('Review on latest');
 
     // The caller is never looked up; names are fetched once each.
     expect(m.urls.filter((u) => u.startsWith('/api/v1/users/'))).toHaveLength(0);
@@ -200,7 +207,7 @@ describe('artifacts list page', () => {
         '': {
           artifacts: [
             item(1, { ownerRef: goneAgent, ownerDeleted: true }),
-            item(2, { ownerRef: 'agent-named', ownerDeleted: true, reviewPending: true }),
+            item(2, { ownerRef: 'agent-named', ownerDeleted: true, reviewOnLatest: true }),
             item(3),
           ],
         },
@@ -210,13 +217,13 @@ describe('artifacts list page', () => {
     const el = await mount(true);
     const [r1, r2, r3] = rows(el);
     const cells = (r: HTMLTableRowElement): HTMLTableCellElement[] => Array.from(r.cells);
-    // Status column: the badge, beside Review pending.
+    // Status column: the badge, beside Review on latest.
     expect(cells(r1!)[5]!.querySelector('sl-badge.owner-deleted')!.textContent).toContain(
       'Owner deleted'
     );
     expect(cells(r1!)[5]!.textContent).not.toContain('—');
     expect(cells(r2!)[5]!.textContent).toContain('Owner deleted');
-    expect(cells(r2!)[5]!.textContent).toContain('Review pending');
+    expect(cells(r2!)[5]!.textContent).toContain('Review on latest');
     // A name that can no longer be looked up falls back to the short id.
     expect(cells(r1!)[2]!.querySelector('.owner-gone')!.textContent).toBe('9d0e1f2a…');
     expect(cells(r2!)[2]!.querySelector('.owner-gone')!.textContent).toBe('summary-agent');
@@ -275,46 +282,45 @@ describe('artifacts list page', () => {
     expect(buttons[1].getAttribute('href')).toContain('/reference/artifacts/');
   });
 
-  it('filters by search (debounced), review pending and owned by me', async () => {
+  it('filters by search (debounced), review on latest and owned by me', async () => {
     const m = mockFetch({ '': { artifacts: [item(1)] } });
     const el = await mount(true);
 
-    vi.useFakeTimers();
-    const search = el.shadowRoot!.querySelector('sl-input') as HTMLElement & { value: string };
-    search.value = 'notes';
-    search.dispatchEvent(new Event('sl-input'));
-    search.value = 'notes q3';
-    search.dispatchEvent(new Event('sl-input'));
-    await vi.advanceTimersByTimeAsync(350);
-    vi.useRealTimers();
+    const box = el.shadowRoot!.querySelector('scion-filter-box') as HTMLElement & { value: string };
+    box.dispatchEvent(
+      new CustomEvent('filter-commit', {
+        detail: {
+          value: 'notes q3',
+          query: { mode: 'text', text: 'notes q3' },
+          serverQ: 'notes q3',
+        },
+        bubbles: true,
+        composed: true,
+      })
+    );
     await settle(el);
     let last = listUrls(m).at(-1)!;
     expect(last.get('q')).toBe('notes q3');
-    expect(listUrls(m)).toHaveLength(2); // initial + one debounced search
+    expect(listUrls(m)).toHaveLength(2);
 
-    const select = el.shadowRoot!.querySelector('sl-select') as HTMLElement & { value: string };
-    select.value = 'review';
-    select.dispatchEvent(new Event('sl-change'));
+    const chips = Array.from(el.shadowRoot!.querySelectorAll<HTMLButtonElement>('.filter-chip'));
+    const reviewChip = chips.find((c) => c.textContent?.includes('Review on latest'))!;
+    reviewChip.click();
     await settle(el);
     last = listUrls(m).at(-1)!;
-    expect(last.get('review_pending')).toBe('1');
-    expect(last.get('q')).toBe('notes q3');
+    expect(last.get('q')).toBe('is:reviewed "notes q3"');
 
-    const owned = el.shadowRoot!.querySelector('sl-checkbox') as HTMLElement & { checked: boolean };
-    owned.checked = true;
-    owned.dispatchEvent(new Event('sl-change'));
+    const ownedChip = chips.find((c) => c.textContent?.includes('Owned by me'))!;
+    ownedChip.click();
     await settle(el);
     last = listUrls(m).at(-1)!;
-    expect(last.get('owner')).toBe('me');
-    expect(last.get('review_pending')).toBe('1');
+    expect(last.get('q')).toBe('is:mine is:reviewed "notes q3"');
   });
 
   it('says no match, not "no artifacts", when filters exclude everything', async () => {
     mockFetch({ '': { artifacts: [] } });
     const el = await mount(true);
-    const owned = el.shadowRoot!.querySelector('sl-checkbox') as HTMLElement & { checked: boolean };
-    owned.checked = true;
-    owned.dispatchEvent(new Event('sl-change'));
+    tickOwned(el);
     await settle(el);
     const empty = el.shadowRoot!.querySelector('.empty-state')!;
     expect(empty.textContent).toContain('No Matching Artifacts');
@@ -357,7 +363,7 @@ describe('artifacts list page', () => {
     list.respond(0, { artifacts: [item(1, { title: 'stale' })] });
     await settle(el);
     expect(rows(el).map((r) => r.querySelector('a')!.textContent)).toEqual(['fresh']);
-    expect(list.urls[1].get('owner')).toBe('me');
+    expect(list.urls[1].get('q')).toBe('is:mine');
   });
 
   it('a filter change during "Load more" does not leave the button stuck', async () => {
@@ -380,7 +386,7 @@ describe('artifacts list page', () => {
     await settle(el);
     expect(list.urls).toHaveLength(4);
     expect(list.urls[3].get('cursor')).toBe('c1.owned2');
-    expect(list.urls[3].get('owner')).toBe('me');
+    expect(list.urls[3].get('q')).toBe('is:mine');
   });
 
   it('a failed reload shows the error with Retry, no stale rows and no stale cursor', async () => {
@@ -402,7 +408,7 @@ describe('artifacts list page', () => {
     // Retry reloads with the current filters and no cursor.
     (err.querySelector('sl-button') as HTMLElement).click();
     await settle(el);
-    expect(list.urls[2].get('owner')).toBe('me');
+    expect(list.urls[2].get('q')).toBe('is:mine');
     expect(list.urls[2].get('cursor')).toBeNull();
   });
 
@@ -425,15 +431,15 @@ describe('artifacts list page', () => {
     expect(listUrls(m).at(-1)!.get('cursor')).toBe('c1.more');
   });
 
-  it('shows the loaded count, links the home project and labels the search box', async () => {
+  it('shows the loaded count, links the home project and renders the filter box', async () => {
     mockFetch({ '': { artifacts: [item(1), item(2)], nextCursor: 'c1.x' } });
     const el = await mount(true);
     expect(el.shadowRoot!.querySelector('.count')!.textContent).toBe('Showing 2');
     const projectLink = rows(el)[0].querySelectorAll('a')[1];
     expect(projectLink.getAttribute('href')).toBe('/projects/proj-1');
-    expect(el.shadowRoot!.querySelector('sl-input')!.getAttribute('aria-label')).toBe(
-      'Search artifacts'
-    );
+    const box = el.shadowRoot!.querySelector('scion-filter-box');
+    expect(box).not.toBeNull();
+    expect(box!.getAttribute('view')).toBe('artifacts');
   });
 
   it('never shows another user’s email as their name', async () => {
@@ -469,6 +475,7 @@ describe('artifacts list page lifecycle', () => {
   afterEach(() => {
     document.body.innerHTML = '';
     vi.unstubAllGlobals();
+    window.history.replaceState({}, '', '/artifacts');
     delete window.__SCION_FEATURES__;
   });
 
@@ -556,9 +563,9 @@ async function mountNoSettle(): Promise<ScionPageArtifacts> {
 }
 
 function tickOwned(el: ScionPageArtifacts): void {
-  const owned = el.shadowRoot!.querySelector('sl-checkbox') as HTMLElement & { checked: boolean };
-  owned.checked = !owned.checked;
-  owned.dispatchEvent(new Event('sl-change'));
+  const chips = Array.from(el.shadowRoot!.querySelectorAll<HTMLButtonElement>('.filter-chip'));
+  const owned = chips.find((c) => c.textContent?.includes('Owned by me'))!;
+  owned.click();
 }
 
 function loadMoreButton(el: ScionPageArtifacts): HTMLElement | null {
@@ -573,6 +580,7 @@ describe('artifacts list page sharing', () => {
   afterEach(() => {
     document.body.innerHTML = '';
     vi.unstubAllGlobals();
+    window.history.replaceState({}, '', '/artifacts');
     delete window.__SCION_FEATURES__;
   });
 
@@ -594,24 +602,20 @@ describe('artifacts list page sharing', () => {
       'Shared with you',
     ]);
 
-    const [owned, shared] = Array.from(el.shadowRoot!.querySelectorAll('sl-checkbox')) as Array<
-      HTMLElement & { checked: boolean }
-    >;
+    const chips = Array.from(el.shadowRoot!.querySelectorAll<HTMLButtonElement>('.filter-chip'));
+    const owned = chips.find((c) => c.textContent?.includes('Owned by me'))!;
+    const shared = chips.find((c) => c.textContent?.includes('Shared with me'))!;
     expect(shared.textContent).toContain('Shared with me');
-    shared.checked = true;
-    shared.dispatchEvent(new Event('sl-change'));
+    shared.click();
     await settle(el);
     let last = listUrls(m).at(-1)!;
-    expect(last.get('shared')).toBe('1');
-    expect(last.get('owner')).toBeNull();
+    expect(last.get('q')).toBe('is:shared');
 
     // The two filters exclude each other.
-    owned.checked = true;
-    owned.dispatchEvent(new Event('sl-change'));
+    owned.click();
     await settle(el);
     last = listUrls(m).at(-1)!;
-    expect(last.get('owner')).toBe('me');
-    expect(last.get('shared')).toBeNull();
+    expect(last.get('q')).toBe('is:mine');
   });
 
   it('marks rows whose project was deleted and offers Move only to who may move', async () => {
@@ -901,5 +905,182 @@ describe('artifacts list page: New artifact (ptone/scion#5477)', () => {
     const m = mockPublish([GLOBAL], new Set(['g-1']));
     await mount(false);
     expect(m.urls).toEqual([]);
+  });
+});
+
+describe('artifacts list page unified filter box', () => {
+  beforeAll(async () => {
+    await import('./artifacts.js');
+  }, 30_000);
+
+  afterEach(() => {
+    document.body.innerHTML = '';
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+    window.history.replaceState({}, '', '/artifacts');
+    delete window.__SCION_FEATURES__;
+  });
+
+  async function mountWithDialect(initialSearch = ''): Promise<ScionPageArtifacts> {
+    window.history.replaceState({}, '', `/artifacts${initialSearch}`);
+    window.__SCION_FEATURES__ = { 'hub.artifacts': true };
+    const el = document.createElement('scion-page-artifacts') as ScionPageArtifacts;
+    el.pageData = {
+      path: '/artifacts',
+      title: 'Artifacts',
+      user: { id: ME, email: 'me@example.com', name: 'Me' },
+    } as ScionPageArtifacts['pageData'];
+    document.body.appendChild(el);
+    await settle(el);
+    return el;
+  }
+
+  it('renders <scion-filter-box> and query-editing chips instead of legacy select/checkboxes', async () => {
+    const m = mockFetch({ '': { artifacts: [item(1)] } });
+    const el = await mountWithDialect();
+    const box = el.shadowRoot!.querySelector('scion-filter-box') as HTMLElement & {
+      view: string;
+      value: string;
+    };
+    expect(box).not.toBeNull();
+    expect(box.view).toBe('artifacts');
+    expect(el.shadowRoot!.querySelector('sl-select')).toBeNull();
+    expect(el.shadowRoot!.querySelector('sl-checkbox')).toBeNull();
+
+    const chips = Array.from(el.shadowRoot!.querySelectorAll<HTMLButtonElement>('.filter-chip'));
+    expect(chips.map((c) => c.textContent?.trim())).toEqual([
+      'Review on latest',
+      'Owned by me',
+      'Shared with me',
+    ]);
+    expect(chips.every((c) => c.getAttribute('aria-pressed') === 'false')).toBe(true);
+
+    // Click "Review on latest" -> adds is:reviewed and reloads with q=is:reviewed (no legacy params).
+    chips[0].click();
+    await settle(el);
+    expect(box.value).toBe('is:reviewed');
+    expect(chips[0].getAttribute('aria-pressed')).toBe('true');
+    expect(new URLSearchParams(window.location.search).get('q')).toBe('is:reviewed');
+    let last = listUrls(m).at(-1)!;
+    expect(last.get('q')).toBe('is:reviewed');
+    expect(last.get('review_on_latest')).toBeNull();
+    expect(last.get('review_pending')).toBeNull();
+
+    // Click "Owned by me" -> adds is:mine alongside is:reviewed.
+    chips[1].click();
+    await settle(el);
+    expect(box.value).toBe('is:mine is:reviewed');
+    expect(chips[0].getAttribute('aria-pressed')).toBe('true');
+    expect(chips[1].getAttribute('aria-pressed')).toBe('true');
+
+    // Click "Shared with me" -> replaces mutually exclusive is:mine with is:shared, keeping is:reviewed.
+    chips[2].click();
+    await settle(el);
+    expect(box.value).toBe('is:shared is:reviewed');
+    expect(chips[1].getAttribute('aria-pressed')).toBe('false');
+    expect(chips[2].getAttribute('aria-pressed')).toBe('true');
+    last = listUrls(m).at(-1)!;
+    expect(last.get('q')).toBe('is:reviewed is:shared');
+    expect(last.get('shared')).toBeNull();
+    expect(last.get('owner')).toBeNull();
+
+    // Clicking "Shared with me" again toggles it off, leaving is:reviewed.
+    chips[2].click();
+    await settle(el);
+    expect(box.value).toBe('is:reviewed');
+  });
+
+  it('restores ?q= from the URL on load and updates on filter-commit', async () => {
+    const m = mockFetch({ '': { artifacts: [item(1)] } });
+    const el = await mountWithDialect('?q=project%3Aweb-app');
+    const box = el.shadowRoot!.querySelector('scion-filter-box') as HTMLElement & {
+      value: string;
+    };
+    expect(box.value).toBe('project:web-app');
+    expect(listUrls(m)[0].get('q')).toBe('project:web-app');
+
+    // Commit a new query from the filter box.
+    box.dispatchEvent(
+      new CustomEvent('filter-commit', {
+        detail: {
+          value: 'is:reviewed report',
+          query: {
+            mode: 'structured',
+            terms: [{ key: 'is', values: ['reviewed'], negate: false, offset: 0, length: 11 }],
+            text: 'report',
+          },
+          serverQ: 'is:reviewed report',
+        },
+        bubbles: true,
+        composed: true,
+      })
+    );
+    await settle(el);
+    expect(new URLSearchParams(window.location.search).get('q')).toBe('is:reviewed report');
+    expect(listUrls(m).at(-1)!.get('q')).toBe('is:reviewed report');
+  });
+
+  it('toggles is: flags while preserving other terms and quoted text', () => {
+    const schema = getViewSchema('artifacts') as ViewSchema;
+    expect(hasIsFlagInQuery('is:reviewed project:p1', 'reviewed', schema)).toBe(true);
+    expect(hasIsFlagInQuery('-is:reviewed project:p1', 'reviewed', schema)).toBe(false);
+    expect(toggleIsFlagInQuery('', 'reviewed', [], schema)).toBe('is:reviewed');
+    expect(toggleIsFlagInQuery('is:reviewed project:p1', 'reviewed', [], schema)).toBe(
+      'project:p1'
+    );
+    expect(toggleIsFlagInQuery('is:mine project:p1', 'shared', ['mine'], schema)).toBe(
+      'is:shared project:p1'
+    );
+    expect(toggleIsFlagInQuery('report', 'mine', ['shared'], schema)).toBe('is:mine report');
+  });
+
+  it('migrates legacy drill-in params to ?q=, strips them from URL, and stays clear after reload', async () => {
+    const m = mockFetch({ '': { artifacts: [item(1)] } });
+    const el = await mountWithDialect('?review_pending=1&owner=me');
+    const box = el.shadowRoot!.querySelector('scion-filter-box') as HTMLElement & {
+      value: string;
+    };
+    expect(box.value).toBe('is:reviewed is:mine');
+    const paramsAfterMount = new URLSearchParams(window.location.search);
+    expect(paramsAfterMount.get('q')).toBe('is:reviewed is:mine');
+    expect(paramsAfterMount.get('review_pending')).toBeNull();
+    expect(paramsAfterMount.get('owner')).toBeNull();
+    expect(listUrls(m)[0].get('q')).toBe('is:mine is:reviewed');
+
+    // Clear the filter via filter-commit and simulate a reload (remount).
+    box.dispatchEvent(
+      new CustomEvent('filter-commit', {
+        detail: { value: '', query: { mode: 'text', text: '' }, serverQ: '' },
+        bubbles: true,
+        composed: true,
+      })
+    );
+    await settle(el);
+    expect(window.location.search).toBe('');
+
+    el.remove();
+    const reloaded = document.createElement('scion-page-artifacts') as ScionPageArtifacts;
+    reloaded.pageData = {
+      path: '/artifacts',
+      title: 'Artifacts',
+      user: { id: ME, email: 'me@example.com', name: 'Me' },
+    } as ScionPageArtifacts['pageData'];
+    document.body.appendChild(reloaded);
+    await settle(reloaded);
+    const reloadedBox = reloaded.shadowRoot!.querySelector('scion-filter-box') as HTMLElement & {
+      value: string;
+    };
+    expect(reloadedBox.value).toBe('');
+    expect(listUrls(m).at(-1)!.get('q')).toBeNull();
+  });
+
+  it('prefers ?q= over legacy drill-in params when both are present', async () => {
+    const m = mockFetch({ '': { artifacts: [item(1)] } });
+    const el = await mountWithDialect('?q=project%3Aweb-app&review_pending=1&owner=me');
+    const box = el.shadowRoot!.querySelector('scion-filter-box') as HTMLElement & {
+      value: string;
+    };
+    expect(box.value).toBe('project:web-app');
+    expect(listUrls(m)[0].get('q')).toBe('project:web-app');
   });
 });

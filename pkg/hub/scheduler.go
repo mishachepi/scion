@@ -325,6 +325,15 @@ func (s *Scheduler) fireAction(ctx context.Context, req hubfire.FireRequest) hub
 // Tick-Zero Behavior: All recurring handlers registered before Start run
 // immediately on startup (tick 0) because 0 % N == 0 for any interval N.
 // This is intentional.
+//
+// Shared Concurrency Budget: All recurring handlers share the scheduler's
+// Hub-wide MaxConcurrency semaphore (default 2 slots, shared across all ticks).
+// Each invocation runs with a 55-second timeout and holds a slot for its full
+// wall-time, so handlers should do brief, bounded work (not slow per-row
+// network I/O that occupies a slot for tens of seconds and delays every other
+// recurring job). For heavier or long-running work, process bounded batches per
+// tick or run on a dedicated loop outside the shared semaphore (see
+// RegisterLaunchReaper).
 func (s *Scheduler) RegisterRecurring(name string, intervalMinutes int, fn func(ctx context.Context)) {
 	s.registerRecurring(name, intervalMinutes, fn, false)
 }
@@ -409,6 +418,17 @@ func (s *Scheduler) UnregisterRecurring(name string) {
 	s.recurring = filtered
 }
 
+// ActiveContext returns the scheduler's lifecycle context while the scheduler
+// is started and not stopped, or nil otherwise.
+func (s *Scheduler) ActiveContext() context.Context {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.started || s.stopped || s.runCtx == nil || s.runCtx.Err() != nil {
+		return nil
+	}
+	return s.runCtx
+}
+
 // RegisterRecurringSingleton registers a recurring handler that runs on AT MOST
 // ONE replica per tick, guarded by a cluster-wide advisory lock keyed by key.
 //
@@ -419,6 +439,14 @@ func (s *Scheduler) UnregisterRecurring(name string) {
 //
 // If the store does not implement store.AdvisoryLocker, the handler runs
 // unguarded (correct for a single replica).
+//
+// Shared Concurrency Budget: Like RegisterRecurring, handlers registered here
+// share the scheduler's Hub-wide MaxConcurrency semaphore (default 2 slots,
+// shared across all ticks) and run with a 55-second timeout. Keep handler
+// wall-time short so slow per-row network I/O does not hold a slot for tens of
+// seconds and starve other recurring jobs; for long-running work, use bounded
+// batches per tick or a dedicated goroutine/ticker outside the shared semaphore
+// (see RegisterLaunchReaper).
 //
 // Like RegisterRecurring, it must be called before Start.
 func (s *Scheduler) RegisterRecurringSingleton(name string, intervalMinutes int, key store.AdvisoryLockKey, fn func(ctx context.Context)) {
@@ -528,7 +556,7 @@ func (s *Scheduler) runLaunchReaperLoop(ctx context.Context, reg *launchReaperRe
 func (s *Scheduler) runLaunchReaperTick(ctx context.Context, fn func(ctx context.Context)) {
 	defer func() {
 		if r := recover(); r != nil {
-			s.log.Error("Scheduler: launch reaper tick panicked", "panic", r)
+			s.log.Error("Scheduler: launch reaper tick panicked", "panic_type", fmt.Sprintf("%T", r))
 		}
 	}()
 	fn(ctx)
@@ -609,10 +637,12 @@ func (s *Scheduler) Start(ctx context.Context) {
 // and waits for the root ticker goroutine, recurring handler goroutines
 // spawned by runRecurringHandlers and UpsertRecurringSingleton (pending jitter
 // and semaphore waits abort immediately without running the handler; handlers
-// already in flight finish), and the launch reaper's dedicated goroutine to
-// exit. Recurring wake fires (ptone/scion#7734) run off the evaluator on
-// detached contexts, and the hub's teardown joins them
-// (Server.scheduledDetachedFires). It is safe to call Stop multiple times.
+// already in flight finish), in-flight non-detached one-shot event fires, and
+// the launch reaper's dedicated goroutine to exit. Detached wake fires
+// (recurring and one-shot, ptone/scion#7734, ptone/scion#7791) run on detached
+// contexts and are bounded and joined by the hub's teardown
+// (Server.scheduledDetachedFires) rather than s.wg, so Stop cannot block
+// ahead of stopScheduledDetachedFires. It is safe to call Stop multiple times.
 func (s *Scheduler) Stop() {
 	s.halt()
 	s.wg.Wait()
@@ -759,7 +789,7 @@ func (s *Scheduler) launchRecurringHandler(ctx context.Context, handler Recurrin
 			defer func() {
 				if r := recover(); r != nil {
 					s.log.Error("Scheduler: recurring handler panicked",
-						"name", handler.Name, "panic", r)
+						"name", handler.Name, "panic_type", fmt.Sprintf("%T", r))
 				}
 			}()
 			handler.Fn(handlerCtx)
@@ -793,6 +823,21 @@ func (s *Scheduler) loadPersistedTimers(ctx context.Context) {
 
 	for _, evt := range events {
 		if evt.FireAt.Before(now) || evt.FireAt.Equal(now) {
+			// Detached fires on a hub-wired scheduler are bounded and joined
+			// by Server.scheduledDetachedFires in teardown, which runs after
+			// Scheduler.Stop(); tracking them in s.wg would block Stop() for
+			// the full wake budget before stopScheduledDetachedFires can abort
+			// them.
+			trackWG := s.srv == nil || !s.eventFireDetaches(evt)
+			s.mu.Lock()
+			if s.stopped || ctx.Err() != nil {
+				s.mu.Unlock()
+				break
+			}
+			if trackWG {
+				s.wg.Add(1)
+			}
+			s.mu.Unlock()
 			// Expired while Hub was down — execute immediately
 			expiredCount++
 			staleness := now.Sub(evt.FireAt)
@@ -801,11 +846,18 @@ func (s *Scheduler) loadPersistedTimers(ctx context.Context) {
 				"type", evt.EventType,
 				"scheduledFor", evt.FireAt.UTC().Format(time.RFC3339),
 				"staleness", staleness.Truncate(time.Second).String())
-			go s.fireEvent(ctx, evt, true)
+			go func(e store.ScheduledEvent, tracked bool) {
+				if tracked {
+					defer s.wg.Done()
+				}
+				s.fireEvent(ctx, e, true)
+			}(evt, trackWG)
 		} else {
 			// Schedule for the future
+			if !s.scheduleTimer(ctx, evt) {
+				break
+			}
 			scheduledCount++
-			s.scheduleTimer(ctx, evt)
 		}
 	}
 
@@ -816,31 +868,63 @@ func (s *Scheduler) loadPersistedTimers(ctx context.Context) {
 }
 
 // scheduleTimer creates a time.AfterFunc timer for the given event and tracks
-// it in the in-memory timer map.
-func (s *Scheduler) scheduleTimer(ctx context.Context, evt store.ScheduledEvent) {
+// it in the in-memory timer map. It returns false without arming a timer if
+// the scheduler has already stopped or ctx is done.
+func (s *Scheduler) scheduleTimer(ctx context.Context, evt store.ScheduledEvent) bool {
 	delay := time.Until(evt.FireAt)
 	if delay < 0 {
 		delay = 0
 	}
 
-	timerCtx, cancel := context.WithCancel(ctx)
+	s.mu.Lock()
+	if s.stopped || ctx.Err() != nil {
+		s.mu.Unlock()
+		return false
+	}
 
+	timerCtx, cancel := context.WithCancel(ctx)
+	var st *scheduledTimer
 	timer := time.AfterFunc(delay, func() {
 		defer cancel()
-		s.fireEvent(timerCtx, evt, false)
+
+		// Detached fires on a hub-wired scheduler are owned by
+		// Server.scheduledDetachedFires rather than s.wg so Scheduler.Stop()
+		// cannot wait out the wake budget ahead of stopScheduledDetachedFires.
+		trackWG := s.srv == nil || !s.eventFireDetaches(evt)
 		s.mu.Lock()
-		delete(s.timers, evt.ID)
+		if s.stopped || timerCtx.Err() != nil {
+			if s.timers[evt.ID] == st {
+				delete(s.timers, evt.ID)
+			}
+			s.mu.Unlock()
+			return
+		}
+		if trackWG {
+			s.wg.Add(1)
+		}
+		s.mu.Unlock()
+
+		if trackWG {
+			defer s.wg.Done()
+		}
+		s.fireEvent(timerCtx, evt, false)
+
+		s.mu.Lock()
+		if s.timers[evt.ID] == st {
+			delete(s.timers, evt.ID)
+		}
 		s.mu.Unlock()
 	})
 
-	s.mu.Lock()
-	s.timers[evt.ID] = &scheduledTimer{
+	st = &scheduledTimer{
 		ID:     evt.ID,
 		Timer:  timer,
 		FireAt: evt.FireAt,
 		Cancel: cancel,
 	}
+	s.timers[evt.ID] = st
 	s.mu.Unlock()
+	return true
 }
 
 // fireEvent executes the event handler with panic recovery and updates the
@@ -921,9 +1005,9 @@ func (s *Scheduler) fireEvent(ctx context.Context, evt store.ScheduledEvent, was
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
-				errMsg = fmt.Sprintf("handler panicked: %v", r)
+				errMsg = "handler panicked"
 				s.log.Error("Scheduler: event handler panicked",
-					"eventID", evt.ID, "type", evt.EventType, "panic", r)
+					"eventID", evt.ID, "type", evt.EventType, "panic_type", fmt.Sprintf("%T", r))
 			}
 		}()
 
@@ -1064,7 +1148,9 @@ func (s *Scheduler) ScheduleEvent(ctx context.Context, evt store.ScheduledEvent)
 
 	// Schedule in memory using the long-lived server context so the timer
 	// callback is not cancelled when the originating HTTP request completes.
+	s.mu.Lock()
 	timerCtx := s.ctx
+	s.mu.Unlock()
 	if timerCtx == nil {
 		timerCtx = context.Background()
 	}
@@ -1085,7 +1171,9 @@ func (s *Scheduler) ScheduleEventVia(ctx context.Context, evt store.ScheduledEve
 	if err := create(ctx, &evt); err != nil {
 		return err
 	}
+	s.mu.Lock()
 	timerCtx := s.ctx
+	s.mu.Unlock()
 	if timerCtx == nil {
 		timerCtx = context.Background()
 	}
@@ -1141,16 +1229,21 @@ func (s *Scheduler) Status() SchedulerStatus {
 	}
 }
 
-// CancelEvent cancels a pending scheduled event. The in-memory timer is
-// stopped and the database record is marked as cancelled.
+// CancelEvent cancels a pending scheduled event. The database record is marked
+// as cancelled first; the in-memory timer is stopped only if that cancel
+// succeeds, so a failed cancel (including an event already claimed and firing
+// in flight) leaves the timer and any running handler untouched.
 func (s *Scheduler) CancelEvent(ctx context.Context, id string) error {
-	s.StopEventTimer(id)
-
 	if s.store == nil {
 		return fmt.Errorf("scheduler has no store configured")
 	}
 
-	return s.store.CancelScheduledEvent(ctx, id)
+	if err := s.store.CancelScheduledEvent(ctx, id); err != nil {
+		return err
+	}
+
+	s.StopEventTimer(id)
+	return nil
 }
 
 // StopEventTimer stops and forgets the in-memory timer of a scheduled event,

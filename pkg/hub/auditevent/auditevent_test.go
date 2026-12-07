@@ -115,6 +115,9 @@ func TestCatalogRejectsEveryUndeclaredPhaseOutcomePair(t *testing.T) {
 					if entry.Family == BrokerFamily {
 						event = validBrokerEnvelopeFixture(entry.Action)
 					}
+					if entry.Family == SCIMFamily {
+						event = validSCIMEnvelopeFixture(entry.Action)
+					}
 					event.Family = entry.Family
 					event.Action = entry.Action
 					event.Phase = phase
@@ -1239,7 +1242,7 @@ func assertValidationErrorDoesNotRetain(t *testing.T, err error, field, rule, ca
 }
 
 // catalogEntryCount is the number of declared catalog actions.
-const catalogEntryCount = 11
+const catalogEntryCount = 21
 
 // catalogIndex returns the position of family/action in an enumerated
 // catalog snapshot, so tests do not depend on declaration order.
@@ -1270,4 +1273,38 @@ func validCreateEvent(t *testing.T) EnvelopeV1 {
 	)
 	require.NoError(t, err)
 	return event
+}
+
+func TestRequestRefClientValidationAndRender(t *testing.T) {
+	t.Run("valid_client_renders", func(t *testing.T) {
+		ev := validCreateEvent(t)
+		ev.Request = &RequestRef{ID: ev.CorrelationID, Method: "POST", Route: "/api/v1/messages", Client: "mcp"}
+		raw, err := Render(ev)
+		require.NoError(t, err)
+		var decoded map[string]any
+		require.NoError(t, json.Unmarshal(raw, &decoded))
+		reqMap, ok := decoded["request"].(map[string]any)
+		require.True(t, ok, "expected request object in rendered envelope")
+		assert.Equal(t, "mcp", reqMap["client"])
+	})
+
+	t.Run("control_chars_rejected", func(t *testing.T) {
+		ev := validCreateEvent(t)
+		ev.Request = &RequestRef{Client: "mcp\r\ninjected"}
+		err := Validate(ev)
+		require.Error(t, err)
+		var ve *ValidationError
+		require.ErrorAs(t, err, &ve)
+		assert.Equal(t, "request.client", ve.Field)
+	})
+
+	t.Run("over_64_bytes_rejected", func(t *testing.T) {
+		ev := validCreateEvent(t)
+		ev.Request = &RequestRef{Client: strings.Repeat("a", 65)}
+		err := Validate(ev)
+		require.Error(t, err)
+		var ve *ValidationError
+		require.ErrorAs(t, err, &ve)
+		assert.Equal(t, "request.client", ve.Field)
+	})
 }

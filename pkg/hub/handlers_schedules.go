@@ -15,9 +15,12 @@
 package hub
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -57,6 +60,9 @@ type CreateScheduleRequest struct {
 	Command        []string `json:"command,omitempty"`
 	TimeoutSeconds int      `json:"timeoutSeconds,omitempty"`
 	CaptureOutput  string   `json:"captureOutput,omitempty"`
+
+	// Actions is refused on schedules until Stage 4 convergence (action-arrays §1).
+	Actions json.RawMessage `json:"actions,omitempty"`
 }
 
 // UpdateScheduleRequest is the API request for updating a recurring schedule.
@@ -76,6 +82,9 @@ type UpdateScheduleRequest struct {
 	Command        []string `json:"command,omitempty"`
 	TimeoutSeconds *int     `json:"timeoutSeconds,omitempty"`
 	CaptureOutput  *string  `json:"captureOutput,omitempty"`
+
+	// Actions is refused on schedules until Stage 4 convergence (action-arrays §1).
+	Actions json.RawMessage `json:"actions,omitempty"`
 }
 
 // ScheduleListScopeCaller indicates that a list response is filtered to rows
@@ -152,13 +161,13 @@ func (s *Server) handleSchedules(w http.ResponseWriter, r *http.Request, project
 				MethodNotAllowed(w, http.MethodGet, http.MethodPatch, http.MethodDelete)
 				return
 			}
-		case "pause", "resume":
+		case "pause", "resume", "run":
 			if r.Method != http.MethodPost {
 				MethodNotAllowed(w, http.MethodPost)
 				return
 			}
 			authzAction = ActionUpdate
-			authoring = subAction == "resume"
+			authoring = subAction == "resume" || subAction == "run"
 		case "history":
 			if r.Method != http.MethodGet {
 				MethodNotAllowed(w, http.MethodGet)
@@ -237,6 +246,8 @@ func (s *Server) handleSchedules(w http.ResponseWriter, r *http.Request, project
 		s.pauseSchedule(w, r, projectID, scheduleID, creatorRevision)
 	case "resume":
 		s.resumeSchedule(w, r, projectID, scheduleID)
+	case "run":
+		s.runScheduleNow(w, r, projectID, scheduleID)
 	case "history":
 		s.getScheduleHistory(w, r, projectID, scheduleID)
 	}
@@ -248,6 +259,10 @@ func (s *Server) createSchedule(w http.ResponseWriter, r *http.Request, projectI
 	r.Body = http.MaxBytesReader(w, r.Body, scheduleRequestBodyLimit)
 	if err := readJSON(r, &req); err != nil {
 		BadRequest(w, "Invalid request body: "+err.Error())
+		return
+	}
+	if len(bytes.TrimSpace(req.Actions)) > 0 && !bytes.Equal(bytes.TrimSpace(req.Actions), []byte("null")) {
+		ValidationError(w, "actions is not supported for schedules", map[string]any{"field": "actions"})
 		return
 	}
 
@@ -492,6 +507,10 @@ func (s *Server) loadScheduleForProject(w http.ResponseWriter, r *http.Request, 
 	return schedule, true
 }
 
+// scheduleTargetScanPageSize is the batch size used when scanning a project's
+// schedules to match payload targets for the targetAgentId list filter.
+const scheduleTargetScanPageSize = 200
+
 // listSchedules handles GET /api/v1/projects/{projectId}/schedules
 func (s *Server) listSchedules(w http.ResponseWriter, r *http.Request, projectID string) {
 	query := r.URL.Query()
@@ -511,7 +530,18 @@ func (s *Server) listSchedules(w http.ResponseWriter, r *http.Request, projectID
 		ProjectID:        projectID,
 		Status:           query.Get("status"),
 		Name:             query.Get("name"),
+		CreatedBy:        query.Get("createdBy"),
 		InitiatorAgentID: agentID,
+	}
+
+	targetAgentID := query.Get("targetAgentId")
+	if targetAgentID != "" {
+		if query.Get("cursor") != "" {
+			ValidationError(w, "cursor cannot be combined with targetAgentId", nil)
+			return
+		}
+		s.listSchedulesByTargetAgent(w, r, projectID, scope, filter, targetAgentID)
+		return
 	}
 
 	result, err := s.store.ListSchedules(r.Context(), filter, listOptionsFromQuery(query))
@@ -526,6 +556,59 @@ func (s *Server) listSchedules(w http.ResponseWriter, r *http.Request, projectID
 		Schedules:  scheduleResponses(s.newExecRevealer(r.Context()), schedules),
 		NextCursor: result.NextCursor,
 		TotalCount: totalCount,
+		ServerTime: time.Now().UTC(),
+	})
+}
+
+// listSchedulesByTargetAgent filters a project's schedules to those targeting
+// targetAgentID (message by agentId or same-project slug, or exec by agentId),
+// preserving the same read authorization and exec redaction as listSchedules.
+//
+// This filter is unpaginated: because payload targets are stored inside JSON
+// rather than an indexed column, it scans the project's schedules in batches
+// of scheduleTargetScanPageSize, ignores limit, rejects cursor (handled by the
+// caller with 400), and returns every matching schedule in one response with
+// NextCursor omitted.
+func (s *Server) listSchedulesByTargetAgent(
+	w http.ResponseWriter,
+	r *http.Request,
+	projectID, scope string,
+	filter store.ScheduleFilter,
+	targetAgentID string,
+) {
+	ctx := r.Context()
+	targetAgent := &store.Agent{ID: targetAgentID, ProjectID: projectID}
+	if a, err := s.store.GetAgent(ctx, targetAgentID); err == nil && a != nil && a.ProjectID == projectID {
+		targetAgent = a
+	} else if err != nil && !errors.Is(err, store.ErrNotFound) {
+		writeErrorFromErr(w, err, "")
+		return
+	}
+
+	opts := store.ListOptions{Limit: scheduleTargetScanPageSize, SkipTotalCount: true}
+	matched := make([]store.Schedule, 0)
+	for {
+		page, err := s.store.ListSchedules(ctx, filter, opts)
+		if err != nil {
+			writeErrorFromErr(w, err, "")
+			return
+		}
+		visible, _ := visibleScheduledRows(ctx, s, projectID, page.Items, 0, scheduleRow)
+		for _, sched := range visible {
+			if scheduleTargetsAgent(sched, targetAgent) {
+				matched = append(matched, sched)
+			}
+		}
+		if page.NextCursor == "" || page.NextCursor == opts.Cursor {
+			break
+		}
+		opts.Cursor = page.NextCursor
+	}
+
+	writeJSON(w, http.StatusOK, ListSchedulesResponse{
+		Scope:      scope,
+		Schedules:  scheduleResponses(s.newExecRevealer(ctx), matched),
+		TotalCount: len(matched),
 		ServerTime: time.Now().UTC(),
 	})
 }
@@ -562,6 +645,10 @@ func (s *Server) updateSchedule(w http.ResponseWriter, r *http.Request, projectI
 	r.Body = http.MaxBytesReader(w, r.Body, scheduleRequestBodyLimit)
 	if err := readJSON(r, &req); err != nil {
 		BadRequest(w, "Invalid request body: "+err.Error())
+		return
+	}
+	if len(bytes.TrimSpace(req.Actions)) > 0 && !bytes.Equal(bytes.TrimSpace(req.Actions), []byte("null")) {
+		ValidationError(w, "actions is not supported for schedules", map[string]any{"field": "actions"})
 		return
 	}
 	if req.EventType != "" && !s.scheduledEventTypeSupported(req.EventType) {
@@ -1067,6 +1154,170 @@ func (s *Server) resumeSchedule(w http.ResponseWriter, r *http.Request, projectI
 		s.auditScheduledExec(r.Context(), newScheduleExecAuthoringAudit(r.Context(), ScheduledExecAuditResume, *schedule, execPayload))
 	}
 	writeJSON(w, http.StatusOK, scheduleResponse(s.newExecRevealer(r.Context()), *schedule))
+}
+
+// runScheduleNow handles POST /api/v1/projects/{projectId}/schedules/{id}/run.
+// It fires the recurring schedule once immediately under the caller's live
+// authority, records the materialized event with Manual=true, and leaves the
+// schedule's cron timing (NextRunAt), status, and stored attribution untouched.
+func (s *Server) runScheduleNow(w http.ResponseWriter, r *http.Request, projectID, scheduleID string) {
+	schedule, ok := s.loadScheduleForProject(w, r, projectID, scheduleID)
+	if !ok {
+		return
+	}
+	if !s.authorizeScheduledEventRow(w, r, projectID, ActionUpdate, scheduleRow(schedule)) {
+		return
+	}
+
+	// Re-authorize the caller live for the schedule's event type (same rules as
+	// resumeSchedule, minus active-schedule quota since a manual run does not
+	// add an active schedule). This prevents a caller with scheduled_event.update
+	// from triggering an exec/message/dispatch_agent run under another author's
+	// broader authority.
+	var execPayload *scheduledExecPayload
+	switch schedule.EventType {
+	case "dispatch_agent":
+		if !s.authorizeScheduledDispatchAgentAuthoring(w, r) {
+			return
+		}
+		if !s.authorizeAgentCreate(w, r, projectID) {
+			return
+		}
+	case "message":
+		if !s.authorizeScheduledMessageAuthoring(w, r, projectID, schedule.Payload, "", "") {
+			return
+		}
+	case scheduledEventTypeExec:
+		if !s.execSchedulesEnabled() {
+			ValidationError(w, fmt.Sprintf("unsupported event type: %s (supported: %s)", schedule.EventType, s.supportedScheduledEventTypes()), nil)
+			return
+		}
+		var err error
+		execPayload, err = decodeScheduledExecPayload(schedule.Payload)
+		if err != nil {
+			BadRequest(w, err.Error())
+			return
+		}
+		if execPayload.AgentID != "" {
+			execPayload.AgentName = ""
+		}
+		if _, ok := s.authorizeScheduledExecAuthoringOpts(w, r, projectID, execPayload, schedule.ID, false); !ok {
+			return
+		}
+	default:
+		ValidationError(w, fmt.Sprintf("unsupported event type: %s (supported: %s)", schedule.EventType, s.supportedScheduledEventTypes()), nil)
+		return
+	}
+
+	ceiling, ok := s.revisionAuthorityCeiling(w, r, projectID, ActionUpdate)
+	if !ok {
+		return
+	}
+
+	// Prevent concurrent manual runs on the same schedule from double-firing.
+	// For exec schedules, CreateScheduledExecRun also enforces a DB-level
+	// overlap lease across replicas and against concurrent cron ticks.
+	if !s.acquireManualScheduleRun(schedule.ID) {
+		Conflict(w, "a manual run is already in progress for this schedule")
+		return
+	}
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			s.releaseManualScheduleRun(schedule.ID)
+		}
+	}
+	defer release()
+
+	now := time.Now().UTC()
+	createdBy := ""
+	if identity := GetIdentityFromContext(r.Context()); identity != nil {
+		createdBy = identity.ID()
+	}
+
+	evt := store.ScheduledEvent{
+		ID:                   api.NewUUID(),
+		ProjectID:            schedule.ProjectID,
+		EventType:            schedule.EventType,
+		FireAt:               now,
+		Payload:              schedule.Payload,
+		Status:               store.ScheduledEventPending,
+		CreatedBy:            createdBy,
+		ScheduleID:           schedule.ID,
+		Manual:               true,
+		InitiatorAttribution: newInitiatorAttribution(r.Context()),
+		AuthorityCeiling:     ceiling,
+	}
+
+	detachedFire := s.scheduleFireDetaches(*schedule, evt)
+	execFire := schedule.EventType == scheduledEventTypeExec
+	if detachedFire {
+		if execFire {
+			evt.Status = store.ScheduledEventFired
+			firedAt := now
+			evt.FiredAt = &firedAt
+		} else {
+			evt.Status = store.ScheduledEventFiring
+			firedAt := now
+			evt.FiredAt = &firedAt
+		}
+	}
+
+	if err := s.store.CreateScheduledEvent(r.Context(), &evt); err != nil {
+		writeErrorFromErr(w, err, "")
+		return
+	}
+
+	log := slog.With("subsystem", "scheduler",
+		"schedule_id", schedule.ID, "schedule_name", schedule.Name,
+		"project_id", schedule.ProjectID, "manual", true, "event_id", evt.ID)
+
+	if detachedFire {
+		run := &detachedFireRun{eventID: evt.ID, scheduleID: schedule.ID, ranAt: now, isExec: execFire}
+		s.runningDetachedFires.add(run)
+		schedCopy := *schedule
+		evtCopy := evt
+		if s.scheduledDetachedFires.goTracked(func(trackCtx context.Context) {
+			defer s.releaseManualScheduleRun(schedCopy.ID)
+			defer s.runningDetachedFires.remove(run)
+			fireCtx, cancelFire := context.WithCancel(context.Background())
+			defer cancelFire()
+			stop := context.AfterFunc(trackCtx, cancelFire)
+			defer stop()
+			s.runScheduleFire(withScheduledFireAbort(fireCtx, trackCtx), log, schedCopy, evtCopy, now, time.Time{}, run)
+		}) {
+			// Ownership of the manual-run slot passed to the detached goroutine.
+			released = true
+			writeJSON(w, http.StatusAccepted, s.scheduledEventResponse(r.Context(), s.newExecRevealer(r.Context()), evt))
+			return
+		}
+		s.runningDetachedFires.remove(run)
+		recordCtx, cancelRecord := context.WithTimeout(context.WithoutCancel(r.Context()), scheduledEventRecordTimeout)
+		defer cancelRecord()
+		if execFire {
+			log.Warn("manual schedule run: " + execReasonShuttingDown)
+			_, _ = s.store.CompleteUnadmittedExecEvent(recordCtx, evt.ID, store.ScheduledEventFailed, execReasonShuttingDown, schedule.ID, now)
+		} else {
+			msg := errScheduledWakeShuttingDown.Error()
+			log.Warn("manual schedule run: " + msg)
+			_, _ = s.store.CompleteFiringScheduledEvent(recordCtx, evt.ID, store.ScheduledEventFailed, now, msg, schedule.ID, now)
+		}
+		writeError(w, http.StatusServiceUnavailable, ErrCodeUnavailable, "hub is shutting down", nil)
+		return
+	}
+
+	// Detach from request cancellation so a client disconnect after the event
+	// is persisted or delivered cannot abort status/run-count recording and
+	// strand the manual event in "pending" (which loadPersistedTimers would
+	// replay on restart). Values on r.Context() are preserved.
+	fireCtx := context.WithoutCancel(r.Context())
+	s.runScheduleFire(fireCtx, log, *schedule, evt, now, time.Time{}, nil)
+	reloaded, err := s.store.GetScheduledEvent(fireCtx, evt.ID)
+	if err == nil && reloaded != nil {
+		evt = *reloaded
+	}
+	writeJSON(w, http.StatusOK, s.scheduledEventResponse(fireCtx, s.newExecRevealer(fireCtx), evt))
 }
 
 // getScheduleHistory handles GET /api/v1/projects/{projectId}/schedules/{id}/history

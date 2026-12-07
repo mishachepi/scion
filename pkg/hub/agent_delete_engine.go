@@ -28,6 +28,8 @@ import (
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
+	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/artifacts"
 	"github.com/GoogleCloudPlatform/scion/pkg/runtime"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
@@ -88,6 +90,7 @@ const (
 	deletionOutcomeDeleted deletionOutcomeKind = iota + 1
 	deletionOutcomeFailed
 	deletionOutcomeLost
+	deletionOutcomeHeld
 )
 
 // deletionOutcome is sent exactly once on the engine's completion channel.
@@ -168,6 +171,16 @@ type agentDeletionPlan struct {
 	// deleted the run the broker reported holding (finalizeInDoubtDelete),
 	// for the soft finish to record. Nil otherwise.
 	retriedRun *retriedRunIDs
+	// wasHeld: true when this claim took over a row that was in
+	// DeletionStateHeld (P6.2 H3/O3). Non-forced retries on a held row stay
+	// held on generic broker errors instead of rolling back to failed/running.
+	wasHeld          bool
+	priorHoldSummary string
+	// forceAuditWritten: true only after the H4 force gate authorized
+	// project.trajectory.force_delete and synchronously wrote the
+	// MutationAudit + terminal capture_gap row (P6.2 R1). The engine grants
+	// store.DeletionHoldExitForce only when this flag is set.
+	forceAuditWritten bool
 }
 
 // agentDeleteParams are the caller's request parameters.
@@ -267,9 +280,11 @@ func (s *Server) claimAgentDeletion(ctx context.Context, agentID string, p agent
 	retention, retainFiles := s.softDeleteSettings()
 
 	var (
-		claim    int64
-		oldState string
-		req      store.DeletionRequestInfo
+		claim            int64
+		oldState         string
+		wasHeld          bool
+		priorHoldSummary string
+		req              store.DeletionRequestInfo
 		// fallback: req was derived because a finalizing row had no
 		// usable stored request (logged once the claim is confirmed).
 		fallback bool
@@ -285,6 +300,12 @@ func (s *Server) claimAgentDeletion(ctx context.Context, agentID string, p agent
 		Derive: func(cur *store.Agent, f *store.DeletionFields) {
 			claim = cur.DeletionClaim + 1
 			oldState = cur.DeletionState
+			wasHeld = cur.IsUnderCaptureHold()
+			if wasHeld {
+				priorHoldSummary = cur.DeletionError
+			} else {
+				priorHoldSummary = ""
+			}
 			fallback = false
 			// Capture prior once per delete attempt: a re-claim of an
 			// abandoned row keeps the original prior.
@@ -349,6 +370,24 @@ func (s *Server) claimAgentDeletion(ctx context.Context, agentID string, p agent
 					}
 					writeRequest()
 				}
+			} else if cur.IsUnderCaptureHold() && !p.force {
+				// Re-claim of a custody-held delete (retry singleton, plain
+				// DELETE retry, or crash-expired held retry): replay the
+				// stored deletion_request and keep DeletionRetryCount so
+				// exponential backoff advances if the broker still answers
+				// 409 capture_pending (P6.2 H3/H3a).
+				if stored, ok := storedDeletionRequest(cur); ok {
+					req = stored
+				} else {
+					req = store.DeletionRequestInfo{
+						DeleteFiles:  p.deleteFiles,
+						RemoveBranch: p.removeBranch,
+						Force:        false,
+						RequestedBy:  p.requestedBy,
+						Soft:         false,
+					}
+					writeRequest()
+				}
 			} else {
 				// Soft unless force, hard, no retention, or an incomplete
 				// async create (T1 §0c, evaluated on the post-claim row):
@@ -364,12 +403,15 @@ func (s *Server) claimAgentDeletion(ctx context.Context, agentID string, p agent
 					req.DeleteFiles = false
 				}
 				writeRequest()
+				zero := 0
+				f.RetryCount = &zero
+				f.ClearNextRetryAt = true
 			}
 		},
 	}
 
 	preds := []store.DeletionPredicate{
-		{States: []string{store.DeletionStateNone, store.DeletionStateFailed}, DeletedAtNull: true},
+		{States: []string{store.DeletionStateNone, store.DeletionStateFailed, store.DeletionStateHeld}, DeletedAtNull: true},
 		{States: []string{store.DeletionStateDeleting, store.DeletionStateFinalizing}, DeletedAtNull: true, LeaseExpiredBefore: &now},
 	}
 	for _, pred := range preds {
@@ -395,12 +437,14 @@ func (s *Server) claimAgentDeletion(ctx context.Context, agentID string, p agent
 		}
 		s.expireHeldMessagesForAgent(ctx, agentID, holdFailReasonAgentStopped)
 		return &agentDeletionPlan{
-			claim:        claim,
-			snapshot:     row,
-			req:          req,
-			prior:        row.ParseDeletionPrior(),
-			skipDispatch: oldState == store.DeletionStateFinalizing,
-			fallback:     fallback,
+			claim:            claim,
+			snapshot:         row,
+			req:              req,
+			prior:            row.ParseDeletionPrior(),
+			skipDispatch:     oldState == store.DeletionStateFinalizing,
+			fallback:         fallback,
+			wasHeld:          wasHeld,
+			priorHoldSummary: priorHoldSummary,
 		}, nil
 	}
 	return nil, nil
@@ -477,7 +521,7 @@ func (s *Server) runAgentDeletion(reqCtx context.Context, plan *agentDeletionPla
 		defer func() {
 			if rec := recover(); rec != nil {
 				s.agentLifecycleLog.Error("delete engine panicked",
-					"agent_id", plan.snapshot.ID, "claim", plan.claim, "finished", e.finished, "panic", fmt.Sprint(rec))
+					"agent_id", plan.snapshot.ID, "claim", plan.claim, "finished", e.finished, "panic_type", fmt.Sprintf("%T", rec))
 				if e.finished {
 					// The delete committed: report it, never "retry".
 					out = deletionOutcome{kind: deletionOutcomeDeleted}
@@ -567,7 +611,7 @@ func (e *deletionEngine) tailStep(name string, fn func()) {
 	defer func() {
 		if rec := recover(); rec != nil {
 			e.s.agentLifecycleLog.Error("delete engine: post-finish step panicked",
-				"agent_id", e.agentID(), "step", name, "panic", fmt.Sprint(rec))
+				"agent_id", e.agentID(), "step", name, "panic_type", fmt.Sprintf("%T", rec))
 		}
 	}()
 	fn()
@@ -615,7 +659,7 @@ func (e *deletionEngine) startRenewal() {
 				// Without renewal the lease lapses; stop the engine rather
 				// than let it act on a claim it may no longer hold.
 				e.s.agentLifecycleLog.Error("delete engine: lease renewal panicked",
-					"agent_id", e.agentID(), "claim", e.plan.claim, "panic", fmt.Sprint(rec))
+					"agent_id", e.agentID(), "claim", e.plan.claim, "panic_type", fmt.Sprintf("%T", rec))
 				e.cancel(errDeletionLeaseLapsing)
 			}
 		}()
@@ -715,10 +759,14 @@ const staleDispatchMessage = "the broker received the delete after its deadline 
 const managedDeleteFailedPrefix = "Failed to delete managed agent cloud resources: "
 
 // abandonWith abandons the claim (see abandon) and returns failed{abandoned}
-// with msg.
+// with msg, or held{capture_pending} when the row is under trajectory capture
+// custody hold (the store choke point restores held on abandon).
 func (e *deletionEngine) abandonWith(msg string) deletionOutcome {
 	e.stopRenewal()
 	e.abandon()
+	if e.plan.wasHeld {
+		return deletionOutcome{kind: deletionOutcomeHeld, code: store.DeletionCodeCapturePending, message: msg}
+	}
 	return deletionOutcome{kind: deletionOutcomeFailed, code: store.DeletionCodeAbandoned, message: msg}
 }
 
@@ -747,9 +795,21 @@ func (e *deletionEngine) run() deletionOutcome {
 	{
 		ctx, cancel := e.step(deleteShortStep)
 		finalizing := store.DeletionStateFinalizing
+		holdExit := store.DeletionHoldExitNone
+		switch {
+		case e.plan.req.Force:
+			// Only an explicitly authorized force that synchronously wrote
+			// its MutationAudit + terminal capture_gap row may exit a hold
+			// (P6.2 H3a/R1). An unaudited force never exits hold.
+			if e.plan.forceAuditWritten {
+				holdExit = store.DeletionHoldExitForce
+			}
+		case e.teardownConfirmed:
+			holdExit = store.DeletionHoldExitCompleted
+		}
 		n, err := s.store.UpdateAgentDeletion(ctx, agent.ID,
 			e.claimPred(store.DeletionStateDeleting, store.DeletionStateFinalizing),
-			store.DeletionFields{State: &finalizing})
+			store.DeletionFields{State: &finalizing, HoldExit: holdExit})
 		cancel()
 		if err != nil {
 			s.agentLifecycleLog.Error("delete engine: finalizing write failed",
@@ -801,6 +861,16 @@ func (e *deletionEngine) run() deletionOutcome {
 		return out
 	}
 
+	// Pass the deleted agent's live project artifacts to its nearest live
+	// eligible ancestor agent so parents can immediately request reviews and
+	// publish new versions without waiting for the maintenance pass
+	// (ptone/scion#9846).
+	e.tailStep("artifact succession", func() {
+		ctx, cancel := context.WithTimeout(e.base, artifactSuccessionTimeout)
+		defer cancel()
+		s.succeedAgentArtifacts(ctx, agent, artifacts.SuccessionTriggerAgentDelete)
+	})
+
 	// A hard delete that deletes the agent's files also removes the
 	// agent's storage the hub owns (its agents/<slug> directory on the
 	// shared project storage and its object-storage prefix), in the
@@ -829,6 +899,16 @@ func (e *deletionEngine) run() deletionOutcome {
 		ctx, cancel := context.WithTimeout(e.base, deleteStepTimeout)
 		defer cancel()
 		s.ClearTopicDefaultAgent(ctx, agent.ID, agent.Slug, agent.ProjectID)
+	})
+	// Release webhook endpoint bindings for this agent (Stage 2 §4.2, S23):
+	// agent-lifetime endpoints (and their secret rows and the agent's own rules)
+	// are deleted while other authors' rules pause source_deleted; persistent
+	// endpoints are unbound so subsequent pauseTriggersTargetingAgent pauses
+	// their target rules with target_deleted. Idempotent on retry.
+	e.tailStep("release trigger bindings", func() {
+		ctx, cancel := context.WithTimeout(e.base, deleteStepTimeout)
+		defer cancel()
+		s.releaseTriggerBindingsForAgent(ctx, agent)
 	})
 	// Pause recurring exec and message schedules and triggers targeting this
 	// agent with target_deleted (ptone/scion#7884, ptone/scion#8927,
@@ -864,9 +944,13 @@ func (e *deletionEngine) run() deletionOutcome {
 	e.tailStep("release trigger subject claims", func() {
 		ctx, cancel := context.WithTimeout(e.base, deleteStepTimeout)
 		defer cancel()
-		if _, err := s.store.ReleaseTriggerSubjectClaimsForAgent(ctx, agent.ID, time.Now().UTC()); err != nil {
+		if n, err := s.store.ReleaseTriggerSubjectClaimsForAgent(ctx, agent.ID, time.Now().UTC()); err != nil {
 			s.agentLifecycleLog.Warn("Failed to release trigger subject claims for deleted agent",
 				"agent_id", agent.ID, "error", err)
+		} else if n > 0 {
+			m := serverTriggerMetrics{srv: s}
+			m.RecordSubjectClaim(SubjectClaimStateActive, -int64(n))
+			m.RecordSubjectClaim(SubjectClaimStateReleased, int64(n))
 		}
 	})
 
@@ -961,6 +1045,9 @@ func (e *deletionEngine) dispatch() (out deletionOutcome, ok bool) {
 	bestEffort := (e.plan.prior.Phase == string(state.PhaseCreated) && e.plan.prior.LaunchID == "") ||
 		deleteNeverProvisioned(agent)
 	if bestEffort && !s.brokerReachable(ctx, agent) {
+		if e.plan.wasHeld && !req.Force {
+			return e.holdRetryError(errors.New("broker_unreachable")), false
+		}
 		e.clearNativeCloudRunBestEffort()
 		return deletionOutcome{}, true
 	}
@@ -980,8 +1067,31 @@ func (e *deletionEngine) dispatch() (out deletionOutcome, ok bool) {
 	now := deleteClock()
 	notAfter := deleteNotAfter(now, e.currentLease())
 	ctx = withDeleteDispatchFence(ctx, deleteDispatchFence{claim: e.plan.claim, notAfter: notAfter})
+	if req.Force {
+		ctx = api.ContextWithForceDelete(ctx)
+	}
+	if api.DeleteRemovesAgentFiles(req.DeleteFiles, req.Soft, req.Soft && !req.DeleteFiles, false, false) && s.shouldCaptureHold(ctx, agent, req.Force) {
+		ctx = withCaptureHold(ctx)
+	}
+	if captureHoldFrom(ctx) {
+		if err := s.checkBrokerCaptureHoldCapability(ctx, agent); err != nil {
+			if e.plan.wasHeld && !req.Force {
+				s.agentLifecycleLog.Warn("delete engine: held-delete retry refused because broker lacks captureHold capability; keeping row held with bumped backoff",
+					"agent_id", agent.ID, "claim", e.plan.claim, "broker_id", agent.RuntimeBrokerID, "error", err)
+				return e.holdRetryError(err), false
+			}
+			var refusal *RuntimeTargetRefusal
+			if errors.As(err, &refusal) && refusal != nil {
+				s.agentLifecycleLog.Warn("delete engine: broker lacks captureHold capability; nothing was dispatched, not finalizing",
+					"agent_id", agent.ID, "claim", e.plan.claim, "broker_id", agent.RuntimeBrokerID, "code", refusal.Code)
+				return e.rollbackPlacement(refusal), false
+			}
+			return e.rollback(store.DeletionCodeRuntimeError, "Failed to verify broker captureHold capability: "+err.Error()), false
+		}
+	}
 	s.agentLifecycleLog.Debug("delete engine: dispatching fenced delete",
-		"agent_id", agent.ID, "claim", e.plan.claim, "not_after", notAfter.UTC().Format(time.RFC3339))
+		"agent_id", agent.ID, "claim", e.plan.claim, "not_after", notAfter.UTC().Format(time.RFC3339),
+		"capture_hold", captureHoldFrom(ctx))
 	err := dispatcher.DispatchAgentDelete(ctx, agent, req.DeleteFiles, req.RemoveBranch, req.Soft, startedAt)
 	if err == nil {
 		e.teardownConfirmed = true
@@ -990,7 +1100,15 @@ func (e *deletionEngine) dispatch() (out deletionOutcome, ok bool) {
 	if e.isLost() {
 		return e.lost(), false
 	}
+	if info, ok := capturePendingDetails(err); ok {
+		return e.holdCapturePending(info), false
+	}
 	if isStaleDeleteDispatch(err) {
+		if e.plan.wasHeld && !req.Force {
+			s.agentLifecycleLog.Warn("delete engine: held-delete retry refused as stale; keeping row held with bumped backoff",
+				"agent_id", agent.ID, "claim", e.plan.claim, "not_after", notAfter.UTC().Format(time.RFC3339), "error", err)
+			return e.holdRetryError(err), false
+		}
 		// The broker (or the executing node) did nothing: the dispatch was
 		// past its deadline. Never finalize from it, even with force or a
 		// best-effort dispatch; abandon the claim so the row reads
@@ -1035,6 +1153,11 @@ func (e *deletionEngine) dispatch() (out deletionOutcome, ok bool) {
 	}
 	switch {
 	case bestEffort:
+		if e.plan.wasHeld && !req.Force {
+			s.agentLifecycleLog.Warn("delete engine: held-delete best-effort dispatch failed; keeping row held with bumped backoff",
+				"agent_id", agent.ID, "claim", e.plan.claim, "error", err)
+			return e.holdRetryError(err), false
+		}
 		s.agentLifecycleLog.Warn("Failed to dispatch best-effort agent delete to broker (continuing)",
 			"agent_id", agent.ID, "prior_phase", e.plan.prior.Phase, "phase", agent.Phase, "error", err)
 		e.clearNativeCloudRunBestEffort()
@@ -1043,6 +1166,12 @@ func (e *deletionEngine) dispatch() (out deletionOutcome, ok bool) {
 		s.agentLifecycleLog.Warn("Failed to dispatch agent delete to broker (force=true, continuing)",
 			"agent_id", agent.ID, "error", err)
 		return deletionOutcome{}, true
+	}
+
+	if e.plan.wasHeld && !req.Force {
+		s.agentLifecycleLog.Warn("delete engine: held-delete retry failed on broker; keeping row held with bumped backoff",
+			"agent_id", agent.ID, "claim", e.plan.claim, "error", err)
+		return e.holdRetryError(err), false
 	}
 
 	s.agentLifecycleLog.Error("Failed to dispatch agent delete to broker", "agent_id", agent.ID, "error", err)
@@ -1212,6 +1341,9 @@ func (e *deletionEngine) retryReportedRunDelete(ctx context.Context, first *Dele
 	s.agentLifecycleLog.Warn("delete engine: broker holds a different run than the hub recorded; deleting the run it holds",
 		"agent_id", agent.ID, "claim", e.plan.claim, "hub_run_id", first.RequestedRunID,
 		"broker_run_id", first.CurrentRunID, "reason", why, "force", req.Force, "best_effort", bestEffort)
+	if req.Force {
+		ctx = api.ContextWithForceDelete(ctx)
+	}
 	err := s.GetDispatcher().DispatchAgentDelete(ctx, &retry, req.DeleteFiles, req.RemoveBranch, req.Soft, startedAt)
 	if err == nil {
 		e.teardownConfirmed = true
@@ -1222,6 +1354,9 @@ func (e *deletionEngine) retryReportedRunDelete(ctx context.Context, first *Dele
 	}
 	if e.isLost() {
 		return e.lost(), false
+	}
+	if info, ok := capturePendingDetails(err); ok {
+		return e.holdCapturePending(info), false
 	}
 	if isStaleDeleteDispatch(err) {
 		s.agentLifecycleLog.Warn("delete engine: delete of the run the broker held refused as stale; abandoning the claim",
@@ -1315,6 +1450,13 @@ func (e *deletionEngine) classifyDispatchFailure(dispatchErr error, since time.T
 		// not a gateway failure.
 		code = store.DeletionCodeConflict
 		msg = "Failed to delete agent on runtime broker: " + se.brokerErrorMessage()
+	} else if errors.As(dispatchErr, &se) && se.StatusCode == http.StatusInternalServerError &&
+		se.brokerErrorCode() == ErrCodeRuntimeError &&
+		se.brokerErrorDetails()["cause"] == api.BrokerRuntimeCauseFileOwnershipMismatch {
+		// The broker could not delete the agent directory because it contains
+		// files owned by a different host UID (ptone/scion#10032). Relay a
+		// fixed, path-free remediation message rather than an opaque 500.
+		msg = "Failed to delete agent on runtime broker: agent directory contains files not owned by the broker user; fix ownership of the agent directory on the broker host and retry"
 	} else if isBrokerRuntimeUnavailable(dispatchErr) {
 		// The broker does not have the agent's recorded runtime available
 		// (ptone/scion#2748): nothing ran there and the agent may still be
@@ -1401,6 +1543,13 @@ func (e *deletionEngine) rollback(code, msg string) deletionOutcome {
 	if n == 0 {
 		return e.lost()
 	}
+	if e.plan.wasHeld {
+		// The store choke point (EnforceDeletionHoldSurvival) kept this row
+		// in deletion_state=held and dropped the phase/activity rollback.
+		// Do not revert run_intent back to running on a held row.
+		e.publishStatus(ctx)
+		return deletionOutcome{kind: deletionOutcomeHeld, code: store.DeletionCodeCapturePending, message: msg}
+	}
 	restoreIntent := e.priorIntent
 	if priorIntent := store.RunIntent(prior.RunIntent); priorIntent.Valid() {
 		restoreIntent = priorIntent
@@ -1483,6 +1632,11 @@ func (e *deletionEngine) failInDoubt() deletionOutcome {
 	if n == 0 {
 		return e.lost()
 	}
+	if e.plan.wasHeld {
+		// The store choke point kept this row in deletion_state=held.
+		e.publishStatus(ctx)
+		return deletionOutcome{kind: deletionOutcomeHeld, code: store.DeletionCodeCapturePending, message: msg}
+	}
 	if h := inDoubtWrittenHook; h != nil {
 		h(e.agentID())
 	}
@@ -1551,9 +1705,11 @@ func (e *deletionEngine) finish() (deletionOutcome, bool) {
 		empty := ""
 		// The soft finish clears the whole marker (the claim epoch is kept),
 		// so a restored agent carries no stale banner.
+		zeroRetry := 0
 		set := store.DeletionFields{
 			State: &none, Phase: &stopped, DeletedAt: &now,
 			Code: &empty, Error: &empty, Prior: &empty, Request: &empty,
+			RetryCount: &zeroRetry, ClearNextRetryAt: true,
 			ClearLeaseAt: true, ClearStartedAt: true, ClearFailedAt: true,
 		}
 		if r := e.retriedRun; r != nil {
@@ -1647,7 +1803,13 @@ func (s *Server) finalizeAgentDeletion(ctx context.Context, agentID string, pred
 	if mode == store.DeletionFinalizeHard {
 		return s.withAgentSecretCleanup(ctx, agentID, run)
 	}
-	return run(ctx)
+	var withdrawnCmds []*store.CommandRequest
+	txCtx := store.WithWithdrawnCommandRequestsCollector(ctx, &withdrawnCmds)
+	n, err := run(txCtx)
+	if err == nil && n > 0 && len(withdrawnCmds) > 0 {
+		s.emitPostCommitDeletedAgentCommandRequests(ctx, withdrawnCmds)
+	}
+	return n, err
 }
 
 // --- Request side (design §2.4) ---
@@ -1746,13 +1908,15 @@ func writeDeletionFailureWithRefusal(w http.ResponseWriter, agentID, code, messa
 }
 
 // writeDeleteAccepted writes 202 with the agent's current deletion view,
-// redacted for a caller who is not a platform admin (isAdmin false).
-func (s *Server) writeDeleteAccepted(w http.ResponseWriter, agentID string, isAdmin bool) {
+// redacted for callers who are not platform admins (preserving held
+// capture_pending code/summary for project owners/admins and holders of
+// project.trajectory.force_delete).
+func (s *Server) writeDeleteAccepted(w http.ResponseWriter, reqCtx context.Context, agentID string, isAdmin bool) {
 	var view *store.DeletionInfo
 	ctx, cancel := context.WithTimeout(context.Background(), deleteShortStep)
 	defer cancel()
 	if row, err := s.store.GetAgent(ctx, agentID); err == nil {
-		view = deletionViewForCaller(row, time.Now(), isAdmin)
+		view = s.agentDeletionViewForCaller(reqCtx, row, time.Now(), isAdmin)
 	}
 	writeJSON(w, http.StatusAccepted, agentDeleteAcceptedResponse{AgentID: agentID, Deletion: view})
 }
@@ -1796,7 +1960,7 @@ func (s *Server) joinAgentDeletion(w http.ResponseWriter, r *http.Request, agent
 			if s.resolveJoinFromRow(w, r.Context(), agentID, observedClaim, isAdmin) {
 				return
 			}
-			s.writeDeleteAccepted(w, agentID, isAdmin)
+			s.writeDeleteAccepted(w, r.Context(), agentID, isAdmin)
 			return
 		case <-r.Context().Done():
 			return
@@ -1831,6 +1995,10 @@ func (s *Server) resolveJoinFromRow(w http.ResponseWriter, ctx context.Context, 
 	now := time.Now()
 	if row.DeletionActive(now) {
 		return false
+	}
+	if row.DeletionState == store.DeletionStateHeld {
+		s.writeDeleteAccepted(w, ctx, agentID, isAdmin)
+		return true
 	}
 	if code := row.DeletionEffectiveCode(now); code != "" {
 		writeDeletionFailureWithRefusal(w, agentID, code, row.DeletionError, deletionRetryAfterFor(agentID, row.DeletionClaim),

@@ -44,7 +44,7 @@ scion schedule create \
   --in 15m
 ```
 
-When the `hub.exec_schedules` and `hub.conduit` [experiments](/scion/reference/experiments/#server-experiments-with-notes) are enabled (both off by default), `scion schedule create --type exec` (or `POST /api/v1/projects/{projectId}/scheduled-events` with `eventType: "exec"`) can also run a non-interactive command inside an agent's container over Conduit without sending a message or starting an LLM turn; see [Exec Schedules (Experimental)](#exec-schedules-experimental).
+When the `hub.exec_schedules` [experiment](/scion/reference/experiments/#server-experiments-with-notes) is enabled (off by default) along with `hub.conduit` (on by default outside hosted HA), `scion schedule create --type exec` (or `POST /api/v1/projects/{projectId}/scheduled-events` with `eventType: "exec"`) can also run a non-interactive command inside an agent's container over Conduit without sending a message or starting an LLM turn; see [Exec Schedules (Experimental)](#exec-schedules-experimental).
 
 ---
 
@@ -80,7 +80,7 @@ The Hub pauses a recurring schedule on its own in three cases, and records why i
 | :--- | :--- | :--- |
 | `creator_deleted` | The agent or user the schedule runs under was deleted, or that user is being deleted, so no fire could be authorized. | Resume it. Resuming records your authority, and the schedule then runs as you. |
 | `cron_zone_unsupported` | The cron expression carries a `CRON_TZ=` or `TZ=` prefix. | Remove the prefix and set the schedule's time zone instead, then resume it. |
-| `target_deleted` | The target agent of a recurring `exec` schedule was deleted (checked before `creator_deleted`, so a self-targeted `exec` schedule records `target_deleted`). | Edit the schedule via `PATCH` to name a live target agent together with a replacement `command` (or `payload`), then resume it (`scion schedule resume <id>` or `POST .../resume`, or include `"status": "active"` in the `PATCH`). Resuming without re-targeting first fails with `404` because the stored target no longer exists. |
+| `target_deleted` | The target agent of a recurring `exec` or message schedule was deleted, including a soft delete (checked before `creator_deleted`, so a self-targeted schedule records `target_deleted`). A message schedule that names its target by `agentId` is matched in any project, so a cross-project message schedule is paused too; one that names it by `agentName` is matched within its own project. Restoring a soft-deleted agent does not resume its schedules. | Edit the schedule via `PATCH` to name a live target agent: for an `exec` schedule, a new target together with a replacement `command` (or `payload`); for a message schedule, a replacement `payload`. Then resume it (`scion schedule resume <id>` or `POST .../resume`, or include `"status": "active"` in the `PATCH`). Resuming without re-targeting first fails with `404` because the stored target no longer exists. |
 
 A schedule you pause yourself has no status reason. Any pause, resume or status edit by a user clears the reason.
 
@@ -89,11 +89,19 @@ A schedule you pause yourself has no status reason. Any pause, resume or status 
 The Hub applies two limits to every recurring schedule (message, `dispatch_agent` and `exec`), whoever creates it. Your Hub administrator sets them under `server.hub.schedules` (see the [Server Configuration Reference](/scion/reference/server-config/)):
 
 - **Minimum interval** (`min_interval`, default 5 minutes): a cron expression whose minute and hour fields can fire more often than this is refused with `400`. For example, `*/2 * * * *` is refused at the default.
-- **Active schedules per project** (`max_active_per_project`, default 50): one more active recurring schedule in a project already at the limit is refused with `429` (`quota_exceeded`). Active schedules of every kind count together.
+- **Active schedules per project** (`max_active_per_project`, default 100): one more active recurring schedule in a project already at the limit is refused with `429` (`quota_exceeded`). Active schedules of every kind count together.
 
 The Hub checks both whenever a schedule is armed: on create, on a cron change to an active schedule, and on resume or enable. Changing the settings does not touch schedules that are already active. A paused schedule can still be edited, but if its expression fires more often than the current minimum interval, change the expression before you resume it, or the resume is refused with `400`.
 
 The user who created a schedule can pause or delete it without `scheduled_event.update` or `scheduled_event.delete` (see [Security & Authorization](#security--authorization)).
+
+### Running a Recurring Schedule Immediately ("Run now")
+
+To fire a recurring schedule once on demand without changing its cron timing (`nextRunAt`), status, or stored revision authority, run `scion schedule run <id>` from the CLI, open the schedule's detail card in the Web UI and click **Run now**, or call `POST /api/v1/projects/{projectId}/schedules/{id}/run`.
+
+- **Authorization**: Requires `scheduled_event.update` in the project plus live target authorization for the schedule's event type (the same checks as editing or resuming: `agent.attach` for `exec`, `agent.create` for `dispatch_agent`, or message authorization for `message`). The creator-stop exemption for `pause`/`delete` does not apply. The manual run executes under the calling principal's own live authority and ceiling.
+- **Manual run record**: The materialized event is recorded in the schedule's history with `"manual": true` (badged **Manual** in the Web UI), updates `runCount`/`errorCount`/`lastRun*`, and leaves `nextRunAt` and `status` untouched (paused schedules stay paused).
+- **Exec output and overlap**: For `exec` schedules, the detail card polls the manual run to completion and displays its outcome, exit code, and duration. When opt-in output capture (`captureOutput: "json"` or `"tail"`) is enabled, captured output is fetched via `GET /api/v1/projects/{projectId}/scheduled-events/{id}/output` (gated by live `agent.attach`). On the same Hub replica, concurrent manual runs on the same schedule are refused with `409 Conflict` while a manual fire (or `exec` run admission) is in flight. For `exec` schedules, the per-replica manual-run slot is released once the run is admitted, so a second **Run now** while an `exec` command is still running (on the same replica or another replica, or racing with a cron tick) returns `202 Accepted` and is recorded as `skipped` (`previous run in progress`) by the per-schedule overlap lease.
 
 ### Creating a Recurring Schedule via CLI
 
@@ -348,3 +356,8 @@ scion schedule resume <id-or-name>
 
 Recreate a one-shot event instead.
 :::
+
+## See also
+
+- [Triggers & Webhooks](/scion/hosted/user/triggers/) — event-driven automation from signed webhooks and GitHub App deliveries (experimental).
+- [Scheduled Chat Messages](/scion/hosted/user/scheduled-send/) — scheduling messages directly inside chat conversations.

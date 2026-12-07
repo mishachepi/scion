@@ -25,7 +25,6 @@ import {
   type ScionBrandingPaletteEditor,
 } from './admin-branding-palette.js';
 import {
-  BRANDING_KOANF_PREFIX,
   defaultPaletteFormState,
   paletteFromConfig,
   paletteFormToRawConfig,
@@ -131,6 +130,42 @@ describe('admin-branding-palette', () => {
       ).toBe(0);
     });
 
+    it('renders override count, error count, and contrast pills without any live regions (R1)', async () => {
+      const palette = paletteFromConfig({
+        light: { primary: '#eab308' },
+        primary: { '600': '#eab308' },
+      });
+      const resolved = resolveBrandingPalette({ palette: paletteFormToRawConfig(palette) });
+      element = await mountEditor({
+        palette,
+        resolved,
+        open: true,
+        errorScales: new Set(['primary']),
+        serverFieldErrors: {
+          'palette.primary.600': ['contrast ratio below 4.50:1'],
+        },
+      });
+
+      // Confirm override count pills, error pills, and contrast pills are all actually rendered
+      expect(query(element, '[data-palette-override-count]')?.textContent).toContain('2 overrides');
+      expect(query(element, '[data-palette-error-count]')?.textContent).toContain('1 error');
+      expect(query(element, '[data-scale-override-count="primary"]')?.textContent).toContain(
+        '1 override'
+      );
+      expect(
+        element.shadowRoot!.querySelectorAll('[data-scale-details="primary"] .count-pill--danger')
+          .length
+      ).toBe(1);
+      expect(element.shadowRoot!.querySelectorAll('[data-token-contrast]').length).toBeGreaterThan(
+        0
+      );
+
+      // Even with all count, error, and contrast pills rendered, zero live regions exist
+      expect(
+        element.shadowRoot!.querySelectorAll('sl-badge, [role="status"], [aria-live]').length
+      ).toBe(0);
+    });
+
     it('emits semantic change and per-key reset events', async () => {
       const palette = paletteFromConfig({ light: { primary: '#0f766e' } });
       const resolved = resolveBrandingPalette({ palette: paletteFormToRawConfig(palette) });
@@ -223,49 +258,21 @@ describe('admin-branding-palette', () => {
       expect(query(element, '[data-token-contrast="dark.border"]')?.textContent).toContain('Stock');
     });
 
-    it('renders all palette controls read-only when root palette key is env-locked (O5)', async () => {
+    it('keeps palette controls editable (branding is Layer-1, no env locks)', async () => {
       const palette = paletteFromConfig({
         light: { primary: '#0f766e' },
         primary: { '600': '#007268' },
       });
       const resolved = resolveBrandingPalette({ palette: paletteFormToRawConfig(palette) });
-      const rootLock = `${BRANDING_KOANF_PREFIX}.palette`;
       element = await mountEditor({
         palette,
         resolved,
         open: true,
-        envLockedKeys: new Set([rootLock]),
-        envOverrides: [rootLock],
-        envValues: {},
-        settingsTier: 'db',
       });
 
-      expect(query(element, '[data-palette-field="light.primary"]')).toBeNull();
-      expect(query(element, '[data-palette-scale="primary.600"]')).toBeNull();
-      expect(query(element, '[data-clear-scale="primary"]')?.hasAttribute('disabled')).toBe(true);
-    });
-
-    it('renders env-locked palette keys read-only without editable inputs', async () => {
-      const palette = paletteFromConfig({ light: { primary: '#1d4ed8' } });
-      const resolved = resolveBrandingPalette({ palette: paletteFormToRawConfig(palette) });
-      const lockKey = `${BRANDING_KOANF_PREFIX}.palette.light.primary`;
-      element = await mountEditor({
-        palette,
-        resolved,
-        open: true,
-        envLockedKeys: new Set([lockKey]),
-        envOverrides: [lockKey],
-        envValues: {
-          [lockKey]: { value: '#0f766e', in_effect: true, saved_differs: true },
-        },
-        settingsTier: 'db',
-      });
-
-      expect(query(element, '[data-palette-field="light.primary"]')).toBeNull();
-      expect(query(element, '[data-reset-token="light.primary"]')).toBeNull();
-      const card = query(element, '[data-palette-token="light.primary"]')!;
-      expect(card.textContent).toContain('#0f766e');
-      expect(card.textContent).toContain('Set via environment variable');
+      expect(query(element, '[data-palette-field="light.primary"]')).not.toBeNull();
+      expect(query(element, '[data-palette-scale="primary.600"]')).not.toBeNull();
+      expect(query(element, '[data-clear-scale="primary"]')?.hasAttribute('disabled')).toBe(false);
     });
 
     it('does not bubble nested scale sl-show/sl-hide events as outer palette-open-change', async () => {

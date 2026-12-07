@@ -34,6 +34,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/artifacts"
 	"github.com/GoogleCloudPlatform/scion/pkg/eventbus"
@@ -730,7 +731,7 @@ func TestHandleBrokerMessageFailures_Deliveries(t *testing.T) {
 			{
 				name: "already_delivered_before_cas",
 				raceWrite: func(ctx context.Context, inner store.Store, msgID string) error {
-					won, err := inner.MarkMessageDelivered(ctx, msgID)
+					won, err := inner.MarkMessageDelivered(ctx, msgID, "")
 					if err != nil {
 						return err
 					}
@@ -853,17 +854,170 @@ func TestHandleBrokerMessageFailures_Deliveries(t *testing.T) {
 		assert.True(t, pub.called, "expected live SSE event to be published")
 		assert.NoError(t, pub.ctxErr, "PublishUserMessage must receive a live finalization context, not the cancelled request context")
 	})
+
+	t.Run("unconfirmed_publishes_live_SSE_partial_update_for_user_sender", func(t *testing.T) {
+		srv, s := testServer(t)
+		ctx := context.Background()
+
+		projectID := setupBrokerTestProject(t, s)
+		target := setupBrokerTestAgent(t, s, projectID, "partial-live-target", "running")
+
+		pub := &ctxCheckEventPublisher{}
+		srv.SetEventPublisher(pub)
+
+		msgID := api.NewUUID()
+		require.NoError(t, s.CreateMessage(ctx, &store.Message{
+			ID:            msgID,
+			ProjectID:     projectID,
+			Sender:        "user:alice@example.com",
+			SenderID:      tid("user-alice-partial"),
+			Recipient:     "agent:" + target.Slug,
+			RecipientID:   target.ID,
+			Msg:           "hello partial",
+			Type:          messages.TypeInstruction,
+			AgentID:       target.ID,
+			CreatedAt:     time.Now(),
+			DispatchState: store.MessageDispatchDispatched,
+		}))
+
+		ok := srv.applyBrokerMessageDeliveryOutcome(ctx, target.RuntimeBrokerID, messageDeliveryConfirmation{
+			MessageID: msgID,
+			AgentID:   target.ID,
+			ProjectID: target.ProjectID,
+			Outcome:   "unconfirmed",
+			Stage:     "confirm",
+			Attempts:  2,
+		})
+		assert.True(t, ok)
+		assert.True(t, pub.called, "expected live SSE event to be published for partial/unconfirmed delivery")
+		assert.Equal(t, 1, pub.count, "expected exactly one live SSE publish")
+		assert.NoError(t, pub.ctxErr)
+		require.NotNil(t, pub.msg)
+		assert.Equal(t, msgID, pub.msg.ID)
+		assert.Equal(t, store.MessageDispatchPartial, pub.msg.DispatchState)
+		assert.Equal(t, store.DeliveryStatusUnconfirmed, pub.msg.DeliveryStatus)
+
+		// A duplicate unconfirmed report after the row is already partial must not republish.
+		okDup := srv.applyBrokerMessageDeliveryOutcome(ctx, target.RuntimeBrokerID, messageDeliveryConfirmation{
+			MessageID: msgID,
+			AgentID:   target.ID,
+			ProjectID: target.ProjectID,
+			Outcome:   "unconfirmed",
+			Stage:     "confirm",
+			Attempts:  2,
+		})
+		assert.False(t, okDup)
+		assert.Equal(t, 1, pub.count, "duplicate unconfirmed report must not publish a second SSE event")
+	})
+
+	t.Run("unconfirmed_cas_loss_publishes_no_sse", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			raceFn    func(ctx context.Context, s store.Store, id string) error
+			wantState string
+		}{
+			{
+				name: "already_failed_before_cas",
+				raceFn: func(ctx context.Context, s store.Store, id string) error {
+					_, err := s.FailUndeliveredMessage(ctx, id, "concurrent failure")
+					return err
+				},
+				wantState: store.MessageDispatchFailed,
+			},
+			{
+				name: "already_delivered_before_cas",
+				raceFn: func(ctx context.Context, s store.Store, id string) error {
+					_, err := s.MarkMessageDelivered(ctx, id, "")
+					return err
+				},
+				wantState: store.MessageDispatchDelivered,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var wrapped *casLossDeliveryStore
+				srv, s, _, fault := testServerWithStoreFault(t, func(inner store.Store, f *storeFaultSwitch) *casLossDeliveryStore {
+					wrapped = &casLossDeliveryStore{
+						Store: inner,
+						fault: f,
+						onBefore: func(ctx context.Context, msgID string) error {
+							return tc.raceFn(ctx, inner, msgID)
+						},
+					}
+					return wrapped
+				})
+				ctx := context.Background()
+
+				projectID := setupBrokerTestProject(t, s)
+				target := setupBrokerTestAgent(t, s, projectID, "partial-cas-target", "running")
+
+				pub := NewChannelEventPublisher()
+				defer pub.Close()
+				srv.SetEventPublisher(pub)
+				ch, unsub := pub.Subscribe("agent." + target.ID + ".message")
+				defer unsub()
+
+				msgID := api.NewUUID()
+				require.NoError(t, s.CreateMessage(ctx, &store.Message{
+					ID:            msgID,
+					ProjectID:     projectID,
+					Sender:        "user:alice@example.com",
+					SenderID:      tid("user-alice-partial-cas"),
+					Recipient:     "agent:" + target.Slug,
+					RecipientID:   target.ID,
+					Msg:           "hello partial cas",
+					Type:          messages.TypeInstruction,
+					AgentID:       target.ID,
+					CreatedAt:     time.Now(),
+					DispatchState: store.MessageDispatchDispatched,
+				}))
+
+				fault.Arm()
+				rr, resp := postMessageReport(t, srv, target.RuntimeBrokerID, target.RuntimeBrokerID, messageDeliveryFailuresRequest{
+					Deliveries: []messageDeliveryConfirmation{{
+						MessageID: msgID,
+						AgentID:   target.ID,
+						ProjectID: target.ProjectID,
+						Outcome:   "unconfirmed",
+						Stage:     "confirm",
+						Attempts:  2,
+					}},
+				})
+				require.Equal(t, http.StatusOK, rr.Code)
+				assert.Equal(t, int32(1), wrapped.calls.Load(),
+					"must reach MarkMessageUnconfirmed CAS")
+				assert.Equal(t, 0, resp.Delivered)
+				assert.Equal(t, 1, resp.Ignored)
+
+				row, err := s.GetMessage(ctx, msgID)
+				require.NoError(t, err)
+				assert.Equal(t, tc.wantState, row.DispatchState)
+
+				select {
+				case evt := <-ch:
+					t.Fatalf("unexpected live SSE event published on partial CAS loss: %s", string(evt.Data))
+				default:
+				}
+			})
+		}
+	})
 }
 
 type ctxCheckEventPublisher struct {
 	noopEventPublisher
 	called bool
+	count  int
 	ctxErr error
+	msg    *store.Message
 }
 
-func (p *ctxCheckEventPublisher) PublishUserMessage(ctx context.Context, _ *store.Message, _ []AttachmentRef, _ []artifacts.MessageRef, _ ...ChatEventOption) {
+func (p *ctxCheckEventPublisher) PublishUserMessage(ctx context.Context, msg *store.Message, _ []AttachmentRef, _ []artifacts.MessageRef, _ ...ChatEventOption) {
 	p.called = true
+	p.count++
 	p.ctxErr = ctx.Err()
+	if msg != nil {
+		cp := *msg
+		p.msg = &cp
+	}
 }
 
 type casLossDeliveryStore struct {
@@ -873,9 +1027,9 @@ type casLossDeliveryStore struct {
 	calls    atomic.Int32
 }
 
-func (w *casLossDeliveryStore) MarkMessageDelivered(ctx context.Context, id string) (bool, error) {
+func (w *casLossDeliveryStore) MarkMessageDelivered(ctx context.Context, id string, outcome string) (bool, error) {
 	if !w.fault.Active() {
-		return w.Store.MarkMessageDelivered(ctx, id)
+		return w.Store.MarkMessageDelivered(ctx, id, outcome)
 	}
 	w.calls.Add(1)
 	if w.onBefore != nil {
@@ -883,5 +1037,184 @@ func (w *casLossDeliveryStore) MarkMessageDelivered(ctx context.Context, id stri
 			return false, err
 		}
 	}
-	return w.Store.MarkMessageDelivered(ctx, id)
+	return w.Store.MarkMessageDelivered(ctx, id, outcome)
+}
+
+func (w *casLossDeliveryStore) MarkMessageUnconfirmed(ctx context.Context, id string, outcome string) (bool, error) {
+	if !w.fault.Active() {
+		return w.Store.MarkMessageUnconfirmed(ctx, id, outcome)
+	}
+	w.calls.Add(1)
+	if w.onBefore != nil {
+		if err := w.onBefore(ctx, id); err != nil {
+			return false, err
+		}
+	}
+	return w.Store.MarkMessageUnconfirmed(ctx, id, outcome)
+}
+
+// TestBufferedFlushFailure_ContainerNotRunning_HoldsAndAutoWakes verifies
+// Gap 1 Option A (ptone/scion#9593): when a broker reports a provably pre-paste
+// async buffer flush failure (code=awaiting_session, reason=container_not_running),
+// the hub holds the row instead of failing it:
+//   - suspended(stalled) with idle_suspend enabled -> hold_kind=suspended + auto-wake
+//   - already restarted on a new RunID -> hold_kind=ready + rebind + immediate redrive
+//   - suspended(user) -> hold_kind=suspended (no auto-wake)
+//   - stopped -> falls through to FailUndeliveredMessage ("agent container is not running")
+func TestBufferedFlushFailure_ContainerNotRunning_HoldsAndAutoWakes(t *testing.T) {
+	t.Run("suspended_stalled_holds_and_triggers_auto_wake", func(t *testing.T) {
+		srv, s, _, sender, target, _, disp := deliverySetup(t)
+		setIdleSuspendExperiment(t, srv, true)
+		ctx := context.Background()
+
+		_, err := s.SetAgentRunID(ctx, target.ID, "run-before-suspend", nil)
+		require.NoError(t, err)
+		target, err = s.GetAgent(ctx, target.ID)
+		require.NoError(t, err)
+
+		res, dmErr := srv.ExecuteAgentDM(ctx, deliveryDMInput(sender, target, "buffered before stalled suspend"))
+		require.Nil(t, dmErr)
+		require.Len(t, disp.getCalls(), 1)
+
+		// Target auto-suspends (stalled) before the broker's debounce buffer flushes.
+		require.NoError(t, s.UpdateAgentStatus(ctx, target.ID, store.AgentStatusUpdate{
+			Phase:         string(state.PhaseSuspended),
+			SuspendReason: string(state.SuspendReasonStalled),
+		}))
+
+		// Install a wake-capable dispatcher so auto-wake can resume target.
+		wakeDisp := newStalledRaceDispatcher()
+		srv.SetDispatcher(wakeDisp)
+
+		rr, resp := postMessageFailures(t, srv, target.RuntimeBrokerID, target.RuntimeBrokerID, messageDeliveryFailure{
+			MessageID: res.MessageID,
+			AgentID:   target.Slug,
+			ProjectID: target.ProjectID,
+			Code:      messageFailureCodeAwaitingSession,
+			Reason:    messageFailureReasonContainerNotRunning,
+		})
+		require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+		assert.Equal(t, 1, resp.Held)
+		assert.Equal(t, 0, resp.Marked)
+
+		// Auto-wake must resume target; once DispatchAgentStart has run, mark
+		// the woken agent running + waiting_for_input (simulating the resumed
+		// container's readiness report) so waitForAgentReady and redrive finish.
+		require.Eventually(t, func() bool {
+			return len(wakeDisp.getStartCalls()) == 1
+		}, 5*time.Second, 20*time.Millisecond, "container_not_running on suspended(stalled) must trigger background auto-wake")
+
+		require.NoError(t, s.UpdateAgentStatus(ctx, target.ID, store.AgentStatusUpdate{
+			Phase:    string(state.PhaseRunning),
+			Activity: string(state.ActivityWaitingForInput),
+		}))
+
+		require.Eventually(t, func() bool {
+			return wakeDisp.msgCalls.Load() >= 1
+		}, 5*time.Second, 20*time.Millisecond, "held message must be redriven after auto-wake and readiness")
+	})
+
+	t.Run("already_restarted_rebinds_launch_and_redrives_immediately", func(t *testing.T) {
+		srv, s, _, sender, target, _, disp := deliverySetup(t)
+		ctx := context.Background()
+
+		_, err := s.SetAgentRunID(ctx, target.ID, "run-old", nil)
+		require.NoError(t, err)
+		target, err = s.GetAgent(ctx, target.ID)
+		require.NoError(t, err)
+
+		res, dmErr := srv.ExecuteAgentDM(ctx, deliveryDMInput(sender, target, "buffered before quick restart"))
+		require.Nil(t, dmErr)
+		require.Len(t, disp.getCalls(), 1)
+
+		// Target auto-suspended and restarted under a new RunID before /message-failures arrived.
+		_, err = s.SetAgentRunID(ctx, target.ID, "run-new", nil)
+		require.NoError(t, err)
+		require.NoError(t, s.UpdateAgentStatus(ctx, target.ID, store.AgentStatusUpdate{
+			Phase:    string(state.PhaseRunning),
+			Activity: string(state.ActivityWaitingForInput),
+		}))
+
+		rr, resp := postMessageFailures(t, srv, target.RuntimeBrokerID, target.RuntimeBrokerID, messageDeliveryFailure{
+			MessageID: res.MessageID,
+			AgentID:   target.Slug,
+			ProjectID: target.ProjectID,
+			Code:      messageFailureCodeAwaitingSession,
+			Reason:    messageFailureReasonContainerNotRunning,
+		})
+		require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+		assert.Equal(t, 1, resp.Held)
+		assert.Equal(t, 0, resp.Marked)
+
+		require.Eventually(t, func() bool {
+			return len(disp.getCalls()) >= 2
+		}, 5*time.Second, 20*time.Millisecond, "already-restarted target must rebind hold_launch_id and redrive immediately")
+	})
+
+	t.Run("suspended_user_holds_without_auto_wake", func(t *testing.T) {
+		srv, s, _, sender, target, _, _ := deliverySetup(t)
+		setIdleSuspendExperiment(t, srv, true)
+		ctx := context.Background()
+
+		_, err := s.SetAgentRunID(ctx, target.ID, "run-user-susp", nil)
+		require.NoError(t, err)
+		target, err = s.GetAgent(ctx, target.ID)
+		require.NoError(t, err)
+
+		res, dmErr := srv.ExecuteAgentDM(ctx, deliveryDMInput(sender, target, "buffered before user suspend"))
+		require.Nil(t, dmErr)
+
+		require.NoError(t, s.UpdateAgentStatus(ctx, target.ID, store.AgentStatusUpdate{
+			Phase:         string(state.PhaseSuspended),
+			SuspendReason: string(state.SuspendReasonUser),
+		}))
+		wakeDisp := newStalledRaceDispatcher()
+		srv.SetDispatcher(wakeDisp)
+
+		rr, resp := postMessageFailures(t, srv, target.RuntimeBrokerID, target.RuntimeBrokerID, messageDeliveryFailure{
+			MessageID: res.MessageID,
+			AgentID:   target.Slug,
+			ProjectID: target.ProjectID,
+			Code:      messageFailureCodeAwaitingSession,
+			Reason:    messageFailureReasonContainerNotRunning,
+		})
+		require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+		assert.Equal(t, 1, resp.Held)
+		assert.Equal(t, 0, resp.Marked)
+
+		row, err := s.GetMessage(ctx, res.MessageID)
+		require.NoError(t, err)
+		assert.Equal(t, store.MessageDispatchAwaitingSession, row.DispatchState)
+		assert.Equal(t, store.MessageHoldKindSuspended, row.HoldKind)
+		assert.Empty(t, wakeDisp.getStartCalls(), "user-suspended target must NOT auto-wake")
+	})
+
+	t.Run("stopped_target_falls_through_to_failed", func(t *testing.T) {
+		srv, s, _, sender, target, _, _ := deliverySetup(t)
+		ctx := context.Background()
+
+		res, dmErr := srv.ExecuteAgentDM(ctx, deliveryDMInput(sender, target, "buffered before stop"))
+		require.Nil(t, dmErr)
+
+		require.NoError(t, s.UpdateAgentStatus(ctx, target.ID, store.AgentStatusUpdate{
+			Phase: string(state.PhaseStopped),
+		}))
+
+		rr, resp := postMessageFailures(t, srv, target.RuntimeBrokerID, target.RuntimeBrokerID, messageDeliveryFailure{
+			MessageID: res.MessageID,
+			AgentID:   target.Slug,
+			ProjectID: target.ProjectID,
+			Code:      messageFailureCodeAwaitingSession,
+			Reason:    messageFailureReasonContainerNotRunning,
+		})
+		require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+		assert.Equal(t, 0, resp.Held)
+		assert.Equal(t, 1, resp.Marked)
+
+		row, err := s.GetMessage(ctx, res.MessageID)
+		require.NoError(t, err)
+		assert.Equal(t, store.MessageDispatchFailed, row.DispatchState)
+		require.NotNil(t, row.DispatchFailureReason)
+		assert.Equal(t, "agent container is not running", *row.DispatchFailureReason)
+	})
 }

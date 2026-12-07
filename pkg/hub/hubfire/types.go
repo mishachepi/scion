@@ -19,6 +19,7 @@ package hubfire
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/principal"
@@ -61,12 +62,31 @@ type FireTracker interface {
 	Admit(ctx context.Context) (context.Context, func(), bool)
 }
 
+// EventRateDecision caches the per-(trigger, event) rate-limit admission
+// decision across all sibling actions of one matched event so siblings never
+// disagree on admission under concurrency (action-arrays §3.5).
+type EventRateDecision struct {
+	Decided bool
+	Skipped bool
+}
+
 // FireTriggerRef identifies the trigger rule that initiated a FireEvent.
 type FireTriggerRef struct {
-	ID          string
-	Name        string
-	SubjectMode string // "new" | "skip" (Stage 2 §5.3, §5.6)
-	FireSubject string // dispatcher-derived fire subject (subject_rule output or bounded event subject, Stage 1 §6.3 / Stage 2 §5.6)
+	ID                      string
+	Name                    string
+	ActionIndex             int                // 0-based index of the firing action in triggers.actions (action-arrays §1)
+	SubjectMode             string             // "new" | "skip" | "reuse" (Stage 2 §5.3, §5.6)
+	FireSubject             string             // dispatcher-derived fire subject (subject_rule output or bounded event subject, Stage 1 §6.3 / Stage 2 §5.6)
+	MaxFiresPerMinute       int                // per-trigger fire rate cap (0 = unlimited, Stage 2 §7.4)
+	MaxConcurrentDispatches int                // per-trigger dispatch_agent concurrency cap (0 = default 5, Stage 2 §7.4)
+	RateDecision            *EventRateDecision // optional shared per-(trigger, event) rate-limit decision (action-arrays §3.5)
+	// HasSystemOne reports whether the firing trigger contains any system_one
+	// match rule so action-time M1/D2 re-checks run for agent-recorded System
+	// One triggers without touching CEL-only triggers (ptone/scion#10466).
+	HasSystemOne bool
+	// RuleProposalsSnapshot records hub.rule_proposals observed at pre-eval so
+	// the action-time re-check can never be wider than pre-eval.
+	RuleProposalsSnapshot bool
 }
 
 // FireScheduleRef identifies the schedule and firing event for a schedule.fired
@@ -80,19 +100,25 @@ type FireScheduleRef struct {
 
 // FireEvent is the normalised event envelope as seen by the fire core.
 type FireEvent struct {
-	ID         string
-	ProjectID  string
-	SourceKind string
-	SourceID   string
-	Type       string
-	Subject    string
-	OccurredAt time.Time
-	ReceivedAt time.Time
-	Attributes map[string]string
-	Lists      map[string][]string
-	Payload    []byte           // bounded raw JSON or nil
-	Trigger    *FireTriggerRef  // populated when fired by a trigger
-	Schedule   *FireScheduleRef // populated when fired by a schedule (§8.4)
+	ID             string
+	ProjectID      string
+	SourceKind     string
+	SourceID       string
+	Type           string
+	Subject        string
+	OccurredAt     time.Time
+	ReceivedAt     time.Time
+	Attributes     map[string]string
+	Lists          map[string][]string
+	Payload        []byte           // bounded raw inline JSON (<= 64 KiB) or nil for overflow events
+	PayloadPreview []byte           // first 16 KiB preview for overflow events, used only for external_payload
+	PayloadBytes   int              // full body size in bytes (used for overflow events)
+	PayloadRef     string           // non-empty when the full body is stored out of line in pkg/storage (§8)
+	FactsJSON      []byte           // bounded serialized ProjectObjects(trigger_chat) snapshot for chat events (R4-1 [D1])
+	MaxFactsBytes  int              // caller-supplied byte cap for FactsJSON unmarshal (0 = uncapped; store.MaxTriggerEventFactsBytes in hub)
+	Origin         string           // principal-derived origin ("user" | "agent" | ...) for chat events (R4-1 prefilter)
+	Trigger        *FireTriggerRef  // populated when fired by a trigger
+	Schedule       *FireScheduleRef // populated when fired by a schedule (§8.4)
 }
 
 // FireRequest carries everything a fire-core Action needs from an adapter
@@ -107,16 +133,42 @@ type FireRequest struct {
 	FireAt     time.Time // nominal fire/receipt time for staleness checks
 	Attempts   int       // 1-based delivery attempt count (>1 enables marker-based retry deduplication)
 	Tracked    FireTracker
+	// BeforeFire, when set by an adapter, runs after action.Authorize succeeds
+	// and before action.Fire executes (for example, per-trigger rate, concurrency,
+	// and project live-agent caps in Stage 2 §7.4). Returning a non-empty
+	// skipReason with err == nil skips the fire without counting an error.
+	BeforeFire func(ctx context.Context) (skipReason string, err error)
+	// NoWake suppresses all wake paths (both explicit payload wake and
+	// auto-wake of hub-suspended agents), used by hub-authored failure
+	// notifications (Stage 2 §10).
+	NoWake bool
+	// FireAttempts, when non-nil, carries the trigger_fires.attempts value of
+	// the caller's active claim so detached admission paths (e.g.
+	// CreateScheduledExecRun) can fence their firing->fired transition
+	// (ptone/scion#10607).
+	FireAttempts *int
+	// BeforeDelivery, when set by an adapter, commits the pre-delivery marker
+	// strictly after offline/waiting checks and strictly before the first
+	// irreversible delivery effect (ptone/scion#10607). Returning an error
+	// aborts delivery with FireStatusLeaseLost and zero side effects.
+	BeforeDelivery func(ctx context.Context) error
 }
+
+// ErrFireLeaseLost is returned by BeforeDelivery when the pre-delivery marker
+// CAS affects 0 rows (lease lost, stale attempts, or row moved).
+var ErrFireLeaseLost = errors.New("trigger fire lease lost")
 
 // FireStatus is the terminal outcome classification of a fire.
 type FireStatus string
 
 const (
-	FireStatusFired   FireStatus = "fired"
-	FireStatusFailed  FireStatus = "failed"
-	FireStatusRefused FireStatus = "refused"
-	FireStatusSkipped FireStatus = "skipped"
+	FireStatusFired     FireStatus = "fired"
+	FireStatusWaiting   FireStatus = "waiting"
+	FireStatusFailed    FireStatus = "failed"
+	FireStatusRefused   FireStatus = "refused"
+	FireStatusSkipped   FireStatus = "skipped"
+	FireStatusExpired   FireStatus = "expired"
+	FireStatusLeaseLost FireStatus = "lease_lost"
 )
 
 // String returns the string form of s.
@@ -130,7 +182,10 @@ type FireOutcome struct {
 	Error         string // generic text for the history row; "" when fired
 	ResultRef     string // message id, created agent id, or exec run id
 	TargetAgentID string // optional created/targeted agent UUID (trigger_fires.target_agent_id)
-	// AfterRecord runs after the caller has persisted the fire outcome.
+	// AfterRecord runs after the caller has persisted the fire outcome (and its
+	// own audit and notification bookkeeping). It executes on the drainer's
+	// queue-item context, so any hook that performs network or blocking work
+	// must bound itself with its own timeout.
 	AfterRecord func(ctx context.Context)
 	// Detached indicates that the action owns the fire's terminal outcome write
 	// (for example, an admitted scheduled exec run recorded by its tracker or

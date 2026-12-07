@@ -29,9 +29,11 @@ package cmd
 // is observable without network access.
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -291,6 +293,23 @@ apt_cleanup() { echo "APT-CLEANUP"; }
 		"APT-CLEANUP")
 }
 
+// TestToolchainAptCommonIncludesShellcheck verifies step_apt_common installs
+// shellcheck with --no-install-recommends on every base image chain (core-base
+// and thick-prep) so agents can lint shell scripts locally.
+func TestToolchainAptCommonIncludesShellcheck(t *testing.T) {
+	e := newToolchainEnv(t)
+	const stubs = `exec 3>&1
+apt-get() { echo "APT $*" >&3; return 0; }
+apt_cleanup() { echo "APT-CLEANUP"; }
+`
+	out, code := e.run(systemPath, stubs+`step_apt_common`)
+	expectOutput(t, "apt-common includes shellcheck", out, code, 0,
+		"APT install -s --no-install-recommends",
+		"APT install -y --no-install-recommends",
+		" shellcheck ",
+		"APT-CLEANUP")
+}
+
 // TestToolchainPlaywrightFfmpeg verifies step_playwright_ffmpeg populates an
 // immutable 0755 root:root seed tree (/usr/local/share/scion-playwright-ffmpeg,
 // overridable via SCION_PLAYWRIGHT_FFMPEG_SEED_DIR in tests) with symlinks to
@@ -428,6 +447,437 @@ step_playwright_ffmpeg`)
 		}
 		if _, err := os.Stat(filepath.Join(seedDir, "ffmpeg-1013", "ffmpeg-linux")); err != nil {
 			t.Errorf("dispatched run did not create ffmpeg-1013/ffmpeg-linux: %v", err)
+		}
+	})
+}
+
+// TestToolchainPinnedKubectlAndGolangciLint verifies optional version+SHA256
+// pinning for step_kubectl and step_golangci_lint:
+//   - exact pins work for amd64 and arm64, verify SHA256 before extraction and
+//     installation, and override an already-present binary;
+//   - partial pins, floating/malformed versions, SHA256 mismatches, download
+//     errors, extraction errors, and unsupported architectures fail closed
+//     without invoking install;
+//   - when all pin env vars are unset, the legacy skip-if-present and floating
+//     install paths remain unchanged.
+func TestToolchainPinnedKubectlAndGolangciLint(t *testing.T) {
+	e := newToolchainEnv(t)
+
+	// Build a real tar.gz fixture for golangci-lint and a dummy kubectl binary
+	// so sha256sum and tar run unmodified against real inputs.
+	fixtureDir := t.TempDir()
+	kubectlFixture := filepath.Join(fixtureDir, "kubectl")
+	if err := os.WriteFile(kubectlFixture, []byte("pinned kubectl\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, arch := range []string{"amd64", "arm64"} {
+		dir := filepath.Join(fixtureDir, "golangci-lint-1.2.3-linux-"+arch)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "golangci-lint"), []byte("pinned lint "+arch+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lintFixture := filepath.Join(fixtureDir, "lint.tar.gz")
+	tarCmd := exec.Command("tar", "-czf", lintFixture, "-C", fixtureDir,
+		"golangci-lint-1.2.3-linux-amd64", "golangci-lint-1.2.3-linux-arm64")
+	if out, err := tarCmd.CombinedOutput(); err != nil {
+		t.Fatalf("create lint fixture tar.gz: %v\n%s", err, out)
+	}
+
+	shaOf := func(p string) string {
+		t.Helper()
+		out, err := exec.Command("sha256sum", p).CombinedOutput()
+		if err != nil {
+			t.Fatalf("sha256sum %s: %v\n%s", p, err, out)
+		}
+		return strings.Fields(string(out))[0]
+	}
+	kubectlSHA := shaOf(kubectlFixture)
+	lintSHA := shaOf(lintFixture)
+
+	t.Run("exact pins succeed for amd64 and arm64 even when tool is already present", func(t *testing.T) {
+		e.fake(e.bin, "kubectl", `echo "existing kubectl"`)
+		e.fake(e.bin, "golangci-lint", `echo "existing golangci-lint"`)
+
+		for _, arch := range []string{"amd64", "arm64"} {
+			t.Run(arch, func(t *testing.T) {
+				snippet := `
+deb_arch() { printf '%s\n' "` + arch + `"; }
+curl() {
+  local url="$2" dest="$4"
+  echo "CURL $url"
+  case "$url" in
+  */kubectl) cp "` + kubectlFixture + `" "$dest" ;;
+  */golangci-lint-*.tar.gz) cp "` + lintFixture + `" "$dest" ;;
+  *) echo "unexpected URL: $url" >&2; return 1 ;;
+  esac
+}
+install() {
+  test -s "$7"
+  echo "INSTALL $8"
+}
+KUBECTL_VERSION=1.2.3
+KUBECTL_SHA256_AMD64=` + kubectlSHA + `
+KUBECTL_SHA256_ARM64=` + kubectlSHA + `
+GOLANGCI_LINT_VERSION=1.2.3
+GOLANGCI_LINT_SHA256_AMD64=` + lintSHA + `
+GOLANGCI_LINT_SHA256_ARM64=` + lintSHA + `
+step_kubectl
+step_golangci_lint
+`
+				out, code := e.run(systemPath, snippet)
+				expectOutput(t, "pinned "+arch, out, code, 0,
+					"CURL https://dl.k8s.io/release/v1.2.3/bin/linux/"+arch+"/kubectl",
+					"INSTALL /usr/local/bin/kubectl",
+					"CURL https://github.com/golangci/golangci-lint/releases/download/v1.2.3/golangci-lint-1.2.3-linux-"+arch+".tar.gz",
+					"INSTALL /usr/local/bin/golangci-lint",
+				)
+			})
+		}
+	})
+
+	t.Run("fail closed on partial, malformed, mismatched, download, extraction, and arch errors", func(t *testing.T) {
+		zeroSHA := strings.Repeat("0", 64)
+		cases := []struct {
+			name    string
+			tool    string
+			arch    string
+			env     string
+			curlErr bool
+			badTar  bool
+			wantMsg string
+		}{
+			{
+				name:    "kubectl partial (missing version)",
+				tool:    "step_kubectl",
+				arch:    "amd64",
+				env:     "KUBECTL_SHA256_AMD64=" + kubectlSHA,
+				wantMsg: "FAIL: pinned kubectl requires a concrete version and architecture SHA256",
+			},
+			{
+				name:    "kubectl partial (missing arch sha)",
+				tool:    "step_kubectl",
+				arch:    "arm64",
+				env:     "KUBECTL_VERSION=1.2.3\nKUBECTL_SHA256_AMD64=" + kubectlSHA,
+				wantMsg: "FAIL: pinned kubectl requires a concrete version and architecture SHA256",
+			},
+			{
+				name:    "kubectl floating version",
+				tool:    "step_kubectl",
+				arch:    "amd64",
+				env:     "KUBECTL_VERSION=latest\nKUBECTL_SHA256_AMD64=" + kubectlSHA,
+				wantMsg: "FAIL: pinned kubectl requires a concrete version and architecture SHA256",
+			},
+			{
+				name:    "kubectl sha256 mismatch",
+				tool:    "step_kubectl",
+				arch:    "amd64",
+				env:     "KUBECTL_VERSION=1.2.3\nKUBECTL_SHA256_AMD64=" + zeroSHA,
+				wantMsg: "FAIL: download or SHA256 verification failed for pinned kubectl 1.2.3",
+			},
+			{
+				name:    "kubectl download error",
+				tool:    "step_kubectl",
+				arch:    "amd64",
+				env:     "KUBECTL_VERSION=1.2.3\nKUBECTL_SHA256_AMD64=" + kubectlSHA,
+				curlErr: true,
+				wantMsg: "FAIL: download or SHA256 verification failed for pinned kubectl 1.2.3",
+			},
+			{
+				name:    "kubectl unsupported arch",
+				tool:    "step_kubectl",
+				arch:    "s390x",
+				env:     "KUBECTL_VERSION=1.2.3\nKUBECTL_SHA256_AMD64=" + kubectlSHA,
+				wantMsg: "FAIL: unsupported architecture for pinned kubectl",
+			},
+			{
+				name:    "golangci-lint partial (missing version)",
+				tool:    "step_golangci_lint",
+				arch:    "amd64",
+				env:     "GOLANGCI_LINT_SHA256_AMD64=" + lintSHA,
+				wantMsg: "FAIL: pinned golangci-lint requires a concrete version and architecture SHA256",
+			},
+			{
+				name:    "golangci-lint floating version",
+				tool:    "step_golangci_lint",
+				arch:    "amd64",
+				env:     "GOLANGCI_LINT_VERSION=latest\nGOLANGCI_LINT_SHA256_AMD64=" + lintSHA,
+				wantMsg: "FAIL: pinned golangci-lint requires a concrete version and architecture SHA256",
+			},
+			{
+				name:    "golangci-lint sha256 mismatch",
+				tool:    "step_golangci_lint",
+				arch:    "amd64",
+				env:     "GOLANGCI_LINT_VERSION=1.2.3\nGOLANGCI_LINT_SHA256_AMD64=" + zeroSHA,
+				wantMsg: "FAIL: download or SHA256 verification failed for pinned golangci-lint 1.2.3",
+			},
+			{
+				name:    "golangci-lint extraction failure",
+				tool:    "step_golangci_lint",
+				arch:    "amd64",
+				env:     "GOLANGCI_LINT_VERSION=1.2.3\nGOLANGCI_LINT_SHA256_AMD64=" + kubectlSHA,
+				badTar:  true,
+				wantMsg: "FAIL: extracting pinned golangci-lint 1.2.3",
+			},
+			{
+				name:    "golangci-lint unsupported arch",
+				tool:    "step_golangci_lint",
+				arch:    "s390x",
+				env:     "GOLANGCI_LINT_VERSION=1.2.3\nGOLANGCI_LINT_SHA256_AMD64=" + lintSHA,
+				wantMsg: "FAIL: unsupported architecture for pinned golangci-lint",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				curlBody := `cp "` + lintFixture + `" "$4"`
+				if tc.curlErr {
+					curlBody = `return 9`
+				} else if tc.tool == "step_kubectl" || tc.badTar {
+					curlBody = `cp "` + kubectlFixture + `" "$4"`
+				}
+				snippet := `
+deb_arch() { printf '%s\n' "` + tc.arch + `"; }
+curl() { ` + curlBody + `; }
+install() { echo "UNEXPECTED-INSTALL $*"; }
+` + tc.env + `
+` + tc.tool + `
+`
+				out, code := e.run(systemPath, snippet)
+				expectOutput(t, tc.name, out, code, 1, tc.wantMsg)
+				if strings.Contains(out, "UNEXPECTED-INSTALL") {
+					t.Errorf("%s: install was called on failure; output:\n%s", tc.name, out)
+				}
+			})
+		}
+	})
+
+	t.Run("unpinned skips when already present", func(t *testing.T) {
+		e2 := newToolchainEnv(t)
+		e2.fake(e2.bin, "kubectl", `echo "existing"`)
+		e2.fake(e2.bin, "golangci-lint", `echo "existing"`)
+
+		out, code := e2.run(systemPath, `
+unset KUBECTL_VERSION KUBECTL_SHA256_AMD64 KUBECTL_SHA256_ARM64
+unset GOLANGCI_LINT_VERSION GOLANGCI_LINT_SHA256_AMD64 GOLANGCI_LINT_SHA256_ARM64
+curl() { echo "UNEXPECTED-CURL $*"; exit 1; }
+step_kubectl
+step_golangci_lint
+`)
+		expectOutput(t, "unpinned skip", out, code, 0,
+			"skip: kubectl already present",
+			"skip: golangci-lint already present",
+		)
+	})
+
+	t.Run("unpinned uses original stable/latest install paths when absent", func(t *testing.T) {
+		e2 := newToolchainEnv(t)
+		out, code := e2.run(systemPath, `
+unset KUBECTL_VERSION KUBECTL_SHA256_AMD64 KUBECTL_SHA256_ARM64
+unset GOLANGCI_LINT_VERSION GOLANGCI_LINT_SHA256_AMD64 GOLANGCI_LINT_SHA256_ARM64
+command() {
+  if [ "${1:-}" = -v ] && { [ "${2:-}" = kubectl ] || [ "${2:-}" = golangci-lint ]; }; then
+    return 1
+  fi
+  builtin command "$@"
+}
+deb_arch() { echo arm64; }
+curl() {
+  case "$*" in
+  *stable.txt*) echo v1.32.0 ;;
+  *HEAD/install.sh*) echo "fixture-installer" ;;
+  *) echo "LEGACY-CURL $*" ;;
+  esac
+}
+install() { echo "LEGACY-INSTALL $*"; }
+rm() { :; }
+sh() { echo "LEGACY-SH $*"; cat >/dev/null; }
+step_kubectl
+step_golangci_lint
+`)
+		expectOutput(t, "unpinned install", out, code, 0,
+			"LEGACY-CURL -fsSLo /tmp/kubectl https://dl.k8s.io/release/v1.32.0/bin/linux/arm64/kubectl",
+			"LEGACY-INSTALL -o root -g root -m 0755 /tmp/kubectl /usr/local/bin/kubectl",
+			"LEGACY-SH -s -- -b /usr/local/bin",
+		)
+	})
+}
+
+// TestToolchainPlaywrightCLIPin verifies that install-core-toolchain.sh pins
+// @playwright/cli to a concrete semver version rather than @latest, stays in
+// sync with the Playwright major.minor version pinned in web/package-lock.json,
+// and fails closed without invoking npm when the version is missing or floating.
+func TestToolchainPlaywrightCLIPin(t *testing.T) {
+	e := newToolchainEnv(t)
+
+	scriptBytes, err := os.ReadFile(e.script)
+	if err != nil {
+		t.Fatalf("read %s: %v", e.script, err)
+	}
+	if strings.Contains(string(scriptBytes), "@playwright/cli@latest") {
+		t.Errorf("%s must not reference @playwright/cli@latest", toolchainScript)
+	}
+
+	// Read the repo's pinned Playwright version from web/package-lock.json and
+	// web/package.json so a Playwright upgrade in web/ cannot silently drift from
+	// the image toolchain pin.
+	repoRoot := filepath.Dir(filepath.Dir(filepath.Dir(e.script)))
+	lockPath := filepath.Join(repoRoot, "web", "package-lock.json")
+	lockBytes, err := os.ReadFile(lockPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", lockPath, err)
+	}
+	var lockFile struct {
+		Packages map[string]struct {
+			Version string `json:"version"`
+		} `json:"packages"`
+	}
+	if err := json.Unmarshal(lockBytes, &lockFile); err != nil {
+		t.Fatalf("parse %s: %v", lockPath, err)
+	}
+	pwTestVer := lockFile.Packages["node_modules/@playwright/test"].Version
+	pwCoreVer := lockFile.Packages["node_modules/playwright-core"].Version
+	if pwTestVer == "" || pwCoreVer == "" {
+		t.Fatalf("%s: missing @playwright/test (%q) or playwright-core (%q) version", lockPath, pwTestVer, pwCoreVer)
+	}
+	if pwTestVer != pwCoreVer {
+		t.Fatalf("%s: @playwright/test (%s) != playwright-core (%s)", lockPath, pwTestVer, pwCoreVer)
+	}
+	parts := strings.Split(pwCoreVer, ".")
+	if len(parts) < 2 {
+		t.Fatalf("%s: unexpected playwright-core version %q", lockPath, pwCoreVer)
+	}
+	wantMinor := parts[0] + "." + parts[1]
+
+	pkgPath := filepath.Join(repoRoot, "web", "package.json")
+	pkgBytes, err := os.ReadFile(pkgPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", pkgPath, err)
+	}
+	var pkgFile struct {
+		DevDependencies map[string]string `json:"devDependencies"`
+	}
+	if err := json.Unmarshal(pkgBytes, &pkgFile); err != nil {
+		t.Fatalf("parse %s: %v", pkgPath, err)
+	}
+	pkgSpec := strings.TrimLeft(pkgFile.DevDependencies["@playwright/test"], "^~")
+	if !strings.HasPrefix(pkgSpec, wantMinor+".") {
+		t.Fatalf("%s: devDependencies[\"@playwright/test\"] = %q does not match lockfile minor %s", pkgPath, pkgFile.DevDependencies["@playwright/test"], wantMinor)
+	}
+
+	// Verify the script's declared pin and Playwright minor line.
+	out, code := e.run(systemPath, `printf '%s|%s\n' "$PLAYWRIGHT_CLI_VERSION" "$PLAYWRIGHT_CLI_PLAYWRIGHT_MINOR"`)
+	expectOutput(t, "read pin vars", out, code, 0)
+	fields := strings.Split(strings.TrimSpace(out), "|")
+	if len(fields) != 2 {
+		t.Fatalf("unexpected pin output %q", out)
+	}
+	cliVer, cliMinor := fields[0], fields[1]
+	semverRe := regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`)
+	if !semverRe.MatchString(cliVer) {
+		t.Errorf("PLAYWRIGHT_CLI_VERSION=%q must be a concrete semver pin", cliVer)
+	}
+	if cliMinor != wantMinor {
+		t.Errorf("PLAYWRIGHT_CLI_PLAYWRIGHT_MINOR=%q does not match web/package-lock.json Playwright %s (minor %s); "+
+			"update PLAYWRIGHT_CLI_VERSION to the @playwright/cli release targeting Playwright %s and bump PLAYWRIGHT_CLI_PLAYWRIGHT_MINOR in %s",
+			cliMinor, pwCoreVer, wantMinor, wantMinor, toolchainScript)
+	}
+
+	t.Run("step_npm_tools installs pinned version", func(t *testing.T) {
+		out, code := e.run(systemPath, `
+npm() { echo "STUB-NPM $*"; }
+step_npm_tools
+`)
+		expectOutput(t, "step_npm_tools default", out, code, 0,
+			"installing global npm tooling (@playwright/cli@"+cliVer+")",
+			"STUB-NPM install -g chrome-devtools-mcp @playwright/cli@"+cliVer,
+		)
+	})
+
+	t.Run("dispatches npm-tools via main", func(t *testing.T) {
+		e2 := newToolchainEnv(t)
+		e2.fake(e2.bin, "npm", `echo "STUB-NPM $*"`)
+		cmd := exec.Command("bash", e2.script, "npm-tools")
+		cmd.Env = []string{"PATH=" + e2.bin + systemPath, "LC_ALL=C"}
+		outBytes, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("bash %s npm-tools failed: %v\n%s", e2.script, err, outBytes)
+		}
+		expectOutput(t, "dispatched npm-tools", string(outBytes), 0, 0,
+			"STUB-NPM install -g chrome-devtools-mcp @playwright/cli@"+cliVer,
+		)
+	})
+
+	t.Run("fails closed when version is missing or floating", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			snippet string
+			wantMsg string
+		}{
+			{
+				name:    "unset PLAYWRIGHT_CLI_VERSION",
+				snippet: `unset PLAYWRIGHT_CLI_VERSION; step_npm_tools`,
+				wantMsg: "FAIL: @playwright/cli version is not set",
+			},
+			{
+				name:    "empty PLAYWRIGHT_CLI_VERSION",
+				snippet: `PLAYWRIGHT_CLI_VERSION=""; step_npm_tools`,
+				wantMsg: "FAIL: @playwright/cli version is not set",
+			},
+			{
+				name:    "explicit empty argument",
+				snippet: `step_npm_tools ""`,
+				wantMsg: "FAIL: @playwright/cli version is not set",
+			},
+			{
+				name:    "floating latest tag",
+				snippet: `PLAYWRIGHT_CLI_VERSION=latest; step_npm_tools`,
+				wantMsg: "FAIL: @playwright/cli version 'latest' must be a concrete semver pin",
+			},
+			{
+				name:    "floating next tag",
+				snippet: `PLAYWRIGHT_CLI_VERSION=next; step_npm_tools`,
+				wantMsg: "FAIL: @playwright/cli version 'next' must be a concrete semver pin",
+			},
+			{
+				name:    "caret range",
+				snippet: `PLAYWRIGHT_CLI_VERSION='^0.1.17'; step_npm_tools`,
+				wantMsg: "FAIL: @playwright/cli version '^0.1.17' must be a concrete semver pin",
+			},
+			{
+				name:    "explicit floating argument",
+				snippet: `step_npm_tools latest`,
+				wantMsg: "FAIL: @playwright/cli version 'latest' must be a concrete semver pin",
+			},
+			{
+				name:    "set +e with floating env",
+				snippet: `set +e; PLAYWRIGHT_CLI_VERSION=latest; step_npm_tools`,
+				wantMsg: "FAIL: @playwright/cli version 'latest' must be a concrete semver pin",
+			},
+			{
+				name:    "set +e with explicit floating argument",
+				snippet: `set +e; step_npm_tools latest`,
+				wantMsg: "FAIL: @playwright/cli version 'latest' must be a concrete semver pin",
+			},
+			{
+				name:    "set -e suppressed by || caller",
+				snippet: `PLAYWRIGHT_CLI_VERSION=latest; rc=0; step_npm_tools || rc=$?; exit "$rc"`,
+				wantMsg: "FAIL: @playwright/cli version 'latest' must be a concrete semver pin",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				out, code := e.run(systemPath, `
+npm() { echo "UNEXPECTED-NPM $*"; exit 99; }
+`+tc.snippet)
+				expectOutput(t, tc.name, out, code, 1, tc.wantMsg)
+				if strings.Contains(out, "UNEXPECTED-NPM") {
+					t.Errorf("%s: npm was invoked despite invalid version; output:\n%s", tc.name, out)
+				}
+			})
 		}
 	})
 }

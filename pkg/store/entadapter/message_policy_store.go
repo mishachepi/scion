@@ -20,10 +20,12 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"slices"
 	"sort"
+	"sync"
 	"time"
 
 	"entgo.io/ent/dialect"
@@ -31,6 +33,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/ent"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/hubsetting"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/messagepolicy"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/messagepolicydecision"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
@@ -53,6 +56,7 @@ const (
 	// pg_advisory_xact_lock(bigint) keyspace (distinct from durable_queue's
 	// 0x5C10_2001 and zero-prefixed store.AdvisoryLockKey values).
 	messagePolicyDecisionTrimLockKey  int64 = (int64(0x5C10_2002) << 32) | 1
+	messagePolicyFlagFoldLockKey      int64 = (int64(0x5C10_2002) << 32) | 3
 	messagePolicyProjectCreateLockPfx int64 = 0x5C10_2003
 )
 
@@ -84,11 +88,68 @@ func lockMessagePolicyDecisionTrim(ctx context.Context, client *ent.Client) erro
 	return nil
 }
 
+func lockMessagePolicyStartupOp(ctx context.Context, client *ent.Client, key int64, op string) error {
+	if client.Driver().Dialect() != dialect.Postgres {
+		return nil
+	}
+	var res sql.Result
+	if err := client.Driver().Exec(ctx, "SELECT pg_advisory_xact_lock($1)", []any{key}, &res); err != nil {
+		return fmt.Errorf("lock message policy %s: %w", op, err)
+	}
+	return nil
+}
+
+// runStartupOpTx runs fn in a transaction, retrying transient lock conflicts
+// (e.g. SQLite read->write upgrade SQLITE_BUSY under concurrent startup) when
+// not already inside an ambient WithTx transaction.
+func (s *MessagePolicyStore) runStartupOpTx(ctx context.Context, fn func(client *ent.Client) error) error {
+	const maxAttempts = 5
+	var lastErr error
+	for attempt := range maxAttempts {
+		lastErr = runInEntTx(ctx, s.client, s.inTx, fn)
+		if lastErr == nil || s.inTx || !errors.Is(lastErr, store.ErrTransient) {
+			return lastErr
+		}
+		if attempt+1 < maxAttempts {
+			delay := time.Duration(attempt+1) * 15 * time.Millisecond
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(delay):
+			}
+		}
+	}
+	return lastErr
+}
+
 // MessagePolicyStore implements store.MessagePolicyStore using Ent ORM.
 type MessagePolicyStore struct {
 	client                *ent.Client
 	inTx                  bool
 	decisionTrimPassLimit int // test override; <= 0 uses messagePolicyDecisionTrimPassLimit
+
+	hookMu                          sync.RWMutex
+	beforeActivationAuditCommitHook func(ctx context.Context) error // test-only pre-commit fault injection; nil in production
+}
+
+// SetBeforeActivationAuditCommitHookForTest installs a test-only pre-commit
+// hook invoked inside AuditFlagFoldedMessagePolicies right before transaction
+// commit. Returning a non-nil error rolls back both audit inserts and the
+// durable activation marker.
+func (s *MessagePolicyStore) SetBeforeActivationAuditCommitHookForTest(fn func(ctx context.Context) error) {
+	s.hookMu.Lock()
+	defer s.hookMu.Unlock()
+	s.beforeActivationAuditCommitHook = fn
+}
+
+func (s *MessagePolicyStore) runBeforeActivationAuditCommitHook(ctx context.Context) error {
+	s.hookMu.RLock()
+	fn := s.beforeActivationAuditCommitHook
+	s.hookMu.RUnlock()
+	if fn != nil {
+		return fn(ctx)
+	}
+	return nil
 }
 
 // NewMessagePolicyStore creates a new Ent-backed MessagePolicyStore.
@@ -111,27 +172,26 @@ func (s *MessagePolicyStore) effectiveTrimPassLimit() int {
 
 func entMessagePolicyToStore(row *ent.MessagePolicy) *store.MessagePolicy {
 	out := &store.MessagePolicy{
-		ID:                row.ID.String(),
-		ProjectID:         row.ProjectID.String(),
-		Name:              row.Name,
-		Description:       row.Description,
-		Enabled:           row.Enabled,
-		Mode:              string(row.Mode),
-		Scope:             row.Scope.Clone(),
-		ViolationRule:     row.ViolationRule,
-		SystemOneRule:     row.SystemOneRule,
-		OnUncertain:       row.OnUncertain,
-		OnFailed:          string(row.OnFailed),
-		RejectReason:      row.RejectReason,
-		RejectRemediation: row.RejectRemediation,
-		Revision:          row.Revision,
-		CreatedBy:         row.CreatedBy,
-		UpdatedBy:         row.UpdatedBy,
-		CreatedAt:         row.CreatedAt.UTC(),
-		UpdatedAt:         row.UpdatedAt.UTC(),
+		ID:          row.ID.String(),
+		ProjectID:   row.ProjectID.String(),
+		Name:        row.Name,
+		Description: row.Description,
+		Enabled:     row.Enabled,
+		Mode:        string(row.Mode),
+		Scope:       row.Scope.Clone(),
+		OnUncertain: row.OnUncertain,
+		OnFailed:    string(row.OnFailed),
+		Revision:    row.Revision,
+		CreatedBy:   row.CreatedBy,
+		UpdatedBy:   row.UpdatedBy,
+		CreatedAt:   row.CreatedAt.UTC(),
+		UpdatedAt:   row.UpdatedAt.UTC(),
 	}
 	if len(row.SystemOneRefs) > 0 {
 		out.SystemOneRefs = slices.Clone(row.SystemOneRefs)
+	}
+	if row.Chain != nil {
+		out.Chain = row.Chain.Clone()
 	}
 	if len(row.OnFailedReasons) > 0 {
 		out.OnFailedReasons = cloneStringMap(row.OnFailedReasons)
@@ -147,6 +207,10 @@ func entMessagePolicyDecisionToStore(row *ent.MessagePolicyDecision) *store.Mess
 	var eval json.RawMessage
 	if row.Evaluation != "" {
 		eval = json.RawMessage(row.Evaluation)
+	}
+	var chain json.RawMessage
+	if row.Chain != "" {
+		chain = json.RawMessage(row.Chain)
 	}
 	return &store.MessagePolicyDecision{
 		ID:             row.ID.String(),
@@ -166,6 +230,7 @@ func entMessagePolicyDecisionToStore(row *ent.MessagePolicyDecision) *store.Mess
 		Reason:         row.Reason,
 		CELErrorReason: row.CelErrorReason,
 		Evaluation:     eval,
+		Chain:          chain,
 		ElapsedMs:      row.ElapsedMs,
 		CreatedAt:      row.CreatedAt.UTC(),
 	}
@@ -193,15 +258,6 @@ func validateMessagePolicyFields(policy *store.MessagePolicy) (string, error) {
 			return "", fmt.Errorf("%w: scope.surfaces must not contain empty values", store.ErrInvalidInput)
 		}
 	}
-	if policy.ViolationRule == "" {
-		return "", fmt.Errorf("%w: violation_rule is required", store.ErrInvalidInput)
-	}
-	if len(policy.ViolationRule) > store.MaxMessagePolicyViolationRuleBytes {
-		return "", fmt.Errorf("%w: violation_rule exceeds %d bytes", store.ErrInvalidInput, store.MaxMessagePolicyViolationRuleBytes)
-	}
-	if len(policy.SystemOneRule) > store.MaxMessagePolicySystemOneRuleBytes {
-		return "", fmt.Errorf("%w: system_one_rule exceeds %d bytes", store.ErrInvalidInput, store.MaxMessagePolicySystemOneRuleBytes)
-	}
 	if policy.OnUncertain != "" && !store.IsValidMessagePolicyOutcome(policy.OnUncertain) {
 		return "", fmt.Errorf("%w: invalid on_uncertain outcome %q", store.ErrInvalidInput, policy.OnUncertain)
 	}
@@ -213,11 +269,27 @@ func validateMessagePolicyFields(policy *store.MessagePolicy) (string, error) {
 			return "", fmt.Errorf("%w: invalid on_failed_reasons entry %q -> %q", store.ErrInvalidInput, reason, outcome)
 		}
 	}
-	if len(policy.RejectReason) > store.MaxMessagePolicyTemplateBytes {
+	if policy.Chain == nil {
+		return "", fmt.Errorf("%w: chain is required", store.ErrInvalidInput)
+	}
+	if policy.Chain.Version != store.MessagePolicyChainVersion {
+		return "", fmt.Errorf("%w: unsupported chain version %d", store.ErrInvalidInput, policy.Chain.Version)
+	}
+	if len(policy.Chain.Steps) == 0 || len(policy.Chain.Steps) > store.MaxMessagePolicyChainSteps {
+		return "", fmt.Errorf("%w: chain steps count %d must be between 1 and %d", store.ErrInvalidInput, len(policy.Chain.Steps), store.MaxMessagePolicyChainSteps)
+	}
+	if len(policy.Chain.RejectReason) > store.MaxMessagePolicyTemplateBytes {
 		return "", fmt.Errorf("%w: reject_reason exceeds %d bytes", store.ErrInvalidInput, store.MaxMessagePolicyTemplateBytes)
 	}
-	if len(policy.RejectRemediation) > store.MaxMessagePolicyTemplateBytes {
+	if len(policy.Chain.RejectRemediation) > store.MaxMessagePolicyTemplateBytes {
 		return "", fmt.Errorf("%w: reject_remediation exceeds %d bytes", store.ErrInvalidInput, store.MaxMessagePolicyTemplateBytes)
+	}
+	encoded, err := json.Marshal(policy.Chain)
+	if err != nil {
+		return "", fmt.Errorf("%w: invalid chain JSON: %w", store.ErrInvalidInput, err)
+	}
+	if len(encoded) > store.MaxMessagePolicyChainBytes {
+		return "", fmt.Errorf("%w: chain exceeds %d bytes", store.ErrInvalidInput, store.MaxMessagePolicyChainBytes)
 	}
 	return mode, nil
 }
@@ -273,12 +345,9 @@ func (s *MessagePolicyStore) CreateMessagePolicy(ctx context.Context, policy *st
 			SetEnabled(policy.Enabled).
 			SetMode(messagepolicy.Mode(mode)).
 			SetScope(policy.Scope.Clone()).
-			SetViolationRule(policy.ViolationRule).
-			SetSystemOneRule(policy.SystemOneRule).
+			SetChain(policy.Chain.Clone()).
 			SetOnUncertain(policy.OnUncertain).
 			SetOnFailed(messagepolicy.OnFailed(policy.OnFailed)).
-			SetRejectReason(policy.RejectReason).
-			SetRejectRemediation(policy.RejectRemediation).
 			SetRevision(1).
 			SetCreatedBy(policy.CreatedBy).
 			SetUpdatedBy(policy.UpdatedBy).
@@ -523,12 +592,9 @@ func (s *MessagePolicyStore) UpdateMessagePolicy(ctx context.Context, policy *st
 			SetEnabled(candidate.Enabled).
 			SetMode(messagepolicy.Mode(mode)).
 			SetScope(candidate.Scope.Clone()).
-			SetViolationRule(candidate.ViolationRule).
-			SetSystemOneRule(candidate.SystemOneRule).
+			SetChain(candidate.Chain.Clone()).
 			SetOnUncertain(candidate.OnUncertain).
 			SetOnFailed(messagepolicy.OnFailed(candidate.OnFailed)).
-			SetRejectReason(candidate.RejectReason).
-			SetRejectRemediation(candidate.RejectRemediation).
 			SetRevision(nextRevision).
 			SetUpdatedBy(candidate.UpdatedBy).
 			SetUpdatedAt(now)
@@ -627,6 +693,9 @@ func (s *MessagePolicyStore) CreateMessagePolicyDecision(ctx context.Context, de
 	if len(decision.Evaluation) > 0 && !json.Valid(decision.Evaluation) {
 		return fmt.Errorf("%w: evaluation must be valid JSON", store.ErrInvalidInput)
 	}
+	if len(decision.Chain) > 0 && !json.Valid(decision.Chain) {
+		return fmt.Errorf("%w: chain must be valid JSON", store.ErrInvalidInput)
+	}
 
 	var uid uuid.UUID
 	if decision.ID != "" {
@@ -664,6 +733,7 @@ func (s *MessagePolicyStore) CreateMessagePolicyDecision(ctx context.Context, de
 		SetReason(decision.Reason).
 		SetCelErrorReason(decision.CELErrorReason).
 		SetEvaluation(string(decision.Evaluation)).
+		SetChain(string(decision.Chain)).
 		SetElapsedMs(decision.ElapsedMs).
 		SetCreatedAt(createdAt)
 
@@ -919,4 +989,134 @@ func deleteProjectMessagePolicies(ctx context.Context, client *ent.Client, proje
 		return err
 	}
 	return nil
+}
+
+const (
+	messagePolicyMigrationActorKind = "system"
+	messagePolicyMigrationActorID   = "hub:startup_migration"
+)
+
+type flagFoldActivationSummary struct {
+	PolicyID  string `json:"policy_id"`
+	ProjectID string `json:"project_id"`
+	Name      string `json:"name"`
+	Mode      string `json:"mode"`
+	Enabled   bool   `json:"enabled"`
+	Reason    string `json:"reason"`
+}
+
+// AuditFlagFoldedMessagePolicies writes one content-free MutationAudit record
+// per stored message policy that is no longer gated by the retired
+// hub.message_policy_chains experiment override (when the persisted
+// experiments hub_settings row did not explicitly set
+// hub.message_policy_chains=true), together with a durable non-operational
+// marker in hub_settings in the same transaction.
+//
+// Semantics (O5): this one-time audit records stored policies that are no
+// longer gated by hub.message_policy_chains, independent of whether
+// hub.message_policies is currently enabled or static config defaults (so
+// hubs that enable hub.message_policies later also have an audit trail).
+// Retained message_policies rows and the persisted experiments hub_settings
+// row are read-only and never modified or deleted.
+func (s *MessagePolicyStore) AuditFlagFoldedMessagePolicies(ctx context.Context) (int, error) {
+	var activated int
+	err := s.runStartupOpTx(ctx, func(client *ent.Client) error {
+		if err := lockMessagePolicyStartupOp(ctx, client, messagePolicyFlagFoldLockKey, "flag-fold activation audit"); err != nil {
+			return err
+		}
+
+		markerExists, err := client.HubSetting.Query().
+			Where(hubsetting.SectionEQ(store.HubSettingsMessagePolicyFlagFoldSection)).
+			Exist(ctx)
+		if err != nil {
+			return fmt.Errorf("check flag-fold activation marker: %w", err)
+		}
+		if markerExists {
+			return nil
+		}
+
+		// Read the persisted experiments hub_settings row read-only. Never modify
+		// or delete it (downgrade safety: older binaries still read it).
+		chainsWasEnabled := false
+		expRow, err := client.HubSetting.Query().
+			Where(hubsetting.SectionEQ("experiments")).
+			Only(ctx)
+		if err != nil && !ent.IsNotFound(err) {
+			return fmt.Errorf("read persisted experiments setting: %w", err)
+		}
+		if err == nil && len(expRow.Value) > 0 {
+			var expDoc struct {
+				Overrides map[string]bool `json:"overrides"`
+			}
+			if uErr := json.Unmarshal(expRow.Value, &expDoc); uErr == nil {
+				chainsWasEnabled = expDoc.Overrides["hub.message_policy_chains"]
+			}
+		}
+
+		count := 0
+		if !chainsWasEnabled {
+			rows, err := client.MessagePolicy.Query().
+				Order(
+					messagepolicy.ByName(entsql.OrderAsc()),
+					messagepolicy.ByID(entsql.OrderAsc()),
+				).
+				All(ctx)
+			if err != nil {
+				return fmt.Errorf("query chain message policies for flag-fold audit: %w", err)
+			}
+			for _, row := range rows {
+				summary, err := json.Marshal(flagFoldActivationSummary{
+					PolicyID:  row.ID.String(),
+					ProjectID: row.ProjectID.String(),
+					Name:      row.Name,
+					Mode:      string(row.Mode),
+					Enabled:   row.Enabled,
+					Reason:    "hub.message_policy_chains_folded",
+				})
+				if err != nil {
+					return fmt.Errorf("marshal flag-fold activation audit summary: %w", err)
+				}
+				if _, err := client.MutationAudit.Create().
+					SetMutationType(store.MutationTypeMessagePolicyFlagFoldActivated).
+					SetActorPrincipalKind(messagePolicyMigrationActorKind).
+					SetActorPrincipalID(messagePolicyMigrationActorID).
+					SetTargetType("project").
+					SetTargetID(row.ProjectID.String()).
+					SetAfterSummary(string(summary)).
+					Save(ctx); err != nil {
+					return fmt.Errorf("record flag-fold activation audit: %w", err)
+				}
+				count++
+			}
+		}
+
+		markerValue, err := json.Marshal(map[string]any{
+			"schema_version":  1,
+			"activated_count": count,
+			"completed_at":    time.Now().UTC().Format(time.RFC3339Nano),
+		})
+		if err != nil {
+			return fmt.Errorf("marshal flag-fold activation marker: %w", err)
+		}
+		if _, err := client.HubSetting.Create().
+			SetSection(store.HubSettingsMessagePolicyFlagFoldSection).
+			SetValue(json.RawMessage(markerValue)).
+			SetRevision(1).
+			SetOrigin(hubsetting.OriginSeeded).
+			SetUpdatedBy("migration").
+			Save(ctx); err != nil {
+			return fmt.Errorf("write flag-fold activation marker: %w", err)
+		}
+
+		if err := s.runBeforeActivationAuditCommitHook(ctx); err != nil {
+			return err
+		}
+
+		activated = count
+		return nil
+	})
+	if err != nil {
+		return 0, mapError(err)
+	}
+	return activated, nil
 }

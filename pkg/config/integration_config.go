@@ -52,6 +52,14 @@ const (
 
 	// A2A Bridge
 	SecretA2AAPIKey = "A2A_API_KEY"
+
+	// GitHub App
+	SecretGitHubAppPrivateKey    = "GITHUB_APP_PRIVATE_KEY"
+	SecretGitHubAppWebhookSecret = "GITHUB_APP_WEBHOOK_SECRET"
+
+	// Jira Cloud
+	SecretJiraWebhookSecret         = "JIRA_WEBHOOK_SECRET"
+	SecretJiraWebhookSecretPrevious = "JIRA_WEBHOOK_SECRET_PREVIOUS"
 )
 
 // IntegrationConfigProvider defines the interface for reading and writing
@@ -117,7 +125,7 @@ func (p *YAMLConfigProvider) Load(_ context.Context) (map[string]string, error) 
 	}
 
 	var raw map[string]interface{}
-	if err := yamlv3.Unmarshal(data, &raw); err != nil {
+	if err := unmarshalSettingsYAML(data, &raw); err != nil {
 		return nil, fmt.Errorf("parse config file %s: %w", p.path, err)
 	}
 
@@ -222,6 +230,31 @@ func init() {
 // secret backend entry (e.g. "bot_token", "signing_secret").
 func IsSecretConfigKey(key string) bool {
 	return secretConfigKeys[key]
+}
+
+// HubProducerSecretKeys returns the sorted, deduplicated set of Hub-scoped
+// secret keys written by Hub internal producers (chat integrations, GitHub App,
+// and plugin secret auto-migration). Built from PluginSecretKeyMap and the
+// integration secret constants so any newly registered plugin secret key is
+// included automatically.
+func HubProducerSecretKeys() []string {
+	seen := map[string]struct{}{
+		SecretGitHubAppPrivateKey:    {},
+		SecretGitHubAppWebhookSecret: {},
+	}
+	for _, mappings := range PluginSecretKeyMap {
+		for _, m := range mappings {
+			if m.SecretKey != "" {
+				seen[m.SecretKey] = struct{}{}
+			}
+		}
+	}
+	keys := make([]string, 0, len(seen))
+	for k := range seen {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
 }
 
 // backendSecretKeys lists the well-known secret backend key names
@@ -378,7 +411,7 @@ func AddSelfManagedPluginWithBrokerType(entry SelfManagedPluginEntry) error {
 		}
 		raw = make(map[string]interface{})
 	} else {
-		if err := yamlv3.Unmarshal(data, &raw); err != nil {
+		if err := unmarshalSettingsYAML(data, &raw); err != nil {
 			return fmt.Errorf("parse settings file: %w", err)
 		}
 		if raw == nil {
@@ -481,7 +514,7 @@ func AddPluginToSettings(pluginName, configFilePath string) error {
 		}
 		raw = make(map[string]interface{})
 	} else {
-		if err := yamlv3.Unmarshal(data, &raw); err != nil {
+		if err := unmarshalSettingsYAML(data, &raw); err != nil {
 			return fmt.Errorf("parse settings file: %w", err)
 		}
 		if raw == nil {
@@ -546,7 +579,7 @@ func AddPluginToMessageBrokerTypes(pluginName string) error {
 		}
 		raw = make(map[string]interface{})
 	} else {
-		if err := yamlv3.Unmarshal(data, &raw); err != nil {
+		if err := unmarshalSettingsYAML(data, &raw); err != nil {
 			return fmt.Errorf("parse settings file: %w", err)
 		}
 		if raw == nil {

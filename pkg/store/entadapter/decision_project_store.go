@@ -16,6 +16,7 @@ package entadapter
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"sort"
 	"strings"
@@ -26,15 +27,23 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/ent"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/decision"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/decisionanswer"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/decisionfacetentry"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/message"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/predicate"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/google/uuid"
 )
 
-const maxProjectDecisionFacetItems = 500
+const (
+	projectDecisionAgentsChunkSize   = 500
+	facetProbeChunkSize              = 500
+	maxDecisionAnswerUnionArms       = 100
+	maxDecisionAnswerUnionParams     = 8000
+	maxDecisionAnswerLateralProjects = 500
+)
 
-type groupedDecisionAgent struct {
+type groupedProjectDecisionAgent struct {
+	ProjectID    uuid.UUID `json:"project_id"`
 	AskerAgentID uuid.UUID `json:"asker_agent_id"`
 	Name         string    `json:"name"`
 }
@@ -57,32 +66,183 @@ type groupedDecisionProject struct {
 	Latest    string    `json:"latest"`
 }
 
+// hasUnindexedDecisionFacets probes the facet_indexed=false partial indexes on
+// decisions and decision_answers for any row in projectUUIDs not yet reflected
+// in decision_facet_entries (design-scale §3.2 "Fallback"). Returns true iff
+// at least one unindexed row exists in scope, signaling callers to use the
+// legacy query.
+func (c *CompositeStore) hasUnindexedDecisionFacets(ctx context.Context, projectUUIDs []uuid.UUID) (bool, error) {
+	if len(projectUUIDs) == 0 {
+		return false, nil
+	}
+	drv := c.client.Driver()
+	d := entsql.Dialect(drv.Dialect())
+	for start := 0; start < len(projectUUIDs); start += facetProbeChunkSize {
+		end := start + facetProbeChunkSize
+		if end > len(projectUUIDs) {
+			end = len(projectUUIDs)
+		}
+		chunk := projectUUIDs[start:end]
+		vals := make([]any, len(chunk))
+		for i, u := range chunk {
+			vals[i] = u
+		}
+
+		decSub := d.SelectExpr(entsql.Raw("1")).
+			From(entsql.Table(decision.Table)).
+			Where(entsql.And(
+				entsql.P(func(b *entsql.Builder) {
+					b.Ident(decision.FieldFacetIndexed)
+					b.WriteString(" = false")
+				}),
+				entsql.In(decision.FieldProjectID, vals...),
+			)).
+			Limit(1)
+		ansSub := d.SelectExpr(entsql.Raw("1")).
+			From(entsql.Table(decisionanswer.Table)).
+			Where(entsql.And(
+				entsql.P(func(b *entsql.Builder) {
+					b.Ident(decisionanswer.FieldFacetIndexed)
+					b.WriteString(" = false")
+				}),
+				entsql.In(decisionanswer.FieldProjectID, vals...),
+			)).
+			Limit(1)
+
+		q := d.SelectExpr(entsql.Raw("1")).From(decSub.As("d_unidx")).
+			UnionAll(d.SelectExpr(entsql.Raw("1")).From(ansSub.As("a_unidx")))
+		query, args := q.Query()
+		rows := &entsql.Rows{}
+		if err := drv.Query(ctx, query, args, rows); err != nil {
+			return false, mapError(err)
+		}
+		found := rows.Next()
+		rowErr := rows.Err()
+		closeErr := rows.Close()
+		if rowErr != nil {
+			return false, mapError(rowErr)
+		}
+		if closeErr != nil {
+			return false, mapError(closeErr)
+		}
+		if found {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // ListProjectDecisionAgents implements store.DecisionStore.
 func (c *CompositeStore) ListProjectDecisionAgents(ctx context.Context, projectID string) ([]store.ProjectDecisionActor, error) {
-	projectUUID, err := parseGetID(projectID)
+	byProject, err := c.ListProjectDecisionAgentsForProjects(ctx, []string{projectID})
 	if err != nil {
 		return nil, err
 	}
+	return byProject[projectID], nil
+}
 
-	var rows []groupedDecisionAgent
-	err = c.client.Decision.Query().
-		Where(decision.ProjectID(projectUUID)).
-		Order(ent.Asc(decision.FieldAskerAgentID)).
-		GroupBy(decision.FieldAskerAgentID).
-		Aggregate(ent.As(ent.Max(decision.FieldAskerAgentName), "name")).
-		Scan(ctx, &rows)
+// ListProjectDecisionAgentsForProjects implements store.DecisionStore.
+// Reads decision_facet_entries when all rows in projectIDs are facet-indexed,
+// falling back to listProjectDecisionAgentsForProjectsLegacy otherwise
+// (design-scale §3.2).
+func (c *CompositeStore) ListProjectDecisionAgentsForProjects(ctx context.Context, projectIDs []string) (map[string][]store.ProjectDecisionActor, error) {
+	if len(projectIDs) == 0 {
+		return nil, nil
+	}
+	projectUUIDs, err := parseProjectIDs(projectIDs)
 	if err != nil {
-		return nil, mapError(err)
+		return nil, err
+	}
+	if len(projectUUIDs) == 0 {
+		return nil, nil
 	}
 
-	out := make([]store.ProjectDecisionActor, 0, len(rows))
-	for _, r := range rows {
-		out = append(out, store.ProjectDecisionActor{
-			ID:   r.AskerAgentID.String(),
-			Name: r.Name,
+	unindexed, err := c.hasUnindexedDecisionFacets(ctx, projectUUIDs)
+	if err != nil {
+		return nil, err
+	}
+	if unindexed {
+		return c.listProjectDecisionAgentsForProjectsLegacy(ctx, projectUUIDs)
+	}
+
+	type projActorKey struct {
+		projectID string
+		actorID   string
+	}
+	type newest struct {
+		name   string
+		latest time.Time
+	}
+	byProjActor := make(map[projActorKey]newest)
+	for start := 0; start < len(projectUUIDs); start += projectDecisionAgentsChunkSize {
+		end := start + projectDecisionAgentsChunkSize
+		if end > len(projectUUIDs) {
+			end = len(projectUUIDs)
+		}
+		rows, err := c.client.DecisionFacetEntry.Query().
+			Where(
+				decisionfacetentry.KindEQ(decisionfacetentry.KindAsker),
+				decisionfacetentry.ProjectIDIn(projectUUIDs[start:end]...),
+			).
+			Select(
+				decisionfacetentry.FieldProjectID,
+				decisionfacetentry.FieldActorID,
+				decisionfacetentry.FieldName,
+				decisionfacetentry.FieldLatestAt,
+			).
+			All(ctx)
+		if err != nil {
+			return nil, mapError(err)
+		}
+		for _, r := range rows {
+			k := projActorKey{projectID: r.ProjectID.String(), actorID: r.ActorID}
+			cur, ok := byProjActor[k]
+			if !ok || r.LatestAt.After(cur.latest) || (r.LatestAt.Equal(cur.latest) && r.Name > cur.name) {
+				byProjActor[k] = newest{name: r.Name, latest: r.LatestAt}
+			}
+		}
+	}
+
+	out := make(map[string][]store.ProjectDecisionActor, len(projectUUIDs))
+	for k, n := range byProjActor {
+		out[k.projectID] = append(out[k.projectID], store.ProjectDecisionActor{
+			ID:   k.actorID,
+			Name: n.name,
 		})
 	}
-	sortProjectDecisionActors(out)
+	for pid := range out {
+		sortProjectDecisionActors(out[pid])
+	}
+	return out, nil
+}
+
+func (c *CompositeStore) listProjectDecisionAgentsForProjectsLegacy(ctx context.Context, projectUUIDs []uuid.UUID) (map[string][]store.ProjectDecisionActor, error) {
+	out := make(map[string][]store.ProjectDecisionActor, len(projectUUIDs))
+	for start := 0; start < len(projectUUIDs); start += projectDecisionAgentsChunkSize {
+		end := start + projectDecisionAgentsChunkSize
+		if end > len(projectUUIDs) {
+			end = len(projectUUIDs)
+		}
+		var rows []groupedProjectDecisionAgent
+		err := c.client.Decision.Query().
+			Where(decision.ProjectIDIn(projectUUIDs[start:end]...)).
+			GroupBy(decision.FieldProjectID, decision.FieldAskerAgentID).
+			Aggregate(ent.As(ent.Max(decision.FieldAskerAgentName), "name")).
+			Scan(ctx, &rows)
+		if err != nil {
+			return nil, mapError(err)
+		}
+		for _, r := range rows {
+			pid := r.ProjectID.String()
+			out[pid] = append(out[pid], store.ProjectDecisionActor{
+				ID:   r.AskerAgentID.String(),
+				Name: r.Name,
+			})
+		}
+	}
+	for pid := range out {
+		sortProjectDecisionActors(out[pid])
+	}
 	return out, nil
 }
 
@@ -190,7 +350,7 @@ func (c *CompositeStore) ListDecisionAnswers(
 	if limit < 0 || limit > store.MaxDecisionListLimit {
 		return nil, "", fmt.Errorf("%w: limit must be between 0 and %d", store.ErrInvalidInput, store.MaxDecisionListLimit)
 	}
-	agentUUID, provPred, err := validateDecisionAnswerFilter(filter)
+	vf, err := validateDecisionAnswerFilter(filter)
 	if err != nil {
 		return nil, "", err
 	}
@@ -207,28 +367,131 @@ func (c *CompositeStore) ListDecisionAnswers(
 		return nil, "", nil
 	}
 
-	q := c.client.DecisionAnswer.Query().
-		Where(
-			decisionanswer.ProjectIDIn(projectUUIDs...),
-			decisionAnswerInChatKeys(keys),
-			notSupersededInterpretedAnswer(),
-		)
-	q = applyDecisionAnswerFilter(q, filter, agentUUID, provPred)
-	if cursor != "" {
-		q = q.Where(decisionanswer.Or(
-			decisionanswer.CreatedAtLT(cur.CreatedAt),
-			decisionanswer.And(
-				decisionanswer.CreatedAtEQ(cur.CreatedAt),
-				decisionanswer.IDLT(cur.ID),
-			),
-		))
+	var rows []*ent.DecisionAnswer
+	if len(projectUUIDs) == 1 {
+		// Single project keeps the direct query over (project_id, created_at).
+		q := c.client.DecisionAnswer.Query().
+			Where(
+				decisionanswer.ProjectIDEQ(projectUUIDs[0]),
+				decisionAnswerInChatKeysBounded(keys),
+				notSupersededInterpretedAnswer(),
+			)
+		q = applyDecisionAnswerFilter(q, filter, vf)
+		if cursor != "" {
+			q = q.Where(decisionAnswerCursorPredicate(cur))
+		}
+		rows, err = q.Order(ent.Desc(decisionanswer.FieldCreatedAt), ent.Desc(decisionanswer.FieldID)).
+			Limit(limit + 1).
+			All(ctx)
+		if err != nil {
+			return nil, "", mapError(err)
+		}
+	} else {
+		// Multi-project callers in production (such as the profile made/recent
+		// handler) use ListDecisionAnswersForProjects so each arm filters only
+		// its own project's readable chat keys. Keep this multi-project branch
+		// bounded per arm for direct store callers passing a shared key slice.
+		preds := decisionAnswerFilterPredicates(filter, vf)
+		if cursor != "" {
+			preds = append(preds, decisionAnswerCursorPredicate(cur))
+		}
+		arms := make([]decisionAnswerUnionArm, len(projectUUIDs))
+		for i, pUUID := range projectUUIDs {
+			arms[i] = decisionAnswerUnionArm{
+				projectUUID: pUUID,
+				chatKeys:    keys,
+				preds:       preds,
+				limit:       limit + 1,
+			}
+		}
+		rows, err = c.listDecisionAnswersUnion(ctx, arms, limit+1, true)
+		if err != nil {
+			return nil, "", err
+		}
 	}
 
-	rows, err := q.Order(ent.Desc(decisionanswer.FieldCreatedAt), ent.Desc(decisionanswer.FieldID)).
-		Limit(limit + 1).
-		All(ctx)
+	var nextCursor string
+	if len(rows) > limit {
+		rows = rows[:limit]
+		last := rows[len(rows)-1]
+		nextCursor, err = encodeDecisionListCursor(last.CreatedAt, last.ID)
+		if err != nil {
+			return nil, "", fmt.Errorf("encode cursor: %w", err)
+		}
+	}
+	if len(rows) == 0 {
+		return nil, "", nil
+	}
+
+	entries, err := c.enrichDecisionAnswerRows(ctx, rows)
 	if err != nil {
-		return nil, "", mapError(err)
+		return nil, "", err
+	}
+	return entries, nextCursor, nil
+}
+
+// ListDecisionAnswersForProjects implements store.DecisionStore using per-project
+// readable chat keys so each UNION ALL arm checks only its own project's keys
+// via a bounded backward index walk on (project_id, created_at).
+func (c *CompositeStore) ListDecisionAnswersForProjects(
+	ctx context.Context,
+	projectIDs []string,
+	chatKeysByProject map[string][]string,
+	filter store.ProjectDecisionAnswerFilter,
+	cursor string,
+	limit int,
+) ([]*store.ProjectDecisionAnswerEntry, string, error) {
+	projectUUIDs, err := parseProjectIDs(projectIDs)
+	if err != nil {
+		return nil, "", err
+	}
+	if limit < 0 || limit > store.MaxDecisionListLimit {
+		return nil, "", fmt.Errorf("%w: limit must be between 0 and %d", store.ErrInvalidInput, store.MaxDecisionListLimit)
+	}
+	vf, err := validateDecisionAnswerFilter(filter)
+	if err != nil {
+		return nil, "", err
+	}
+	var cur decisionListCursor
+	if cursor != "" {
+		cur, err = decodeDecisionListCursor(cursor)
+		if err != nil {
+			return nil, "", err
+		}
+	}
+	if limit == 0 || len(projectUUIDs) == 0 || len(chatKeysByProject) == 0 {
+		return nil, "", nil
+	}
+
+	cleanedQueryKeys := cleanChatKeys(filter.QueryChatKeys)
+	hasPerProjectExcludeKeys := hasExcludeQueryChatKeys(filter.ExcludeQueries)
+	arms := make([]decisionAnswerUnionArm, 0, len(projectUUIDs))
+	for _, pUUID := range projectUUIDs {
+		pid := pUUID.String()
+		projKeys := cleanChatKeys(chatKeysByProject[pid])
+		if len(projKeys) == 0 {
+			continue
+		}
+		projFilter := scopeDecisionAnswerFilterToProject(filter, cleanedQueryKeys, projKeys)
+		preds := decisionAnswerFilterPredicates(projFilter, vf)
+		if cursor != "" {
+			preds = append(preds, decisionAnswerCursorPredicate(cur))
+		}
+		arms = append(arms, decisionAnswerUnionArm{
+			projectUUID: pUUID,
+			chatKeys:    projKeys,
+			preds:       preds,
+			limit:       limit + 1,
+		})
+	}
+	if len(arms) == 0 {
+		return nil, "", nil
+	}
+
+	uniformPreds := (filter.Query == "" || len(cleanedQueryKeys) == 0) && !hasPerProjectExcludeKeys
+	rows, err := c.listDecisionAnswersUnion(ctx, arms, limit+1, uniformPreds)
+	if err != nil {
+		return nil, "", err
 	}
 
 	var nextCursor string
@@ -252,6 +515,8 @@ func (c *CompositeStore) ListDecisionAnswers(
 }
 
 // ProjectsWithDecisions implements store.DecisionStore.
+// Reads decision_facet_entries when all rows in projectIDs are facet-indexed,
+// falling back to projectsWithDecisionsLegacy otherwise (design-scale §3.2).
 func (c *CompositeStore) ProjectsWithDecisions(ctx context.Context, projectIDs []string) ([]string, error) {
 	if len(projectIDs) == 0 {
 		return nil, nil
@@ -264,8 +529,69 @@ func (c *CompositeStore) ProjectsWithDecisions(ctx context.Context, projectIDs [
 		return nil, nil
 	}
 
+	unindexed, err := c.hasUnindexedDecisionFacets(ctx, projectUUIDs)
+	if err != nil {
+		return nil, err
+	}
+	if unindexed {
+		return c.projectsWithDecisionsLegacy(ctx, projectUUIDs)
+	}
+
+	type projectLatest struct {
+		id     string
+		latest time.Time
+	}
+	byProj := make(map[string]time.Time, len(projectUUIDs))
+	for start := 0; start < len(projectUUIDs); start += facetProbeChunkSize {
+		end := start + facetProbeChunkSize
+		if end > len(projectUUIDs) {
+			end = len(projectUUIDs)
+		}
+		var rows []groupedDecisionProject
+		err = c.client.DecisionFacetEntry.Query().
+			Where(
+				decisionfacetentry.KindEQ(decisionfacetentry.KindAsker),
+				decisionfacetentry.ProjectIDIn(projectUUIDs[start:end]...),
+			).
+			GroupBy(decisionfacetentry.FieldProjectID).
+			Aggregate(ent.As(ent.Max(decisionfacetentry.FieldLatestAt), "latest")).
+			Scan(ctx, &rows)
+		if err != nil {
+			return nil, mapError(err)
+		}
+		for _, r := range rows {
+			pid := r.ProjectID.String()
+			ts := parseAggregateTime(r.Latest)
+			if cur, ok := byProj[pid]; !ok || ts.After(cur) {
+				byProj[pid] = ts
+			}
+		}
+	}
+	if len(byProj) == 0 {
+		return nil, nil
+	}
+
+	ordered := make([]projectLatest, 0, len(byProj))
+	for pid, ts := range byProj {
+		ordered = append(ordered, projectLatest{id: pid, latest: ts})
+	}
+	sort.Slice(ordered, func(i, j int) bool {
+		if !ordered[i].latest.Equal(ordered[j].latest) {
+			return ordered[i].latest.After(ordered[j].latest)
+		}
+		return ordered[i].id < ordered[j].id
+	})
+
+	out := make([]string, len(ordered))
+	for i, p := range ordered {
+		out[i] = p.id
+	}
+	return out, nil
+}
+
+func (c *CompositeStore) projectsWithDecisionsLegacy(ctx context.Context, projectUUIDs []uuid.UUID) ([]string, error) {
 	var rows []groupedDecisionProject
-	err = c.client.Decision.Query().
+	err := c.client.Decision.Query().
 		Where(decision.ProjectIDIn(projectUUIDs...)).
 		GroupBy(decision.FieldProjectID).
 		Aggregate(ent.As(ent.Max(decision.FieldCreatedAt), "latest")).
@@ -345,10 +671,11 @@ func (c *CompositeStore) ProjectsWithUnsettledDecisions(ctx context.Context, pro
 }
 
 // ListDecisionAnswersPerProject implements store.DecisionStore using the
-// design R5 shape: one bounded LIMIT perProject query per target project
-// scoped to that project's own readable keys (served by
-// INDEX(project_id, created_at)), followed by a single batched enrichment
-// pass over the union of returned rows.
+// design-scale §3.3 compound UNION ALL per-project merge: each project arm is
+// bounded by LIMIT perProject and scoped to that project's own readable keys
+// (served by INDEX(project_id, created_at)), chunked to <= 100 arms and
+// <= 8,000 bind parameters per statement, followed by a single batched
+// enrichment pass over the union of returned rows.
 func (c *CompositeStore) ListDecisionAnswersPerProject(
 	ctx context.Context,
 	projectIDs []string,
@@ -363,7 +690,7 @@ func (c *CompositeStore) ListDecisionAnswersPerProject(
 	if perProject < 0 || perProject > store.MaxDecisionListLimit {
 		return nil, fmt.Errorf("%w: perProject must be between 0 and %d", store.ErrInvalidInput, store.MaxDecisionListLimit)
 	}
-	agentUUID, provPred, err := validateDecisionAnswerFilter(filter)
+	vf, err := validateDecisionAnswerFilter(filter)
 	if err != nil {
 		return nil, err
 	}
@@ -372,45 +699,30 @@ func (c *CompositeStore) ListDecisionAnswersPerProject(
 	}
 
 	cleanedQueryKeys := cleanChatKeys(filter.QueryChatKeys)
-	allRows := make([]*ent.DecisionAnswer, 0, len(projectUUIDs)*perProject)
+	hasPerProjectExcludeKeys := hasExcludeQueryChatKeys(filter.ExcludeQueries)
+	arms := make([]decisionAnswerUnionArm, 0, len(projectUUIDs))
 	for _, pUUID := range projectUUIDs {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
 		pid := pUUID.String()
 		projKeys := cleanChatKeys(chatKeysByProject[pid])
 		if len(projKeys) == 0 {
 			continue
 		}
-		projFilter := filter
-		if filter.Query != "" && len(cleanedQueryKeys) > 0 {
-			projKeySet := make(map[string]bool, len(projKeys))
-			for _, k := range projKeys {
-				projKeySet[k] = true
-			}
-			var qKeys []string
-			for _, qk := range cleanedQueryKeys {
-				if projKeySet[qk] {
-					qKeys = append(qKeys, qk)
-				}
-			}
-			projFilter.QueryChatKeys = qKeys
-		}
+		projFilter := scopeDecisionAnswerFilterToProject(filter, cleanedQueryKeys, projKeys)
+		arms = append(arms, decisionAnswerUnionArm{
+			projectUUID: pUUID,
+			chatKeys:    projKeys,
+			preds:       decisionAnswerFilterPredicates(projFilter, vf),
+			limit:       perProject,
+		})
+	}
+	if len(arms) == 0 {
+		return nil, nil
+	}
 
-		q := c.client.DecisionAnswer.Query().
-			Where(
-				decisionanswer.ProjectIDEQ(pUUID),
-				decisionAnswerInChatKeys(projKeys),
-				notSupersededInterpretedAnswer(),
-			)
-		q = applyDecisionAnswerFilter(q, projFilter, agentUUID, provPred)
-		rows, err := q.Order(ent.Desc(decisionanswer.FieldCreatedAt), ent.Desc(decisionanswer.FieldID)).
-			Limit(perProject).
-			All(ctx)
-		if err != nil {
-			return nil, mapError(err)
-		}
-		allRows = append(allRows, rows...)
+	uniformPreds := (filter.Query == "" || len(cleanedQueryKeys) == 0) && !hasPerProjectExcludeKeys
+	allRows, err := c.listDecisionAnswersUnion(ctx, arms, 0, uniformPreds)
+	if err != nil {
+		return nil, err
 	}
 	if len(allRows) == 0 {
 		return nil, nil
@@ -425,45 +737,490 @@ func (c *CompositeStore) ListDecisionAnswersPerProject(
 		pid := entry.Decision.ProjectID
 		out[pid] = append(out[pid], entry)
 	}
+	// Guarantee deterministic per-project ordering (created_at DESC, id DESC)
+	// regardless of how SQLite or Postgres orders UNION ALL arms.
+	for pid := range out {
+		sort.Slice(out[pid], func(i, j int) bool {
+			ai, aj := out[pid][i].Answer, out[pid][j].Answer
+			if !ai.CreatedAt.Equal(aj.CreatedAt) {
+				return ai.CreatedAt.After(aj.CreatedAt)
+			}
+			return ai.ID > aj.ID
+		})
+	}
 	return out, nil
 }
 
-func validateDecisionAnswerFilter(filter store.ProjectDecisionAnswerFilter) (uuid.UUID, predicate.DecisionAnswer, error) {
-	var agentUUID uuid.UUID
-	var err error
-	if filter.AgentID != "" {
-		agentUUID, err = parseUUID(filter.AgentID)
+type decisionAnswerUnionArm struct {
+	projectUUID uuid.UUID
+	chatKeys    []string
+	preds       []predicate.DecisionAnswer
+	limit       int
+}
+
+func decisionAnswerCursorPredicate(cur decisionListCursor) predicate.DecisionAnswer {
+	// Include CreatedAtLTE so both SQLite and Postgres push the cursor bound
+	// directly into the (project_id, created_at) index range seek instead of
+	// scanning from the newest row past earlier pages.
+	return decisionanswer.And(
+		decisionanswer.CreatedAtLTE(cur.CreatedAt),
+		decisionanswer.Or(
+			decisionanswer.CreatedAtLT(cur.CreatedAt),
+			decisionanswer.IDLT(cur.ID),
+		),
+	)
+}
+
+func sortDecisionAnswerRowsDesc(rows []*ent.DecisionAnswer) {
+	sort.Slice(rows, func(i, j int) bool {
+		if !rows[i].CreatedAt.Equal(rows[j].CreatedAt) {
+			return rows[i].CreatedAt.After(rows[j].CreatedAt)
+		}
+		return rows[i].ID.String() > rows[j].ID.String()
+	})
+}
+
+// execDecisionAnswerSelector runs finalSel against DecisionAnswer. On Postgres
+// when disableJIT is true, it sets two transaction-local GUCs in one round trip:
+//   - jit = off: even when every per-project arm uses an optimal bounded
+//     Index Scan Backward over (project_id, created_at) (~6-13 ms actual
+//     execution at 200 projects), Postgres's planner sums the correlated PK
+//     subplan cost across all N projects, exceeding jit_above_cost (100,000)
+//     and spending 200 ms (LATERAL) to 14.5 s (100-arm UNION ALL) in LLVM JIT.
+//   - plan_cache_mode = force_custom_plan: on cursor pages (page 2+), pgx's
+//     generic cached plan (call 6+) gives created_at <= $n a default range
+//     selectivity, switching each LATERAL arm to Bitmap Heap Scan + Sort over
+//     the project's entire history. Forcing custom plans keeps every cursor
+//     page on Index Scan Backward with an early LIMIT stop.
+func (c *CompositeStore) execDecisionAnswerSelector(
+	ctx context.Context,
+	finalSel *entsql.Selector,
+	disableJIT bool,
+) ([]*ent.DecisionAnswer, error) {
+	// Selector-swap invariant: Ent's sqlgraph builds the base Selector for
+	// decisionanswer.Columns and then applies Where predicates last. Replacing
+	// *s with *finalSel relies on sqlgraph applying this predicate last and on
+	// finalSel projecting decisionanswer.Columns in exact Ent schema order.
+	applySel := func(s *entsql.Selector) {
+		*s = *finalSel
+	}
+	const pgLocalConfigSQL = "SELECT set_config('jit','off',true), set_config('plan_cache_mode','force_custom_plan',true)"
+	if disableJIT && c.Dialect() == dialect.Postgres {
+		if c.inTx {
+			// Already inside a transaction (WithTx): transaction-local
+			// set_config applies to the active transaction without attempting
+			// a nested BeginTx (which Postgres rejects).
+			if err := c.client.Driver().Exec(ctx, pgLocalConfigSQL, []any{}, nil); err != nil {
+				return nil, mapError(err)
+			}
+			rows, err := c.client.DecisionAnswer.Query().Where(applySel).All(ctx)
+			if err != nil {
+				return nil, mapError(err)
+			}
+			return rows, nil
+		}
+		tx, err := c.client.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 		if err != nil {
-			return uuid.Nil, nil, err
+			return nil, mapError(err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		if err := tx.Client().Driver().Exec(ctx, pgLocalConfigSQL, []any{}, nil); err != nil {
+			return nil, mapError(err)
+		}
+		rows, err := tx.DecisionAnswer.Query().Where(applySel).All(ctx)
+		if err != nil {
+			return nil, mapError(err)
+		}
+		return rows, nil
+	}
+	rows, err := c.client.DecisionAnswer.Query().Where(applySel).All(ctx)
+	if err != nil {
+		return nil, mapError(err)
+	}
+	return rows, nil
+}
+
+// listDecisionAnswersPostgresLateral executes multi-project bounded answer
+// arms on Postgres via VALUES (pid, keys) CROSS JOIN LATERAL (SELECT ... LIMIT k).
+// Compared to a 100-arm UNION ALL, LATERAL compiles a single arm template
+// (~1.8 ms planning time vs ~25-45 ms), handles up to 500 projects per round
+// trip with 2 bind parameters per project, and walks
+// decisionanswer_project_id_created_at backward per project with an early LIMIT
+// stop and per-row PK lookup on decisions.
+func (c *CompositeStore) listDecisionAnswersPostgresLateral(
+	ctx context.Context,
+	arms []decisionAnswerUnionArm,
+	globalLimit int,
+) ([]*ent.DecisionAnswer, error) {
+	d := entsql.Dialect(dialect.Postgres)
+	tbl := d.Table(decisionanswer.Table)
+	inner := d.Select(tbl.Columns(decisionanswer.Columns...)...).From(tbl)
+	inner.Where(entsql.P(func(b *entsql.Builder) {
+		b.Ident(tbl.C(decisionanswer.FieldProjectID))
+		b.WriteString(` = "p"."pid"`)
+	}))
+	dt := entsql.Table(decision.Table)
+	chatSub := d.Select(dt.C(decision.FieldChatKey)).From(dt).
+		Where(entsql.ColumnsEQ(dt.C(decision.FieldID), tbl.C(decisionanswer.FieldDecisionRowID)))
+	inner.Where(entsql.P(func(b *entsql.Builder) {
+		b.WriteByte('(')
+		b.Join(chatSub)
+		b.WriteString(`) = ANY("p"."keys")`)
+	}))
+	notSupersededInterpretedAnswer()(inner)
+	for _, pred := range arms[0].preds {
+		pred(inner)
+	}
+	inner.OrderBy(
+		entsql.Desc(tbl.C(decisionanswer.FieldCreatedAt)),
+		entsql.Desc(tbl.C(decisionanswer.FieldID)),
+	).Limit(arms[0].limit)
+
+	daAlias := entsql.Table("da")
+	var allRows []*ent.DecisionAnswer
+	numChunks := 0
+	for start := 0; start < len(arms); start += maxDecisionAnswerLateralProjects {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		end := start + maxDecisionAnswerLateralProjects
+		if end > len(arms) {
+			end = len(arms)
+		}
+		chunk := arms[start:end]
+		numChunks++
+
+		outer := d.Select(daAlias.Columns(decisionanswer.Columns...)...).
+			FromExpr(entsql.ExprFunc(func(b *entsql.Builder) {
+				b.WriteString("(VALUES ")
+				for i, arm := range chunk {
+					if i > 0 {
+						b.WriteString(", ")
+					}
+					b.WriteByte('(')
+					b.Arg(arm.projectUUID)
+					b.WriteString("::uuid, ")
+					b.Arg(arm.chatKeys)
+					b.WriteString("::text[])")
+				}
+				b.WriteString(`) AS "p"("pid", "keys") CROSS JOIN LATERAL (`)
+				b.Join(inner)
+				b.WriteString(`) AS "da"`)
+			}))
+		if globalLimit > 0 {
+			outer.OrderBy(
+				entsql.Desc(daAlias.C(decisionanswer.FieldCreatedAt)),
+				entsql.Desc(daAlias.C(decisionanswer.FieldID)),
+			).Limit(globalLimit)
+		}
+
+		chunkRows, err := c.execDecisionAnswerSelector(ctx, outer, true)
+		if err != nil {
+			return nil, err
+		}
+		allRows = append(allRows, chunkRows...)
+	}
+
+	if globalLimit > 0 && numChunks > 1 {
+		sortDecisionAnswerRowsDesc(allRows)
+		if len(allRows) > globalLimit {
+			allRows = allRows[:globalLimit]
 		}
 	}
-	provPred, err := answerProvenancePredicate(filter.Provenance)
+	return allRows, nil
+}
+
+// listDecisionAnswersUnion executes per-project bounded decision_answers arms.
+// On Postgres with uniform arm predicates and >1 project it uses CROSS JOIN
+// LATERAL; otherwise (SQLite, single arm, or per-project query-key predicates)
+// it emits compound UNION ALL statements chunked to <= maxDecisionAnswerUnionArms
+// arms and <= maxDecisionAnswerUnionParams bind parameters per statement
+// (design-scale §3.3). Each arm walks (project_id, created_at) in DESC order
+// with an early LIMIT stop and checks chat_key via a per-row PK scalar
+// subquery on decisions. When globalLimit > 0 (made/recent), each compound
+// statement applies an outer ORDER BY created_at DESC, id DESC LIMIT
+// globalLimit, and multi-chunk results are merged in memory to at most
+// globalLimit rows. When globalLimit == 0 (made/project), every arm's rows
+// are preserved without a global limit.
+func (c *CompositeStore) listDecisionAnswersUnion(
+	ctx context.Context,
+	arms []decisionAnswerUnionArm,
+	globalLimit int,
+	uniformPreds bool,
+) ([]*ent.DecisionAnswer, error) {
+	if len(arms) == 0 {
+		return nil, nil
+	}
+	if uniformPreds && len(arms) > 1 && c.Dialect() == dialect.Postgres {
+		return c.listDecisionAnswersPostgresLateral(ctx, arms, globalLimit)
+	}
+
+	d := entsql.Dialect(c.Dialect())
+	type builtArm struct {
+		inner      *entsql.Selector
+		paramCount int
+	}
+	built := make([]builtArm, len(arms))
+	for i, arm := range arms {
+		tbl := d.Table(decisionanswer.Table)
+		inner := d.Select(tbl.Columns(decisionanswer.Columns...)...).From(tbl)
+		inner.Where(entsql.EQ(tbl.C(decisionanswer.FieldProjectID), arm.projectUUID))
+		decisionAnswerInChatKeysBounded(arm.chatKeys)(inner)
+		notSupersededInterpretedAnswer()(inner)
+		for _, pred := range arm.preds {
+			pred(inner)
+		}
+		inner.OrderBy(
+			entsql.Desc(tbl.C(decisionanswer.FieldCreatedAt)),
+			entsql.Desc(tbl.C(decisionanswer.FieldID)),
+		).Limit(arm.limit)
+		_, args := inner.Query()
+		built[i] = builtArm{inner: inner, paramCount: len(args)}
+	}
+
+	var allRows []*ent.DecisionAnswer
+	numChunks := 0
+	for start := 0; start < len(built); {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		end := start
+		params := 0
+		for end < len(built) && (end-start) < maxDecisionAnswerUnionArms {
+			// Always include at least one arm per chunk so a single arm with
+			// > maxDecisionAnswerUnionParams keys still makes progress.
+			if end > start && params+built[end].paramCount > maxDecisionAnswerUnionParams {
+				break
+			}
+			params += built[end].paramCount
+			end++
+		}
+		chunk := built[start:end]
+		start = end
+		numChunks++
+
+		var finalSel *entsql.Selector
+		if len(chunk) == 1 {
+			finalSel = chunk[0].inner
+		} else {
+			var combined *entsql.Selector
+			for i, ba := range chunk {
+				sub := ba.inner.As(fmt.Sprintf("a%d", i))
+				wrapped := d.Select(sub.Columns(decisionanswer.Columns...)...).From(sub)
+				if combined == nil {
+					combined = wrapped
+				} else {
+					combined.UnionAll(wrapped)
+				}
+			}
+			if globalLimit > 0 {
+				u := combined.As("u")
+				finalSel = d.Select(u.Columns(decisionanswer.Columns...)...).
+					From(u).
+					OrderBy(
+						entsql.Desc(u.C(decisionanswer.FieldCreatedAt)),
+						entsql.Desc(u.C(decisionanswer.FieldID)),
+					).
+					Limit(globalLimit)
+			} else {
+				finalSel = combined
+			}
+		}
+
+		chunkRows, err := c.execDecisionAnswerSelector(ctx, finalSel, len(chunk) > 1)
+		if err != nil {
+			return nil, err
+		}
+		allRows = append(allRows, chunkRows...)
+	}
+
+	if globalLimit > 0 && numChunks > 1 {
+		sortDecisionAnswerRowsDesc(allRows)
+		if len(allRows) > globalLimit {
+			allRows = allRows[:globalLimit]
+		}
+	}
+	return allRows, nil
+}
+
+type validatedDecisionAnswerFilter struct {
+	agentUUID         uuid.UUID
+	agentUUIDs        []uuid.UUID
+	excludeAgentUUIDs []uuid.UUID
+	provPred          predicate.DecisionAnswer
+	provOrPred        predicate.DecisionAnswer
+	excludeProvPreds  []predicate.DecisionAnswer
+}
+
+func validateDecisionAnswerFilter(filter store.ProjectDecisionAnswerFilter) (validatedDecisionAnswerFilter, error) {
+	var out validatedDecisionAnswerFilter
+	var err error
+	if filter.AgentID != "" {
+		out.agentUUID, err = parseUUID(filter.AgentID)
+		if err != nil {
+			return out, err
+		}
+	}
+	if len(filter.AgentIDs) > 0 {
+		out.agentUUIDs = make([]uuid.UUID, 0, len(filter.AgentIDs))
+		for _, id := range filter.AgentIDs {
+			u, err := parseUUID(id)
+			if err != nil {
+				return out, err
+			}
+			out.agentUUIDs = append(out.agentUUIDs, u)
+		}
+	}
+	if len(filter.ExcludeAgentIDs) > 0 {
+		out.excludeAgentUUIDs = make([]uuid.UUID, 0, len(filter.ExcludeAgentIDs))
+		for _, id := range filter.ExcludeAgentIDs {
+			u, err := parseUUID(id)
+			if err != nil {
+				return out, err
+			}
+			out.excludeAgentUUIDs = append(out.excludeAgentUUIDs, u)
+		}
+	}
+	out.provPred, err = answerProvenancePredicate(filter.Provenance)
 	if err != nil {
-		return uuid.Nil, nil, err
+		return out, err
+	}
+	if len(filter.Provenances) > 0 {
+		orPreds := make([]predicate.DecisionAnswer, 0, len(filter.Provenances))
+		for _, p := range filter.Provenances {
+			if p == "" {
+				return out, fmt.Errorf("%w: invalid provenance filter %q", store.ErrInvalidInput, p)
+			}
+			pred, err := answerProvenancePredicate(p)
+			if err != nil {
+				return out, err
+			}
+			orPreds = append(orPreds, pred)
+		}
+		if len(orPreds) == 1 {
+			out.provOrPred = orPreds[0]
+		} else if len(orPreds) > 1 {
+			out.provOrPred = decisionanswer.Or(orPreds...)
+		}
+	}
+	if len(filter.ExcludeProvenances) > 0 {
+		out.excludeProvPreds = make([]predicate.DecisionAnswer, 0, len(filter.ExcludeProvenances))
+		for _, p := range filter.ExcludeProvenances {
+			if p == "" {
+				return out, fmt.Errorf("%w: invalid provenance filter %q", store.ErrInvalidInput, p)
+			}
+			pred, err := answerProvenancePredicate(p)
+			if err != nil {
+				return out, err
+			}
+			out.excludeProvPreds = append(out.excludeProvPreds, pred)
+		}
 	}
 	if filter.From != nil && filter.To != nil && filter.From.After(*filter.To) {
-		return uuid.Nil, nil, fmt.Errorf("%w: from must not be after to", store.ErrInvalidInput)
+		return out, fmt.Errorf("%w: from must not be after to", store.ErrInvalidInput)
 	}
-	return agentUUID, provPred, nil
+	return out, nil
+}
+
+func hasExcludeQueryChatKeys(excludes []store.ProjectDecisionExcludeQuery) bool {
+	for _, ex := range excludes {
+		if ex.Text != "" && len(cleanChatKeys(ex.ChatKeys)) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func scopeDecisionAnswerFilterToProject(
+	filter store.ProjectDecisionAnswerFilter,
+	cleanedQueryKeys []string,
+	projKeys []string,
+) store.ProjectDecisionAnswerFilter {
+	projFilter := filter
+	var projKeySet map[string]bool
+	ensureSet := func() map[string]bool {
+		if projKeySet == nil {
+			projKeySet = make(map[string]bool, len(projKeys))
+			for _, k := range projKeys {
+				projKeySet[k] = true
+			}
+		}
+		return projKeySet
+	}
+	if filter.Query != "" && len(cleanedQueryKeys) > 0 {
+		set := ensureSet()
+		var qKeys []string
+		for _, qk := range cleanedQueryKeys {
+			if set[qk] {
+				qKeys = append(qKeys, qk)
+			}
+		}
+		projFilter.QueryChatKeys = qKeys
+	}
+	if len(filter.ExcludeQueries) > 0 {
+		scoped := make([]store.ProjectDecisionExcludeQuery, len(filter.ExcludeQueries))
+		for i, ex := range filter.ExcludeQueries {
+			cleaned := cleanChatKeys(ex.ChatKeys)
+			if ex.Text != "" && len(cleaned) > 0 {
+				set := ensureSet()
+				var qKeys []string
+				for _, qk := range cleaned {
+					if set[qk] {
+						qKeys = append(qKeys, qk)
+					}
+				}
+				scoped[i] = store.ProjectDecisionExcludeQuery{Text: ex.Text, ChatKeys: qKeys}
+			} else {
+				scoped[i] = ex
+			}
+		}
+		projFilter.ExcludeQueries = scoped
+	}
+	return projFilter
 }
 
 func decisionAnswerFilterPredicates(
 	filter store.ProjectDecisionAnswerFilter,
-	agentUUID uuid.UUID,
-	provPred predicate.DecisionAnswer,
+	vf validatedDecisionAnswerFilter,
 ) []predicate.DecisionAnswer {
 	var preds []predicate.DecisionAnswer
 	if filter.Query != "" {
 		preds = append(preds, decisionAnswerMatchesQuery(filter.Query, cleanChatKeys(filter.QueryChatKeys)))
 	}
+	for _, ex := range filter.ExcludeQueries {
+		if ex.Text != "" {
+			preds = append(preds, decisionanswer.Not(decisionAnswerMatchesQuery(ex.Text, cleanChatKeys(ex.ChatKeys))))
+		}
+	}
 	if filter.AgentID != "" {
-		preds = append(preds, decisionanswer.AskerAgentID(agentUUID))
+		preds = append(preds, decisionanswer.AskerAgentID(vf.agentUUID))
+	}
+	if len(vf.agentUUIDs) > 0 {
+		preds = append(preds, decisionanswer.AskerAgentIDIn(vf.agentUUIDs...))
+	}
+	if len(vf.excludeAgentUUIDs) > 0 {
+		preds = append(preds, decisionanswer.AskerAgentIDNotIn(vf.excludeAgentUUIDs...))
 	}
 	if filter.UserID != "" {
 		preds = append(preds, decisionanswer.AnsweredByUserID(filter.UserID))
 	}
-	if provPred != nil {
-		preds = append(preds, provPred)
+	if len(filter.UserIDs) > 0 {
+		preds = append(preds, decisionanswer.AnsweredByUserIDIn(filter.UserIDs...))
+	}
+	if len(filter.ExcludeUserIDs) > 0 {
+		preds = append(preds, decisionanswer.Or(
+			decisionanswer.AnsweredByUserIDIsNil(),
+			decisionanswer.AnsweredByUserIDNotIn(filter.ExcludeUserIDs...),
+		))
+	}
+	if vf.provPred != nil {
+		preds = append(preds, vf.provPred)
+	}
+	if vf.provOrPred != nil {
+		preds = append(preds, vf.provOrPred)
+	}
+	for _, ep := range vf.excludeProvPreds {
+		preds = append(preds, decisionanswer.Not(ep))
 	}
 	if filter.From != nil {
 		preds = append(preds, decisionanswer.CreatedAtGTE(filter.From.UTC()))
@@ -477,10 +1234,9 @@ func decisionAnswerFilterPredicates(
 func applyDecisionAnswerFilter(
 	q *ent.DecisionAnswerQuery,
 	filter store.ProjectDecisionAnswerFilter,
-	agentUUID uuid.UUID,
-	provPred predicate.DecisionAnswer,
+	vf validatedDecisionAnswerFilter,
 ) *ent.DecisionAnswerQuery {
-	if preds := decisionAnswerFilterPredicates(filter, agentUUID, provPred); len(preds) > 0 {
+	if preds := decisionAnswerFilterPredicates(filter, vf); len(preds) > 0 {
 		q = q.Where(preds...)
 	}
 	return q
@@ -575,6 +1331,8 @@ func (c *CompositeStore) enrichDecisionAnswerRows(ctx context.Context, rows []*e
 }
 
 // ListDecisionFacets implements store.DecisionStore.
+// Reads decision_facet_entries when all rows in projectIDs are facet-indexed,
+// falling back to listDecisionFacetsLegacy otherwise (design-scale §3.2).
 func (c *CompositeStore) ListDecisionFacets(
 	ctx context.Context,
 	projectIDs []string,
@@ -589,6 +1347,137 @@ func (c *CompositeStore) ListDecisionFacets(
 		return nil, nil, nil, nil
 	}
 
+	unindexed, err := c.hasUnindexedDecisionFacets(ctx, projectUUIDs)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if unindexed {
+		return c.listDecisionFacetsLegacy(ctx, projectUUIDs, keys)
+	}
+
+	rows, err := c.client.DecisionFacetEntry.Query().
+		Where(
+			decisionfacetentry.ProjectIDIn(projectUUIDs...),
+			decisionFacetEntryChatKeyIn(len(projectUUIDs), keys),
+			decisionfacetentry.Or(
+				decisionfacetentry.KindEQ(decisionfacetentry.KindAsker),
+				decisionfacetentry.RefCountGT(0),
+			),
+		).
+		Select(
+			decisionfacetentry.FieldKind,
+			decisionfacetentry.FieldActorID,
+			decisionfacetentry.FieldProjectID,
+			decisionfacetentry.FieldChatKey,
+			decisionfacetentry.FieldName,
+			decisionfacetentry.FieldEmail,
+			decisionfacetentry.FieldLatestAt,
+		).
+		All(ctx)
+	if err != nil {
+		return nil, nil, nil, mapError(err)
+	}
+
+	type newestAgent struct {
+		name      string
+		projectID string
+		latest    time.Time
+	}
+	type newestAnswerer struct {
+		name   string
+		email  string
+		latest time.Time
+	}
+
+	byAgent := make(map[string]newestAgent)
+	byAnswerer := make(map[string]newestAnswerer)
+	seenConv := make(map[string]bool)
+	var convKeys []string
+
+	for _, r := range rows {
+		switch r.Kind {
+		case decisionfacetentry.KindAsker:
+			cur, ok := byAgent[r.ActorID]
+			if !ok || r.LatestAt.After(cur.latest) || (r.LatestAt.Equal(cur.latest) && r.Name > cur.name) {
+				byAgent[r.ActorID] = newestAgent{
+					name:      r.Name,
+					projectID: r.ProjectID.String(),
+					latest:    r.LatestAt,
+				}
+			}
+			if !seenConv[r.ChatKey] {
+				seenConv[r.ChatKey] = true
+				convKeys = append(convKeys, r.ChatKey)
+			}
+		case decisionfacetentry.KindAnswerer:
+			cur, ok := byAnswerer[r.ActorID]
+			if !ok || facetDeltaNewer(r.LatestAt, r.Name, r.Email, cur.latest, cur.name, cur.email) {
+				byAnswerer[r.ActorID] = newestAnswerer{
+					name:   r.Name,
+					email:  r.Email,
+					latest: r.LatestAt,
+				}
+			}
+		}
+	}
+
+	agents := make([]store.ProjectDecisionActor, 0, len(byAgent))
+	for id, n := range byAgent {
+		agents = append(agents, store.ProjectDecisionActor{
+			ID:        id,
+			Name:      n.name,
+			ProjectID: n.projectID,
+		})
+	}
+	sortProjectDecisionActors(agents)
+
+	// Return all answerers sorted by display name; the hub caps the facet
+	// after sorting (design-8985 §3.3).
+	answerers := make([]store.ProjectDecisionActor, 0, len(byAnswerer))
+	for id, a := range byAnswerer {
+		name := a.name
+		if name == "" {
+			name = a.email
+		}
+		answerers = append(answerers, store.ProjectDecisionActor{ID: id, Name: name, Email: a.email})
+	}
+	sortProjectDecisionActors(answerers)
+
+	return agents, answerers, convKeys, nil
+}
+
+// decisionFacetEntryChatKeyIn applies the same SQLite +chat_key planner hint
+// as decisionChatKeyIn when querying multiple projects so SQLite seeks
+// project_id on the index instead of doing a Cartesian project x chat_key loop.
+func decisionFacetEntryChatKeyIn(projectCount int, keys []string) predicate.DecisionFacetEntry {
+	if projectCount <= 1 {
+		return decisionfacetentry.ChatKeyIn(keys...)
+	}
+	vals := make([]any, len(keys))
+	for i, k := range keys {
+		vals[i] = k
+	}
+	return func(s *entsql.Selector) {
+		if s.Dialect() != dialect.SQLite {
+			decisionfacetentry.ChatKeyIn(keys...)(s)
+			return
+		}
+		col := s.C(decisionfacetentry.FieldChatKey)
+		s.Where(entsql.P(func(b *entsql.Builder) {
+			b.WriteByte('+')
+			b.Ident(col)
+			b.WriteString(" IN (")
+			b.Args(vals...)
+			b.WriteByte(')')
+		}))
+	}
+}
+
+func (c *CompositeStore) listDecisionFacetsLegacy(
+	ctx context.Context,
+	projectUUIDs []uuid.UUID,
+	keys []string,
+) ([]store.ProjectDecisionActor, []store.ProjectDecisionActor, []string, error) {
 	agents, err := c.decisionAgentFacet(ctx, projectUUIDs, keys)
 	if err != nil {
 		return nil, nil, nil, err
@@ -604,7 +1493,6 @@ func (c *CompositeStore) ListDecisionFacets(
 			notSupersededInterpretedAnswer(),
 		).
 		Order(ent.Asc(decisionanswer.FieldAnsweredByUserID)).
-		Limit(maxProjectDecisionFacetItems).
 		GroupBy(decisionanswer.FieldAnsweredByUserID).
 		Aggregate(
 			ent.As(ent.Max(decisionanswer.FieldAnsweredByName), "name"),
@@ -623,7 +1511,7 @@ func (c *CompositeStore) ListDecisionFacets(
 		if name == "" {
 			name = r.Email
 		}
-		answerers = append(answerers, store.ProjectDecisionActor{ID: r.AnsweredByUserID, Name: name})
+		answerers = append(answerers, store.ProjectDecisionActor{ID: r.AnsweredByUserID, Name: name, Email: r.Email})
 	}
 	sortProjectDecisionActors(answerers)
 
@@ -697,6 +1585,7 @@ func notSupersededInterpretedAnswer() predicate.DecisionAnswer {
 					From(t).
 					Where(entsql.And(
 						entsql.ColumnsEQ(t.C(decisionanswer.FieldDecisionRowID), s.C(decisionanswer.FieldDecisionRowID)),
+						entsql.ColumnsEQ(t.C(decisionanswer.FieldProjectID), s.C(decisionanswer.FieldProjectID)),
 						entsql.EQ(t.C(decisionanswer.FieldProvenance), decisionanswer.ProvenanceDirect),
 					)),
 			),
@@ -733,6 +1622,11 @@ func decisionChatKeyIn(projectCount int, keys []string) predicate.Decision {
 	}
 }
 
+// decisionAnswerInChatKeys checks that the answer's parent decision row has
+// chat_key in keys via an EXISTS semi-join correlated on (id, project_id).
+// Used by unbounded callers such as ListDecisionFacets so Postgres can plan a
+// Hash Semi Join rather than running a correlated per-row PK lookup over the
+// entire answer history once pgx switches to a generic cached plan.
 func decisionAnswerInChatKeys(keys []string) predicate.DecisionAnswer {
 	vals := make([]any, len(keys))
 	for i, k := range keys {
@@ -752,11 +1646,49 @@ func decisionAnswerInChatKeys(keys []string) predicate.DecisionAnswer {
 	}
 }
 
-// decisionAnswerMatchesQuery keeps answers whose question text, choice label
-// or key snapshot contains q case-insensitively, or whose decision row's
-// asker_agent_name contains q or whose chat_key is in labelKeys. ContainsFold
-// escapes %, _ and \, so q matches literally (ILIKE on Postgres, LOWER() LIKE
-// on SQLite).
+// decisionAnswerInChatKeysBounded checks that the answer's parent decision row
+// has chat_key in keys via a correlated PK scalar subquery on decisions.id.
+// Used ONLY inside bounded per-project arms (with LIMIT k): using a scalar
+// subquery instead of EXISTS prevents Postgres from pulling the check up into
+// a Hash Semi Join over all project rows, keeping each arm on a bounded
+// Index Scan Backward over decisionanswer_project_id_created_at with an early
+// LIMIT stop and per-row PK lookup on decisions.
+func decisionAnswerInChatKeysBounded(keys []string) predicate.DecisionAnswer {
+	return func(s *entsql.Selector) {
+		t := entsql.Table(decision.Table)
+		sub := entsql.Dialect(s.Dialect()).
+			Select(t.C(decision.FieldChatKey)).
+			From(t).
+			Where(entsql.ColumnsEQ(t.C(decision.FieldID), s.C(decisionanswer.FieldDecisionRowID)))
+		if s.Dialect() == dialect.Postgres {
+			s.Where(entsql.P(func(b *entsql.Builder) {
+				b.WriteByte('(')
+				b.Join(sub)
+				b.WriteString(") = ANY(")
+				b.Arg(keys)
+				b.WriteString("::text[])")
+			}))
+			return
+		}
+		vals := make([]any, len(keys))
+		for i, k := range keys {
+			vals[i] = k
+		}
+		s.Where(entsql.P(func(b *entsql.Builder) {
+			b.WriteByte('(')
+			b.Join(sub)
+			b.WriteString(") IN (")
+			b.Args(vals...)
+			b.WriteByte(')')
+		}))
+	}
+}
+
+// decisionAnswerMatchesQuery keeps answers whose question text, choice label,
+// other_text, comment, dismiss_reason or key snapshot contains q
+// case-insensitively, or whose decision row's asker_agent_name contains q or
+// whose chat_key is in labelKeys. ContainsFold escapes %, _ and \, so q matches
+// literally (ILIKE on Postgres, LOWER() LIKE on SQLite).
 func decisionAnswerMatchesQuery(q string, labelKeys []string) predicate.DecisionAnswer {
 	rowArms := []predicate.Decision{decision.AskerAgentNameContainsFold(q)}
 	if len(labelKeys) > 0 {
@@ -766,8 +1698,9 @@ func decisionAnswerMatchesQuery(q string, labelKeys []string) predicate.Decision
 	return decisionanswer.Or(
 		decisionanswer.QuestionTextContainsFold(q),
 		decisionanswer.ChoiceLabelContainsFold(q),
-		decisionanswer.OtherTextContainsFold(q),
-		decisionanswer.DismissReasonContainsFold(q),
+		decisionanswer.And(decisionanswer.OtherTextNotNil(), decisionanswer.OtherTextContainsFold(q)),
+		decisionanswer.And(decisionanswer.CommentNotNil(), decisionanswer.CommentContainsFold(q)),
+		decisionanswer.And(decisionanswer.DismissReasonNotNil(), decisionanswer.DismissReasonContainsFold(q)),
 		decisionanswer.KeyContainsFold(q),
 		func(s *entsql.Selector) {
 			t := entsql.Table(decision.Table)

@@ -31,6 +31,7 @@ const (
 	AgentActionEnv               = "env"
 	AgentActionTokenRefresh      = "token/refresh"
 	AgentActionRefreshToken      = "refresh-token"
+	AgentActionJiraToken         = "jira-token"
 	AgentActionOutboundMessage   = "outbound-message"
 	AgentActionMessageLogs       = "message-logs"
 	AgentActionMessageLogsStream = "message-logs/stream"
@@ -66,6 +67,11 @@ const (
 	// route (1.1, 1.2, 2.1, 2.2) references a single frozen action name
 	// rather than each inventing their own string.
 	AgentActionKeys = "keys"
+
+	// AgentActionAcknowledgeMounts names the admin-only endpoint that runs a
+	// live bind-mount check and acknowledges a missing host bind source hold
+	// on a running legacy container (ptone/scion#7171).
+	AgentActionAcknowledgeMounts = "acknowledge-mounts"
 )
 
 // RuntimeBrokerAgentActionMethod returns the HTTP method for actions routed
@@ -75,7 +81,7 @@ func RuntimeBrokerAgentActionMethod(action string) (string, bool) {
 	switch action {
 	case AgentActionLogs, AgentActionStats, AgentActionHasPrompt:
 		return http.MethodGet, true
-	case AgentActionStart, AgentActionStop, AgentActionSuspend, AgentActionRestart, AgentActionMessage, AgentActionExec, AgentActionResetAuth, AgentActionKeys:
+	case AgentActionStart, AgentActionStop, AgentActionSuspend, AgentActionRestart, AgentActionMessage, AgentActionExec, AgentActionResetAuth, AgentActionKeys, AgentActionAcknowledgeMounts:
 		return http.MethodPost, true
 	default:
 		return "", false
@@ -137,3 +143,42 @@ const PurgeRetainedQueryParam = "purgeRetained"
 // exist is fine. The delete must carry projectId and deleteFiles, and
 // cannot be combined with localOnly, softDelete or purgeRetained.
 const MoveReincarnationIDQueryParam = "moveReincarnationId"
+
+// ForceDeleteQueryParam is the query parameter ("true") on a hub-to-broker
+// delete that marks a forced delete (ptone/scion#5597). On the broker it
+// permits force-removing a locked git worktree entry for the last sharer of a
+// shared worktree after all containment, guard, sharer-refcount, and run-owner
+// checks have passed; non-forced deletes keep failing closed.
+const ForceDeleteQueryParam = "force"
+
+// CaptureHoldQueryParam is the query parameter ("true") on a hub-to-broker
+// delete requesting a Tokenomics P6.2 deletion custody hold (ptone/scion#9254).
+// When set on a delete that removes files (hard delete, soft delete with
+// retain_files=false, or purgeRetained; never soft delete with retained files
+// or localOnly), the broker runs the pre_delete harvest and refuses with
+// 409 BrokerErrCodeCapturePending if harvestable trajectory bytes or
+// deliverable usage events remain after a transient failure, leaving files
+// intact.
+const CaptureHoldQueryParam = "captureHold"
+
+// DeleteRemovesAgentFiles reports whether an agent delete will remove the
+// agent's files on the broker (and therefore requires a Tokenomics P6.2
+// custody hold or force-delete gate when full capture applies).
+//
+// Truth table:
+//   - localOnly=true           -> false (source cleanup after move; files live on target)
+//   - purgeRetained=true       -> true  (purging retained files of a soft-deleted agent)
+//   - soft=true && retainFiles -> false (soft delete retaining files for later purge)
+//   - otherwise                -> deleteFiles (hard delete, or soft delete with retainFiles=false)
+func DeleteRemovesAgentFiles(deleteFiles, soft, retainFiles, purgeRetained, localOnly bool) bool {
+	if localOnly {
+		return false
+	}
+	if purgeRetained {
+		return true
+	}
+	if soft && retainFiles {
+		return false
+	}
+	return deleteFiles
+}

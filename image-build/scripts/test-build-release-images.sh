@@ -110,10 +110,10 @@ while [ $# -gt 0 ]; do
   esac
 done
 case "${target}" in
-  all) steps="core-base scion-base scion-claude scion-hub" ;;
-  common) steps="scion-base scion-claude scion-hub" ;;
+  all) steps="core-base scion-base scion-claude scion-hub-dev" ;;
+  common) steps="scion-base scion-claude scion-hub-dev" ;;
   harnesses) steps="scion-claude" ;;
-  hub) steps="scion-hub" ;;
+  hub) steps="scion-hub-dev" ;;
   *) steps="${target}" ;;
 esac
 if [ -n "${STUB_BANNER:-}" ]; then
@@ -122,9 +122,10 @@ fi
 if [ "${builder}" = "cloud-build" ]; then
   # Target mode, as v0.3.0-preview.5's build-images.sh prints it; its
   # builder only submits (gcloud builds submit --async) and returns.
-  echo "Config:   image-build/cloudbuild.yaml"
+  cb_cfg="${STUB_CB_CONFIG:-image-build/cloudbuild.yaml}"
+  echo "Config:   ${cb_cfg}"
   echo "Steps:    ${steps}  (image builds in config)"
-  echo "==> [cloud-build] submitting target '${target}' via image-build/cloudbuild.yaml"
+  echo "==> [cloud-build] submitting target '${target}' via ${cb_cfg}"
   echo "ID: stub-build-0001  STATUS: QUEUED"
   # gcloud prints the build's resource name on stderr.
   echo "Created [https://cloudbuild.googleapis.com/v1/projects/stub-proj/locations/global/builds/${STUB_CB_ID:-0b1c2d3e-0000-4000-8000-000000000001}]." >&2
@@ -504,7 +505,7 @@ fi
 # ---------------------------------------------------------------------------
 
 reset_cache
-present local:core-base:v1.0.0 local:scion-base:v1.0.0 local:scion-claude:v1.0.0 local:scion-hub:v1.0.0
+present local:core-base:v1.0.0 local:scion-base:v1.0.0 local:scion-claude:v1.0.0 local:scion-hub-dev:v1.0.0
 run_driver v1.0.0 --repo "${REPO_URL}"
 check_rc "default: exit 0" 0 "${RC}"
 check_eq "default: golden argv" "--target all --tag v1.0.0" "$(argv)"
@@ -527,7 +528,7 @@ want_manifest="$(cat <<EOF
     "core-base": {"ref": "core-base:v1.0.0", "digest": "sha256:id-core-base:v1.0.0"},
     "scion-base": {"ref": "scion-base:v1.0.0", "digest": "sha256:id-scion-base:v1.0.0"},
     "scion-claude": {"ref": "scion-claude:v1.0.0", "digest": "sha256:id-scion-claude:v1.0.0"},
-    "scion-hub": {"ref": "scion-hub:v1.0.0", "digest": "sha256:id-scion-hub:v1.0.0"}
+    "scion-hub-dev": {"ref": "scion-hub-dev:v1.0.0", "digest": "sha256:id-scion-hub-dev:v1.0.0"}
   }
 }
 EOF
@@ -735,7 +736,7 @@ check_contains "latest + registry + --force-latest: imagetools create" "docker b
 run_driver v1.0.0 --repo "${REPO_URL}" --also-tag latest
 check_rc "latest local: exit 0" 0 "${RC}"
 check_contains "latest local: docker tag" "docker tag core-base:v1.0.0 core-base:latest" "$(ctr)"
-check_contains "latest local: summary lists :latest" "scion-hub:latest  (also tagged)" "${OUT}"
+check_contains "latest local: summary lists :latest" "scion-hub-dev:latest  (also tagged)" "${OUT}"
 
 run_driver v1.0.0 --repo "${REPO_URL}"
 check_not_contains "no --also-tag: :latest never touched" ":latest" "$(ctr)"
@@ -804,7 +805,7 @@ done
 
 # hexd <ref>: the digest the stubs give <ref> with STUB_HEX set.
 hexd() { printf 'sha256:%s' "$(printf '%s' "$1" | sha256sum | cut -c1-64)"; }
-IMGS4=(core-base scion-base scion-claude scion-hub)
+IMGS4=(core-base scion-base scion-claude scion-hub-dev)
 present_remote() {  # present_remote <registry> <tag>
   local n refs=()
   for n in "${IMGS4[@]}"; do refs+=("remote:$1/${n}:$2"); done
@@ -824,7 +825,7 @@ for n in "${IMGS4[@]}"; do
 done
 check_eq "channel stable, docker push: golden retag argv (to the :v1.0.0 digests)" "${want%$'\n'}" "$(ctr | grep 'imagetools create' || true)"
 check_not_contains "channel stable, docker push: :latest never touched" ":latest" "$(ctr)"
-check_contains "channel stable, docker push: summary lists the channel tag" "reg.example/x/scion-hub:stable  (channel tag)" "${OUT}"
+check_contains "channel stable, docker push: summary lists the channel tag" "reg.example/x/scion-hub-dev:stable  (channel tag)" "${OUT}"
 M="$(cat "${CACHE}/scion/image-src/v1.0.0/build-manifest.json" 2>/dev/null || true)"
 D="$(hexd reg.example/x/scion-claude:v1.0.0)"
 check_contains "channel stable, docker push: manifest records digest, tag digest and channel ref" "\"scion-claude\": {\"ref\": \"reg.example/x/scion-claude:v1.0.0\", \"digest\": \"${D}\", \"tag_digest\": \"${D}\", \"channel_ref\": \"reg.example/x/scion-claude:stable\"}" "${M}"
@@ -855,7 +856,7 @@ run_driver v1.0.0-rc.1 --repo "${REPO_URL}" --channel-tag preview "${PUSH_X[@]}"
 RUN_ENV=()
 check_rc "channel preview on an rc tag: exit 0" 0 "${RC}"
 check_eq "channel preview on an rc tag: golden build argv" "--target all --tag v1.0.0-rc.1 --registry reg.example/x --push" "$(argv)"
-check_contains "channel preview on an rc tag: retag to the :v1.0.0-rc.1 digest" "docker buildx imagetools create -t reg.example/x/scion-hub:preview reg.example/x/scion-hub@$(hexd reg.example/x/scion-hub:v1.0.0-rc.1)" "$(ctr)"
+check_contains "channel preview on an rc tag: retag to the :v1.0.0-rc.1 digest" "docker buildx imagetools create -t reg.example/x/scion-hub-dev:preview reg.example/x/scion-hub-dev@$(hexd reg.example/x/scion-hub-dev:v1.0.0-rc.1)" "$(ctr)"
 check_not_contains "channel preview on an rc tag: :latest never touched" ":latest" "$(ctr)"
 
 reset_cache
@@ -864,8 +865,8 @@ RUN_ENV=(STUB_HEX=1)
 run_driver --with-skopeo v1.0.0 --repo "${REPO_URL}" --channel-tag stable -- --target hub --builder local-podman --registry reg.example/x --push
 RUN_ENV=()
 check_rc "channel stable, podman push: exit 0" 0 "${RC}"
-check_eq "channel stable, podman push: golden tag and push argv" "podman tag reg.example/x/scion-hub:v1.0.0 reg.example/x/scion-hub:stable
-podman push reg.example/x/scion-hub:stable" "$(ctr | grep -E '^podman (tag|push [^-])' || true)"
+check_eq "channel stable, podman push: golden tag and push argv" "podman tag reg.example/x/scion-hub-dev:v1.0.0 reg.example/x/scion-hub-dev:stable
+podman push reg.example/x/scion-hub-dev:stable" "$(ctr | grep -E '^podman (tag|push [^-])' || true)"
 check_not_contains "channel stable, podman push: :latest never touched" ":latest" "$(ctr)"
 
 # A digest that is not sha256:<64 hex> stops the run before any tag moves.
@@ -881,12 +882,12 @@ check_not_contains "channel, malformed registry digest: no retag" "imagetools cr
 reset_cache
 present_remote reg.example/x v1.0.0
 # The bad name resolves too, so without the check the run would retag it.
-printf '%s\n' "remote:reg.example/x/scion-hub;touch:v1.0.0" >> "${TMP}/present"
-RUN_ENV=(STUB_HEX=1 "STUB_BANNER=core-base scion-hub;touch")
+printf '%s\n' "remote:reg.example/x/scion-hub-dev;touch:v1.0.0" >> "${TMP}/present"
+RUN_ENV=(STUB_HEX=1 "STUB_BANNER=core-base scion-hub-dev;touch")
 run_driver v1.0.0 --repo "${REPO_URL}" --channel-tag stable "${PUSH_X[@]}"
 RUN_ENV=()
 check_rc "channel, image name outside the grammar: exit 1" 1 "${RC}"
-check_contains "channel, image name outside the grammar: message" "unexpected image name 'scion-hub;touch' in the build-images.sh step list; no channel tag was moved" "${OUT}"
+check_contains "channel, image name outside the grammar: message" "unexpected image name 'scion-hub-dev;touch' in the build-images.sh step list; no channel tag was moved" "${OUT}"
 check_not_contains "channel, image name outside the grammar: no retag" "imagetools create" "$(ctr)"
 
 # A valid Artifact Registry path with a double hyphen is retagged.
@@ -896,7 +897,7 @@ RUN_ENV=(STUB_HEX=1)
 run_driver v1.0.0 --repo "${REPO_URL}" --channel-tag stable -- --registry us-docker.pkg.dev/my--proj/repo --push
 RUN_ENV=()
 check_rc "channel on a double-hyphen AR path (docker push): exit 0" 0 "${RC}"
-check_contains "channel on a double-hyphen AR path (docker push): retagged" "docker buildx imagetools create -t us-docker.pkg.dev/my--proj/repo/scion-hub:stable" "$(ctr)"
+check_contains "channel on a double-hyphen AR path (docker push): retagged" "docker buildx imagetools create -t us-docker.pkg.dev/my--proj/repo/scion-hub-dev:stable" "$(ctr)"
 
 # Dry run: nothing is tagged.
 reset_cache
@@ -946,13 +947,13 @@ for n in "${IMGS4[@]}"; do
   want="${want}gcloud artifacts docker tags add ${AR}/${n}@$(bd "${n}") ${AR}/${n}:stable"$'\n'
 done
 check_eq "cloud-build channel (results.images): golden tags add argv" "${want%$'\n'}" "$(ctr | grep 'tags add' || true)"
-check_contains "cloud-build channel (results.images): :v1.0.0 checked against the build digest" "gcloud artifacts docker images describe ${AR}/scion-hub:v1.0.0 --format=value(image_summary.digest)" "$(ctr)"
+check_contains "cloud-build channel (results.images): :v1.0.0 checked against the build digest" "gcloud artifacts docker images describe ${AR}/scion-hub-dev:v1.0.0 --format=value(image_summary.digest)" "$(ctr)"
 check_not_contains "cloud-build channel (results.images): :latest never touched" ":latest" "$(ctr)"
 check_not_contains "cloud-build channel (results.images): no docker call" "docker buildx" "$(ctr)"
 M="$(cat "${CACHE}/scion/image-src/v1.0.0/build-manifest.json" 2>/dev/null || true)"
 check_contains "cloud-build channel (results.images): manifest not submitted" '"submitted": false,' "${M}"
 check_contains "cloud-build channel (results.images): manifest pushed" '"pushed": true,' "${M}"
-check_contains "cloud-build channel (results.images): manifest records the build digest and the channel tag" "\"scion-hub\": {\"ref\": \"${AR}/scion-hub:v1.0.0\", \"digest\": \"$(bd scion-hub)\", \"tag_digest\": \"$(bd scion-hub)\", \"channel_ref\": \"${AR}/scion-hub:stable\"}" "${M}"
+check_contains "cloud-build channel (results.images): manifest records the build digest and the channel tag" "\"scion-hub-dev\": {\"ref\": \"${AR}/scion-hub-dev:v1.0.0\", \"digest\": \"$(bd scion-hub-dev)\", \"tag_digest\": \"$(bd scion-hub-dev)\", \"channel_ref\": \"${AR}/scion-hub-dev:stable\"}" "${M}"
 check_not_contains "cloud-build channel (results.images): not reported as only submitted" "submitted to Cloud Build" "${OUT}"
 
 # Success from results.buildStepOutputs (two builds, an empty step output).
@@ -963,7 +964,7 @@ printf '%s;;%s\n' \
   "$(b64 "${AR}/core-base:v1.0.0 $(bd core-base)
 ${AR}/scion-base:v1.0.0 $(bd scion-base)")" \
   "$(b64 "${AR}/scion-claude:v1.0.0 $(bd scion-claude)
-${AR}/scion-hub:v1.0.0 $(bd scion-hub)
+${AR}/scion-hub-dev:v1.0.0 $(bd scion-hub-dev)
 ")" > "${TMP}/cbstepout.${CB_ID}"
 printf ';\n' > "${TMP}/cbstepout.${CB_ID2}"
 RUN_ENV=(STUB_CB_ID2="${CB_ID2}")
@@ -1013,6 +1014,183 @@ check_rc "cloud-build channel (recorded step outputs): exit 0" 0 "${RC}"
 check_contains "cloud-build channel (recorded step outputs): tags the recorded digest" "gcloud artifacts docker tags add ${AR}/core-base@$(bd core-base) ${AR}/core-base:stable" "$(ctr)"
 check_eq "cloud-build channel (recorded step outputs): four channel tags" "4" "$(ctr | grep -c 'tags add' || true)"
 
+# Omni target (ptone/scion#7550): cloudbuild-omni.yaml has seven non-pushed
+# build-* steps and pushes only scion-omni via images:. The driver must want
+# only pushed :$_TAG refs (not every build-* step from the Steps: banner).
+UP_CB="${TMP}/up-cb"
+cp -R "${UP}" "${UP_CB}"
+git -C "${UP_CB}" checkout -q v1.0.0
+cp "${SCRIPT_DIR}/../cloudbuild-omni.yaml" "${UP_CB}/image-build/cloudbuild-omni.yaml"
+cat > "${UP_CB}/image-build/cloudbuild-common-stub.yaml" <<'YAML'
+steps:
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-scion-base'
+    entrypoint: 'bash'
+    args:
+      - '/workspace/image-build/scripts/buildx-record-digest.sh'
+      - '$_REGISTRY/scion-base:$_TAG'
+      - 'buildx'
+      - 'build'
+      - '--build-arg'
+      - 'BASE_IMAGE=$_REGISTRY/core-base:$_TAG'
+      - '-t'
+      - '$_REGISTRY/scion-base:$_SHORT_SHA'
+      - '-t'
+      - '$_REGISTRY/scion-base:$_TAG'
+      - '--push'
+      - '.'
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-scion-hub-dev'
+    entrypoint: 'bash'
+    args: ['/workspace/image-build/scripts/buildx-record-digest.sh', '$_REGISTRY/scion-hub-dev:$_TAG', 'buildx', 'build', '--build-arg', 'BASE_IMAGE=$_REGISTRY/scion-base:$_TAG', '-t', '$_REGISTRY/scion-hub-dev:$_SHORT_SHA', '-t', '$_REGISTRY/scion-hub-dev:$_TAG', '--push', '.']
+YAML
+cat > "${UP_CB}/image-build/cloudbuild-all-stub.yaml" <<'YAML'
+steps:
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-core-base'
+    args: ['buildx', 'build', '-t', '$_REGISTRY/core-base:$_SHORT_SHA', '-t', '$_REGISTRY/core-base:$_TAG', '.']
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'push-core-base'
+    entrypoint: 'bash'
+    args: ['/workspace/image-build/scripts/buildx-record-digest.sh', '$_REGISTRY/core-base:$_TAG', 'buildx', 'build', '-t', '$_REGISTRY/core-base:$_SHORT_SHA', '-t', '$_REGISTRY/core-base:$_TAG', '--push', '.']
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-scion-base'
+    entrypoint: 'bash'
+    args: ['/workspace/image-build/scripts/buildx-record-digest.sh', '$_REGISTRY/scion-base:$_TAG', 'buildx', 'build', '--build-arg', 'BASE_IMAGE=$_REGISTRY/core-base:$_SHORT_SHA', '-t', '$_REGISTRY/scion-base:$_SHORT_SHA', '-t', '$_REGISTRY/scion-base:$_TAG', '--push', '.']
+YAML
+cat > "${UP_CB}/image-build/cloudbuild-parser-edge-stub.yaml" <<'YAML'
+steps:
+  - id: 'build-unpushed'
+    name: 'gcr.io/cloud-builders/docker'
+    args:
+      - 'buildx'
+      - 'build'
+      - '-t'
+      - '$_REGISTRY/unpushed:$_TAG'
+      - '.'
+  - entrypoint: 'bash'
+    name: 'gcr.io/cloud-builders/docker'
+    args:
+      - 'buildx'
+      - 'build'
+      - '-t'
+      - '$_REGISTRY/reordered:$_TAG'
+      - ubuntu:latest
+      - '--push'
+      - '.'
+    volumes:
+      - name: 'docker-cache'
+        path: '/cache'
+  - args: ['buildx', 'build', '-t', '$_REGISTRY/inline-first:$_TAG', '--push', '.']
+    name: 'gcr.io/cloud-builders/docker'
+  - name: 'gcr.io/cloud-builders/docker'
+    args: ['buildx', 'build', '-t', '$_REGISTRY/comment-only:$_TAG', '.'] # --push is not used
+  - name: 'gcr.io/cloud-builders/docker'
+    args: ['buildx', 'build', '--build-arg', 'COLOR=#fff', '-t', '$_REGISTRY/hash-arg:$_TAG', '--push', '.'] # real push
+YAML
+git -C "${UP_CB}" add image-build/cloudbuild-omni.yaml image-build/cloudbuild-common-stub.yaml image-build/cloudbuild-all-stub.yaml image-build/cloudbuild-parser-edge-stub.yaml
+git -C "${UP_CB}" commit -q -m "add cloudbuild configs"
+git -C "${UP_CB}" tag -f v1.0.0
+S_CB="$(git -C "${UP_CB}" rev-parse --short HEAD)"
+
+reset_cache
+: > "${TMP}/cbimages"; : > "${TMP}/cbstepout"; : > "${TMP}/ar"
+printf '%s\t%s\n' "${AR}/scion-omni:v1.0.0" "$(bd scion-omni)" >> "${TMP}/cbimages"
+printf '%s\t%s\n' "${AR}/scion-omni:${S_CB}" "$(bd scion-omni)" >> "${TMP}/cbimages"
+printf '%s %s\n' "${AR}/scion-omni:v1.0.0" "$(bd scion-omni)" >> "${TMP}/ar"
+present "remote:${AR}/scion-base:v1.0.0"
+RUN_ENV=(
+  STUB_CB_CONFIG="image-build/cloudbuild-omni.yaml"
+  STUB_BANNER="thick-prep scion-base scion-claude scion-codex scion-opencode scion-antigravity scion-grok-build scion-omni"
+)
+run_driver v1.0.0 --repo "file://${UP_CB}" --channel-tag stable "${CB_X[@]}" --target omni
+RUN_ENV=()
+check_rc "cloud-build omni channel: exit 0" 0 "${RC}"
+check_eq "cloud-build omni channel: only scion-omni tagged" \
+  "gcloud artifacts docker tags add ${AR}/scion-omni@$(bd scion-omni) ${AR}/scion-omni:stable" \
+  "$(ctr | grep 'tags add' || true)"
+M="$(cat "${CACHE}/scion/image-src/v1.0.0/build-manifest.json" 2>/dev/null || true)"
+check_contains "cloud-build omni channel: manifest records scion-omni" "\"scion-omni\": {\"ref\": \"${AR}/scion-omni:v1.0.0\", \"digest\": \"$(bd scion-omni)\", \"tag_digest\": \"$(bd scion-omni)\", \"channel_ref\": \"${AR}/scion-omni:stable\"}" "${M}"
+check_not_contains "cloud-build omni channel: manifest omits non-pushed thick-prep" "thick-prep" "${M}"
+check_not_contains "cloud-build omni channel: manifest omits non-pushed scion-claude" "scion-claude" "${M}"
+
+# Omni submit-only (no --channel-tag): summary and manifest also list only scion-omni.
+reset_cache
+present "remote:${AR}/scion-base:v1.0.0"
+RUN_ENV=(
+  STUB_CB_CONFIG="image-build/cloudbuild-omni.yaml"
+  STUB_BANNER="thick-prep scion-base scion-claude scion-codex scion-opencode scion-antigravity scion-grok-build scion-omni"
+)
+run_driver v1.0.0 --repo "file://${UP_CB}" "${CB_X[@]}" --target omni
+RUN_ENV=()
+check_rc "cloud-build omni submit-only: exit 0" 0 "${RC}"
+M="$(cat "${CACHE}/scion/image-src/v1.0.0/build-manifest.json" 2>/dev/null || true)"
+check_contains "cloud-build omni submit-only: manifest lists scion-omni" "\"scion-omni\":" "${M}"
+check_not_contains "cloud-build omni submit-only: manifest omits non-pushed thick-prep" "thick-prep" "${M}"
+
+# Pushing config with BASE_IMAGE=$_REGISTRY/core-base:$_TAG (multiline + inline args):
+# must want only scion-base and scion-hub-dev, NOT core-base from --build-arg.
+reset_cache
+: > "${TMP}/cbimages"; : > "${TMP}/cbstepout"; : > "${TMP}/ar"
+for n in scion-base scion-hub-dev; do
+  printf '%s\t%s\n' "${AR}/${n}:v1.0.0" "$(bd "${n}")" >> "${TMP}/cbimages"
+  printf '%s %s\n' "${AR}/${n}:v1.0.0" "$(bd "${n}")" >> "${TMP}/ar"
+done
+present "remote:${AR}/core-base:v1.0.0"
+RUN_ENV=(
+  STUB_CB_CONFIG="image-build/cloudbuild-common-stub.yaml"
+  STUB_BANNER="scion-base scion-hub-dev"
+)
+run_driver v1.0.0 --repo "file://${UP_CB}" --channel-tag stable "${CB_X[@]}" --target common
+RUN_ENV=()
+check_rc "cloud-build common config (BASE_IMAGE not wanted): exit 0" 0 "${RC}"
+check_eq "cloud-build common config: tags scion-base and scion-hub-dev only" \
+  "gcloud artifacts docker tags add ${AR}/scion-base@$(bd scion-base) ${AR}/scion-base:stable
+gcloud artifacts docker tags add ${AR}/scion-hub-dev@$(bd scion-hub-dev) ${AR}/scion-hub-dev:stable" \
+  "$(ctr | grep 'tags add' || true)"
+
+# Config with non-pushed build-core-base + pushed push-core-base + build-scion-base:
+# core-base is wanted once (from push-core-base), along with scion-base.
+reset_cache
+: > "${TMP}/cbimages"; : > "${TMP}/cbstepout"; : > "${TMP}/ar"
+for n in core-base scion-base; do
+  printf '%s\t%s\n' "${AR}/${n}:v1.0.0" "$(bd "${n}")" >> "${TMP}/cbimages"
+  printf '%s %s\n' "${AR}/${n}:v1.0.0" "$(bd "${n}")" >> "${TMP}/ar"
+done
+RUN_ENV=(
+  STUB_CB_CONFIG="image-build/cloudbuild-all-stub.yaml"
+  STUB_BANNER="core-base scion-base"
+)
+run_driver v1.0.0 --repo "file://${UP_CB}" --channel-tag stable "${CB_X[@]}" --target all
+RUN_ENV=()
+check_rc "cloud-build all config (split build+push): exit 0" 0 "${RC}"
+check_eq "cloud-build all config: tags core-base and scion-base" \
+  "gcloud artifacts docker tags add ${AR}/core-base@$(bd core-base) ${AR}/core-base:stable
+gcloud artifacts docker tags add ${AR}/scion-base@$(bd scion-base) ${AR}/scion-base:stable" \
+  "$(ctr | grep 'tags add' || true)"
+
+# Config with reordered step keys (- id:, - entrypoint:, - args: [...]), nested
+# volumes: - name:, unquoted colon args, inline args comment mentioning --push,
+# and a '#' inside a quoted build-arg before --push.
+reset_cache
+: > "${TMP}/cbimages"; : > "${TMP}/cbstepout"; : > "${TMP}/ar"
+for n in reordered inline-first hash-arg; do
+  printf '%s\t%s\n' "${AR}/${n}:v1.0.0" "$(bd "${n}")" >> "${TMP}/cbimages"
+  printf '%s %s\n' "${AR}/${n}:v1.0.0" "$(bd "${n}")" >> "${TMP}/ar"
+done
+RUN_ENV=(
+  STUB_CB_CONFIG="image-build/cloudbuild-parser-edge-stub.yaml"
+  STUB_BANNER="unpushed reordered inline-first comment-only hash-arg"
+)
+run_driver v1.0.0 --repo "file://${UP_CB}" --channel-tag stable "${CB_X[@]}" --target all
+RUN_ENV=()
+check_rc "cloud-build parser edge cases: exit 0" 0 "${RC}"
+check_eq "cloud-build parser edge cases: tags only truly pushed images" \
+  "gcloud artifacts docker tags add ${AR}/reordered@$(bd reordered) ${AR}/reordered:stable
+gcloud artifacts docker tags add ${AR}/inline-first@$(bd inline-first) ${AR}/inline-first:stable
+gcloud artifacts docker tags add ${AR}/hash-arg@$(bd hash-arg) ${AR}/hash-arg:stable" \
+  "$(ctr | grep 'tags add' || true)"
+
 # cb_stop <name> <message> [driver args after the version...]: the run stops
 # with rc 1 and the message, and nothing is tagged.
 cb_stop() {
@@ -1029,8 +1207,8 @@ reset_cache; cb_fixture; : > "${TMP}/cbimages"
 cb_stop "cloud-build channel, no build results" "no build-result digest for ${AR}/core-base:v1.0.0"
 
 # One image missing from the results.
-reset_cache; cb_fixture; grep -v "scion-hub:v1.0.0" "${TMP}/cbimages" > "${TMP}/cbimages.tmp"; cp "${TMP}/cbimages.tmp" "${TMP}/cbimages"
-cb_stop "cloud-build channel, one image missing" "no build-result digest for ${AR}/scion-hub:v1.0.0"
+reset_cache; cb_fixture; grep -v "scion-hub-dev:v1.0.0" "${TMP}/cbimages" > "${TMP}/cbimages.tmp"; cp "${TMP}/cbimages.tmp" "${TMP}/cbimages"
+cb_stop "cloud-build channel, one image missing" "no build-result digest for ${AR}/scion-hub-dev:v1.0.0"
 
 # A malformed build ID in gcloud's output.
 reset_cache; cb_fixture
@@ -1058,13 +1236,13 @@ for bad in "sha256:ABC" "${UP64}" "${D64%?}" "${D64}0"; do
 done
 # The same in a step output line.
 reset_cache; cb_fixture; : > "${TMP}/cbimages"
-printf '%s\n' "$(b64 "${AR}/scion-hub:v1.0.0 ${UP64}")" > "${TMP}/cbstepout"
+printf '%s\n' "$(b64 "${AR}/scion-hub-dev:v1.0.0 ${UP64}")" > "${TMP}/cbstepout"
 cb_stop "cloud-build channel, uppercase digest in a step output" "is not '<registry>/<image>:<tag> sha256:<64 hex>'"
 
 # Step outputs: a malformed line, an image this run did not build, a
 # duplicate line, and step outputs that disagree with results.images.
 reset_cache; cb_fixture; : > "${TMP}/cbimages"
-printf '%s\n' "$(b64 "${AR}/scion-hub:v1.0.0 sha256:xyz")" > "${TMP}/cbstepout"
+printf '%s\n' "$(b64 "${AR}/scion-hub-dev:v1.0.0 sha256:xyz")" > "${TMP}/cbstepout"
 cb_stop "cloud-build channel, malformed step output line" "is not '<registry>/<image>:<tag> sha256:<64 hex>'"
 reset_cache; cb_fixture; : > "${TMP}/cbimages"
 printf '%s\n' "$(b64 "${AR}/scion-other:v1.0.0 $(bd scion-other)")" > "${TMP}/cbstepout"
@@ -1075,19 +1253,19 @@ reset_cache; cb_fixture; : > "${TMP}/cbimages"
 printf '%s;%s\n' "$(b64 "${AR}/core-base:v1.0.0 $(bd core-base)
 ${AR}/scion-base:v1.0.0 $(bd scion-base)
 ${AR}/scion-claude:v1.0.0 $(bd scion-claude)
-${AR}/scion-hub:v1.0.0 $(bd scion-hub)")" "$(b64 "${AR}/scion-hub:v1.0.0 $(bd scion-hub)")" > "${TMP}/cbstepout"
-cb_stop "cloud-build channel, duplicate step output line" "name ${AR}/scion-hub:v1.0.0 more than once"
+${AR}/scion-hub-dev:v1.0.0 $(bd scion-hub-dev)")" "$(b64 "${AR}/scion-hub-dev:v1.0.0 $(bd scion-hub-dev)")" > "${TMP}/cbstepout"
+cb_stop "cloud-build channel, duplicate step output line" "name ${AR}/scion-hub-dev:v1.0.0 more than once"
 reset_cache; cb_fixture
-printf '%s\n' "$(b64 "${AR}/scion-hub:v1.0.0 $(bd other)")" > "${TMP}/cbstepout"
-cb_stop "cloud-build channel, step output disagrees with results.images" "give different digests for ${AR}/scion-hub:v1.0.0"
+printf '%s\n' "$(b64 "${AR}/scion-hub-dev:v1.0.0 $(bd other)")" > "${TMP}/cbstepout"
+cb_stop "cloud-build channel, step output disagrees with results.images" "give different digests for ${AR}/scion-hub-dev:v1.0.0"
 reset_cache; cb_fixture
 printf 'not*base64\n' > "${TMP}/cbstepout"
 cb_stop "cloud-build channel, step output not base64" "is not base64"
 
 # :v1.0.0 in the registry no longer points to the build-result digest.
 reset_cache; cb_fixture
-sed "s|^${AR}/scion-hub:v1.0.0 .*|${AR}/scion-hub:v1.0.0 $(bd moved)|" "${TMP}/ar" > "${TMP}/ar.tmp"; cp "${TMP}/ar.tmp" "${TMP}/ar"
-cb_stop "cloud-build channel, :v1.0.0 differs from the build digest" "${AR}/scion-hub:v1.0.0 points to '$(bd moved)', not to the build-result digest $(bd scion-hub)"
+sed "s|^${AR}/scion-hub-dev:v1.0.0 .*|${AR}/scion-hub-dev:v1.0.0 $(bd moved)|" "${TMP}/ar" > "${TMP}/ar.tmp"; cp "${TMP}/ar.tmp" "${TMP}/ar"
+cb_stop "cloud-build channel, :v1.0.0 differs from the build digest" "${AR}/scion-hub-dev:v1.0.0 points to '$(bd moved)', not to the build-result digest $(bd scion-hub-dev)"
 
 # One of two builds fails.
 reset_cache; cb_fixture
@@ -1123,10 +1301,10 @@ check_not_contains "cloud-build channel dry run: no gcloud call by the driver" "
 # end states, step-output digests of the wrong length, CR and leading-space
 # step lines, and gcloud or base64 missing.
 reset_cache; cb_fixture
-printf '%s\t%s\n' "${AR}/scion-hub:v1.0.0" "$(bd scion-hub)" > "${TMP}/cbimages.${CB_ID}"
-printf '%s\t%s\n' "${AR}/scion-hub:v1.0.0" "$(bd other)" > "${TMP}/cbimages.${CB_ID2}"
+printf '%s\t%s\n' "${AR}/scion-hub-dev:v1.0.0" "$(bd scion-hub-dev)" > "${TMP}/cbimages.${CB_ID}"
+printf '%s\t%s\n' "${AR}/scion-hub-dev:v1.0.0" "$(bd other)" > "${TMP}/cbimages.${CB_ID2}"
 RUN_ENV=(STUB_CB_ID2="${CB_ID2}")
-cb_stop "cloud-build channel, results.images conflict across builds" "results.images report two different digests for ${AR}/scion-hub:v1.0.0"
+cb_stop "cloud-build channel, results.images conflict across builds" "results.images report two different digests for ${AR}/scion-hub-dev:v1.0.0"
 RUN_ENV=()
 : > "${TMP}/cbimages.${CB_ID}"; : > "${TMP}/cbimages.${CB_ID2}"
 for st in CANCELLED TIMEOUT EXPIRED INTERNAL_ERROR; do
@@ -1135,9 +1313,9 @@ for st in CANCELLED TIMEOUT EXPIRED INTERNAL_ERROR; do
   cb_stop "cloud-build channel, build ends ${st}" "Cloud Build ${CB_ID} ended with status '${st}'"
   RUN_ENV=()
 done
-D64="$(bd scion-hub)"
+D64="$(bd scion-hub-dev)"
 CR=$'\r'
-for line in "${AR}/scion-hub:v1.0.0 ${D64%?}" "${AR}/scion-hub:v1.0.0 ${D64}0" "${AR}/scion-hub:v1.0.0 ${D64}${CR}" " ${AR}/scion-hub:v1.0.0 ${D64}"; do
+for line in "${AR}/scion-hub-dev:v1.0.0 ${D64%?}" "${AR}/scion-hub-dev:v1.0.0 ${D64}0" "${AR}/scion-hub-dev:v1.0.0 ${D64}${CR}" " ${AR}/scion-hub-dev:v1.0.0 ${D64}"; do
   reset_cache; cb_fixture; : > "${TMP}/cbimages"
   printf '%s\n' "$(b64 "${line}")" > "${TMP}/cbstepout"
   cb_stop "cloud-build channel, step output line of ${#line} chars" "is not '<registry>/<image>:<tag> sha256:<64 hex>'"
@@ -1185,7 +1363,7 @@ check_eq "cloud-build channel, tags add fails part-way: recovery file (a previou
 gcloud artifacts docker tags add ${AR}/core-base@${PREVD} ${AR}/core-base:stable
 gcloud artifacts docker tags delete ${AR}/scion-base:stable
 gcloud artifacts docker tags delete ${AR}/scion-claude:stable" "$(rfile_content)"
-check_eq "cloud-build channel, tags add fails part-way: the fourth image is not tagged" "0" "$(ctr | grep -c "tags add .*scion-hub" || true)"
+check_eq "cloud-build channel, tags add fails part-way: the fourth image is not tagged" "0" "$(ctr | grep -c "tags add .*scion-hub-dev" || true)"
 check_not_contains "cloud-build channel, tags add fails part-way: recovery commands are not run" "tags delete" "$(ctr)"
 check_eq "cloud-build channel, tags add fails part-way: no manifest" "absent" "$([ -e "${CACHE}/scion/image-src/v1.0.0/build-manifest.json" ] && echo present || echo absent)"
 # The same command again reuses the clone (the recovery file is expected).
@@ -1218,20 +1396,20 @@ gcloud artifacts docker tags delete ${AR}/scion-base:stable" "$(rfile_content)"
 
 # (d) the :v1.0.0 lookup fails: a stop with nothing moved.
 reset_cache; cb_prev
-RUN_ENV=(STUB_AR_DESCRIBE_FAIL="${AR}/scion-hub:v1.0.0")
-cb_stop "cloud-build channel, :v1.0.0 lookup fails" "${AR}/scion-hub:v1.0.0 points to '<unavailable>', not to the build-result digest $(bd scion-hub); no channel tag was moved"
+RUN_ENV=(STUB_AR_DESCRIBE_FAIL="${AR}/scion-hub-dev:v1.0.0")
+cb_stop "cloud-build channel, :v1.0.0 lookup fails" "${AR}/scion-hub-dev:v1.0.0 points to '<unavailable>', not to the build-result digest $(bd scion-hub-dev); no channel tag was moved"
 RUN_ENV=()
 check_eq "cloud-build channel, :v1.0.0 lookup fails: no recovery file" "" "$(rfiles)"
 
 # The pre-read of a channel tag fails (not "not found"), or is malformed.
 reset_cache; cb_prev
-RUN_ENV=(STUB_AR_DESCRIBE_FAIL="${AR}/scion-hub:stable")
-cb_stop "cloud-build channel, channel pre-read fails" "could not read the current digest of ${AR}/scion-hub:stable"
+RUN_ENV=(STUB_AR_DESCRIBE_FAIL="${AR}/scion-hub-dev:stable")
+cb_stop "cloud-build channel, channel pre-read fails" "could not read the current digest of ${AR}/scion-hub-dev:stable"
 RUN_ENV=()
 check_eq "cloud-build channel, channel pre-read fails: no recovery file" "" "$(rfiles)"
 reset_cache; cb_prev
-printf '%s %s\n' "${AR}/scion-hub:stable" "sha256:ABC" >> "${TMP}/ar"
-cb_stop "cloud-build channel, channel pre-read malformed" "could not read the current digest of ${AR}/scion-hub:stable"
+printf '%s %s\n' "${AR}/scion-hub-dev:stable" "sha256:ABC" >> "${TMP}/ar"
+cb_stop "cloud-build channel, channel pre-read malformed" "could not read the current digest of ${AR}/scion-hub-dev:stable"
 
 # Docker: imagetools create fails at the third image; core-base:stable exists.
 reset_cache
@@ -1250,23 +1428,23 @@ check_eq "channel docker, create fails part-way: no manifest" "absent" "$([ -e "
 # Docker: the pre-read is denied: a stop with nothing moved.
 reset_cache
 present_remote reg.example/x v1.0.0
-RUN_ENV=(STUB_HEX=1 STUB_INSPECT_DENY=reg.example/x/scion-hub:stable)
+RUN_ENV=(STUB_HEX=1 STUB_INSPECT_DENY=reg.example/x/scion-hub-dev:stable)
 run_driver v1.0.0 --repo "${REPO_URL}" --channel-tag stable "${PUSH_X[@]}"
 RUN_ENV=()
 check_rc "channel docker, pre-read denied: exit 1" 1 "${RC}"
-check_contains "channel docker, pre-read denied: message" "could not read the current digest of reg.example/x/scion-hub:stable" "${OUT}"
+check_contains "channel docker, pre-read denied: message" "could not read the current digest of reg.example/x/scion-hub-dev:stable" "${OUT}"
 check_not_contains "channel docker, pre-read denied: no retag" "imagetools create" "$(ctr)"
 
 # Podman: the push of the channel tag fails (one image).
 reset_cache
 present local:reg.example/x/scion-base:v1.0.0
-RUN_ENV=(STUB_HEX=1 STUB_PUSH_FAIL=reg.example/x/scion-hub:stable)
+RUN_ENV=(STUB_HEX=1 STUB_PUSH_FAIL=reg.example/x/scion-hub-dev:stable)
 run_driver --with-skopeo v1.0.0 --repo "${REPO_URL}" --channel-tag stable -- --target hub --builder local-podman --registry reg.example/x --push
 RUN_ENV=()
 check_rc "channel podman, push fails: exit 1" 1 "${RC}"
-check_contains "channel podman, push fails: message and moved list" "podman push reg.example/x/scion-hub:stable failed (channel tags moved so far: ); recovery commands: " "${OUT}"
+check_contains "channel podman, push fails: message and moved list" "podman push reg.example/x/scion-hub-dev:stable failed (channel tags moved so far: ); recovery commands: " "${OUT}"
 check_eq "channel podman, push fails: recovery file" "${RHEAD}
-# reg.example/x/scion-hub:stable did not exist before this run; remove that tag with the registry's own tools" "$(rfile_content)"
+# reg.example/x/scion-hub-dev:stable did not exist before this run; remove that tag with the registry's own tools" "$(rfile_content)"
 # Podman without skopeo is refused before the build.
 reset_cache
 present local:reg.example/x/scion-base:v1.0.0
@@ -1277,20 +1455,20 @@ check_eq "channel podman without skopeo: stub never ran" "" "$(argv)"
 # Podman: a pre-read failure that is not "not found" stops with nothing moved.
 reset_cache
 present local:reg.example/x/scion-base:v1.0.0
-RUN_ENV=(STUB_HEX=1 STUB_SKOPEO_DENY=reg.example/x/scion-hub:stable)
+RUN_ENV=(STUB_HEX=1 STUB_SKOPEO_DENY=reg.example/x/scion-hub-dev:stable)
 run_driver --with-skopeo v1.0.0 --repo "${REPO_URL}" --channel-tag stable -- --target hub --builder local-podman --registry reg.example/x --push
 RUN_ENV=()
 check_rc "channel podman, pre-read denied: exit 1" 1 "${RC}"
-check_contains "channel podman, pre-read denied: message" "could not read the current digest of reg.example/x/scion-hub:stable" "${OUT}"
-check_not_contains "channel podman, pre-read denied: no channel tag" "podman tag reg.example/x/scion-hub:v1.0.0 reg.example/x/scion-hub:stable" "$(ctr)"
+check_contains "channel podman, pre-read denied: message" "could not read the current digest of reg.example/x/scion-hub-dev:stable" "${OUT}"
+check_not_contains "channel podman, pre-read denied: no channel tag" "podman tag reg.example/x/scion-hub-dev:v1.0.0 reg.example/x/scion-hub-dev:stable" "$(ctr)"
 # Podman: :v1.0.0 is read with skopeo only, never by a push.
 reset_cache
 present local:reg.example/x/scion-base:v1.0.0
-RUN_ENV=(STUB_HEX=1 STUB_SKOPEO_DENY=reg.example/x/scion-hub:v1.0.0)
+RUN_ENV=(STUB_HEX=1 STUB_SKOPEO_DENY=reg.example/x/scion-hub-dev:v1.0.0)
 run_driver --with-skopeo v1.0.0 --repo "${REPO_URL}" --channel-tag stable -- --target hub --builder local-podman --registry reg.example/x --push
 RUN_ENV=()
 check_rc "channel podman, :v1.0.0 unreadable by skopeo: exit 1" 1 "${RC}"
-check_contains "channel podman, :v1.0.0 unreadable by skopeo: message" "no registry digest for reg.example/x/scion-hub:v1.0.0; no channel tag was moved" "${OUT}"
+check_contains "channel podman, :v1.0.0 unreadable by skopeo: message" "no registry digest for reg.example/x/scion-hub-dev:v1.0.0; no channel tag was moved" "${OUT}"
 check_not_contains "channel podman, :v1.0.0 unreadable by skopeo: no push fallback" "push --digestfile" "$(ctr)"
 
 # The recovery file cannot be created: the commands go to stderr instead.
@@ -1401,7 +1579,7 @@ reset_cache
 present
 # The registry already holds an OLDER build of this tag: its digests must not
 # be reported for a build that was only submitted.
-present remote:reg.example/x/core-base:v1.0.0 remote:reg.example/x/scion-hub:v1.0.0
+present remote:reg.example/x/core-base:v1.0.0 remote:reg.example/x/scion-hub-dev:v1.0.0
 run_driver v1.0.0 --repo "${REPO_URL}" -- --builder cloud-build --registry reg.example/x
 CBM="$(cat "${CACHE}/scion/image-src/v1.0.0/build-manifest.json" 2>/dev/null || true)"
 check_rc "cloud-build: exit 0" 0 "${RC}"
@@ -1410,7 +1588,7 @@ check_not_contains "cloud-build: no registry digest lookup" "imagetools" "$(ctr)
 check_not_contains "cloud-build: the older build's digest is not reported" "sha256:" "${OUT}${CBM}"
 check_contains "cloud-build: manifest marked submitted" '"submitted": true,' "${CBM}"
 check_contains "cloud-build: manifest not marked pushed" '"pushed": false,' "${CBM}"
-check_contains "cloud-build: manifest lists scion-hub with an empty digest" '"scion-hub": {"ref": "reg.example/x/scion-hub:v1.0.0", "digest": ""}' "${CBM}"
+check_contains "cloud-build: manifest lists scion-hub-dev with an empty digest" '"scion-hub-dev": {"ref": "reg.example/x/scion-hub-dev:v1.0.0", "digest": ""}' "${CBM}"
 check_eq "cloud-build: the banner gives exactly the four images" "4" "$(printf '%s\n' "${CBM}" | grep -c '"ref": ' || true)"
 check_not_contains "cloud-build banner: the parenthesised note is not an image" "(image" "${CBM}"
 run_driver v1.0.0 --repo "${REPO_URL}" --also-tag latest --force-latest -- --builder cloud-build --registry reg.example/x
@@ -1436,9 +1614,9 @@ check_not_contains "two submitted builds: no merge either" "earlier image(s) kep
 present local:reg.example/x/scion-base:v1.0.0
 run_driver v1.0.0 --repo "${REPO_URL}" --also-tag latest --force-latest -- --target hub --builder local-podman --registry reg.example/x --push
 check_rc "podman push: exit 0" 0 "${RC}"
-check_contains "podman push: :latest tagged" "podman tag reg.example/x/scion-hub:v1.0.0 reg.example/x/scion-hub:latest" "$(ctr)"
-check_contains "podman push: :latest pushed" "podman push reg.example/x/scion-hub:latest" "$(ctr)"
-check_contains "podman push: registry digest via --digestfile" "reg.example/x/scion-hub:v1.0.0  sha256:pd-reg.example/x/scion-hub:v1.0.0" "${OUT}"
+check_contains "podman push: :latest tagged" "podman tag reg.example/x/scion-hub-dev:v1.0.0 reg.example/x/scion-hub-dev:latest" "$(ctr)"
+check_contains "podman push: :latest pushed" "podman push reg.example/x/scion-hub-dev:latest" "$(ctr)"
+check_contains "podman push: registry digest via --digestfile" "reg.example/x/scion-hub-dev:v1.0.0  sha256:pd-reg.example/x/scion-hub-dev:v1.0.0" "${OUT}"
 
 # ---------------------------------------------------------------------------
 # Round 2: dry-run pre-flight and pre-flight without docker (F4, F6)
@@ -1529,7 +1707,7 @@ fi
 # ---------------------------------------------------------------------------
 
 reset_cache
-present local:core-base:v1.0.0 local:scion-base:v1.0.0 local:scion-claude:v1.0.0 local:scion-hub:v1.0.0
+present local:core-base:v1.0.0 local:scion-base:v1.0.0 local:scion-claude:v1.0.0 local:scion-hub-dev:v1.0.0
 run_driver v1.0.0 --repo "${REPO_URL}" --also-tag latest -- --dry-run
 check_rc "dry run + --also-tag latest: exit 0" 0 "${RC}"
 check_not_contains "dry run + --also-tag latest: no tag call" " tag " "$(ctr)"
@@ -1562,11 +1740,11 @@ present remote:reg.example/x/scion-base:v1.0.0
 run_driver --with-skopeo v1.0.0 --repo "${REPO_URL}" -- --target hub --builder local-podman --registry reg.example/x --push
 check_rc "podman + skopeo: exit 0" 0 "${RC}"
 check_contains "podman registry-only base: found via podman manifest inspect" "podman manifest inspect reg.example/x/scion-base:v1.0.0" "$(ctr)"
-check_contains "podman + skopeo: skopeo digest used" "reg.example/x/scion-hub:v1.0.0  sha256:sk-reg.example/x/scion-hub:v1.0.0" "${OUT}"
-check_contains "podman + skopeo: skopeo asked the registry" "skopeo inspect --format {{.Digest}} docker://reg.example/x/scion-hub:v1.0.0" "$(ctr)"
+check_contains "podman + skopeo: skopeo digest used" "reg.example/x/scion-hub-dev:v1.0.0  sha256:sk-reg.example/x/scion-hub-dev:v1.0.0" "${OUT}"
+check_contains "podman + skopeo: skopeo asked the registry" "skopeo inspect --format {{.Digest}} docker://reg.example/x/scion-hub-dev:v1.0.0" "$(ctr)"
 check_not_contains "podman + skopeo: no --digestfile re-push" "push --digestfile" "$(ctr)"
 run_driver v1.0.0 --repo "${REPO_URL}" -- --target hub --builder local-podman --registry reg.example/x --push
-check_contains "podman without skopeo: --digestfile fallback" "reg.example/x/scion-hub:v1.0.0  sha256:pd-reg.example/x/scion-hub:v1.0.0" "${OUT}"
+check_contains "podman without skopeo: --digestfile fallback" "reg.example/x/scion-hub-dev:v1.0.0  sha256:pd-reg.example/x/scion-hub-dev:v1.0.0" "${OUT}"
 
 # ---------------------------------------------------------------------------
 # Round 3: builder and push mode are part of the merge key (R2-F2)
@@ -1619,6 +1797,291 @@ if [ -n "${canary_fns}" ] && eval "${canary_fns}"; then
   fi
 else
   fail "canary: could not load tree_is_stamped/tree_has_step_targets from the driver"
+fi
+
+# ---------------------------------------------------------------------------
+# Cloud Build channel image parser guard (ptone/scion#10245)
+# ---------------------------------------------------------------------------
+# Run build-release-images.sh's cloudbuild_pushed_images parser over every
+# in-tree Cloud Build config under image-build/ and compare its output with the
+# Steps: banner list (build-images.sh's `id: 'build-<name>'` extraction).
+# Only the two known, intentional differences are allowed:
+#   - image-build/cloudbuild-omni.yaml: pushes only scion-omni (via images:)
+#   - image-build/cloudbuild-hub-gke.yaml: pushes only :$_SHORT_SHA (no :$_TAG;
+#     not a build-images.sh target; parser returns empty)
+# Any other mismatch, or any unsupported YAML form detected in any config
+# (including the two exception configs), fails with an instructive message
+# naming the config and any unsupported YAML form detected in it.
+
+cb_banner_steps() {
+  local steps
+  steps="$(sed -n "s/^[[:space:]]*id:[[:space:]]*'build-\([^']*\)'.*/\1/p" "$1" 2>/dev/null | tr '\n' ' ' || true)"
+  printf '%s' "${steps% }"
+}
+
+cb_detect_unsupported_forms() {
+  awk '
+    /^[[:space:]]*#/ { next }
+    /^images:[[:space:]]*\[/ {
+      found["flow_images"] = 1
+      next
+    }
+    /^[A-Za-z_][A-Za-z0-9_]*:/ {
+      if ($0 ~ /^steps:[[:space:]]*($|#)/) {
+        in_steps = 1
+        step_indent = -1
+      } else {
+        in_steps = 0
+      }
+      step_has_c = 0
+      step_has_push_cmd = 0
+      next
+    }
+    in_steps {
+      if ($0 ~ /^[[:space:]]*-[[:space:]]+[A-Za-z0-9_]+:([[:space:]]|$)/) {
+        match($0, /^[[:space:]]*/)
+        if (step_indent < 0) step_indent = RLENGTH
+        if (RLENGTH == step_indent) {
+          step_has_c = 0
+          step_has_push_cmd = 0
+        }
+      }
+      if ($0 ~ /^[[:space:]]*(-[[:space:]]+)?args:[[:space:]]*\[/) {
+        if ($0 !~ /\][[:space:]]*(#.*)?$/) {
+          found["multiline_flow_args"] = 1
+        }
+        if ($0 ~ /\][[:space:]]*#.*[\047"].*\]/) {
+          found["bracket_hash_arg"] = 1
+        }
+        if ($0 ~ /[\047"]push[\047"]/) {
+          found["docker_push"] = 1
+        }
+        if ($0 ~ /[\047"]-c[\047"]/ && ($0 ~ /--push/ || $0 ~ /docker[[:space:]]+push/)) {
+          found["bash_c_push"] = 1
+        }
+        next
+      }
+      if ($0 ~ /^[[:space:]]+-[[:space:]]+/) {
+        val = $0
+        sub(/^[[:space:]]+-[[:space:]]+/, "", val)
+        sub(/[[:space:]]*#.*$/, "", val)
+        sub(/[[:space:]]+$/, "", val)
+        gsub(/^[\047"]|[\047"]$/, "", val)
+        if (val == "push") {
+          found["docker_push"] = 1
+        }
+        if (val == "-c") {
+          step_has_c = 1
+        }
+        if (val ~ /--push/ || val ~ /docker[[:space:]]+push/) {
+          step_has_push_cmd = 1
+        }
+        if (step_has_c && step_has_push_cmd) {
+          found["bash_c_push"] = 1
+        }
+      }
+    }
+    END {
+      if (found["flow_images"])
+        print "flow-style images: list (use a block-style images: list with one item per line)"
+      if (found["multiline_flow_args"])
+        print "multi-line flow-style args: [...] (use a single-line flow args: [...] or a block-style args: list)"
+      if (found["bracket_hash_arg"])
+        print "\047]#\047 inside a quoted argument on a flow-style args: [...] line (use a block-style args: list)"
+      if (found["docker_push"])
+        print "docker push step (use buildx build ... --push with -t/--tag $_REGISTRY/<name>:$_TAG or a top-level block-style images: list)"
+      if (found["bash_c_push"])
+        print "bash -c / sh -c push step (pass --push and -t/--tag $_REGISTRY/<name>:$_TAG as direct YAML args or use a top-level block-style images: list)"
+    }
+  ' "$1"
+}
+
+check_cloudbuild_config_guard() {
+  local cfg="$1" label="$2"
+  local banner parsed want_parsed reasons
+  banner="$(cb_banner_steps "${cfg}")"
+  parsed="$(cloudbuild_pushed_images "${cfg}" | tr '\n' ' ')"
+  parsed="${parsed% }"
+
+  case "${label}" in
+    image-build/cloudbuild-omni.yaml)
+      want_parsed="scion-omni"
+      case " ${banner} " in
+        *" scion-omni "*) ;;
+        *)
+          printf 'config %s: expected Steps banner to include scion-omni (got: %s)\n' \
+            "${label}" "${banner:-<empty>}" >&2
+          return 1
+          ;;
+      esac
+      ;;
+    image-build/cloudbuild-hub-gke.yaml)
+      want_parsed=""
+      if [ "${banner}" != "scion-hub-gke" ]; then
+        printf 'config %s: expected Steps banner to be scion-hub-gke (got: %s)\n' \
+          "${label}" "${banner:-<empty>}" >&2
+        return 1
+      fi
+      ;;
+    *)
+      want_parsed="${banner}"
+      ;;
+  esac
+
+  reasons="$(cb_detect_unsupported_forms "${cfg}")"
+
+  if [ "${parsed}" = "${want_parsed}" ] && [ -z "${reasons}" ]; then
+    return 0
+  fi
+
+  if [ "${parsed}" = "${want_parsed}" ]; then
+    printf 'config %s: contains unsupported YAML form(s) that cloudbuild_pushed_images cannot parse\n' "${label}" >&2
+  else
+    printf 'config %s: cloudbuild_pushed_images disagrees with expected Steps banner\n' "${label}" >&2
+  fi
+  printf '       banner: %s\n' "${banner:-<empty>}" >&2
+  printf '       want:   %s\n' "${want_parsed:-<empty>}" >&2
+  printf '       parsed: %s\n' "${parsed:-<empty>}" >&2
+  if [ -n "${reasons}" ]; then
+    printf '       detected unsupported YAML form(s):\n' >&2
+    printf '%s\n' "${reasons}" | sed 's/^/         - /' >&2
+  else
+    # shellcheck disable=SC2016 # literal YAML placeholder names
+    printf '       supported forms: block-style images: list, or steps with --push and -t/--tag $_REGISTRY/<name>:$_TAG in single-line flow args: [...] or block-style args: lists (no ]# inside quoted args, no docker push or bash -c push steps).\n' >&2
+  fi
+  return 1
+}
+
+cb_parser_fn="$(sed -n '/^cloudbuild_pushed_images() {/,/^}/p' "${DRIVER}")"
+if [ -n "${cb_parser_fn}" ] && eval "${cb_parser_fn}"; then
+  cb_guard_count=0
+  while IFS= read -r cb_cfg; do
+    [ -n "${cb_cfg}" ] || continue
+    cb_guard_count=$((cb_guard_count + 1))
+    cb_rel="${cb_cfg#"${REPO_ROOT_FOR_CANARY}"/}"
+    if check_cloudbuild_config_guard "${cb_cfg}" "${cb_rel}"; then
+      pass "cloudbuild parser guard: ${cb_rel} matches expected pushed images"
+    else
+      fail "cloudbuild parser guard: ${cb_rel} failed parser guard"
+    fi
+  done < <(find "${REPO_ROOT_FOR_CANARY}/image-build" -type f \( -name 'cloudbuild*.yaml' -o -name 'cloudbuild*.yml' \) | LC_ALL=C sort)
+  if [ "${cb_guard_count}" -gt 0 ]; then
+    pass "cloudbuild parser guard: checked ${cb_guard_count} in-tree config(s) under image-build/"
+  else
+    fail "cloudbuild parser guard: found no cloudbuild*.yaml configs under image-build/"
+  fi
+
+  # Guard self-tests (mutation proof): each unsupported YAML form must fail
+  # the guard with a message naming both the config and the unsupported form.
+  CB_MUTANTS="${TMP}/cb-guard-mutants"
+  mkdir -p "${CB_MUTANTS}"
+  cat > "${CB_MUTANTS}/cloudbuild-flow-images.yaml" <<'YAML'
+steps:
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-scion-mutant'
+    args: ['build', '-t', '$_REGISTRY/scion-mutant:$_TAG', '.']
+images: ['$_REGISTRY/scion-mutant:$_TAG']
+YAML
+  cat > "${CB_MUTANTS}/cloudbuild-multiline-flow-args.yaml" <<'YAML'
+steps:
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-scion-mutant'
+    args: [
+      'buildx', 'build', '-t', '$_REGISTRY/scion-mutant:$_TAG', '--push', '.'
+    ]
+YAML
+  cat > "${CB_MUTANTS}/cloudbuild-bracket-hash-arg.yaml" <<'YAML'
+steps:
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-scion-mutant'
+    args: ['buildx', 'build', '--build-arg', 'PAT=a]#b', '-t', '$_REGISTRY/scion-mutant:$_TAG', '--push', '.']
+YAML
+  cat > "${CB_MUTANTS}/cloudbuild-docker-push.yaml" <<'YAML'
+steps:
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-scion-mutant'
+    args: ['build', '-t', '$_REGISTRY/scion-mutant:$_TAG', '.']
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'push-scion-mutant'
+    args: ['push', '$_REGISTRY/scion-mutant:$_TAG']
+YAML
+  cat > "${CB_MUTANTS}/cloudbuild-bash-c-push.yaml" <<'YAML'
+steps:
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-scion-mutant'
+    entrypoint: 'bash'
+    args: ['-c', 'docker buildx build -t $_REGISTRY/scion-mutant:$_TAG --push .']
+YAML
+  cat > "${CB_MUTANTS}/omni-extra-docker-push.yaml" <<'YAML'
+steps:
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-scion-claude'
+    args: ['build', '-t', '$_REGISTRY/scion-claude:$_TAG', '.']
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'push-scion-claude'
+    args: ['push', '$_REGISTRY/scion-claude:$_TAG']
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-scion-omni'
+    args: ['build', '-t', '$_REGISTRY/scion-omni:$_TAG', '.']
+images:
+  - '$_REGISTRY/scion-omni:$_TAG'
+YAML
+  cat > "${CB_MUTANTS}/omni-extra-bash-c-push.yaml" <<'YAML'
+steps:
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-scion-claude'
+    entrypoint: 'bash'
+    args: ['-c', 'docker buildx build -t $_REGISTRY/scion-claude:$_TAG --push .']
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-scion-omni'
+    args: ['build', '-t', '$_REGISTRY/scion-omni:$_TAG', '.']
+images:
+  - '$_REGISTRY/scion-omni:$_TAG'
+YAML
+  cat > "${CB_MUTANTS}/omni-flow-images.yaml" <<'YAML'
+steps:
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-scion-omni'
+    args: ['build', '-t', '$_REGISTRY/scion-omni:$_TAG', '.']
+images: ['$_REGISTRY/scion-claude:$_TAG']
+images:
+  - '$_REGISTRY/scion-omni:$_TAG'
+YAML
+  cat > "${CB_MUTANTS}/hub-gke-extra-docker-push.yaml" <<'YAML'
+steps:
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-scion-hub-gke'
+    args: ['build', '-t', '$_REGISTRY/scion-hub-gke:$_SHORT_SHA', '.']
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'push-scion-hub-gke'
+    args: ['push', '$_REGISTRY/scion-hub-gke:$_SHORT_SHA']
+YAML
+  for spec in \
+    "cloudbuild-flow-images.yaml|image-build/cloudbuild-flow-images.yaml|flow-style images: list" \
+    "cloudbuild-multiline-flow-args.yaml|image-build/cloudbuild-multiline-flow-args.yaml|multi-line flow-style args:" \
+    "cloudbuild-bracket-hash-arg.yaml|image-build/cloudbuild-bracket-hash-arg.yaml|']#' inside a quoted argument" \
+    "cloudbuild-docker-push.yaml|image-build/cloudbuild-docker-push.yaml|docker push step" \
+    "cloudbuild-bash-c-push.yaml|image-build/cloudbuild-bash-c-push.yaml|bash -c / sh -c push step" \
+    "omni-extra-docker-push.yaml|image-build/cloudbuild-omni.yaml|docker push step" \
+    "omni-extra-bash-c-push.yaml|image-build/cloudbuild-omni.yaml|bash -c / sh -c push step" \
+    "omni-flow-images.yaml|image-build/cloudbuild-omni.yaml|flow-style images: list" \
+    "hub-gke-extra-docker-push.yaml|image-build/cloudbuild-hub-gke.yaml|docker push step"
+  do
+    IFS='|' read -r mfile mlabel mwant <<< "${spec}"
+    set +e
+    mout="$(check_cloudbuild_config_guard "${CB_MUTANTS}/${mfile}" "${mlabel}" 2>&1)"
+    mrc=$?
+    set -e
+    if [ "${mrc}" -ne 0 ]; then
+      pass "cloudbuild parser guard mutant (${mfile}): fails as expected"
+    else
+      fail "cloudbuild parser guard mutant (${mfile}): unexpectedly passed"
+    fi
+    check_contains "cloudbuild parser guard mutant (${mfile}): names config" "${mlabel}" "${mout}"
+    check_contains "cloudbuild parser guard mutant (${mfile}): names unsupported form" "${mwant}" "${mout}"
+  done
+else
+  fail "cloudbuild parser guard: could not load cloudbuild_pushed_images from the driver"
 fi
 
 # ---------------------------------------------------------------------------
@@ -1749,7 +2212,7 @@ check_contains "THICK_BUILD/OMNI_BUILD exported: pre-flight still checks core-ba
 # ---------------------------------------------------------------------------
 
 reset_cache
-present remote:reg.example/x/core-base:v1.0.0 remote:reg.example/x/scion-base:v1.0.0 remote:reg.example/x/scion-claude:v1.0.0 remote:reg.example/x/scion-hub:v1.0.0
+present remote:reg.example/x/core-base:v1.0.0 remote:reg.example/x/scion-base:v1.0.0 remote:reg.example/x/scion-claude:v1.0.0 remote:reg.example/x/scion-hub-dev:v1.0.0
 RUN_ENV=(STUB_FAIL=1)
 run_driver v1.0.0 --repo "${REPO_URL}" --also-tag latest --force-latest -- --registry reg.example/x --push
 RUN_ENV=()
@@ -1784,7 +2247,7 @@ fi
 if [ -z "${TBRI_INNER:-}" ]; then
   FAKEBIN="${TMP}/fake-usr-bin"
   mkdir -p "${FAKEBIN}"
-  for tool in git bash sed awk grep cut head tr date mktemp dirname basename ls mv rmdir mkdir rm tee cat env chmod cp touch find ln base64 sha256sum; do
+  for tool in git bash sed awk grep cut head tr date mktemp dirname basename ls mv rmdir mkdir rm tee cat env chmod cp touch find ln base64 sha256sum sort; do
     ln -s "$(command -v "${tool}")" "${FAKEBIN}/${tool}"
   done
   if p="$(command -v python3)"; then ln -s "${p}" "${FAKEBIN}/python3"; fi

@@ -25,7 +25,6 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
 	"github.com/GoogleCloudPlatform/scion/pkg/artifacts"
-	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 	"github.com/GoogleCloudPlatform/scion/pkg/messaging"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
@@ -40,7 +39,7 @@ import (
 // is decided when it runs the command, as for every reference. A user owner
 // gets an in-app notification instead, for a review by an authorized
 // reviewer other than the owner (notifyArtifactReviewSummary); the artifact
-// page shows the review-pending state as well.
+// page shows the review-on-latest state as well.
 //
 // Suspension handling (ptone/scion#8946):
 //   - System-suspended (idle/stalled under lifecycle.idle_suspend): auto-wakes
@@ -189,7 +188,9 @@ func (s *Server) notifyArtifactReviewWithDelivery(ctx context.Context, w http.Re
 		}
 		wakeCtx, cancelWake := context.WithTimeout(context.WithoutCancel(ctx), chatWakeResumeBudget)
 		defer cancelWake()
-		wakeRes, wakeErr := s.wakeAgentForDM(wakeCtx, agent)
+		endWakeDelivery := s.beginWakeDelivery(agent.ID)
+		defer endWakeDelivery()
+		wakeRes, wakeErr := s.wakeAgentForDMAuthorized(wakeCtx, agent, s.explicitWakeAuthorize(wakeCtx, caller))
 		if wakeErr != nil {
 			status := artifacts.ReviewDeliveryWakeFailed
 			if isWakeRefusal(wakeErr) {
@@ -204,18 +205,20 @@ func (s *Server) notifyArtifactReviewWithDelivery(ctx context.Context, w http.Re
 				return deliveryInfo(artifacts.ReviewDeliveryWakeFailed, s.deferredReason(agent))
 			}
 			target := *agent
+			endDeferredWake := s.beginWakeDelivery(target.ID)
 			if !s.autoWakeWork.goTracked(func(bgCtx context.Context) {
+				defer endDeferredWake()
 				// A notice is best effort: a panic while waiting or sending it
 				// must not take the hub down.
 				defer func() {
 					if r := recover(); r != nil {
 						slog.Error("artifacts: panic delivering review notice after deferred wake",
-							"artifact_id", n.ArtifactID, "seq", n.Seq, "agent_id", target.ID, "panic", fmt.Sprint(r))
+							"artifact_id", n.ArtifactID, "seq", n.Seq, "agent_id", target.ID, "panic_type", fmt.Sprintf("%T", r))
 					}
 				}()
 				waitCtx, cancelWait := context.WithTimeout(bgCtx, chatWakeResumeBudget)
 				defer cancelWait()
-				err := s.awaitStartInProgress(waitCtx, &target)
+				stillInit, err := s.awaitStartInProgress(waitCtx, &target)
 				if err != nil {
 					slog.WarnContext(bgCtx, "artifacts: deferred wake did not become ready for review notice",
 						"artifact_id", n.ArtifactID, "seq", n.Seq, "agent_id", target.ID, "error", err)
@@ -223,22 +226,27 @@ func (s *Server) notifyArtifactReviewWithDelivery(ctx context.Context, w http.Re
 				}
 				dctx, cancelDispatch := context.WithTimeout(bgCtx, artifactReviewNoticeTimeout)
 				defer cancelDispatch()
-				if err := s.deliverArtifactReview(dctx, n); err != nil {
+				if _, _, err := s.deliverArtifactReviewNotice(dctx, n, nil, stillInit); err != nil {
 					slog.WarnContext(dctx, "artifacts: failed to deliver review notice after deferred wake",
 						"artifact_id", n.ArtifactID, "seq", n.Seq, "agent_id", target.ID, "error", err)
 				}
 			}) {
+				endDeferredWake()
 				return deliveryInfo(artifacts.ReviewDeliveryWakeFailed, "hub is shutting down; could not deliver review after wake")
 			}
 			return deliveryInfo(artifacts.ReviewDeliveryWaking, "")
 		}
 		dctx, cancelDispatch := context.WithTimeout(context.WithoutCancel(ctx), artifactReviewNoticeTimeout)
 		defer cancelDispatch()
-		err := s.deliverArtifactReview(dctx, n)
+		stillInit := wakeRes != nil && wakeRes.StillInitializing
+		held, _, err := s.deliverArtifactReviewNotice(dctx, n, nil, stillInit)
 		if err != nil {
 			slog.WarnContext(ctx, "artifacts: review notice not delivered after wake",
 				"artifact_id", n.ArtifactID, "seq", n.Seq, "agent_id", agent.ID, "error", err)
 			return deliveryInfo(artifacts.ReviewDeliveryWakeFailed, "agent was woken, but the review notice could not be delivered")
+		}
+		if held {
+			return deliveryInfo(artifacts.ReviewDeliveryWaking, "")
 		}
 		return deliveryInfo(artifacts.ReviewDeliveryWoken, "")
 	}
@@ -251,7 +259,7 @@ func (s *Server) notifyArtifactReviewWithDelivery(ctx context.Context, w http.Re
 		defer func() {
 			if r := recover(); r != nil {
 				slog.Error("artifacts: review notice panicked",
-					"artifact_id", n.ArtifactID, "seq", n.Seq, "agent_id", n.OwnerRef, "panic", fmt.Sprint(r))
+					"artifact_id", n.ArtifactID, "seq", n.Seq, "agent_id", n.OwnerRef, "panic_type", fmt.Sprintf("%T", r))
 			}
 		}()
 		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), artifactReviewNoticeTimeout)
@@ -267,16 +275,25 @@ func (s *Server) notifyArtifactReviewWithDelivery(ctx context.Context, w http.Re
 // artifactReviewAutoWakeItem queues delivery of a review notice behind a
 // background auto-wake of the owning agent.
 func (s *Server) artifactReviewAutoWakeItem(n artifacts.ReviewNotice) autoWakeItem {
+	return s.artifactReviewAutoWakeItemWithMessage(n, nil)
+}
+
+func (s *Server) artifactReviewAutoWakeItemWithMessage(n artifacts.ReviewNotice, existingMsg *store.Message) autoWakeItem {
 	return autoWakeItem{
-		deliver: func(ctx context.Context, woken *store.Agent) {
+		deliver: func(ctx context.Context, woken *store.Agent, stillInitializing bool) {
 			dctx, cancel := context.WithTimeout(ctx, chatWakeDeliveryBudget)
 			defer cancel()
-			if err := s.deliverArtifactReview(dctx, n); err != nil {
+			if _, _, err := s.deliverArtifactReviewNotice(dctx, n, existingMsg, stillInitializing); err != nil {
 				slog.WarnContext(dctx, "artifacts: failed to deliver review notice after auto-wake",
 					"artifact_id", n.ArtifactID, "seq", n.Seq, "agent_id", woken.ID, "error", err)
 			}
 		},
 		fail: func(ctx context.Context, dmErr *AgentDMError) {
+			if existingMsg != nil {
+				fctx, fcancel := finalizationContext(ctx)
+				_ = s.markFailed(fctx, existingMsg.ID, dmErr.Message)
+				fcancel()
+			}
 			slog.WarnContext(ctx, "artifacts: auto-wake failed for review notice",
 				"artifact_id", n.ArtifactID, "seq", n.Seq, "agent_id", n.OwnerRef, "code", dmErr.Code, "error", dmErr.Message)
 		},
@@ -285,33 +302,82 @@ func (s *Server) artifactReviewAutoWakeItem(n artifacts.ReviewNotice) autoWakeIt
 
 // deliverArtifactReview dispatches the review notice to the owning agent.
 func (s *Server) deliverArtifactReview(ctx context.Context, n artifacts.ReviewNotice) error {
+	_, _, err := s.deliverArtifactReviewNotice(ctx, n, nil, false)
+	return err
+}
+
+// deliverArtifactReviewNotice persists (or reuses existingMsg) and delivers or
+// holds (hold_kind=ready when stillInitializing) a review notice for n's owning
+// agent (ptone/scion#10417).
+func (s *Server) deliverArtifactReviewNotice(ctx context.Context, n artifacts.ReviewNotice, existingMsg *store.Message, stillInitializing bool) (bool, *store.Message, error) {
 	agent, err := s.store.GetAgent(ctx, n.OwnerRef)
 	if err != nil {
-		return fmt.Errorf("owner agent: %w", err)
+		if existingMsg != nil {
+			fctx, fcancel := finalizationContext(ctx)
+			_ = s.markFailed(fctx, existingMsg.ID, err.Error())
+			fcancel()
+		}
+		return false, existingMsg, fmt.Errorf("owner agent: %w", err)
 	}
 	if reincarnationInFlight(agent) {
-		return fmt.Errorf("owner agent is reincarnating")
+		if existingMsg != nil {
+			fctx, fcancel := finalizationContext(ctx)
+			_ = s.markFailed(fctx, existingMsg.ID, "owner agent is reincarnating")
+			fcancel()
+		}
+		return false, existingMsg, fmt.Errorf("owner agent is reincarnating")
 	}
 	// A held owner gets no notice (ptone/scion#7145); the drop is logged
 	// on the message record log.
 	if heldNoticeWithheld(ctx, s.store, s.recordLog(), agent, heldNoticeArtifactReview) {
-		return nil
+		if existingMsg != nil {
+			fctx, fcancel := finalizationContext(ctx)
+			_ = s.markFailed(fctx, existingMsg.ID, holdFailReasonSenderUnauthorized)
+			fcancel()
+		}
+		return false, existingMsg, nil
 	}
 	dispatcher := s.GetDispatcher()
 	if dispatcher == nil {
-		return fmt.Errorf("no dispatcher available")
+		if existingMsg != nil {
+			fctx, fcancel := finalizationContext(ctx)
+			_ = s.markFailed(fctx, existingMsg.ID, "no dispatcher available")
+			fcancel()
+		}
+		return false, existingMsg, fmt.Errorf("no dispatcher available")
 	}
 	text := artifactReviewNoticeText(n)
-	msg := messages.NewSystemMessage("system", "agent:"+agent.Slug, text, messages.SystemCategoryArtifactReview)
-	msg.RecipientID = agent.ID
-	if s.writeDenyEnabled() {
-		var ts time.Time
-		if t, err := time.Parse(time.RFC3339, msg.Timestamp); err == nil {
-			ts = t
+	msg := newArtifactNoticeStructuredMessage(agent, text, existingMsg)
+	storeMsg := existingMsg
+	if storeMsg == nil {
+		var persistErr error
+		storeMsg, persistErr = s.persistArtifactNoticeMessage(ctx, agent, text, msg)
+		if persistErr != nil {
+			return false, nil, persistErr
 		}
-		msg.DeliveryText = messaging.RenderDeliveryText(messaging.RenderDeliveryInput{Msg: msg, CreatedAt: ts})
 	}
-	err = dispatchWithBrokerRetry(ctx, s.deliveryMarker(), s.recordLog(), dispatcher, agent, text, false, msg)
+	msg.DeliveryText = messaging.RenderDeliveryText(messaging.RenderDeliveryInput{
+		MessageID:     storeMsg.ID,
+		Msg:           msg,
+		CreatedAt:     storeMsg.CreatedAt,
+		FirstDelivery: isFirstDeliveryForAgent(ctx, s.store, agent, storeMsg.ID),
+	})
+	dctx := withDispatchMessageID(ctx, storeMsg.ID)
+	if stillInitializing {
+		held, holdErr := s.holdMessageAwaitingReady(dctx, agent, storeMsg.ID, storeMsg)
+		if holdErr != nil {
+			fctx, fcancel := finalizationContext(ctx)
+			_ = s.markFailed(fctx, storeMsg.ID, holdErr.Error())
+			fcancel()
+			return false, storeMsg, holdErr
+		}
+		if held {
+			return true, storeMsg, nil
+		}
+	}
+	held, err := s.holdOrDispatch(dctx, agent, storeMsg.ID, storeMsg, func() error {
+		return dispatchWithBrokerRetry(dctx, s.deliveryMarker(), s.recordLog(), dispatcher, agent, text, false, msg)
+	})
 	if err != nil {
 		var idleErr *errAgentIdleSuspending
 		if errors.As(err, &idleErr) {
@@ -319,12 +385,16 @@ func (s *Server) deliverArtifactReview(ctx context.Context, n artifacts.ReviewNo
 			if target == nil {
 				target = agent
 			}
-			if s.canAutoWakeActionAsker(ctx, target) && s.queueAutoWake(target, s.artifactReviewAutoWakeItem(n)) {
-				return nil
+			if s.canAutoWakeActionAsker(ctx, target) && s.queueAutoWake(target, s.artifactReviewAutoWakeItemWithMessage(n, storeMsg)) {
+				return false, storeMsg, nil
 			}
 		}
+		fctx, fcancel := finalizationContext(ctx)
+		_ = s.markFailed(fctx, storeMsg.ID, err.Error())
+		fcancel()
+		return false, storeMsg, err
 	}
-	return err
+	return held, storeMsg, nil
 }
 
 // artifactReviewNoticeText is the body of a review notice. It is built from
@@ -345,5 +415,179 @@ func artifactReviewNoticeText(n artifacts.ReviewNotice) string {
 	fmt.Fprintf(&b, "Review comments: scion artifact comments %s\n", ref)
 	fmt.Fprintf(&b, "Apply or answer the marks, then publish the result as the next version: scion artifact publish <file> --version-of %s",
 		artifacts.FormatRef(n.ArtifactID, 0))
+	return b.String()
+}
+
+// deliverReviewRequestDismissToAgent sends a SystemCategoryArtifactReview
+// system message to an agent owner or requester when a reviewer dismisses a
+// review request (design §4.7 [D: dismiss-agent-delivery], ptone/scion#5548).
+// Wake and hold behavior match review notices:
+//   - held agents receive no notice (heldNoticeWithheld, ptone/scion#7145);
+//   - system-suspended agents auto-wake via the shared auto-wake queue;
+//   - user-suspended agents are never woken;
+//   - running agents receive the notice via dispatchWithBrokerRetry.
+func (s *Server) deliverReviewRequestDismissToAgent(ctx context.Context, n artifacts.ReviewRequestDismissNotice, agentID string, isRequester bool) (delivered bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("artifacts: review request dismiss notice panicked",
+				"artifact_id", n.ArtifactID, "agent_id", agentID, "panic_type", fmt.Sprintf("%T", r))
+			delivered = false
+		}
+	}()
+	if s.store == nil || agentID == "" {
+		return false
+	}
+	agent, err := s.store.GetAgent(ctx, agentID)
+	if err != nil || agent == nil || !agent.DeletedAt.IsZero() || reincarnationInFlight(agent) {
+		return false
+	}
+	if heldNoticeWithheld(ctx, s.store, s.recordLog(), agent, heldNoticeArtifactReview) {
+		return false
+	}
+	text := s.artifactReviewDismissNoticeText(ctx, n, isRequester)
+	// System-suspended: auto-wake in the background and deliver once woken.
+	if s.canAutoWakeActionAsker(ctx, agent) {
+		return s.queueAutoWake(agent, s.artifactReviewDismissAutoWakeItem(n.ArtifactID, agentID, text))
+	}
+	// User-suspended: never wake.
+	if state.Phase(store.EffectiveRestingPhase(agent)) == state.PhaseSuspended {
+		return false
+	}
+	// Running (or other non-suspended phase): dispatch asynchronously in a
+	// tracked goroutine so the reviewer's dismiss request never blocks on a
+	// broker (matches notifyArtifactReviewWithDelivery).
+	target := *agent
+	return s.autoWakeWork.goTracked(func(bgCtx context.Context) {
+		defer func() {
+			if r := recover(); r != nil {
+				slog.Error("artifacts: review request dismiss notice panicked",
+					"artifact_id", n.ArtifactID, "agent_id", target.ID, "panic_type", fmt.Sprintf("%T", r))
+			}
+		}()
+		dctx, cancel := context.WithTimeout(bgCtx, artifactReviewNoticeTimeout)
+		defer cancel()
+		if _, storeMsg, err := s.dispatchReviewRequestDismissNotice(dctx, &target, text, nil, false); err != nil {
+			var idleErr *errAgentIdleSuspending
+			if errors.As(err, &idleErr) {
+				idleTarget := idleErr.agent
+				if idleTarget == nil {
+					idleTarget = &target
+				}
+				if s.canAutoWakeActionAsker(bgCtx, idleTarget) && s.queueAutoWake(idleTarget, s.artifactReviewDismissAutoWakeItemWithMessage(n.ArtifactID, idleTarget.ID, text, storeMsg)) {
+					return
+				}
+			}
+			if storeMsg != nil {
+				fctx, fcancel := finalizationContext(bgCtx)
+				_ = s.markFailed(fctx, storeMsg.ID, err.Error())
+				fcancel()
+			}
+			slog.WarnContext(bgCtx, "artifacts: review request dismiss notice not delivered",
+				"artifact_id", n.ArtifactID, "agent_id", target.ID, "error", err)
+		}
+	})
+}
+
+func (s *Server) artifactReviewDismissAutoWakeItem(artifactID, agentID, text string) autoWakeItem {
+	return s.artifactReviewDismissAutoWakeItemWithMessage(artifactID, agentID, text, nil)
+}
+
+func (s *Server) artifactReviewDismissAutoWakeItemWithMessage(artifactID, agentID, text string, existingMsg *store.Message) autoWakeItem {
+	return autoWakeItem{
+		deliver: func(ctx context.Context, woken *store.Agent, stillInitializing bool) {
+			dctx, cancel := context.WithTimeout(ctx, chatWakeDeliveryBudget)
+			defer cancel()
+			if _, storeMsg, err := s.dispatchReviewRequestDismissNotice(dctx, woken, text, existingMsg, stillInitializing); err != nil {
+				if storeMsg != nil {
+					fctx, fcancel := finalizationContext(ctx)
+					_ = s.markFailed(fctx, storeMsg.ID, err.Error())
+					fcancel()
+				}
+				slog.WarnContext(dctx, "artifacts: failed to deliver review request dismiss notice after auto-wake",
+					"artifact_id", artifactID, "agent_id", woken.ID, "error", err)
+			}
+		},
+		fail: func(ctx context.Context, dmErr *AgentDMError) {
+			if existingMsg != nil {
+				fctx, fcancel := finalizationContext(ctx)
+				_ = s.markFailed(fctx, existingMsg.ID, dmErr.Message)
+				fcancel()
+			}
+			slog.WarnContext(ctx, "artifacts: auto-wake failed for review request dismiss notice",
+				"artifact_id", artifactID, "agent_id", agentID, "code", dmErr.Code, "error", dmErr.Message)
+		},
+	}
+}
+
+func (s *Server) dispatchReviewRequestDismissNotice(ctx context.Context, agent *store.Agent, text string, existingMsg *store.Message, stillInitializing bool) (bool, *store.Message, error) {
+	if agent == nil || !agent.DeletedAt.IsZero() || reincarnationInFlight(agent) {
+		return false, existingMsg, fmt.Errorf("agent unavailable")
+	}
+	if heldNoticeWithheld(ctx, s.store, s.recordLog(), agent, heldNoticeArtifactReview) {
+		if existingMsg != nil {
+			fctx, fcancel := finalizationContext(ctx)
+			_ = s.markFailed(fctx, existingMsg.ID, holdFailReasonSenderUnauthorized)
+			fcancel()
+		}
+		return false, existingMsg, nil
+	}
+	dispatcher := s.GetDispatcher()
+	if dispatcher == nil {
+		return false, existingMsg, fmt.Errorf("no dispatcher available")
+	}
+	msg := newArtifactNoticeStructuredMessage(agent, text, existingMsg)
+	storeMsg := existingMsg
+	if storeMsg == nil {
+		var persistErr error
+		storeMsg, persistErr = s.persistArtifactNoticeMessage(ctx, agent, text, msg)
+		if persistErr != nil {
+			return false, nil, persistErr
+		}
+	}
+	msg.DeliveryText = messaging.RenderDeliveryText(messaging.RenderDeliveryInput{
+		MessageID:     storeMsg.ID,
+		Msg:           msg,
+		CreatedAt:     storeMsg.CreatedAt,
+		FirstDelivery: isFirstDeliveryForAgent(ctx, s.store, agent, storeMsg.ID),
+	})
+	dctx := withDispatchMessageID(ctx, storeMsg.ID)
+	if stillInitializing {
+		held, holdErr := s.holdMessageAwaitingReady(dctx, agent, storeMsg.ID, storeMsg)
+		if holdErr != nil {
+			return false, storeMsg, holdErr
+		}
+		if held {
+			return true, storeMsg, nil
+		}
+	}
+	held, err := s.holdOrDispatch(dctx, agent, storeMsg.ID, storeMsg, func() error {
+		return dispatchWithBrokerRetry(dctx, s.deliveryMarker(), s.recordLog(), dispatcher, agent, text, false, msg)
+	})
+	return held, storeMsg, err
+}
+
+func (s *Server) artifactReviewDismissNoticeText(ctx context.Context, n artifacts.ReviewRequestDismissNotice, isRequester bool) string {
+	title := cleanNotificationText(n.ArtifactTitle, reviewRequestTitleMaxRunes)
+	if title == "" {
+		title = "untitled"
+	}
+	reviewer := "A reviewer"
+	if n.ReviewerKind == artifacts.PrincipalKindUser && n.ReviewerRef != "" && s.store != nil {
+		if u, err := s.store.GetUser(ctx, n.ReviewerRef); err == nil && u != nil {
+			if dn := cleanNotificationText(u.DisplayName, 80); dn != "" && !strings.Contains(dn, "@") {
+				reviewer = dn
+			}
+		}
+	}
+	var b strings.Builder
+	if isRequester {
+		fmt.Fprintf(&b, "%s dismissed your review request on %q (%s).", reviewer, title, artifacts.FormatRef(n.ArtifactID, 0))
+	} else {
+		fmt.Fprintf(&b, "%s dismissed a review request on %q (%s).", reviewer, title, artifacts.FormatRef(n.ArtifactID, 0))
+	}
+	if note := cleanNotificationText(n.ResponseNote, reviewExcerptMaxRunes); note != "" {
+		fmt.Fprintf(&b, "\nNote: %s", note)
+	}
+	fmt.Fprintf(&b, "\nReview requests: scion artifact review-requests %s", artifacts.FormatRef(n.ArtifactID, 0))
 	return b.String()
 }

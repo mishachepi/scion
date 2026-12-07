@@ -94,6 +94,10 @@ func (st *shutdownState) refuseDuringShutdown(next http.Handler, exempt func(*ht
 			next.ServeHTTP(w, r)
 			return
 		}
+		if isSCIMPath(r.URL.Path) {
+			writeSCIMShuttingDown(w)
+			return
+		}
 		writeShuttingDown(w)
 	})
 }
@@ -111,25 +115,58 @@ func isBrokerRequest(r *http.Request) bool {
 }
 
 // isMountedHubRequest reports whether the web server's mux dispatches r to
-// the mounted hub API (the "/api/v1/" and "/.well-known/" patterns of
-// MountHubAPI). The hub handler applies its own shutdown refusal, which
-// knows the caller's identity, so the web server leaves these requests to
-// it. Web routes under /api/v1/ with their own, more specific pattern (for
-// example /api/v1/auth/test-login) stay with the web server's refusal.
+// the mounted hub API (the "/api/v1/", "/.well-known/", and "/scim/v2/"
+// patterns of MountHubAPI). The hub handler applies its own shutdown refusal,
+// which knows the caller's identity and SCIM content-type contract, so the web
+// server leaves these requests to it. Web routes under /api/v1/ with their own,
+// more specific pattern (for example /api/v1/auth/test-login) stay with the web
+// server's refusal.
 func (ws *WebServer) isMountedHubRequest(r *http.Request) bool {
 	if ws.hubHandler == nil || ws.mux == nil {
 		return false
 	}
 	_, pattern := ws.mux.Handler(r)
-	return pattern == "/api/v1/" || pattern == "/.well-known/"
+	return pattern == "/api/v1/" || pattern == "/.well-known/" || pattern == "/scim/v2/" || pattern == "/scim/v2"
 }
 
 // writeShuttingDown writes the refusal of a request received during
 // shutdown.
 func writeShuttingDown(w http.ResponseWriter) {
+	writeShuttingDownWithMessageID(w, "")
+}
+
+// writeShuttingDownWithMessageID writes the retryable 503 shutdown refusal.
+// When msgID is non-empty (the race where a message row was already persisted
+// before shutdown refused dispatch), details carries message_id so callers can
+// correlate the failed record without blindly duplicating it, matching
+// shuttingDownDMError on the agent-DM path.
+func writeShuttingDownWithMessageID(w http.ResponseWriter, msgID string) {
 	w.Header().Set("Retry-After", strconv.Itoa(shutdownRetryAfterSeconds))
 	w.Header().Set("Connection", "close")
-	writeError(w, http.StatusServiceUnavailable, ErrCodeUnavailable, "the server is shutting down; retry shortly", nil)
+	var details map[string]interface{}
+	if msgID != "" {
+		details = map[string]interface{}{
+			"message_id": msgID,
+		}
+	}
+	writeError(w, http.StatusServiceUnavailable, ErrCodeUnavailable, "the server is shutting down; retry shortly", details)
+}
+
+type shutdownDrainDispatchKey struct{}
+
+// withShutdownDrainDispatch marks ctx so an in-flight message admitted before
+// shutdown and already persisted can finish its broker dispatch during HTTP
+// drain instead of failing at dispatchShutdownGate and leaving a failed row
+// behind.
+func withShutdownDrainDispatch(ctx context.Context) context.Context {
+	return context.WithValue(ctx, shutdownDrainDispatchKey{}, true)
+}
+
+// isShutdownDrainDispatch reports whether ctx carries the drain-dispatch
+// marker for an admitted, already-persisted message.
+func isShutdownDrainDispatch(ctx context.Context) bool {
+	v, _ := ctx.Value(shutdownDrainDispatchKey{}).(bool)
+	return v
 }
 
 // BeginShutdown is the first step of the hub's graceful shutdown
@@ -179,6 +216,7 @@ func (s *Server) haltDispatchProducers() {
 	}
 	s.scheduledDetachedFires.closeAdmission()
 	s.execRuns.work.closeAdmission()
+	s.commandRuns.work.closeAdmission()
 	s.haltScheduledSendSweeper()
 	s.haltAutoSuspendWorker()
 }

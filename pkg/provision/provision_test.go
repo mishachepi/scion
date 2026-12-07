@@ -26,7 +26,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -377,8 +376,8 @@ func TestProvisionShared_ChownsSharedDirsIndependently(t *testing.T) {
 // root/CAP_DAC_OVERRIDE scenario is safe, only that Lchown itself does what
 // it's documented to do here.
 func TestChownProjectTree_SymlinkOutsideTree_TargetOwnershipUnchanged(t *testing.T) {
-	if goruntime.GOOS != "linux" {
-		t.Skip("ctime/uid check uses syscall.Stat_t (Linux only)")
+	if goruntime.GOOS != "linux" && goruntime.GOOS != "darwin" {
+		t.Skip("ctime/uid check uses syscall.Stat_t (Linux/Darwin only)")
 	}
 
 	// A tree we're about to run chownProjectTree over...
@@ -396,44 +395,30 @@ func TestChownProjectTree_SymlinkOutsideTree_TargetOwnershipUnchanged(t *testing
 		t.Fatalf("symlink: %v", err)
 	}
 
-	before, err := os.Lstat(outsideTarget)
-	if err != nil {
-		t.Fatalf("lstat outside target before: %v", err)
-	}
-	beforeStat := before.Sys().(*syscall.Stat_t)
+	beforeStat := lstatDetails(t, outsideTarget)
 
 	if err := chownProjectTree(context.Background(), treeRoot, treeRoot, os.Getuid(), os.Getgid()); err != nil {
 		t.Fatalf("chownProjectTree: %v", err)
 	}
 
-	after, err := os.Lstat(outsideTarget)
-	if err != nil {
-		t.Fatalf("lstat outside target after: %v", err)
-	}
-	afterStat := after.Sys().(*syscall.Stat_t)
+	afterStat := lstatDetails(t, outsideTarget)
 
-	if afterStat.Uid != beforeStat.Uid || afterStat.Gid != beforeStat.Gid {
+	if afterStat.uid != beforeStat.uid || afterStat.gid != beforeStat.gid {
 		t.Errorf("outside target ownership changed: before uid=%d gid=%d, after uid=%d gid=%d",
-			beforeStat.Uid, beforeStat.Gid, afterStat.Uid, afterStat.Gid)
+			beforeStat.uid, beforeStat.gid, afterStat.uid, afterStat.gid)
 	}
-	beforeCtime := beforeStat.Ctim
-	afterCtime := afterStat.Ctim
-	if beforeCtime != afterCtime {
+	if beforeStat.ctime != afterStat.ctime {
 		t.Errorf("outside target ctime changed (target was touched, meaning the symlink was dereferenced): before %+v, after %+v",
-			beforeCtime, afterCtime)
+			beforeStat.ctime, afterStat.ctime)
 	}
 
 	// Positive control: the symlink itself (not the target) must actually
 	// have been (l)chowned — proves chownProjectTree's walk actually visited
 	// it, not that it silently no-op'd on everything including the link.
-	linkInfo, err := os.Lstat(linkPath)
-	if err != nil {
-		t.Fatalf("lstat link: %v", err)
-	}
-	linkStat := linkInfo.Sys().(*syscall.Stat_t)
-	if int(linkStat.Uid) != os.Getuid() || int(linkStat.Gid) != os.Getgid() {
+	linkStat := lstatDetails(t, linkPath)
+	if int(linkStat.uid) != os.Getuid() || int(linkStat.gid) != os.Getgid() {
 		t.Errorf("link itself not chowned: uid=%d gid=%d, want %d:%d",
-			linkStat.Uid, linkStat.Gid, os.Getuid(), os.Getgid())
+			linkStat.uid, linkStat.gid, os.Getuid(), os.Getgid())
 	}
 }
 
@@ -446,8 +431,8 @@ func TestChownProjectTree_SymlinkOutsideTree_TargetOwnershipUnchanged(t *testing
 // must be completely untouched — not merely "not re-owned" the way the
 // file-symlink case proves, but never visited at all.
 func TestChownProjectTree_SymlinkToOutsideDirectory_NeverDescends(t *testing.T) {
-	if goruntime.GOOS != "linux" {
-		t.Skip("ctime/uid check uses syscall.Stat_t (Linux only)")
+	if goruntime.GOOS != "linux" && goruntime.GOOS != "darwin" {
+		t.Skip("ctime/uid check uses syscall.Stat_t (Linux/Darwin only)")
 	}
 
 	treeRoot := t.TempDir()
@@ -458,24 +443,18 @@ func TestChownProjectTree_SymlinkToOutsideDirectory_NeverDescends(t *testing.T) 
 	linkPath := filepath.Join(treeRoot, "link-to-outside-dir")
 	require.NoError(t, os.Symlink(outsideDir, linkPath))
 
-	before, err := os.Lstat(outsideFile)
-	require.NoError(t, err)
-	beforeStat := before.Sys().(*syscall.Stat_t)
+	beforeStat := lstatDetails(t, outsideFile)
 
 	require.NoError(t, chownProjectTree(context.Background(), treeRoot, treeRoot, os.Getuid(), os.Getgid()))
 
-	after, err := os.Lstat(outsideFile)
-	require.NoError(t, err)
-	afterStat := after.Sys().(*syscall.Stat_t)
+	afterStat := lstatDetails(t, outsideFile)
 
-	assert.Equal(t, beforeStat.Ctim, afterStat.Ctim,
+	assert.Equal(t, beforeStat.ctime, afterStat.ctime,
 		"a file inside a symlinked-to directory must never be visited at all, not even lchowned to the same uid:gid")
 
-	linkInfo, err := os.Lstat(linkPath)
-	require.NoError(t, err)
-	linkStat := linkInfo.Sys().(*syscall.Stat_t)
-	assert.Equal(t, os.Getuid(), int(linkStat.Uid), "the symlink itself must still be lchowned")
-	assert.Equal(t, os.Getgid(), int(linkStat.Gid), "the symlink itself must still be lchowned")
+	linkStat := lstatDetails(t, linkPath)
+	assert.Equal(t, os.Getuid(), int(linkStat.uid), "the symlink itself must still be lchowned")
+	assert.Equal(t, os.Getgid(), int(linkStat.gid), "the symlink itself must still be lchowned")
 }
 
 // TestChownProjectTree_DanglingSymlink_DoesNotFail proves a symlink whose
@@ -769,25 +748,17 @@ func TestChownProjectTree_RefusesFilesystemRootLookalike(t *testing.T) {
 	mustMkdirAll(t, filepath.Join(dir, "usr", "bin"))
 	mustMkdirAll(t, filepath.Join(dir, "proc"))
 
-	before, err := os.Lstat(filepath.Join(dir, "etc", "passwd"))
-	if err != nil {
-		t.Fatalf("lstat before: %v", err)
-	}
-	beforeStat := before.Sys().(*syscall.Stat_t)
+	beforeStat := lstatDetails(t, filepath.Join(dir, "etc", "passwd"))
 
-	err = chownProjectTree(context.Background(), dir, dir, os.Getuid()+1, os.Getgid()+1)
+	err := chownProjectTree(context.Background(), dir, dir, os.Getuid()+1, os.Getgid()+1)
 	if !errors.Is(err, fsutil.ErrFilesystemRootLookalike) {
 		t.Fatalf("chownProjectTree(%q) = %v, want it to wrap ErrFilesystemRootLookalike", dir, err)
 	}
 
-	after, err := os.Lstat(filepath.Join(dir, "etc", "passwd"))
-	if err != nil {
-		t.Fatalf("lstat after: %v", err)
-	}
-	afterStat := after.Sys().(*syscall.Stat_t)
-	if afterStat.Uid != beforeStat.Uid || afterStat.Gid != beforeStat.Gid {
+	afterStat := lstatDetails(t, filepath.Join(dir, "etc", "passwd"))
+	if afterStat.uid != beforeStat.uid || afterStat.gid != beforeStat.gid {
 		t.Errorf("ownership changed despite refusal: before uid=%d gid=%d, after uid=%d gid=%d",
-			beforeStat.Uid, beforeStat.Gid, afterStat.Uid, afterStat.Gid)
+			beforeStat.uid, beforeStat.gid, afterStat.uid, afterStat.gid)
 	}
 }
 
@@ -2102,19 +2073,14 @@ func TestServerNow_WriteErrorStillRemovesProbe(t *testing.T) {
 // long as the holder is alive, so a waiter must not be able to reclaim it
 // even after waiting past the (test-scale) stale threshold.
 func TestAcquireFileLock_HeartbeatPreventsReclaimOfLiveHolder(t *testing.T) {
-	// Shrink the stale threshold and heartbeat interval so this test can
-	// actually wait PAST the stale threshold without a multi-minute sleep.
-	// The ratio is deliberately much wider than the production ~1:6: a
-	// test-scale threshold of a few hundred milliseconds is within reach of
-	// ordinary scheduler and filesystem stalls on a loaded CI runner (the
-	// holder's heartbeat goroutine missing ~6 beats in a row let the waiter
-	// reclaim a live lock), and that would test the runner, not the
-	// heartbeat. A full second still lets the test wait past it quickly
-	// while needing a stall dozens of beats long before it flakes. The
-	// property under test — every beat resets the staleness clock, so a
-	// live holder outlives the threshold — does not depend on the ratio.
+	// Use a wide stale threshold relative to the 25ms heartbeat interval so
+	// ordinary scheduler or filesystem stalls on a loaded CI runner (even a
+	// multi-second pause) cannot falsely trip staleness detection. Instead of
+	// sleeping past the full stale window, we backdate the lock directory and
+	// heartbeat marker past the threshold and observe the live heartbeat
+	// goroutine refresh the marker back to fresh.
 	origStale, origHeartbeat, origDelay := provisionLockStaleAfter, provisionLockHeartbeatInterval, fileLockRetryDelay
-	provisionLockStaleAfter = time.Second
+	provisionLockStaleAfter = 5 * time.Second
 	provisionLockHeartbeatInterval = 25 * time.Millisecond
 	fileLockRetryDelay = 20 * time.Millisecond
 	t.Cleanup(func() {
@@ -2125,29 +2091,31 @@ func TestAcquireFileLock_HeartbeatPreventsReclaimOfLiveHolder(t *testing.T) {
 
 	held, err := acquireFileLock(context.Background(), dir)
 	require.NoError(t, err)
-	acquiredAt := time.Now()
 	defer func() { _ = held.release() }()
 
-	heartbeatPath := filepath.Join(dir, provisionFileLockName, provisionLockHeartbeatFile)
+	lockPath := filepath.Join(dir, provisionFileLockName)
+	heartbeatPath := filepath.Join(lockPath, provisionLockHeartbeatFile)
 	require.Eventually(t, func() bool {
 		_, err := os.Stat(heartbeatPath)
 		return err == nil
-	}, time.Second, 5*time.Millisecond, "heartbeat marker should appear after the first beat")
+	}, 2*time.Second, 5*time.Millisecond, "heartbeat marker should appear after the first beat")
 
-	// Wait for an observed refresh rather than sleeping a fixed number of
-	// intervals and hoping a beat landed in that window.
-	initial, err := os.Stat(heartbeatPath)
-	require.NoError(t, err)
+	// Backdate both the lock directory and the heartbeat marker well past the
+	// stale threshold so that, without an active heartbeat, the lock would
+	// immediately look abandoned. Then wait for the live heartbeat goroutine
+	// to refresh the marker back to fresh.
+	old := time.Now().Add(-2 * provisionLockStaleAfter)
+	require.NoError(t, os.Chtimes(lockPath, old, old))
+	require.NoError(t, os.Chtimes(heartbeatPath, old, old))
+	freshCutoff := old.Add(provisionLockStaleAfter)
 	require.Eventually(t, func() bool {
 		refreshed, err := os.Stat(heartbeatPath)
-		return err == nil && refreshed.ModTime().After(initial.ModTime())
+		return err == nil && refreshed.ModTime().After(freshCutoff)
 	}, 2*time.Second, 5*time.Millisecond, "heartbeat should have refreshed its marker's mtime while held")
 
-	// Wait until the lock is older than the stale threshold — measured
-	// from acquisition, so time already spent above counts — so that,
-	// without a heartbeat, it would now look abandoned. Then confirm a
-	// waiter still cannot acquire it: it looks fresh, not stale.
-	time.Sleep(time.Until(acquiredAt.Add(provisionLockStaleAfter + 200*time.Millisecond)))
+	// Confirm a waiter still cannot acquire the lock: the refreshed heartbeat
+	// keeps it fresh even though the lock directory itself is older than
+	// provisionLockStaleAfter.
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 	stolen, err := acquireFileLock(ctx, dir)
@@ -2536,10 +2504,11 @@ func TestTryReclaimIfAbandoned_VacantLockPath_ReturnsFalseWithoutActing(t *testi
 // to isolate "old enough since eviction" from "old since creation".
 func TestGarbageCollectLockLitter_RemovesOldEntriesKeepsFreshAndLive(t *testing.T) {
 	dir := t.TempDir()
-	origStale := provisionLockStaleAfter
-	provisionLockStaleAfter = 50 * time.Millisecond
-	t.Cleanup(func() { provisionLockStaleAfter = origStale })
 
+	// Runs against the production provisionLockStaleAfter (not shrunk) and
+	// back-dates timestamps via os.Chtimes so scheduling pauses cannot trip
+	// tryCreateFileLock's provisionLockStaleAfter/4 guard or age out
+	// justEvicted before GC runs.
 	livePath := filepath.Join(dir, provisionFileLockName)
 	longAgo := time.Now().Add(-time.Hour)
 
@@ -2594,9 +2563,6 @@ func TestGarbageCollectLockLitter_RemovesOldEntriesKeepsFreshAndLive(t *testing.
 func TestGarbageCollectLockLitter_SweepsOldReclaimedEntry(t *testing.T) {
 	dir := t.TempDir()
 	lockPath := filepath.Join(dir, provisionFileLockName)
-	origStale := provisionLockStaleAfter
-	provisionLockStaleAfter = 50 * time.Millisecond
-	t.Cleanup(func() { provisionLockStaleAfter = origStale })
 
 	stale := time.Now().Add(-2 * provisionLockStaleAfter)
 	tok, err := tryCreateFileLock(lockPath)

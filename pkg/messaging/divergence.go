@@ -153,66 +153,6 @@ func (c *DivergenceCounter) ConsistencyTimeouts() int64 { return c.consistencyTi
 var DivergenceMetrics = &DivergenceCounter{}
 
 // ---------------------------------------------------------------------------
-// Switch bypass tracking (G3-e — switch coverage, not migration readiness)
-// ---------------------------------------------------------------------------
-
-// SwitchBypassCounter tracks cases where the ConversationReadSwitch is ON
-// but conversation scoping was not applied at a read site. Unlike the
-// DivergenceCounter (which measures migration readiness via IncFallback),
-// this counter measures switch *coverage*: how much traffic actually entered
-// the conversation-scoped path vs. silently bypassed it.
-//
-// A high bypass count on the VM run means the switch was ON but most traffic
-// never entered the new path — a negative test result that looks clean but
-// proves nothing. Safe for concurrent use.
-type SwitchBypassCounter struct {
-	slugParam     atomic.Int64 // S2: agent param is a slug (uuid.Parse fails)
-	agentNotFound atomic.Int64 // S2: agent param is a valid UUID but not in store
-	wcsNil        atomic.Int64 // S1: webChatStore nil for non-DM key (early return)
-	nonWebChannel atomic.Int64 // S3: channel is not "web"/"" and no thread_id
-	nonDMKey      atomic.Int64 // S2: no agent param → no DM key to derive
-}
-
-// IncSlugParam records a bypass because the agent query param was a slug.
-func (c *SwitchBypassCounter) IncSlugParam() { c.slugParam.Add(1) }
-
-// IncAgentNotFound records a bypass because the agent UUID was not in the store.
-func (c *SwitchBypassCounter) IncAgentNotFound() { c.agentNotFound.Add(1) }
-
-// IncWcsNil records a bypass because webChatStore was nil for a non-DM key.
-func (c *SwitchBypassCounter) IncWcsNil() { c.wcsNil.Add(1) }
-
-// IncNonWebChannel records a bypass because the channel was not web/"".
-func (c *SwitchBypassCounter) IncNonWebChannel() { c.nonWebChannel.Add(1) }
-
-// IncNonDMKey records a bypass because no agent param was provided (no DM key).
-func (c *SwitchBypassCounter) IncNonDMKey() { c.nonDMKey.Add(1) }
-
-// SlugParam returns the total slug-param bypasses.
-func (c *SwitchBypassCounter) SlugParam() int64 { return c.slugParam.Load() }
-
-// AgentNotFound returns the total agent-not-found bypasses.
-func (c *SwitchBypassCounter) AgentNotFound() int64 { return c.agentNotFound.Load() }
-
-// WcsNil returns the total wcs-nil bypasses.
-func (c *SwitchBypassCounter) WcsNil() int64 { return c.wcsNil.Load() }
-
-// NonWebChannel returns the total non-web-channel bypasses.
-func (c *SwitchBypassCounter) NonWebChannel() int64 { return c.nonWebChannel.Load() }
-
-// NonDMKey returns the total non-dm-key bypasses.
-func (c *SwitchBypassCounter) NonDMKey() int64 { return c.nonDMKey.Load() }
-
-// Total returns the total bypass count across all reasons.
-func (c *SwitchBypassCounter) Total() int64 {
-	return c.slugParam.Load() + c.agentNotFound.Load() +
-		c.wcsNil.Load() + c.nonWebChannel.Load() + c.nonDMKey.Load()
-}
-
-// SwitchBypassMetrics is the package-level counter for switch bypass events.
-var SwitchBypassMetrics = &SwitchBypassCounter{}
-
-// ---------------------------------------------------------------------------
 // DEF-127: DM-absent-on-read tracking
 // ---------------------------------------------------------------------------
 
@@ -468,9 +408,12 @@ type MessageQueryStore interface {
 // messages and compares their conversation_id — providing a truly independent
 // source of truth.
 //
-// It looks up prior messages by threadID (if non-empty) or by the
-// senderID+recipientID pair (for DMs), then checks whether any of those
-// messages have a conversation_id that differs from resolvedConvID.
+// For direct messages (empty threadID with both senderID and recipientID
+// present), it looks up up to 25 prior messages in each direction and checks
+// whether any have a conversation_id that differs from resolvedConvID.
+// For thread messages (non-empty threadID) or messages lacking a DM principal
+// pair, conversation_id is authoritative and no prior-message query is issued;
+// the check returns true immediately.
 //
 // Returns true if all prior messages agree (or no prior messages exist),
 // false if a mismatch is detected. It fails open (returns true) when a lookup
@@ -508,20 +451,7 @@ func CheckConversationConsistency(
 
 	// Every lookup below reads only Items, so each one passes SkipTotalCount:
 	// otherwise the store runs a COUNT of the matching messages per call.
-	if threadID != "" {
-		// Look up prior messages with the same ThreadID.
-		result, err := msgStore.ListMessages(ctx, store.MessageFilter{
-			ThreadID: threadID,
-		}, store.ListOptions{Limit: 50, SkipTotalCount: true})
-		if err != nil {
-			log.Warn("conversation consistency check: failed to query by thread_id",
-				"thread_id", threadID, "error", err)
-			return failOpen() // fail open on query errors
-		}
-		if result != nil {
-			messages = result.Items
-		}
-	} else if senderID != "" && recipientID != "" {
+	if senderID != "" && recipientID != "" && threadID == "" {
 		// Look up prior DM messages between the same two principals.
 		// Query both directions: sender→recipient and recipient→sender.
 		dmOpts := store.ListOptions{Limit: 25, SkipTotalCount: true}
@@ -550,7 +480,10 @@ func CheckConversationConsistency(
 			messages = append(messages, result2.Items...)
 		}
 	} else {
-		// Not enough info to look up prior messages.
+		// Thread messages key directly on conversation_id (and messages missing
+		// a sender/recipient pair have no DM lookup key); querying by
+		// resolvedConvID cannot detect a mismatch against resolvedConvID, so
+		// skip the query.
 		return true
 	}
 

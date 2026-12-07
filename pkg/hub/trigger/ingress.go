@@ -36,12 +36,17 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/durablequeue"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/apierr"
+	"github.com/GoogleCloudPlatform/scion/pkg/storage"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
-// Ingress payload, header, attribute, and queue bounds (§4.3, §6.1, §8.1, §8.2).
+// Ingress payload, header, attribute, and queue bounds (§4.3, §6.1, §8.1, §8.2; Stage 2 §7.4).
 const (
-	MaxPayloadBytes            = 64 * 1024
+	MaxPayloadBytes = 64 * 1024
+	// MaxEndpointBodyBytes is the upper bound on per-endpoint max_body_bytes
+	// (1 MiB, Stage 2 §8). Bodies <= MaxPayloadBytes (64 KiB) are stored inline;
+	// bodies > MaxPayloadBytes are uploaded to hub-private object storage.
+	MaxEndpointBodyBytes       = 1024 * 1024
 	MaxAttributesBytes         = 8 * 1024
 	MaxDeliveryBytes           = 128
 	MaxEventBytes              = 64
@@ -66,15 +71,27 @@ var (
 	// eventNamePattern validates X-Scion-Event per §8.1 step 7.
 	eventNamePattern = regexp.MustCompile(`^[a-z0-9_]+(\.[a-z0-9_]+)*$`)
 
-	// allowedEventHeaders is the fixed §4.3 request-header allow-list stored on
-	// trigger_events.headers. Secret headers such as X-Scion-Signature and
-	// Authorization are never stored.
-	allowedEventHeaders = []string{
+	// allowedEventHeadersForMode returns the mode-specific request-header
+	// allow-list stored on trigger_events.headers (§4.3, review O2). Secret
+	// headers (X-Scion-Signature, X-Hub-Signature-256, Stripe-Signature,
+	// Authorization) are never stored, and unsigned X-Scion-* headers are
+	// never stored on github_v1 or stripe_v1 deliveries.
+	allowedEventHeadersScion = []string{
 		"Content-Type",
 		"User-Agent",
 		HeaderEvent,
 		HeaderDelivery,
 		HeaderSubject,
+	}
+	allowedEventHeadersGitHub = []string{
+		"Content-Type",
+		"User-Agent",
+		HeaderGitHubEvent,
+		HeaderGitHubDelivery,
+	}
+	allowedEventHeadersStripe = []string{
+		"Content-Type",
+		"User-Agent",
 	}
 
 	errQueueFull                    = errors.New("trigger event queue full for project")
@@ -150,8 +167,10 @@ type IngressAcceptedResponse struct {
 // onto one of these constants so metric label cardinality stays bounded.
 const (
 	IngressResultAccepted                  = "accepted"
+	IngressResultAcceptedOverflow          = "accepted_overflow"
 	IngressResultDuplicate                 = "duplicate"
 	IngressResultRejectedSignature         = "rejected_signature"
+	IngressResultRejectedAuth              = "rejected_auth"
 	IngressResultRejectedRateLimit         = "rejected_rate_limit"
 	IngressResultRejectedSize              = "rejected_size"
 	IngressResultRejectedUnknownEndpoint   = "rejected_unknown_endpoint"
@@ -161,6 +180,7 @@ const (
 	IngressResultRejectedBadHeader         = "rejected_bad_header"
 	IngressResultRejectedQueueFull         = "rejected_queue_full"
 	IngressResultFailedStore               = "failed_store"
+	IngressResultFailedStorage             = "failed_storage"
 )
 
 // IngressMetrics observes trigger ingress outcomes by bounded source_kind and
@@ -169,9 +189,16 @@ type IngressMetrics interface {
 	RecordIngressEvent(sourceKind, result string)
 }
 
+// IngressPayloadMetrics is an optional extension of IngressMetrics that
+// observes accepted webhook payload sizes in bytes (Stage 2 §8).
+type IngressPayloadMetrics interface {
+	ObserveIngressPayloadBytes(sourceKind string, bytes int)
+}
+
 // IngressCounts snapshots running request outcome counters for tests and metrics.
 type IngressCounts struct {
 	Accepted          int64
+	AcceptedOverflow  int64
 	Duplicate         int64
 	RejectedRateLimit int64
 	RejectedNotFound  int64
@@ -183,11 +210,37 @@ type IngressCounts struct {
 	RejectedQueueFull int64
 	FailedSecret      int64
 	FailedStore       int64
+	FailedStorage     int64
 }
 
 // ClientIPFunc resolves the client IP address of r using the hub's trusted
 // proxy configuration (trustedClientIP in package hub).
 type ClientIPFunc func(r *http.Request) string
+
+// HubTokenAuthResult describes the outcome of authorizing a hub_token webhook
+// ingress request in package hub (Stage 2 §7.1).
+type HubTokenAuthResult struct {
+	Authenticated bool   // false -> 401 content-free (no identity on request context)
+	Allowed       bool   // false (when Authenticated) -> 403 content-free
+	Sender        string // "<principal kind>:<id>" recorded in attributes.sender
+}
+
+// HubTokenAuthorizer decides whether the request context's authenticated hub
+// identity may send to ep (webhookEndpointAccessDecision(ctx, ep.ProjectID, ActionSend, ep)).
+type HubTokenAuthorizer func(r *http.Request, ep *store.WebhookEndpoint) HubTokenAuthResult
+
+// EffectiveMaxBodyBytes returns the bounded body-size limit for an endpoint's
+// configured max_body_bytes (0 -> store.DefaultWebhookMaxBodyBytes (64 KiB);
+// clamped to <= MaxEndpointBodyBytes (1 MiB)).
+func EffectiveMaxBodyBytes(configured int) int {
+	if configured <= 0 {
+		return store.DefaultWebhookMaxBodyBytes
+	}
+	if configured > MaxEndpointBodyBytes {
+		return MaxEndpointBodyBytes
+	}
+	return configured
+}
 
 // IngressTxStore is the minimal transactional TriggerStore interface required
 // by Ingress (satisfied by store.Store / *entadapter.CompositeStore).
@@ -198,41 +251,54 @@ type IngressTxStore interface {
 
 // IngressConfig configures the generic webhook ingress handler.
 type IngressConfig struct {
-	Store      IngressTxStore
-	QueueStore store.DurableQueueStore
-	Queue      durablequeue.Queue
-	LoadSecret SecretLoader
-	ClientIP   ClientIPFunc
-	Enabled    func() bool
-	Limiter    *IngressLimiter
-	Cache      *EndpointCache
-	Counters   *CounterAccumulator
-	Audit      AuditSink
-	Metrics    IngressMetrics
-	Logger     *slog.Logger
-	Now        func() time.Time
-	NewEventID func() string
+	Store                      IngressTxStore
+	QueueStore                 store.DurableQueueStore
+	Queue                      durablequeue.Queue
+	Storage                    func() storage.Storage
+	MaxOverflowBytesPerProject int64
+	OverflowUploadTimeout      time.Duration
+	OverflowTxTimeout          time.Duration
+	LoadSecret                 SecretLoader
+	VerifyGitHubSignature      GitHubSignatureVerifyFunc
+	AuthorizeHubToken          HubTokenAuthorizer
+	ClientIP                   ClientIPFunc
+	Enabled                    func() bool
+	Limiter                    *IngressLimiter
+	Cache                      *EndpointCache
+	Counters                   *CounterAccumulator
+	Audit                      AuditSink
+	Metrics                    IngressMetrics
+	Logger                     *slog.Logger
+	Now                        func() time.Time
+	NewEventID                 func() string
 }
 
-// Ingress handles unauthenticated POST /api/v1/hooks/{id} requests per Stage 1
-// §8.1, §8.1a, §8.2, §6.1, and §6.2.
+// Ingress handles dual-posture POST /api/v1/hooks/{id} requests per Stage 1
+// §8.1, §8.1a, §8.2, §6.1, §6.2 and Stage 2 §7.1, §7.3, §7.4, §8.
 type Ingress struct {
-	store      IngressTxStore
-	queueStore store.DurableQueueStore
-	queue      durablequeue.Queue
-	loadSecret SecretLoader
-	clientIP   ClientIPFunc
-	enabled    func() bool
-	limiter    *IngressLimiter
-	cache      *EndpointCache
-	counters   *CounterAccumulator
-	audit      AuditSink
-	metrics    IngressMetrics
-	logger     *slog.Logger
-	now        func() time.Time
-	newEventID func() string
+	store                 IngressTxStore
+	queueStore            store.DurableQueueStore
+	queue                 durablequeue.Queue
+	storageFn             func() storage.Storage
+	maxOverflowBytes      int64
+	overflowUploadTimeout time.Duration
+	overflowTxTimeout     time.Duration
+	loadSecret            SecretLoader
+	verifyGitHubSignature GitHubSignatureVerifyFunc
+	authorizeHubToken     HubTokenAuthorizer
+	clientIP              ClientIPFunc
+	enabled               func() bool
+	limiter               *IngressLimiter
+	cache                 *EndpointCache
+	counters              *CounterAccumulator
+	audit                 AuditSink
+	metrics               IngressMetrics
+	logger                *slog.Logger
+	now                   func() time.Time
+	newEventID            func() string
 
 	accepted          atomic.Int64
+	acceptedOverflow  atomic.Int64
 	duplicate         atomic.Int64
 	rejectedRateLimit atomic.Int64
 	rejectedNotFound  atomic.Int64
@@ -244,6 +310,7 @@ type Ingress struct {
 	rejectedQueueFull atomic.Int64
 	failedSecret      atomic.Int64
 	failedStore       atomic.Int64
+	failedStorage     atomic.Int64
 }
 
 // NewIngress constructs an Ingress handler with Stage 1 defaults for any
@@ -281,27 +348,61 @@ func NewIngress(cfg IngressConfig) *Ingress {
 	if newEventID == nil {
 		newEventID = uuid.NewString
 	}
-	return &Ingress{
-		store:      cfg.Store,
-		queueStore: cfg.QueueStore,
-		queue:      cfg.Queue,
-		loadSecret: cfg.LoadSecret,
-		clientIP:   clientIP,
-		enabled:    cfg.Enabled,
-		limiter:    limiter,
-		cache:      cache,
-		counters:   counters,
-		audit:      audit,
-		metrics:    cfg.Metrics,
-		logger:     logger,
-		now:        nowFn,
-		newEventID: newEventID,
+	maxOverflowBytes := cfg.MaxOverflowBytesPerProject
+	if maxOverflowBytes <= 0 {
+		maxOverflowBytes = MaxOverflowPayloadBytesPerProject
 	}
+	uploadTimeout := cfg.OverflowUploadTimeout
+	if uploadTimeout <= 0 {
+		uploadTimeout = DefaultOverflowUploadTimeout
+	}
+	txTimeout := cfg.OverflowTxTimeout
+	if txTimeout <= 0 {
+		txTimeout = DefaultOverflowTxTimeout
+	}
+	return &Ingress{
+		store:                 cfg.Store,
+		queueStore:            cfg.QueueStore,
+		queue:                 cfg.Queue,
+		storageFn:             cfg.Storage,
+		maxOverflowBytes:      maxOverflowBytes,
+		overflowUploadTimeout: uploadTimeout,
+		overflowTxTimeout:     txTimeout,
+		loadSecret:            cfg.LoadSecret,
+		verifyGitHubSignature: cfg.VerifyGitHubSignature,
+		authorizeHubToken:     cfg.AuthorizeHubToken,
+		clientIP:              clientIP,
+		enabled:               cfg.Enabled,
+		limiter:               limiter,
+		cache:                 cache,
+		counters:              counters,
+		audit:                 audit,
+		metrics:               cfg.Metrics,
+		logger:                logger,
+		now:                   nowFn,
+		newEventID:            newEventID,
+	}
+}
+
+func (h *Ingress) getStorage() storage.Storage {
+	if h == nil || h.storageFn == nil {
+		return nil
+	}
+	return h.storageFn()
 }
 
 func (h *Ingress) recordMetric(result string) {
 	if h != nil && h.metrics != nil {
 		h.metrics.RecordIngressEvent(store.TriggerSourceKindWebhook, result)
+	}
+}
+
+func (h *Ingress) recordPayloadBytes(n int) {
+	if h == nil || h.metrics == nil {
+		return
+	}
+	if pm, ok := h.metrics.(IngressPayloadMetrics); ok {
+		pm.ObserveIngressPayloadBytes(store.TriggerSourceKindWebhook, n)
 	}
 }
 
@@ -323,6 +424,7 @@ func defaultClientIP(r *http.Request) string {
 func (h *Ingress) Counts() IngressCounts {
 	return IngressCounts{
 		Accepted:          h.accepted.Load(),
+		AcceptedOverflow:  h.acceptedOverflow.Load(),
 		Duplicate:         h.duplicate.Load(),
 		RejectedRateLimit: h.rejectedRateLimit.Load(),
 		RejectedNotFound:  h.rejectedNotFound.Load(),
@@ -334,6 +436,7 @@ func (h *Ingress) Counts() IngressCounts {
 		RejectedQueueFull: h.rejectedQueueFull.Load(),
 		FailedSecret:      h.failedSecret.Load(),
 		FailedStore:       h.failedStore.Load(),
+		FailedStorage:     h.failedStorage.Load(),
 	}
 }
 
@@ -434,16 +537,22 @@ func (h *Ingress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteError(w, http.StatusNotFound, apierr.ErrCodeNotFound, "not found", nil)
 		return
 	}
-	// Known active endpoint charges ONLY its per-endpoint bucket (10/s burst 60).
-	if !h.limiter.AllowEndpoint(ep.ID) {
+	// Known active endpoint charges ONLY its per-endpoint bucket (default 10/s
+	// burst 60, or the endpoint's lower configured rate/burst, §7.4). Running
+	// this before step 6 ensures denied credentials on hub_token endpoints and
+	// bad signatures on hmac endpoints both charge the endpoint's rate bucket (R2).
+	if !h.limiter.AllowEndpointWithLimit(ep.ID, ep.RatePerSecond, ep.RateBurst) {
 		h.rejectedRateLimit.Add(1)
 		h.recordMetric(IngressResultRejectedRateLimit)
 		writeRateLimited(w, "1", "rate limit exceeded")
 		return
 	}
 
-	// Step 4: read body bounded to 64 KiB (413 above 64 KiB).
-	limitedReader := http.MaxBytesReader(w, r.Body, MaxPayloadBytes)
+	// Step 4: read body bounded to the endpoint's effective max_body_bytes
+	// (clamped to MaxEndpointBodyBytes; P5 raises MaxEndpointBodyBytes to 1 MiB
+	// and branches bodies > MaxPayloadBytes to out-of-line object storage).
+	maxBody := EffectiveMaxBodyBytes(ep.MaxBodyBytes)
+	limitedReader := http.MaxBytesReader(w, r.Body, int64(maxBody))
 	body, err := io.ReadAll(limitedReader)
 	if err != nil {
 		var maxBytesErr *http.MaxBytesError
@@ -477,60 +586,208 @@ func (h *Ingress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Step 6: scion_v1 HMAC verification (§8.1a). Fail closed (503) if the
-	// endpoint's secret cannot be loaded or unsealed. Header bounds are checked
-	// for status 400 ONLY after signature verification succeeds so an unsigned
-	// caller always receives 401 (§8.1 step 7).
-	if ep.SignatureMode != store.WebhookSignatureModeScionV1 {
-		h.failedSecret.Add(1)
-		h.recordMetric(IngressResultRejectedSecretUnavailable)
-		h.logger.Error("Unsupported webhook endpoint signature mode",
-			"endpoint_id", ep.ID,
-			"project_id", ep.ProjectID,
-			"signature_mode", ep.SignatureMode,
-		)
-		apierr.WriteError(w, http.StatusServiceUnavailable, apierr.ErrCodeUnavailable, "webhook verification unavailable", nil)
-		return
+	// Step 6: authenticate the delivery according to ep.AuthMode (§7.1, §7.2).
+	//   - hub_token: require an authenticated hub identity passing
+	//     webhookEndpointAccessDecision(send); routing headers are honoured
+	//     unsigned and bounded in step 7.
+	//   - hmac (default): dispatch ep.SignatureMode through Verifier
+	//     (scion_v1, github_v1, stripe_v1) with P3 rotation grace and P4a
+	//     replay_window_seconds.
+	// Header bounds are checked for status 400 ONLY after step 6 succeeds so an
+	// unauthenticated caller always receives 401/403 (§8.1 step 7).
+	var (
+		verifiedHdrs VerifiedHeaders
+		sigModeAttr  string
+		senderAttr   string
+	)
+	authMode := ep.AuthMode
+	if authMode == "" {
+		authMode = store.WebhookAuthModeHMAC
 	}
-	secret, err := h.cache.LookupSecret(ctx, h.loadSecret, ep.ProjectID, ep.ID, ep.SecretVersion)
-	if err != nil {
+	switch authMode {
+	case store.WebhookAuthModeHubToken:
+		if h.authorizeHubToken == nil {
+			h.failedSecret.Add(1)
+			h.recordMetric(IngressResultRejectedSecretUnavailable)
+			h.logger.Error("Webhook hub_token authorizer is not configured",
+				"endpoint_id", ep.ID,
+				"project_id", ep.ProjectID,
+			)
+			apierr.WriteError(w, http.StatusServiceUnavailable, apierr.ErrCodeUnavailable, "webhook verification unavailable", nil)
+			return
+		}
+		authRes := h.authorizeHubToken(r, ep)
+		if !authRes.Authenticated {
+			h.rejectedBadSig.Add(1)
+			h.recordMetric(IngressResultRejectedAuth)
+			h.counters.RecordRejected(ep.ID)
+			h.audit.RecordSignatureFailure(ctx, SignatureFailureAuditRecord{
+				ProjectID:  ep.ProjectID,
+				EndpointID: ep.ID,
+				RemoteIP:   clientIP,
+			})
+			apierr.WriteError(w, http.StatusUnauthorized, apierr.ErrCodeUnauthorized, "authentication required", nil)
+			return
+		}
+		if !authRes.Allowed {
+			h.rejectedBadSig.Add(1)
+			h.recordMetric(IngressResultRejectedAuth)
+			h.counters.RecordRejected(ep.ID)
+			h.audit.RecordSignatureFailure(ctx, SignatureFailureAuditRecord{
+				ProjectID:  ep.ProjectID,
+				EndpointID: ep.ID,
+				RemoteIP:   clientIP,
+			})
+			apierr.WriteError(w, http.StatusForbidden, apierr.ErrCodeForbidden, "forbidden", nil)
+			return
+		}
+		delivery := r.Header.Get(HeaderDelivery)
+		eventHdr := r.Header.Get(HeaderEvent)
+		subjectHdr := r.Header.Get(HeaderSubject)
+		if hdrErr := validateSignedRoutingHeaders(r.Header, delivery, eventHdr, subjectHdr); hdrErr != nil {
+			h.rejectedBadHeader.Add(1)
+			h.recordMetric(IngressResultRejectedBadHeader)
+			h.counters.RecordRejected(ep.ID)
+			apierr.WriteError(w, http.StatusBadRequest, apierr.ErrCodeInvalidRequest, hdrErr.Error(), nil)
+			return
+		}
+		verifiedHdrs = VerifiedHeaders{
+			Delivery: delivery,
+			Event:    eventHdr,
+			Subject:  subjectHdr,
+		}
+		sigModeAttr = store.WebhookAuthModeHubToken
+		senderAttr = authRes.Sender
+
+	case store.WebhookAuthModeHMAC:
+		replayWindow := EffectiveReplayWindow(ep.ReplayWindowSeconds)
+		verifier := NewVerifierForMode(ep.SignatureMode, now, replayWindow, h.verifyGitHubSignature)
+		if verifier == nil {
+			h.failedSecret.Add(1)
+			h.recordMetric(IngressResultRejectedSecretUnavailable)
+			h.logger.Error("Unsupported webhook endpoint signature mode",
+				"endpoint_id", ep.ID,
+				"project_id", ep.ProjectID,
+				"signature_mode", ep.SignatureMode,
+			)
+			apierr.WriteError(w, http.StatusServiceUnavailable, apierr.ErrCodeUnavailable, "webhook verification unavailable", nil)
+			return
+		}
+		// O1: reject missing, duplicated, or syntactically unparseable
+		// signature headers with 401 BEFORE any secret load or rotation
+		// fallback so unsigned requests never receive 503.
+		if pc, ok := verifier.(signaturePrechecker); ok {
+			if pErr := pc.Precheck(r); pErr != nil {
+				reason := SignatureFailureReason(pErr)
+				if reason == "" {
+					reason = SignatureFailureReasonPrecheck
+				}
+				h.rejectedBadSig.Add(1)
+				h.recordMetric(IngressResultRejectedSignature)
+				h.counters.RecordRejected(ep.ID)
+				h.audit.RecordSignatureFailure(ctx, SignatureFailureAuditRecord{
+					ProjectID:  ep.ProjectID,
+					EndpointID: ep.ID,
+					RemoteIP:   clientIP,
+					Reason:     reason,
+				})
+				h.logger.Debug("Webhook signature verification failed",
+					"project_id", ep.ProjectID,
+					"endpoint_id", ep.ID,
+					"reason", reason,
+				)
+				apierr.WriteError(w, http.StatusUnauthorized, apierr.ErrCodeInvalidSignature, "invalid signature", nil)
+				return
+			}
+		}
+		secret, err := h.cache.LookupSecret(ctx, h.loadSecret, ep.ProjectID, ep.ID, ep.SecretVersion)
+		if err != nil {
+			h.failedSecret.Add(1)
+			h.recordMetric(IngressResultRejectedSecretUnavailable)
+			h.logger.Error("Failed to load or unseal webhook endpoint secret",
+				"endpoint_id", ep.ID,
+				"project_id", ep.ProjectID,
+				"secret_version", ep.SecretVersion,
+				"error", err,
+			)
+			apierr.WriteError(w, http.StatusServiceUnavailable, apierr.ErrCodeUnavailable, "webhook verification unavailable", nil)
+			return
+		}
+
+		vh, vErr := verifier.Verify(r, body, []string{secret})
+		// Stage 2 §4.4 / S22: during the 24h rotation grace window, fall back to
+		// verifying against secret version n-1 if the current version did not match.
+		if errors.Is(vErr, ErrInvalidSignature) && ep.SecretVersion > 1 && ep.SecretRotatedAt != nil &&
+			!now.After(ep.SecretRotatedAt.UTC().Add(store.WebhookSecretRotationGraceWindow)) {
+			prevSecret, prevErr := h.cache.LookupSecret(ctx, h.loadSecret, ep.ProjectID, ep.ID, ep.SecretVersion-1)
+			if prevErr != nil && !errors.Is(prevErr, store.ErrNotFound) {
+				h.failedSecret.Add(1)
+				h.recordMetric(IngressResultRejectedSecretUnavailable)
+				h.logger.Error("Failed to load or unseal previous webhook endpoint secret during rotation grace",
+					"endpoint_id", ep.ID,
+					"project_id", ep.ProjectID,
+					"secret_version", ep.SecretVersion-1,
+					"error", prevErr,
+				)
+				apierr.WriteError(w, http.StatusServiceUnavailable, apierr.ErrCodeUnavailable, "webhook verification unavailable", nil)
+				return
+			}
+			if prevErr == nil {
+				vh, vErr = verifier.Verify(r, body, []string{prevSecret})
+			}
+		}
+		if vErr != nil {
+			if errors.Is(vErr, ErrInvalidHeader) {
+				h.rejectedBadHeader.Add(1)
+				h.recordMetric(IngressResultRejectedBadHeader)
+				h.counters.RecordRejected(ep.ID)
+				apierr.WriteError(w, http.StatusBadRequest, apierr.ErrCodeInvalidRequest, strings.TrimPrefix(vErr.Error(), ErrInvalidHeader.Error()+": "), nil)
+				return
+			}
+			reason := SignatureFailureReason(vErr)
+			if reason == "" {
+				reason = SignatureFailureReasonMismatch
+			}
+			h.rejectedBadSig.Add(1)
+			h.recordMetric(IngressResultRejectedSignature)
+			h.counters.RecordRejected(ep.ID)
+			h.audit.RecordSignatureFailure(ctx, SignatureFailureAuditRecord{
+				ProjectID:  ep.ProjectID,
+				EndpointID: ep.ID,
+				RemoteIP:   clientIP,
+				Reason:     reason,
+			})
+			h.logger.Debug("Webhook signature verification failed",
+				"project_id", ep.ProjectID,
+				"endpoint_id", ep.ID,
+				"reason", reason,
+			)
+			apierr.WriteError(w, http.StatusUnauthorized, apierr.ErrCodeInvalidSignature, "invalid signature", nil)
+			return
+		}
+		verifiedHdrs = vh
+		sigModeAttr = ep.SignatureMode
+
+	default:
 		h.failedSecret.Add(1)
 		h.recordMetric(IngressResultRejectedSecretUnavailable)
-		h.logger.Error("Failed to load or unseal webhook endpoint secret",
+		h.logger.Error("Unsupported webhook endpoint auth mode",
 			"endpoint_id", ep.ID,
 			"project_id", ep.ProjectID,
-			"secret_version", ep.SecretVersion,
-			"error", err,
+			"auth_mode", ep.AuthMode,
 		)
 		apierr.WriteError(w, http.StatusServiceUnavailable, apierr.ErrCodeUnavailable, "webhook verification unavailable", nil)
 		return
 	}
 
-	sigVals := r.Header.Values(HeaderSignature)
-	delivery := r.Header.Get(HeaderDelivery)
-	eventHdr := r.Header.Get(HeaderEvent)
-	subjectHdr := r.Header.Get(HeaderSubject)
-	if len(sigVals) != 1 || !VerifyScionV1Signature(secret, now, sigVals[0], delivery, eventHdr, subjectHdr, body) {
-		h.rejectedBadSig.Add(1)
-		h.recordMetric(IngressResultRejectedSignature)
-		h.counters.RecordRejected(ep.ID)
-		h.audit.RecordSignatureFailure(ctx, SignatureFailureAuditRecord{
-			ProjectID:  ep.ProjectID,
-			EndpointID: ep.ID,
-			RemoteIP:   clientIP,
-		})
-		apierr.WriteError(w, http.StatusUnauthorized, apierr.ErrCodeInvalidSignature, "invalid signature", nil)
-		return
-	}
-
-	// Step 7: routing header bounds and charset checks (400 only after HMAC verified).
-	if hdrErr := validateSignedRoutingHeaders(r.Header, delivery, eventHdr, subjectHdr); hdrErr != nil {
-		h.rejectedBadHeader.Add(1)
-		h.recordMetric(IngressResultRejectedBadHeader)
-		h.counters.RecordRejected(ep.ID)
-		apierr.WriteError(w, http.StatusBadRequest, apierr.ErrCodeInvalidRequest, hdrErr.Error(), nil)
-		return
-	}
+	// Step 7: apply routing hints after verification (Stage 2 §7.2, §18 S20).
+	// Signed scion_v1 headers (and already-populated provider headers) always
+	// take precedence; for overflow bodies only the first 64 KiB is scanned.
+	effHints := EffectiveRoutingHints(sigModeAttr, ep.RoutingHints)
+	verifiedHdrs, hintErr := ResolveRoutingHints(body, effHints, verifiedHdrs)
+	delivery := verifiedHdrs.Delivery
+	eventHdr := verifiedHdrs.Event
+	subjectHdr := verifiedHdrs.Subject
 
 	// Step 8: per-project verified bucket (50/s burst 300) and hub-wide verified
 	// bucket (200/s burst 1000). The per-project pending queue cap (5000) is
@@ -548,9 +805,31 @@ func (h *Ingress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Step 9: construct TriggerEvent (§8.2) and execute delivery-dedup check,
-	// pending-only cap check, and event + queue insert in one locked transaction (§6.2).
-	ev, eventAttr, attrOK := buildWebhookTriggerEvent(ep, r.Header, delivery, eventHdr, subjectHdr, clientIP, body, now, h.newEventID)
+	// Step 9: construct TriggerEvent (§8.2). For overflow bodies
+	// (len(body) > MaxPayloadBytes, Stage 2 §8 deviation R1), run non-locking
+	// dedup + advisory budget pre-checks and upload to hub-private pkg/storage
+	// BEFORE opening WithTx so object-storage latency never holds a DB
+	// connection or advisory lock. Then run the DB-only transaction with
+	// LockTriggerQuota, authoritative dedup, pending cap, authoritative in-lock
+	// byte budget (O1), and event + queue insert.
+	isOverflow := len(body) > MaxPayloadBytes
+	var overflowStor storage.Storage
+	if isOverflow {
+		overflowStor = h.getStorage()
+		if overflowStor == nil {
+			h.failedStorage.Add(1)
+			h.recordMetric(IngressResultFailedStorage)
+			h.logger.Error("Webhook overflow payload storage is not configured",
+				"endpoint_id", ep.ID,
+				"project_id", ep.ProjectID,
+				"payload_bytes", len(body),
+			)
+			apierr.WriteError(w, http.StatusServiceUnavailable, apierr.ErrCodeUnavailable, "webhook payload storage unavailable", nil)
+			return
+		}
+	}
+
+	ev, eventAttr, attrOK := buildWebhookTriggerEvent(ep, r.Header, delivery, eventHdr, subjectHdr, clientIP, sigModeAttr, senderAttr, hintErr, body, isOverflow, now, h.newEventID)
 	if !attrOK {
 		h.rejectedBadHeader.Add(1)
 		h.recordMetric(IngressResultRejectedBadHeader)
@@ -558,41 +837,199 @@ func (h *Ingress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteError(w, http.StatusBadRequest, apierr.ErrCodeInvalidRequest, "event attributes exceed maximum size", nil)
 		return
 	}
+	if isOverflow && ev.PayloadRef == "" {
+		h.failedStore.Add(1)
+		h.recordMetric(IngressResultFailedStore)
+		apierr.WriteError(w, http.StatusInternalServerError, apierr.ErrCodeInternalError, "failed to build overflow payload path", nil)
+		return
+	}
 
-	var dupEventID string
-	txErr := h.store.WithTx(ctx, func(tx store.Store) error {
-		if lErr := tx.LockTriggerQuota(ctx, ep.ProjectID); lErr != nil {
-			return lErr
-		}
-		// §6.2: duplicate redeliveries (when X-Scion-Delivery is present) are
-		// acknowledged with 202 "duplicate" BEFORE the pending-cap check so a
-		// redelivery at the cap never returns 429.
+	var uploadedOverflow bool
+	if isOverflow {
+		// Pre-tx non-locking dedup check: an early 202 duplicate avoids a
+		// pointless upload on redelivery. Authoritative dedup still runs
+		// inside LockTriggerQuota below.
 		if delivery != "" {
-			existing, gErr := tx.GetTriggerEventByDedupKey(ctx, store.TriggerSourceKindWebhook, ep.ID, ev.DedupKey)
+			existing, gErr := h.store.GetTriggerEventByDedupKey(ctx, store.TriggerSourceKindWebhook, ep.ID, ev.DedupKey)
 			if gErr == nil && existing != nil {
-				dupEventID = existing.ID
-				return errDuplicateDelivery
+				h.writeDuplicateAccepted(w, ctx, ep, existing.ID, eventAttr, len(body), clientIP)
+				return
 			}
 			if gErr != nil && !errors.Is(gErr, store.ErrNotFound) {
-				return gErr
+				h.failedStore.Add(1)
+				h.recordMetric(IngressResultFailedStore)
+				h.logger.Error("Pre-upload webhook dedup lookup failed",
+					"endpoint_id", ep.ID,
+					"project_id", ep.ProjectID,
+					"error", gErr,
+				)
+				apierr.WriteError(w, http.StatusInternalServerError, apierr.ErrCodeInternalError, "failed to persist webhook event", nil)
+				return
+			}
+		}
+
+		// Pre-tx non-locking advisory pending-cap check (O-C): refuse early when
+		// the project's durable queue is already at the cap to avoid wasted
+		// storage write+delete churn. Authoritative check still runs inside
+		// LockTriggerQuota below.
+		var preCounter store.DurableQueuePendingCounter
+		if c, ok := h.store.(store.DurableQueuePendingCounter); ok {
+			preCounter = c
+		} else if c, ok := h.queueStore.(store.DurableQueuePendingCounter); ok {
+			preCounter = c
+		}
+		if preCounter != nil {
+			pending, pErr := preCounter.CountDurableQueuePending(ctx, EventQueueKind, ep.ProjectID)
+			if pErr != nil {
+				h.failedStore.Add(1)
+				h.recordMetric(IngressResultFailedStore)
+				h.logger.Error("Pre-upload webhook pending-cap lookup failed",
+					"endpoint_id", ep.ID,
+					"project_id", ep.ProjectID,
+					"error", pErr,
+				)
+				apierr.WriteError(w, http.StatusInternalServerError, apierr.ErrCodeInternalError, "failed to persist webhook event", nil)
+				return
+			}
+			if pending >= MaxPendingEventsPerProject {
+				h.rejectedQueueFull.Add(1)
+				h.recordMetric(IngressResultRejectedQueueFull)
+				writeRateLimited(w, "30", "queue full")
+				return
+			}
+		}
+
+		// Pre-tx non-locking advisory budget check: refuse early when the
+		// project is already over its 256 MiB retention budget to avoid a
+		// wasted upload. Authoritative budget still runs inside LockTriggerQuota.
+		usedBytes, sumErr := h.store.SumTriggerEventOverflowBytes(ctx, ep.ProjectID, now.Add(-HistoryRetention))
+		if sumErr != nil {
+			h.failedStore.Add(1)
+			h.recordMetric(IngressResultFailedStore)
+			h.logger.Error("Pre-upload webhook overflow budget lookup failed",
+				"endpoint_id", ep.ID,
+				"project_id", ep.ProjectID,
+				"error", sumErr,
+			)
+			apierr.WriteError(w, http.StatusInternalServerError, apierr.ErrCodeInternalError, "failed to persist webhook event", nil)
+			return
+		}
+		if usedBytes+int64(len(body)) > h.maxOverflowBytes {
+			h.rejectedQueueFull.Add(1)
+			h.recordMetric(IngressResultRejectedQueueFull)
+			writeRateLimited(w, "30", "queue full")
+			return
+		}
+
+		// Stage 2 §8 / R1 / S21: upload to the event-unique hub-private path
+		// BEFORE opening WithTx, with a bounded timeout; never issue signed URLs.
+		uploadCtx, cancelUpload := context.WithTimeout(ctx, h.overflowUploadTimeout)
+		_, upErr := overflowStor.Upload(uploadCtx, ev.PayloadRef, bytes.NewReader(body), storage.UploadOptions{
+			ContentType: "application/json",
+			Idempotent:  true,
+		})
+		cancelUpload()
+		if upErr != nil {
+			h.failedStorage.Add(1)
+			h.recordMetric(IngressResultFailedStorage)
+			h.logger.Error("Failed to upload webhook overflow payload to object storage",
+				"endpoint_id", ep.ID,
+				"project_id", ep.ProjectID,
+				"event_id", ev.ID,
+				"payload_bytes", len(body),
+				"error", upErr,
+			)
+			apierr.WriteError(w, http.StatusServiceUnavailable, apierr.ErrCodeUnavailable, "webhook payload storage unavailable", nil)
+			return
+		}
+		uploadedOverflow = true
+	}
+
+	var (
+		dupEventID string
+		closureErr error
+	)
+	// O-B: explicitly bound the upload-to-commit window (pool wait + lock wait +
+	// tx body) well below DefaultOverflowOrphanMinAge so an in-flight overflow
+	// upload can never be swept before its transaction commits.
+	txCtx := ctx
+	var cancelTx context.CancelFunc
+	if uploadedOverflow {
+		txCtx, cancelTx = context.WithTimeout(ctx, h.overflowTxTimeout)
+	}
+	txErr := h.store.WithTx(txCtx, func(tx store.Store) error {
+		ret := func(err error) error {
+			closureErr = err
+			return err
+		}
+		if lErr := tx.LockTriggerQuota(txCtx, ep.ProjectID); lErr != nil {
+			return ret(lErr)
+		}
+		// §6.2: duplicate redeliveries (when X-Scion-Delivery is present) are
+		// acknowledged with 202 "duplicate" BEFORE the pending-cap and overflow
+		// budget checks so a redelivery at the cap never returns 429.
+		if delivery != "" {
+			existing, gErr := tx.GetTriggerEventByDedupKey(txCtx, store.TriggerSourceKindWebhook, ep.ID, ev.DedupKey)
+			if gErr == nil && existing != nil {
+				dupEventID = existing.ID
+				return ret(errDuplicateDelivery)
+			}
+			if gErr != nil && !errors.Is(gErr, store.ErrNotFound) {
+				return ret(gErr)
 			}
 		}
 		txCounter, ok := tx.(store.DurableQueuePendingCounter)
 		if !ok {
-			return errTxMissingQueuePendingCounter
+			return ret(errTxMissingQueuePendingCounter)
 		}
-		pending, sErr := txCounter.CountDurableQueuePending(ctx, EventQueueKind, ep.ProjectID)
+		pending, sErr := txCounter.CountDurableQueuePending(txCtx, EventQueueKind, ep.ProjectID)
 		if sErr != nil {
-			return sErr
+			return ret(sErr)
 		}
 		if pending >= MaxPendingEventsPerProject {
-			return errQueueFull
+			return ret(errQueueFull)
 		}
-		_, enqErr := EnqueueEvent(ctx, tx, tx, h.queue, &ev)
-		return enqErr
+		if isOverflow {
+			// O1: compute the overflow byte sum authoritatively inside
+			// LockTriggerQuota so concurrent/multi-replica bursts cannot
+			// overshoot the 256 MiB per-project budget.
+			usedBytes, sumErr := tx.SumTriggerEventOverflowBytes(txCtx, ep.ProjectID, now.Add(-HistoryRetention))
+			if sumErr != nil {
+				return ret(sumErr)
+			}
+			if usedBytes+int64(len(body)) > h.maxOverflowBytes {
+				return ret(errQueueFull)
+			}
+		}
+		if _, enqErr := EnqueueEvent(txCtx, tx, tx, h.queue, &ev); enqErr != nil {
+			return ret(enqErr)
+		}
+		return nil
 	})
+	if cancelTx != nil {
+		cancelTx()
+	}
 
 	if txErr != nil {
+		// R1 cleanup rule: delete the just-uploaded object ONLY when the tx
+		// closure itself returned an error (rollback is certain). Never delete
+		// on a COMMIT error (closureErr == nil), because Postgres COMMIT errors
+		// can be ambiguous after server-side commit; leave those to the hourly
+		// orphan sweep.
+		if uploadedOverflow && closureErr != nil {
+			delCtx, cancelDel := context.WithTimeout(context.WithoutCancel(ctx), DefaultOverflowDownloadTimeout)
+			if dErr := overflowStor.Delete(delCtx, ev.PayloadRef); dErr != nil && !errors.Is(dErr, storage.ErrNotFound) {
+				h.logger.Warn("Failed to clean up uploaded overflow payload after transaction error; orphan sweep will retry",
+					"endpoint_id", ep.ID,
+					"project_id", ep.ProjectID,
+					"event_id", ev.ID,
+					"payload_ref", ev.PayloadRef,
+					"error", dErr,
+				)
+			}
+			cancelDel()
+		}
+
 		if errors.Is(txErr, errQueueFull) {
 			h.rejectedQueueFull.Add(1)
 			h.recordMetric(IngressResultRejectedQueueFull)
@@ -624,21 +1061,7 @@ func (h *Ingress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 				dupEventID = existing.ID
 			}
-			h.duplicate.Add(1)
-			h.recordMetric(IngressResultDuplicate)
-			h.audit.RecordReceipt(ctx, ReceiptAuditRecord{
-				ProjectID:    ep.ProjectID,
-				EndpointID:   ep.ID,
-				EventID:      dupEventID,
-				WebhookEvent: eventAttr,
-				PayloadBytes: len(body),
-				Result:       IngressStatusDuplicate,
-				RemoteIP:     clientIP,
-			})
-			apierr.WriteJSON(w, http.StatusAccepted, IngressAcceptedResponse{
-				EventID: dupEventID,
-				Status:  IngressStatusDuplicate,
-			})
+			h.writeDuplicateAccepted(w, ctx, ep, dupEventID, eventAttr, len(body), clientIP)
 			return
 		}
 
@@ -655,8 +1078,14 @@ func (h *Ingress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Step 10: wake local drainer(s), update in-memory counters, emit receipt audit, answer 202.
 	h.queue.Wake(EventQueueKind)
-	h.accepted.Add(1)
-	h.recordMetric(IngressResultAccepted)
+	if isOverflow {
+		h.acceptedOverflow.Add(1)
+		h.recordMetric(IngressResultAcceptedOverflow)
+	} else {
+		h.accepted.Add(1)
+		h.recordMetric(IngressResultAccepted)
+	}
+	h.recordPayloadBytes(len(body))
 	h.counters.RecordAccepted(ep.ID, now)
 	h.audit.RecordReceipt(ctx, ReceiptAuditRecord{
 		ProjectID:    ep.ProjectID,
@@ -670,6 +1099,31 @@ func (h *Ingress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	apierr.WriteJSON(w, http.StatusAccepted, IngressAcceptedResponse{
 		EventID: ev.ID,
 		Status:  IngressStatusQueued,
+	})
+}
+
+func (h *Ingress) writeDuplicateAccepted(
+	w http.ResponseWriter,
+	ctx context.Context,
+	ep *store.WebhookEndpoint,
+	dupEventID, eventAttr string,
+	payloadBytes int,
+	clientIP string,
+) {
+	h.duplicate.Add(1)
+	h.recordMetric(IngressResultDuplicate)
+	h.audit.RecordReceipt(ctx, ReceiptAuditRecord{
+		ProjectID:    ep.ProjectID,
+		EndpointID:   ep.ID,
+		EventID:      dupEventID,
+		WebhookEvent: eventAttr,
+		PayloadBytes: payloadBytes,
+		Result:       IngressStatusDuplicate,
+		RemoteIP:     clientIP,
+	})
+	apierr.WriteJSON(w, http.StatusAccepted, IngressAcceptedResponse{
+		EventID: dupEventID,
+		Status:  IngressStatusDuplicate,
 	})
 }
 
@@ -730,8 +1184,9 @@ func WebhookEventType(eventHeader string) string {
 func buildWebhookTriggerEvent(
 	ep *store.WebhookEndpoint,
 	hdr http.Header,
-	delivery, eventHdr, subjectHdr, clientIP string,
+	delivery, eventHdr, subjectHdr, clientIP, sigModeAttr, senderAttr, routingHintErr string,
 	body []byte,
+	isOverflow bool,
 	now time.Time,
 	newEventID func() string,
 ) (store.TriggerEvent, string, bool) {
@@ -751,24 +1206,59 @@ func buildWebhookTriggerEvent(
 		dedupKey = uuid.NewString()
 	}
 
+	eventID := ""
+	if newEventID != nil {
+		eventID = newEventID()
+	}
+	if eventID == "" {
+		eventID = uuid.NewString()
+	}
+
+	var (
+		payloadStr string
+		payloadRef string
+	)
+	if isOverflow {
+		ref, err := OverflowPayloadObjectPath(ep.ProjectID, eventID)
+		if err != nil {
+			return store.TriggerEvent{}, "", true
+		}
+		payloadRef = ref
+	} else {
+		payloadStr = string(body)
+	}
+
+	if sigModeAttr == "" {
+		sigModeAttr = ep.SignatureMode
+	}
 	contentType := sanitizeHeaderForStorage(hdr.Get("Content-Type"), maxStoredContentTypeBytes)
 	attrs := map[string]string{
 		"endpoint_name":  ep.Name,
 		"event":          eventAttr,
 		"delivery":       delivery,
 		"subject":        subjectHdr,
-		"signature_mode": ep.SignatureMode,
+		"signature_mode": sigModeAttr,
 		"content_type":   contentType,
 		"payload_bytes":  strconv.Itoa(len(body)),
 		"remote_ip":      clientIP,
+	}
+	if senderAttr != "" {
+		attrs["sender"] = senderAttr
+	}
+	if routingHintErr != "" {
+		attrs["routing_hint_error"] = routingHintErr
+	}
+	if payloadRef != "" {
+		attrs["payload_ref"] = payloadRef
 	}
 	attrBytes, err := json.Marshal(attrs)
 	if err != nil || len(attrBytes) > MaxAttributesBytes {
 		return store.TriggerEvent{}, "", false
 	}
 
-	storedHeaders := make(map[string]string, len(allowedEventHeaders))
-	for _, name := range allowedEventHeaders {
+	allowHeaders := allowedEventHeadersForMode(sigModeAttr)
+	storedHeaders := make(map[string]string, len(allowHeaders))
+	for _, name := range allowHeaders {
 		v := hdr.Get(name)
 		if v == "" {
 			continue
@@ -783,14 +1273,6 @@ func buildWebhookTriggerEvent(
 		storedHeaders[name] = sanitizeHeaderForStorage(v, maxLen)
 	}
 
-	eventID := ""
-	if newEventID != nil {
-		eventID = newEventID()
-	}
-	if eventID == "" {
-		eventID = uuid.NewString()
-	}
-
 	return store.TriggerEvent{
 		ID:           eventID,
 		ProjectID:    ep.ProjectID,
@@ -803,10 +1285,22 @@ func buildWebhookTriggerEvent(
 		ReceivedAt:   now,
 		Attributes:   attrs,
 		Headers:      storedHeaders,
-		Payload:      string(body),
+		Payload:      payloadStr,
+		PayloadRef:   payloadRef,
 		PayloadBytes: len(body),
 		Status:       store.TriggerEventStatusPending,
 	}, eventAttr, true
+}
+
+func allowedEventHeadersForMode(sigMode string) []string {
+	switch sigMode {
+	case store.WebhookSignatureModeGitHubV1:
+		return allowedEventHeadersGitHub
+	case store.WebhookSignatureModeStripeV1:
+		return allowedEventHeadersStripe
+	default:
+		return allowedEventHeadersScion
+	}
 }
 
 func writeRateLimited(w http.ResponseWriter, retryAfter, message string) {

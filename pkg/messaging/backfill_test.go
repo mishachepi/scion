@@ -17,6 +17,7 @@ package messaging
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -143,10 +144,6 @@ func (m *mockMessageStore) ListMessages(_ context.Context, filter store.MessageF
 	return result, nil
 }
 
-func (m *mockMessageStore) LatestMessagesByThreadIDs(_ context.Context, ids []string, opts store.LatestMessageOptions) (map[string]*store.Message, error) {
-	return m.latestBy(ids, opts, func(msg *store.Message) string { return msg.ThreadID }), nil
-}
-
 func (m *mockMessageStore) LatestMessagesByConversationIDs(_ context.Context, ids []string, opts store.LatestMessageOptions) (map[string]*store.Message, error) {
 	return m.latestBy(ids, opts, func(msg *store.Message) string { return msg.ConversationID }), nil
 }
@@ -163,7 +160,7 @@ func (m *mockMessageStore) latestBy(ids []string, opts store.LatestMessageOption
 		msg := m.messages[i]
 		k := key(&msg)
 		if !want[k] || (opts.Channel != "" && msg.Channel != opts.Channel) ||
-			(opts.ExcludeType != "" && msg.Type == opts.ExcludeType) {
+			slices.Contains(opts.ExcludeTypes, msg.Type) {
 			continue
 		}
 		cur := out[k]
@@ -401,6 +398,49 @@ func (m *mockConversationStore) ListParticipants(_ context.Context, conversation
 	return result, nil
 }
 
+func (m *mockConversationStore) SetConversationArchived(_ context.Context, id string, at *time.Time, _ store.ArchivePredicate) (*store.Conversation, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.conversations {
+		c := &m.conversations[i]
+		if c.ID != id || c.DeletedAt != nil {
+			continue
+		}
+		if at != nil && c.ArchivedAt == nil {
+			ts := *at
+			c.ArchivedAt = &ts
+		} else if at == nil {
+			c.ArchivedAt = nil
+		}
+		cp := *c
+		return &cp, nil
+	}
+	return nil, store.ErrNotFound
+}
+
+func (m *mockConversationStore) GetConversationsForPrincipalFiltered(ctx context.Context, principalKind, principalID string, filter store.ConversationFilter) ([]store.Conversation, error) {
+	all, err := m.GetConversationsForPrincipal(ctx, principalKind, principalID)
+	if err != nil {
+		return nil, err
+	}
+	var result []store.Conversation
+	for _, c := range all {
+		switch filter.Archived {
+		case store.ArchivedInclude:
+		case store.ArchivedOnly:
+			if c.ArchivedAt == nil {
+				continue
+			}
+		default:
+			if c.ArchivedAt != nil {
+				continue
+			}
+		}
+		result = append(result, c)
+	}
+	return result, nil
+}
+
 func (m *mockConversationStore) GetConversationsForPrincipal(_ context.Context, principalKind, principalID string) ([]store.Conversation, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -512,44 +552,6 @@ func TestBackfill_NormalDirectMessages(t *testing.T) {
 	// msg3 should be in a different conversation.
 	assert.NotEqual(t, stamped1.ConversationID, stamped3.ConversationID,
 		"messages between different pairs should be in different conversations")
-}
-
-func TestBackfill_ThreadBasedGrouping(t *testing.T) {
-	ctx := context.Background()
-	projectID := uuid.NewString()
-	user1 := uuid.NewString()
-	user2 := uuid.NewString()
-	agentID := uuid.NewString()
-
-	now := time.Now()
-
-	// Two messages with the same thread_id — should form one group conversation.
-	msg1 := newTestMessage(projectID, "user:alice", user1, "agent:bot", agentID, now.Add(-2*time.Minute))
-	msg1.ThreadID = "deploy-thread"
-
-	msg2 := newTestMessage(projectID, "user:bob", user2, "agent:bot", agentID, now.Add(-1*time.Minute))
-	msg2.ThreadID = "deploy-thread"
-
-	msgStore := &mockMessageStore{messages: []store.Message{msg1, msg2}}
-	convStore := &mockConversationStore{}
-	agents := &mockAgentLookup{}
-
-	svc := NewBackfillService(convStore, msgStore, agents)
-	result, err := svc.Run(ctx, BackfillConfig{ProjectID: projectID})
-	require.NoError(t, err)
-
-	assert.Equal(t, 2, result.TotalProcessed)
-	assert.Equal(t, 2, result.Attributed)
-	assert.Equal(t, 1, result.ConversationsCreated)
-
-	stamped1, _ := msgStore.GetMessage(ctx, msg1.ID)
-	stamped2, _ := msgStore.GetMessage(ctx, msg2.ID)
-	assert.Equal(t, stamped1.ConversationID, stamped2.ConversationID)
-
-	// Verify the conversation is of kind "group".
-	conv, err := convStore.GetConversation(ctx, stamped1.ConversationID)
-	require.NoError(t, err)
-	assert.Equal(t, "group", conv.Kind)
 }
 
 func TestBackfill_BroadcastedMessagesSkipped(t *testing.T) {
@@ -907,37 +909,6 @@ func TestBackfill_ConversationExternalRef(t *testing.T) {
 		"DM external_ref must match DMConversationKey (dual-write format)")
 }
 
-func TestBackfill_MixedDirectAndThread(t *testing.T) {
-	ctx := context.Background()
-	projectID := uuid.NewString()
-	userID := uuid.NewString()
-	agentID := uuid.NewString()
-
-	now := time.Now()
-
-	// Direct message.
-	dm := newTestMessage(projectID, "user:alice", userID, "agent:bot", agentID, now.Add(-time.Minute))
-
-	// Thread message with the same participants.
-	threadMsg := newTestMessage(projectID, "user:alice", userID, "agent:bot", agentID, now)
-	threadMsg.ThreadID = "build-thread"
-
-	msgStore := &mockMessageStore{messages: []store.Message{dm, threadMsg}}
-	convStore := &mockConversationStore{}
-	agents := &mockAgentLookup{}
-
-	svc := NewBackfillService(convStore, msgStore, agents)
-	result, err := svc.Run(ctx, BackfillConfig{ProjectID: projectID})
-	require.NoError(t, err)
-
-	assert.Equal(t, 2, result.Attributed)
-	assert.Equal(t, 2, result.ConversationsCreated, "direct and thread should be separate conversations")
-
-	stampedDM, _ := msgStore.GetMessage(ctx, dm.ID)
-	stampedThread, _ := msgStore.GetMessage(ctx, threadMsg.ID)
-	assert.NotEqual(t, stampedDM.ConversationID, stampedThread.ConversationID)
-}
-
 func TestParsePrincipal(t *testing.T) {
 	tests := []struct {
 		label    string
@@ -1225,9 +1196,10 @@ func TestBackfill_DMPrefixedThreadID_ProducesDirectConversation(t *testing.T) {
 
 	// Create a message whose ThreadID is dm:-prefixed.
 	msg := newTestMessage(projectID, "user:alice", userID, "agent:bot", agentID, time.Now())
-	msg.ThreadID = dmKey
 
-	msgStore := &mockMessageStore{messages: []store.Message{msg}}
+	msgStore := &mockMessageStore{
+		messages: []store.Message{msg},
+	}
 	convStore := &mockConversationStore{}
 	agents := &mockAgentLookup{}
 
@@ -1311,25 +1283,15 @@ func TestBackfill_DEF114_DeriveFailuresBreakdown(t *testing.T) {
 	msgUnknownKind := newTestMessage(projectID, "bot:helper", userID,
 		"agent:bot", agentID, now.Add(-3*time.Minute))
 
-	// Cause 3: dm_key_parse — malformed dm: ThreadID.
-	msgDMParse := newTestMessage(projectID, "user:alice", userID,
-		"agent:bot", agentID, now.Add(-2*time.Minute))
-	msgDMParse.ThreadID = "dm:agent:" + agentID // wrong segment count
-
-	// Cause 4: thread_no_project — thread with no project. This requires
-	// a message with a non-dm ThreadID processed with an empty projectID.
-	// Since Run requires a non-empty ProjectID, we can only trigger this
-	// if the message has a thread but projectID is empty in the inputs.
-	// Actually, the config.ProjectID is always passed to groupForMessage,
-	// so this cause is unreachable through Run. We verify the other three.
-
 	// A normal message that succeeds — to verify it is NOT counted.
 	msgOK := newTestMessage(projectID, "user:alice", userID,
 		"agent:bot", agentID, now.Add(-1*time.Minute))
 
-	msgStore := &mockMessageStore{messages: []store.Message{
-		msgPrincipal, msgUnknownKind, msgDMParse, msgOK,
-	}}
+	msgStore := &mockMessageStore{
+		messages: []store.Message{
+			msgPrincipal, msgUnknownKind, msgOK,
+		},
+	}
 	convStore := &mockConversationStore{}
 	agents := &mockAgentLookup{}
 
@@ -1337,20 +1299,16 @@ func TestBackfill_DEF114_DeriveFailuresBreakdown(t *testing.T) {
 	result, err := svc.Run(ctx, BackfillConfig{ProjectID: projectID})
 	require.NoError(t, err)
 
-	// Exactly 3 failures, 1 success.
-	assert.Equal(t, 4, result.TotalProcessed)
+	// Exactly 2 failures, 1 success.
+	assert.Equal(t, 3, result.TotalProcessed)
 	assert.Equal(t, 1, result.Attributed)
-	assert.Len(t, result.Errors, 3)
+	assert.Len(t, result.Errors, 2)
 
 	// Per-cause breakdown.
 	assert.Equal(t, 2, result.DeriveFailures[DeriveErrPrincipalPair],
 		"two messages fail principal-pair derivation (non-UUID and unknown kind)")
-	assert.Equal(t, 1, result.DeriveFailures[DeriveErrDMKeyParse],
-		"one message fails dm: key parse")
 	assert.Equal(t, 0, result.DeriveFailures[DeriveErrThreadNoProject],
 		"thread_no_project is unreachable through Run (ProjectID is required)")
-	assert.Equal(t, 0, result.DeriveFailures[DeriveErrDMKeyCanonical],
-		"no messages have non-canonical dm: keys in this test")
 
 	// hazardA: only the email principal counts (non-UUID ID), not the
 	// unknown-kind case (which has a valid UUID).
@@ -1383,31 +1341,6 @@ func TestBackfill_DEF114_DeriveFailures_NilWhenNoFailures(t *testing.T) {
 		"DeriveFailures must be nil (not empty map) when no failures occur")
 }
 
-// TestBackfill_DEF114_DMKeyCanonicalCause verifies that a non-canonical dm:
-// ThreadID produces the dm_key_not_canonical cause.
-func TestBackfill_DEF114_DMKeyCanonicalCause(t *testing.T) {
-	ctx := context.Background()
-	projectID := uuid.NewString()
-	userID := "550e8400-e29b-41d4-a716-446655440000"
-	agentID := "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
-
-	// Non-canonical: user before agent (canonical order is agent < user).
-	msg := newTestMessage(projectID, "user:alice", userID, "agent:bot", agentID, time.Now())
-	msg.ThreadID = "dm:user:" + userID + ":agent:" + agentID
-
-	msgStore := &mockMessageStore{messages: []store.Message{msg}}
-	convStore := &mockConversationStore{}
-	agents := &mockAgentLookup{}
-
-	svc := NewBackfillService(convStore, msgStore, agents)
-	result, err := svc.Run(ctx, BackfillConfig{ProjectID: projectID})
-	require.NoError(t, err)
-
-	require.Len(t, result.Errors, 1)
-	assert.Contains(t, result.Errors[0], "dm key is not canonical")
-	assert.Equal(t, 1, result.DeriveFailures[DeriveErrDMKeyCanonical])
-}
-
 // TestBackfill_DEF114_AttributedMessageIDs_Pinned pins the exact set of
 // attributed message IDs for a fixture with a known mix of derivable and
 // non-derivable messages. A count alone could mask a swap where one message
@@ -1421,9 +1354,9 @@ func TestBackfill_DEF114_AttributedMessageIDs_Pinned(t *testing.T) {
 
 	now := time.Now()
 
-	// --- Derivable messages (3) ---
+	// --- Derivable messages (2) ---
 
-	// DM between UUID principals — case 3 success.
+	// DM between UUID principals.
 	derivable1 := newTestMessage(projectID, "user:alice", userID,
 		"agent:bot", agentID, now.Add(-6*time.Minute))
 
@@ -1431,26 +1364,15 @@ func TestBackfill_DEF114_AttributedMessageIDs_Pinned(t *testing.T) {
 	derivable2 := newTestMessage(projectID, "agent:bot", agentID,
 		"user:alice", userID, now.Add(-5*time.Minute))
 
-	// Thread-keyed message — case 2 success.
-	derivable3 := newTestMessage(projectID, "user:alice", userID,
-		"agent:bot", agentID, now.Add(-4*time.Minute))
-	derivable3.ThreadID = "build-thread"
-
-	// --- Non-derivable messages (3, one per distinct cause) ---
+	// --- Non-derivable messages (2) ---
 
 	// Non-UUID sender — principal_pair failure.
 	nonDerivable1 := newTestMessage(projectID, "user:alice@example.com",
 		"alice@example.com", "agent:bot", agentID, now.Add(-3*time.Minute))
 
-	// Malformed dm: ThreadID — dm_key_parse failure.
-	nonDerivable2 := newTestMessage(projectID, "user:alice", userID,
+	// Unknown principal kind — principal_pair failure.
+	nonDerivable2 := newTestMessage(projectID, "robot:bot", uuid.NewString(),
 		"agent:bot", agentID, now.Add(-2*time.Minute))
-	nonDerivable2.ThreadID = "dm:agent:" + agentID // wrong segment count
-
-	// Non-canonical dm: ThreadID — dm_key_not_canonical failure.
-	nonDerivable3 := newTestMessage(projectID, "user:alice", userID,
-		"agent:bot", agentID, now.Add(-1*time.Minute))
-	nonDerivable3.ThreadID = "dm:user:" + userID + ":agent:" + agentID
 
 	// --- A broadcasted message (skipped, not refused) ---
 	skipped := newTestMessage(projectID, "user:alice", userID,
@@ -1458,12 +1380,14 @@ func TestBackfill_DEF114_AttributedMessageIDs_Pinned(t *testing.T) {
 	skipped.Broadcasted = true
 
 	allMsgs := []store.Message{
-		derivable1, derivable2, derivable3,
-		nonDerivable1, nonDerivable2, nonDerivable3,
+		derivable1, derivable2,
+		nonDerivable1, nonDerivable2,
 		skipped,
 	}
 
-	msgStore := &mockMessageStore{messages: allMsgs}
+	msgStore := &mockMessageStore{
+		messages: allMsgs,
+	}
 	convStore := &mockConversationStore{}
 	agents := &mockAgentLookup{}
 
@@ -1472,21 +1396,19 @@ func TestBackfill_DEF114_AttributedMessageIDs_Pinned(t *testing.T) {
 	require.NoError(t, err)
 
 	// --- Pin counts exactly ---
-	assert.Equal(t, 7, result.TotalProcessed)
-	assert.Equal(t, 3, result.Attributed, "exactly 3 derivable messages")
+	assert.Equal(t, 5, result.TotalProcessed)
+	assert.Equal(t, 2, result.Attributed, "exactly 2 derivable messages")
 	assert.Equal(t, 1, result.Skipped, "1 broadcasted message")
-	assert.Len(t, result.Errors, 3, "exactly 3 non-derivable messages")
+	assert.Len(t, result.Errors, 2, "exactly 2 non-derivable messages")
 
 	// --- Pin the exact set of attributed message IDs ---
 	wantAttributed := map[string]bool{
 		derivable1.ID: true,
 		derivable2.ID: true,
-		derivable3.ID: true,
 	}
 	wantRefused := map[string]bool{
 		nonDerivable1.ID: true,
 		nonDerivable2.ID: true,
-		nonDerivable3.ID: true,
 	}
 
 	// Check every message was stamped or not stamped as expected.
@@ -1524,9 +1446,7 @@ func TestBackfill_DEF114_AttributedMessageIDs_Pinned(t *testing.T) {
 	}
 
 	// --- Pin per-cause breakdown ---
-	assert.Equal(t, 1, result.DeriveFailures[DeriveErrPrincipalPair])
-	assert.Equal(t, 1, result.DeriveFailures[DeriveErrDMKeyParse])
-	assert.Equal(t, 1, result.DeriveFailures[DeriveErrDMKeyCanonical])
+	assert.Equal(t, 2, result.DeriveFailures[DeriveErrPrincipalPair])
 	assert.Equal(t, 0, result.DeriveFailures[DeriveErrThreadNoProject])
 
 	// --- Self-checking: sum(DeriveFailures) == len(Errors) ---
@@ -1576,16 +1496,14 @@ func TestBackfill_DEF114_ErrorInvariant(t *testing.T) {
 		// Non-derivable: non-UUID sender (principal_pair).
 		newTestMessage(projectID, "user:alice@example.com", "alice@example.com",
 			"agent:bot", agentID, now.Add(-2*time.Minute)),
-		// Non-derivable: malformed dm: key (dm_key_parse).
-		func() store.Message {
-			m := newTestMessage(projectID, "user:alice", userID,
-				"agent:bot", agentID, now.Add(-1*time.Minute))
-			m.ThreadID = "dm:agent:" + agentID // wrong segment count
-			return m
-		}(),
+		// Non-derivable: unknown principal kind (principal_pair).
+		newTestMessage(projectID, "robot:bot", uuid.NewString(),
+			"agent:bot", agentID, now.Add(-1*time.Minute)),
 	}
 
-	msgStore := &mockMessageStore{messages: msgs}
+	msgStore := &mockMessageStore{
+		messages: msgs,
+	}
 	convStore := &mockConversationStore{}
 	agents := &mockAgentLookup{}
 
@@ -1824,14 +1742,14 @@ func TestBackfill_DEF156_ChannelConflict_GroupRefused(t *testing.T) {
 	now := time.Now()
 
 	msg1 := newTestMessage(projectID, "user:alice", userID, "agent:bot", agentID, now.Add(-2*time.Minute))
-	msg1.ThreadID = "conflict-thread"
 	msg1.Channel = "web"
 
 	msg2 := newTestMessage(projectID, "user:alice", userID, "agent:bot", agentID, now.Add(-1*time.Minute))
-	msg2.ThreadID = "conflict-thread"
 	msg2.Channel = "discord" // different from msg1 — channel conflict
 
-	msgStore := &mockMessageStore{messages: []store.Message{msg1, msg2}}
+	msgStore := &mockMessageStore{
+		messages: []store.Message{msg1, msg2},
+	}
 	convStore := &mockConversationStore{}
 	agents := &mockAgentLookup{}
 
@@ -1874,14 +1792,14 @@ func TestBackfill_DEF156_ChannelConflict_DryRun(t *testing.T) {
 	now := time.Now()
 
 	msg1 := newTestMessage(projectID, "user:alice", userID, "agent:bot", agentID, now.Add(-2*time.Minute))
-	msg1.ThreadID = "dryrun-conflict-thread"
 	msg1.Channel = "web" // maps to "native"
 
 	msg2 := newTestMessage(projectID, "user:alice", userID, "agent:bot", agentID, now.Add(-1*time.Minute))
-	msg2.ThreadID = "dryrun-conflict-thread"
 	msg2.Channel = "discord" // maps to "discord" — conflicts with "native"
 
-	msgStore := &mockMessageStore{messages: []store.Message{msg1, msg2}}
+	msgStore := &mockMessageStore{
+		messages: []store.Message{msg1, msg2},
+	}
 	convStore := &mockConversationStore{}
 	agents := &mockAgentLookup{}
 
@@ -1968,14 +1886,14 @@ func TestBackfill_1493_GenuineSurfaceConflict_StillDetected(t *testing.T) {
 	now := time.Now()
 
 	msg1 := newTestMessage(projectID, "user:alice", userID, "agent:bot", agentID, now.Add(-2*time.Minute))
-	msg1.ThreadID = "mixed-surface-thread"
 	msg1.Channel = "" // maps to "native"
 
 	msg2 := newTestMessage(projectID, "user:alice", userID, "agent:bot", agentID, now.Add(-1*time.Minute))
-	msg2.ThreadID = "mixed-surface-thread"
 	msg2.Channel = "discord" // maps to "discord"
 
-	msgStore := &mockMessageStore{messages: []store.Message{msg1, msg2}}
+	msgStore := &mockMessageStore{
+		messages: []store.Message{msg1, msg2},
+	}
 	convStore := &mockConversationStore{}
 	agents := &mockAgentLookup{}
 
@@ -2012,10 +1930,11 @@ func TestBackfill_DEF156_UnmappableChannel_MessageRefused(t *testing.T) {
 	now := time.Now()
 
 	msg := newTestMessage(projectID, "user:alice", userID, "agent:bot", agentID, now)
-	msg.ThreadID = "irc-thread"
 	msg.Channel = "irc" // not a valid surface, not in channelToSurface map
 
-	msgStore := &mockMessageStore{messages: []store.Message{msg}}
+	msgStore := &mockMessageStore{
+		messages: []store.Message{msg},
+	}
 	convStore := &mockConversationStore{}
 	agents := &mockAgentLookup{}
 
@@ -2061,11 +1980,11 @@ func TestBackfill_KeyOfOtherProjectSkipsGroup(t *testing.T) {
 	now := time.Now()
 
 	msg1 := newTestMessage(projectID, "user:alice", uuid.NewString(), "agent:bot", agentID, now.Add(-2*time.Minute))
-	msg1.ThreadID = "deploy-thread"
 	msg2 := newTestMessage(projectID, "user:bob", uuid.NewString(), "agent:bot", agentID, now.Add(-1*time.Minute))
-	msg2.ThreadID = "deploy-thread"
 
-	msgStore := &mockMessageStore{messages: []store.Message{msg1, msg2}}
+	msgStore := &mockMessageStore{
+		messages: []store.Message{msg1, msg2},
+	}
 	svc := NewBackfillService(&projectMismatchConvStore{}, msgStore, &mockAgentLookup{})
 	result, err := svc.Run(ctx, BackfillConfig{ProjectID: projectID})
 	require.NoError(t, err)

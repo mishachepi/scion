@@ -17,7 +17,9 @@ package hub
 import (
 	"net/http"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/authctx"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/authzop"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/scim"
 )
 
 // RouteClassification categorizes routes by their authentication/authorization model.
@@ -32,6 +34,7 @@ const (
 	RouteBrokerHMAC    RouteClassification = "broker-hmac"   // Broker HMAC authentication
 	RouteAgentToken    RouteClassification = "agent-token"   // Agent JWT required
 	RouteWebhook       RouteClassification = "webhook"       // Webhook signature verification
+	RouteSCIM          RouteClassification = "scim"          // SCIM 2.0 bearer token required
 )
 
 // AgentStandingPolicy declares how delegation standing (agent_standing.go) is
@@ -52,6 +55,41 @@ const (
 	// credentials, tokens, or secrets; AgentStandingReason must explain why.
 	AgentStandingExempt AgentStandingPolicy = "exempt"
 )
+
+// Route bearer target values (RouteMetadata.BearerTarget).
+const (
+	// routeBearerTargetNone keeps the route guard target {Type, ID: "hub"}.
+	routeBearerTargetNone = ""
+	// routeBearerTargetHubInstance makes the route guard check the
+	// instance-level hub target hubScopedResource(Resource, "hub").
+	routeBearerTargetHubInstance = "hub_instance"
+	// routeBearerTargetHubCollection makes the route guard check a
+	// collection-level request at the hub scope, with
+	// hubCollectionEvidence(Permission).
+	routeBearerTargetHubCollection = "hub_collection"
+)
+
+// routeGuardTarget returns the target and evidence the hub-admin route
+// guard checks for a route that declares a Permission. A route opts in to a
+// hub-level target through BearerTarget; without it the guard checks
+// {Type: Resource, ID: "hub"}, which resolves to the hub scope only for the
+// "hub" resource type. An unknown BearerTarget value returns ok=false, and
+// the guard refuses the request as misconfigured.
+func routeGuardTarget(meta RouteMetadata) (Resource, TargetScopeEvidence, bool) {
+	switch meta.BearerTarget {
+	case routeBearerTargetNone:
+		return Resource{Type: meta.Resource, ID: "hub"}, TargetScopeEvidence{}, true
+	case routeBearerTargetHubInstance:
+		r := hubScopedResource(meta.Resource, "hub")
+		r.ScopeKind = globalCatalogScopeKind(meta.Resource)
+		return r, TargetScopeEvidence{}, true
+	case routeBearerTargetHubCollection:
+		r := Resource{Type: meta.Resource, ScopeKind: globalCatalogScopeKind(meta.Resource)}
+		return r, hubCollectionEvidence(meta.Permission), true
+	default:
+		return Resource{}, TargetScopeEvidence{}, false
+	}
+}
 
 // RouteMetadata describes the authorization requirements for a single route.
 type RouteMetadata struct {
@@ -170,6 +208,12 @@ var routeMetadataTable = map[string]RouteMetadata{
 		Pattern: "/api/v1/auth/validate", RouteID: "auth.validate",
 		Classification: RoutePublic,
 	},
+	// Logout accepts an authenticated session or succeeds idempotently without
+	// one, matching isUnauthenticatedEndpoint in auth.go.
+	"/api/v1/auth/logout": {
+		Pattern: "/api/v1/auth/logout", RouteID: "auth.logout",
+		Classification: RoutePublic,
+	},
 	"/api/v1/auth/providers": {
 		Pattern: "/api/v1/auth/providers", RouteID: "auth.providers",
 		Classification: RoutePublic,
@@ -230,10 +274,6 @@ var routeMetadataTable = map[string]RouteMetadata{
 	// -------------------------------------------------------------------------
 	// Authenticated: User session endpoints
 	// -------------------------------------------------------------------------
-	"/api/v1/auth/logout": {
-		Pattern: "/api/v1/auth/logout", RouteID: "auth.logout",
-		Classification: RouteAuthenticated,
-	},
 	"/api/v1/auth/me": {
 		Pattern: "/api/v1/auth/me", RouteID: "auth.me",
 		Classification: RouteAuthenticated,
@@ -246,9 +286,17 @@ var routeMetadataTable = map[string]RouteMetadata{
 	"/api/v1/experiments": {
 		Pattern: "/api/v1/experiments", RouteID: "experiments.resolved",
 		Classification: RouteAuthenticated,
+		// Visitors are admitted on GET only so standalone MCP servers can probe
+		// ?name=hub.mcp_server with a visitor's credential; handleExperiments
+		// refuses bare GET /api/v1/experiments for visitors with 403.
+		VisitorMethods: []string{http.MethodGet},
 	},
 	"/api/v1/profiling": {
 		Pattern: "/api/v1/profiling", RouteID: "profiling.client",
+		Classification: RouteAuthenticated,
+	},
+	"GET /api/v1/scm/providers": {
+		Pattern: "GET /api/v1/scm/providers", RouteID: "scm.providers.list",
 		Classification: RouteAuthenticated,
 	},
 	"/api/v1/auth/admin-status": {
@@ -328,9 +376,26 @@ var routeMetadataTable = map[string]RouteMetadata{
 		Pattern: "/api/v1/users/me/decisions", RouteID: "users.me.decisions",
 		Classification: RouteAuthenticated,
 	},
+	"/api/v1/users/me/decisions/suggestions": {
+		Pattern: "/api/v1/users/me/decisions/suggestions", RouteID: "users.me.decisions.suggestions",
+		Classification: RouteAuthenticated,
+	},
+	"/api/v1/users/me/secret-requests": {
+		Pattern: "/api/v1/users/me/secret-requests", RouteID: "users.me.secretRequests",
+		Classification: RouteAuthenticated,
+	},
+	"/api/v1/users/me/command-requests": {
+		Pattern: "/api/v1/users/me/command-requests", RouteID: "users.me.commandRequests",
+		Classification: RouteAuthenticated,
+	},
 	"/api/v1/users/me/inbox/summary": {
 		Pattern: "/api/v1/users/me/inbox/summary", RouteID: "users.me.inbox.summary",
 		Classification: RouteAuthenticated,
+	},
+	"/api/v1/users/me/messages/stream": {
+		Pattern: "/api/v1/users/me/messages/stream", RouteID: "users.me.messages.stream",
+		Classification: RouteAuthenticated,
+		VisitorMethods: []string{http.MethodGet},
 	},
 	"/api/v1/users/me/templates": {
 		Pattern: "/api/v1/users/me/templates", RouteID: "users.me.templates",
@@ -367,9 +432,14 @@ var routeMetadataTable = map[string]RouteMetadata{
 	"/api/v1/conversations/": {
 		Pattern: "/api/v1/conversations/", RouteID: "conversations.byId",
 		Classification: RouteAuthenticated,
+		VisitorMethods: []string{http.MethodGet},
 	},
 	"/api/v1/conversations/resolve": {
 		Pattern: "/api/v1/conversations/resolve", RouteID: "conversations.resolve",
+		Classification: RouteAuthenticated,
+	},
+	"/api/v1/conversations/bulk": {
+		Pattern: "/api/v1/conversations/bulk", RouteID: "conversations.bulk",
 		Classification: RouteAuthenticated,
 	},
 	"/api/v1/thread-groups": {
@@ -439,6 +509,18 @@ var routeMetadataTable = map[string]RouteMetadata{
 		Pattern: "/api/v1/teams/link/status", RouteID: "teams.link.status",
 		Classification: RouteAuthenticated,
 	},
+	"/api/v1/slack/link": {
+		Pattern: "/api/v1/slack/link", RouteID: "slack.link",
+		Classification: RouteAuthenticated,
+	},
+	"/api/v1/slack/link/verify": {
+		Pattern: "/api/v1/slack/link/verify", RouteID: "slack.link.verify",
+		Classification: RouteAuthenticated,
+	},
+	"/api/v1/slack/link/status": {
+		Pattern: "/api/v1/slack/link/status", RouteID: "slack.link.status",
+		Classification: RouteAuthenticated,
+	},
 
 	// -------------------------------------------------------------------------
 	// Policy: Agents
@@ -470,6 +552,13 @@ var routeMetadataTable = map[string]RouteMetadata{
 		Classification: RoutePolicy,
 		// Register checks project.create (handleProjectRegister). Its
 		// embedded-broker form is session-only.
+		Permission: "project.create", Resource: "project", Action: "create",
+	},
+	"/api/v1/projects/import": {
+		Pattern: "/api/v1/projects/import", RouteID: "projects.import",
+		Classification: RoutePolicy,
+		// Import checks project.create + owner grant (handleProjectImport)
+		// behind the project.template_bundles experiment.
 		Permission: "project.create", Resource: "project", Action: "create",
 	},
 	"/api/v1/projects/": {
@@ -545,8 +634,9 @@ var routeMetadataTable = map[string]RouteMetadata{
 		Pattern: "/api/v1/conduit/grant-keys", RouteID: "conduit.grant_keys",
 		Classification: RouteAuthenticated,
 	},
-	// Trigger rule preset schemas and stateless form compiler, behind
-	// hub.github_triggers. Reads no tenant rows and mutates no state.
+	// Trigger rule preset schemas and form compiler, open while any
+	// preset-providing source is enabled. Mutates no state; compile with a
+	// project_id authorizes project read in the handler.
 	"GET /api/v1/trigger-presets": {
 		Pattern: "GET /api/v1/trigger-presets", RouteID: "triggerPresets.list",
 		Classification: RouteAuthenticated,
@@ -779,6 +869,11 @@ var routeMetadataTable = map[string]RouteMetadata{
 		Classification: RoutePolicy,
 		Permission:     "agent.read", Resource: "agent", Action: "read",
 	},
+	"/api/v1/command-requests/": {
+		Pattern: "/api/v1/command-requests/", RouteID: "commandrequests.byId",
+		Classification: RoutePolicy,
+		Permission:     "agent.read", Resource: "agent", Action: "read",
+	},
 	"/api/v1/chat/search": {
 		Pattern: "/api/v1/chat/search", RouteID: "chat.search",
 		Classification: RoutePolicy,
@@ -891,6 +986,11 @@ var routeMetadataTable = map[string]RouteMetadata{
 		Classification: RouteHubAdmin,
 		Permission:     "hub.maintenance.execute", Resource: "hub", Action: "execute",
 	},
+	"/api/v1/admin/attachments/backfill": {
+		Pattern: "/api/v1/admin/attachments/backfill", RouteID: "admin.attachments.backfill",
+		Classification: RouteHubAdmin,
+		Permission:     "hub.maintenance.execute", Resource: "hub", Action: "execute",
+	},
 	"/api/v1/admin/maintenance/check-updates": {
 		Pattern: "/api/v1/admin/maintenance/check-updates", RouteID: "admin.maintenance.checkUpdates",
 		Classification: RouteHubAdmin,
@@ -935,6 +1035,16 @@ var routeMetadataTable = map[string]RouteMetadata{
 		Pattern: "/api/v1/admin/allow-list/", RouteID: "admin.allowList.byEmail",
 		Classification: RouteHubAdmin,
 		Permission:     "hub.allow_list.read", Resource: "hub", Action: "read",
+	},
+	"/api/v1/admin/federated-workloads": {
+		Pattern: "/api/v1/admin/federated-workloads", RouteID: "admin.federatedWorkloads",
+		Classification: RouteHubAdmin,
+		Permission:     "hub.config.read", Resource: "hub", Action: "read",
+	},
+	"/api/v1/admin/federated-workloads/": {
+		Pattern: "/api/v1/admin/federated-workloads/", RouteID: "admin.federatedWorkloads.byId",
+		Classification: RouteHubAdmin,
+		Permission:     "hub.config.read", Resource: "hub", Action: "read",
 	},
 	"/api/v1/admin/users/invite/bulk": {
 		Pattern: "/api/v1/admin/users/invite/bulk", RouteID: "admin.users.invite.bulk",
@@ -1003,6 +1113,15 @@ var routeMetadataTable = map[string]RouteMetadata{
 	// deleted, irreversibly, across every user's history.
 	"/api/v1/admin/chat-retention": {
 		Pattern: "/api/v1/admin/chat-retention", RouteID: "admin.chatRetention",
+		Classification: RouteHubAdmin,
+		Permission:     "hub.config.update", Resource: "hub", Action: "update",
+		SessionOnly: authzop.ReasonIrreversibleCascade,
+	},
+	// Settled-decision retention settings (DB-only "decision_retention" section,
+	// behind hub.decision_retention). Session only: the window decides what is
+	// deleted, irreversibly, across every project's settled decision log.
+	"/api/v1/admin/decision-retention": {
+		Pattern: "/api/v1/admin/decision-retention", RouteID: "admin.decisionRetention",
 		Classification: RouteHubAdmin,
 		Permission:     "hub.config.update", Resource: "hub", Action: "update",
 		SessionOnly: authzop.ReasonIrreversibleCascade,
@@ -1158,6 +1277,11 @@ var routeMetadataTable = map[string]RouteMetadata{
 		Classification: RouteHubAdmin,
 		Permission:     "hub.metrics.read", Resource: "hub", Action: "read",
 	},
+	"/api/v1/usage": {
+		Pattern: "/api/v1/usage", RouteID: "hub.usage.read",
+		Classification: RouteHubAdmin,
+		Permission:     "hub.metrics.read", Resource: "hub", Action: "read",
+	},
 
 	// -------------------------------------------------------------------------
 	// Hub admin: Quota management (PR-B3)
@@ -1191,6 +1315,50 @@ var routeMetadataTable = map[string]RouteMetadata{
 		Classification: RouteHubAdmin,
 		Permission:     "quota.read", Resource: "quota", Action: "read",
 		BearerTarget: "hub_instance",
+	},
+
+	// -------------------------------------------------------------------------
+	// Hub admin: Pricing configuration (behind tokenomics.pricing, ptone/scion#9266)
+	// -------------------------------------------------------------------------
+	"/api/v1/admin/pricing/overrides": {
+		Pattern: "/api/v1/admin/pricing/overrides", RouteID: "admin.pricing.overrides",
+		Classification: RouteHubAdmin,
+		Permission:     "hub.config.read", Resource: "hub", Action: "read",
+	},
+	"/api/v1/admin/pricing/overrides/": {
+		Pattern: "/api/v1/admin/pricing/overrides/", RouteID: "admin.pricing.overrides.byId",
+		Classification: RouteHubAdmin,
+		Permission:     "hub.config.read", Resource: "hub", Action: "read",
+	},
+	"/api/v1/admin/pricing/aliases": {
+		Pattern: "/api/v1/admin/pricing/aliases", RouteID: "admin.pricing.aliases",
+		Classification: RouteHubAdmin,
+		Permission:     "hub.config.read", Resource: "hub", Action: "read",
+	},
+	"/api/v1/admin/pricing/aliases/": {
+		Pattern: "/api/v1/admin/pricing/aliases/", RouteID: "admin.pricing.aliases.byId",
+		Classification: RouteHubAdmin,
+		Permission:     "hub.config.read", Resource: "hub", Action: "read",
+	},
+	"/api/v1/admin/pricing/catalog": {
+		Pattern: "/api/v1/admin/pricing/catalog", RouteID: "admin.pricing.catalog",
+		Classification: RouteHubAdmin,
+		Permission:     "hub.config.read", Resource: "hub", Action: "read",
+	},
+	"/api/v1/admin/pricing/quote": {
+		Pattern: "/api/v1/admin/pricing/quote", RouteID: "admin.pricing.quote",
+		Classification: RouteHubAdmin,
+		Permission:     "hub.config.read", Resource: "hub", Action: "read",
+	},
+	"/api/v1/admin/pricing/export": {
+		Pattern: "/api/v1/admin/pricing/export", RouteID: "admin.pricing.export",
+		Classification: RouteHubAdmin,
+		Permission:     "hub.config.read", Resource: "hub", Action: "read",
+	},
+	"/api/v1/admin/pricing/import": {
+		Pattern: "/api/v1/admin/pricing/import", RouteID: "admin.pricing.import",
+		Classification: RouteHubAdmin,
+		Permission:     "hub.config.update", Resource: "hub", Action: "update",
 	},
 
 	// -------------------------------------------------------------------------
@@ -1233,6 +1401,19 @@ var routeMetadataTable = map[string]RouteMetadata{
 		// for built-in project roles, and checks role_binding.create on the
 		// hub-level binding records for custom project roles and
 		// system-scoped requests.
+		Classification: RouteAuthenticated,
+	},
+	"/api/v1/admin/role-bindings/replace": {
+		Pattern: "/api/v1/admin/role-bindings/replace", RouteID: "admin.roleBindings.replace",
+		// RouteAuthenticated: authorization is scope-aware and handled
+		// inline. Built-in project -> built-in project replacements check
+		// project.manage on the binding's project first (or hub-level
+		// role_binding.delete + role_binding.create) and delegate to
+		// ProjectMembershipService.UpdateMemberRole. System-scoped and
+		// custom project-scoped replacements require hub-level
+		// role_binding.delete + role_binding.create plus CanDelegate on the
+		// new role (and session-only super-admin guards when replacing a
+		// super-admin binding).
 		Classification: RouteAuthenticated,
 	},
 	"/api/v1/admin/role-bindings/": {
@@ -1293,7 +1474,7 @@ var routeMetadataTable = map[string]RouteMetadata{
 
 	"/api/v1/admin/effective-access": {
 		Pattern: "/api/v1/admin/effective-access", RouteID: "admin.effectiveAccess",
-		Classification: RouteAuthenticated,
+		Classification: RouteHubAdmin,
 		Permission:     "hub.audit.read", Resource: "hub", Action: "read",
 	},
 	"/api/v1/admin/effective-permissions": {
@@ -1320,6 +1501,14 @@ var routeMetadataTable = map[string]RouteMetadata{
 	// -------------------------------------------------------------------------
 	"/api/v1/usage/me": {
 		Pattern: "/api/v1/usage/me", RouteID: "usage.me",
+		Classification: RouteAuthenticated,
+	},
+	"/api/v1/me/usage": {
+		Pattern: "/api/v1/me/usage", RouteID: "me.usage",
+		Classification: RouteAuthenticated,
+	},
+	"/api/v1/me/usage/budgets": {
+		Pattern: "/api/v1/me/usage/budgets", RouteID: "me.usage.budgets",
 		Classification: RouteAuthenticated,
 	},
 
@@ -1386,6 +1575,179 @@ var routeMetadataTable = map[string]RouteMetadata{
 		Pattern: "DELETE /api/v1/github-app/repo-routing/{owner}/{repo}", RouteID: "githubApp.repoRouting.delete",
 		Classification: RouteHubAdmin,
 		Permission:     "hub.github_app.update", Resource: "hub", Action: "update",
+	},
+
+	// -------------------------------------------------------------------------
+	// Hub admin: Jira Cloud integration (ptone/scion#10054, Phases A1-A2)
+	// -------------------------------------------------------------------------
+	"GET /api/v1/jira": {
+		Pattern: "GET /api/v1/jira", RouteID: "jira.config.read",
+		Classification: RouteHubAdmin,
+		Permission:     "hub.jira.read", Resource: "hub", Action: "read",
+	},
+	"PUT /api/v1/jira": {
+		Pattern: "PUT /api/v1/jira", RouteID: "jira.config.update",
+		Classification: RouteHubAdmin,
+		Permission:     "hub.jira.update", Resource: "hub", Action: "update",
+		SessionOnly: authzop.ReasonCredentialManagement,
+	},
+	"DELETE /api/v1/jira": {
+		Pattern: "DELETE /api/v1/jira", RouteID: "jira.config.delete",
+		Classification: RouteHubAdmin,
+		Permission:     "hub.jira.update", Resource: "hub", Action: "update",
+		SessionOnly: authzop.ReasonCredentialManagement,
+	},
+	"POST /api/v1/jira/webhook-secret/rotate": {
+		Pattern: "POST /api/v1/jira/webhook-secret/rotate", RouteID: "jira.webhookSecret.rotate",
+		Classification: RouteHubAdmin,
+		Permission:     "hub.jira.update", Resource: "hub", Action: "update",
+		SessionOnly: authzop.ReasonCredentialManagement,
+	},
+	"GET /api/v1/jira/links": {
+		Pattern: "GET /api/v1/jira/links", RouteID: "jira.links.list",
+		Classification: RouteHubAdmin,
+		Permission:     "hub.jira.read", Resource: "hub", Action: "read",
+	},
+	"GET /api/v1/jira/service-accounts": {
+		Pattern: "GET /api/v1/jira/service-accounts", RouteID: "jira.serviceAccounts.list",
+		Classification: RouteHubAdmin,
+		Permission:     "hub.jira.read", Resource: "hub", Action: "read",
+	},
+	"POST /api/v1/jira/service-accounts": {
+		Pattern: "POST /api/v1/jira/service-accounts", RouteID: "jira.serviceAccounts.create",
+		Classification: RouteHubAdmin,
+		Permission:     "hub.jira.update", Resource: "hub", Action: "update",
+		SessionOnly: authzop.ReasonCredentialManagement,
+	},
+	"PUT /api/v1/jira/service-accounts/{id}": {
+		Pattern: "PUT /api/v1/jira/service-accounts/{id}", RouteID: "jira.serviceAccounts.update",
+		Classification: RouteHubAdmin,
+		Permission:     "hub.jira.update", Resource: "hub", Action: "update",
+		SessionOnly: authzop.ReasonCredentialManagement,
+	},
+	"DELETE /api/v1/jira/service-accounts/{id}": {
+		Pattern: "DELETE /api/v1/jira/service-accounts/{id}", RouteID: "jira.serviceAccounts.delete",
+		Classification: RouteHubAdmin,
+		Permission:     "hub.jira.update", Resource: "hub", Action: "update",
+		SessionOnly: authzop.ReasonCredentialManagement,
+	},
+	"POST /api/v1/jira/service-accounts/{id}/verify": {
+		Pattern: "POST /api/v1/jira/service-accounts/{id}/verify", RouteID: "jira.serviceAccounts.verify",
+		Classification: RouteHubAdmin,
+		Permission:     "hub.jira.update", Resource: "hub", Action: "update",
+		SessionOnly: authzop.ReasonCredentialManagement,
+	},
+
+	// -------------------------------------------------------------------------
+	// Hub admin: SCIM 2.0 provisioning control plane (GoogleCloudPlatform/scion#6159)
+	// Super-admin only (hub.scim.read / hub.scim.update).
+	// -------------------------------------------------------------------------
+	"GET /api/v1/admin/scim/config": {
+		Pattern: "GET /api/v1/admin/scim/config", RouteID: "admin.scim.config.read",
+		Classification: RouteHubAdmin,
+		Permission:     "hub.scim.read", Resource: "hub", Action: "read",
+	},
+	"PUT /api/v1/admin/scim/config": {
+		Pattern: "PUT /api/v1/admin/scim/config", RouteID: "admin.scim.config.update",
+		Classification: RouteHubAdmin,
+		Permission:     "hub.scim.update", Resource: "hub", Action: "update",
+		SessionOnly: authzop.ReasonCredentialManagement,
+	},
+	"GET /api/v1/admin/scim/tokens": {
+		Pattern: "GET /api/v1/admin/scim/tokens", RouteID: "admin.scim.tokens.list",
+		Classification: RouteHubAdmin,
+		Permission:     "hub.scim.read", Resource: "hub", Action: "read",
+	},
+	"POST /api/v1/admin/scim/tokens": {
+		Pattern: "POST /api/v1/admin/scim/tokens", RouteID: "admin.scim.tokens.create",
+		Classification: RouteHubAdmin,
+		Permission:     "hub.scim.update", Resource: "hub", Action: "update",
+		SessionOnly: authzop.ReasonCredentialManagement,
+	},
+	"POST /api/v1/admin/scim/tokens/{id}/revoke": {
+		Pattern: "POST /api/v1/admin/scim/tokens/{id}/revoke", RouteID: "admin.scim.tokens.revoke",
+		Classification: RouteHubAdmin,
+		Permission:     "hub.scim.update", Resource: "hub", Action: "update",
+		SessionOnly: authzop.ReasonCredentialManagement,
+	},
+	"DELETE /api/v1/admin/scim/tokens/{id}": {
+		Pattern: "DELETE /api/v1/admin/scim/tokens/{id}", RouteID: "admin.scim.tokens.delete",
+		Classification: RouteHubAdmin,
+		Permission:     "hub.scim.update", Resource: "hub", Action: "update",
+		SessionOnly: authzop.ReasonCredentialManagement,
+	},
+
+	// -------------------------------------------------------------------------
+	// SCIM 2.0 provisioning protocol surface (/scim/v2/*; GoogleCloudPlatform/scion#6159)
+	// Authenticated exclusively by UnifiedAuthMiddleware Step 0 (scion_scim_*).
+	// -------------------------------------------------------------------------
+	"GET /scim/v2/ServiceProviderConfig": {
+		Pattern: "GET /scim/v2/ServiceProviderConfig", RouteID: "scim.serviceProviderConfig.read",
+		Classification: RouteSCIM,
+	},
+	"GET /scim/v2/ResourceTypes": {
+		Pattern: "GET /scim/v2/ResourceTypes", RouteID: "scim.resourceTypes.list",
+		Classification: RouteSCIM,
+	},
+	"GET /scim/v2/ResourceTypes/{id}": {
+		Pattern: "GET /scim/v2/ResourceTypes/{id}", RouteID: "scim.resourceTypes.read",
+		Classification: RouteSCIM,
+	},
+	"GET /scim/v2/Schemas": {
+		Pattern: "GET /scim/v2/Schemas", RouteID: "scim.schemas.list",
+		Classification: RouteSCIM,
+	},
+	"GET /scim/v2/Schemas/{id}": {
+		Pattern: "GET /scim/v2/Schemas/{id}", RouteID: "scim.schemas.read",
+		Classification: RouteSCIM,
+	},
+	"GET /scim/v2/Users": {
+		Pattern: "GET /scim/v2/Users", RouteID: "scim.users.list",
+		Classification: RouteSCIM,
+	},
+	"POST /scim/v2/Users": {
+		Pattern: "POST /scim/v2/Users", RouteID: "scim.users.create",
+		Classification: RouteSCIM,
+	},
+	"GET /scim/v2/Users/{id}": {
+		Pattern: "GET /scim/v2/Users/{id}", RouteID: "scim.users.read",
+		Classification: RouteSCIM,
+	},
+	"PUT /scim/v2/Users/{id}": {
+		Pattern: "PUT /scim/v2/Users/{id}", RouteID: "scim.users.replace",
+		Classification: RouteSCIM,
+	},
+	"PATCH /scim/v2/Users/{id}": {
+		Pattern: "PATCH /scim/v2/Users/{id}", RouteID: "scim.users.patch",
+		Classification: RouteSCIM,
+	},
+	"DELETE /scim/v2/Users/{id}": {
+		Pattern: "DELETE /scim/v2/Users/{id}", RouteID: "scim.users.delete",
+		Classification: RouteSCIM,
+	},
+	"GET /scim/v2/Groups": {
+		Pattern: "GET /scim/v2/Groups", RouteID: "scim.groups.list",
+		Classification: RouteSCIM,
+	},
+	"POST /scim/v2/Groups": {
+		Pattern: "POST /scim/v2/Groups", RouteID: "scim.groups.create",
+		Classification: RouteSCIM,
+	},
+	"GET /scim/v2/Groups/{id}": {
+		Pattern: "GET /scim/v2/Groups/{id}", RouteID: "scim.groups.read",
+		Classification: RouteSCIM,
+	},
+	"PUT /scim/v2/Groups/{id}": {
+		Pattern: "PUT /scim/v2/Groups/{id}", RouteID: "scim.groups.replace",
+		Classification: RouteSCIM,
+	},
+	"PATCH /scim/v2/Groups/{id}": {
+		Pattern: "PATCH /scim/v2/Groups/{id}", RouteID: "scim.groups.patch",
+		Classification: RouteSCIM,
+	},
+	"DELETE /scim/v2/Groups/{id}": {
+		Pattern: "DELETE /scim/v2/Groups/{id}", RouteID: "scim.groups.delete",
+		Classification: RouteSCIM,
 	},
 
 	// -------------------------------------------------------------------------
@@ -1583,6 +1945,10 @@ var routeMetadataTable = map[string]RouteMetadata{
 		Pattern: "/api/v1/attachment-deliveries/", RouteID: "attachmentDeliveries.redeem",
 		Classification: RouteBrokerHMAC,
 	},
+	"/api/v1/apps/snapshots/": {
+		Pattern: "/api/v1/apps/snapshots/", RouteID: "appSnapshots.manifest",
+		Classification: RouteBrokerHMAC,
+	},
 
 	// -------------------------------------------------------------------------
 	// Agent token: GCP identity and OIDC
@@ -1640,6 +2006,18 @@ var routeMetadataTable = map[string]RouteMetadata{
 		Classification:      RouteAgentToken,
 		AgentStanding:       AgentStandingExempt,
 		AgentStandingReason: "lists and withdraws the calling agent's secret request metadata; never reads, writes, or returns secret values",
+	},
+	"/api/v1/agent/command-requests": {
+		Pattern: "/api/v1/agent/command-requests", RouteID: "agent.commandRequests",
+		Classification:      RouteAgentToken,
+		AgentStanding:       AgentStandingExempt,
+		AgentStandingReason: "lists and withdraws the calling agent's own command request metadata and run status; never executes commands or issues credentials",
+	},
+	"/api/v1/agent/command-requests/": {
+		Pattern: "/api/v1/agent/command-requests/", RouteID: "agent.commandRequestsAction",
+		Classification:      RouteAgentToken,
+		AgentStanding:       AgentStandingExempt,
+		AgentStandingReason: "lists and withdraws the calling agent's own command request metadata and run status; never executes commands or issues credentials",
 	},
 
 	// -------------------------------------------------------------------------
@@ -1720,6 +2098,10 @@ var routeMetadataTable = map[string]RouteMetadata{
 	// -------------------------------------------------------------------------
 	"/api/v1/webhooks/github": {
 		Pattern: "/api/v1/webhooks/github", RouteID: "webhooks.github",
+		Classification: RouteWebhook,
+	},
+	"/api/v1/webhooks/jira": {
+		Pattern: "/api/v1/webhooks/jira", RouteID: "webhooks.jira",
 		Classification: RouteWebhook,
 	},
 	"/api/v1/hooks/{id}": {
@@ -1980,6 +2362,19 @@ func (s *Server) routeGuard(meta RouteMetadata, next http.HandlerFunc) http.Hand
 			next(w, r)
 		case RouteWebhook:
 			// Webhook routes verify signatures in the handler — pass through
+			next(w, r)
+		case RouteSCIM:
+			// SCIM 2.0 routes are authenticated exclusively by UnifiedAuthMiddleware
+			// Step 0 with a verified scion_scim_* bearer token. Fail closed with
+			// RFC 7644 401 if a request ever reaches routeGuard without it.
+			if _, ok := authctx.SCIMToken(r.Context()); !ok || GetCredentialContextFromContext(r.Context()).Kind != CredentialKindSCIM {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="scim"`)
+				scim.WriteError(w, &scim.ProtocolError{
+					Status: http.StatusUnauthorized,
+					Detail: "SCIM bearer token authentication required",
+				})
+				return
+			}
 			next(w, r)
 		default:
 			// Fail closed for unknown classification

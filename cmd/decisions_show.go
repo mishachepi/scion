@@ -40,7 +40,6 @@ Examples:
 		Args: cobra.ExactArgs(1),
 		RunE: runDecisionsShow,
 	}
-	cmd.Flags().Bool("json", false, "Output in JSON format")
 	return cmd
 }
 
@@ -155,6 +154,9 @@ func writeDecisionsShow(out io.Writer, resp *hubclient.AgentDecisionShowResponse
 				line += fmt.Sprintf(": %s", collapseSingleLine(a.DismissReason))
 			}
 			_, _ = fmt.Fprintln(out, line)
+			if cmt := collapseSingleLine(a.Comment); cmt != "" {
+				_, _ = fmt.Fprintf(out, "      comment: \"%s\"\n", cmt)
+			}
 		}
 	}
 }

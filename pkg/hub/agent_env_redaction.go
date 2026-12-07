@@ -73,7 +73,8 @@ func (s *Server) redactAgentConfigsForResponse(ac *store.AgentAppliedConfig, pc 
 	if !s.heldEditsEnabled() {
 		pc = nil
 	}
-	return redactAppliedConfigEnvForResponse(ac, canAttach), pc.ResponseView(canAttach)
+	installationOnly := ac != nil && ac.GitHubTokenPreference == DispatchAgentGitHubTokenInstallation
+	return redactAppliedConfigEnvForResponse(ac, canAttach), pc.ResponseViewForGitHubPolicy(canAttach, installationOnly)
 }
 
 // canViewAgentEnv answers the same access-level question as
@@ -101,6 +102,12 @@ func (s *Server) crossAgentEnvViewAllowed(ctx context.Context, identity Identity
 	// An agent delegated credential never sees an unredacted environment,
 	// whatever its grant holds (.design/agent-delegation.md §11.7).
 	if isDelegatedAgentIdentity(identity) {
+		return false, false
+	}
+	// Execution containers hold human CLI credentials (ptone/scion#8812
+	// §3.4 S1/I1): no agent principal may reveal an execution container's
+	// persisted environment, even an ancestor or same-project agent.
+	if isShellAgent(agent) && identity.Type() == "agent" {
 		return false, false
 	}
 	if s != nil {

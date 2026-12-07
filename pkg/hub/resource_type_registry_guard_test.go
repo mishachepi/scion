@@ -27,6 +27,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/authz"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/permissions"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -119,15 +120,20 @@ func parseGoDir(t *testing.T, fset *token.FileSet, dir string, withGuardSubdirs 
 // logOnlyResourceFuncs are functions that take a Resource only to label a
 // log record and never evaluate it. Literals, or pointers to literals,
 // passed directly to them are not scanned.
-var logOnlyResourceFuncs = map[string]bool{"logAuthzDenial": true}
+var logOnlyResourceFuncs = map[string]bool{"logAuthzDenial": true, "LogAuthzDenial": true}
 
 // isResourceType reports whether e is the type Resource or *Resource.
 func isResourceType(e ast.Expr) bool {
 	if star, ok := e.(*ast.StarExpr); ok {
 		e = star.X
 	}
-	ident, ok := e.(*ast.Ident)
-	return ok && ident.Name == "Resource"
+	switch t := e.(type) {
+	case *ast.Ident:
+		return t.Name == "Resource"
+	case *ast.SelectorExpr:
+		return t.Sel != nil && t.Sel.Name == "Resource"
+	}
+	return false
 }
 
 // isResourceValue reports whether e is a Resource{...} or &Resource{...}
@@ -346,6 +352,10 @@ func varWrites(body *ast.BlockStmt, obj *ast.Object) (rhs []ast.Expr, ok bool) {
 // registry defines, not that each (type, action) pair resolves. Pair
 // resolution is covered by the permission resolver tests.
 func collectResourceTypeLiterals(fset *token.FileSet, files map[string]*ast.File, localConsts, permConsts map[string]string, skipReceivers []string) resourceTypeScan {
+	return collectResourceTypeLiteralsWithExternalCtors(fset, files, localConsts, permConsts, skipReceivers, nil)
+}
+
+func collectResourceTypeLiteralsWithExternalCtors(fset *token.FileSet, files map[string]*ast.File, localConsts, permConsts map[string]string, skipReceivers []string, externalCtors map[string][]resourceTypeLiteral) resourceTypeScan {
 	scan := resourceTypeScan{
 		helperCalls:      map[string]int{},
 		helperTagged:     map[string]int{},
@@ -440,16 +450,55 @@ func collectResourceTypeLiterals(fset *token.FileSet, files map[string]*ast.File
 			scan.helperValues = append(scan.helperValues, l)
 		}
 	}
+	// Map pkgmove-generated var aliases (e.g. agentResource = authz.AgentResource)
+	// back to their underlying Resource constructor name in externalCtors.
+	resourceFuncAliases := map[string]string{}
+	if len(externalCtors) > 0 {
+		for name, f := range files {
+			if !strings.HasPrefix(filepath.Base(name), "zz_alias_") {
+				continue
+			}
+			for _, decl := range f.Decls {
+				gd, ok := decl.(*ast.GenDecl)
+				if !ok || gd.Tok != token.VAR {
+					continue
+				}
+				for _, spec := range gd.Specs {
+					vs, ok := spec.(*ast.ValueSpec)
+					if !ok || len(vs.Names) != len(vs.Values) {
+						continue
+					}
+					for i, id := range vs.Names {
+						if sel, ok := vs.Values[i].(*ast.SelectorExpr); ok && len(externalCtors[sel.Sel.Name]) > 0 {
+							resourceFuncAliases[id.Name] = sel.Sel.Name
+						}
+					}
+				}
+			}
+		}
+	}
 	isCtorCall := func(e ast.Expr) (string, bool) {
 		c, ok := e.(*ast.CallExpr)
 		if !ok {
 			return "", false
 		}
-		fn, ok := c.Fun.(*ast.Ident)
-		if !ok || !resourceFuncs[fn.Name] || (fn.Obj != nil && fn.Obj.Kind != ast.Fun) {
-			return "", false
+		switch fn := c.Fun.(type) {
+		case *ast.Ident:
+			if fn.Obj != nil && fn.Obj.Kind != ast.Fun {
+				return "", false
+			}
+			if resourceFuncs[fn.Name] {
+				return fn.Name, true
+			}
+			if target, ok := resourceFuncAliases[fn.Name]; ok {
+				return target, true
+			}
+		case *ast.SelectorExpr:
+			if x, ok := fn.X.(*ast.Ident); ok && x.Name == "authz" && len(externalCtors[fn.Sel.Name]) > 0 {
+				return fn.Sel.Name, true
+			}
 		}
-		return fn.Name, true
+		return "", false
 	}
 
 	names := make([]string, 0, len(files))
@@ -590,7 +639,14 @@ func collectResourceTypeLiterals(fset *token.FileSet, files map[string]*ast.File
 			if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
 				callFuns[sel] = true
 			}
-			if fn, ok := call.Fun.(*ast.Ident); ok && logOnlyResourceFuncs[fn.Name] {
+			var isLogOnlyCall bool
+			switch fn := call.Fun.(type) {
+			case *ast.Ident:
+				isLogOnlyCall = logOnlyResourceFuncs[fn.Name]
+			case *ast.SelectorExpr:
+				isLogOnlyCall = logOnlyResourceFuncs[fn.Sel.Name]
+			}
+			if isLogOnlyCall {
 				for _, arg := range call.Args {
 					if u, ok := arg.(*ast.UnaryExpr); ok && u.Op == token.AND {
 						arg = u.X
@@ -755,6 +811,18 @@ func collectResourceTypeLiterals(fset *token.FileSet, files map[string]*ast.File
 			scan.helperValues = append(scan.helperValues, l)
 			n++
 		}
+		for fn := range reach {
+			for _, l := range externalCtors[fn] {
+				via := l.fn
+				if l.fn != c {
+					via += " via " + c
+				}
+				l.helper = capabilityResourceHelper
+				l.site = via + ", called at " + sites
+				scan.helperValues = append(scan.helperValues, l)
+				n++
+			}
+		}
 		if n == 0 {
 			scan.unfollowed = append(scan.unfollowed, c+", called at "+sites)
 			continue
@@ -793,7 +861,7 @@ func knownResourceTypes() map[string]bool {
 	for _, p := range permissions.Registry {
 		known[p.Resource] = true
 	}
-	for k := range unregisteredResourcePermissions {
+	for k := range authz.UnregisteredResourcePermissions {
 		known[k.ResourceType] = true
 	}
 	return known
@@ -824,13 +892,13 @@ func missingActionMapEntries(values []resourceTypeLiteral, resourceActions, scop
 		var name string
 		switch v.helper {
 		case capabilityResourceHelper:
-			// capabilities.go:181 reads ResourceActions[resource.Type].
+			// authz_capabilities.go:191 reads ResourceActions[resource.Type].
 			actions, name = resourceActions, "ResourceActions"
 		case "ComputeCapabilitiesBatch":
-			// capabilities.go:276 reads ResourceActions[resourceType].
+			// authz_capabilities.go:287 reads ResourceActions[resourceType].
 			actions, name = resourceActions, "ResourceActions"
 		case "ComputeScopeCapabilities":
-			// capabilities.go:220 reads ScopeActions[resourceType], the
+			// authz_capabilities.go:230 reads ScopeActions[resourceType], the
 			// last argument only; scopeType is not a map key and is
 			// not checked.
 			actions, name = scopeActions, "ScopeActions"
@@ -886,6 +954,19 @@ func TestResourceTypeLiterals_AllInRegistry(t *testing.T) {
 	var found, helperValues []resourceTypeLiteral
 	var unresolved, receivers, unfollowed []string
 	helperCalls, helperTagged, helperUnresolved := map[string]int{}, map[string]int{}, map[string]int{}
+	// Scan subpackages before "." so Resource constructors moved to
+	// internal/authz (aliased in pkg/hub/zz_alias_authz.go) are available
+	// when resolving ComputeCapabilities arguments in pkg/hub.
+	sort.Slice(pkgs, func(i, j int) bool {
+		if pkgs[i] == "." {
+			return false
+		}
+		if pkgs[j] == "." {
+			return true
+		}
+		return pkgs[i] < pkgs[j]
+	})
+	externalCtors := map[string][]resourceTypeLiteral{}
 	for _, pkg := range pkgs {
 		localConsts := map[string]string{}
 		for _, f := range byPkg[pkg] {
@@ -893,7 +974,18 @@ func TestResourceTypeLiterals_AllInRegistry(t *testing.T) {
 				localConsts[k] = v
 			}
 		}
-		scan := collectResourceTypeLiterals(fset, byPkg[pkg], localConsts, permConsts, otherComputeCapabilitiesReceivers)
+		var ext map[string][]resourceTypeLiteral
+		if pkg == "." {
+			ext = externalCtors
+		}
+		scan := collectResourceTypeLiteralsWithExternalCtors(fset, byPkg[pkg], localConsts, permConsts, otherComputeCapabilitiesReceivers, ext)
+		if pkg == "internal/authz" {
+			for _, l := range scan.found {
+				if l.fn != "" {
+					externalCtors[l.fn] = append(externalCtors[l.fn], l)
+				}
+			}
+		}
 		found = append(found, scan.found...)
 		unresolved = append(unresolved, scan.unresolved...)
 		receivers = append(receivers, scan.otherReceivers...)
@@ -942,6 +1034,7 @@ func TestResourceTypeLiterals_AllInRegistry(t *testing.T) {
 			"permissions constant), or confirm the value can only hold "+
 			"registry types and update unresolvedResourceTypeValues")
 
+	sort.Strings(receivers)
 	assert.Equal(t, otherComputeCapabilitiesReceivers, receivers,
 		"the ComputeCapabilities calls on other types changed. Pin a new "+
 			"receiver of another type in otherComputeCapabilitiesReceivers, "+
@@ -974,7 +1067,7 @@ func TestResourceTypeLiterals_AllInRegistry(t *testing.T) {
 			"Resource type the guard can resolve. Build the Resource with a "+
 			"literal Type in that constructor or in a package-level "+
 			"constructor it calls")
-	assert.Empty(t, missingActionMapEntries(helperValues, ResourceActions, ScopeActions),
+	assert.Empty(t, missingActionMapEntries(helperValues, authz.ResourceActions, authz.ScopeActions),
 		"a capability helper reads a resource type that has no entry in "+
 			"the action map it uses (ResourceActions for ComputeCapabilities "+
 			"and ComputeCapabilitiesBatch, ScopeActions for the resource "+
@@ -989,23 +1082,28 @@ func TestResourceTypeLiterals_AllInRegistry(t *testing.T) {
 // present when the pin was added; a new entry needs a review that the
 // value can only hold registry types. Keep it sorted.
 var unresolvedResourceTypeValues = []string{
-	// delegatedListScope and flushListFilter: resourceType is the item
-	// resource type of an admitted delegated list route, passed by its
-	// handler as a registry type ("agent" from listAgentsDelegated and
+	// authorizeProviderFire: resourceType is passed by registered provider
+	// actions (currently github.comment with permissions.ResourceGitHubTrigger)
+	// and authorizeGitHubCommentFire, always a registry resource type.
+	"action_provider_fire.go: resourceType",
+	// delegatedListScope (agent_delegation_list.go) and emitListFilterAudit
+	// (authz_delegated_list_state.go, called by flushListFilter): resourceType
+	// is the item resource type of an admitted delegated list route, passed by
+	// its handler as a registry type ("agent" from listAgentsDelegated and
 	// listProjectAgentsDelegated, "skill" and "template" from the skill and
 	// template list handlers).
 	"agent_delegation_list.go: resourceType",
-	"agent_delegation_list.go: resourceType",
 	"audit_authz.go: req.Resource.Type",
 	"authorized_list.go: resourceType",
-	"authz_hub_target.go: meta.Resource",
-	"authz_hub_target.go: meta.Resource",
+	"authz_delegated_list_state.go: resourceType",
 	"authz_hub_target.go: resourceType",
 	"authz_relationship_rules.go: kind",
 	// materialDeliveryResource: kind is a MaterialKind, which launch
 	// selection sets only to MaterialKindSecret or MaterialKindEnvVar
 	// ("secret", "env_var"), both registry resource types.
 	"material_resources.go: string(kind)",
+	"route_metadata.go: meta.Resource",
+	"route_metadata.go: meta.Resource",
 }
 
 // TestResourceTypeLiterals_DetectsUnknownType proves the guard reports an
@@ -1388,7 +1486,7 @@ func rangeAssigned(names []string) {
 // pairs. Adding one widens what the guard above accepts, so it needs a
 // deliberate change here.
 func TestUnregisteredResourcePermissions_ExactSet(t *testing.T) {
-	assert.Equal(t, map[resourceActionKey]string{}, unregisteredResourcePermissions,
+	assert.Equal(t, map[resourceActionKey]string{}, authz.UnregisteredResourcePermissions,
 		"unregistered pairs changed; confirm the new pair is needed "+
 			"(see ptone/scion#2140) and update this pin")
 }

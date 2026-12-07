@@ -26,14 +26,13 @@ import (
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
-	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
 // --- Stream H: Agent phase pre-check tests ---
 
-func TestHandleAgentMessage_SuspendedReturns409(t *testing.T) {
+func TestHandleAgentMessage_SuspendedQueuesForResume(t *testing.T) {
 	srv, s := testServer(t)
 	_, agentID := setupMessageTestAgent(t, s, string(state.PhaseSuspended))
 
@@ -46,19 +45,29 @@ func TestHandleAgentMessage_SuspendedReturns409(t *testing.T) {
 
 	rec := doRequest(t, srv, http.MethodPost, fmt.Sprintf("/api/v1/agents/%s/message", agentID), body)
 
-	if rec.Code != http.StatusConflict {
-		t.Fatalf("expected 409 Conflict, got %d: %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK (queued for resume), got %d: %s", rec.Code, rec.Body.String())
 	}
 
-	var errResp ErrorResponse
-	if err := json.NewDecoder(rec.Body).Decode(&errResp); err != nil {
-		t.Fatalf("failed to decode error response: %v", err)
+	var resp MessageDeliveryResponse
+	if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+		t.Fatalf("failed to decode response: %v", err)
 	}
-	if errResp.Error.Code != ErrCodeAgentNotRunning {
-		t.Errorf("expected error code %q, got %q", ErrCodeAgentNotRunning, errResp.Error.Code)
+	if !resp.Held {
+		t.Errorf("expected held=true for suspended agent, got false")
 	}
-	if want := `Agent "msg-agent" is suspended. Use --wake to resume and deliver.`; errResp.Error.Message != want {
-		t.Errorf("expected message %q, got %q", want, errResp.Error.Message)
+	if resp.MessageID == "" {
+		t.Fatalf("expected non-empty message_id")
+	}
+	stored, err := s.GetMessage(context.Background(), resp.MessageID)
+	if err != nil {
+		t.Fatalf("GetMessage failed: %v", err)
+	}
+	if stored.DispatchState != store.MessageDispatchAwaitingSession {
+		t.Errorf("expected dispatch_state=%q, got %q", store.MessageDispatchAwaitingSession, stored.DispatchState)
+	}
+	if stored.HoldKind != store.MessageHoldKindSuspended {
+		t.Errorf("expected hold_kind=%q, got %q", store.MessageHoldKindSuspended, stored.HoldKind)
 	}
 }
 
@@ -227,168 +236,6 @@ func TestHandleAgentMessage_RunningReturns200(t *testing.T) {
 }
 
 // --- Stream G: Broadcast partial-failure tests ---
-
-func TestHandleProjectBroadcast_Returns202WithTargeting(t *testing.T) {
-	srv, s := testServer(t)
-
-	ctx := context.Background()
-	broker := &store.RuntimeBroker{
-		ID: tid("bcast-broker"), Name: "b", Slug: "b",
-		Endpoint: "http://localhost:9800", Status: store.BrokerStatusOnline,
-	}
-	_ = s.CreateRuntimeBroker(ctx, broker)
-	project := &store.Project{
-		ID: tid("bcast-project"), Slug: "bcast-project", Name: "bcast-project",
-	}
-	_ = s.CreateProject(ctx, project)
-
-	// Create agents in various phases
-	for _, tc := range []struct {
-		slug  string
-		phase string
-	}{
-		{"agent-running-1", string(state.PhaseRunning)},
-		{"agent-running-2", string(state.PhaseRunning)},
-		{"agent-suspended", string(state.PhaseSuspended)},
-		{"agent-stopped", string(state.PhaseStopped)},
-		{"agent-error", string(state.PhaseError)},
-	} {
-		agent := &store.Agent{
-			ID: api.NewUUID(), Slug: tc.slug, Name: tc.slug,
-			ProjectID: project.ID, Phase: tc.phase,
-			RuntimeBrokerID: broker.ID,
-		}
-		_ = s.CreateAgent(ctx, agent)
-	}
-
-	// Set up mock dispatcher for direct fan-out
-	srv.SetDispatcher(&brokerMockDispatcher{})
-
-	body := map[string]interface{}{
-		"structured_message": &messages.StructuredMessage{
-			Sender: "user:test", Msg: "broadcast msg",
-			Type: messages.TypeInstruction,
-		},
-	}
-
-	rec := doRequest(t, srv, http.MethodPost, fmt.Sprintf("/api/v1/projects/%s/broadcast", project.ID), body)
-
-	if rec.Code != http.StatusAccepted {
-		t.Fatalf("expected 202 Accepted, got %d: %s", rec.Code, rec.Body.String())
-	}
-
-	var resp BroadcastAcceptedResponse
-	if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
-		t.Fatalf("failed to decode response: %v", err)
-	}
-	if resp.Status != "accepted" {
-		t.Errorf("expected status %q, got %q", "accepted", resp.Status)
-	}
-	if resp.Total != 5 {
-		t.Errorf("expected total 5, got %d", resp.Total)
-	}
-	if resp.Targeted != 2 {
-		t.Errorf("expected targeted 2, got %d", resp.Targeted)
-	}
-	if resp.Skipped != 3 {
-		t.Errorf("expected skipped 3, got %d", resp.Skipped)
-	}
-	if resp.SkippedBreakdown[string(state.PhaseSuspended)] != 1 {
-		t.Errorf("expected 1 suspended in skipped_breakdown, got %d", resp.SkippedBreakdown[string(state.PhaseSuspended)])
-	}
-	if resp.SkippedBreakdown[string(state.PhaseStopped)] != 1 {
-		t.Errorf("expected 1 stopped in skipped_breakdown, got %d", resp.SkippedBreakdown[string(state.PhaseStopped)])
-	}
-	if resp.SkippedBreakdown[string(state.PhaseError)] != 1 {
-		t.Errorf("expected 1 error in skipped_breakdown, got %d", resp.SkippedBreakdown[string(state.PhaseError)])
-	}
-}
-
-func TestHandleProjectBroadcast_AllRunning(t *testing.T) {
-	srv, s := testServer(t)
-
-	ctx := context.Background()
-	broker := &store.RuntimeBroker{
-		ID: tid("bcast-broker-all"), Name: "b", Slug: "b",
-		Endpoint: "http://localhost:9800", Status: store.BrokerStatusOnline,
-	}
-	_ = s.CreateRuntimeBroker(ctx, broker)
-	project := &store.Project{
-		ID: tid("bcast-project-all"), Slug: "bcast-project-all", Name: "bcast-project-all",
-	}
-	_ = s.CreateProject(ctx, project)
-
-	for i := 0; i < 3; i++ {
-		slug := fmt.Sprintf("running-%d", i)
-		agent := &store.Agent{
-			ID: api.NewUUID(), Slug: slug, Name: slug,
-			ProjectID: project.ID, Phase: string(state.PhaseRunning),
-			RuntimeBrokerID: broker.ID,
-		}
-		_ = s.CreateAgent(ctx, agent)
-	}
-
-	srv.SetDispatcher(&brokerMockDispatcher{})
-
-	body := map[string]interface{}{
-		"structured_message": &messages.StructuredMessage{
-			Sender: "user:test", Msg: "hello all",
-			Type: messages.TypeInstruction,
-		},
-	}
-
-	rec := doRequest(t, srv, http.MethodPost, fmt.Sprintf("/api/v1/projects/%s/broadcast", project.ID), body)
-
-	if rec.Code != http.StatusAccepted {
-		t.Fatalf("expected 202 Accepted, got %d: %s", rec.Code, rec.Body.String())
-	}
-
-	var resp BroadcastAcceptedResponse
-	_ = json.NewDecoder(rec.Body).Decode(&resp)
-	if resp.Targeted != 3 {
-		t.Errorf("expected targeted 3, got %d", resp.Targeted)
-	}
-	if resp.Skipped != 0 {
-		t.Errorf("expected skipped 0, got %d", resp.Skipped)
-	}
-	if len(resp.SkippedBreakdown) != 0 {
-		t.Errorf("expected empty skipped_breakdown, got %v", resp.SkippedBreakdown)
-	}
-}
-
-func TestHandleProjectBroadcast_NoAgents(t *testing.T) {
-	srv, s := testServer(t)
-
-	ctx := context.Background()
-	project := &store.Project{
-		ID: tid("bcast-project-empty"), Slug: "bcast-project-empty", Name: "bcast-project-empty",
-	}
-	_ = s.CreateProject(ctx, project)
-
-	srv.SetDispatcher(&brokerMockDispatcher{})
-
-	body := map[string]interface{}{
-		"structured_message": &messages.StructuredMessage{
-			Sender: "user:test", Msg: "hello",
-			Type: messages.TypeInstruction,
-		},
-	}
-
-	rec := doRequest(t, srv, http.MethodPost, fmt.Sprintf("/api/v1/projects/%s/broadcast", project.ID), body)
-
-	if rec.Code != http.StatusAccepted {
-		t.Fatalf("expected 202 Accepted, got %d: %s", rec.Code, rec.Body.String())
-	}
-
-	var resp BroadcastAcceptedResponse
-	_ = json.NewDecoder(rec.Body).Decode(&resp)
-	if resp.Total != 0 {
-		t.Errorf("expected total 0, got %d", resp.Total)
-	}
-	if resp.Targeted != 0 {
-		t.Errorf("expected targeted 0, got %d", resp.Targeted)
-	}
-}
 
 // --- Stream D: Synchronous broker retry tests ---
 

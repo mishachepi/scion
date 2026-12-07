@@ -161,7 +161,7 @@ func TestAgentOutbound_ThreadIDOfOtherProjectTopicMatchesMissing(t *testing.T) {
 	before := countProjectConversations(t, s, project.ID)
 
 	send := func(threadID string) refAnswer {
-		rr := postOutboundRequest(t, srv, project.ID, agent.ID, OutboundMessageRequest{
+		rr := postLegacyOutboundRequest(t, srv, project.ID, agent.ID, legacyOutboundWireRequest{
 			Recipient: "user:" + user.Email,
 			Msg:       "to a thread",
 			ThreadID:  threadID,
@@ -170,7 +170,7 @@ func TestAgentOutbound_ThreadIDOfOtherProjectTopicMatchesMissing(t *testing.T) {
 		return refAnswer{status: rr.Code, body: strings.ReplaceAll(rr.Body.String(), threadID, "<thread>")}
 	}
 	missing := send(tid("outbound-ref-unknown-thread"))
-	require.Equal(t, http.StatusUnprocessableEntity, missing.status, missing.body)
+	require.Equal(t, http.StatusBadRequest, missing.status, missing.body)
 	requireSameAnswer(t, missing, send(otherTopic))
 
 	assert.Equal(t, before, countProjectConversations(t, s, project.ID), "no conversation row is created")

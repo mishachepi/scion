@@ -24,7 +24,24 @@ import (
 const (
 	serverEnvPrefix = "SCION_SERVER_"
 	seedEnvPrefix   = "SCION_SEED_"
+
+	// SeedExperimentsEnvVar is the environment variable that seeds initial
+	// hub-wide experiment overrides at startup (comma-separated name=bool
+	// pairs, e.g. "hub.artifacts=true,web.agent_edit=false").
+	SeedExperimentsEnvVar = "SCION_SEED_SERVER_HUB_EXPERIMENTS"
+
+	// HubExperimentsKey is the settings.yaml key for seeding initial hub-wide
+	// experiment overrides at startup.
+	HubExperimentsKey = "server.hub.experiments"
 )
+
+// directSeedEnvNames lists SCION_SEED_* names that are read directly with
+// os.Getenv rather than through the koanf Layer-1 seed loader, because their
+// target section is DB-only (KoanfPaths nil). FindUnmatchedSettingsEnv never
+// flags these.
+var directSeedEnvNames = map[string]bool{
+	SeedExperimentsEnvVar: true, // cmd/server_foreground.go (startup experiment override seeding)
+}
 
 // directServerEnvNames lists SCION_SERVER_* names that are read directly with
 // os.Getenv rather than through a settings loader, so no settings struct or
@@ -32,13 +49,10 @@ const (
 // Keep this list in step with the os.Getenv call sites it names;
 // TestDirectServerEnvNames_MatchGetenvCallSites guards the drift.
 var directServerEnvNames = map[string]bool{
-	"SCION_SERVER_ADMIN_MODE":          true, // cmd/server_foreground.go (break-glass admin mode)
-	"SCION_SERVER_MAINTENANCE_MESSAGE": true, // cmd/server_foreground.go
-	"SCION_SERVER_BASE_URL":            true, // cmd/server_foreground.go (hub endpoint, OAuth redirects)
-	"SCION_SERVER_SESSION_SECRET":      true, // cmd/server_foreground.go (web session secret)
-	"SCION_SERVER_HUB_HUBNAME":         true, // cmd/server_foreground.go, also a settings key
-	"SCION_SERVER_HUB_HUBID":           true, // pkg/config/hub_config.go, also a settings key
-	"SCION_SERVER_REQUEST_LOG_PATH":    true, // pkg/util/logging/request_log.go
+	"SCION_SERVER_BASE_URL":         true, // cmd/server_foreground.go (hub endpoint, OAuth redirects)
+	"SCION_SERVER_SESSION_SECRET":   true, // cmd/server_foreground.go (web session secret)
+	"SCION_SERVER_HUB_HUBID":        true, // pkg/config/hub_config.go, also a settings key
+	"SCION_SERVER_REQUEST_LOG_PATH": true, // pkg/util/logging/request_log.go
 
 	// Retired; read only so the hub can warn that it is ignored
 	// (pkg/config/retired_settings.go, ptone/scion#4991).
@@ -63,11 +77,7 @@ func DirectServerEnvNameList() []string {
 // generic match would accept (see serverEnvMatches), so they are flagged
 // explicitly.
 var knownInertServerEnvNames = map[string]string{
-	"SCION_SERVER_HUB_ADMINEMAIL": "SCION_SERVER_HUB_ADMINEMAILS",
-	// server.hub.public_url is set only by SCION_SERVER_HUB_ENDPOINT
-	// (serverEnvInertNames).
-	"SCION_SERVER_HUB_PUBLIC_URL": "SCION_SERVER_HUB_ENDPOINT",
-	"SCION_SERVER_HUB_PUBLICURL":  "SCION_SERVER_HUB_ENDPOINT",
+	"SCION_SERVER_HUB_ADMINEMAIL": "SCION_SEED_SERVER_HUB_ADMINEMAILS",
 	// Named by an old storage-migration error message.
 	"SCION_SERVER_HUB_ID": "SCION_SERVER_HUB_HUBID",
 	// server.log_format binds in VersionedSettings, but nothing reads it.
@@ -76,6 +86,9 @@ var knownInertServerEnvNames = map[string]string{
 	"SCION_SERVER_LOGFORMAT":  "",
 	// server.env binds in VersionedSettings, but nothing reads it.
 	"SCION_SERVER_ENV": "",
+	// server.hub.experiments is seeded only via SCION_SEED_SERVER_HUB_EXPERIMENTS
+	// (HubServerConfig.Experiments carries koanf:"-").
+	"SCION_SERVER_HUB_EXPERIMENTS": SeedExperimentsEnvVar,
 }
 
 // serverEnvInertNames lists SCION_SERVER_* names that set nothing in any
@@ -85,6 +98,15 @@ var serverEnvInertNames = map[string]bool{
 	// (ptone/scion#3905).
 	"SCION_SERVER_HUB_PUBLICURL":  true,
 	"SCION_SERVER_HUB_PUBLIC_URL": true,
+}
+
+// inertLayer1ServerEnvPaths maps inert SCION_SERVER_* names (serverEnvInertNames)
+// to the Layer-1 settings path they target. Kept here alongside
+// serverEnvInertNames so TestDirectServerEnvNames_MatchGetenvCallSites sees
+// them in unmatched_env.go.
+var inertLayer1ServerEnvPaths = map[string]string{
+	"SCION_SERVER_HUB_PUBLICURL":  PublicURLKey,
+	"SCION_SERVER_HUB_PUBLIC_URL": PublicURLKey,
 }
 
 // knownInertSeedEnvNames maps SCION_SEED_* names that set nothing to the
@@ -157,6 +179,11 @@ func FindUnmatchedSettingsEnv(environ []string, isLayer1 func(string) bool) []Un
 
 		switch {
 		case strings.HasPrefix(name, serverEnvPrefix):
+			if isLayer1ServerEnvName(name, isLayer1) {
+				// Layer-1 SCION_SERVER_* names are reported by Layer1ServerEnv;
+				// skip here to avoid double reporting.
+				continue
+			}
 			if s, ok := knownInertServerEnvNames[name]; ok {
 				out = append(out, UnmatchedEnvName{Name: name, Suggestion: s, Note: knownInertServerEnvNotes[name]})
 				continue
@@ -205,6 +232,9 @@ func WarnUnmatchedSettingsEnv(logger *slog.Logger, environ []string, isLayer1 fu
 }
 
 func serverEnvMatches(name string, isLayer1 func(string) bool) bool {
+	if isLayer1ServerEnvName(name, isLayer1) {
+		return false
+	}
 	if directServerEnvNames[name] {
 		return true
 	}
@@ -283,6 +313,9 @@ func hubReadsKeyElsewhere(key string, isLayer1 func(string) bool) bool {
 }
 
 func seedEnvMatches(name string, isLayer1 func(string) bool) bool {
+	if directSeedEnvNames[name] {
+		return true
+	}
 	rest := strings.TrimPrefix(name, seedEnvPrefix)
 	if rest == "" {
 		return false

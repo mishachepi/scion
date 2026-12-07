@@ -35,6 +35,8 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/googleid"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/hubstorefakes"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -68,11 +70,11 @@ func (f *x2FakeGoogle) ValidateIDToken(_ context.Context, token string, allowed 
 	f.calls.Add(1)
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 || parts[2] != x2GoodSig {
-		return nil, ErrGoogleInvalidCredential
+		return nil, googleid.ErrGoogleInvalidCredential
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return nil, ErrGoogleInvalidCredential
+		return nil, googleid.ErrGoogleInvalidCredential
 	}
 	var c struct {
 		Iss   string          `json:"iss"`
@@ -82,17 +84,17 @@ func (f *x2FakeGoogle) ValidateIDToken(_ context.Context, token string, allowed 
 		Exp   int64           `json:"exp"`
 	}
 	if err := json.Unmarshal(raw, &c); err != nil {
-		return nil, ErrGoogleInvalidCredential
+		return nil, googleid.ErrGoogleInvalidCredential
 	}
 	if c.Iss != googleIssuerHTTPS {
-		return nil, ErrGoogleUntrustedIssuer
+		return nil, googleid.ErrGoogleUntrustedIssuer
 	}
 	var auds []string
 	var one string
 	if json.Unmarshal(c.Aud, &one) == nil {
 		auds = []string{one}
 	} else if json.Unmarshal(c.Aud, &auds) != nil {
-		return nil, ErrGoogleInvalidCredential
+		return nil, googleid.ErrGoogleInvalidCredential
 	}
 	matched := ""
 	for _, a := range auds {
@@ -103,14 +105,14 @@ func (f *x2FakeGoogle) ValidateIDToken(_ context.Context, token string, allowed 
 		}
 	}
 	if matched == "" {
-		return nil, ErrGoogleUntrustedAudience
+		return nil, googleid.ErrGoogleUntrustedAudience
 	}
 	now := time.Now()
 	if f.now != nil {
 		now = f.now()
 	}
 	if !now.Before(time.Unix(c.Exp, 0)) {
-		return nil, ErrGoogleExpiredCredential
+		return nil, googleid.ErrGoogleExpiredCredential
 	}
 	return &ValidatedGoogleIdentity{
 		Subject: c.Sub, Email: c.Email, EmailVerified: true, Issuer: googleCanonicalIssuer,
@@ -121,7 +123,7 @@ func (f *x2FakeGoogle) ValidateIDToken(_ context.Context, token string, allowed 
 
 func (f *x2FakeGoogle) ValidateAccessToken(context.Context, string, []string) (*ValidatedGoogleIdentity, error) {
 	f.calls.Add(1)
-	return nil, ErrGoogleInvalidCredential
+	return nil, googleid.ErrGoogleInvalidCredential
 }
 
 // x2TokenOpts shape a test workload token.
@@ -629,15 +631,15 @@ func TestWorkloadDelegation_RevokedInsideTransaction(t *testing.T) {
 	e := newX2Env(t, true)
 	grantor := e.grantor(t, "x2-revoke-tx-grantor")
 	d := e.delegate(t, grantor, nil)
-	st := &workloadDelegationState{delegation: &store.TestIdentityDelegation{ID: d.ID, GrantorID: grantor.ID}, sub: x2Sub}
+	st := NewWorkloadDelegationState(&store.TestIdentityDelegation{ID: d.ID, GrantorID: grantor.ID}, x2Sub, time.Time{}, "", nil)
 	ctx := context.Background()
 	now := e.srv.testIdentities.clock()
 	require.NoError(t, e.srv.recheckWorkloadDelegation(ctx, e.s, st, now))
 	_, rerr := e.s.RevokeTestIdentityDelegation(ctx, d.ID, grantor.ID, now)
 	require.NoError(t, rerr)
 	assert.ErrorIs(t, e.srv.recheckWorkloadDelegation(ctx, e.s, st, now), errTestIdentityDelegationNotLive)
-	assert.ErrorIs(t, e.srv.recheckWorkloadDelegation(ctx, e.s, &workloadDelegationState{
-		delegation: &store.TestIdentityDelegation{ID: generateID(), GrantorID: grantor.ID}, sub: x2Sub}, now), errTestIdentityDelegationNotLive)
+	assert.ErrorIs(t, e.srv.recheckWorkloadDelegation(ctx, e.s, NewWorkloadDelegationState(
+		&store.TestIdentityDelegation{ID: generateID(), GrantorID: grantor.ID}, x2Sub, time.Time{}, "", nil), now), errTestIdentityDelegationNotLive)
 }
 
 // C2: a delegation past its stored expiry, or past the hard maximum age
@@ -726,7 +728,7 @@ func TestWorkloadDelegation_ScopeIsACeilingOnly(t *testing.T) {
 	assert.False(t, IsUnscopedLocalPlatformAdmin(scoped))
 	assert.Equal(t, CredentialKindWorkloadDelegation, auth.credential.Kind)
 	assert.Equal(t, d.ID, auth.credential.ID)
-	assert.Equal(t, d.ID, auth.state.delegation.ID)
+	assert.Equal(t, d.ID, auth.state.Delegation().ID)
 }
 
 // --- AC X2-5 / advisor (b): route confinement, no user row, no resolver -----
@@ -815,7 +817,7 @@ func TestWorkloadDelegation_NeverReachesExternalBearerOrResolver(t *testing.T) {
 	// user, so reaching it at all would provision a user.
 	user := &ValidatedGoogleIdentity{Subject: "x2-google-user-sub", Email: "user@gmail.com", EmailVerified: true, Issuer: googleCanonicalIssuer,
 		Audience: externalBearerTestAudience, UpstreamExpiry: time.Now().Add(time.Hour)}
-	external := &countingGoogleValidator{fakeGoogleValidator: fakeGoogleValidator{idTokenResult: user, accessTokenErr: ErrGoogleInvalidCredential}}
+	external := &countingGoogleValidator{fakeGoogleValidator: fakeGoogleValidator{idTokenResult: user, accessTokenErr: googleid.ErrGoogleInvalidCredential}}
 	userStore := newFakeUserStore()
 	resolver := NewGoogleIdentityResolver(userStore, newMemExtIDStore(), alwaysAuthorized, nil, slog.Default())
 	cfg := newExternalBearerConfig(t, external, resolver)
@@ -823,7 +825,7 @@ func TestWorkloadDelegation_NeverReachesExternalBearerOrResolver(t *testing.T) {
 	workloadGoogle := &x2FakeGoogle{}
 	cfg.WorkloadIssuer = &workloadIssuerAuthenticator{
 		audience: testIssuerAudience(x2HubID), allowlist: map[string]string{x2Sub: config.WorkloadIssuerTierMember},
-		validator: workloadGoogle, store: userStore,
+		validator: workloadGoogle, store: userStore.asStore(),
 	}
 
 	serve := func(path, token, delegationID string) *httptest.ResponseRecorder {
@@ -1250,22 +1252,22 @@ func TestWorkloadDelegation_RecheckUsesTheArmDefinition(t *testing.T) {
 	ctx := context.Background()
 	grantor := e.grantor(t, "x2-n4-grantor")
 	d := e.delegate(t, grantor, nil)
-	st := &workloadDelegationState{delegation: &store.TestIdentityDelegation{ID: d.ID, GrantorID: grantor.ID}, sub: x2Sub}
+	st := NewWorkloadDelegationState(&store.TestIdentityDelegation{ID: d.ID, GrantorID: grantor.ID}, x2Sub, time.Time{}, "", nil)
 	now := e.srv.testIdentities.clock()
 	require.NoError(t, e.srv.recheckWorkloadDelegation(ctx, e.s, st, now))
 
 	// Grantor or subject mismatch.
-	assert.ErrorIs(t, e.srv.recheckWorkloadDelegation(ctx, e.s, &workloadDelegationState{
-		delegation: &store.TestIdentityDelegation{ID: d.ID, GrantorID: generateID()}, sub: x2Sub}, now), errTestIdentityDelegationNotLive)
-	assert.ErrorIs(t, e.srv.recheckWorkloadDelegation(ctx, e.s, &workloadDelegationState{
-		delegation: &store.TestIdentityDelegation{ID: d.ID, GrantorID: grantor.ID}, sub: x2OtherSub}, now), errTestIdentityDelegationNotLive)
+	assert.ErrorIs(t, e.srv.recheckWorkloadDelegation(ctx, e.s, NewWorkloadDelegationState(
+		&store.TestIdentityDelegation{ID: d.ID, GrantorID: generateID()}, x2Sub, time.Time{}, "", nil), now), errTestIdentityDelegationNotLive)
+	assert.ErrorIs(t, e.srv.recheckWorkloadDelegation(ctx, e.s, NewWorkloadDelegationState(
+		&store.TestIdentityDelegation{ID: d.ID, GrantorID: grantor.ID}, x2OtherSub, time.Time{}, "", nil), now), errTestIdentityDelegationNotLive)
 
 	// Hard maximum age from creation, with a later stored expiry.
 	old := &store.TestIdentityDelegation{GrantorID: grantor.ID, WorkloadSub: x2Sub, Scope: testIdentityDelegationScope, MemberCap: 5,
 		Created: now.Add(-testIdentityDelegationMaxAge - time.Minute), ExpiresAt: now.Add(time.Hour)}
 	require.NoError(t, e.s.CreateTestIdentityDelegation(ctx, old))
-	assert.ErrorIs(t, e.srv.recheckWorkloadDelegation(ctx, e.s, &workloadDelegationState{
-		delegation: &store.TestIdentityDelegation{ID: old.ID, GrantorID: grantor.ID}, sub: x2Sub}, now), errTestIdentityDelegationNotLive)
+	assert.ErrorIs(t, e.srv.recheckWorkloadDelegation(ctx, e.s, NewWorkloadDelegationState(
+		&store.TestIdentityDelegation{ID: old.ID, GrantorID: grantor.ID}, x2Sub, time.Time{}, "", nil), now), errTestIdentityDelegationNotLive)
 
 	// Subject no longer allow-listed.
 	enableWorkloadIssuerForTest(e.srv, e.s, e.google, x2HubID, x2OtherSub)
@@ -1713,7 +1715,7 @@ func TestWorkloadWebCodeAdmitted(t *testing.T) {
 	superAdmin := &store.User{ID: "u-super", Kind: store.UserKindTestSuperAdmin, IssuerDelegationID: &did}
 	withState := func(scope string) context.Context {
 		c := contextWithCredentialContext(ctx, CredentialContext{Kind: CredentialKindWorkloadDelegation, ID: did})
-		return contextWithWorkloadDelegationState(c, &workloadDelegationState{delegation: &store.TestIdentityDelegation{ID: did, Scope: scope}})
+		return ContextWithWorkloadDelegationState(c, NewWorkloadDelegationState(&store.TestIdentityDelegation{ID: did, Scope: scope}, "", time.Time{}, "", nil))
 	}
 
 	assert.True(t, workloadWebCodeAdmitted(ctx, member), "not a workload request")
@@ -1724,4 +1726,48 @@ func TestWorkloadWebCodeAdmitted(t *testing.T) {
 	assert.False(t, workloadWebCodeAdmitted(withState("test_identity:issue_admin"), member), "a scope other than the member scope")
 	noState := contextWithCredentialContext(ctx, CredentialContext{Kind: CredentialKindWorkloadDelegation, ID: did})
 	assert.False(t, workloadWebCodeAdmitted(noState, member), "a workload credential without its state")
+}
+
+func TestWorkloadDelegation_CallerRejectsInactiveHuman(t *testing.T) {
+	e := newX2Env(t, true)
+	var targetID string
+	_, fault := installStoreFault(t, e.srv, func(inner store.Store, f *storeFaultSwitch) *hubstorefakes.HookStore {
+		return &hubstorefakes.HookStore{
+			Store: inner,
+			OnGetUser: func(ctx context.Context, id string) (*store.User, error) {
+				u, err := inner.GetUser(ctx, id)
+				if !f.Active() || err != nil || id != targetID {
+					return u, err
+				}
+				cp := *u
+				cp.Status = store.UserStatusSuspended
+				return &cp, nil
+			},
+		}
+	})
+	g := e.grantor(t, "x2-caller-inactive")
+	targetID = g.ID
+
+	call := func() (*httptest.ResponseRecorder, bool) {
+		ident := NewAuthenticatedUser(g.ID, g.Email, g.DisplayName, g.Role, string(ClientTypeWeb))
+		c := context.WithValue(context.Background(), userContextKey{}, ident)
+		c = contextWithIdentity(c, ident)
+		c = contextWithCredentialContext(c, CredentialContext{Kind: CredentialKindInteractive, Type: string(CredentialKindInteractive)})
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/test-identities/delegations", nil).WithContext(c)
+		w := httptest.NewRecorder()
+		_, ok := e.srv.testIdentityDelegationCaller(w, r)
+		return w, ok
+	}
+
+	// Positive control: active human grantor with test_identity.issue is admitted.
+	rec, ok := call()
+	require.True(t, ok, rec.Body.String())
+
+	// When s.store.GetUser sees a suspended row (even after authzService.Decide
+	// passed on the raw store), testIdentityDelegationCaller fails closed.
+	fault.Arm()
+	rec, ok = call()
+	assert.False(t, ok)
+	assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), testIdentityDelegationReasonNotHuman)
 }

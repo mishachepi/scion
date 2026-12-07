@@ -116,9 +116,12 @@ var namedEntries = []namedEntry{
 	{config.BrokerWorkspacesDir, Dir, ClassHostState},
 	{"hub-workspaces", Dir, ClassHostState},
 	{"workspace-config-records", Dir, ClassHostState},
+	{".broker-layout.lock", File, ClassHostState},
+	{"layout-repair-modes.jsonl", File, ClassHostState},
 	{"server.pid", File, ClassHostState},
-	// The global project's identity marker.
+	// The global project's identity records.
 	{".scion", File, ClassHostState},
+	{"global-project-id", File, ClassHostState},
 	// Executables the host runs.
 	{"plugins", Dir, ClassHostPlugins},
 	// The co-located Hub's default database and its SQLite side files.

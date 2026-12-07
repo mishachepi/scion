@@ -15,7 +15,10 @@
 package cmd
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -24,6 +27,7 @@ import (
 	"testing"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/hubclient"
+	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 	"github.com/GoogleCloudPlatform/scion/pkg/messaging"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -104,20 +108,13 @@ func TestValidateDecisionFlags(t *testing.T) {
 		{name: "no decisions", setup: func() {}},
 		{name: "decisions to a user", setup: func() { msgDecisions = "[]" }},
 		{name: "both decision flags", setup: func() { msgDecisions = "[]"; msgDecisionsFile = "q.json" }, wantErr: "mutually exclusive", wantUsage: true},
-		{name: "decisions and legacy choices", setup: func() {
-			require.NoError(t, messageCmd.Flags().Set("decisions", "[]"))
-			require.NoError(t, messageCmd.Flags().Set("choices", "[]"))
-		}, wantErr: "--decisions and --choices are mutually exclusive", wantUsage: true},
-		{name: "decisions-file and legacy choices-file", setup: func() {
-			require.NoError(t, messageCmd.Flags().Set("decisions-file", "a.json"))
-			require.NoError(t, messageCmd.Flags().Set("choices-file", "b.json"))
-		}, wantErr: "--decisions-file and --choices-file are mutually exclusive", wantUsage: true},
 		{name: "update without decisions", setup: func() { msgDecisionsUpdate = true }, wantErr: "--update is valid only with --decisions, --decisions-file, --secret-request, or --secret-request-file", wantUsage: true},
 		{name: "two readers of stdin", setup: func() { msgDecisionsFile = "-"; msgBodyFile = "-" }, wantErr: "both read stdin", wantUsage: true},
 		{name: "agent recipient", setup: func() { msgDecisions = "[]" }, agent: true, wantErr: "not to an agent", wantUsage: false},
 		{name: "group recipient", setup: func() { msgDecisions = "[]" }, group: true, wantErr: "not to an agent or a group", wantUsage: false},
-		{name: "attachments", setup: func() { msgDecisions = "[]"; msgAttach = []string{"f"} }, wantErr: "--attach", wantUsage: true},
-		{name: "artifact", setup: func() { msgDecisions = "[]"; msgArtifacts = []string{"scion://artifact/a"} }, wantErr: "--artifact", wantUsage: true},
+		{name: "attach allowed", setup: func() { msgDecisions = "[]"; msgAttach = []string{"f"} }},
+		{name: "decisions-file with attach allowed", setup: func() { msgDecisionsFile = "q.json"; msgAttach = []string{"f"} }},
+		{name: "artifact allowed", setup: func() { msgDecisions = "[]"; msgArtifacts = []string{"scion://artifact/a"} }},
 		{name: "wake", setup: func() { msgDecisions = "[]"; msgWake = true }, wantErr: "--wake", wantUsage: true},
 		{name: "not an agent", setup: func() { msgDecisions = "[]" }, noAgent: true, wantErr: "only by an agent", wantUsage: false},
 		{name: "agent name in human mode", setup: func() { msgDecisions = "[]" }, human: true, wantErr: "only by an agent", wantUsage: false},
@@ -312,7 +309,7 @@ func TestSendOutboundDecisions_HumanModeNoAskUser(t *testing.T) {
 }
 
 // The command refuses an agent recipient before anything is sent, and a
-// body is optional with --decisions or its deprecated --choices alias.
+// body is optional with --decisions.
 func TestMessageCommand_DecisionsArgs(t *testing.T) {
 	decisionsState(t, "asker")
 	require.NoError(t, messageCmd.Flags().Set("decisions", twoTestDecisions))
@@ -336,29 +333,70 @@ func TestMessageCommand_UpdateHelpDocumentsFullSet(t *testing.T) {
 	assert.Contains(t, messageCmd.Long, "withdraw")
 }
 
-// TestMessageCommand_ChoicesAliasesDeprecatedAndHidden covers the S3 CLI
-// rename (ptone/scion#8225): --decisions and --decisions-file are visible,
-// while --choices and --choices-file remain working, hidden, deprecated
-// aliases whose deprecation notice goes to stderr.
-func TestMessageCommand_ChoicesAliasesDeprecatedAndHidden(t *testing.T) {
-	for _, tc := range []struct {
-		alias       string
-		replacement string
-	}{
-		{"choices", "use --decisions"},
-		{"choices-file", "use --decisions-file"},
-	} {
-		f := messageCmd.Flags().Lookup(tc.alias)
-		require.NotNil(t, f, "--%s flag must exist", tc.alias)
-		assert.True(t, f.Hidden, "--%s must be hidden", tc.alias)
-		assert.Equal(t, tc.replacement, f.Deprecated, "--%s deprecation message", tc.alias)
-		assert.NotContains(t, messageCmd.Flags().FlagUsages(), "--"+tc.alias)
+// TestSendOutboundDecisions_WithArtifacts verifies that --decisions + --artifact
+// sends both decisions and metadata.artifacts, appends the canonical artifact
+// URI to the intro body, and prints any hub artifact_warning (ptone/scion#9424).
+func TestSendOutboundDecisions_WithArtifacts(t *testing.T) {
+	asked := decisionsState(t, "asker")
+	origArtifacts := msgArtifacts
+	origRefs := msgArtifactRefs
+	t.Cleanup(func() {
+		msgArtifacts = origArtifacts
+		msgArtifactRefs = origRefs
+	})
+
+	const artID = "5f1c2d3e-0000-4000-8000-0000000000aa"
+	refs, err := parseArtifactFlags([]string{"scion://artifact/" + artID + "@2"})
+	require.NoError(t, err)
+	msgArtifactRefs = refs
+	msgDecisionsPayload = json.RawMessage(twoTestDecisions)
+
+	respBody := decisionsSentBody()
+	respBody["artifact_warning"] = "1 artifact reference(s) may not be readable by alice@example.com"
+	respBody["decision_artifact_notice"] = "1 artifact reference(s) from the replaced decision prompt are not attached to the new prompt (scion://artifact/5f1c2d3e-0000-4000-8000-0000000000bb); pass --artifact to attach them if unintentional"
+	var got map[string]interface{}
+	hubCtx := newDecisionsHub(t, http.StatusOK, respBody, &got)
+
+	body := appendArtifactRefsToBody("Review mockup before deciding", msgArtifactRefs)
+	var sendErr error
+	var stderrBuf bytes.Buffer
+	origStderr := os.Stderr
+	rPipe, wPipe, pipeErr := os.Pipe()
+	require.NoError(t, pipeErr)
+	os.Stderr = wPipe
+	out := captureStdout(t, func() {
+		sendErr = sendOutboundMessageViaHub(hubCtx, "user:alice@example.com", body, false)
+	})
+	_ = wPipe.Close()
+	os.Stderr = origStderr
+	_, _ = io.Copy(&stderrBuf, rPipe)
+	_ = rPipe.Close()
+	require.NoError(t, sendErr)
+
+	assert.Contains(t, got["msg"], "Review mockup before deciding")
+	assert.Contains(t, got["msg"], "scion://artifact/"+artID+"@2")
+	assert.Contains(t, got, "decisions")
+	md, ok := got["metadata"].(map[string]interface{})
+	require.True(t, ok, "expected metadata map on outbound request")
+	assert.Contains(t, md["artifacts"], artID)
+	assert.Contains(t, out, "D234 v1 (new)")
+	assert.NotContains(t, out, "Note:", "dropped-artifact notice goes to stderr, not stdout")
+	assert.Contains(t, stderrBuf.String(), "Note: 1 artifact reference(s) from the replaced decision prompt are not attached to the new prompt")
+	assert.Len(t, *asked, 1)
+}
+
+// TestMessageCommand_DecisionsFlagsAndRemovedChoicesAliases verifies that
+// --decisions and --decisions-file are registered and visible, while the
+// legacy --choices and --choices-file aliases have been removed (ptone/scion#8249).
+func TestMessageCommand_DecisionsFlagsAndRemovedChoicesAliases(t *testing.T) {
+	for _, removed := range []string{"choices", "choices-file"} {
+		assert.Nil(t, messageCmd.Flags().Lookup(removed), "--%s legacy alias must be removed", removed)
+		assert.NotContains(t, messageCmd.Flags().FlagUsages(), "--"+removed)
 	}
 	assert.Contains(t, messageCmd.Flags().FlagUsages(), "--decisions ")
 	assert.Contains(t, messageCmd.Flags().FlagUsages(), "--decisions-file ")
 
-	// End-to-end execution through rootCmd: --decisions-file, --choices-file
-	// (printing deprecation to stderr), and --format json (ptone/scion#8156).
+	// End-to-end execution through rootCmd: --decisions-file and --format json (ptone/scion#8156).
 	t.Run("execute_decisions_file_and_format_json", func(t *testing.T) {
 		asked := decisionsState(t, "asker")
 		var got map[string]interface{}
@@ -395,39 +433,26 @@ func TestMessageCommand_ChoicesAliasesDeprecatedAndHidden(t *testing.T) {
 		assert.Equal(t, []string{"Decision needed: Ship the feature now? (+1 more)"}, *asked)
 	})
 
-	t.Run("execute_legacy_choices_file_warns_on_stderr_and_keeps_json_clean", func(t *testing.T) {
-		asked := decisionsState(t, "asker")
-		var got map[string]interface{}
-		hubCtx := newDecisionsHub(t, http.StatusOK, decisionsSentBody(), &got)
-
-		t.Setenv("HOME", t.TempDir())
-		t.Setenv("SCION_HUB_ENDPOINT", hubCtx.Endpoint)
-		t.Setenv("SCION_HUB_TOKEN", "test-agent-token")
-		t.Setenv("SCION_PROJECT_ID", decisionsTestProject)
-		t.Cleanup(func() {
-			rootCmd.SetArgs(nil)
-			if f := rootCmd.PersistentFlags().Lookup("format"); f != nil {
-				_ = f.Value.Set(f.DefValue)
-				f.Changed = false
-			}
-		})
-
-		path := filepath.Join(t.TempDir(), "legacy-choices.json")
-		require.NoError(t, os.WriteFile(path, []byte(twoTestDecisions), 0o600))
-
-		var execErr error
-		stdout, stderr := captureStdoutStderr(t, func() {
-			rootCmd.SetArgs([]string{"msg", "user:alice@example.com", "--choices-file", path, "--format", "json"})
-			execErr = rootCmd.Execute()
-		})
-		require.NoError(t, execErr)
-		assert.Contains(t, stderr, "Flag --choices-file has been deprecated, use --decisions-file")
-
-		var res hubclient.OutboundMessageResult
-		require.NoError(t, json.Unmarshal([]byte(stdout), &res), "stdout must stay pure JSON when --choices-file warns on stderr: %s", stdout)
-		assert.Equal(t, "msg-decisions-1", res.MessageID)
-		require.Len(t, res.Decisions, 2)
-		assert.Len(t, *asked, 1)
+	t.Run("removed_choices_flags_are_rejected_as_unknown", func(t *testing.T) {
+		for _, tc := range []struct {
+			flag string
+			val  string
+		}{
+			{"--choices", twoTestDecisions},
+			{"--choices-file", "decisions.json"},
+		} {
+			t.Run(tc.flag, func(t *testing.T) {
+				decisionsState(t, "asker")
+				t.Cleanup(func() { rootCmd.SetArgs(nil) })
+				var execErr error
+				_, _ = captureStdoutStderr(t, func() {
+					rootCmd.SetArgs([]string{"message", "user:alice@example.com", tc.flag, tc.val})
+					execErr = rootCmd.Execute()
+				})
+				require.Error(t, execErr)
+				assert.Contains(t, execErr.Error(), "unknown flag: "+tc.flag)
+			})
+		}
 	})
 }
 
@@ -534,4 +559,355 @@ func TestMessageCommand_DecisionsHelpDocumentsSoftLimits(t *testing.T) {
 	assert.Contains(t, messageCmd.Long, "200 characters")
 	assert.Contains(t, messageCmd.Long, "40 characters")
 	assert.Contains(t, messageCmd.Long, "message body")
+}
+
+func TestMessageCommand_DecisionsHelpDocumentsSchemaAndHardLimits(t *testing.T) {
+	long := messageCmd.Long
+	// Schema fields and example.
+	for _, field := range []string{`"id"`, `"question"`, `"choices"`, `"label"`, `"description"`, `"default"`, `"allow_other"`} {
+		assert.Contains(t, long, field, "messageCmd.Long must document decision schema field %s", field)
+	}
+	// Hard limits sourced from pkg/messages constants.
+	assert.Contains(t, long, fmt.Sprintf("1-%d decisions", messages.MaxDecisionsPerMessage))
+	assert.Contains(t, long, fmt.Sprintf("%d-%d choices/decision", messages.MinChoicesPerDecision, messages.MaxChoicesPerDecision))
+	assert.Contains(t, long, fmt.Sprintf("id <= %d chars", messages.MaxDecisionKeyLen))
+	assert.Contains(t, long, fmt.Sprintf("question <= %d chars", messages.MaxDecisionQuestionLen))
+	assert.Contains(t, long, fmt.Sprintf("choice label <= %d chars", messages.MaxChoiceLabelLen))
+	assert.Contains(t, long, fmt.Sprintf("choice description <= %d chars", messages.MaxChoiceDescriptionLen))
+	assert.Contains(t, long, fmt.Sprintf("allow_other placeholder <= %d chars", messages.MaxOtherPlaceholderLen))
+	assert.Contains(t, long, fmt.Sprintf("normalized payload <= %d KiB", messages.MaxDecisionsPayloadBytes/1024))
+	assert.Contains(t, long, fmt.Sprintf("--attach (at most %d files)", messages.MaxAttachments))
+
+	decisionsFlag := messageCmd.Flags().Lookup("decisions")
+	require.NotNil(t, decisionsFlag)
+	assert.Contains(t, decisionsFlag.Usage, "question")
+	assert.Contains(t, decisionsFlag.Usage, "choices")
+
+	attachFlag := messageCmd.Flags().Lookup("attach")
+	require.NotNil(t, attachFlag)
+	assert.Contains(t, attachFlag.Usage, fmt.Sprintf("at most %d", messages.MaxAttachments))
+}
+
+func TestValidateDecisionLimits(t *testing.T) {
+	t.Run("at_exact_limits_accepted", func(t *testing.T) {
+		exactID := "d-" + strings.Repeat("a", messages.MaxDecisionKeyLen-2)
+		exactChoiceID := "c-" + strings.Repeat("b", messages.MaxDecisionKeyLen-2)
+		exactQ := strings.Repeat("é", messages.MaxDecisionQuestionLen)
+		exactLabel := strings.Repeat("é", messages.MaxChoiceLabelLen)
+		exactDesc := strings.Repeat("é", messages.MaxChoiceDescriptionLen)
+		exactPlaceholder := strings.Repeat("é", messages.MaxOtherPlaceholderLen)
+
+		choices := make([]interface{}, messages.MaxChoicesPerDecision)
+		choices[0] = map[string]string{
+			"id":          "  " + exactChoiceID + "  ",
+			"label":       "  " + exactLabel + "  ",
+			"description": "  " + exactDesc + "  ",
+		}
+		for i := 1; i < len(choices); i++ {
+			choices[i] = fmt.Sprintf("Option %d", i+1)
+		}
+
+		decs := make([]map[string]interface{}, messages.MaxDecisionsPerMessage)
+		decs[0] = map[string]interface{}{
+			"id":       "  " + exactID + "  ",
+			"question": "  " + exactQ + "  ",
+			"choices":  choices,
+			"allow_other": map[string]string{
+				"label":       exactLabel,
+				"description": exactDesc,
+				"placeholder": exactPlaceholder,
+			},
+		}
+		for i := 1; i < len(decs); i++ {
+			decs[i] = map[string]interface{}{
+				"id":       fmt.Sprintf("dec-%d", i+1),
+				"question": "Pick one?",
+				"choices":  []string{"Yes", "No"},
+			}
+		}
+
+		raw, err := json.Marshal(decs)
+		require.NoError(t, err)
+		require.NoError(t, validateDecisionLimits(raw))
+	})
+
+	t.Run("over_limit_cases_rejected_with_usage_error", func(t *testing.T) {
+		overID := "d-" + strings.Repeat("x", messages.MaxDecisionKeyLen-1) // MaxDecisionKeyLen + 1
+		tooManyDecs := make([]map[string]interface{}, messages.MaxDecisionsPerMessage+1)
+		for i := range tooManyDecs {
+			tooManyDecs[i] = map[string]interface{}{"question": "Q?", "choices": []string{"A"}}
+		}
+		tooManyChoices := make([]string, messages.MaxChoicesPerDecision+1)
+		for i := range tooManyChoices {
+			tooManyChoices[i] = fmt.Sprintf("Choice %d", i+1)
+		}
+
+		cases := []struct {
+			name         string
+			payload      interface{}
+			wantContains []string
+		}{
+			{
+				name: "over_limit_decision_id",
+				payload: []map[string]interface{}{
+					{"id": overID, "question": "Proceed?", "choices": []string{"Yes", "No"}},
+				},
+				wantContains: []string{overID, fmt.Sprintf("max %d", messages.MaxDecisionKeyLen)},
+			},
+			{
+				name:         "too_many_decisions",
+				payload:      tooManyDecs,
+				wantContains: []string{"too many decisions", fmt.Sprintf("max %d", messages.MaxDecisionsPerMessage)},
+			},
+			{
+				name: "over_limit_question_unnamed_decision",
+				payload: []map[string]interface{}{
+					{"question": "Short?", "choices": []string{"A"}},
+					{"question": strings.Repeat("q", messages.MaxDecisionQuestionLen+1), "choices": []string{"A"}},
+				},
+				wantContains: []string{"decision #2", "question", fmt.Sprintf("max %d", messages.MaxDecisionQuestionLen)},
+			},
+			{
+				name: "too_many_choices",
+				payload: []map[string]interface{}{
+					{"id": "pick-one", "question": "Pick?", "choices": tooManyChoices},
+				},
+				wantContains: []string{"decision pick-one", "choices", fmt.Sprintf("max %d", messages.MaxChoicesPerDecision)},
+			},
+			{
+				name: "over_limit_choice_id",
+				payload: []map[string]interface{}{
+					{
+						"id":       "pick-one",
+						"question": "Pick?",
+						"choices":  []interface{}{map[string]string{"id": strings.Repeat("c", messages.MaxDecisionKeyLen+1), "label": "Yes"}},
+					},
+				},
+				wantContains: []string{"decision pick-one", "choice 1 id", fmt.Sprintf("max %d", messages.MaxDecisionKeyLen)},
+			},
+			{
+				name: "over_limit_choice_label",
+				payload: []map[string]interface{}{
+					{
+						"id":       "pick-one",
+						"question": "Pick?",
+						"choices":  []interface{}{"Ok", strings.Repeat("l", messages.MaxChoiceLabelLen+1)},
+					},
+				},
+				wantContains: []string{"decision pick-one", "choice 2 label", fmt.Sprintf("max %d", messages.MaxChoiceLabelLen)},
+			},
+			{
+				name: "over_limit_choice_description",
+				payload: []map[string]interface{}{
+					{
+						"id":       "pick-one",
+						"question": "Pick?",
+						"choices":  []interface{}{map[string]string{"label": "Ok", "description": strings.Repeat("d", messages.MaxChoiceDescriptionLen+1)}},
+					},
+				},
+				wantContains: []string{"decision pick-one", "choice 1 description", fmt.Sprintf("max %d", messages.MaxChoiceDescriptionLen)},
+			},
+			{
+				name: "over_limit_allow_other_label",
+				payload: []map[string]interface{}{
+					{
+						"id":          "pick-one",
+						"question":    "Pick?",
+						"choices":     []string{"Ok"},
+						"allow_other": map[string]string{"label": strings.Repeat("l", messages.MaxChoiceLabelLen+1)},
+					},
+				},
+				wantContains: []string{"decision pick-one", "allow_other label", fmt.Sprintf("max %d", messages.MaxChoiceLabelLen)},
+			},
+			{
+				name: "over_limit_allow_other_description",
+				payload: []map[string]interface{}{
+					{
+						"id":          "pick-one",
+						"question":    "Pick?",
+						"choices":     []string{"Ok"},
+						"allow_other": map[string]string{"description": strings.Repeat("d", messages.MaxChoiceDescriptionLen+1)},
+					},
+				},
+				wantContains: []string{"decision pick-one", "allow_other description", fmt.Sprintf("max %d", messages.MaxChoiceDescriptionLen)},
+			},
+			{
+				name: "over_limit_allow_other_placeholder",
+				payload: []map[string]interface{}{
+					{
+						"id":          "pick-one",
+						"question":    "Pick?",
+						"choices":     []string{"Ok"},
+						"allow_other": map[string]string{"placeholder": strings.Repeat("p", messages.MaxOtherPlaceholderLen+1)},
+					},
+				},
+				wantContains: []string{"decision pick-one", "allow_other placeholder", fmt.Sprintf("max %d", messages.MaxOtherPlaceholderLen)},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				raw, err := json.Marshal(tc.payload)
+				require.NoError(t, err)
+				err = validateDecisionLimits(raw)
+				require.Error(t, err)
+				assert.True(t, isUsageError(err), "expected usage error, got: %v", err)
+				for _, want := range tc.wantContains {
+					assert.Contains(t, err.Error(), want)
+				}
+			})
+		}
+	})
+
+	t.Run("malformed_elements_left_to_hub", func(t *testing.T) {
+		require.NoError(t, validateDecisionLimits(json.RawMessage(`["not-an-object"]`)))
+	})
+}
+
+func TestMessageCommand_DecisionsIDLengthValidationBeforeSend(t *testing.T) {
+	t.Run("over_limit_id_rejected_locally_without_hub_call", func(t *testing.T) {
+		asked := decisionsState(t, "asker")
+		requests := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests++
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		t.Cleanup(srv.Close)
+
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("SCION_HUB_ENDPOINT", srv.URL)
+		t.Setenv("SCION_HUB_TOKEN", "test-agent-token")
+		t.Setenv("SCION_PROJECT_ID", decisionsTestProject)
+		t.Cleanup(func() { rootCmd.SetArgs(nil) })
+
+		overID := "id-" + strings.Repeat("x", messages.MaxDecisionKeyLen-2) // MaxDecisionKeyLen + 1
+		payload, err := json.Marshal([]map[string]interface{}{
+			{"id": overID, "question": "Proceed?", "choices": []string{"Yes", "No"}},
+		})
+		require.NoError(t, err)
+
+		var execErr error
+		_, _ = captureStdoutStderr(t, func() {
+			rootCmd.SetArgs([]string{"message", "user:alice@example.com", "--decisions", string(payload)})
+			execErr = rootCmd.Execute()
+		})
+		require.Error(t, execErr)
+		assert.True(t, isUsageError(execErr), "expected usage error, got: %v", execErr)
+		assert.Contains(t, execErr.Error(), overID)
+		assert.Contains(t, execErr.Error(), fmt.Sprintf("max %d", messages.MaxDecisionKeyLen))
+		assert.Equal(t, 0, requests, "over-limit decision id must fail before calling the hub")
+		assert.Empty(t, *asked)
+	})
+
+	t.Run("at_limit_id_accepted_and_sent", func(t *testing.T) {
+		asked := decisionsState(t, "asker")
+		var got map[string]interface{}
+		hubCtx := newDecisionsHub(t, http.StatusOK, decisionsSentBody(), &got)
+
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("SCION_HUB_ENDPOINT", hubCtx.Endpoint)
+		t.Setenv("SCION_HUB_TOKEN", "test-agent-token")
+		t.Setenv("SCION_PROJECT_ID", decisionsTestProject)
+		t.Cleanup(func() { rootCmd.SetArgs(nil) })
+
+		atLimitID := "id-" + strings.Repeat("a", messages.MaxDecisionKeyLen-3) // exact MaxDecisionKeyLen
+		payload, err := json.Marshal([]map[string]interface{}{
+			{"id": atLimitID, "question": "Proceed?", "choices": []string{"Yes", "No"}},
+		})
+		require.NoError(t, err)
+
+		var execErr error
+		_, _ = captureStdoutStderr(t, func() {
+			rootCmd.SetArgs([]string{"message", "user:alice@example.com", "--decisions", string(payload)})
+			execErr = rootCmd.Execute()
+		})
+		require.NoError(t, execErr)
+		require.NotNil(t, got)
+		assert.Contains(t, got, "decisions")
+		assert.Len(t, *asked, 1)
+	})
+}
+
+// TestMessageCommand_DecisionsFileWithAttach verifies that --decisions-file
+// combined with --attach succeeds end-to-end through rootCmd, uploading the
+// attachment and sending both decisions and attachment_ids to the hub
+// (ptone/scion#10928).
+func TestMessageCommand_DecisionsFileWithAttach(t *testing.T) {
+	asked := decisionsState(t, "asker")
+	origAttachUpload := msgAttachUpload
+	t.Cleanup(func() { msgAttachUpload = origAttachUpload })
+
+	var gotOutbound map[string]interface{}
+	var uploadedFiles []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/healthz":
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+		case r.URL.Path == "/api/v1/chat/attachments" && r.Method == http.MethodGet:
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"uploads": "artifact"})
+		case r.URL.Path == "/api/v1/chat/attachments" && r.Method == http.MethodPost:
+			require.NoError(t, r.ParseMultipartForm(1<<20))
+			var stored []map[string]interface{}
+			for _, fh := range r.MultipartForm.File["files"] {
+				uploadedFiles = append(uploadedFiles, fh.Filename)
+				stored = append(stored, map[string]interface{}{
+					"id":           "att-decision-1",
+					"name":         fh.Filename,
+					"content_type": "text/plain",
+					"size":         fh.Size,
+				})
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"attachments": stored})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/outbound-message"):
+			_ = json.NewDecoder(r.Body).Decode(&gotOutbound)
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(decisionsSentBody())
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("SCION_HUB_ENDPOINT", srv.URL)
+	t.Setenv("SCION_HUB_TOKEN", "test-agent-token")
+	t.Setenv("SCION_PROJECT_ID", decisionsTestProject)
+	t.Cleanup(func() {
+		rootCmd.SetArgs(nil)
+		if f := rootCmd.PersistentFlags().Lookup("format"); f != nil {
+			_ = f.Value.Set(f.DefValue)
+			f.Changed = false
+		}
+	})
+
+	tmp := t.TempDir()
+	decPath := filepath.Join(tmp, "decisions.json")
+	require.NoError(t, os.WriteFile(decPath, []byte(twoTestDecisions), 0o600))
+	attPath := filepath.Join(tmp, "mockup.txt")
+	require.NoError(t, os.WriteFile(attPath, []byte("mockup notes"), 0o600))
+
+	var execErr error
+	stdout, stderr := captureStdoutStderr(t, func() {
+		rootCmd.SetArgs([]string{
+			"message", "user:alice@example.com",
+			"--decisions-file", decPath,
+			"--attach", attPath,
+			"--format", "json",
+		})
+		execErr = rootCmd.Execute()
+	})
+	require.NoError(t, execErr)
+	assert.Empty(t, stderr)
+	assert.Equal(t, []string{"mockup.txt"}, uploadedFiles)
+	require.NotNil(t, gotOutbound)
+	assert.Contains(t, gotOutbound, "decisions")
+	assert.Equal(t, []interface{}{"att-decision-1"}, gotOutbound["attachment_ids"])
+
+	var res hubclient.OutboundMessageResult
+	require.NoError(t, json.Unmarshal([]byte(stdout), &res), "stdout must be valid JSON: %s", stdout)
+	assert.Equal(t, "msg-decisions-1", res.MessageID)
+	require.Len(t, res.Decisions, 2)
+	assert.Len(t, *asked, 1)
 }

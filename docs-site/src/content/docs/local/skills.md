@@ -87,7 +87,7 @@ skills:
 | `as` | No | Mount the skill under a different directory name. |
 | `optional` | No | If `true`, provisioning continues even when the skill cannot be resolved or installed. The skipped skill is logged as a warning that names it and gives the reason. |
 
-At provisioning time Scion resolves every required skill, downloads its files (using the [content-hash cache](#content-hash-caching)), and installs them into the harness's skills directory inside the Agent home (for example `.claude/skills/` or `.gemini/skills/`). The harness's `skills_dir` must be a relative path inside the Agent home (`harness skills_dir must be a relative path inside the agent home`), and Scion installs each skill without following symbolic links in the source or the Agent home, within `4096` entries, `64 MiB`, and `32` directory levels per skill (skipping symlinks, special files, and files with multiple hard links in the source, and refusing if a directory on the skill's path in the Agent home or source is a symlink or not a directory).
+At provisioning time Scion resolves every required skill, downloads its files (using the [content-hash cache](#content-hash-caching)), and installs them into the harness's skills directory inside the Agent home (for example `.claude/skills/` or `.gemini/skills/`). The harness's `skills_dir` must be a relative path inside the Agent home (`harness skills_dir must be a relative path inside the agent home`). A harness with no skills directory (no `skills_dir` in its harness-config) cannot take skills: the agent's required skills then fail with `install_failed` (`harness does not support skills (no skills_dir configured; set skills_dir in the harness config or mark the skill optional)`), and optional skills are skipped. The reserved `shell` harness of execution containers is the exception: it installs no skills and does not fail, and Scion installs each skill without following symbolic links in the source or the Agent home, within `4096` entries, `64 MiB`, and `32` directory levels per skill (skipping symlinks, special files, and files with multiple hard links in the source, and refusing if a directory on the skill's path in the Agent home or source is a symlink or not a directory).
 
 When a Hub dispatches the agent, the Hub resolves Hub-registry skill references with the permissions of the principal creating the agent. That principal is the user, or the parent agent when an agent creates a child. The Runtime Broker's own identity is not used. A required skill provisions whenever the agent's creator can read it. A skill the creator cannot read is reported the same way as one that does not exist, so the failure does not reveal that the skill is there. The broker installs Hub-resolved skills as-is. It resolves only what the Hub did not cover itself, such as `gh://`, `gcp-skill://`, federated registries, and references found only in broker-local templates.
 
@@ -104,7 +104,7 @@ The error uses code `skill_resolution_failed`. Its message names the skill refer
 | `rate_limited` | 429 | GitHub rate-limited the request. The response has a `Retry-After` header when GitHub sent one. |
 | `timeout` | 504 | GitHub did not respond before the deadline. |
 | `upstream_unavailable`, `unreachable` | 502 | GitHub returned repeated server errors, or could not be reached. |
-| `install_failed` | 500 | The skill resolved, but its files could not be downloaded, verified or installed. The message gives a short reason, such as `download failed with status 404`; a failure on the broker's own filesystem is reported as `install failed on the broker`. |
+| `install_failed` | 500 | The skill could not be installed: either it resolved but its files could not be downloaded, verified or written, or a non-shell harness has no `skills_dir` configured. The message gives a short reason, such as `download failed with status 404`; a failure on the broker's own filesystem is reported as `install failed on the broker`. |
 | `unsupported_skill_content` | 500 | A `gh://` skill cannot be installed as it is in the repository: its directory contains a git submodule, has more than 1000 files or a path that would leave the skill directory, or GitHub truncated its listing. Retrying does not help; change the skill. |
 | any other cause | 500 | An internal failure while resolving the skill. |
 
@@ -134,6 +134,9 @@ Most segments are optional. Common forms:
 | `skill://global/deploy-checklist` | Scope-alias form for a global skill; the same as `skill://scion/global/deploy-checklist`. Prefer the full form: older Hubs read `skill://global/...` as a federated registry named `global`. |
 | `skill://registry.example.com/global/tool@^2.0` | External registry (federation). |
 | `gh://<owner>/<repo>/<path>[@<ref>][?token=<SECRET>]` | Skill sourced from a GitHub repository. Supports private repos and per-URI credentials. |
+| `gl://<group>/[<sub...>/]<project>[//]<skill>[@<ref>][?token=<SECRET>]` | Skill sourced from a GitLab repository (requires the `scm.multi_provider` [experiment](/scion/reference/experiments/) on the Hub). |
+| `ado://<org>/<project>/<repo>/<skill>[@<ref>][?token=<SECRET>]` | Skill sourced from an Azure DevOps repository (requires `scm.multi_provider` on the Hub). |
+| `bb://<workspace>/<repo>/<skill>[@<ref>][?token=<SECRET>]` | Skill sourced from a Bitbucket Cloud repository (requires `scm.multi_provider` on the Hub). |
 | `gcp-skill://<alias>/<skillId>@<version>` | Skill sourced from GCP Vertex AI. |
 
 ### Version specifiers
@@ -165,6 +168,10 @@ For private repositories, Scion resolves skills using the project's configured g
    Scion retrieves the secret from the `ProvisionCredentials` channel during provisioning. The secret value is processed completely in memory and is **never** forwarded to the agent's container environment or harness scripts.
 3. **Runtime Broker fallback**: when the project's environment supplies no `GITHUB_TOKEN`, a plain `gh://` URI uses `GITHUB_TOKEN` from the environment of the Runtime Broker process (on a workstation, the `scion server` process). It takes precedence over a `GITHUB_TOKEN` project secret that is not an environment secret.
 
+:::caution[Project `GITHUB_TOKEN` metadata visibility]
+When a project configures a project-level `GITHUB_TOKEN` Personal Access Token (PAT), every principal authorized to resolve skills for that project can use Hub-side `gh://` skill resolution (`POST /api/v1/skills/resolve`) to inspect repository metadata—such as resolved commit SHAs and file listings under `skills/`—for any repository that PAT can read. Prefer a [GitHub App installation](/scion/hosted/single-node/github-app/) (scoped to the project's repository and any explicit extra read-only repositories) or a least-privilege, repository-scoped `GH_<OWNER>__<REPO>` secret ([Secrets & Environment](/scion/hosted/user/secrets/#naming-convention)) when you want to limit which private repositories project skill readers can inspect.
+:::
+
 #### Input validation & auto-normalization
 
 To make adding skills as seamless as possible, Scion automatically validates and transforms full GitHub browser URLs to canonical `gh://` shorthand. This is supported in the CLI, Web UI, and Hub API:
@@ -180,6 +187,53 @@ The old `scion://` scheme is no longer supported and is rejected during validati
 :::note[The `core` scope is retired]
 Skills used to have a fourth scope, `core`. It is retired: a reference with a `core` scope segment, such as `skill://core/<name>`, `skill://scion/core/<name>` or `skill://<registry>/core/<name>`, is rejected with an error that names the `global` replacement (for example `skill://scion/global/<name>`). The `skill://global/` and `skill://core/` prefixes always mean the local Hub's scope, even if a federated registry named `global` or `core` is configured. Existing `core` skills became `global` skills when the Hub was upgraded; see the [release notes](/scion/release-notes/#global-catalog-writes-need-the-global-permissions-and-the-core-skill-scope-is-retired).
 :::
+
+### Multi-provider SCM skill URIs (`gl://`, `ado://`, `bb://`)
+
+:::note[Experiment required on the Hub]
+Accepting, discovering, and dispatching GitLab, Azure DevOps, and Bitbucket skill references on a Hub requires enabling the `scm.multi_provider` [experiment](/scion/reference/experiments/). While `scm.multi_provider` is off, the Hub rejects these schemes and web URLs with the same unsupported-scheme error as unknown schemes and omits their credentials from `ProvisionCredentials`.
+:::
+
+When `scm.multi_provider` is enabled on the Hub, Scion resolves skills directly on the Runtime Broker from `gitlab.com`, `dev.azure.com` (and `*.visualstudio.com`), and `bitbucket.org`:
+
+```text
+gl://<group>/<project>/<skill>[@<ref>][?token=<SECRET>]               # top-level GitLab project
+gl://<group>/<sub...>/<project>//<skill>[@<ref>][?token=<SECRET>]     # nested GitLab groups ('//' required)
+ado://<org>/<project>/<repo>/<skill>[@<ref>][?token=<SECRET>]         # Azure DevOps (fixed 3-segment repo)
+bb://<workspace>/<repo>/<skill>[@<ref>][?token=<SECRET>]              # Bitbucket Cloud (fixed 2-segment repo)
+```
+
+- **Nested GitLab groups:** when a `gl://` path has more than three segments, you must separate the repository path from the skill name with `//` (for example `gl://org/team/skills-repo//deploy-checklist@main`). Without `//`, validation rejects it with `nested GitLab groups need '//' before the skill name`. Explicit `//` is also accepted for top-level `gl://`, `ado://`, and `bb://` URIs.
+- **Full HTTPS web URLs:** you can also paste a provider web URL:
+  - GitLab: `https://gitlab.com/<group>/<project>/-/tree/<ref>/<path>`
+  - Azure DevOps: `https://dev.azure.com/<org>/<project>/_git/<repo>?path=/<path>&version=GB<ref>` (or `https://<org>.visualstudio.com/<project>/_git/<repo>?path=/<path>`)
+  - Bitbucket Cloud: `https://bitbucket.org/<workspace>/<repo>/src/<ref>/<path>`
+
+  URLs pointing to `skills/<name>` normalize to the corresponding shorthand (`gl://`, `ado://`, `bb://`); custom paths outside `skills/` stay canonical `https://` URLs. Directory discovery (`--from-directory`) accepts GitLab (`/-/tree/`), Azure DevOps (`/_git/`), and Bitbucket (`/src/`) directory URLs alongside GitHub (`/tree/`).
+
+#### Credentials and `?token=` rules
+
+Multi-provider skill credentials reuse the same project-scope `ProvisionCredentials` delivery path as `gh://` (authorized per secret via `secret.deliver`, project scope only; user-scope secrets are never delivered to a Runtime Broker, and provision credentials are never forwarded into the agent container environment).
+
+For a bare ref without `?token=`, Scion looks up credentials **only for that ref's provider**, walking deepest-first through convention keys and then the provider's default key (see [Secrets & Environment](/scion/hosted/user/secrets/#naming-convention)):
+
+| Provider | Convention keys (deepest-first) | Default key |
+| :--- | :--- | :--- |
+| GitLab (`gl://`) | `GL_<GROUP>__<SUB>__<PROJECT>`, `GL_<GROUP>__<SUB>`, `GL_<GROUP>` | `GITLAB_TOKEN` |
+| Azure DevOps (`ado://`) | `ADO_<ORG>__<PROJECT>__<REPO>`, `ADO_<ORG>__<PROJECT>`, `ADO_<ORG>` | `AZURE_DEVOPS_EXT_PAT` |
+| Bitbucket (`bb://`) | `BB_<WORKSPACE>__<REPO>`, `BB_<WORKSPACE>` | `BITBUCKET_TOKEN` |
+
+For an explicit `?token=SECRET_NAME` override that is not already a convention key of a bare ref for the **same** provider, the Hub delivers the project secret to the Runtime Broker only if:
+
+1. **Value matches that provider's token shape** — GitLab prefixes (`glpat-`, `gloas-`, `gldt-`, `glrt-`, `glcbt-`, `glimt-`, `glft-`, `glsoat-`, `glagent-`), Bitbucket prefixes (`ATCTT`, `ATBB`, `ATATT`), or GitHub prefixes (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`); Azure DevOps PATs have no fixed prefix; **or**
+2. **Name starts with that provider's convention prefix** (`GL_`, `ADO_`, or `BB_` followed by at least one character; GitHub `?token=` continues to require a GitHub-shaped token value).
+
+Arbitrary project secrets (such as `?token=OPENAI_API_KEY`) are never delivered to a Runtime Broker. Cross-provider isolation is enforced across all four providers (`gh://`, `gl://`, `ado://`, `bb://`): a `?token=` naming another provider's convention prefix or default key (such as `?token=GL_TEAM` or `?token=GITLAB_TOKEN` on a `gh://` or `bb://` ref) is never delivered for that ref (if an owning bare ref for that other provider is also present on the agent, the Hub delivers the secret only for that bare ref), and both `GitHubSkillResolver` and `SCMSkillResolver` on the Runtime Broker refuse foreign-provider `?token=` names before making any network request.
+
+#### Mixed-version Runtime Brokers
+
+- **New Hub, older Runtime Broker:** each Runtime Broker advertises its supported non-GitHub skill providers in `Capabilities.SCMSkillProviders`. When `scm.multi_provider` is enabled and an agent's merged skill references include a `gl://`, `ado://`, or `bb://` ref (or its web URL) that the target broker does not advertise, the Hub refuses Create, Start, Restart, and FinalizeEnv with HTTP `412` and typed launch failure code `skill_scheme_unsupported_by_broker` (`the runtime broker does not support the skill provider; upgrade the broker`).
+- **Older Hub, newer Runtime Broker:** an older Hub does not send `GL_*`, `ADO_*`, or `BB_*` credentials in `ProvisionCredentials`, so public multi-provider refs resolve while private refs fail as not found or rejected until the Hub is upgraded.
 
 ### Scopes and resolution order
 

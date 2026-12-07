@@ -556,3 +556,111 @@ describe('scion-agent-message-viewer cross-project badge', () => {
     expect(rows[1]!.querySelector('.badge-cross-project')).toBeNull();
   });
 });
+
+describe('scion-agent-message-viewer compose send payload', () => {
+  beforeEach(() => {
+    apiFetchMock.mockReset();
+    apiFetchMock.mockResolvedValue(new Response('{}', { status: 200 }));
+  });
+
+  it('does not render a Plain checkbox in the compose box', async () => {
+    const el: AnyEl = document.createElement('scion-agent-message-viewer');
+    el.agentId = 'agent-1';
+    el.canSend = true;
+    document.body.appendChild(el);
+    await el.updateComplete;
+
+    const labels = Array.from(
+      el.shadowRoot.querySelectorAll('.compose-actions label') as NodeListOf<HTMLElement>
+    ).map((n) => (n.textContent ?? '').trim());
+    expect(labels).toEqual(['Interrupt']);
+  });
+
+  it('sends agent-scoped structured_message without plain field', async () => {
+    const el: AnyEl = document.createElement('scion-agent-message-viewer');
+    el.agentId = 'agent-1';
+    el.canSend = true;
+    document.body.appendChild(el);
+    await el.updateComplete;
+    apiFetchMock.mockClear();
+
+    el.composeText = 'ping agent';
+    await el.handleSend();
+
+    const postCall = apiFetchMock.mock.calls.find(
+      ([, init]: [string, RequestInit?]) => init?.method === 'POST'
+    ) as [string, RequestInit] | undefined;
+    expect(postCall).toBeDefined();
+    const [url, init] = postCall!;
+    expect(url).toBe('/api/v1/agents/agent-1/message');
+    const body = JSON.parse(init.body as string) as {
+      structured_message: Record<string, unknown>;
+      interrupt: boolean;
+    };
+    expect(body).toMatchObject({
+      structured_message: { msg: 'ping agent' },
+      interrupt: false,
+    });
+    expect(body.structured_message).toEqual({ msg: 'ping agent' });
+    expect('plain' in body.structured_message).toBe(false);
+  });
+
+  it('refuses to send and surfaces an error when agentId is empty', async () => {
+    const el: AnyEl = document.createElement('scion-agent-message-viewer');
+    el.canSend = true;
+    document.body.appendChild(el);
+    await el.updateComplete;
+    apiFetchMock.mockClear();
+
+    el.composeText = 'ping without agent';
+    await el.handleSend();
+
+    const postCall = apiFetchMock.mock.calls.find(
+      ([, init]: [string, RequestInit?]) => init?.method === 'POST'
+    );
+    expect(postCall).toBeUndefined();
+    expect(el.sendError).toBe('Agent ID is required to send a message.');
+    expect(el.sending).toBe(false);
+  });
+
+  it('renders the read-only broadcast badge for historical broadcasted rows', async () => {
+    const el: AnyEl = document.createElement('scion-agent-message-viewer');
+    el.projectId = 'p1';
+    el.agentId = 'agent-reviewer-id';
+    document.body.appendChild(el);
+    el.mergeHubMessages([
+      {
+        id: 'hist-bcast-1',
+        projectId: 'p1',
+        sender: 'user:alice@example.com',
+        senderId: 'u-alice',
+        recipient: 'agent:reviewer',
+        recipientId: 'agent-reviewer-id',
+        msg: 'historical broadcast',
+        type: 'instruction',
+        broadcasted: true,
+        agentId: 'agent-reviewer-id',
+        createdAt: '2026-09-23T15:00:00.000Z',
+      },
+      {
+        id: 'hist-dm-1',
+        projectId: 'p1',
+        sender: 'user:alice@example.com',
+        senderId: 'u-alice',
+        recipient: 'agent:reviewer',
+        recipientId: 'agent-reviewer-id',
+        msg: 'ordinary message',
+        type: 'instruction',
+        broadcasted: false,
+        agentId: 'agent-reviewer-id',
+        createdAt: '2026-09-23T15:01:00.000Z',
+      },
+    ]);
+    await el.updateComplete;
+
+    const badges = Array.from(
+      el.shadowRoot.querySelectorAll('.badge-broadcast') as NodeListOf<HTMLElement>
+    ).map((n) => (n.textContent ?? '').trim());
+    expect(badges).toEqual(['broadcast']);
+  });
+});

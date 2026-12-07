@@ -177,9 +177,10 @@ func (s *Server) listGCPServiceAccountsScoped(w http.ResponseWriter, r *http.Req
 	// The assign status is opt-in, project scope only, and gated like the
 	// status view.
 	var assignReq *assignStatusRequest
+	gcpSvc := s.gcpSvc()
 	if req.scope == store.ScopeProject {
 		assignReq = parseAssignStatusRequest(r)
-		if assignReq != nil && !s.authorizeAssignStatus(w, r, req.scopeID) {
+		if assignReq != nil && !gcpSvc.authorizeAssignStatus(w, r, req.scopeID) {
 			return
 		}
 	}
@@ -270,14 +271,14 @@ func (s *Server) listGCPServiceAccountsScoped(w http.ResponseWriter, r *http.Req
 		// Brokers are read only when there is an account to describe.
 		var profiles []kubernetesProfileMappings
 		if len(items) > 0 {
-			profiles = s.projectKubernetesProfileMappings(ctx, req.scopeID)
+			profiles = gcpSvc.projectKubernetesProfileMappings(ctx, req.scopeID)
 		}
-		s.annotateGCPSAMappings(items, profiles)
-		s.annotateGCPSAAssignStatus(ctx, items, req.scopeID, assignReq)
-		warnings = s.projectSAMappingWarningsFrom(req.scopeID,
+		gcpSvc.annotateGCPSAMappings(items, profiles)
+		gcpSvc.annotateGCPSAAssignStatus(ctx, items, req.scopeID, assignReq)
+		warnings = gcpSvc.projectSAMappingWarningsFrom(req.scopeID,
 			func() projectSAMappingView { return projectSAMappingViewFrom(profiles) }, saPtrs...)
 	} else {
-		warnings = s.hubSAMappingWarnings(ctx, saPtrs...)
+		warnings = gcpSvc.hubSAMappingWarnings(ctx, saPtrs...)
 	}
 
 	writeJSON(w, http.StatusOK, ListGCPServiceAccountsResponse{
@@ -541,7 +542,8 @@ func (s *Server) deleteGCPServiceAccountByID(w http.ResponseWriter, r *http.Requ
 	}
 
 	// Shared with the nested route; see gcp_sa_remove.go.
-	s.removeGCPServiceAccount(w, r, sa)
+	svc := s.gcpSvc()
+	svc.removeGCPServiceAccount(w, r, sa)
 }
 
 // verifyGCPServiceAccountByID re-runs the impersonation check for one
@@ -607,6 +609,24 @@ func (s *Server) createHubScopedGCPServiceAccount(w http.ResponseWriter, r *http
 		return
 	}
 
+	// Authorization: current hub member may register (BYO) a hub-scoped SA.
+	// Users with gcp_service_account.create permission bypass the hub-member
+	// check; others must be current hub members. Checked before reading the body.
+	isAdmin := s.authzService.Decide(r.Context(), AuthzRequest{
+		Principal:  principalContextForIdentity(user),
+		Credential: credentialContextForIdentity(user),
+		Resource:   Resource{Type: "gcp_service_account", ID: "hub"},
+		Action:     Action("create"),
+		Permission: "gcp_service_account.create",
+	}).Allowed
+	if !isAdmin {
+		if ok, err := s.authzService.IsCurrentHubMember(r.Context(), user.ID()); err != nil || !ok {
+			writeError(w, http.StatusForbidden, ErrCodeForbidden,
+				"You must be a hub member to register a hub-scoped service account", nil)
+			return
+		}
+	}
+
 	var req createGCPServiceAccountRequest
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, "invalid request body: "+err.Error(), nil)
@@ -633,25 +653,13 @@ func (s *Server) createHubScopedGCPServiceAccount(w http.ResponseWriter, r *http
 		return
 	}
 
-	// Authorization: current hub member may register (BYO) a hub-scoped SA.
-	// Users with gcp_service_account.create permission bypass the hub-member
-	// check; others must be current hub members.
-	isAdmin := s.authzService.Decide(r.Context(), AuthzRequest{
-		Principal:  principalContextForIdentity(user),
-		Credential: credentialContextForIdentity(user),
-		Resource:   Resource{Type: "gcp_service_account", ID: "hub"},
-		Action:     Action("create"),
-		Permission: "gcp_service_account.create",
-	}).Allowed
-	if !isAdmin {
-		if !s.authzService.isCurrentHubMember(r.Context(), user.ID()) {
-			writeError(w, http.StatusForbidden, ErrCodeForbidden,
-				"You must be a hub member to register a hub-scoped service account", nil)
-			return
-		}
+	gcpSvc := s.gcpSvc()
+	code, msg, refused, err := gcpSvc.gcpServiceAccountEmailRefusal(r.Context(), req.Email)
+	if err != nil {
+		writeErrorFromErr(w, err, "")
+		return
 	}
-
-	if code, msg, refused := s.gcpServiceAccountEmailRefusal(req.Email); refused {
+	if refused {
 		writeError(w, http.StatusBadRequest, code, msg, nil)
 		return
 	}
@@ -691,7 +699,7 @@ func (s *Server) createHubScopedGCPServiceAccount(w http.ResponseWriter, r *http
 		verifyErr := s.gcpTokenGenerator.VerifyImpersonation(r.Context(), sa.Email)
 		if err := s.applyGCPVerificationResult(r.Context(), sa, verifyErr); err != nil {
 			// The row exists, so the registration happened; record it.
-			s.logGCPServiceAccountRegisterAudit(r.Context(), sa)
+			gcpSvc.logGCPServiceAccountRegisterAudit(r.Context(), sa)
 			writeGCPVerificationPersistError(w, sa.ID)
 			return
 		}
@@ -704,9 +712,9 @@ func (s *Server) createHubScopedGCPServiceAccount(w http.ResponseWriter, r *http
 			}
 		}
 	}
-	resp.Warnings = s.hubSAMappingWarnings(r.Context(), sa)
+	resp.Warnings = gcpSvc.hubSAMappingWarnings(r.Context(), sa)
 	resp.Warnings = s.withSAProjectAccessWarning(r.Context(), resp.Warnings, sa)
-	s.logGCPServiceAccountRegisterAudit(r.Context(), sa)
+	gcpSvc.logGCPServiceAccountRegisterAudit(r.Context(), sa)
 
 	writeJSON(w, http.StatusCreated, resp)
 }
@@ -765,18 +773,11 @@ func (s *Server) mintHubScopedGCPServiceAccount(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	var req mintGCPServiceAccountRequest
-	if r.Body != nil {
-		if err := readJSON(r, &req); err != nil {
-			writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, "invalid request body: "+err.Error(), nil)
-			return
-		}
-	}
-
 	// Authorization: admin-only. Uses gcp_service_account.create permission
 	// on {Type: "gcp_service_account", ID: "hub"} — the same resource as
 	// createHubScopedGCPServiceAccount but WITHOUT the hub-member fallback.
-	// Only users with explicit admin-level permission can mint.
+	// Only users with explicit admin-level permission can mint. Checked before
+	// reading the request body.
 	decision := s.authzService.Decide(r.Context(), AuthzRequest{
 		Principal:  principalContextForIdentity(user),
 		Credential: credentialContextForIdentity(user),
@@ -788,6 +789,14 @@ func (s *Server) mintHubScopedGCPServiceAccount(w http.ResponseWriter, r *http.R
 		writeError(w, http.StatusForbidden, ErrCodeForbidden,
 			"You don't have permission to mint hub-scoped GCP service accounts", nil)
 		return
+	}
+
+	var req mintGCPServiceAccountRequest
+	if r.Body != nil {
+		if err := readJSON(r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, "invalid request body: "+err.Error(), nil)
+			return
+		}
 	}
 
 	// Enforce per-hub mint cap
@@ -944,7 +953,8 @@ func (s *Server) mintHubScopedGCPServiceAccount(w http.ResponseWriter, r *http.R
 	// Workload Identity bindings (hub.k8s_workload_identity_setup): best
 	// effort, after the required grants. A failed grant never fails the
 	// mint; it is reported in the response.
-	wiBindings, warningView := s.hubWorkloadIdentityBindings(r.Context(), saEmail)
+	gcpSvc := s.gcpSvc()
+	wiBindings, warningView := gcpSvc.hubWorkloadIdentityBindings(r.Context(), saEmail)
 
 	// Store the SA record — only reached when ALL required IAM mutations succeeded.
 	sa := &store.GCPServiceAccount{
@@ -965,6 +975,12 @@ func (s *Server) mintHubScopedGCPServiceAccount(w http.ResponseWriter, r *http.R
 	}
 
 	if err := s.store.CreateGCPServiceAccount(r.Context(), sa); err != nil {
+		slog.Error("GCP SA mint (hub scope): failed to store minted service account, attempting cleanup",
+			"sa_email", saEmail, "error", err)
+		if delErr := s.gcpIAMAdmin.DeleteServiceAccount(r.Context(), saEmail); delErr != nil {
+			slog.Error("GCP SA mint (hub scope): best-effort cleanup of orphaned SA failed after store write error",
+				"sa_email", saEmail, "error", delErr)
+		}
 		if errors.Is(err, store.ErrAlreadyExists) {
 			writeError(w, http.StatusConflict, ErrCodeConflict,
 				"a service account with this email already exists", nil)
@@ -977,8 +993,8 @@ func (s *Server) mintHubScopedGCPServiceAccount(w http.ResponseWriter, r *http.R
 	// Audit log the mint
 	LogGCPTokenGeneration(r.Context(), s.auditLogger, GCPTokenEventMintSA,
 		"", "", saEmail, sa.ID, true, "")
-	s.logGCPServiceAccountRegisterAudit(r.Context(), sa)
-	s.logWorkloadIdentityBindingsAudit(r.Context(), "", sa, wiBindings)
+	gcpSvc.logGCPServiceAccountRegisterAudit(r.Context(), sa)
+	gcpSvc.logWorkloadIdentityBindingsAudit(r.Context(), "", sa, wiBindings)
 
 	slog.Info("GCP SA minted (hub scope)",
 		"sa_id", sa.ID, "email", saEmail,
@@ -987,7 +1003,7 @@ func (s *Server) mintHubScopedGCPServiceAccount(w http.ResponseWriter, r *http.R
 
 	writeJSON(w, http.StatusCreated, gcpServiceAccountWithWarnings{
 		GCPServiceAccount:        *sa,
-		Warnings:                 s.hubSAMappingWarningsFrom(warningView, sa),
+		Warnings:                 gcpSvc.hubSAMappingWarningsFrom(warningView, sa),
 		WorkloadIdentityBindings: wiBindings,
 	})
 }

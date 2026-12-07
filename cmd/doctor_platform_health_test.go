@@ -553,10 +553,84 @@ func TestHealthSummaryClientTypeMatchesHub(t *testing.T) {
 }
 
 // TestHealthAttentionKindMirror pins hubclient's mirror of the attention
-// kinds it names to the hub's constants (ptone/scion#5972, ptone/scion#7430).
+// kinds it names to the hub's constants (ptone/scion#5972, ptone/scion#7430,
+// ptone/scion#9453).
 func TestHealthAttentionKindMirror(t *testing.T) {
 	assert.Equal(t, hub.HealthAttentionBrokerVersionMismatch, hubclient.HealthAttentionBrokerVersionMismatch)
 	assert.Equal(t, hub.HealthAttentionBrokerVersionUnknown, hubclient.HealthAttentionBrokerVersionUnknown)
+	assert.Equal(t, hub.HealthAttentionIntegrationVersionIncompatible, hubclient.HealthAttentionIntegrationVersionIncompatible)
+}
+
+func TestRenderDoctorHealthSummary_IntegrationVersionCompatibility(t *testing.T) {
+	t.Run("compatible plugin with independent version renders no attention item", func(t *testing.T) {
+		s := &hubclient.HealthSummary{
+			Status: healthSummaryHealthy,
+			Hub: hubclient.HealthSummaryHub{
+				Status:    healthSummaryHealthy,
+				Version:   "v0.9.0",
+				Instances: &hubclient.HealthSummaryHubFleet{Live: 1, Healthy: 1},
+			},
+			IntegrationsDetail: true,
+			IntegrationCounts:  hubclient.HealthSummaryIntegrationCounts{Total: 1, Healthy: 1},
+			Integrations: []hubclient.HealthSummaryIntegration{
+				{Name: "telegram", Platform: "telegram", Health: "healthy", Connected: true, Version: "2.0.0", MinScionVersion: "0.1.0", VersionStatus: "compatible"},
+			},
+		}
+
+		got := renderDoctorHealthSummary(s, true)
+		require.NotEmpty(t, got)
+		assert.Equal(t, "pass", got[0].Status)
+		assert.Equal(t, "Platform is healthy", got[0].Message)
+		for _, c := range got {
+			assert.NotEqual(t, "attention", c.Name)
+		}
+
+		var intLine string
+		for _, c := range got {
+			if c.Name == "integrations" {
+				intLine = c.Message
+			}
+		}
+		assert.Contains(t, intLine, "telegram (telegram): healthy, connected, version 2.0.0, requires scion >=0.1.0")
+	})
+
+	t.Run("min scion version violation is critical fail and degrades status", func(t *testing.T) {
+		msg := "Integration teams requires Scion 0.6.0 or newer; the hub runs v0.5.0"
+		s := &hubclient.HealthSummary{
+			Status: healthSummaryDegraded,
+			Hub: hubclient.HealthSummaryHub{
+				Status:    healthSummaryHealthy,
+				Version:   "v0.5.0",
+				Instances: &hubclient.HealthSummaryHubFleet{Live: 1, Healthy: 1},
+			},
+			IntegrationsDetail: true,
+			IntegrationCounts:  hubclient.HealthSummaryIntegrationCounts{Total: 1, Healthy: 1},
+			Integrations: []hubclient.HealthSummaryIntegration{
+				{Name: "teams", Platform: "teams", Health: "healthy", Connected: true, Version: "0.1.0", MinScionVersion: "0.6.0", VersionStatus: "incompatible"},
+			},
+			Attention: []hubclient.HealthAttentionItem{
+				{
+					Severity: "critical",
+					Kind:     hubclient.HealthAttentionIntegrationVersionIncompatible,
+					Subject:  hubclient.HealthAttentionSubject{Type: "integration", ID: "teams", Name: "teams"},
+					Message:  msg,
+				},
+			},
+		}
+
+		got := renderDoctorHealthSummary(s, false)
+		require.GreaterOrEqual(t, len(got), 2)
+		assert.Equal(t, "warn", got[0].Status)
+		assert.Equal(t, "Platform is degraded (1 item(s) need attention)", got[0].Message)
+		assert.Equal(t, scionruntime.CheckResult{Name: "attention", Status: "fail", Message: msg}, got[1])
+
+		// Doctor renders the Hub summary verbatim and does not re-derive items.
+		s.Attention = nil
+		gotEmpty := renderDoctorHealthSummary(s, false)
+		for _, c := range gotEmpty {
+			assert.NotEqual(t, "attention", c.Name, "doctor must not re-derive attention items")
+		}
+	})
 }
 
 func TestRenderDoctorHealthSummary_BrokerVersionUnknown(t *testing.T) {
@@ -663,12 +737,20 @@ func TestDoctorHubChecks_UnhealthyHealthzSummaryUnavailable(t *testing.T) {
 
 func TestStripControlChars(t *testing.T) {
 	tests := map[string]string{
-		"plain text":                      "plain text",
-		"line one\nline two":              "line one\nline two",
-		"a\x1b[31mred\x1b[0m":             "a[31mred[0m",
-		"bell\x07 tab\t cr\r del\x7f":     "bell tab cr del",
-		"c1 \u009b2J and \u0085next line": "c1 2J and next line",
-		"unicode stays: \u00e9\u2713":     "unicode stays: \u00e9\u2713",
+		"plain text":                            "plain text",
+		"line one\nline two":                    "line one\nline two",
+		"a\x1b[31mred\x1b[0m":                   "a[31mred[0m",
+		"bell\x07 tab\t cr\r del\x7f":           "bell tab cr del",
+		"c1 \u009b2J and \u0085next line":       "c1 2J and next line",
+		"bidi \u202ereversed\u202c":             "bidi reversed",
+		"isolates \u2066a\u2067b\u2068c\u2069":  "isolates abc",
+		"marks \u200elrm\u200frlm\u061calm":     "marks lrmrlmalm",
+		"embed \u202a\u202b\u202dok":            "embed ok",
+		"tags \U000e0001\U000e0067\U000e007fok": "tags ok",
+		"format \u200bzwsp\ufeffbom\u00adshy":   "format zwspbomshy",
+		"persian zwnj: می\u200cخواهم":           "persian zwnj: می\u200cخواهم",
+		"emoji zwj: 👨\u200d👩\u200d👧":            "emoji zwj: 👨\u200d👩\u200d👧",
+		"unicode stays: \u00e9\u2713 café 日本語":  "unicode stays: \u00e9\u2713 café 日本語",
 	}
 	for in, want := range tests {
 		assert.Equal(t, want, stripControlChars(in), "%q", in)
@@ -677,9 +759,9 @@ func TestStripControlChars(t *testing.T) {
 
 func TestDoctorReport_HubTextCannotDriveTheTerminal(t *testing.T) {
 	s := degradedSummary()
-	s.Attention[0].Message = "Runtime broker \"gpu\x1b]0;x\x07-1\" is offline"
-	s.Brokers.Items[0].Name = "gpu\x1b[2J-1"
-	s.Integrations = []hubclient.HealthSummaryIntegration{{Name: "chat", Platform: "slack", Health: "degraded", Reason: "reason\u009b31m here"}}
+	s.Attention[0].Message = "Runtime broker \"gpu\x1b]0;x\x07\u202e-1\" is offline"
+	s.Brokers.Items[0].Name = "gpu\x1b[2J\u2066-1"
+	s.Integrations = []hubclient.HealthSummaryIntegration{{Name: "chat", Platform: "slack", Health: "degraded", Reason: "reason\u009b31m\u200f here"}}
 	s.IntegrationsDetail = true
 
 	var buf bytes.Buffer
@@ -693,6 +775,9 @@ func TestDoctorReport_HubTextCannotDriveTheTerminal(t *testing.T) {
 	assert.NotContains(t, out, "\x07")
 	assert.NotContains(t, out, "\u009b")
 	assert.NotContains(t, out, "gpu\x1b")
+	assert.NotContains(t, out, "\u202e")
+	assert.NotContains(t, out, "\u2066")
+	assert.NotContains(t, out, "\u200f")
 	// Verbose rows keep their line breaks.
 	assert.Contains(t, findCheck(t, r.PlatformHealth, "runtime-brokers").Message, "\n    gpu[2J-1")
 }
@@ -817,6 +902,12 @@ func TestDoctorReport_HubTextCannotForgeLines(t *testing.T) {
 func TestSingleLine(t *testing.T) {
 	assert.Equal(t, "a b  c d", singleLine("a\nb\r\nc\x1b\x07 d"))
 	assert.Equal(t, "plain", singleLine("plain"))
+	assert.Equal(t, "no tab", singleLine("no\t tab"))
+	assert.Equal(t, "nel a b", singleLine("nel\u0085a\u0085b"))
+	assert.Equal(t, "sep a b", singleLine("sep\u2028a\u2029b"))
+	assert.Equal(t, "bidi text", singleLine("\u202ebidi\u202c \u2066text\u2069\u200e\u200f\ufeff\U000e0067\U000e007f"))
+	assert.Equal(t, "می\u200cخواهم 👨\u200d👩\u200d👧", singleLine("می\u200cخواهم 👨\u200d👩\u200d👧"))
+	assert.Equal(t, "café 日本語 ✓", singleLine("café 日本語 ✓"))
 }
 
 func TestDoctorPlatformHealth_ErrorBodyIsOneLine(t *testing.T) {

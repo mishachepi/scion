@@ -1,0 +1,696 @@
+{
+  "cases": [
+    {
+      "name": "decisions empty",
+      "category": "decisions",
+      "count": 0,
+      "capped": false,
+      "breakdown": { "agents": 0, "projects": 0 },
+      "expected": "Nothing Waiting",
+      "segments": null
+    },
+    {
+      "name": "decisions singular",
+      "category": "decisions",
+      "count": 1,
+      "capped": false,
+      "breakdown": { "agents": 1, "projects": 1 },
+      "expected": "1 decision from 1 agent in 1 project",
+      "segments": [
+        { "text": "1 decision", "link": "primary" },
+        { "text": " from 1 agent in 1 project" }
+      ]
+    },
+    {
+      "name": "decisions plural",
+      "category": "decisions",
+      "count": 8,
+      "capped": false,
+      "breakdown": { "agents": 3, "projects": 2 },
+      "expected": "8 decisions from 3 agents in 2 projects",
+      "segments": [
+        { "text": "8 decisions", "link": "primary" },
+        { "text": " from 3 agents in 2 projects" }
+      ]
+    },
+    {
+      "name": "decisions capped",
+      "category": "decisions",
+      "count": 50,
+      "capped": true,
+      "breakdown": { "agents": 4, "projects": 2 },
+      "expected": "50+ decisions from 4 agents in 2 projects",
+      "segments": [
+        { "text": "50+ decisions", "link": "primary" },
+        { "text": " from 4 agents in 2 projects" }
+      ]
+    },
+    {
+      "name": "decisions capped singular uses plural noun",
+      "category": "decisions",
+      "count": 1,
+      "capped": true,
+      "breakdown": { "agents": 1, "projects": 1 },
+      "expected": "1+ decisions from 1 agent in 1 project",
+      "segments": [
+        { "text": "1+ decisions", "link": "primary" },
+        { "text": " from 1 agent in 1 project" }
+      ]
+    },
+    {
+      "name": "decisions drops zero agents and projects",
+      "category": "decisions",
+      "count": 3,
+      "capped": false,
+      "breakdown": { "agents": 0, "projects": 0 },
+      "expected": "3 decisions",
+      "segments": [
+        { "text": "3 decisions", "link": "primary" }
+      ]
+    },
+    {
+      "name": "decisions missing breakdown drops clauses",
+      "category": "decisions",
+      "count": 2,
+      "capped": false,
+      "expected": "2 decisions",
+      "segments": [
+        { "text": "2 decisions", "link": "primary" }
+      ]
+    },
+    {
+      "name": "decisions drops only missing project clause",
+      "category": "decisions",
+      "count": 2,
+      "capped": false,
+      "breakdown": { "agents": 2 },
+      "expected": "2 decisions from 2 agents",
+      "segments": [
+        { "text": "2 decisions", "link": "primary" },
+        { "text": " from 2 agents" }
+      ]
+    },
+    {
+      "name": "agent_secrets empty",
+      "category": "agent_secrets",
+      "count": 0,
+      "capped": false,
+      "breakdown": { "agents": 0, "projects": 0 },
+      "expected": "Nothing Waiting",
+      "segments": null
+    },
+    {
+      "name": "agent_secrets singular",
+      "category": "agent_secrets",
+      "count": 1,
+      "capped": false,
+      "breakdown": { "agents": 1, "projects": 1 },
+      "expected": "1 secret request from 1 agent in 1 project",
+      "segments": [
+        { "text": "1 secret request", "link": "primary" },
+        { "text": " from 1 agent in 1 project" }
+      ]
+    },
+    {
+      "name": "agent_secrets plural capped",
+      "category": "agent_secrets",
+      "count": 50,
+      "capped": true,
+      "breakdown": { "agents": 5, "projects": 3 },
+      "expected": "50+ secret requests from 5 agents in 3 projects",
+      "segments": [
+        { "text": "50+ secret requests", "link": "primary" },
+        { "text": " from 5 agents in 3 projects" }
+      ]
+    },
+    {
+      "name": "agent_executions empty",
+      "category": "agent_executions",
+      "count": 0,
+      "capped": false,
+      "breakdown": { "agents": 0, "projects": 0 },
+      "expected": "Nothing Waiting",
+      "segments": null
+    },
+    {
+      "name": "agent_executions singular",
+      "category": "agent_executions",
+      "count": 1,
+      "capped": false,
+      "breakdown": { "agents": 1, "projects": 1 },
+      "expected": "1 execution request from 1 agent in 1 project",
+      "segments": [
+        { "text": "1 execution request", "link": "primary" },
+        { "text": " from 1 agent in 1 project" }
+      ]
+    },
+    {
+      "name": "agent_executions plural",
+      "category": "agent_executions",
+      "count": 3,
+      "capped": false,
+      "breakdown": { "agents": 2, "projects": 1 },
+      "expected": "3 execution requests from 2 agents in 1 project",
+      "segments": [
+        { "text": "3 execution requests", "link": "primary" },
+        { "text": " from 2 agents in 1 project" }
+      ]
+    },
+    {
+      "name": "agent_executions plural capped",
+      "category": "agent_executions",
+      "count": 50,
+      "capped": true,
+      "breakdown": { "agents": 4, "projects": 2 },
+      "expected": "50+ execution requests from 4 agents in 2 projects",
+      "segments": [
+        { "text": "50+ execution requests", "link": "primary" },
+        { "text": " from 4 agents in 2 projects" }
+      ]
+    },
+    {
+      "name": "agent_executions drops zero agents",
+      "category": "agent_executions",
+      "count": 2,
+      "capped": false,
+      "breakdown": { "agents": 0, "projects": 1 },
+      "expected": "2 execution requests in 1 project",
+      "segments": [
+        { "text": "2 execution requests", "link": "primary" },
+        { "text": " in 1 project" }
+      ]
+    },
+    {
+      "name": "agent_executions drops zero projects",
+      "category": "agent_executions",
+      "count": 2,
+      "capped": false,
+      "breakdown": { "agents": 2, "projects": 0 },
+      "expected": "2 execution requests from 2 agents",
+      "segments": [
+        { "text": "2 execution requests", "link": "primary" },
+        { "text": " from 2 agents" }
+      ]
+    },
+    {
+      "name": "waiting empty",
+      "category": "waiting",
+      "count": 0,
+      "capped": false,
+      "breakdown": { "projects": 0 },
+      "expected": "Nothing Waiting",
+      "segments": null
+    },
+    {
+      "name": "waiting singular with project",
+      "category": "waiting",
+      "count": 1,
+      "capped": false,
+      "breakdown": { "projects": 1 },
+      "expected": "1 agent waiting in 1 project",
+      "segments": [
+        { "text": "1 agent waiting", "link": "primary" },
+        { "text": " in 1 project" }
+      ]
+    },
+    {
+      "name": "waiting plural with projects",
+      "category": "waiting",
+      "count": 4,
+      "capped": false,
+      "breakdown": { "projects": 2 },
+      "expected": "4 agents waiting in 2 projects",
+      "segments": [
+        { "text": "4 agents waiting", "link": "primary" },
+        { "text": " in 2 projects" }
+      ]
+    },
+    {
+      "name": "waiting drops zero project clause",
+      "category": "waiting",
+      "count": 2,
+      "capped": false,
+      "breakdown": { "projects": 0 },
+      "expected": "2 agents waiting",
+      "segments": [
+        { "text": "2 agents waiting", "link": "primary" }
+      ]
+    },
+    {
+      "name": "waiting capped",
+      "category": "waiting",
+      "count": 200,
+      "capped": true,
+      "breakdown": { "projects": 12 },
+      "expected": "200+ agents waiting in 12 projects",
+      "segments": [
+        { "text": "200+ agents waiting", "link": "primary" },
+        { "text": " in 12 projects" }
+      ]
+    },
+    {
+      "name": "pending_secrets empty",
+      "category": "pending_secrets",
+      "count": 0,
+      "capped": false,
+      "breakdown": { "agents": 0, "projects": 0 },
+      "expected": "Nothing Waiting",
+      "segments": null
+    },
+    {
+      "name": "pending_secrets singular",
+      "category": "pending_secrets",
+      "count": 1,
+      "capped": false,
+      "breakdown": { "agents": 1, "projects": 1 },
+      "expected": "1 pending secret from 1 agent in 1 project",
+      "segments": [
+        { "text": "1 pending secret", "link": "primary" },
+        { "text": " from 1 agent in 1 project" }
+      ]
+    },
+    {
+      "name": "pending_secrets plural capped",
+      "category": "pending_secrets",
+      "count": 50,
+      "capped": true,
+      "breakdown": { "agents": 3, "projects": 2 },
+      "expected": "50+ pending secrets from 3 agents in 2 projects",
+      "segments": [
+        { "text": "50+ pending secrets", "link": "primary" },
+        { "text": " from 3 agents in 2 projects" }
+      ]
+    },
+    {
+      "name": "pending_secrets drops zero agents",
+      "category": "pending_secrets",
+      "count": 2,
+      "capped": false,
+      "breakdown": { "agents": 0, "projects": 1 },
+      "expected": "2 pending secrets in 1 project",
+      "segments": [
+        { "text": "2 pending secrets", "link": "primary" },
+        { "text": " in 1 project" }
+      ]
+    },
+    {
+      "name": "reviews empty",
+      "category": "reviews",
+      "count": 0,
+      "capped": false,
+      "breakdown": { "toAddress": 0, "requested": 0, "drafts": 0 },
+      "expected": "Nothing Waiting",
+      "segments": null
+    },
+    {
+      "name": "reviews empty when drafts absent",
+      "category": "reviews",
+      "count": 0,
+      "capped": false,
+      "breakdown": { "toAddress": 0, "requested": 0 },
+      "expected": "Nothing Waiting",
+      "segments": null
+    },
+    {
+      "name": "reviews all three clauses",
+      "category": "reviews",
+      "count": 3,
+      "capped": false,
+      "breakdown": { "toAddress": 2, "requested": 1, "drafts": 4 },
+      "expected": "2 reviews to address, 1 review requested, 4 unfinished drafts",
+      "segments": [
+        { "text": "2 reviews to address", "link": "reviews-to-address" },
+        { "text": ", " },
+        { "text": "1 review requested", "link": "reviews-requested" },
+        { "text": ", " },
+        { "text": "4 unfinished drafts", "link": "reviews-drafts" }
+      ]
+    },
+    {
+      "name": "reviews singular toAddress and draft with plural requested",
+      "category": "reviews",
+      "count": 3,
+      "capped": false,
+      "breakdown": { "toAddress": 1, "requested": 2, "drafts": 1 },
+      "expected": "1 review to address, 2 reviews requested, 1 unfinished draft",
+      "segments": [
+        { "text": "1 review to address", "link": "reviews-to-address" },
+        { "text": ", " },
+        { "text": "2 reviews requested", "link": "reviews-requested" },
+        { "text": ", " },
+        { "text": "1 unfinished draft", "link": "reviews-drafts" }
+      ]
+    },
+    {
+      "name": "reviews drops zero requested and drafts",
+      "category": "reviews",
+      "count": 1,
+      "capped": false,
+      "breakdown": { "toAddress": 1, "requested": 0, "drafts": 0 },
+      "expected": "1 review to address",
+      "segments": [
+        { "text": "1 review to address", "link": "reviews-to-address" }
+      ]
+    },
+    {
+      "name": "reviews drops zero toAddress and drafts",
+      "category": "reviews",
+      "count": 3,
+      "capped": false,
+      "breakdown": { "toAddress": 0, "requested": 3, "drafts": 0 },
+      "expected": "3 reviews requested",
+      "segments": [
+        { "text": "3 reviews requested", "link": "reviews-requested" }
+      ]
+    },
+    {
+      "name": "reviews drafts only with zero count",
+      "category": "reviews",
+      "count": 0,
+      "capped": false,
+      "breakdown": { "toAddress": 0, "requested": 0, "drafts": 3 },
+      "expected": "3 unfinished drafts",
+      "segments": [
+        { "text": "3 unfinished drafts", "link": "reviews-drafts" }
+      ]
+    },
+    {
+      "name": "reviews drafts absent when gate off",
+      "category": "reviews",
+      "count": 5,
+      "capped": false,
+      "breakdown": { "toAddress": 2, "requested": 3 },
+      "expected": "2 reviews to address, 3 reviews requested",
+      "segments": [
+        { "text": "2 reviews to address", "link": "reviews-to-address" },
+        { "text": ", " },
+        { "text": "3 reviews requested", "link": "reviews-requested" }
+      ]
+    },
+    {
+      "name": "reviews drafts capped keeps toAddress and requested exact",
+      "category": "reviews",
+      "count": 2,
+      "capped": false,
+      "breakdown": { "toAddress": 1, "requested": 1, "drafts": 500, "draftsCapped": 1 },
+      "expected": "1 review to address, 1 review requested, 500+ unfinished drafts",
+      "segments": [
+        { "text": "1 review to address", "link": "reviews-to-address" },
+        { "text": ", " },
+        { "text": "1 review requested", "link": "reviews-requested" },
+        { "text": ", " },
+        { "text": "500+ unfinished drafts", "link": "reviews-drafts" }
+      ]
+    },
+    {
+      "name": "reviews only toAddress capped via per-clause key",
+      "category": "reviews",
+      "count": 502,
+      "capped": true,
+      "breakdown": { "toAddress": 500, "toAddressCapped": 1, "requested": 2, "drafts": 1 },
+      "expected": "500+ reviews to address, 2 reviews requested, 1 unfinished draft",
+      "segments": [
+        { "text": "500+ reviews to address", "link": "reviews-to-address" },
+        { "text": ", " },
+        { "text": "2 reviews requested", "link": "reviews-requested" },
+        { "text": ", " },
+        { "text": "1 unfinished draft", "link": "reviews-drafts" }
+      ]
+    },
+    {
+      "name": "reviews only requested capped via per-clause key",
+      "category": "reviews",
+      "count": 502,
+      "capped": true,
+      "breakdown": { "toAddress": 2, "requested": 500, "requestedCapped": 1 },
+      "expected": "2 reviews to address, 500+ reviews requested",
+      "segments": [
+        { "text": "2 reviews to address", "link": "reviews-to-address" },
+        { "text": ", " },
+        { "text": "500+ reviews requested", "link": "reviews-requested" }
+      ]
+    },
+    {
+      "name": "reviews capped fallback without per-clause keys",
+      "category": "reviews",
+      "count": 500,
+      "capped": true,
+      "breakdown": { "toAddress": 500, "requested": 0 },
+      "expected": "500+ reviews to address",
+      "segments": [
+        { "text": "500+ reviews to address", "link": "reviews-to-address" }
+      ]
+    },
+    {
+      "name": "reviews falls back when breakdown omitted",
+      "category": "reviews",
+      "count": 3,
+      "capped": true,
+      "expected": "3+ pending reviews",
+      "segments": [
+        { "text": "3+ pending reviews", "link": "primary" }
+      ]
+    },
+    {
+      "name": "chat empty",
+      "category": "chat",
+      "count": 0,
+      "capped": false,
+      "breakdown": { "unreadConversations": 0, "dms": 0, "mentions": 0 },
+      "expected": "Nothing Waiting",
+      "segments": null
+    },
+    {
+      "name": "chat unread singular without mentions",
+      "category": "chat",
+      "count": 1,
+      "capped": false,
+      "breakdown": { "unreadConversations": 1, "dms": 1, "mentions": 0 },
+      "expected": "1 unread conversation",
+      "segments": [
+        { "text": "1 unread conversation", "link": "chat-unread" }
+      ]
+    },
+    {
+      "name": "chat unread plural with mentions",
+      "category": "chat",
+      "count": 5,
+      "capped": false,
+      "breakdown": { "unreadConversations": 5, "dms": 1, "mentions": 2 },
+      "expected": "5 unread conversations, 2 with mentions",
+      "segments": [
+        { "text": "5 unread conversations", "link": "chat-unread" },
+        { "text": ", " },
+        { "text": "2 with mentions", "link": "chat-mentions" }
+      ]
+    },
+    {
+      "name": "chat unread with mentions and starred across projects",
+      "category": "chat",
+      "count": 5,
+      "capped": false,
+      "breakdown": { "unreadConversations": 5, "mentions": 3, "starredMessages": 4, "projects": 2 },
+      "expected": "5 unread conversations, 3 with mentions, 4 starred messages across 2 projects",
+      "segments": [
+        { "text": "5 unread conversations", "link": "chat-unread" },
+        { "text": ", " },
+        { "text": "3 with mentions", "link": "chat-mentions" },
+        { "text": ", " },
+        { "text": "4 starred messages", "link": "chat-starred" },
+        { "text": " across 2 projects" }
+      ]
+    },
+    {
+      "name": "chat zero unread with starred messages only",
+      "category": "chat",
+      "count": 0,
+      "capped": false,
+      "breakdown": { "unreadConversations": 0, "mentions": 0, "starredMessages": 1, "projects": 1 },
+      "expected": "1 starred message across 1 project",
+      "segments": [
+        { "text": "1 starred message", "link": "chat-starred" },
+        { "text": " across 1 project" }
+      ]
+    },
+    {
+      "name": "chat unread with starred and no mentions",
+      "category": "chat",
+      "count": 2,
+      "capped": false,
+      "breakdown": { "unreadConversations": 2, "mentions": 0, "starredMessages": 3, "projects": 2 },
+      "expected": "2 unread conversations, 3 starred messages across 2 projects",
+      "segments": [
+        { "text": "2 unread conversations", "link": "chat-unread" },
+        { "text": ", " },
+        { "text": "3 starred messages", "link": "chat-starred" },
+        { "text": " across 2 projects" }
+      ]
+    },
+    {
+      "name": "chat unread with capped starred messages across projects",
+      "category": "chat",
+      "count": 2,
+      "capped": false,
+      "breakdown": { "unreadConversations": 2, "mentions": 0, "starredMessages": 4, "starredMessagesCapped": 1, "projects": 2 },
+      "expected": "2 unread conversations, 4+ starred messages across 2 projects",
+      "segments": [
+        { "text": "2 unread conversations", "link": "chat-unread" },
+        { "text": ", " },
+        { "text": "4+ starred messages", "link": "chat-starred" },
+        { "text": " across 2 projects" }
+      ]
+    },
+    {
+      "name": "chat zero projects drops across clause",
+      "category": "chat",
+      "count": 2,
+      "capped": false,
+      "breakdown": { "unreadConversations": 2, "mentions": 0, "projects": 0 },
+      "expected": "2 unread conversations",
+      "segments": [
+        { "text": "2 unread conversations", "link": "chat-unread" }
+      ]
+    },
+    {
+      "name": "chat falls back to count when breakdown omitted",
+      "category": "chat",
+      "count": 3,
+      "capped": true,
+      "expected": "3+ unread conversations",
+      "segments": [
+        { "text": "3+ unread conversations", "link": "chat-unread" }
+      ]
+    },
+    {
+      "name": "unknown category empty",
+      "category": "other",
+      "count": 0,
+      "capped": false,
+      "expected": "Nothing Waiting",
+      "segments": null
+    },
+    {
+      "name": "unknown category plural",
+      "category": "other",
+      "count": 2,
+      "capped": false,
+      "expected": "2 items waiting",
+      "segments": [
+        { "text": "2 items waiting", "link": "primary" }
+      ]
+    },
+    {
+      "name": "merged secrets empty",
+      "category": "secrets",
+      "count": 0,
+      "capped": false,
+      "breakdown": { "secretRequests": 0, "agents": 0, "pendingSecrets": 0, "projects": 0 },
+      "expected": "Nothing Waiting",
+      "segments": null
+    },
+    {
+      "name": "merged secrets both plural with agents and projects",
+      "category": "secrets",
+      "count": 8,
+      "capped": false,
+      "breakdown": { "secretRequests": 5, "agents": 2, "pendingSecrets": 3, "projects": 2 },
+      "expected": "5 secret requests from 2 agents, 3 pending secrets to approve, across 2 projects",
+      "segments": [
+        { "text": "5 secret requests", "link": "secrets-requests" },
+        { "text": " from 2 agents, " },
+        { "text": "3 pending secrets", "link": "secrets-pending" },
+        { "text": " to approve, across 2 projects" }
+      ]
+    },
+    {
+      "name": "merged secrets both singular",
+      "category": "secrets",
+      "count": 2,
+      "capped": false,
+      "breakdown": { "secretRequests": 1, "agents": 1, "pendingSecrets": 1, "projects": 1 },
+      "expected": "1 secret request from 1 agent, 1 pending secret to approve, across 1 project",
+      "segments": [
+        { "text": "1 secret request", "link": "secrets-requests" },
+        { "text": " from 1 agent, " },
+        { "text": "1 pending secret", "link": "secrets-pending" },
+        { "text": " to approve, across 1 project" }
+      ]
+    },
+    {
+      "name": "merged secrets requests only with agents and projects",
+      "category": "secrets",
+      "count": 3,
+      "capped": false,
+      "breakdown": { "secretRequests": 3, "agents": 2, "pendingSecrets": 0, "projects": 2 },
+      "expected": "3 secret requests from 2 agents, across 2 projects",
+      "segments": [
+        { "text": "3 secret requests", "link": "secrets-requests" },
+        { "text": " from 2 agents, across 2 projects" }
+      ]
+    },
+    {
+      "name": "merged secrets pending only with projects",
+      "category": "secrets",
+      "count": 1,
+      "capped": false,
+      "breakdown": { "secretRequests": 0, "agents": 0, "pendingSecrets": 1, "projects": 1 },
+      "expected": "1 pending secret to approve, across 1 project",
+      "segments": [
+        { "text": "1 pending secret", "link": "secrets-pending" },
+        { "text": " to approve, across 1 project" }
+      ]
+    },
+    {
+      "name": "merged secrets drops zero agents and zero projects",
+      "category": "secrets",
+      "count": 4,
+      "capped": false,
+      "breakdown": { "secretRequests": 2, "agents": 0, "pendingSecrets": 2, "projects": 0 },
+      "expected": "2 secret requests, 2 pending secrets to approve",
+      "segments": [
+        { "text": "2 secret requests", "link": "secrets-requests" },
+        { "text": ", " },
+        { "text": "2 pending secrets", "link": "secrets-pending" },
+        { "text": " to approve" }
+      ]
+    },
+    {
+      "name": "merged secrets capped independently",
+      "category": "secrets",
+      "count": 100,
+      "capped": true,
+      "breakdown": {
+        "secretRequests": 50,
+        "secretRequestsCapped": 1,
+        "agents": 4,
+        "pendingSecrets": 50,
+        "pendingSecretsCapped": 1,
+        "projects": 3
+      },
+      "expected": "50+ secret requests from 4 agents, 50+ pending secrets to approve, across 3 projects",
+      "segments": [
+        { "text": "50+ secret requests", "link": "secrets-requests" },
+        { "text": " from 4 agents, " },
+        { "text": "50+ pending secrets", "link": "secrets-pending" },
+        { "text": " to approve, across 3 projects" }
+      ]
+    },
+    {
+      "name": "merged secrets only pending capped",
+      "category": "secrets",
+      "count": 50,
+      "capped": true,
+      "breakdown": {
+        "secretRequests": 0,
+        "pendingSecrets": 50,
+        "pendingSecretsCapped": 1,
+        "projects": 2
+      },
+      "expected": "50+ pending secrets to approve, across 2 projects",
+      "segments": [
+        { "text": "50+ pending secrets", "link": "secrets-pending" },
+        { "text": " to approve, across 2 projects" }
+      ]
+    }
+  ]
+}

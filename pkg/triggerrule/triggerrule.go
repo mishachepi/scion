@@ -20,6 +20,7 @@ package triggerrule
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -36,14 +37,20 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/celengine"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/hubfire"
 	"github.com/GoogleCloudPlatform/scion/pkg/ruleengine"
+	"github.com/GoogleCloudPlatform/scion/pkg/rulefacts"
 )
 
 // Trigger rule consumer and environment identifiers.
 const (
 	ConsumerName       = "trigger"
 	EnvironmentName    = "trigger"
-	EnvironmentVersion = 2
+	EnvironmentVersion = 3
 )
+
+// EventObjectTypeName is the declared CEL object type name for the top-level
+// `event` root in trigger env v3 (R4 Amendment A2: "trigger.Event", keeping
+// "trigger_chat.Event" intact for nested event.message.event).
+var EventObjectTypeName = rulefacts.EnvTypeName(EnvironmentName, "Event")
 
 // Stage 1 trigger rule limits (§7.2, §4.2, §4.4, §8.1; mixed-rule-arrays §2.1, §6).
 const (
@@ -72,13 +79,14 @@ const (
 	Stage1CacheMaxBytesPerProject = 256 << 10 // 256 KiB (1/4 of DefaultCacheMaxBytes)
 )
 
-// MatchResult outcome classes (§3.1).
+// MatchResult outcome classes (§3.1; dry-run simulate §3.1).
 const (
-	MatchClassMatched   = "matched"
-	MatchClassFalse     = "false"
-	MatchClassUncertain = "uncertain"
-	MatchClassFailed    = "failed"
-	MatchClassBudget    = "budget"
+	MatchClassMatched      = "matched"
+	MatchClassFalse        = "false"
+	MatchClassUncertain    = "uncertain"
+	MatchClassFailed       = "failed"
+	MatchClassBudget       = "budget"
+	MatchClassNotEvaluated = "not_evaluated"
 )
 
 // Closed content-free MatchResult.Reason codes (separate from MatchResult.Class
@@ -91,6 +99,7 @@ const (
 	MatchReasonEvalFailed             = "eval_failed"
 	MatchReasonCompileError           = "compile_error"
 	MatchReasonUnsupportedDialect     = "unsupported_dialect"
+	MatchReasonNotEvaluated           = "not_evaluated"
 )
 
 // Dialect-level FailedError / UncertainError reason codes mirrored here so
@@ -104,14 +113,33 @@ const (
 	// System One uncertainty and provider failure reasons (mixed-rule-arrays §5,
 	// pkg/systemone/provider).
 	reasonSystemOneAbstain             = "abstain"
+	reasonSystemOneAbstained           = "abstained"
 	reasonSystemOneTie                 = "tie"
+	reasonSystemOneBelowThreshold      = "below_threshold"
+	reasonSystemOneNoEligibleInstance  = "no_eligible_instance"
+	reasonSystemOneCapacity            = "capacity"
+	reasonSystemOneCircuitOpen         = "circuit_open"
+	reasonSystemOneUnavailable         = "unavailable"
+	reasonSystemOneInputTooLarge       = "input_too_large"
+	reasonSystemOneAuth                = "auth"
+	reasonSystemOneEgressRefused       = "egress_refused"
+	reasonSystemOneMalformedResponse   = "malformed_response"
+	reasonSystemOneProviderRefused     = "provider_refused"
+	reasonSystemOneContentBlocked      = "content_blocked"
+	reasonSystemOneModelMismatch       = "model_mismatch"
+	reasonSystemOneThresholdUnval      = "threshold_unvalidated"
 	reasonSystemOneProviderError       = "provider_error"
 	reasonSystemOneProviderUnavailable = "provider_unavailable"
 	reasonSystemOneRateLimited         = "rate_limited"
+	reasonSystemOneUnsupported         = "unsupported"
+	reasonSystemOneInvalidRequest      = "invalid_request"
+	reasonSystemOneInternal            = "internal"
+	reasonSystemOneDialectDisabled     = "dialect_disabled"
 )
 
 var allowedMatchReasons = map[string]bool{
 	celengine.ReasonMissingInput:           true,
+	celengine.ReasonInvalidActivation:      true,
 	celengine.ReasonCostLimit:              true,
 	celengine.ReasonTimeout:                true,
 	celengine.ReasonCanceled:               true,
@@ -135,13 +163,32 @@ var allowedMatchReasons = map[string]bool{
 	MatchReasonEvalFailed:                  true,
 	MatchReasonCompileError:                true,
 	MatchReasonUnsupportedDialect:          true,
+	MatchReasonNotEvaluated:                true,
 	reasonUninitializedProgram:             true,
 	reasonInvalidCompiledProgram:           true,
 	reasonSystemOneAbstain:                 true,
+	reasonSystemOneAbstained:               true,
 	reasonSystemOneTie:                     true,
+	reasonSystemOneBelowThreshold:          true,
+	reasonSystemOneNoEligibleInstance:      true,
+	reasonSystemOneCapacity:                true,
+	reasonSystemOneCircuitOpen:             true,
+	reasonSystemOneUnavailable:             true,
+	reasonSystemOneInputTooLarge:           true,
+	reasonSystemOneAuth:                    true,
+	reasonSystemOneEgressRefused:           true,
+	reasonSystemOneMalformedResponse:       true,
+	reasonSystemOneProviderRefused:         true,
+	reasonSystemOneContentBlocked:          true,
+	reasonSystemOneModelMismatch:           true,
+	reasonSystemOneThresholdUnval:          true,
 	reasonSystemOneProviderError:           true,
 	reasonSystemOneProviderUnavailable:     true,
 	reasonSystemOneRateLimited:             true,
+	reasonSystemOneUnsupported:             true,
+	reasonSystemOneInvalidRequest:          true,
+	reasonSystemOneInternal:                true,
+	reasonSystemOneDialectDisabled:         true,
 }
 
 func sanitizeMatchReason(code, fallback string) string {
@@ -177,13 +224,78 @@ func SafeDialectName(d string) string {
 // RuleTraceElement records the content-free evaluation outcome of a single
 // match_rules element (§5).
 type RuleTraceElement struct {
-	Index      int           `json:"i"`
-	Dialect    string        `json:"dialect"`
-	Class      string        `json:"class"`
-	Reason     string        `json:"reason,omitempty"`
-	DurationMs int64         `json:"duration_ms"`
-	Provenance string        `json:"provenance,omitempty"`
-	Elapsed    time.Duration `json:"-"`
+	Index          int            `json:"i"`
+	Dialect        string         `json:"dialect"`
+	Class          string         `json:"class"`
+	Reason         string         `json:"reason,omitempty"`
+	DurationMs     int64          `json:"duration_ms"`
+	Provenance     string         `json:"provenance,omitempty"`
+	ProvenanceData map[string]any `json:"-"`
+	Elapsed        time.Duration  `json:"-"`
+}
+
+// MarshalJSON serializes RuleTraceElement, emitting ProvenanceData as a JSON
+// object under "provenance" when present and otherwise preserving legacy string
+// Provenance for exact byte parity with Stage 1 traces.
+func (e RuleTraceElement) MarshalJSON() ([]byte, error) {
+	type wire struct {
+		Index      int    `json:"i"`
+		Dialect    string `json:"dialect"`
+		Class      string `json:"class"`
+		Reason     string `json:"reason,omitempty"`
+		DurationMs int64  `json:"duration_ms"`
+		Provenance any    `json:"provenance,omitempty"`
+	}
+	w := wire{
+		Index:      e.Index,
+		Dialect:    e.Dialect,
+		Class:      e.Class,
+		Reason:     e.Reason,
+		DurationMs: e.DurationMs,
+	}
+	if len(e.ProvenanceData) > 0 {
+		w.Provenance = e.ProvenanceData
+	} else if e.Provenance != "" {
+		w.Provenance = e.Provenance
+	}
+	return json.Marshal(w)
+}
+
+// UnmarshalJSON decodes RuleTraceElement, accepting either a legacy string
+// "provenance" or a structured JSON object "provenance".
+func (e *RuleTraceElement) UnmarshalJSON(data []byte) error {
+	type wire struct {
+		Index      int             `json:"i"`
+		Dialect    string          `json:"dialect"`
+		Class      string          `json:"class"`
+		Reason     string          `json:"reason,omitempty"`
+		DurationMs int64           `json:"duration_ms"`
+		Provenance json.RawMessage `json:"provenance,omitempty"`
+	}
+	var w wire
+	if err := json.Unmarshal(data, &w); err != nil {
+		return err
+	}
+	e.Index = w.Index
+	e.Dialect = w.Dialect
+	e.Class = w.Class
+	e.Reason = w.Reason
+	e.DurationMs = w.DurationMs
+	e.Provenance = ""
+	e.ProvenanceData = nil
+	if trimmed := bytes.TrimSpace(w.Provenance); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		switch trimmed[0] {
+		case '"':
+			if err := json.Unmarshal(trimmed, &e.Provenance); err != nil {
+				return err
+			}
+		case '{':
+			if err := json.Unmarshal(trimmed, &e.ProvenanceData); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // RuleTrace records the content-free per-element trace and unexecuted element
@@ -226,6 +338,11 @@ func EncodeRuleTrace(trace RuleTrace) string {
 	for i, el := range trace.Elements {
 		el.Dialect = SafeDialectName(el.Dialect)
 		el.Provenance = sanitizeTraceProvenance(el.Provenance)
+		if len(el.ProvenanceData) > 0 {
+			cp := make(map[string]any, len(el.ProvenanceData))
+			maps.Copy(cp, el.ProvenanceData)
+			el.ProvenanceData = cp
+		}
 		if el.Reason != "" && !allowedMatchReasons[el.Reason] {
 			if el.Class == MatchClassUncertain {
 				el.Reason = MatchReasonUncertain
@@ -240,6 +357,7 @@ func EncodeRuleTrace(trace RuleTrace) string {
 	}
 	for i := range work.Elements {
 		work.Elements[i].Provenance = ""
+		work.Elements[i].ProvenanceData = nil
 		if raw, err := json.Marshal(work); err == nil && len(raw) <= MaxRuleTraceBytes {
 			return string(raw)
 		}
@@ -305,14 +423,37 @@ func (r Rule) normalizedDialect() string {
 	return d
 }
 
-// Env returns the load-bearing trigger CEL Environment (Version 2, Stage 1 §7.1;
-// Stage 3 §4.3 adds event.lists).
+// Env returns the load-bearing trigger CEL Environment (Version 3, R4-1 + A1 + A2):
+// `event` is declared as the typed object `trigger.Event` reusing
+// rulefacts.TypeSet(ScopeTriggerChat) verbatim, while `trigger` remains map(string, dyn).
 func Env() celengine.Environment {
+	types := append([]celengine.ObjectTypeDecl(nil), rulefacts.TypeSet(rulefacts.ScopeTriggerChat)...)
+	types = append(types, celengine.ObjectTypeDecl{
+		Name: EventObjectTypeName,
+		Fields: map[string]celengine.Type{
+			"id":          celengine.String(),
+			"type":        celengine.String(),
+			"subject":     celengine.String(),
+			"occurred_at": celengine.Timestamp(),
+			"received_at": celengine.Timestamp(),
+			"source":      celengine.Object(rulefacts.ScopedTypeName(rulefacts.ScopeTriggerChat, "EventSource")),
+			"attributes":  celengine.Map(celengine.String(), celengine.String()),
+			"lists":       celengine.Map(celengine.String(), celengine.List(celengine.String())),
+			"payload":     celengine.Map(celengine.String(), celengine.Dyn()),
+			"message":     celengine.Object(rulefacts.ScopedTypeName(rulefacts.ScopeTriggerChat, "Message")),
+			"actor":       celengine.Object(rulefacts.ScopedTypeName(rulefacts.ScopeTriggerChat, "End")),
+			"target":      celengine.Object(rulefacts.ScopedTypeName(rulefacts.ScopeTriggerChat, "End")),
+		},
+	})
+	slices.SortFunc(types, func(a, b celengine.ObjectTypeDecl) int {
+		return cmp.Compare(a.Name, b.Name)
+	})
 	return celengine.Environment{
 		Name:    EnvironmentName,
 		Version: EnvironmentVersion,
+		Types:   types,
 		Variables: []celengine.Variable{
-			{Name: "event", Type: celengine.Map(celengine.String(), celengine.Dyn())},
+			{Name: "event", Type: celengine.Object(EventObjectTypeName)},
 			{Name: "trigger", Type: celengine.Map(celengine.String(), celengine.Dyn())},
 		},
 		Extensions: []celengine.Extension{celengine.ExtensionStrings},
@@ -414,6 +555,9 @@ func (r *Rules) CompileMatch(ctx context.Context, rule Rule) error {
 		return nil
 	}
 	_, err := r.engine.Compile(ctx, dialect, rule.Expr, ruleengine.KindFilter, matchEnvRef())
+	if err != nil && dialect == ruleengine.DialectCEL {
+		return rulefacts.FormatCompileError(rulefacts.ScopeTriggerChat, err)
+	}
 	return err
 }
 
@@ -429,7 +573,54 @@ func (r *Rules) CompileSubject(ctx context.Context, rule Rule) error {
 		return nil
 	}
 	_, err := r.engine.Compile(ctx, dialect, rule.Expr, ruleengine.KindSubject, subjectEnvRef())
+	if err != nil && dialect == ruleengine.DialectCEL {
+		return rulefacts.FormatCompileError(rulefacts.ScopeTriggerChat, err)
+	}
 	return err
+}
+
+// LintMatch runs non-blocking advisory lint checks (such as dyn() erasure on
+// declared object types, ptone/scion#10022) against a match rule. It returns
+// compile errors only if the rule itself fails to compile; advisory findings
+// are returned in the warnings slice and never as an error.
+func (r *Rules) LintMatch(ctx context.Context, rule Rule) ([]celengine.LintWarning, error) {
+	dialect := rule.normalizedDialect()
+	if _, err := r.engine.DialectFor(ConsumerName, dialect); err != nil {
+		return nil, err
+	}
+	if rule.Expr == "" || dialect != ruleengine.DialectCEL {
+		return nil, nil
+	}
+	compiled, err := r.engine.Compile(ctx, dialect, rule.Expr, ruleengine.KindFilter, matchEnvRef())
+	if err != nil {
+		return nil, rulefacts.FormatCompileError(rulefacts.ScopeTriggerChat, err)
+	}
+	prog, ok := compiled.Rep().(celengine.Program)
+	if !ok {
+		return nil, nil
+	}
+	return prog.LintDynOnDeclaredObject(), nil
+}
+
+// LintSubject runs non-blocking advisory lint checks against a subject rule.
+// Advisory findings are returned in the warnings slice and never as an error.
+func (r *Rules) LintSubject(ctx context.Context, rule Rule) ([]celengine.LintWarning, error) {
+	dialect := rule.normalizedDialect()
+	if _, err := r.engine.DialectFor(ConsumerName, dialect); err != nil {
+		return nil, err
+	}
+	if rule.Expr == "" || dialect != ruleengine.DialectCEL {
+		return nil, nil
+	}
+	compiled, err := r.engine.Compile(ctx, dialect, rule.Expr, ruleengine.KindSubject, subjectEnvRef())
+	if err != nil {
+		return nil, rulefacts.FormatCompileError(rulefacts.ScopeTriggerChat, err)
+	}
+	prog, ok := compiled.Rep().(celengine.Program)
+	if !ok {
+		return nil, nil
+	}
+	return prog.LintDynOnDeclaredObject(), nil
 }
 
 // Invalidate removes cached compiled programs for scope in dialect.
@@ -450,19 +641,22 @@ func (r *Rules) IsRegisteredDialect(dialect string) bool {
 	return slices.Contains(r.engine.Dialects(), strings.TrimSpace(dialect))
 }
 
-// Activation holds the pre-parsed event map so multiple candidate trigger rules
-// share one JSON parse per event (§6.3, F5).
+// Activation holds the pre-parsed typed event object so multiple candidate
+// trigger rules share one JSON parse per event (§6.3, F5; R4-1 env v3).
 type Activation struct {
 	eventID   string
 	projectID string
-	eventMap  map[string]any
+	eventObj  *rulefacts.Object
 	trigMap   map[string]any
 }
 
 // NewEventActivation parses ev.Payload once (when non-empty valid JSON) and
-// constructs a base Activation that can be rebound per candidate trigger via
-// WithTrigger. Per §7.1, if ev.Payload is empty or is not valid JSON,
-// event.payload is omitted from the activation so has(event.payload) is false.
+// constructs a base Activation carrying a typed trigger.Event object that can
+// be rebound per candidate trigger via WithTrigger. Per §7.1, if ev.Payload is
+// empty or is not valid JSON, event.payload is omitted from the activation so
+// has(event.payload) is false. When ev.FactsJSON is populated (for chat
+// events), the stored ProjectObjects(trigger_chat) snapshot is hydrated into
+// typed trigger_chat.{Message,End} objects on event.{message,actor,target}.
 func NewEventActivation(ev hubfire.FireEvent) (Activation, error) {
 	if len(ev.Payload) > MaxPayloadBytes {
 		return Activation{}, fmt.Errorf("triggerrule: payload length %d exceeds maximum %d bytes", len(ev.Payload), MaxPayloadBytes)
@@ -478,13 +672,19 @@ func NewEventActivation(ev hubfire.FireEvent) (Activation, error) {
 		lists[k] = cp
 	}
 
-	eventMap := map[string]any{
-		"id":   ev.ID,
-		"type": ev.Type,
-		"source": map[string]any{
-			"kind": ev.SourceKind,
-			"id":   ev.SourceID,
-		},
+	sourceFields := map[string]any{
+		"kind": ev.SourceKind,
+		"id":   ev.SourceID,
+	}
+	if name := strings.TrimSpace(attrs["endpoint_name"]); name != "" {
+		sourceFields["name"] = name
+	}
+	sourceObj := rulefacts.NewObject(rulefacts.ScopedTypeName(rulefacts.ScopeTriggerChat, "EventSource"), sourceFields)
+
+	eventFields := map[string]any{
+		"id":          ev.ID,
+		"type":        ev.Type,
+		"source":      sourceObj,
 		"subject":     ev.Subject,
 		"occurred_at": ev.OccurredAt.UTC(),
 		"received_at": ev.ReceivedAt.UTC(),
@@ -494,7 +694,19 @@ func NewEventActivation(ev hubfire.FireEvent) (Activation, error) {
 
 	if trimmed := bytes.TrimSpace(ev.Payload); len(trimmed) > 0 {
 		if parsedPayload, err := parseJSONPayload(trimmed); err == nil {
-			eventMap["payload"] = parsedPayload
+			if m, ok := parsedPayload.(map[string]any); ok {
+				eventFields["payload"] = m
+			}
+		}
+	}
+
+	if len(ev.FactsJSON) > 0 {
+		snapshotObjs, err := rulefacts.UnmarshalTriggerChatSnapshot(ev.FactsJSON, ev.MaxFactsBytes)
+		if err != nil {
+			return Activation{}, fmt.Errorf("triggerrule: invalid chat facts snapshot: %w", err)
+		}
+		for k, obj := range snapshotObjs {
+			eventFields[k] = obj
 		}
 	}
 
@@ -505,7 +717,7 @@ func NewEventActivation(ev hubfire.FireEvent) (Activation, error) {
 	return Activation{
 		eventID:   ev.ID,
 		projectID: ev.ProjectID,
-		eventMap:  eventMap,
+		eventObj:  rulefacts.NewObject(EventObjectTypeName, eventFields),
 	}.WithTrigger(tr), nil
 }
 
@@ -520,13 +732,13 @@ func NewActivation(ev hubfire.FireEvent, tr hubfire.FireTriggerRef) (Activation,
 	return base.WithTrigger(tr), nil
 }
 
-// WithTrigger returns a shallow copy of a sharing the already-parsed event map
-// while binding trigger.{id, name, project_id} to tr.
+// WithTrigger returns a shallow copy of a sharing the already-parsed event
+// object while binding trigger.{id, name, project_id} to tr.
 func (a Activation) WithTrigger(tr hubfire.FireTriggerRef) Activation {
 	return Activation{
 		eventID:   a.eventID,
 		projectID: a.projectID,
-		eventMap:  a.eventMap,
+		eventObj:  a.eventObj,
 		trigMap: map[string]any{
 			"id":         tr.ID,
 			"name":       tr.Name,
@@ -537,7 +749,7 @@ func (a Activation) WithTrigger(tr hubfire.FireTriggerRef) Activation {
 
 func (a Activation) toMap() map[string]any {
 	return map[string]any{
-		"event":   a.eventMap,
+		"event":   a.eventObj,
 		"trigger": a.trigMap,
 	}
 }
@@ -597,9 +809,61 @@ func normalizeJSONNumbers(v any) (any, error) {
 type EvalOption func(*evalConfig)
 
 type evalConfig struct {
-	tracker        *ruleengine.BudgetTracker
-	compileTracker *ruleengine.BudgetTracker
-	onCompileMiss  func(dialect string)
+	tracker         *ruleengine.BudgetTracker
+	compileTracker  *ruleengine.BudgetTracker
+	onCompileMiss   func(dialect string)
+	payload         any
+	evalCompileCtx  func(context.Context) context.Context
+	errorProvenance func(error) map[string]any
+	dryRun          bool
+	now             func() time.Time
+}
+
+// WithNow injects a clock for rule evaluation and budget accounting. When nil,
+// time.Now is used.
+func WithNow(fn func() time.Time) EvalOption {
+	return func(c *evalConfig) {
+		c.now = fn
+	}
+}
+
+// WithPayload attaches a typed dialect payload (for example a systemone.Request
+// carrying the trigger-authorized ProjectID and bounded event Input) to
+// ruleengine.Input.Payload for I/O dialects evaluated inside MatchAllWithTrace.
+func WithPayload(payload any) EvalOption {
+	return func(c *evalConfig) {
+		c.payload = payload
+	}
+}
+
+// WithEvalCompileContext supplies a context wrapper used when compiling I/O
+// dialect elements during MatchAllWithTrace (for example systemone.WithEvalCompile
+// so live instance/allowlist checks execute during EvaluatePending with full
+// provenance rather than failing inside Compile).
+func WithEvalCompileContext(fn func(context.Context) context.Context) EvalOption {
+	return func(c *evalConfig) {
+		c.evalCompileCtx = fn
+	}
+}
+
+// WithErrorProvenance supplies an optional extractor that recovers compact,
+// content-free structured provenance from dialect evaluation errors (for
+// example systemone.EvaluationFrom -> CompactRuleTraceProvenance).
+func WithErrorProvenance(fn func(error) map[string]any) EvalOption {
+	return func(c *evalConfig) {
+		c.errorProvenance = fn
+	}
+}
+
+// WithDryRun evaluates match rules in dry-run mode: foreign/IO dialects (such
+// as system_one or any dialect declaring PerformsIO) are never compiled or
+// invoked; if reached after earlier elements pass, evaluation stops with
+// MatchClassNotEvaluated ("not_evaluated") and marks remaining elements
+// unexecuted.
+func WithDryRun() EvalOption {
+	return func(c *evalConfig) {
+		c.dryRun = true
+	}
 }
 
 // WithBudget attaches an aggregate per-event BudgetTracker (see NewEventBudget).
@@ -654,11 +918,15 @@ func (r *Rules) cachedCompileWithBudget(
 			return nil
 		}
 	}
-	compileStart := time.Now()
+	nowFn := cfg.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	compileStart := nowFn()
 	compiled, hit, err := r.engine.CachedCompileWithGate(ctx, dialect, scope, expr, kind, env, beforeCompile)
 	if !hit && err != ErrCompileBudgetExhausted {
 		if cfg.compileTracker != nil {
-			cfg.compileTracker.Charge(max(time.Since(compileStart), time.Duration(0)))
+			cfg.compileTracker.Charge(max(nowFn().Sub(compileStart), time.Duration(0)))
 		}
 		if cfg.onCompileMiss != nil {
 			cfg.onCompileMiss(SafeDialectName(dialect))
@@ -716,6 +984,7 @@ func (r *Rules) Match(ctx context.Context, scope celengine.CacheScope, rule Rule
 
 	dec, err := r.engine.Evaluate(ctx, compiled, ruleengine.Input{Activation: act.toMap()}, ruleengine.Budget{
 		Tracker: cfg.tracker,
+		Now:     cfg.now,
 	})
 	if err != nil {
 		return false, err
@@ -795,10 +1064,11 @@ func encodedMatchRulesLength(rules []Rule) int {
 // AND semantics (§3.1, §5), returning both the summary MatchResult and the
 // content-free per-element RuleTrace.
 //
-// Security L1 seam note (ptone/scion#8030): Stage 1 grants consumer "trigger"
-// only pure, no-I/O Grant("cel"), where celengine.Program.Eval enforces a
-// post-return wall-clock backstop. Admitting any second dialect to "trigger"
-// requires a post-return deadline check in ruleengine.Evaluate or that dialect.
+// Implemented as the trigger adapter over pkg/ruleengine's shared ChainRun
+// primitive (shared-rule-chain-design v1 §3.8, Amendment A1 §3/P8): both Inline
+// and IO domains share the caller context and per-event BudgetTracker, using
+// DefaultANDPolicy, NoopEnricher, and no reserved names, with explicit class
+// mapping back to MatchResult and RuleTrace.
 func (r *Rules) MatchAllWithTrace(
 	ctx context.Context,
 	scope celengine.CacheScope,
@@ -876,95 +1146,302 @@ func (r *Rules) MatchAllWithTrace(
 		}, trace, err
 	}
 
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	scope = normalizeTriggerScope(scope, act.projectID)
-	input := ruleengine.Input{Activation: act.toMap()}
-	lastDialect := ""
-	trace := RuleTrace{
-		Elements: make([]RuleTraceElement, 0, len(rules)),
+	input := ruleengine.Input{
+		Activation: act.toMap(),
+		Payload:    cfg.payload,
 	}
 
-	finishEarly := func(through int, dialect, cls, reason string, elapsed time.Duration, prov string, err error) (MatchResult, RuleTrace, error) {
-		safeDialect := SafeDialectName(dialect)
-		trace.Elements = append(trace.Elements, RuleTraceElement{
-			Index:      through,
-			Dialect:    safeDialect,
-			Class:      cls,
-			Reason:     reason,
-			DurationMs: max(elapsed.Milliseconds(), int64(0)),
-			Provenance: sanitizeTraceProvenance(prov),
-			Elapsed:    max(elapsed, time.Duration(0)),
-		})
-		trace.Unexecuted = unexecutedIndices(through, len(rules))
-		trace.BudgetRemainingMs = budgetRemainingMsPtr(cfg.tracker)
-		return MatchResult{
-			Matched: false,
-			Through: through,
-			Dialect: safeDialect,
-			Class:   cls,
-			Reason:  reason,
-		}, trace, err
+	// Build the Chain for the valid prefix of rules. Any trigger-level defect
+	// (empty expr, >MaxMatchRuleBytes, or un-admitted dialect) at index k stops
+	// prefix construction so elements 0..k-1 still run in strict author order
+	// through ChainRun and the defect at k is surfaced only if all earlier
+	// elements pass (preserving exact short-circuit and trace parity).
+	type prefixDefect struct {
+		index        int
+		dialect      string
+		err          error
+		notEvaluated bool
+	}
+	var defect *prefixDefect
+
+	onMiss := func(d string) {
+		if cfg.onCompileMiss != nil {
+			cfg.onCompileMiss(SafeDialectName(d))
+		}
 	}
 
+	elements := make([]ruleengine.ChainElement, 0, len(rules))
 	for i, elem := range rules {
 		through := i + 1
 		rawDialect := elem.normalizedDialect()
 		dialect := SafeDialectName(rawDialect)
 
-		if ctx != nil {
-			if err := ctx.Err(); err != nil {
-				fErr := &ruleengine.FailedError{Reason: celengine.ReasonCanceled, Cause: err}
-				return finishEarly(through, dialect, MatchClassFailed, celengine.ReasonCanceled, 0, "", fErr)
-			}
-		}
-		if cfg.tracker != nil && cfg.tracker.Exhausted() {
-			return finishEarly(through, dialect, MatchClassBudget, MatchReasonBudgetExhausted, 0, "", ruleengine.ErrBudgetExhausted)
-		}
-
 		if strings.TrimSpace(elem.Expr) == "" {
-			return finishEarly(through, dialect, MatchClassFailed, MatchReasonCorruptRules, 0, "", ErrCorruptMatchRules)
+			defect = &prefixDefect{index: through, dialect: dialect, err: ErrCorruptMatchRules}
+			break
 		}
 		if len(elem.Expr) > MaxMatchRuleBytes {
-			err := &corruptRuleSizeError{detail: fmt.Sprintf("element %d length %d exceeds maximum %d", through, len(elem.Expr), MaxMatchRuleBytes)}
-			return finishEarly(through, dialect, MatchClassFailed, celengine.CategorySize, 0, "", err)
+			defect = &prefixDefect{
+				index:   through,
+				dialect: dialect,
+				err:     &corruptRuleSizeError{detail: fmt.Sprintf("element %d length %d exceeds maximum %d", through, len(elem.Expr), MaxMatchRuleBytes)},
+			}
+			break
 		}
-
+		if cfg.dryRun && rawDialect == "system_one" {
+			// Dry run never compiles or invokes System One elements (test-events-and-simulate-design §2, §3.1).
+			defect = &prefixDefect{index: through, dialect: dialect, notEvaluated: true}
+			break
+		}
 		d, err := r.engine.DialectFor(ConsumerName, rawDialect)
 		if err != nil {
-			cls, reason := classifyMatchError(err)
-			return finishEarly(through, dialect, cls, reason, 0, "", err)
+			defect = &prefixDefect{index: through, dialect: dialect, err: err}
+			break
 		}
-
-		// O2 / 3a F2 & SEC-3b2-01: compile time on a cache miss is NOT charged
-		// to cfg.tracker (eval budget); it is bounded by cfg.compileTracker,
-		// while cache hits continue evaluating even after compile exhaustion (R3).
-		compiled, err := r.cachedCompileWithBudget(ctx, rawDialect, scope, elem.Expr, ruleengine.KindFilter, matchEnvRef(), cfg)
-		if err != nil {
-			cls, reason := classifyMatchError(err)
-			return finishEarly(through, dialect, cls, reason, 0, "", err)
+		if d.Declares().PerformsIO {
+			if cfg.dryRun {
+				// Dry run never compiles or invokes IO/foreign dialects (test-events-and-simulate-design §3.1).
+				defect = &prefixDefect{index: through, dialect: dialect, notEvaluated: true}
+				break
+			}
+			// IO elements are pre-compiled in pure spec form (A1 §4 / P18) and
+			// execute synchronously via EvaluatePending on reach. Live instance,
+			// allowlist, enabled, and admission checks run in EvaluatePending.
+			compileCtx := ctx
+			if cfg.evalCompileCtx != nil {
+				compileCtx = cfg.evalCompileCtx(ctx)
+			}
+			compiled, cErr := r.cachedCompileWithBudget(compileCtx, rawDialect, scope, elem.Expr, ruleengine.KindFilter, matchEnvRef(), cfg)
+			if cErr != nil {
+				defect = &prefixDefect{index: through, dialect: dialect, err: cErr}
+				break
+			}
+			elements = append(elements, ruleengine.ChainElement{
+				Index:    through,
+				Dialect:  rawDialect,
+				Kind:     ruleengine.KindFilter,
+				Compiled: compiled,
+			})
+			continue
 		}
-
-		evalStart := time.Now()
-		dec, err := r.engine.Evaluate(ctx, compiled, input, ruleengine.Budget{
-			MaxEvalTime: d.Declares().MaxEvalTime,
-			Tracker:     cfg.tracker,
+		elements = append(elements, ruleengine.ChainElement{
+			Index:   through,
+			Dialect: rawDialect,
+			Kind:    ruleengine.KindFilter,
+			Source: &ruleengine.ChainElementSource{
+				Expr:          elem.Expr,
+				Scope:         scope,
+				Kind:          ruleengine.KindFilter,
+				EnvRef:        matchEnvRef(),
+				EnvVersion:    EnvironmentVersion,
+				CompileBudget: cfg.compileTracker,
+				OnCompileMiss: onMiss,
+			},
 		})
-		evalElapsed := max(time.Since(evalStart), time.Duration(0))
-		if err != nil {
-			cls, reason := classifyMatchError(err)
-			return finishEarly(through, dialect, cls, reason, evalElapsed, dec.Trace, err)
+	}
+
+	dom := ruleengine.Domain{
+		Ctx:    ctx,
+		Budget: ruleengine.Budget{Tracker: cfg.tracker, Now: cfg.now},
+	}
+	run, err := r.engine.NewChainRun(
+		ruleengine.ChainDomains{Inline: dom, IO: dom},
+		ruleengine.Chain{Elements: elements},
+		input,
+		ruleengine.ChainLimits{MaxElements: MaxMatchRules, MaxTraceBytes: MaxRuleTraceBytes},
+		ruleengine.DefaultANDPolicy,
+		ruleengine.NoopEnricher{},
+		nil,
+	)
+	if err != nil {
+		dialect := SafeDialectName(rules[0].normalizedDialect())
+		cls, reason := classifyMatchError(err)
+		trace := RuleTrace{
+			Elements: []RuleTraceElement{{
+				Index:   1,
+				Dialect: dialect,
+				Class:   cls,
+				Reason:  reason,
+			}},
+			Unexecuted:        unexecutedIndices(1, len(rules)),
+			BudgetRemainingMs: budgetRemainingMsPtr(cfg.tracker),
 		}
-		if !dec.Bool {
-			return finishEarly(through, dialect, MatchClassFalse, "", evalElapsed, dec.Trace, nil)
+		return MatchResult{
+			Matched: false,
+			Through: 1,
+			Dialect: dialect,
+			Class:   cls,
+			Reason:  reason,
+		}, trace, err
+	}
+
+	for {
+		_, pend, done, nextErr := run.Next()
+		if nextErr != nil {
+			dialect := SafeDialectName(rules[0].normalizedDialect())
+			cls, reason := classifyMatchError(nextErr)
+			return MatchResult{
+				Matched: false,
+				Through: 1,
+				Dialect: dialect,
+				Class:   cls,
+				Reason:  reason,
+			}, RuleTrace{}, nextErr
+		}
+		if pend != nil {
+			if evalErr := r.engine.EvaluatePending(pend); evalErr != nil {
+				dialect := SafeDialectName(pend.Dialect())
+				cls, reason := classifyMatchError(evalErr)
+				return MatchResult{
+					Matched: false,
+					Through: pend.Index(),
+					Dialect: dialect,
+					Class:   cls,
+					Reason:  reason,
+				}, RuleTrace{}, evalErr
+			}
+			if _, resErr := run.Resume(); resErr != nil {
+				dialect := SafeDialectName(pend.Dialect())
+				cls, reason := classifyMatchError(resErr)
+				return MatchResult{
+					Matched: false,
+					Through: pend.Index(),
+					Dialect: dialect,
+					Class:   cls,
+					Reason:  reason,
+				}, RuleTrace{}, resErr
+			}
+			continue
+		}
+		if done {
+			break
+		}
+	}
+
+	chainRes, _ := run.Result()
+	trace := RuleTrace{
+		Elements: make([]RuleTraceElement, 0, len(rules)),
+	}
+	lastDialect := ""
+	var decidingErr error
+	var decidingCls, decidingReason string
+
+	for _, step := range chainRes.Steps {
+		safeDialect := SafeDialectName(step.Dialect)
+		cls, reason, stepErr := mapStepOutcomeToTrigger(step)
+		var provData map[string]any
+		if step.Err != nil && cfg.errorProvenance != nil {
+			provData = cfg.errorProvenance(step.Err)
+		}
+		if len(provData) == 0 && len(step.Provenance) > 0 {
+			provData = projectChainStepProvenance(step.Provenance)
 		}
 		trace.Elements = append(trace.Elements, RuleTraceElement{
-			Index:      through,
-			Dialect:    dialect,
-			Class:      MatchClassMatched,
-			DurationMs: max(evalElapsed.Milliseconds(), int64(0)),
-			Provenance: sanitizeTraceProvenance(dec.Trace),
-			Elapsed:    evalElapsed,
+			Index:          step.Index,
+			Dialect:        safeDialect,
+			Class:          cls,
+			Reason:         reason,
+			DurationMs:     max(step.Elapsed.Milliseconds(), int64(0)),
+			Provenance:     sanitizeTraceProvenance(step.RawTrace),
+			ProvenanceData: provData,
+			Elapsed:        max(step.Elapsed, time.Duration(0)),
 		})
-		lastDialect = dialect
+		lastDialect = safeDialect
+		decidingCls = cls
+		decidingReason = reason
+		decidingErr = stepErr
+	}
+
+	if chainRes.Stopped {
+		through := chainRes.Deciding.Index
+		trace.Unexecuted = unexecutedIndices(through, len(rules))
+		trace.BudgetRemainingMs = budgetRemainingMsPtr(cfg.tracker)
+		return MatchResult{
+			Matched: false,
+			Through: through,
+			Dialect: lastDialect,
+			Class:   decidingCls,
+			Reason:  decidingReason,
+		}, trace, decidingErr
+	}
+
+	if defect != nil {
+		// Preserve pre-element cancel/budget check precedence before surfacing
+		// the element defect at defect.index.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			fErr := &ruleengine.FailedError{Reason: celengine.ReasonCanceled, Cause: ctxErr}
+			trace.Elements = append(trace.Elements, RuleTraceElement{
+				Index:   defect.index,
+				Dialect: defect.dialect,
+				Class:   MatchClassFailed,
+				Reason:  celengine.ReasonCanceled,
+			})
+			trace.Unexecuted = unexecutedIndices(defect.index, len(rules))
+			trace.BudgetRemainingMs = budgetRemainingMsPtr(cfg.tracker)
+			return MatchResult{
+				Matched: false,
+				Through: defect.index,
+				Dialect: defect.dialect,
+				Class:   MatchClassFailed,
+				Reason:  celengine.ReasonCanceled,
+			}, trace, fErr
+		}
+		if cfg.tracker != nil && cfg.tracker.Exhausted() {
+			trace.Elements = append(trace.Elements, RuleTraceElement{
+				Index:   defect.index,
+				Dialect: defect.dialect,
+				Class:   MatchClassBudget,
+				Reason:  MatchReasonBudgetExhausted,
+			})
+			trace.Unexecuted = unexecutedIndices(defect.index, len(rules))
+			trace.BudgetRemainingMs = budgetRemainingMsPtr(cfg.tracker)
+			return MatchResult{
+				Matched: false,
+				Through: defect.index,
+				Dialect: defect.dialect,
+				Class:   MatchClassBudget,
+				Reason:  MatchReasonBudgetExhausted,
+			}, trace, ruleengine.ErrBudgetExhausted
+		}
+
+		if defect.notEvaluated {
+			trace.Elements = append(trace.Elements, RuleTraceElement{
+				Index:   defect.index,
+				Dialect: defect.dialect,
+				Class:   MatchClassNotEvaluated,
+				Reason:  MatchReasonNotEvaluated,
+			})
+			trace.Unexecuted = unexecutedIndices(defect.index, len(rules))
+			trace.BudgetRemainingMs = budgetRemainingMsPtr(cfg.tracker)
+			return MatchResult{
+				Matched: false,
+				Through: defect.index,
+				Dialect: defect.dialect,
+				Class:   MatchClassNotEvaluated,
+				Reason:  MatchReasonNotEvaluated,
+			}, trace, nil
+		}
+
+		cls, reason := classifyMatchError(defect.err)
+		trace.Elements = append(trace.Elements, RuleTraceElement{
+			Index:   defect.index,
+			Dialect: defect.dialect,
+			Class:   cls,
+			Reason:  reason,
+		})
+		trace.Unexecuted = unexecutedIndices(defect.index, len(rules))
+		trace.BudgetRemainingMs = budgetRemainingMsPtr(cfg.tracker)
+		return MatchResult{
+			Matched: false,
+			Through: defect.index,
+			Dialect: defect.dialect,
+			Class:   cls,
+			Reason:  reason,
+		}, trace, defect.err
 	}
 
 	trace.BudgetRemainingMs = budgetRemainingMsPtr(cfg.tracker)
@@ -974,6 +1451,67 @@ func (r *Rules) MatchAllWithTrace(
 		Dialect: lastDialect,
 		Class:   MatchClassMatched,
 	}, trace, nil
+}
+
+// projectChainStepProvenance adapts engine-validated typed ChainRun step
+// provenance fields into the trigger rule_trace compact projection shape
+// (mapping answer_bool/answer_label -> answer and p_top_bps -> p_top).
+func projectChainStepProvenance(raw map[string]any) map[string]any {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(raw))
+	for k, v := range raw {
+		switch k {
+		case "answer_bool":
+			out["answer"] = v
+		case "answer_label":
+			out["answer"] = v
+		case "p_top_bps":
+			if bps, ok := v.(int64); ok {
+				out["p_top"] = float64(bps) / 10000.0
+			}
+		default:
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// mapStepOutcomeToTrigger explicitly maps engine-owned ruleengine.StepClass
+// values to trigger consumer MatchClass/Reason/error tuples (v1 §3.8).
+func mapStepOutcomeToTrigger(step ruleengine.StepOutcome) (class, reason string, err error) {
+	switch step.Class {
+	case ruleengine.StepClassPass:
+		return MatchClassMatched, "", nil
+	case ruleengine.StepClassFail:
+		return MatchClassFalse, "", nil
+	case ruleengine.StepClassUncertain:
+		if step.Err != nil {
+			cls, rsn := classifyMatchError(step.Err)
+			return cls, rsn, step.Err
+		}
+		return MatchClassUncertain, sanitizeMatchReason(step.Reason, MatchReasonUncertain), &ruleengine.UncertainError{Reason: step.Reason}
+	case ruleengine.StepClassBudget:
+		if step.Reason == ruleengine.ReasonCompileBudgetExhausted {
+			return MatchClassBudget, MatchReasonCompileBudgetExhausted, ErrCompileBudgetExhausted
+		}
+		if step.Err != nil {
+			return MatchClassBudget, MatchReasonBudgetExhausted, step.Err
+		}
+		return MatchClassBudget, MatchReasonBudgetExhausted, ruleengine.ErrBudgetExhausted
+	case ruleengine.StepClassCanceled:
+		if step.Err != nil {
+			return MatchClassFailed, celengine.ReasonCanceled, step.Err
+		}
+		return MatchClassFailed, celengine.ReasonCanceled, &ruleengine.FailedError{Reason: celengine.ReasonCanceled}
+	default:
+		if step.Err != nil {
+			cls, rsn := classifyMatchError(step.Err)
+			return cls, rsn, step.Err
+		}
+		return MatchClassFailed, sanitizeMatchReason(step.Reason, MatchReasonEvalFailed), &ruleengine.FailedError{Reason: step.Reason}
+	}
 }
 
 func classifyMatchError(err error) (class, reason string) {
@@ -1062,6 +1600,7 @@ func (r *Rules) Subject(ctx context.Context, scope celengine.CacheScope, rule Ru
 
 	dec, err := r.engine.Evaluate(ctx, compiled, ruleengine.Input{Activation: act.toMap()}, ruleengine.Budget{
 		Tracker: cfg.tracker,
+		Now:     cfg.now,
 	})
 	if err != nil {
 		return "", err

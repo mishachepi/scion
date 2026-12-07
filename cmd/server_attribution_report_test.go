@@ -182,7 +182,6 @@ func TestAttributionReport_MutationGuard(t *testing.T) {
 		assert.Equal(t, pre.ConversationID, post.ConversationID, "conversation_id mutated on message %s", msgID)
 		assert.Equal(t, pre.SenderID, post.SenderID, "sender_id mutated on message %s", msgID)
 		assert.Equal(t, pre.RecipientID, post.RecipientID, "recipient_id mutated on message %s", msgID)
-		assert.Equal(t, pre.ThreadID, post.ThreadID, "thread_id mutated on message %s", msgID)
 		assert.Equal(t, pre.Read, post.Read, "read flag mutated on message %s", msgID)
 		assert.Equal(t, pre.Msg, post.Msg, "message content mutated on message %s", msgID)
 	}
@@ -373,19 +372,17 @@ func TestAttributionReport_UnresolvableMessages(t *testing.T) {
 	recipientID := uuid.NewString()
 	msgID := uuid.NewString()
 
-	// Create a message with a malformed dm: thread_id that has valid UUIDs
-	// as sender/recipient but will fail DeriveConversationKey because the
-	// dm: prefix triggers parse validation which will fail on the malformed key.
+	// Create a message with an unknown principal kind ("bot") and valid UUIDs
+	// so DeriveConversationKey fails with an unresolvable principal error.
 	err := s.CreateMessage(ctx, &store.Message{
 		ID:          msgID,
 		ProjectID:   projectID,
-		Sender:      "user:" + senderID,
+		Sender:      "bot:" + senderID,
 		SenderID:    senderID,
 		Recipient:   "agent:" + recipientID,
 		RecipientID: recipientID,
 		Msg:         "unresolvable message",
 		Type:        "instruction",
-		ThreadID:    "dm:broken:key", // malformed dm: key
 		CreatedAt:   time.Now(),
 	})
 	require.NoError(t, err)
@@ -673,29 +670,18 @@ func TestAttributionReport_DerivationBehavioral(t *testing.T) {
 			wantSuccess: true,
 		},
 		{
-			name:        "malformed dm: prefix",
-			threadID:    "dm:broken:key",
-			senderKind:  "user",
+			name:        "unknown sender kind",
+			senderKind:  "bot",
 			senderID:    validSender,
 			recipKind:   "agent",
 			recipID:     validRecipient,
 			wantSuccess: false,
 		},
 		{
-			name:        "dm: key with non-canonical UUID",
-			threadID:    "dm:user:" + strings.ToUpper(validSender) + ":agent:" + validRecipient,
+			name:        "unknown recipient kind",
 			senderKind:  "user",
 			senderID:    validSender,
-			recipKind:   "agent",
-			recipID:     validRecipient,
-			wantSuccess: false,
-		},
-		{
-			name:        "unknown kind in dm: key",
-			threadID:    "dm:bot:" + validSender + ":user:" + validRecipient,
-			senderKind:  "user",
-			senderID:    validSender,
-			recipKind:   "agent",
+			recipKind:   "bot",
 			recipID:     validRecipient,
 			wantSuccess: false,
 		},
@@ -705,7 +691,6 @@ func TestAttributionReport_DerivationBehavioral(t *testing.T) {
 	// against the production DeriveConversationKey.
 	for _, tc := range cases {
 		_, _, _, err := messaging.DeriveConversationKey(messaging.KeyInputs{
-			ThreadID:      tc.threadID,
 			ProjectID:     uuid.NewString(),
 			SenderKind:    tc.senderKind,
 			SenderID:      tc.senderID,
@@ -736,7 +721,6 @@ func TestAttributionReport_DerivationBehavioral(t *testing.T) {
 			RecipientID: tc.recipID,
 			Msg:         "test",
 			Type:        "instruction",
-			ThreadID:    tc.threadID,
 			CreatedAt:   time.Now().Add(time.Duration(len(tc.name)) * time.Millisecond),
 		})
 		require.NoError(t, err, "seeding message for %s", tc.name)
@@ -745,82 +729,16 @@ func TestAttributionReport_DerivationBehavioral(t *testing.T) {
 	report, err := runAttributionReportForProject(ctx, s, projectID)
 	require.NoError(t, err)
 
-	// 1 success case → backfillable, 3 failure cases → unresolvable.
-	assert.Equal(t, 4, report.Total, "total")
+	// 1 success case → backfillable, 2 failure cases → unresolvable.
+	assert.Equal(t, 3, report.Total, "total")
 	assert.Equal(t, 1, report.Backfillable,
 		"exactly the case where DeriveConversationKey succeeds must be backfillable")
-	assert.Equal(t, 3, report.Unresolvable,
+	assert.Equal(t, 2, report.Unresolvable,
 		"all cases where DeriveConversationKey fails must be unresolvable")
 	assert.Equal(t, 0, report.NonUUIDPrincipal,
 		"all principals are valid UUIDs")
 	assert.Equal(t, 0, report.BroadcastNotBackfillable,
 		"no broadcasts in this test")
-}
-
-// --------------------------------------------------------------------------
-// Divergence 1: Thread messages with non-UUID principals (#1495)
-// --------------------------------------------------------------------------
-
-// TestAttributionReport_ThreadMessageNonUUIDPrincipal verifies that a thread
-// message whose principals are non-UUID is classified as Backfillable (via
-// thread identity / Case 2 of DeriveConversationKey), not as NonUUIDPrincipal.
-//
-// Before the fix, the report checked !senderIsUUID || !recipientIsUUID BEFORE
-// attempting DeriveConversationKey, rejecting thread messages with non-UUID
-// principals as permanently unattributable. The production backfill, however,
-// successfully stamps them through thread key derivation.
-func TestAttributionReport_ThreadMessageNonUUIDPrincipal(t *testing.T) {
-	ctx := context.Background()
-	s := newTestStore(t)
-	projectID := seedBackfillProject(t, ctx, s)
-
-	federatedSender := "https://accounts.google.com:subject123"
-	recipientID := uuid.NewString()
-	threadID := "some-thread-id" // non-dm: thread → Case 2 in DeriveConversationKey
-
-	// Verify ground truth: DeriveConversationKey succeeds for this input
-	// via Case 2 (thread key), despite non-UUID sender.
-	_, _, _, err := messaging.DeriveConversationKey(messaging.KeyInputs{
-		ThreadID:      threadID,
-		ProjectID:     projectID,
-		SenderKind:    "user",
-		SenderID:      federatedSender,
-		RecipientKind: "agent",
-		RecipientID:   recipientID,
-	})
-	require.NoError(t, err, "ground truth: thread message with non-UUID principal must succeed derivation")
-
-	// Seed the thread message with non-UUID sender.
-	msgID := uuid.NewString()
-	err = s.CreateMessage(ctx, &store.Message{
-		ID:          msgID,
-		ProjectID:   projectID,
-		Sender:      "user:" + federatedSender,
-		SenderID:    federatedSender,
-		Recipient:   "agent:" + recipientID,
-		RecipientID: recipientID,
-		Msg:         "thread message with federated sender",
-		Type:        "instruction",
-		ThreadID:    threadID,
-		CreatedAt:   time.Now(),
-	})
-	require.NoError(t, err)
-
-	report, err := runAttributionReportForProject(ctx, s, projectID)
-	require.NoError(t, err)
-
-	assert.Equal(t, 1, report.Total, "total")
-	assert.Equal(t, 0, report.Attributed, "attributed")
-	assert.Equal(t, 1, report.Backfillable,
-		"thread message with non-UUID principal must be backfillable via thread identity")
-	assert.Equal(t, 0, report.NonUUIDPrincipal,
-		"thread message must NOT be classified as NonUUIDPrincipal — it is backfillable through thread identity")
-	assert.Equal(t, 0, report.Unresolvable, "unresolvable")
-	assert.Equal(t, 0, report.SurfaceConflict, "surface conflict")
-
-	// Verify no misleading examples.
-	assert.Empty(t, report.NonUUIDExamples,
-		"thread message with non-UUID principal must not appear as a NonUUIDExample")
 }
 
 // TestAttributionReport_ThreadlessNonUUIDPrincipal verifies that a threadless
@@ -857,13 +775,13 @@ func TestAttributionReport_SurfaceConflict(t *testing.T) {
 
 	senderID := uuid.NewString()
 	recipientID := uuid.NewString()
-	threadID := "conflict-thread"
 
-	// Seed two messages in the same thread but with different channels.
+	// Seed two messages for the same principal pair but with different channels.
 	// Channel "" maps to surface "native"; channel "discord" maps to "discord".
 	// These conflict, and the backfill would refuse the entire group.
+	legacyMsgID_873 := uuid.NewString()
 	err := s.CreateMessage(ctx, &store.Message{
-		ID:          uuid.NewString(),
+		ID:          legacyMsgID_873,
 		ProjectID:   projectID,
 		Sender:      "user:" + senderID,
 		SenderID:    senderID,
@@ -871,14 +789,14 @@ func TestAttributionReport_SurfaceConflict(t *testing.T) {
 		RecipientID: recipientID,
 		Msg:         "message 1 native channel",
 		Type:        "instruction",
-		ThreadID:    threadID,
 		Channel:     "", // maps to "native"
 		CreatedAt:   time.Now(),
 	})
 	require.NoError(t, err)
 
+	legacyMsgID_888 := uuid.NewString()
 	err = s.CreateMessage(ctx, &store.Message{
-		ID:          uuid.NewString(),
+		ID:          legacyMsgID_888,
 		ProjectID:   projectID,
 		Sender:      "user:" + senderID,
 		SenderID:    senderID,
@@ -886,7 +804,6 @@ func TestAttributionReport_SurfaceConflict(t *testing.T) {
 		RecipientID: recipientID,
 		Msg:         "message 2 discord channel",
 		Type:        "instruction",
-		ThreadID:    threadID,
 		Channel:     "discord", // maps to "discord" — conflicts with "native"
 		CreatedAt:   time.Now().Add(time.Second),
 	})
@@ -914,11 +831,11 @@ func TestAttributionReport_SameChannelNoConflict(t *testing.T) {
 
 	senderID := uuid.NewString()
 	recipientID := uuid.NewString()
-	threadID := "compat-thread"
 
 	// "" and "web" both map to surface "native" — should not conflict.
+	legacyMsgID_928 := uuid.NewString()
 	err := s.CreateMessage(ctx, &store.Message{
-		ID:          uuid.NewString(),
+		ID:          legacyMsgID_928,
 		ProjectID:   projectID,
 		Sender:      "user:" + senderID,
 		SenderID:    senderID,
@@ -926,14 +843,14 @@ func TestAttributionReport_SameChannelNoConflict(t *testing.T) {
 		RecipientID: recipientID,
 		Msg:         "message 1 empty channel",
 		Type:        "instruction",
-		ThreadID:    threadID,
 		Channel:     "", // maps to "native"
 		CreatedAt:   time.Now(),
 	})
 	require.NoError(t, err)
 
+	legacyMsgID_943 := uuid.NewString()
 	err = s.CreateMessage(ctx, &store.Message{
-		ID:          uuid.NewString(),
+		ID:          legacyMsgID_943,
 		ProjectID:   projectID,
 		Sender:      "user:" + senderID,
 		SenderID:    senderID,
@@ -941,7 +858,6 @@ func TestAttributionReport_SameChannelNoConflict(t *testing.T) {
 		RecipientID: recipientID,
 		Msg:         "message 2 web channel",
 		Type:        "instruction",
-		ThreadID:    threadID,
 		Channel:     "web", // also maps to "native"
 		CreatedAt:   time.Now().Add(time.Second),
 	})
@@ -975,31 +891,16 @@ func TestAttributionReport_DryRunParity(t *testing.T) {
 	now := time.Now()
 
 	// Seed a diverse population:
-	// 1. Backfillable DM (UUID principals, no thread).
+	// 1. Backfillable DM (UUID principals).
 	seedDMMessage(t, ctx, s, projectID, senderID, recipientID, now)
 
-	// 2. Thread message with non-UUID principal (backfillable via thread key).
-	err := s.CreateMessage(ctx, &store.Message{
-		ID:          uuid.NewString(),
-		ProjectID:   projectID,
-		Sender:      "user:federated@example.com",
-		SenderID:    "federated@example.com",
-		Recipient:   "agent:" + recipientID,
-		RecipientID: recipientID,
-		Msg:         "thread with federated sender",
-		Type:        "instruction",
-		ThreadID:    "parity-thread",
-		CreatedAt:   now.Add(time.Second),
-	})
-	require.NoError(t, err)
-
-	// 3. Threadless message with non-UUID principal (not backfillable).
+	// 2. Message with non-UUID principal (not backfillable).
 	seedFederatedMessage(t, ctx, s, projectID)
 
-	// 4. Broadcast (skipped by backfill).
+	// 3. Broadcast (skipped by backfill).
 	seedBroadcastMessage(t, ctx, s, projectID)
 
-	// 5. Attributed message.
+	// 4. Attributed message.
 	seedAttributedMessage(t, ctx, s, projectID)
 
 	// Run the report.
@@ -1019,12 +920,12 @@ func TestAttributionReport_DryRunParity(t *testing.T) {
 		"report Backfillable must match dry-run Attributed + Inferred")
 
 	// Verify the population breakdown.
-	assert.Equal(t, 5, report.Total, "total")
+	assert.Equal(t, 4, report.Total, "total")
 	assert.Equal(t, 1, report.Attributed, "attributed")
-	assert.Equal(t, 2, report.Backfillable,
-		"DM + thread-with-non-UUID should be backfillable")
+	assert.Equal(t, 1, report.Backfillable,
+		"DM should be backfillable")
 	assert.Equal(t, 1, report.NonUUIDPrincipal,
-		"threadless federated message should be NonUUIDPrincipal")
+		"federated message should be NonUUIDPrincipal")
 	assert.Equal(t, 1, report.BroadcastNotBackfillable, "broadcasts")
 	assert.Equal(t, 0, report.Unresolvable, "unresolvable")
 	assert.Equal(t, 0, report.SurfaceConflict, "surface conflict")
@@ -1045,11 +946,11 @@ func TestAttributionReport_SurfaceConflictFlipBlocking(t *testing.T) {
 
 	senderID := uuid.NewString()
 	recipientID := uuid.NewString()
-	threadID := "conflict-output-thread"
 
 	// Seed two messages with conflicting channels.
+	legacyMsgID_1059 := uuid.NewString()
 	err := s.CreateMessage(ctx, &store.Message{
-		ID:          uuid.NewString(),
+		ID:          legacyMsgID_1059,
 		ProjectID:   projectID,
 		Sender:      "user:" + senderID,
 		SenderID:    senderID,
@@ -1057,14 +958,14 @@ func TestAttributionReport_SurfaceConflictFlipBlocking(t *testing.T) {
 		RecipientID: recipientID,
 		Msg:         "native msg",
 		Type:        "instruction",
-		ThreadID:    threadID,
 		Channel:     "",
 		CreatedAt:   time.Now(),
 	})
 	require.NoError(t, err)
 
+	legacyMsgID_1074 := uuid.NewString()
 	err = s.CreateMessage(ctx, &store.Message{
-		ID:          uuid.NewString(),
+		ID:          legacyMsgID_1074,
 		ProjectID:   projectID,
 		Sender:      "user:" + senderID,
 		SenderID:    senderID,
@@ -1072,7 +973,6 @@ func TestAttributionReport_SurfaceConflictFlipBlocking(t *testing.T) {
 		RecipientID: recipientID,
 		Msg:         "slack msg",
 		Type:        "instruction",
-		ThreadID:    threadID,
 		Channel:     "slack",
 		CreatedAt:   time.Now().Add(time.Second),
 	})

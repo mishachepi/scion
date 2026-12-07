@@ -63,6 +63,7 @@ var artifactAdmittingSites = map[stripSiteKey]string{
 	{"handlers_agent_messaging.go", "handleAgentMessage"}:         "sending user or caller on the non-agent branch",
 	{"handlers_agent_messaging.go", "handleAgentOutboundMessage"}: "sending agent, to a user or conversation",
 	{"handlers_chat_v2.go", "sendAgentRouted"}:                    "sending web chat user",
+	{"handlers_chat_v2.go", "sendHumanToHuman"}:                   "sending web chat user (human-to-human DM/thread or unreachable default agent)",
 }
 
 // artifactRefRecorders are the only functions that may call
@@ -74,6 +75,7 @@ var artifactRefRecorders = map[string]map[stripSiteKey]bool{
 		{"handlers_agent_messaging.go", "handleAgentMessage"}:         true,
 		{"handlers_agent_messaging.go", "handleAgentOutboundMessage"}: true,
 		{"handlers_chat_v2.go", "sendAgentRouted"}:                    true,
+		{"handlers_chat_v2.go", "sendHumanToHuman"}:                   true,
 	},
 	"recordArtifactRefs": {
 		{"messagebroker.go", "deliverToUser"}: true,
@@ -408,17 +410,18 @@ func TestArtifactRefResolverReachableOnlyFromRequestContexts(t *testing.T) {
 	wantResolver := map[stripSiteKey]bool{
 		{"message_artifacts.go", "resolveArtifactRefs"}:      true,
 		{"message_artifacts.go", "artifactRecipientWarning"}: true,
+		{"inbox_reviews.go", "inboxReviewsCategory"}:         true,
 	}
 	if len(got["artifactRefResolver"]) == 0 {
 		t.Fatal("found no artifactRefResolver call sites: scanner broken")
 	}
 	for key := range got["artifactRefResolver"] {
 		if !wantResolver[key] {
-			t.Errorf("artifactRefResolver called from %s:%s; only resolveArtifactRefs may build the in-process artifact service", key.file, key.function)
+			t.Errorf("artifactRefResolver called from %s:%s; only allow-listed request-bound callers (resolveArtifactRefs, artifactRecipientWarning, inboxReviewsCategory) may build the in-process artifact service", key.file, key.function)
 		}
 	}
 
-	authFiles := map[string]bool{"auth.go": true, "auth_external_bearer.go": true, "brokerauth.go": true}
+	authFiles := map[string]bool{"auth.go": true, "auth_external_bearer.go": true, "brokerauth.go": true, "scim_auth.go": true}
 	if len(got["contextWithCredentialContext"]) == 0 {
 		t.Fatal("found no contextWithCredentialContext call sites: scanner broken")
 	}
@@ -459,7 +462,7 @@ func forEachHubAndPrincipalFile(t *testing.T, fn func(name string, fset *token.F
 func TestCredentialSubjectKeyOnlyInIdentityAndAuthFiles(t *testing.T) {
 	allowed := map[string]bool{
 		"internal/principal/identity.go": true, "zz_alias_principal.go": true,
-		"auth.go": true, "auth_external_bearer.go": true, "brokerauth.go": true,
+		"auth.go": true, "auth_external_bearer.go": true, "brokerauth.go": true, "scim_auth.go": true,
 	}
 	names := map[string]string{
 		"credentialSubjectContextKey":  "credentialSubjectContextKey",
@@ -563,6 +566,19 @@ func TestArtifactRefsAdmittedAfterAuthzAtEverySite(t *testing.T) {
 		}
 		if authz < 0 || call < authz {
 			t.Errorf("%s:%s calls handleAgentMessage without authorizing the request first; handleAgentMessage admits artifact references and has no authorization step of its own",
+				key.file, key.function)
+		}
+	}
+
+	h2hCallers := hubCallSites(t, "sendHumanToHuman")["sendHumanToHuman"]
+	if len(h2hCallers) == 0 {
+		t.Fatal("found no sendHumanToHuman callers: scanner broken")
+	}
+	for key := range h2hCallers {
+		call := firstCallOffset(t, key.file, key.function, "sendHumanToHuman")
+		authz := firstCallOffset(t, key.file, key.function, "authorizeChatSend")
+		if authz < 0 || call < authz {
+			t.Errorf("%s:%s calls sendHumanToHuman without calling authorizeChatSend first; sendHumanToHuman admits artifact references and has no authorization step of its own",
 				key.file, key.function)
 		}
 	}

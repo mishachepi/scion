@@ -21,6 +21,8 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/authz"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
@@ -37,14 +39,25 @@ func deletionActive(a *store.Agent) bool {
 	return a.DeletionActive(time.Now())
 }
 
+// deleteOwnsStatus reports whether a delete owns the agent's status fields
+// (Phase/Activity/Message/ExitCode/ExitReason): either a delete holds a live
+// lease (deleting/finalizing) or the row is held awaiting trajectory capture
+// harvest (P6.2 H3/L1).
+func deleteOwnsStatus(a *store.Agent) bool {
+	if a == nil {
+		return false
+	}
+	return deletionActive(a) || a.IsUnderCaptureHold()
+}
+
 // deleteStopNoop reports whether a stop request is a 200 no-op because the
-// agent is already going down: a delete is active, or the row is
-// finalizing (teardown has run, even if the lease expired).
+// agent is already going down: a delete is active, held awaiting trajectory
+// capture harvest, or finalizing (teardown has run, even if the lease expired).
 func deleteStopNoop(a *store.Agent) bool {
 	if a == nil {
 		return false
 	}
-	return deletionActive(a) || a.DeletionState == store.DeletionStateFinalizing
+	return deletionActive(a) || a.DeletionState == store.DeletionStateFinalizing || a.IsUnderCaptureHold()
 }
 
 // deletedOrDeleteHeld reports whether an agent row that still exists is
@@ -219,12 +232,12 @@ func (s *Server) startGate(ctx context.Context, a *store.Agent, entry startEntry
 	if entry != startEntryRestore {
 		allowDeleted := entry == startEntryReincarnate || entry == startEntryCreateExisting
 		if err := s.evaluateStoredAgentStanding(ctx, a.ID, allowDeleted); err != nil {
-			if !errors.Is(err, errAgentNotInStanding) && requestEnded(ctx, err) {
+			if !errors.Is(err, authz.ErrAgentNotInStanding) && requestEnded(ctx, err) {
 				s.agentLifecycleLog.Info("start gate: the request ended before the standing check",
 					"agent_id", a.ID, "entry", string(entry), "error", err)
 				return requestEndedRefusal()
 			}
-			if !errors.Is(err, errAgentNotInStanding) {
+			if !errors.Is(err, authz.ErrAgentNotInStanding) {
 				s.agentLifecycleLog.Error("start gate: standing check failed",
 					"agent_id", a.ID, "entry", string(entry), "error", err)
 			} else {
@@ -404,7 +417,7 @@ func (s *Server) clearFailedDeletion(ctx context.Context, a *store.Agent) {
 // explicitly, for callers (the reincarnate worker) whose a was re-read after
 // the action and so may already carry a newer claim.
 func (s *Server) clearFailedDeletionAtClaim(ctx context.Context, a *store.Agent, claim int64) {
-	if a == nil || a.DeletionState == store.DeletionStateNone {
+	if a == nil || a.DeletionState == store.DeletionStateNone || a.IsUnderCaptureHold() {
 		return
 	}
 	// Keep the marker (and its banner and force affordance) while an older
@@ -523,6 +536,8 @@ func (s *Server) reloadGuardedColumns(ctx context.Context, a *store.Agent) error
 	a.DeletionError = fresh.DeletionError
 	a.DeletionPrior = fresh.DeletionPrior
 	a.DeletionRequest = fresh.DeletionRequest
+	a.DeletionRetryCount = fresh.DeletionRetryCount
+	a.DeletionNextRetryAt = fresh.DeletionNextRetryAt
 	return nil
 }
 
@@ -542,6 +557,74 @@ func (s *Server) publishAgentStatusFresh(ctx context.Context, a *store.Agent) {
 		return
 	}
 	s.events.PublishAgentStatus(ctx, a)
+}
+
+// claimStopStopping CASes an active-phase agent to phase=stopping before broker
+// stop dispatch and publishes the stopping status once (ptone/scion#2880),
+// reusing the delete claim's active-phase rule (deleteClaimStopping). It
+// returns (priorPhase, true) when this stop moved the row to stopping so the
+// caller can roll back on a failed dispatch; otherwise ("", false).
+func (s *Server) claimStopStopping(ctx context.Context, agent *store.Agent, runID string) (string, bool) {
+	if agent == nil || !deleteClaimStopping(agent) {
+		return "", false
+	}
+	priorPhase := agent.Phase
+	err := s.store.UpdateAgentStatus(ctx, agent.ID, store.AgentStatusUpdate{
+		Phase:   string(state.PhaseStopping),
+		IfPhase: priorPhase,
+		IfRunID: runID,
+	})
+	if err != nil {
+		if !errors.Is(err, store.ErrPhaseMismatch) && !errors.Is(err, store.ErrRunChanged) && !errors.Is(err, store.ErrNotFound) {
+			s.agentLifecycleLog.Warn("failed to record stopping phase before stop dispatch",
+				"agent_id", agent.ID, "prior_phase", priorPhase, "error", err)
+		}
+		return "", false
+	}
+	// Re-read the row before publishing so we never publish a stale phase over
+	// a racing delete, and so we only claim rollback ownership when the row
+	// actually moved to stopping (Guard 0c drops phase writes on a delete-held
+	// or soft-deleted row).
+	fresh, err := s.store.GetAgent(ctx, agent.ID)
+	if err != nil || !fresh.DeletedAt.IsZero() || deletionActive(fresh) || fresh.Phase != string(state.PhaseStopping) {
+		return "", false
+	}
+	if s.events != nil {
+		s.events.PublishAgentStatus(ctx, fresh)
+	}
+	return priorPhase, true
+}
+
+// rollbackStopStopping restores priorPhase after a failed broker stop dispatch
+// when the row is still in phase=stopping on the same run (ptone/scion#2880).
+// A row already settled by a broker report, moved to a newer run, or claimed
+// by a delete is left untouched.
+func (s *Server) rollbackStopStopping(ctx context.Context, agentID, priorPhase, runID string) {
+	if priorPhase == "" {
+		return
+	}
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	err := s.store.UpdateAgentStatus(rctx, agentID, store.AgentStatusUpdate{
+		Phase:   priorPhase,
+		IfPhase: string(state.PhaseStopping),
+		IfRunID: runID,
+		Restore: true,
+	})
+	if err != nil {
+		if !errors.Is(err, store.ErrPhaseMismatch) && !errors.Is(err, store.ErrRunChanged) && !errors.Is(err, store.ErrNotFound) {
+			s.agentLifecycleLog.Warn("failed to roll back stopping phase after failed stop dispatch",
+				"agent_id", agentID, "prior_phase", priorPhase, "error", err)
+		}
+		return
+	}
+	fresh, err := s.store.GetAgent(rctx, agentID)
+	if err != nil || !fresh.DeletedAt.IsZero() || deletionActive(fresh) || fresh.Phase != priorPhase {
+		return
+	}
+	if s.events != nil {
+		s.events.PublishAgentStatus(rctx, fresh)
+	}
 }
 
 // errQueuedStartAgentDeleted marks a queued start or restart refused

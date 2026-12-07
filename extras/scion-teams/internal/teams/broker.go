@@ -49,14 +49,16 @@ type Config struct {
 	DBPath         string
 	DBType         string // "sqlite" (default) or "postgres"
 	DBDSN          string // PostgreSQL DSN (required when DBType=postgres)
+	DBMaxOpenConns int    // PostgreSQL MaxOpenConns cap (<=0 uses DefaultPostgresMaxOpenConns)
 	MentionRouting bool
 
 	// Phase 2: Hub connection.
-	HubURL        string
-	HMACKey       string
-	BrokerID      string
-	SendQueueSize int
-	SendMinDelay  time.Duration
+	HubURL                 string
+	HMACKey                string
+	BrokerID               string
+	HubInboundConversation bool
+	SendQueueSize          int
+	SendMinDelay           time.Duration
 }
 
 // TeamsBroker implements plugin.MessageBrokerPluginInterface for Microsoft Teams.
@@ -144,6 +146,11 @@ func (b *TeamsBroker) Configure(config map[string]string) error {
 	if v, ok := config["db_dsn"]; ok {
 		b.config.DBDSN = v
 	}
+	// Hub-injected database_max_open_conns takes precedence over the
+	// plugin-specific db_max_open_conns when both are present.
+	if n := parsePostgresMaxOpenConns(config); n > 0 {
+		b.config.DBMaxOpenConns = n
+	}
 	if v, ok := config["mention_routing"]; ok {
 		b.config.MentionRouting = v != "false"
 	}
@@ -163,7 +170,7 @@ func (b *TeamsBroker) Configure(config map[string]string) error {
 				if b.config.DBDSN == "" {
 					return fmt.Errorf("db_dsn is required when db_type=postgres")
 				}
-				b.store, storeErr = NewPostgresStore(b.config.DBDSN)
+				b.store, storeErr = NewPostgresStoreWithMaxConns(b.config.DBDSN, b.config.DBMaxOpenConns)
 			} else {
 				b.store, storeErr = NewSQLiteStore(b.config.DBPath)
 			}
@@ -205,6 +212,12 @@ func (b *TeamsBroker) Configure(config map[string]string) error {
 	if v, ok := config["broker_id"]; ok {
 		b.config.BrokerID = v
 	}
+	if _, ok := config[plugin.ConfigKeyHubInboundConversation]; ok {
+		b.config.HubInboundConversation = plugin.HubSupportsInboundConversation(config)
+		if b.hubClient != nil {
+			b.hubClient.SetHubInboundConversation(b.config.HubInboundConversation)
+		}
+	}
 	if v, ok := config["send_queue_size"]; ok {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			b.config.SendQueueSize = n
@@ -220,6 +233,7 @@ func (b *TeamsBroker) Configure(config map[string]string) error {
 	if b.config.HubURL != "" && b.config.HMACKey != "" && b.config.BrokerID != "" {
 		if b.phase == 1 {
 			b.hubClient = NewHubClient(b.config.HubURL, b.config.HMACKey, b.config.BrokerID, b.log)
+			b.hubClient.SetHubInboundConversation(b.config.HubInboundConversation)
 
 			// Initialize outbound messaging components.
 			b.sender = NewSender(b.tokenProvider, b.log)
@@ -298,7 +312,7 @@ func (b *TeamsBroker) Unsubscribe(pattern string) error {
 
 // Publish implements MessageBrokerPluginInterface.Publish.
 // Routes outbound messages to Teams conversations using the priority chain:
-//  1. ThreadID match — look up conversation reference for that thread.
+//  1. Resolved Conversation ExternalRef (or ParentRef / legacy ThreadID) match — look up conversation reference.
 //  2. Metadata teams_conversation_id — explicit target.
 //  3. ConversationContext — last context for sender+project+agent.
 //  4. ChannelLinks broadcast — all channels linked to the project.
@@ -316,9 +330,9 @@ func (b *TeamsBroker) Publish(ctx context.Context, topic string, msg *messages.S
 		}
 	}
 
-	// Channel filtering: if the message targets a specific channel that
-	// isn't ours, skip it.
-	if msg.Channel != "" && msg.Channel != "teams" {
+	// Surface filtering: if the message targets a specific surface that
+	// isn't ours (including "native" / "web"), skip it.
+	if !plugin.MatchesSurface(msg, "teams") {
 		return nil
 	}
 
@@ -373,11 +387,30 @@ func (b *TeamsBroker) Publish(ctx context.Context, topic string, msg *messages.S
 	store := b.store
 	b.mu.Unlock()
 
-	// Priority 1: ThreadID match.
-	if msg.ThreadID != "" && store != nil {
-		ref, err := store.GetConversationReference(ctx, msg.ThreadID)
+	// Priority 1: Resolved conversation target (Conversation.ExternalRef /
+	// ParentRef, falling back to legacy ThreadID when Conversation is nil).
+	convTarget := plugin.ResolveConversationTarget(msg)
+	// Direct user conversations and any native-surface user-addressed
+	// conversation (direct or group) are strictly recipient-routed and must
+	// never broadcast to project-linked channels. Against a pre-P5a hub
+	// (Conversation == nil), a "dm:" ExternalRef for a user recipient is also
+	// treated as recipient-only. Agent-to-agent observer copies
+	// (Recipient: "agent:...") remain eligible for channel-link delivery.
+	isUserRecipient := strings.HasPrefix(msg.Recipient, "user:")
+	isNativeSurface := msg.Conversation != nil && msg.Conversation.Surface == "native"
+	isPreP5aDM := msg.Conversation == nil && strings.HasPrefix(convTarget.ExternalRef, "dm:")
+	recipientOnly := isUserRecipient && (convTarget.Kind == "direct" || isNativeSurface || isPreP5aDM)
+
+	if convTarget.Kind != "direct" && convTarget.ExternalRef != "" && store != nil {
+		ref, err := store.GetConversationReference(ctx, convTarget.ExternalRef)
 		if err != nil {
-			b.log.Warn("Error looking up conversation reference", "thread_id", msg.ThreadID, "error", err)
+			b.log.Warn("Error looking up conversation reference", "external_ref", convTarget.ExternalRef, "error", err)
+		}
+		if ref == nil && convTarget.ParentRef != "" && convTarget.ParentRef != convTarget.ExternalRef {
+			ref, err = store.GetConversationReference(ctx, convTarget.ParentRef)
+			if err != nil {
+				b.log.Warn("Error looking up parent conversation reference", "parent_ref", convTarget.ParentRef, "error", err)
+			}
 		}
 		if ref != nil {
 			targets = append(targets, sendTarget{
@@ -453,7 +486,7 @@ func (b *TeamsBroker) Publish(ctx context.Context, topic string, msg *messages.S
 	}
 
 	// Priority 4: ChannelLinks broadcast.
-	if len(targets) == 0 && projectID != "" && store != nil {
+	if len(targets) == 0 && !recipientOnly && projectID != "" && store != nil {
 		links, err := store.GetChannelLinksForProject(ctx, projectID)
 		if err != nil {
 			b.log.Warn("Error looking up channel links", "project_id", projectID, "error", err)
@@ -960,13 +993,14 @@ func (b *TeamsBroker) handleMessage(ctx context.Context, activity *Activity) err
 
 	// Populate Channel on the structured message so the hub can correlate.
 	msg.Channel = "teams"
-
-	// Ensure ThreadID is set so the hub can route replies back to the
-	// correct Teams conversation.  resolveThreadID only sets it for
-	// thread replies (replyToId); for top-level messages we fall back to
-	// the normalized conversation ID, matching Discord's pattern.
-	if msg.ThreadID == "" {
-		msg.ThreadID = convID
+	if msg.Metadata == nil {
+		msg.Metadata = make(map[string]string)
+	}
+	if msg.Metadata["teams_conversation_id"] == "" && convID != "" {
+		msg.Metadata["teams_conversation_id"] = convID
+	}
+	if msg.Metadata["teams_reply_to_id"] == "" && convID != "" {
+		msg.Metadata["teams_legacy_ref"] = convID
 	}
 
 	topic := projectkeys.AgentTopic(link.ProjectID, agentSlug)

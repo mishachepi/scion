@@ -34,6 +34,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/GoogleCloudPlatform/scion/pkg/scm"
+	"github.com/GoogleCloudPlatform/scion/pkg/testutil"
 )
 
 // hostGitTestEnv isolates git from the host's global and system config and
@@ -1295,28 +1298,28 @@ func TestDeriveLFSEndpoint(t *testing.T) {
 }
 
 func TestScopedCredentialHelperEnv(t *testing.T) {
-	env, ok := ScopedCredentialHelperEnv(nil, "https://github.com/o/r.git", "secret-tok")
+	env, ok := ScopedCredentialHelperEnv(nil, "https://github.com/o/r.git", "secret-tok", scm.GitHub)
 	if !ok {
 		t.Fatal("expected ok for an https URL")
 	}
 	joined := strings.Join(env, "\n")
 	// An empty generic reset, then the host-scoped helper.
 	if !strings.Contains(joined, "GIT_CONFIG_KEY_0=credential.helper\nGIT_CONFIG_VALUE_0=\n") {
-		t.Errorf("missing the empty credential.helper reset: %q", env)
+		t.Errorf("missing the empty credential.helper reset: %s", testutil.FormatEnvSlice(env))
 	}
 	if !strings.Contains(joined, "GIT_CONFIG_KEY_1=credential.https://github.com.helper") {
-		t.Errorf("credential not scoped to the host: %q", env)
+		t.Errorf("credential not scoped to the host: %s", testutil.FormatEnvSlice(env))
 	}
 	if !strings.Contains(joined, "GIT_CONFIG_COUNT=2") {
-		t.Errorf("wrong count: %q", env)
+		t.Errorf("wrong count: %s", testutil.FormatEnvSlice(env))
 	}
 	// Respects an existing count (starts at 2 -> adds 2 more -> 4).
-	env2, _ := ScopedCredentialHelperEnv([]string{"GIT_CONFIG_COUNT=2", "GIT_CONFIG_KEY_0=x.y", "GIT_CONFIG_VALUE_0=z", "GIT_CONFIG_KEY_1=a.b", "GIT_CONFIG_VALUE_1=c"}, "https://h/o/r", "t")
+	env2, _ := ScopedCredentialHelperEnv([]string{"GIT_CONFIG_COUNT=2", "GIT_CONFIG_KEY_0=x.y", "GIT_CONFIG_VALUE_0=z", "GIT_CONFIG_KEY_1=a.b", "GIT_CONFIG_VALUE_1=c"}, "https://h/o/r", "t", "")
 	j2 := strings.Join(env2, "\n")
 	if !strings.Contains(j2, "GIT_CONFIG_COUNT=4") || !strings.Contains(j2, "GIT_CONFIG_KEY_3=credential.https://h.helper") {
 		t.Errorf("did not append after existing count: %q", env2)
 	}
-	if _, ok := ScopedCredentialHelperEnv(nil, "git@github.com:o/r.git", "t"); ok {
+	if _, ok := ScopedCredentialHelperEnv(nil, "git@github.com:o/r.git", "t", scm.GitHub); ok {
 		t.Error("expected not ok for a non-http(s) URL")
 	}
 }
@@ -1326,7 +1329,7 @@ func TestScopedCredentialHelperEnv(t *testing.T) {
 // helper text is a constant with no credential value.
 func TestScopedCredentialHelperEnv_TokenOnlyInEnvVar(t *testing.T) {
 	const token = "sup3r-s3cret-t0ken"
-	env, ok := ScopedCredentialHelperEnv(nil, "https://github.com/o/r.git", token)
+	env, ok := ScopedCredentialHelperEnv(nil, "https://github.com/o/r.git", token, scm.GitHub)
 	if !ok {
 		t.Fatal("expected ok for an https URL")
 	}
@@ -1361,7 +1364,7 @@ func TestHostGitEnv_ScrubsScopedCredential(t *testing.T) {
 		}
 	}
 	// Scrub-then-append: scoping the scrubbed env re-adds exactly one carrier.
-	scoped, ok := ScopedCredentialHelperEnv(HostGitEnv(in), "https://github.com/o/r.git", "tok")
+	scoped, ok := ScopedCredentialHelperEnv(HostGitEnv(in), "https://github.com/o/r.git", "tok", scm.GitHub)
 	if !ok {
 		t.Fatal("expected ok")
 	}
@@ -1400,7 +1403,7 @@ func TestScopedCredentialHelper_NoTokenOnAnyArgv(t *testing.T) {
 		"GIT_CONFIG_SYSTEM=" + os.DevNull,
 		"GIT_TERMINAL_PROMPT=0",
 	}
-	env, ok := ScopedCredentialHelperEnv(HostGitEnv(base), "https://example.com/o/r.git", token)
+	env, ok := ScopedCredentialHelperEnv(HostGitEnv(base), "https://example.com/o/r.git", token, "")
 	if !ok {
 		t.Fatal("ScopedCredentialHelperEnv returned ok=false for an https URL")
 	}
@@ -2754,6 +2757,62 @@ func TestRunHostGit_DiscoveryRunsOnlyRevParse(t *testing.T) {
 	res := RunHostGit(context.Background(), leaf, HostGitOptions{Env: ceilingEnv()}, "rev-parse", "--is-inside-work-tree")
 	if res.Err != nil || res.ExitCode != 128 || !strings.Contains(string(res.Stderr), "not a git repository") {
 		t.Errorf("rev-parse: exit %d, err %v, stderr %q; want it to run and report not a git repository", res.ExitCode, res.Err, res.Stderr)
+	}
+}
+
+// Discovery-mode ls-remote requires both Network:true (with Remote != nil) and
+// Ceiling:CeilingOn. Missing either is refused with a path-free error before
+// git executes; supplying both succeeds against a local bare repository.
+func TestRunHostGit_DiscoveryLsRemoteGuard(t *testing.T) {
+	leaf := ceilingLeaf(t, ceilingFixture(t, false), "sub/leaf")
+	remote := NewHostGitRemoteWithProvider("https://example.invalid/org/repo.git", "", "")
+
+	// (a) Network: false -> refused before git runs.
+	log := fakeGitOnPath(t)
+	res := RunHostGit(context.Background(), leaf, HostGitOptions{Env: ceilingEnv()}, "ls-remote", "--", "https://example.invalid/org/repo.git")
+	if !errors.Is(res.Err, errHostGitLsRemoteGuard) || res.ExitCode != -1 {
+		t.Errorf("ls-remote Network:false: exit %d, err %v; want errHostGitLsRemoteGuard", res.ExitCode, res.Err)
+	}
+	if strings.Contains(res.Err.Error(), leaf) {
+		t.Errorf("ls-remote Network:false: refusal names directory: %q", res.Err)
+	}
+
+	// (b) Network: true, Ceiling: CeilingOff -> refused before git runs.
+	res = RunHostGit(context.Background(), leaf, HostGitOptions{
+		Env:     ceilingEnv(),
+		Network: true,
+		Remote:  remote,
+		Ceiling: CeilingOff,
+	}, "ls-remote", "--", "https://example.invalid/org/repo.git")
+	if !errors.Is(res.Err, errHostGitLsRemoteGuard) || res.ExitCode != -1 {
+		t.Errorf("ls-remote CeilingOff: exit %d, err %v; want errHostGitLsRemoteGuard", res.ExitCode, res.Err)
+	}
+	if strings.Contains(res.Err.Error(), leaf) {
+		t.Errorf("ls-remote CeilingOff: refusal names directory: %q", res.Err)
+	}
+	if calls := fakeGitCalls(t, log); len(calls) != 0 {
+		t.Errorf("git ran %d times for refused ls-remote calls", len(calls))
+	}
+
+	// (c) Network: true, Remote != nil, Ceiling: CeilingOn -> allowed and runs.
+	res = RunHostGit(context.Background(), leaf, HostGitOptions{
+		Env:     ceilingEnv(),
+		Network: true,
+		Remote:  remote,
+		Ceiling: CeilingOn,
+	}, "ls-remote", "--", "https://example.invalid/org/repo.git")
+	if errors.Is(res.Err, errHostGitLsRemoteGuard) || errors.Is(res.Err, errHostGitDiscoverySubcommand) {
+		t.Errorf("ls-remote Network:true CeilingOn: unexpectedly refused: %v", res.Err)
+	}
+	calls := fakeGitCalls(t, log)
+	foundLsRemote := false
+	for _, c := range calls {
+		if strings.Contains(c.argv, "ls-remote") {
+			foundLsRemote = true
+		}
+	}
+	if !foundLsRemote {
+		t.Errorf("expected allowed ls-remote call to execute git ls-remote, calls = %+v", calls)
 	}
 }
 

@@ -15,8 +15,10 @@
 package runtimebroker
 
 import (
+	"github.com/GoogleCloudPlatform/scion/pkg/agent"
 	"github.com/GoogleCloudPlatform/scion/pkg/hubclient"
 	scionrt "github.com/GoogleCloudPlatform/scion/pkg/runtime"
+	"github.com/GoogleCloudPlatform/scion/pkg/scm"
 )
 
 // StaticCapabilities are the capabilities this broker binary reports for a
@@ -50,6 +52,11 @@ func StaticCapabilities(rt scionrt.Runtime, nodeImageRegistry string) *hubclient
 		// has no files for the agent before provisioning it with a fresh
 		// workspace (ptone/scion#5441).
 		AgentMoveRecreate: true,
+		// This broker implements the portable workspace+$HOME bundle move
+		// endpoints (precheck, export, import) and WorkspaceSource="move-bundle"
+		// provision (ptone/scion#8960), advertised only when a supported
+		// runtime is configured.
+		AgentMoveBundle: moveBundleSupported(rt),
 		// This broker's reprovision reuses an empty-per-agent workspace in
 		// place (miller79/scion#167).
 		ReprovisionEmptyPerAgent: true,
@@ -65,6 +72,9 @@ func StaticCapabilities(rt scionrt.Runtime, nodeImageRegistry string) *hubclient
 		// This broker honours an explicit count limit of 0 as "no limit"
 		// (ptone/scion#5605).
 		UnlimitedCountLimits: true,
+		// This broker enforces Hub-supplied LimitCeilings and echoes
+		// effective limits back to the Hub (ptone/scion#9371).
+		LimitCeilings: true,
 		// This broker applies the resources sub-field entries of
 		// cleared_fields at start (ptone/scion#5676).
 		ClearedResourceSubfields: true,
@@ -74,6 +84,28 @@ func StaticCapabilities(rt scionrt.Runtime, nodeImageRegistry string) *hubclient
 		// This broker writes create-time HomeFiles entries into the newly
 		// provisioned agent's home directory (ptone/scion#8058).
 		HomeFiles: true,
+		// This broker honours githubTokenInstallationOnly by refusing host-env
+		// passthrough and non-Hub config injection for blocked GitHub token
+		// keys (ptone/scion#8058).
+		GitHubTokenInstallationOnly: true,
+		// This broker sets githubCredentialRef on Hub-resolved gh:// skills so
+		// PAT-resolved skills download with the broker's GH_* chain
+		// (ptone/scion#9549).
+		HubGHCredentialRef: true,
+		// This broker can realize immutable Scion Application snapshots via
+		// broker-local cache bind mounts (mode M1) on supported container
+		// runtimes (ptone/scion#11027).
+		AppSnapshots: appSnapshotsSupported(rt),
+		// This broker accepts ProvisionGitSSH over dispatch for SSH project
+		// remotes without host SSH fallback (ptone/scion#1421).
+		GitSSHKey: true,
+		// This broker resolves non-GitHub SCM skill refs directly via
+		// SCMSkillResolver for the listed providers (ptone/scion#1421).
+		SCMSkillProviders: SCMSkillProviders(),
+		// This broker honours captureHold on delete by running pre-delete
+		// trajectory harvest and returning 409 capture_pending while retaining
+		// files when unshipped capture remains (ptone/scion#10610).
+		CaptureHold: true,
 	}
 }
 
@@ -114,6 +146,37 @@ func webPTYSupported(rt scionrt.Runtime) bool {
 	}
 }
 
+// appSnapshotsSupported reports whether runtime rt supports Scion Application
+// snapshots — either via broker-local read-only bind mounts (mode M1: Docker,
+// Podman, Apple Container) or Hub-materialized shared-backend mounts (mode M2:
+// Kubernetes, Cloud Run, which refuse with app_mount_unsupported when no
+// supported shared backend is configured).
+func appSnapshotsSupported(rt scionrt.Runtime) bool {
+	switch rt.(type) {
+	case *scionrt.DockerRuntime, *scionrt.PodmanRuntime, *scionrt.AppleContainerRuntime,
+		*scionrt.KubernetesRuntime, *scionrt.CloudRunRuntime:
+		return true
+	default:
+		return false
+	}
+}
+
+// moveBundleSupported reports whether rt is a runtime for which this broker
+// supports portable workspace+$HOME bundle moves (ptone/scion#8960).
+//
+// Dispatches through the single agent.MoveBundleRuntimeConfigured registry
+// keyed by runtime name, while explicitly excluding nil runtimes and degraded
+// *ErrorRuntime placeholders.
+func moveBundleSupported(rt scionrt.Runtime) bool {
+	if rt == nil {
+		return false
+	}
+	if _, isErr := rt.(*scionrt.ErrorRuntime); isErr {
+		return false
+	}
+	return agent.MoveBundleRuntimeConfigured(rt.Name())
+}
+
 // StaticCapabilityNames is StaticCapabilities as the capability names the
 // registration and join requests carry (the names the Hub's
 // capabilitiesFromStrings accepts).
@@ -135,6 +198,7 @@ func StaticCapabilityNames(rt scionrt.Runtime) []string {
 	add(c.EphemeralPersistence, "ephemeralPersistence")
 	add(c.AgentMove, "agentMove")
 	add(c.AgentMoveRecreate, "agentMoveRecreate")
+	add(c.AgentMoveBundle, "agentMoveBundle")
 	add(c.ReprovisionEmptyPerAgent, "reprovisionEmptyPerAgent")
 	for _, rt := range c.ReprovisionResetHomeRuntimes {
 		names = append(names, ReprovisionResetHomeCapabilityPrefix+rt)
@@ -145,9 +209,18 @@ func StaticCapabilityNames(rt scionrt.Runtime) []string {
 	add(c.ChangedFields, "changedFields")
 	add(c.ClearedFields, "clearedFields")
 	add(c.UnlimitedCountLimits, "unlimitedCountLimits")
+	add(c.LimitCeilings, "limitCeilings")
 	add(c.ClearedResourceSubfields, "clearedResourceSubfields")
 	add(c.AttachmentDelivery, "attachmentDelivery")
 	add(c.HomeFiles, "homeFiles")
+	add(c.GitHubTokenInstallationOnly, "githubTokenInstallationOnly")
+	add(c.HubGHCredentialRef, "hubGhCredentialRef")
+	add(c.AppSnapshots, "appSnapshots")
+	add(c.GitSSHKey, "gitSshKey")
+	for _, p := range c.SCMSkillProviders {
+		names = append(names, SCMSkillProviderCapabilityPrefix+p)
+	}
+	add(c.CaptureHold, "captureHold")
 	return names
 }
 
@@ -174,4 +247,14 @@ const RestartingRuntimeCapabilityPrefix = "restartingRuntime:"
 // Kubernetes agents are never restarted (no restart policy, or Never).
 func RestartingRuntimes() []string {
 	return []string{"cloudrun", "cloudrun-instances"}
+}
+
+// SCMSkillProviderCapabilityPrefix starts the registration capability name of
+// each provider in SCMSkillProviders ("scmSkillProvider:gitlab").
+const SCMSkillProviderCapabilityPrefix = "scmSkillProvider:"
+
+// SCMSkillProviders returns the non-GitHub SCM providers whose skill refs this
+// broker resolves directly via SCMSkillResolver (ptone/scion#1421).
+func SCMSkillProviders() []string {
+	return []string{string(scm.GitLab), string(scm.AzureDevOps), string(scm.Bitbucket)}
 }

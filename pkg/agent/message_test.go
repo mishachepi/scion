@@ -16,6 +16,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -47,7 +48,11 @@ func TestMessage(t *testing.T) {
 
 	var capturedCmd []string
 	mockRT.ExecFunc = func(ctx context.Context, id string, cmd []string) (string, error) {
-		capturedCmd = append(capturedCmd, strings.Join(cmd, " "))
+		joined := strings.Join(cmd, " ")
+		if joined == "sciontool deliver --capabilities" {
+			return "", fmt.Errorf(`unknown command "deliver"`)
+		}
+		capturedCmd = append(capturedCmd, joined)
 		return "", nil
 	}
 
@@ -66,17 +71,21 @@ func TestMessage(t *testing.T) {
 		t.Fatalf("Message failed: %v", err)
 	}
 
-	if len(capturedCmd) != 6 {
-		t.Fatalf("Expected 6 commands, got %d: %v", len(capturedCmd), capturedCmd)
+	if len(capturedCmd) != 10 {
+		t.Fatalf("Expected 10 commands, got %d: %v", len(capturedCmd), capturedCmd)
 	}
 
-	bufName := bufNameFromLoadCmd(t, capturedCmd[1])
+	bufName := bufNameFromLoadCmd(t, capturedCmd[2])
 	expectedCmds := []string{
+		exitModeCmd,
 		"tmux send-keys -t scion:0 C-c",
 		"tmux load-buffer -b " + bufName + " -",
+		exitModeCmd,
 		"tmux paste-buffer -t scion:0 -p -d -b " + bufName,
 		"tmux send-keys -t scion:0 Enter",
+		exitModeCmd,
 		"tmux send-keys -t scion:0 Enter",
+		exitModeCmd,
 		"tmux send-keys -t scion:0 Enter",
 	}
 
@@ -101,6 +110,11 @@ func parseBufNameFromLoadCmd(loadCmd string) (string, error) {
 	}
 	return "", fmt.Errorf("could not find buffer name in load-buffer command: %q", loadCmd)
 }
+
+// exitModeCmd runs before the first keys of a delivery, before its paste and
+// before each extra submit pass: it leaves copy-mode, where a paste is not
+// bracketed and keys do not reach the harness (tmuxdeliver.ExitModeArgv).
+const exitModeCmd = "tmux copy-mode -q -t scion:0"
 
 // bufNameFromLoadCmd is parseBufNameFromLoadCmd for callers on the test
 // goroutine itself, where failing the test directly is safe.
@@ -139,6 +153,9 @@ func TestBroadcast(t *testing.T) {
 	var capturedCalls []string
 	done := make(chan struct{}, 6)
 	mockRT.ExecFunc = func(ctx context.Context, id string, cmd []string) (string, error) {
+		if strings.Join(cmd, " ") == "sciontool deliver --capabilities" {
+			return "", fmt.Errorf(`unknown command "deliver"`)
+		}
 		mu.Lock()
 		capturedCalls = append(capturedCalls, fmt.Sprintf("%s: %s", id, strings.Join(cmd, " ")))
 		// Signal done for each bare Enter keypress (two trailing Enters per agent delivery).
@@ -183,8 +200,8 @@ func TestBroadcast(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 
-	if len(capturedCalls) != 10 {
-		t.Fatalf("Expected 10 calls, got %d: %v", len(capturedCalls), capturedCalls)
+	if len(capturedCalls) != 16 {
+		t.Fatalf("Expected 16 calls, got %d: %v", len(capturedCalls), capturedCalls)
 	}
 
 	// Since buffer delivery is async, agents may flush in either order.
@@ -192,8 +209,8 @@ func TestBroadcast(t *testing.T) {
 	agent1Calls := filterByPrefix(capturedCalls, "agent-1:")
 	agent2Calls := filterByPrefix(capturedCalls, "agent-2:")
 
-	if len(agent1Calls) != 5 || len(agent2Calls) != 5 {
-		t.Fatalf("Expected 5 calls per agent, got agent-1=%d agent-2=%d", len(agent1Calls), len(agent2Calls))
+	if len(agent1Calls) != 8 || len(agent2Calls) != 8 {
+		t.Fatalf("Expected 8 calls per agent, got agent-1=%d agent-2=%d", len(agent1Calls), len(agent2Calls))
 	}
 
 	// Buffer names are not required to differ across agents: each agent has
@@ -206,9 +223,12 @@ func TestBroadcast(t *testing.T) {
 
 	expectedAgent1 := []string{
 		"agent-1: tmux load-buffer -b " + buf1 + " -",
+		"agent-1: " + exitModeCmd,
 		"agent-1: tmux paste-buffer -t scion:0 -p -d -b " + buf1,
 		"agent-1: tmux send-keys -t scion:0 Enter",
+		"agent-1: " + exitModeCmd,
 		"agent-1: tmux send-keys -t scion:0 Enter",
+		"agent-1: " + exitModeCmd,
 		"agent-1: tmux send-keys -t scion:0 Enter",
 	}
 	for i, want := range expectedAgent1 {
@@ -219,9 +239,12 @@ func TestBroadcast(t *testing.T) {
 
 	expectedAgent2 := []string{
 		"agent-2: tmux load-buffer -b " + buf2 + " -",
+		"agent-2: " + exitModeCmd,
 		"agent-2: tmux paste-buffer -t scion:0 -p -d -b " + buf2,
 		"agent-2: tmux send-keys -t scion:0 Enter",
+		"agent-2: " + exitModeCmd,
 		"agent-2: tmux send-keys -t scion:0 Enter",
+		"agent-2: " + exitModeCmd,
 		"agent-2: tmux send-keys -t scion:0 Enter",
 	}
 	for i, want := range expectedAgent2 {
@@ -371,6 +394,9 @@ func TestDeliverImmediate_LargeMessageOverStdin(t *testing.T) {
 	var argvCmds [][]string
 	var stdinBody []byte
 	mockRT.ExecFunc = func(ctx context.Context, id string, cmd []string) (string, error) {
+		if strings.Join(cmd, " ") == "sciontool deliver --capabilities" {
+			return "", fmt.Errorf(`unknown command "deliver"`)
+		}
 		argvCmds = append(argvCmds, cmd)
 		return "", nil
 	}
@@ -402,8 +428,8 @@ func TestDeliverImmediate_LargeMessageOverStdin(t *testing.T) {
 		}
 	}
 
-	if len(argvCmds) < 2 {
-		t.Fatalf("expected at least a load-buffer and a paste-buffer command, got %v", argvCmds)
+	if len(argvCmds) < 3 {
+		t.Fatalf("expected at least a load-buffer, a copy-mode and a paste-buffer command, got %v", argvCmds)
 	}
 	loadCmd := argvCmds[0]
 	if len(loadCmd) != 5 || loadCmd[0] != "tmux" || loadCmd[1] != "load-buffer" || loadCmd[2] != "-b" || loadCmd[4] != "-" {
@@ -414,9 +440,9 @@ func TestDeliverImmediate_LargeMessageOverStdin(t *testing.T) {
 		t.Fatal("expected a named buffer, got an empty name")
 	}
 
-	pasteCmd := argvCmds[1]
+	pasteCmd := argvCmds[2]
 	if pasteCmd[0] != "tmux" || pasteCmd[1] != "paste-buffer" {
-		t.Fatalf("expected the second command to be paste-buffer, got %v", pasteCmd)
+		t.Fatalf("expected the third command to be paste-buffer, got %v", pasteCmd)
 	}
 	var hasP, hasD, pastesNamedBuf bool
 	for i, arg := range pasteCmd {
@@ -762,7 +788,11 @@ func newDeliveryTestManager(spec api.DeliverySpec, calls *[]string) *AgentManage
 		},
 	}
 	mockRT.ExecFunc = func(ctx context.Context, id string, cmd []string) (string, error) {
-		*calls = append(*calls, strings.Join(cmd, " "))
+		joined := strings.Join(cmd, " ")
+		if joined == "sciontool deliver --capabilities" {
+			return "", fmt.Errorf(`unknown command "deliver"`)
+		}
+		*calls = append(*calls, joined)
 		return "", nil
 	}
 	mockRT.ExecWithStdinFunc = func(ctx context.Context, id string, cmd []string, stdin io.Reader) (string, error) {
@@ -803,8 +833,10 @@ func TestDeliverImmediate_CustomSubmitKeys(t *testing.T) {
 	bufName := bufNameFromLoadCmd(t, calls[0])
 	assertCalls(t, calls, []string{
 		"tmux load-buffer -b " + bufName + " -",
+		exitModeCmd,
 		"tmux paste-buffer -t scion:0 -p -d -b " + bufName,
 		"tmux send-keys -t scion:0 C-m",
+		exitModeCmd,
 		"tmux send-keys -t scion:0 C-m",
 	})
 }
@@ -823,11 +855,14 @@ func TestDeliverImmediate_MultipleSubmitKeys(t *testing.T) {
 	bufName := bufNameFromLoadCmd(t, calls[0])
 	assertCalls(t, calls, []string{
 		"tmux load-buffer -b " + bufName + " -",
+		exitModeCmd,
 		"tmux paste-buffer -t scion:0 -p -d -b " + bufName,
 		"tmux send-keys -t scion:0 Escape",
 		"tmux send-keys -t scion:0 Enter",
+		exitModeCmd,
 		"tmux send-keys -t scion:0 Escape",
 		"tmux send-keys -t scion:0 Enter",
+		exitModeCmd,
 		"tmux send-keys -t scion:0 Escape",
 		"tmux send-keys -t scion:0 Enter",
 	})
@@ -851,6 +886,7 @@ func TestDeliverImmediate_ZeroExtraSubmits(t *testing.T) {
 	bufName := bufNameFromLoadCmd(t, calls[0])
 	assertCalls(t, calls, []string{
 		"tmux load-buffer -b " + bufName + " -",
+		exitModeCmd,
 		"tmux paste-buffer -t scion:0 -p -d -b " + bufName,
 		"tmux send-keys -t scion:0 C-m",
 	})
@@ -867,6 +903,7 @@ func TestDeliverImmediate_EmptyMessageUsesSubmitKeys(t *testing.T) {
 			t.Fatalf("deliverImmediate: %v", err)
 		}
 		assertCalls(t, calls, []string{
+			exitModeCmd,
 			"tmux send-keys -t scion:0 C-m",
 			"tmux send-keys -t scion:0 C-j",
 		})
@@ -878,7 +915,7 @@ func TestDeliverImmediate_EmptyMessageUsesSubmitKeys(t *testing.T) {
 		if err := mgr.deliverImmediate(context.Background(), "test-agent", "", "", false); err != nil {
 			t.Fatalf("deliverImmediate: %v", err)
 		}
-		assertCalls(t, calls, []string{"tmux send-keys -t scion:0 Enter"})
+		assertCalls(t, calls, []string{exitModeCmd, "tmux send-keys -t scion:0 Enter"})
 	})
 }
 
@@ -897,6 +934,7 @@ func TestDeliverImmediate_ZeroValueSpecStillSubmits(t *testing.T) {
 	bufName := bufNameFromLoadCmd(t, calls[0])
 	assertCalls(t, calls, []string{
 		"tmux load-buffer -b " + bufName + " -",
+		exitModeCmd,
 		"tmux paste-buffer -t scion:0 -p -d -b " + bufName,
 		"tmux send-keys -t scion:0 Enter",
 	})
@@ -993,6 +1031,77 @@ func TestDeliverImmediate_ExtraSubmitErrorsNameTheKey(t *testing.T) {
 		want := "context canceled before sending Enter to agent 'test-agent': context canceled"
 		if err.Error() != want {
 			t.Fatalf("error = %v, want %q", err, want)
+		}
+	})
+}
+
+func TestDeliver_AntigravityEscapesJSONSlashCommands(t *testing.T) {
+	envelope := "You are receiving a message from the orchestration system:\n\n" +
+		"---BEGIN SCION MESSAGE---\n" +
+		"{\n" +
+		"  \"from\": \"user:alice\",\n" +
+		"  \"type\": \"message\",\n" +
+		"  \"msg\": \"Run /plan then\\n/compact and check https://example.com/foo and /workspace/bar\"\n" +
+		"}\n" +
+		"---END SCION MESSAGE---"
+	plain := "Run /plan then\n/compact and check /workspace/bar"
+
+	deliverWithHarness := func(t *testing.T, harnessName, msg string) string {
+		t.Helper()
+		var calls []string
+		var pasted string
+		mgr := newDeliveryTestManager(api.DeliverySpec{}, &calls)
+		mgr.newHarness = func(string) api.Harness { return harness.New(harnessName) }
+		mgr.Runtime.(*runtime.MockRuntime).ExecWithStdinFunc = func(ctx context.Context, id string, cmd []string, stdin io.Reader) (string, error) {
+			b, err := io.ReadAll(stdin)
+			if err != nil {
+				return "", err
+			}
+			pasted = string(b)
+			return "", nil
+		}
+		if err := mgr.deliverImmediate(context.Background(), "test-agent", "", msg, false); err != nil {
+			t.Fatalf("deliverImmediate(%s): %v", harnessName, err)
+		}
+		return pasted
+	}
+
+	t.Run("antigravity escapes json envelope", func(t *testing.T) {
+		got := deliverWithHarness(t, "antigravity", envelope)
+		if !strings.Contains(got, `Run \/plan then\n\/compact and check https://example.com/foo and \/workspace/bar`) {
+			t.Fatalf("unexpected antigravity envelope output:\n%s", got)
+		}
+		if strings.Contains(got, ` /plan`) || strings.Contains(got, `\n/compact`) || strings.Contains(got, ` /workspace`) {
+			t.Fatalf("unescaped slash token remained in antigravity envelope:\n%s", got)
+		}
+		// Verify JSON inside delimiters remains valid and round-trips to the exact original msg.
+		start := strings.Index(got, "---BEGIN SCION MESSAGE---\n") + len("---BEGIN SCION MESSAGE---\n")
+		end := strings.Index(got[start:], "\n---END SCION MESSAGE---")
+		var decoded struct {
+			Msg string `json:"msg"`
+		}
+		if err := json.Unmarshal([]byte(got[start:start+end]), &decoded); err != nil {
+			t.Fatalf("escaped envelope JSON invalid: %v", err)
+		}
+		wantMsg := "Run /plan then\n/compact and check https://example.com/foo and /workspace/bar"
+		if decoded.Msg != wantMsg {
+			t.Errorf("decoded msg = %q, want %q", decoded.Msg, wantMsg)
+		}
+	})
+
+	t.Run("antigravity leaves plain delivery untouched", func(t *testing.T) {
+		got := deliverWithHarness(t, "antigravity", plain)
+		if got != plain {
+			t.Fatalf("antigravity modified plain delivery:\n got: %q\nwant: %q", got, plain)
+		}
+	})
+
+	t.Run("non-antigravity harness leaves json envelope untouched", func(t *testing.T) {
+		for _, name := range []string{"claude", "gemini-cli", "codex"} {
+			got := deliverWithHarness(t, name, envelope)
+			if got != envelope {
+				t.Fatalf("harness %q modified envelope:\n got: %q\nwant: %q", name, got, envelope)
+			}
 		}
 	})
 }

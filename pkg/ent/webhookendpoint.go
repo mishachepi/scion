@@ -34,12 +34,34 @@ type WebhookEndpoint struct {
 	OwnerPrincipalID string `json:"owner_principal_id,omitempty"`
 	// OwnerCredentialKind holds the value of the "owner_credential_kind" field.
 	OwnerCredentialKind string `json:"owner_credential_kind,omitempty"`
+	// AuthMode holds the value of the "auth_mode" field.
+	AuthMode string `json:"auth_mode,omitempty"`
+	// AllowProjectAgents holds the value of the "allow_project_agents" field.
+	AllowProjectAgents bool `json:"allow_project_agents,omitempty"`
+	// MaxBodyBytes holds the value of the "max_body_bytes" field.
+	MaxBodyBytes int `json:"max_body_bytes,omitempty"`
+	// RatePerSecond holds the value of the "rate_per_second" field.
+	RatePerSecond int `json:"rate_per_second,omitempty"`
+	// RateBurst holds the value of the "rate_burst" field.
+	RateBurst int `json:"rate_burst,omitempty"`
+	// ReplayWindowSeconds holds the value of the "replay_window_seconds" field.
+	ReplayWindowSeconds int `json:"replay_window_seconds,omitempty"`
 	// SecretVersion holds the value of the "secret_version" field.
 	SecretVersion int `json:"secret_version,omitempty"`
+	// SecretRotatedAt holds the value of the "secret_rotated_at" field.
+	SecretRotatedAt *time.Time `json:"secret_rotated_at,omitempty"`
+	// ConfigVersion holds the value of the "config_version" field.
+	ConfigVersion int `json:"config_version,omitempty"`
 	// SignatureMode holds the value of the "signature_mode" field.
 	SignatureMode string `json:"signature_mode,omitempty"`
+	// RoutingHints holds the value of the "routing_hints" field.
+	RoutingHints string `json:"routing_hints,omitempty"`
 	// Status holds the value of the "status" field.
 	Status string `json:"status,omitempty"`
+	// BoundAgentID holds the value of the "bound_agent_id" field.
+	BoundAgentID *uuid.UUID `json:"bound_agent_id,omitempty"`
+	// BoundLifetime holds the value of the "bound_lifetime" field.
+	BoundLifetime string `json:"bound_lifetime,omitempty"`
 	// CreatedBy holds the value of the "created_by" field.
 	CreatedBy string `json:"created_by,omitempty"`
 	// LastReceivedAt holds the value of the "last_received_at" field.
@@ -60,13 +82,15 @@ func (*WebhookEndpoint) scanValues(columns []string) ([]any, error) {
 	values := make([]any, len(columns))
 	for i := range columns {
 		switch columns[i] {
-		case webhookendpoint.FieldFixtureRootID, webhookendpoint.FieldFixtureIssuerID:
+		case webhookendpoint.FieldFixtureRootID, webhookendpoint.FieldFixtureIssuerID, webhookendpoint.FieldBoundAgentID:
 			values[i] = &sql.NullScanner{S: new(uuid.UUID)}
-		case webhookendpoint.FieldSecretVersion, webhookendpoint.FieldReceiveCount, webhookendpoint.FieldRejectCount:
+		case webhookendpoint.FieldAllowProjectAgents:
+			values[i] = new(sql.NullBool)
+		case webhookendpoint.FieldMaxBodyBytes, webhookendpoint.FieldRatePerSecond, webhookendpoint.FieldRateBurst, webhookendpoint.FieldReplayWindowSeconds, webhookendpoint.FieldSecretVersion, webhookendpoint.FieldConfigVersion, webhookendpoint.FieldReceiveCount, webhookendpoint.FieldRejectCount:
 			values[i] = new(sql.NullInt64)
-		case webhookendpoint.FieldName, webhookendpoint.FieldDescription, webhookendpoint.FieldOwnerPrincipalKind, webhookendpoint.FieldOwnerPrincipalID, webhookendpoint.FieldOwnerCredentialKind, webhookendpoint.FieldSignatureMode, webhookendpoint.FieldStatus, webhookendpoint.FieldCreatedBy:
+		case webhookendpoint.FieldName, webhookendpoint.FieldDescription, webhookendpoint.FieldOwnerPrincipalKind, webhookendpoint.FieldOwnerPrincipalID, webhookendpoint.FieldOwnerCredentialKind, webhookendpoint.FieldAuthMode, webhookendpoint.FieldSignatureMode, webhookendpoint.FieldRoutingHints, webhookendpoint.FieldStatus, webhookendpoint.FieldBoundLifetime, webhookendpoint.FieldCreatedBy:
 			values[i] = new(sql.NullString)
-		case webhookendpoint.FieldLastReceivedAt, webhookendpoint.FieldCreated, webhookendpoint.FieldUpdated:
+		case webhookendpoint.FieldSecretRotatedAt, webhookendpoint.FieldLastReceivedAt, webhookendpoint.FieldCreated, webhookendpoint.FieldUpdated:
 			values[i] = new(sql.NullTime)
 		case webhookendpoint.FieldID, webhookendpoint.FieldProjectID:
 			values[i] = new(uuid.UUID)
@@ -141,11 +165,60 @@ func (_m *WebhookEndpoint) assignValues(columns []string, values []any) error {
 			} else if value.Valid {
 				_m.OwnerCredentialKind = value.String
 			}
+		case webhookendpoint.FieldAuthMode:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field auth_mode", values[i])
+			} else if value.Valid {
+				_m.AuthMode = value.String
+			}
+		case webhookendpoint.FieldAllowProjectAgents:
+			if value, ok := values[i].(*sql.NullBool); !ok {
+				return fmt.Errorf("unexpected type %T for field allow_project_agents", values[i])
+			} else if value.Valid {
+				_m.AllowProjectAgents = value.Bool
+			}
+		case webhookendpoint.FieldMaxBodyBytes:
+			if value, ok := values[i].(*sql.NullInt64); !ok {
+				return fmt.Errorf("unexpected type %T for field max_body_bytes", values[i])
+			} else if value.Valid {
+				_m.MaxBodyBytes = int(value.Int64)
+			}
+		case webhookendpoint.FieldRatePerSecond:
+			if value, ok := values[i].(*sql.NullInt64); !ok {
+				return fmt.Errorf("unexpected type %T for field rate_per_second", values[i])
+			} else if value.Valid {
+				_m.RatePerSecond = int(value.Int64)
+			}
+		case webhookendpoint.FieldRateBurst:
+			if value, ok := values[i].(*sql.NullInt64); !ok {
+				return fmt.Errorf("unexpected type %T for field rate_burst", values[i])
+			} else if value.Valid {
+				_m.RateBurst = int(value.Int64)
+			}
+		case webhookendpoint.FieldReplayWindowSeconds:
+			if value, ok := values[i].(*sql.NullInt64); !ok {
+				return fmt.Errorf("unexpected type %T for field replay_window_seconds", values[i])
+			} else if value.Valid {
+				_m.ReplayWindowSeconds = int(value.Int64)
+			}
 		case webhookendpoint.FieldSecretVersion:
 			if value, ok := values[i].(*sql.NullInt64); !ok {
 				return fmt.Errorf("unexpected type %T for field secret_version", values[i])
 			} else if value.Valid {
 				_m.SecretVersion = int(value.Int64)
+			}
+		case webhookendpoint.FieldSecretRotatedAt:
+			if value, ok := values[i].(*sql.NullTime); !ok {
+				return fmt.Errorf("unexpected type %T for field secret_rotated_at", values[i])
+			} else if value.Valid {
+				_m.SecretRotatedAt = new(time.Time)
+				*_m.SecretRotatedAt = value.Time
+			}
+		case webhookendpoint.FieldConfigVersion:
+			if value, ok := values[i].(*sql.NullInt64); !ok {
+				return fmt.Errorf("unexpected type %T for field config_version", values[i])
+			} else if value.Valid {
+				_m.ConfigVersion = int(value.Int64)
 			}
 		case webhookendpoint.FieldSignatureMode:
 			if value, ok := values[i].(*sql.NullString); !ok {
@@ -153,11 +226,30 @@ func (_m *WebhookEndpoint) assignValues(columns []string, values []any) error {
 			} else if value.Valid {
 				_m.SignatureMode = value.String
 			}
+		case webhookendpoint.FieldRoutingHints:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field routing_hints", values[i])
+			} else if value.Valid {
+				_m.RoutingHints = value.String
+			}
 		case webhookendpoint.FieldStatus:
 			if value, ok := values[i].(*sql.NullString); !ok {
 				return fmt.Errorf("unexpected type %T for field status", values[i])
 			} else if value.Valid {
 				_m.Status = value.String
+			}
+		case webhookendpoint.FieldBoundAgentID:
+			if value, ok := values[i].(*sql.NullScanner); !ok {
+				return fmt.Errorf("unexpected type %T for field bound_agent_id", values[i])
+			} else if value.Valid {
+				_m.BoundAgentID = new(uuid.UUID)
+				*_m.BoundAgentID = *value.S.(*uuid.UUID)
+			}
+		case webhookendpoint.FieldBoundLifetime:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field bound_lifetime", values[i])
+			} else if value.Valid {
+				_m.BoundLifetime = value.String
 			}
 		case webhookendpoint.FieldCreatedBy:
 			if value, ok := values[i].(*sql.NullString); !ok {
@@ -260,14 +352,51 @@ func (_m *WebhookEndpoint) String() string {
 	builder.WriteString("owner_credential_kind=")
 	builder.WriteString(_m.OwnerCredentialKind)
 	builder.WriteString(", ")
+	builder.WriteString("auth_mode=")
+	builder.WriteString(_m.AuthMode)
+	builder.WriteString(", ")
+	builder.WriteString("allow_project_agents=")
+	builder.WriteString(fmt.Sprintf("%v", _m.AllowProjectAgents))
+	builder.WriteString(", ")
+	builder.WriteString("max_body_bytes=")
+	builder.WriteString(fmt.Sprintf("%v", _m.MaxBodyBytes))
+	builder.WriteString(", ")
+	builder.WriteString("rate_per_second=")
+	builder.WriteString(fmt.Sprintf("%v", _m.RatePerSecond))
+	builder.WriteString(", ")
+	builder.WriteString("rate_burst=")
+	builder.WriteString(fmt.Sprintf("%v", _m.RateBurst))
+	builder.WriteString(", ")
+	builder.WriteString("replay_window_seconds=")
+	builder.WriteString(fmt.Sprintf("%v", _m.ReplayWindowSeconds))
+	builder.WriteString(", ")
 	builder.WriteString("secret_version=")
 	builder.WriteString(fmt.Sprintf("%v", _m.SecretVersion))
+	builder.WriteString(", ")
+	if v := _m.SecretRotatedAt; v != nil {
+		builder.WriteString("secret_rotated_at=")
+		builder.WriteString(v.Format(time.ANSIC))
+	}
+	builder.WriteString(", ")
+	builder.WriteString("config_version=")
+	builder.WriteString(fmt.Sprintf("%v", _m.ConfigVersion))
 	builder.WriteString(", ")
 	builder.WriteString("signature_mode=")
 	builder.WriteString(_m.SignatureMode)
 	builder.WriteString(", ")
+	builder.WriteString("routing_hints=")
+	builder.WriteString(_m.RoutingHints)
+	builder.WriteString(", ")
 	builder.WriteString("status=")
 	builder.WriteString(_m.Status)
+	builder.WriteString(", ")
+	if v := _m.BoundAgentID; v != nil {
+		builder.WriteString("bound_agent_id=")
+		builder.WriteString(fmt.Sprintf("%v", *v))
+	}
+	builder.WriteString(", ")
+	builder.WriteString("bound_lifetime=")
+	builder.WriteString(_m.BoundLifetime)
 	builder.WriteString(", ")
 	builder.WriteString("created_by=")
 	builder.WriteString(_m.CreatedBy)

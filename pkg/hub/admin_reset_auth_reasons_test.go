@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/authz"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -85,26 +86,26 @@ func requireCreatorMissingEntry(t *testing.T, body resetAuthAllBody, raw string,
 func TestAdminResetAuthAll_DeletedCreator(t *testing.T) {
 	cases := []struct {
 		name   string
-		delete func(ctx context.Context, f *mintFixture, tx store.Store, parent *store.Agent) error
+		delete func(ctx context.Context, f *mintFixture, parent *store.Agent) error
 	}{
-		{"hard delete", func(ctx context.Context, f *mintFixture, tx store.Store, parent *store.Agent) error {
-			if err := tx.DeleteAgent(ctx, parent.ID); err != nil {
-				return err
-			}
-			return f.srv.hardDeleteAgentTx(ctx, tx, parent, AuditActor{})
+		{"hard delete", func(ctx context.Context, f *mintFixture, parent *store.Agent) error {
+			return f.store.WithTx(ctx, func(tx store.Store) error {
+				if err := tx.DeleteAgent(ctx, parent.ID); err != nil {
+					return err
+				}
+				return f.srv.hardDeleteAgentTx(ctx, tx, parent, AuditActor{})
+			})
 		}},
 		// The soft delete deactivates the creator's edge with
 		// EdgeDeactivationAgentSoftDelete and keeps its row.
-		{"soft delete", func(ctx context.Context, f *mintFixture, tx store.Store, parent *store.Agent) error {
-			row, err := tx.GetAgent(ctx, parent.ID)
-			if err != nil {
-				return err
-			}
-			row.DeletedAt = time.Now()
-			if err := tx.UpdateAgent(ctx, row); err != nil {
-				return err
-			}
-			return f.srv.softDeleteAgentTx(ctx, tx, row, AuditActor{})
+		{"soft delete", func(ctx context.Context, f *mintFixture, parent *store.Agent) error {
+			now := time.Now()
+			_, err := f.store.FinalizeAgentDeletion(ctx, parent.ID, store.DeletionPredicate{}, store.DeletionFinalizeSoft,
+				store.DeletionFields{DeletedAt: &now},
+				func(ctx context.Context, tx store.Store, row *store.Agent, _ store.DeletionFinalizeMode) error {
+					return f.srv.softDeleteAgentTx(ctx, tx, row, AuditActor{})
+				})
+			return err
 		}},
 	}
 	for i, tc := range cases {
@@ -119,9 +120,7 @@ func TestAdminResetAuthAll_DeletedCreator(t *testing.T) {
 			child := f.childAgent(t, name+"-child", parent, AgentRoleFull)
 			ok := healthyResetAuthAgent(t, f, name+"-ok")
 
-			require.NoError(t, f.store.WithTx(ctx, func(tx store.Store) error {
-				return tc.delete(ctx, f, tx, parent)
-			}))
+			require.NoError(t, tc.delete(ctx, f, parent))
 
 			body, raw := postResetAuthAll(t, f.srv)
 
@@ -181,6 +180,7 @@ func TestAdminResetAuthAll_AncestorMissing(t *testing.T) {
 	parent := f.childAgent(t, "rar-ancestor-parent", root, AgentRoleFull)
 	parent.Phase = string(state.PhaseStopped)
 	require.NoError(t, f.store.UpdateAgent(context.Background(), parent))
+	require.NoError(t, f.store.UpdateAgentStatus(context.Background(), parent.ID, store.AgentStatusUpdate{Phase: string(state.PhaseStopped)}))
 	child := f.childAgent(t, "rar-ancestor-child", parent, AgentRoleFull)
 	revokeDelegateEdges(t, f.store, root.ID)
 
@@ -273,7 +273,7 @@ func TestAdminResetAuthAll_NotInStanding(t *testing.T) {
 		"code":  resetAuthCodeNotInStanding,
 		"error": "this agent is not in good standing (for example it is held, or its owner no longer has access); resolve its standing, then reset auth again",
 	}, body.Failed[0])
-	assert.NotContains(t, raw, errAgentNotInStanding.Error()+":", "no raw standing text in the response")
+	assert.NotContains(t, raw, authz.ErrAgentNotInStanding.Error()+":", "no raw standing text in the response")
 	assert.NotContains(t, raw, standingReasonAgentHeld, "no standing reason code in the response")
 	assert.Equal(t, map[string]int{resetAuthCodeNotInStanding: 1}, body.FailedByCode)
 	assert.False(t, f.client.resetAuthCalled, "no token handed to the broker")
@@ -298,7 +298,7 @@ func TestAdminResetAuthAll_SuccessShape(t *testing.T) {
 func TestResetAuthDelegationFailure_NotStructural(t *testing.T) {
 	cases := map[string]error{
 		"lookup":   &agentTokenIssueError{Site: mintSiteResetAuth, Lookup: true, Err: errMintLookup},
-		"standing": &agentTokenIssueError{Site: mintSiteResetAuth, Standing: true, Err: errAgentNotInStanding},
+		"standing": &agentTokenIssueError{Site: mintSiteResetAuth, Standing: true, Err: authz.ErrAgentNotInStanding},
 		"record":   fmt.Errorf("x: %w", errAgentTokenRecord),
 		"broker":   errors.New("broker unreachable"),
 		"nil":      nil,

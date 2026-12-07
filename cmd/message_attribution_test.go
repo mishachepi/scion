@@ -147,16 +147,16 @@ func newAttributionHub(t *testing.T, msgs []store.Message) *attributionHub {
 func useAttributionHub(t *testing.T, h *attributionHub) {
 	t.Helper()
 	origProjectPath, origOutputFormat := projectPath, outputFormat
-	origMsgJSON, origMsgLimit, origMsgBefore, origMsgAfter := convMsgJSON, convMsgLimit, convMsgBefore, convMsgAfter
-	origGetJSON, origGetBody := convGetMessageJSON, convGetMessageBody
-	origCatchUpJSON, origCatchUpSince := convCatchUpJSON, convCatchUpSince
-	origInboxJSON, origInboxAll, origInboxAgent := messagesJSON, messagesShowAll, messagesAgent
+	origMsgJSON, origMsgLimit, origMsgAll, origMsgBefore, origMsgAfter := outputJSONFlag, convMsgLimit, convMsgAll, convMsgBefore, convMsgAfter
+	origGetJSON, origGetBody := outputJSONFlag, convGetMessageBody
+	origCatchUpJSON, origCatchUpSince, origCatchUpLimit, origCatchUpAll := outputJSONFlag, convCatchUpSince, convCatchUpLimit, convCatchUpAll
+	origInboxJSON, origInboxIncludeRead, origInboxLimit, origInboxAll, origInboxAgent := outputJSONFlag, messagesIncludeRead, messagesLimit, messagesAll, messagesAgent
 	t.Cleanup(func() {
 		projectPath, outputFormat = origProjectPath, origOutputFormat
-		convMsgJSON, convMsgLimit, convMsgBefore, convMsgAfter = origMsgJSON, origMsgLimit, origMsgBefore, origMsgAfter
-		convGetMessageJSON, convGetMessageBody = origGetJSON, origGetBody
-		convCatchUpJSON, convCatchUpSince = origCatchUpJSON, origCatchUpSince
-		messagesJSON, messagesShowAll, messagesAgent = origInboxJSON, origInboxAll, origInboxAgent
+		outputJSONFlag, convMsgLimit, convMsgAll, convMsgBefore, convMsgAfter = origMsgJSON, origMsgLimit, origMsgAll, origMsgBefore, origMsgAfter
+		outputJSONFlag, convGetMessageBody = origGetJSON, origGetBody
+		outputJSONFlag, convCatchUpSince, convCatchUpLimit, convCatchUpAll = origCatchUpJSON, origCatchUpSince, origCatchUpLimit, origCatchUpAll
+		outputJSONFlag, messagesIncludeRead, messagesLimit, messagesAll, messagesAgent = origInboxJSON, origInboxIncludeRead, origInboxLimit, origInboxAll, origInboxAgent
 	})
 
 	isolateHubEnvForTest(t, h.server.URL, "")
@@ -164,10 +164,10 @@ func useAttributionHub(t *testing.T, h *attributionHub) {
 	t.Setenv("HOME", tmpHome)
 	projectPath = setupConversationCreateProject(t, tmpHome, h.server.URL, "")
 	outputFormat = ""
-	convMsgJSON, convMsgLimit, convMsgBefore, convMsgAfter = false, 0, "", ""
-	convGetMessageJSON, convGetMessageBody = false, false
-	convCatchUpJSON, convCatchUpSince = false, "1h"
-	messagesJSON, messagesShowAll, messagesAgent = false, true, ""
+	outputJSONFlag, convMsgLimit, convMsgAll, convMsgBefore, convMsgAfter = false, 25, false, "", ""
+	outputJSONFlag, convGetMessageBody = false, false
+	outputJSONFlag, convCatchUpSince, convCatchUpLimit, convCatchUpAll = false, "1h", 50, false
+	outputJSONFlag, messagesIncludeRead, messagesLimit, messagesAll, messagesAgent = false, true, 50, false, ""
 }
 
 func newAttributionCmd() *cobra.Command {
@@ -241,14 +241,14 @@ func TestConversationMessages_DelegatedShowsAuthorizedBy(t *testing.T) {
 	})
 	ts := clitime.Format(attributionCreatedAt, clitime.Clock)
 	assert.Equal(t, renderTabTable(
-		"TIME\tFROM\tMESSAGE",
-		ts+"\tuser:carol\tplease review",
-		ts+"\tagent:builder\tbuild is green",
-		"\t\tauthorized by Alice Example via delegation grant-1",
-		ts+"\tagent:builder\tbuild is green",
-		"\t\tauthorized by Alice Example via delegation grant-2",
-		ts+"\tagent:builder\tbuild is green",
-		"\t\tauthorized by u-gone via delegation grant-3",
+		"TIME\tFROM\tATT\tMESSAGE",
+		ts+"\tuser:carol\t\tplease review",
+		ts+"\tagent:builder\t\tbuild is green",
+		"\t\t\tauthorized by Alice Example via delegation grant-1",
+		ts+"\tagent:builder\t\tbuild is green",
+		"\t\t\tauthorized by Alice Example via delegation grant-2",
+		ts+"\tagent:builder\t\tbuild is green",
+		"\t\t\tauthorized by u-gone via delegation grant-3",
 	), out)
 	assert.Equal(t, []string{"/api/v1/users/u-alice", "/api/v1/users/u-gone"}, h.userLookups(),
 		"one lookup per issuer")
@@ -262,7 +262,7 @@ func TestConversationMessages_OrdinaryRendersUnchanged(t *testing.T) {
 		require.NoError(t, runConversationMessages(newAttributionCmd(), []string{"conv:" + attributionConvID}))
 	})
 	ts := clitime.Format(attributionCreatedAt, clitime.Clock)
-	assert.Equal(t, renderTabTable("TIME\tFROM\tMESSAGE", ts+"\tuser:carol\tplease review"), out)
+	assert.Equal(t, renderTabTable("TIME\tFROM\tATT\tMESSAGE", ts+"\tuser:carol\t\tplease review"), out)
 	assert.Empty(t, h.userLookups(), "a listing with no delegated message looks up no user")
 }
 
@@ -272,7 +272,7 @@ func TestConversationMessages_JSONCarriesAttributionFields(t *testing.T) {
 		delegatedAttributionMessage("msg-delegated-001", "u-alice", "grant-1"),
 	})
 	useAttributionHub(t, h)
-	convMsgJSON = true
+	outputJSONFlag = true
 
 	out := captureStdout(t, func() {
 		require.NoError(t, runConversationMessages(newAttributionCmd(), []string{"conv:" + attributionConvID}))
@@ -304,10 +304,10 @@ func TestConversationCatchUp_DelegatedShowsAuthorizedBy(t *testing.T) {
 	})
 	ts := clitime.Format(attributionCreatedAt, clitime.Clock)
 	assert.Equal(t, renderTabTable(
-		"TIME\tFROM\tMESSAGE",
-		ts+"\tuser:carol\tplease review",
-		ts+"\tagent:builder\tbuild is green",
-		"\t\tauthorized by Alice Example via delegation grant-1",
+		"TIME\tFROM\tATT\tMESSAGE",
+		ts+"\tuser:carol\t\tplease review",
+		ts+"\tagent:builder\t\tbuild is green",
+		"\t\t\tauthorized by Alice Example via delegation grant-1",
 	), out)
 }
 
@@ -336,8 +336,8 @@ func getMessageLabels(rows [][2]string) []string {
 var ordinaryGetMessageLabels = []string{
 	"ID", "CONVERSATION ID", "PROJECT ID", "AGENT ID", "SENDER", "SENDER ID", "SENDER PROJECT ID",
 	"RECIPIENT", "RECIPIENT ID", "RECIPIENT PROJECT ID", "MESSAGE", "TYPE", "URGENT", "BROADCASTED",
-	"READ", "GROUP ID", "CHANNEL", "THREAD ID", "CREATED", "DISPATCH STATE", "DISPATCHED AT",
-	"DISPATCH FAILURE REASON",
+	"READ", "GROUP ID", "CHANNEL", "CREATED", "DISPATCH STATE", "DISPATCHED AT",
+	"DELIVERED AT", "VERIFIED", "DISPATCH FAILURE REASON",
 }
 
 func TestConversationGetMessage_DelegatedShowsAuthorizedBy(t *testing.T) {
@@ -377,7 +377,7 @@ func TestConversationGetMessage_JSONCarriesAttributionFields(t *testing.T) {
 		delegatedAttributionMessage("msg-delegated-001", "u-alice", "grant-1"),
 	})
 	useAttributionHub(t, h)
-	convGetMessageJSON = true
+	outputJSONFlag = true
 
 	get := func(id string) map[string]any {
 		out := captureStdout(t, func() {
@@ -436,7 +436,7 @@ func TestMessagesInbox_JSONCarriesAttributionFields(t *testing.T) {
 		delegatedAttributionMessage("msg-delegated-001", "u-alice", "grant-1"),
 	})
 	useAttributionHub(t, h)
-	messagesJSON = true
+	outputJSONFlag = true
 
 	out := captureStdout(t, func() { require.NoError(t, runMessagesList(newAttributionCmd(), nil)) })
 	var got struct {

@@ -33,6 +33,13 @@ that does not need recorded sign-off.
 - Send it to a user or a conversation: `@<email>`, `user:<email>`, `conv:<id>` or
   `#<thread>`. Decision prompts cannot go to an agent or a `group[...]`.
 - Only an agent can send one (agent mode, inside an agent container).
+- **Prefer sending from an agent that will still be around to receive the answer.**
+  If a short-lived worker is deleted before the user answers, the Hub walks its
+  ancestry upward and routes the `decision-response` (prefixed with
+  `(for deleted child agent "<name>")` and `decision_original_asker_id` /
+  `decision_original_asker_name` metadata) to the nearest running or
+  auto-wakeable supervising agent. When no supervising agent is available, the
+  answer is recorded without delivery (`Agent unreachable (deleted; no running supervisor)`).
 - The message body is optional: it becomes the intro shown above the decisions.
   Put context and your recommendation there.
 
@@ -153,9 +160,11 @@ or replace the decisions. With `--format json` you get the Hub's full send
 result.
 
 After a successful send the CLI marks you as waiting for input, the same as
-`sciontool status ask_user`, with the first question as the summary.
+`sciontool status ask_user`, with the first question as the summary. If the
+decision is non-blocking and you have no other pending work, override with
+`sciontool status idle "<reason>"` after sending.
 
-You cannot combine decisions with `--attach`, `--artifact` or `--wake`.
+You can combine decisions with `--artifact` to attach published artifact references to the decision card, or with `--attach` to include file attachments; you cannot combine decisions with `--wake`. On `--update`, artifact references are explicit per prompt (only `--artifact` flags passed on that send appear on the new card); if the replaced prompt had artifact references that were omitted, the CLI prints a `Note:` naming them so you can re-attach if unintentional.
 
 ## Let the user answer in their own words: `allow_other`
 
@@ -267,6 +276,38 @@ answered, in the conversation of the prompt.
 `recommended` means the answer matched your `default`. Act on the answer, and
 reply in the conversation when the user expects a result.
 
+A user may also include an optional **comment** (one line of plain text, up to
+200 characters) with any answer, including an Other answer. When present, the
+`decision-response` adds one trailing Go-quoted line after the answer line and
+sets envelope metadata `decision_comment` (the raw unquoted text):
+
+```text
+[decision-response] deploy-target v1 ("Where should ...") answer=Staging (choice staging) by <user>
+comment="Staging, but skip the load test this time."
+```
+
+On a multi-decision set, there is at most one overall comment per card,
+delivered as a single trailing `comment="..."` line after the per-row lines
+(plus `decision_comment` metadata):
+
+```text
+[decision-response] 2 decisions answered by <user> (prompt <message-id>)
+region v1 ("Which region ...") answer=us-central1 (choice 1, recommended)
+notify v1 ("Notify ...") answer=No (choice 2)
+comment="Hold the announcement until the canary has run for an hour."
+```
+
+- When no comment was given, neither the `comment="..."` line nor
+  `decision_comment` is sent.
+- Confirming an interpreted answer **with a comment** delivers a
+  `decision-response` carrying `confirmed` inside the parenthesis
+  (`answer=Staging (choice staging, confirmed)`) plus the trailing
+  `comment="..."` line and `decision_comment` metadata. Confirming without a
+  comment still delivers nothing.
+- **Act on the comment as part of the answer.** Do not ask for secrets in
+  comments: they are stored permanently in the decision log, visible to
+  everyone who can read the conversation, and searchable.
+
 A user may also **dismiss** one or more open decisions instead of answering
 (once the version is at least 5 minutes old). You receive one
 `decision-response` per dismiss call (for example
@@ -316,8 +357,8 @@ scion decisions show <key>
 `--withdrawn` shows withdrawn ones, `--dismissed` shows dismissed ones, `--all`
 adds replaced, withdrawn and dismissed versions, and `-q`/`--search <text>` (2
 to 256 characters) searches the question, key, effective answer label, Other
-text, and dismissal reason. `show <key>` prints every version of a key with its choices,
-withdrawal or dismissal details, and every recorded answer. Both take `--json`.
+text, comment, and dismissal reason. `show <key>` prints every version of a key with its choices,
+withdrawal or dismissal details, and every recorded answer (including any comment). Both take `--json`.
 
 ## A user answers in words instead
 

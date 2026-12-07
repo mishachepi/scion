@@ -95,9 +95,49 @@ func OwnerCredentialKind(v string) predicate.WebhookEndpoint {
 	return predicate.WebhookEndpoint(sql.FieldEQ(FieldOwnerCredentialKind, v))
 }
 
+// AuthMode applies equality check predicate on the "auth_mode" field. It's identical to AuthModeEQ.
+func AuthMode(v string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldEQ(FieldAuthMode, v))
+}
+
+// AllowProjectAgents applies equality check predicate on the "allow_project_agents" field. It's identical to AllowProjectAgentsEQ.
+func AllowProjectAgents(v bool) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldEQ(FieldAllowProjectAgents, v))
+}
+
+// MaxBodyBytes applies equality check predicate on the "max_body_bytes" field. It's identical to MaxBodyBytesEQ.
+func MaxBodyBytes(v int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldEQ(FieldMaxBodyBytes, v))
+}
+
+// RatePerSecond applies equality check predicate on the "rate_per_second" field. It's identical to RatePerSecondEQ.
+func RatePerSecond(v int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldEQ(FieldRatePerSecond, v))
+}
+
+// RateBurst applies equality check predicate on the "rate_burst" field. It's identical to RateBurstEQ.
+func RateBurst(v int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldEQ(FieldRateBurst, v))
+}
+
+// ReplayWindowSeconds applies equality check predicate on the "replay_window_seconds" field. It's identical to ReplayWindowSecondsEQ.
+func ReplayWindowSeconds(v int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldEQ(FieldReplayWindowSeconds, v))
+}
+
 // SecretVersion applies equality check predicate on the "secret_version" field. It's identical to SecretVersionEQ.
 func SecretVersion(v int) predicate.WebhookEndpoint {
 	return predicate.WebhookEndpoint(sql.FieldEQ(FieldSecretVersion, v))
+}
+
+// SecretRotatedAt applies equality check predicate on the "secret_rotated_at" field. It's identical to SecretRotatedAtEQ.
+func SecretRotatedAt(v time.Time) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldEQ(FieldSecretRotatedAt, v))
+}
+
+// ConfigVersion applies equality check predicate on the "config_version" field. It's identical to ConfigVersionEQ.
+func ConfigVersion(v int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldEQ(FieldConfigVersion, v))
 }
 
 // SignatureMode applies equality check predicate on the "signature_mode" field. It's identical to SignatureModeEQ.
@@ -105,9 +145,24 @@ func SignatureMode(v string) predicate.WebhookEndpoint {
 	return predicate.WebhookEndpoint(sql.FieldEQ(FieldSignatureMode, v))
 }
 
+// RoutingHints applies equality check predicate on the "routing_hints" field. It's identical to RoutingHintsEQ.
+func RoutingHints(v string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldEQ(FieldRoutingHints, v))
+}
+
 // Status applies equality check predicate on the "status" field. It's identical to StatusEQ.
 func Status(v string) predicate.WebhookEndpoint {
 	return predicate.WebhookEndpoint(sql.FieldEQ(FieldStatus, v))
+}
+
+// BoundAgentID applies equality check predicate on the "bound_agent_id" field. It's identical to BoundAgentIDEQ.
+func BoundAgentID(v uuid.UUID) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldEQ(FieldBoundAgentID, v))
+}
+
+// BoundLifetime applies equality check predicate on the "bound_lifetime" field. It's identical to BoundLifetimeEQ.
+func BoundLifetime(v string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldEQ(FieldBoundLifetime, v))
 }
 
 // CreatedBy applies equality check predicate on the "created_by" field. It's identical to CreatedByEQ.
@@ -615,6 +670,241 @@ func OwnerCredentialKindContainsFold(v string) predicate.WebhookEndpoint {
 	return predicate.WebhookEndpoint(sql.FieldContainsFold(FieldOwnerCredentialKind, v))
 }
 
+// AuthModeEQ applies the EQ predicate on the "auth_mode" field.
+func AuthModeEQ(v string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldEQ(FieldAuthMode, v))
+}
+
+// AuthModeNEQ applies the NEQ predicate on the "auth_mode" field.
+func AuthModeNEQ(v string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldNEQ(FieldAuthMode, v))
+}
+
+// AuthModeIn applies the In predicate on the "auth_mode" field.
+func AuthModeIn(vs ...string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldIn(FieldAuthMode, vs...))
+}
+
+// AuthModeNotIn applies the NotIn predicate on the "auth_mode" field.
+func AuthModeNotIn(vs ...string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldNotIn(FieldAuthMode, vs...))
+}
+
+// AuthModeGT applies the GT predicate on the "auth_mode" field.
+func AuthModeGT(v string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldGT(FieldAuthMode, v))
+}
+
+// AuthModeGTE applies the GTE predicate on the "auth_mode" field.
+func AuthModeGTE(v string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldGTE(FieldAuthMode, v))
+}
+
+// AuthModeLT applies the LT predicate on the "auth_mode" field.
+func AuthModeLT(v string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldLT(FieldAuthMode, v))
+}
+
+// AuthModeLTE applies the LTE predicate on the "auth_mode" field.
+func AuthModeLTE(v string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldLTE(FieldAuthMode, v))
+}
+
+// AuthModeContains applies the Contains predicate on the "auth_mode" field.
+func AuthModeContains(v string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldContains(FieldAuthMode, v))
+}
+
+// AuthModeHasPrefix applies the HasPrefix predicate on the "auth_mode" field.
+func AuthModeHasPrefix(v string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldHasPrefix(FieldAuthMode, v))
+}
+
+// AuthModeHasSuffix applies the HasSuffix predicate on the "auth_mode" field.
+func AuthModeHasSuffix(v string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldHasSuffix(FieldAuthMode, v))
+}
+
+// AuthModeEqualFold applies the EqualFold predicate on the "auth_mode" field.
+func AuthModeEqualFold(v string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldEqualFold(FieldAuthMode, v))
+}
+
+// AuthModeContainsFold applies the ContainsFold predicate on the "auth_mode" field.
+func AuthModeContainsFold(v string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldContainsFold(FieldAuthMode, v))
+}
+
+// AllowProjectAgentsEQ applies the EQ predicate on the "allow_project_agents" field.
+func AllowProjectAgentsEQ(v bool) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldEQ(FieldAllowProjectAgents, v))
+}
+
+// AllowProjectAgentsNEQ applies the NEQ predicate on the "allow_project_agents" field.
+func AllowProjectAgentsNEQ(v bool) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldNEQ(FieldAllowProjectAgents, v))
+}
+
+// MaxBodyBytesEQ applies the EQ predicate on the "max_body_bytes" field.
+func MaxBodyBytesEQ(v int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldEQ(FieldMaxBodyBytes, v))
+}
+
+// MaxBodyBytesNEQ applies the NEQ predicate on the "max_body_bytes" field.
+func MaxBodyBytesNEQ(v int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldNEQ(FieldMaxBodyBytes, v))
+}
+
+// MaxBodyBytesIn applies the In predicate on the "max_body_bytes" field.
+func MaxBodyBytesIn(vs ...int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldIn(FieldMaxBodyBytes, vs...))
+}
+
+// MaxBodyBytesNotIn applies the NotIn predicate on the "max_body_bytes" field.
+func MaxBodyBytesNotIn(vs ...int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldNotIn(FieldMaxBodyBytes, vs...))
+}
+
+// MaxBodyBytesGT applies the GT predicate on the "max_body_bytes" field.
+func MaxBodyBytesGT(v int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldGT(FieldMaxBodyBytes, v))
+}
+
+// MaxBodyBytesGTE applies the GTE predicate on the "max_body_bytes" field.
+func MaxBodyBytesGTE(v int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldGTE(FieldMaxBodyBytes, v))
+}
+
+// MaxBodyBytesLT applies the LT predicate on the "max_body_bytes" field.
+func MaxBodyBytesLT(v int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldLT(FieldMaxBodyBytes, v))
+}
+
+// MaxBodyBytesLTE applies the LTE predicate on the "max_body_bytes" field.
+func MaxBodyBytesLTE(v int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldLTE(FieldMaxBodyBytes, v))
+}
+
+// RatePerSecondEQ applies the EQ predicate on the "rate_per_second" field.
+func RatePerSecondEQ(v int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldEQ(FieldRatePerSecond, v))
+}
+
+// RatePerSecondNEQ applies the NEQ predicate on the "rate_per_second" field.
+func RatePerSecondNEQ(v int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldNEQ(FieldRatePerSecond, v))
+}
+
+// RatePerSecondIn applies the In predicate on the "rate_per_second" field.
+func RatePerSecondIn(vs ...int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldIn(FieldRatePerSecond, vs...))
+}
+
+// RatePerSecondNotIn applies the NotIn predicate on the "rate_per_second" field.
+func RatePerSecondNotIn(vs ...int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldNotIn(FieldRatePerSecond, vs...))
+}
+
+// RatePerSecondGT applies the GT predicate on the "rate_per_second" field.
+func RatePerSecondGT(v int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldGT(FieldRatePerSecond, v))
+}
+
+// RatePerSecondGTE applies the GTE predicate on the "rate_per_second" field.
+func RatePerSecondGTE(v int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldGTE(FieldRatePerSecond, v))
+}
+
+// RatePerSecondLT applies the LT predicate on the "rate_per_second" field.
+func RatePerSecondLT(v int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldLT(FieldRatePerSecond, v))
+}
+
+// RatePerSecondLTE applies the LTE predicate on the "rate_per_second" field.
+func RatePerSecondLTE(v int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldLTE(FieldRatePerSecond, v))
+}
+
+// RateBurstEQ applies the EQ predicate on the "rate_burst" field.
+func RateBurstEQ(v int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldEQ(FieldRateBurst, v))
+}
+
+// RateBurstNEQ applies the NEQ predicate on the "rate_burst" field.
+func RateBurstNEQ(v int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldNEQ(FieldRateBurst, v))
+}
+
+// RateBurstIn applies the In predicate on the "rate_burst" field.
+func RateBurstIn(vs ...int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldIn(FieldRateBurst, vs...))
+}
+
+// RateBurstNotIn applies the NotIn predicate on the "rate_burst" field.
+func RateBurstNotIn(vs ...int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldNotIn(FieldRateBurst, vs...))
+}
+
+// RateBurstGT applies the GT predicate on the "rate_burst" field.
+func RateBurstGT(v int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldGT(FieldRateBurst, v))
+}
+
+// RateBurstGTE applies the GTE predicate on the "rate_burst" field.
+func RateBurstGTE(v int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldGTE(FieldRateBurst, v))
+}
+
+// RateBurstLT applies the LT predicate on the "rate_burst" field.
+func RateBurstLT(v int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldLT(FieldRateBurst, v))
+}
+
+// RateBurstLTE applies the LTE predicate on the "rate_burst" field.
+func RateBurstLTE(v int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldLTE(FieldRateBurst, v))
+}
+
+// ReplayWindowSecondsEQ applies the EQ predicate on the "replay_window_seconds" field.
+func ReplayWindowSecondsEQ(v int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldEQ(FieldReplayWindowSeconds, v))
+}
+
+// ReplayWindowSecondsNEQ applies the NEQ predicate on the "replay_window_seconds" field.
+func ReplayWindowSecondsNEQ(v int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldNEQ(FieldReplayWindowSeconds, v))
+}
+
+// ReplayWindowSecondsIn applies the In predicate on the "replay_window_seconds" field.
+func ReplayWindowSecondsIn(vs ...int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldIn(FieldReplayWindowSeconds, vs...))
+}
+
+// ReplayWindowSecondsNotIn applies the NotIn predicate on the "replay_window_seconds" field.
+func ReplayWindowSecondsNotIn(vs ...int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldNotIn(FieldReplayWindowSeconds, vs...))
+}
+
+// ReplayWindowSecondsGT applies the GT predicate on the "replay_window_seconds" field.
+func ReplayWindowSecondsGT(v int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldGT(FieldReplayWindowSeconds, v))
+}
+
+// ReplayWindowSecondsGTE applies the GTE predicate on the "replay_window_seconds" field.
+func ReplayWindowSecondsGTE(v int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldGTE(FieldReplayWindowSeconds, v))
+}
+
+// ReplayWindowSecondsLT applies the LT predicate on the "replay_window_seconds" field.
+func ReplayWindowSecondsLT(v int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldLT(FieldReplayWindowSeconds, v))
+}
+
+// ReplayWindowSecondsLTE applies the LTE predicate on the "replay_window_seconds" field.
+func ReplayWindowSecondsLTE(v int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldLTE(FieldReplayWindowSeconds, v))
+}
+
 // SecretVersionEQ applies the EQ predicate on the "secret_version" field.
 func SecretVersionEQ(v int) predicate.WebhookEndpoint {
 	return predicate.WebhookEndpoint(sql.FieldEQ(FieldSecretVersion, v))
@@ -653,6 +943,96 @@ func SecretVersionLT(v int) predicate.WebhookEndpoint {
 // SecretVersionLTE applies the LTE predicate on the "secret_version" field.
 func SecretVersionLTE(v int) predicate.WebhookEndpoint {
 	return predicate.WebhookEndpoint(sql.FieldLTE(FieldSecretVersion, v))
+}
+
+// SecretRotatedAtEQ applies the EQ predicate on the "secret_rotated_at" field.
+func SecretRotatedAtEQ(v time.Time) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldEQ(FieldSecretRotatedAt, v))
+}
+
+// SecretRotatedAtNEQ applies the NEQ predicate on the "secret_rotated_at" field.
+func SecretRotatedAtNEQ(v time.Time) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldNEQ(FieldSecretRotatedAt, v))
+}
+
+// SecretRotatedAtIn applies the In predicate on the "secret_rotated_at" field.
+func SecretRotatedAtIn(vs ...time.Time) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldIn(FieldSecretRotatedAt, vs...))
+}
+
+// SecretRotatedAtNotIn applies the NotIn predicate on the "secret_rotated_at" field.
+func SecretRotatedAtNotIn(vs ...time.Time) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldNotIn(FieldSecretRotatedAt, vs...))
+}
+
+// SecretRotatedAtGT applies the GT predicate on the "secret_rotated_at" field.
+func SecretRotatedAtGT(v time.Time) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldGT(FieldSecretRotatedAt, v))
+}
+
+// SecretRotatedAtGTE applies the GTE predicate on the "secret_rotated_at" field.
+func SecretRotatedAtGTE(v time.Time) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldGTE(FieldSecretRotatedAt, v))
+}
+
+// SecretRotatedAtLT applies the LT predicate on the "secret_rotated_at" field.
+func SecretRotatedAtLT(v time.Time) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldLT(FieldSecretRotatedAt, v))
+}
+
+// SecretRotatedAtLTE applies the LTE predicate on the "secret_rotated_at" field.
+func SecretRotatedAtLTE(v time.Time) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldLTE(FieldSecretRotatedAt, v))
+}
+
+// SecretRotatedAtIsNil applies the IsNil predicate on the "secret_rotated_at" field.
+func SecretRotatedAtIsNil() predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldIsNull(FieldSecretRotatedAt))
+}
+
+// SecretRotatedAtNotNil applies the NotNil predicate on the "secret_rotated_at" field.
+func SecretRotatedAtNotNil() predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldNotNull(FieldSecretRotatedAt))
+}
+
+// ConfigVersionEQ applies the EQ predicate on the "config_version" field.
+func ConfigVersionEQ(v int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldEQ(FieldConfigVersion, v))
+}
+
+// ConfigVersionNEQ applies the NEQ predicate on the "config_version" field.
+func ConfigVersionNEQ(v int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldNEQ(FieldConfigVersion, v))
+}
+
+// ConfigVersionIn applies the In predicate on the "config_version" field.
+func ConfigVersionIn(vs ...int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldIn(FieldConfigVersion, vs...))
+}
+
+// ConfigVersionNotIn applies the NotIn predicate on the "config_version" field.
+func ConfigVersionNotIn(vs ...int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldNotIn(FieldConfigVersion, vs...))
+}
+
+// ConfigVersionGT applies the GT predicate on the "config_version" field.
+func ConfigVersionGT(v int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldGT(FieldConfigVersion, v))
+}
+
+// ConfigVersionGTE applies the GTE predicate on the "config_version" field.
+func ConfigVersionGTE(v int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldGTE(FieldConfigVersion, v))
+}
+
+// ConfigVersionLT applies the LT predicate on the "config_version" field.
+func ConfigVersionLT(v int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldLT(FieldConfigVersion, v))
+}
+
+// ConfigVersionLTE applies the LTE predicate on the "config_version" field.
+func ConfigVersionLTE(v int) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldLTE(FieldConfigVersion, v))
 }
 
 // SignatureModeEQ applies the EQ predicate on the "signature_mode" field.
@@ -720,6 +1100,71 @@ func SignatureModeContainsFold(v string) predicate.WebhookEndpoint {
 	return predicate.WebhookEndpoint(sql.FieldContainsFold(FieldSignatureMode, v))
 }
 
+// RoutingHintsEQ applies the EQ predicate on the "routing_hints" field.
+func RoutingHintsEQ(v string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldEQ(FieldRoutingHints, v))
+}
+
+// RoutingHintsNEQ applies the NEQ predicate on the "routing_hints" field.
+func RoutingHintsNEQ(v string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldNEQ(FieldRoutingHints, v))
+}
+
+// RoutingHintsIn applies the In predicate on the "routing_hints" field.
+func RoutingHintsIn(vs ...string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldIn(FieldRoutingHints, vs...))
+}
+
+// RoutingHintsNotIn applies the NotIn predicate on the "routing_hints" field.
+func RoutingHintsNotIn(vs ...string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldNotIn(FieldRoutingHints, vs...))
+}
+
+// RoutingHintsGT applies the GT predicate on the "routing_hints" field.
+func RoutingHintsGT(v string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldGT(FieldRoutingHints, v))
+}
+
+// RoutingHintsGTE applies the GTE predicate on the "routing_hints" field.
+func RoutingHintsGTE(v string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldGTE(FieldRoutingHints, v))
+}
+
+// RoutingHintsLT applies the LT predicate on the "routing_hints" field.
+func RoutingHintsLT(v string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldLT(FieldRoutingHints, v))
+}
+
+// RoutingHintsLTE applies the LTE predicate on the "routing_hints" field.
+func RoutingHintsLTE(v string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldLTE(FieldRoutingHints, v))
+}
+
+// RoutingHintsContains applies the Contains predicate on the "routing_hints" field.
+func RoutingHintsContains(v string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldContains(FieldRoutingHints, v))
+}
+
+// RoutingHintsHasPrefix applies the HasPrefix predicate on the "routing_hints" field.
+func RoutingHintsHasPrefix(v string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldHasPrefix(FieldRoutingHints, v))
+}
+
+// RoutingHintsHasSuffix applies the HasSuffix predicate on the "routing_hints" field.
+func RoutingHintsHasSuffix(v string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldHasSuffix(FieldRoutingHints, v))
+}
+
+// RoutingHintsEqualFold applies the EqualFold predicate on the "routing_hints" field.
+func RoutingHintsEqualFold(v string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldEqualFold(FieldRoutingHints, v))
+}
+
+// RoutingHintsContainsFold applies the ContainsFold predicate on the "routing_hints" field.
+func RoutingHintsContainsFold(v string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldContainsFold(FieldRoutingHints, v))
+}
+
 // StatusEQ applies the EQ predicate on the "status" field.
 func StatusEQ(v string) predicate.WebhookEndpoint {
 	return predicate.WebhookEndpoint(sql.FieldEQ(FieldStatus, v))
@@ -783,6 +1228,121 @@ func StatusEqualFold(v string) predicate.WebhookEndpoint {
 // StatusContainsFold applies the ContainsFold predicate on the "status" field.
 func StatusContainsFold(v string) predicate.WebhookEndpoint {
 	return predicate.WebhookEndpoint(sql.FieldContainsFold(FieldStatus, v))
+}
+
+// BoundAgentIDEQ applies the EQ predicate on the "bound_agent_id" field.
+func BoundAgentIDEQ(v uuid.UUID) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldEQ(FieldBoundAgentID, v))
+}
+
+// BoundAgentIDNEQ applies the NEQ predicate on the "bound_agent_id" field.
+func BoundAgentIDNEQ(v uuid.UUID) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldNEQ(FieldBoundAgentID, v))
+}
+
+// BoundAgentIDIn applies the In predicate on the "bound_agent_id" field.
+func BoundAgentIDIn(vs ...uuid.UUID) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldIn(FieldBoundAgentID, vs...))
+}
+
+// BoundAgentIDNotIn applies the NotIn predicate on the "bound_agent_id" field.
+func BoundAgentIDNotIn(vs ...uuid.UUID) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldNotIn(FieldBoundAgentID, vs...))
+}
+
+// BoundAgentIDGT applies the GT predicate on the "bound_agent_id" field.
+func BoundAgentIDGT(v uuid.UUID) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldGT(FieldBoundAgentID, v))
+}
+
+// BoundAgentIDGTE applies the GTE predicate on the "bound_agent_id" field.
+func BoundAgentIDGTE(v uuid.UUID) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldGTE(FieldBoundAgentID, v))
+}
+
+// BoundAgentIDLT applies the LT predicate on the "bound_agent_id" field.
+func BoundAgentIDLT(v uuid.UUID) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldLT(FieldBoundAgentID, v))
+}
+
+// BoundAgentIDLTE applies the LTE predicate on the "bound_agent_id" field.
+func BoundAgentIDLTE(v uuid.UUID) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldLTE(FieldBoundAgentID, v))
+}
+
+// BoundAgentIDIsNil applies the IsNil predicate on the "bound_agent_id" field.
+func BoundAgentIDIsNil() predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldIsNull(FieldBoundAgentID))
+}
+
+// BoundAgentIDNotNil applies the NotNil predicate on the "bound_agent_id" field.
+func BoundAgentIDNotNil() predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldNotNull(FieldBoundAgentID))
+}
+
+// BoundLifetimeEQ applies the EQ predicate on the "bound_lifetime" field.
+func BoundLifetimeEQ(v string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldEQ(FieldBoundLifetime, v))
+}
+
+// BoundLifetimeNEQ applies the NEQ predicate on the "bound_lifetime" field.
+func BoundLifetimeNEQ(v string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldNEQ(FieldBoundLifetime, v))
+}
+
+// BoundLifetimeIn applies the In predicate on the "bound_lifetime" field.
+func BoundLifetimeIn(vs ...string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldIn(FieldBoundLifetime, vs...))
+}
+
+// BoundLifetimeNotIn applies the NotIn predicate on the "bound_lifetime" field.
+func BoundLifetimeNotIn(vs ...string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldNotIn(FieldBoundLifetime, vs...))
+}
+
+// BoundLifetimeGT applies the GT predicate on the "bound_lifetime" field.
+func BoundLifetimeGT(v string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldGT(FieldBoundLifetime, v))
+}
+
+// BoundLifetimeGTE applies the GTE predicate on the "bound_lifetime" field.
+func BoundLifetimeGTE(v string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldGTE(FieldBoundLifetime, v))
+}
+
+// BoundLifetimeLT applies the LT predicate on the "bound_lifetime" field.
+func BoundLifetimeLT(v string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldLT(FieldBoundLifetime, v))
+}
+
+// BoundLifetimeLTE applies the LTE predicate on the "bound_lifetime" field.
+func BoundLifetimeLTE(v string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldLTE(FieldBoundLifetime, v))
+}
+
+// BoundLifetimeContains applies the Contains predicate on the "bound_lifetime" field.
+func BoundLifetimeContains(v string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldContains(FieldBoundLifetime, v))
+}
+
+// BoundLifetimeHasPrefix applies the HasPrefix predicate on the "bound_lifetime" field.
+func BoundLifetimeHasPrefix(v string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldHasPrefix(FieldBoundLifetime, v))
+}
+
+// BoundLifetimeHasSuffix applies the HasSuffix predicate on the "bound_lifetime" field.
+func BoundLifetimeHasSuffix(v string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldHasSuffix(FieldBoundLifetime, v))
+}
+
+// BoundLifetimeEqualFold applies the EqualFold predicate on the "bound_lifetime" field.
+func BoundLifetimeEqualFold(v string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldEqualFold(FieldBoundLifetime, v))
+}
+
+// BoundLifetimeContainsFold applies the ContainsFold predicate on the "bound_lifetime" field.
+func BoundLifetimeContainsFold(v string) predicate.WebhookEndpoint {
+	return predicate.WebhookEndpoint(sql.FieldContainsFold(FieldBoundLifetime, v))
 }
 
 // CreatedByEQ applies the EQ predicate on the "created_by" field.

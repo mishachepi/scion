@@ -34,6 +34,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/secret"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -1138,19 +1139,21 @@ func TestResolveCurrentSA_CloudRunNativeIdentity(t *testing.T) {
 	f := newGCPMintFixture(t, "crgcs")
 	f.attachCRBroker(t, crProfile(time.Now()))
 
+	svc := f.Server.gcpSvc()
+
 	setCloudRunNativeIdentity(t, f.Server, false)
-	sa, reason := f.Server.resolveCurrentSA(ctx, f.getAgent(t))
+	sa, reason := svc.resolveCurrentSA(ctx, f.getAgent(t))
 	require.NotNil(t, sa, "baseline: the account resolves")
 	assert.Empty(t, reason)
 
 	setCloudRunNativeIdentity(t, f.Server, true)
-	sa, reason = f.Server.resolveCurrentSA(ctx, f.getAgent(t))
+	sa, reason = svc.resolveCurrentSA(ctx, f.getAgent(t))
 	assert.Nil(t, sa)
 	assert.Equal(t, GCSLinkReasonNativeIdentity, reason)
 
 	setCloudRunNativeIdentity(t, f.Server, false)
 	require.NoError(t, f.Store.SetAgentNativeCloudRun(ctx, f.AgentID, true))
-	sa, reason = f.Server.resolveCurrentSA(ctx, f.getAgent(t))
+	sa, reason = svc.resolveCurrentSA(ctx, f.getAgent(t))
 	assert.Nil(t, sa)
 	assert.Equal(t, GCSLinkReasonNativeIdentity, reason, "the recorded decision alone gates it")
 }
@@ -1164,7 +1167,8 @@ func TestResolveCurrentSA_CloudRunLookupError(t *testing.T) {
 	f.attachCRBroker(t, crProfile(time.Now()))
 	setCloudRunNativeIdentity(t, srv, true)
 	fault.Arm()
-	sa, reason := srv.resolveCurrentSA(context.Background(), f.getAgent(t))
+	svc := srv.gcpSvc()
+	sa, reason := svc.resolveCurrentSA(context.Background(), f.getAgent(t))
 	assert.Nil(t, sa)
 	assert.Equal(t, GCSLinkReasonSALookupFailed, reason)
 }
@@ -1178,7 +1182,7 @@ func TestNativeCloudRunEnvKeyReserved(t *testing.T) {
 	env := map[string]string{envNativeCloudRun: "1", "OTHER": "x"}
 	cls := map[string]api.EnvKind{envNativeCloudRun: api.EnvKindPlain}
 	applyNativeCloudRunEnv(env, &cls, false)
-	assert.Equal(t, map[string]string{"OTHER": "x"}, env)
+	testutil.AssertEnvMapEqual(t, map[string]string{"OTHER": "x"}, env)
 	_, classified := cls[envNativeCloudRun]
 	assert.False(t, classified)
 	applyNativeCloudRunEnv(env, &cls, true)
@@ -1370,8 +1374,7 @@ func TestDispatch_CloudRunNativeWithoutRowRefuses(t *testing.T) {
 		crPersist(t, d, a)
 		row, err := d.store.GetAgent(ctx, a.ID)
 		require.NoError(t, err)
-		row.DeletedAt = time.Now()
-		require.NoError(t, d.store.UpdateAgent(ctx, row))
+		markAgentSoftDeletedAt(t, ctx, d.store, row.ID, time.Now())
 		got, err := d.markCloudRunNative(ctx, a)
 		require.ErrorIs(t, err, store.ErrNotFound)
 		assert.ErrorIs(t, err, errStartRequestNotSent)

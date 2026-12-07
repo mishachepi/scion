@@ -59,6 +59,7 @@ gcloud services enable \
   artifactregistry.googleapis.com \
   iap.googleapis.com \
   iam.googleapis.com \
+  iamcredentials.googleapis.com \
   --project=$PROJECT_ID
 ```
 
@@ -195,6 +196,43 @@ gcloud sql databases create scionhub \
 export BUCKET_NAME="scion-hub-$PROJECT_ID"
 
 gsutil mb -l $REGION -p $PROJECT_ID gs://$BUCKET_NAME/
+```
+
+**Recommended lifecycle backstop for move-bundle staging:** When agents move between Runtime Brokers using bundle transfer (`scion reincarnate --broker`), the Hub stages temporary workspace and `$HOME` archives under `hubs/<hub-id>/move-bundles/<reincarnation-id>/` (or `move-bundles/<reincarnation-id>/` when `server.hub.hub_id` is unset). The Hub deletes each bundle when the move finishes, and a periodic orphan sweep cleans up abandoned prefixes after 1 hour. Add a GCS bucket lifecycle rule as a 7-day backstop so orphaned staging objects can never accumulate if the Hub is down or decommissioned.
+
+:::caution[`--lifecycle-file` replaces existing bucket lifecycle rules]
+`gcloud storage buckets update --lifecycle-file` **replaces** the bucket's entire lifecycle configuration. On an existing bucket that already has lifecycle rules, inspect the current configuration first:
+
+```bash
+gcloud storage buckets describe gs://$BUCKET_NAME --format="json(lifecycle)"
+```
+
+Merge the `move-bundles/` rule below into your existing `lifecycle.rule` array before applying it so existing rules are not overwritten.
+:::
+
+Set `HUB_ID` to the same value you will use for `server.hub.hub_id` in [§3c](#3c-configure-and-store-settingsyaml) (if multiple Hubs share one bucket, add one `hubs/<hub-id>/move-bundles/` entry per Hub, since GCS `matchesPrefix` matches literal prefixes without wildcards):
+
+```bash
+export HUB_ID="scion-hub-ha-prod"   # Must match server.hub.hub_id
+
+cat > /tmp/move-bundles-lifecycle.json <<EOF
+{
+  "lifecycle": {
+    "rule": [
+      {
+        "action": { "type": "Delete" },
+        "condition": {
+          "age": 7,
+          "matchesPrefix": ["hubs/${HUB_ID}/move-bundles/", "move-bundles/"]
+        }
+      }
+    ]
+  }
+}
+EOF
+
+gcloud storage buckets update gs://$BUCKET_NAME \
+  --lifecycle-file=/tmp/move-bundles-lifecycle.json
 ```
 
 ### 1d. GKE Autopilot Cluster
@@ -396,9 +434,9 @@ role authorizes the Hub SA to mint tokens as the transport SA.
 
 ### 2d. Hub Runner SA — Blob Signing on Itself (for Signed URLs)
 
-The Hub generates signed GCS URLs for template files and download links when dispatching agents. This operation requires only the `iam.serviceAccounts.signBlob` permission on the Hub Runner SA itself.
+A Hub configured with `server.storage.provider: gcs` generates V4 signed GCS URLs (`GCSStorage.GenerateSignedURL`) to deliver templates, harness files, workspaces, and download links to Runtime Brokers. Without a service account key file (the default on Cloud Run and GCE VMs using Application Default Credentials), signing goes through the IAM Credentials API (`iamcredentials.googleapis.com` `SignBlob`) as the Hub's service account. That requires the `iam.serviceAccounts.signBlob` permission on the Hub Runner SA itself (in addition to `roles/storage.objectAdmin` on the GCS bucket or project).
 
-Grant a minimal custom role containing only `iam.serviceAccounts.signBlob` on the Hub Runner SA instead of `roles/iam.serviceAccountTokenCreator` (which also grants token minting permissions that the Hub does not need on its own identity):
+Grant a minimal custom role containing only `iam.serviceAccounts.signBlob` on the Hub Runner SA instead of `roles/iam.serviceAccountTokenCreator` (which also grants token minting permissions that the Hub does not need on its own identity; `roles/iam.serviceAccountTokenCreator` on the Hub SA to itself also works if you do not create a custom role):
 
 ```bash
 gcloud iam roles create scionBlobSigner \
@@ -415,7 +453,22 @@ gcloud iam service-accounts add-iam-policy-binding \
   --project=$PROJECT_ID
 ```
 
-Without this binding, signed URL generation will fail with: `Permission 'iam.serviceAccounts.signBlob' denied on resource`.
+Without this binding, signed URL generation fails with `Permission 'iam.serviceAccounts.signBlob' denied on resource` (`PERMISSION_DENIED`).
+
+:::caution[GCE VMs without a key file also need an IAM-capable VM access scope]
+If you run a GCS-backed Hub (`server.storage.provider: gcs`) on a Google Compute Engine VM without a service account key file, the VM's OAuth access scope must also allow IAM Credentials API calls: pass `--scopes=cloud-platform` (full `https://www.googleapis.com/auth/cloud-platform`) or include `https://www.googleapis.com/auth/iam` when creating the VM, and ensure `iamcredentials.googleapis.com` is enabled in the project.
+
+GCE's default narrow VM scopes do **not** cover IAM, causing `SignBlob` to fail with `ACCESS_TOKEN_SCOPE_INSUFFICIENT` and agent creation to fail with HTTP `502`. To update scopes on an existing VM, stop the instance and run:
+
+```bash
+gcloud compute instances set-service-account INSTANCE_NAME \
+  --zone=$ZONE \
+  --service-account=$SA_HUB \
+  --scopes=cloud-platform
+```
+
+The starter and single-node VM scripts (`scripts/starter-hub/gce-demo-provision.sh` and `scripts/single-node-vm/deploy.sh`) configure `--scopes=cloud-platform` and enable `iamcredentials.googleapis.com` automatically; manually created VMs or VMs with narrow scopes need this set explicitly.
+:::
 
 ### 2e. Hub Runner SA — IAM Security Reviewer (Optional, for Policy Troubleshooter)
 

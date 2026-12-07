@@ -22,13 +22,21 @@ import (
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/hubfire"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/authz"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/go-jose/go-jose/v4/jwt"
 )
 
 type fireHistoryCreatorKey struct{}
 
-var errNoRecordedAuthorityRule = errors.New("action has no recorded authority rule")
+var (
+	errNoRecordedAuthorityRule        = errors.New("action has no recorded authority rule")
+	errActionRecordedAuthorityRefused = errors.New("action recorded authority refused")
+)
+
+const (
+	permissionRuleAuthorDirect = "rule.author_direct"
+)
 
 // withFireHistoryCreator attaches the definition's historical CreatedBy value
 // to ctx so fireStanding can check both the revision principal and historical
@@ -179,11 +187,11 @@ func fireRevisionCeilingConsistent(credentialKind string, c store.EffectCeiling)
 // resolveFireUser applies rule 3 of resolveRecordedAuthority.
 func (s *Server) resolveFireUser(ctx context.Context, auth *FireAuthority, projectID, permissionID string) (Identity, error) {
 	if auth.CredentialKind == store.InitiatorCredentialKindDevLocal {
-		if !s.authzService.devLocalAuthorityEnabled() {
-			return nil, fmt.Errorf("%w: %s: %s", errScheduledAuthorityDenied, errSourceNotAllowed, reasonDevLocalDisabled)
+		if !s.authzService.DevLocalAuthorityEnabled() {
+			return nil, fmt.Errorf("%w: %s: %s", errScheduledAuthorityDenied, authz.ErrSourceNotAllowed, reasonDevLocalDisabled)
 		}
 		if auth.PrincipalID != DevUserID {
-			return nil, fmt.Errorf("%w: %s: %s", errScheduledAuthorityDenied, errSourceNotAllowed, reasonPrincipalInactive)
+			return nil, fmt.Errorf("%w: %s: %s", errScheduledAuthorityDenied, authz.ErrSourceNotAllowed, reasonPrincipalInactive)
 		}
 	}
 	if auth.CredentialKind == store.InitiatorCredentialKindAgent {
@@ -203,7 +211,7 @@ func (s *Server) resolveFireUser(ctx context.Context, auth *FireAuthority, proje
 		Identity: userIdentity,
 	}, projectID, permissionID, executionProjectClass(permissionID), nil)
 	if err != nil {
-		if errors.Is(err, ErrProjectAccessDenied) {
+		if errors.Is(err, authz.ErrProjectAccessDenied) {
 			return nil, fmt.Errorf("%w: principal %s lacks admission to the project", errScheduledAuthorityDenied, user.ID)
 		}
 		return nil, fmt.Errorf("scheduled authority: project admission: %w", err)
@@ -241,10 +249,20 @@ func (s *Server) resolveFireUser(ctx context.Context, auth *FireAuthority, proje
 
 // resolveFireAgent applies rule 4 of resolveRecordedAuthority.
 func (s *Server) resolveFireAgent(ctx context.Context, auth *FireAuthority, projectID string) (Identity, error) {
+	return s.resolveFireAgentWithStore(ctx, nil, auth, projectID)
+}
+
+func (s *Server) resolveFireAgentWithStore(ctx context.Context, st store.Store, auth *FireAuthority, projectID string) (Identity, error) {
 	if auth.CredentialKind != store.InitiatorCredentialKindAgent {
 		return nil, fmt.Errorf("%w: %s credential on an agent principal", errScheduledAuthorityDenied, auth.CredentialKind)
 	}
-	agent, err := s.store.GetAgent(ctx, auth.PrincipalID)
+	readStore := s.store
+	authzSvc := s.authzService
+	if st != nil {
+		readStore = st
+		authzSvc = s.authzService.WithStore(st)
+	}
+	agent, err := readStore.GetAgent(ctx, auth.PrincipalID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return nil, fmt.Errorf("%w: principal agent not found", errScheduledAuthorityDenied)
@@ -257,7 +275,7 @@ func (s *Server) resolveFireAgent(ctx context.Context, auth *FireAuthority, proj
 	if agent.ProjectID == "" || agent.ProjectID != projectID {
 		return nil, fmt.Errorf("%w: principal agent is not in the event's project", errScheduledAuthorityDenied)
 	}
-	scopes, err := s.authzService.ceilingFilteredAgentScopes(ctx, agent, s.authzService.mintCandidateScopes(agent))
+	scopes, err := authzSvc.CeilingFilteredAgentScopes(ctx, agent, authzSvc.MintCandidateScopes(agent))
 	if err != nil {
 		if cause, structural := ceilingDenyCauseForError(err); structural {
 			return nil, fmt.Errorf("%w: %s: %v", errScheduledAuthorityDenied, cause, err)
@@ -280,10 +298,12 @@ func (s *Server) resolveFireAgent(ctx context.Context, auth *FireAuthority, proj
 // for targetless actions (dispatch_agent).
 func (s *Server) fireStanding(ctx context.Context, auth FireAuthority, target *store.Agent) error {
 	refuse := func(cause string, err error) error {
-		slog.Warn("Scheduler: scheduled event refused at fire time",
-			"eventID", auth.Recorded.FireID, "definitionKind", auth.Recorded.DefinitionKind,
-			"definitionID", auth.Recorded.DefinitionID, "projectID", auth.ProjectID,
-			"creator", auth.historyCreator, "cause", cause, "error", err)
+		if !isDryRunPreview(ctx) {
+			slog.Warn("Scheduler: scheduled event refused at fire time",
+				"eventID", auth.Recorded.FireID, "definitionKind", auth.Recorded.DefinitionKind,
+				"definitionID", auth.Recorded.DefinitionID, "projectID", auth.ProjectID,
+				"creator", auth.historyCreator, "cause", cause, "error", err)
+		}
 		if target != nil {
 			return errScheduledMessageRefused
 		}
@@ -358,7 +378,7 @@ func (s *Server) fireEffectCeiling(ctx context.Context, auth FireAuthority) (sto
 		if auth.agent == nil {
 			return store.EffectCeiling{}, store.AuthorityProvenance{}, fmt.Errorf("%w: principal agent not resolved", errScheduledAuthorityDenied)
 		}
-		row, err := s.authzService.agentRowEffectCeiling(ctx, auth.agent)
+		row, err := s.authzService.AgentRowEffectCeiling(ctx, auth.agent)
 		if err != nil {
 			if cause, structural := ceilingDenyCauseForError(err); structural {
 				return store.EffectCeiling{}, store.AuthorityProvenance{}, fmt.Errorf("%w: %s: %v", errScheduledAuthorityDenied, cause, err)
@@ -388,4 +408,198 @@ func (s *Server) fireEffectCeiling(ctx context.Context, auth FireAuthority) (sto
 		InitiatorCredentialKind:     attr.InitiatorCredentialKind,
 		InitiatorCredentialID:       attr.InitiatorCredentialID,
 	}, nil
+}
+
+// agentHasProjectPermissions evaluates the agent principal's own live
+// project-scoped effective permissions in projectID (direct agent role bindings
+// + agent group bindings scoped strictly to projectID, active window checked,
+// intersected with access constraints) with all request/authz memos masked so
+// revocations are observed immediately. Never inherits creator/delegator
+// bindings and never reads system-scoped or cross-project bindings.
+func (s *Server) agentHasProjectPermissions(ctx context.Context, st store.Store, agentID, projectID string, required ...string) (bool, error) {
+	if s == nil || s.authzService == nil {
+		return false, errors.New("authorization service is uninitialized")
+	}
+	if agentID == "" || projectID == "" || len(required) == 0 {
+		return false, nil
+	}
+	authzSvc := s.authzService
+	if st != nil {
+		authzSvc = s.authzService.WithStore(st)
+	}
+	perms, err := authzSvc.ProjectScopedPermissionsStrict(
+		maskAllAuthzMemo(ctx),
+		store.RoleBindingPrincipalAgent,
+		agentID,
+		projectID,
+	)
+	if err != nil {
+		return false, err
+	}
+	if len(perms) == 0 {
+		return false, nil
+	}
+	held := make(map[string]struct{}, len(perms))
+	for _, p := range perms {
+		held[p] = struct{}{}
+	}
+	for _, want := range required {
+		if _, ok := held[want]; !ok {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// checkRecordedTriggerCreateAuthority validates the recorded authority of a
+// System One-bearing trigger before any model evaluation or egress (T2 M1) and
+// again at action time for agent-recorded System One triggers (ptone/scion#10466).
+// Contained in firecore_authority.go per Stage 1 §16.4
+// (TestFireCoreAuthorityCallersContained) and takes hubfire.RecordedAuthority
+// (never store.Trigger) per TestFireCoreContainment.
+// Terminal authority denials return (false, nil); transient lookup or context
+// errors return (false, err) so the queue retries without recording a terminal
+// refusal and with zero provider I/O.
+func (s *Server) checkRecordedTriggerCreateAuthority(ctx context.Context, projectID string, rec hubfire.RecordedAuthority) (bool, error) {
+	return s.checkRecordedTriggerCreateAuthorityWithStore(ctx, nil, projectID, rec)
+}
+
+func (s *Server) checkRecordedTriggerCreateAuthorityWithStore(ctx context.Context, st store.Store, projectID string, rec hubfire.RecordedAuthority) (bool, error) {
+	if s == nil {
+		return false, errors.New("trigger recorded authority checker unavailable")
+	}
+	// Use trigger.create (not trigger.update): project members and trigger:create-only
+	// UATs hold create as their authoring authority; composes with D2 and runtime D1.
+	const permID = "trigger.create"
+
+	// For agent principals, enforce flag-off zero-lookup before touching any
+	// role bindings or permissions (arch-pre-checkpoint constraint (a)).
+	initiator := s.scheduledInitiator(rec.Attribution)
+	if initiator.LegacyUnknown {
+		return false, nil
+	}
+	if initiator.PrincipalKind == store.DelegationPrincipalAgent || initiator.CredentialKind == store.InitiatorCredentialKindAgent {
+		if !s.ruleProposalsEnabled() {
+			return false, nil
+		}
+		if s.authzService == nil {
+			return false, errors.New("authorization service is uninitialized")
+		}
+		auth := FireAuthority{
+			PrincipalKind:  initiator.PrincipalKind,
+			PrincipalID:    initiator.PrincipalID,
+			CredentialKind: initiator.CredentialKind,
+			CredentialID:   initiator.CredentialID,
+			Ceiling:        rec.Ceiling,
+			Revision:       rec.Attribution.AuthorizationRevision,
+			ProjectID:      projectID,
+			Recorded:       rec,
+		}
+		if auth.PrincipalID == "" || auth.PrincipalKind != store.DelegationPrincipalAgent {
+			return false, nil
+		}
+		if err := fireRevisionCeilingConsistent(auth.CredentialKind, auth.Ceiling); err != nil {
+			return false, nil
+		}
+		identity, err := s.resolveFireAgentWithStore(maskAllAuthzMemo(ctx), st, &auth, projectID)
+		if err != nil {
+			if errors.Is(err, errScheduledAuthorityDenied) || errors.Is(err, errScheduledAuthorityUnrecorded) {
+				return false, nil
+			}
+			return false, err
+		}
+		if err := requireAgentAuthoringFloor(identity); err != nil {
+			return false, nil
+		}
+		standingStore := s.store
+		if st != nil {
+			standingStore = st
+		}
+		if standErr := s.evaluateAgentRowStandingForWithStore(maskAllAuthzMemo(ctx), standingStore, auth.agent, false, defaultStandingAdmission); standErr != nil {
+			if errors.Is(standErr, authz.ErrAgentNotInStanding) {
+				return false, nil
+			}
+			return false, standErr
+		}
+		ok, permErr := s.agentHasProjectPermissions(ctx, st, auth.PrincipalID, projectID, permID, permissionRuleAuthorDirect)
+		if permErr != nil {
+			return false, permErr
+		}
+		return ok, nil
+	}
+
+	auth, identity, err := s.resolveRecordedAuthority(ctx, rec, projectID, permID)
+	if err != nil {
+		if errors.Is(err, errScheduledAuthorityDenied) || errors.Is(err, errScheduledAuthorityUnrecorded) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !EffectCeilingAllows(auth.Ceiling, permID, false) {
+		return false, nil
+	}
+	if auth.PrincipalKind == store.DelegationPrincipalUser {
+		userIdent, ok := identity.(UserIdentity)
+		if !ok {
+			return false, nil
+		}
+		if s.authzService == nil {
+			return false, errors.New("authorization service is uninitialized")
+		}
+		authzSvc := s.authzService
+		if st != nil {
+			authzSvc = s.authzService.WithStore(st)
+		}
+		decision := authzSvc.Decide(ctx, AuthzRequest{
+			Principal:  principalContextForIdentity(userIdent),
+			Credential: credentialContextForIdentity(userIdent),
+			Resource:   triggerResource(projectID),
+			Action:     ActionCreate,
+			Permission: permID,
+		})
+		if !decision.Allowed {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return false, ctxErr
+			}
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// recheckActionSystemOneAuthority enforces the binding action-time M1/D2
+// re-check (ptone/scion#10466, arch GO Q1/Q2/item 1/item 3) immediately before
+// the first irreversible effect of a trigger action. Applies ONLY to
+// agent-recorded System One triggers; CEL-only and user-recorded triggers
+// return (false, nil) immediately with zero permission lookups.
+//
+// Enforces flag-snapshot monotonicity: if hub.rule_proposals was off at
+// pre-eval OR is now off at action time (mid-fire on->off), fails closed
+// (refused=true).
+func (s *Server) recheckActionSystemOneAuthority(ctx context.Context, st store.Store, req hubfire.FireRequest) (bool, error) {
+	if req.Authority.DefinitionKind != hubfire.DefinitionKindTrigger {
+		return false, nil
+	}
+	attr := req.Authority.Attribution
+	if attr.InitiatorPrincipalKind != store.DelegationPrincipalAgent &&
+		attr.InitiatorCredentialKind != store.InitiatorCredentialKindAgent {
+		return false, nil
+	}
+	// O3-structural (ptone/scion#10466, arch addendum): for agent-recorded
+	// trigger-kind fires, a missing Event or Event.Trigger must refuse rather
+	// than letting a caller-omitted struct bypass the M1/D2 fence.
+	if req.Event == nil || req.Event.Trigger == nil {
+		return true, nil
+	}
+	if !req.Event.Trigger.HasSystemOne {
+		return false, nil
+	}
+	if !req.Event.Trigger.RuleProposalsSnapshot || !s.ruleProposalsEnabled() {
+		return true, nil
+	}
+	allowed, err := s.checkRecordedTriggerCreateAuthorityWithStore(ctx, st, req.ProjectID, req.Authority)
+	if err != nil {
+		return false, err
+	}
+	return !allowed, nil
 }

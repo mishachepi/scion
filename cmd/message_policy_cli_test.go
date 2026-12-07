@@ -52,9 +52,9 @@ func installMockMessagePolicyServer(t *testing.T, handler http.HandlerFunc) {
 
 func runMessagePolicyCLI(t *testing.T, args ...string) (string, error) {
 	t.Helper()
-	origFormat := outputFormat
-	outputFormat = ""
-	t.Cleanup(func() { outputFormat = origFormat })
+	origFormat, origJSON := outputFormat, outputJSONFlag
+	outputFormat, outputJSONFlag = "", false
+	t.Cleanup(func() { outputFormat, outputJSONFlag = origFormat, origJSON })
 
 	tree := &cobra.Command{
 		Use:           "scion",
@@ -62,6 +62,7 @@ func runMessagePolicyCLI(t *testing.T, args ...string) (string, error) {
 		SilenceUsage:  true,
 	}
 	tree.PersistentFlags().StringVarP(&outputFormat, "format", "", "", "Output format (json, plain)")
+	tree.PersistentFlags().BoolVar(&outputJSONFlag, "json", false, "Output in JSON format")
 	tree.AddCommand(newMessagePolicyCmd())
 
 	var out bytes.Buffer
@@ -73,7 +74,7 @@ func runMessagePolicyCLI(t *testing.T, args ...string) (string, error) {
 }
 
 func TestMessagePolicyCLI_WindowsGateAllowsSubtree(t *testing.T) {
-	for _, sub := range []string{"create", "list", "get", "delete", "test", "decisions"} {
+	for _, sub := range []string{"create", "list", "get", "update", "delete", "test", "decisions"} {
 		path := "message-policy." + sub
 		require.True(t, windowsAllowed[path], "%s must be in windowsAllowed", path)
 
@@ -93,41 +94,62 @@ func TestMessagePolicyCLI_HelpCoverageAndDefaults(t *testing.T) {
 	assert.Contains(t, out, "agent_dm")
 	assert.Contains(t, out, "NOT evaluated")
 	assert.NotContains(t, out, "M1", "user-facing help must not contain internal milestone labels")
+	assert.NotContains(t, strings.ToLower(out), "dry-run", "help must not call policy test a dry-run")
+	assert.NotContains(t, strings.ToLower(out), "dry run", "help must not call policy test a dry run")
 
-	for _, sub := range []string{"create", "list", "get", "delete", "test", "decisions"} {
+	for _, sub := range []string{"create", "list", "get", "update", "delete", "test", "decisions"} {
 		subHelp, subErr := runMessagePolicyCLI(t, sub, "--help")
 		require.NoError(t, subErr)
 		assert.NotContains(t, subHelp, "M1", "subcommand %s --help must not contain internal milestone labels", sub)
+		assert.NotContains(t, strings.ToLower(subHelp), "dry-run", "subcommand %s --help must not say dry-run", sub)
+		assert.NotContains(t, strings.ToLower(subHelp), "dry run", "subcommand %s --help must not say dry run", sub)
 	}
 
 	testHelp, err := runMessagePolicyCLI(t, "test", "--help")
 	require.NoError(t, err)
 	assert.Contains(t, testHelp, "(default: message)")
 	assert.Contains(t, testHelp, "(default: inline-test)")
+	assert.Contains(t, testHelp, "--steps-file")
+	assert.Contains(t, testHelp, "--rule")
+	assert.Contains(t, testHelp, "provider cost")
+	assert.Contains(t, testHelp, "no automatic")
+	assert.Contains(t, testHelp, "replay or retry")
+	assert.Contains(t, testHelp, "step_judgments")
+	assert.NotContains(t, testHelp, "system_one_rule")
+	assert.NotContains(t, testHelp, "in-memory only")
 }
 
 func TestMessagePolicyCLI_CreateListGetDelete_TextAndJSON(t *testing.T) {
 	now := time.Date(2026, 11, 17, 7, 0, 0, 0, time.UTC)
 	cov := messagepolicy.Coverage()
 
+	sampleSteps := []store.MessagePolicyStep{
+		{
+			ID:      "violation",
+			Role:    messagepolicy.StepRoleViolation,
+			Dialect: messagepolicy.StepDialectCEL,
+			Expr:    "!message.has_choices && message.body.contains('Option A')",
+		},
+	}
+
 	samplePolicy := hubclient.MessagePolicyResponse{
 		MessagePolicy: store.MessagePolicy{
-			ID:                "pol-uuid-1",
-			ProjectID:         "proj-1",
-			Name:              "no-prose-choices",
-			Description:       "Forbid prose choices",
-			Enabled:           true,
-			Mode:              "enforce",
-			Scope:             store.MessagePolicyScope{Surfaces: []string{"agent_to_user"}},
-			ViolationRule:     "!message.has_choices && message.body.contains('Option A')",
-			OnFailed:          "reject",
-			RejectReason:      "Prose choices are not permitted.",
-			RejectRemediation: "Revise the message.",
-			Revision:          1,
-			CreatedAt:         now,
-			UpdatedAt:         now,
+			ID:          "pol-uuid-1",
+			ProjectID:   "proj-1",
+			Name:        "no-prose-choices",
+			Description: "Forbid prose choices",
+			Enabled:     true,
+			Mode:        "enforce",
+			Scope:       store.MessagePolicyScope{Surfaces: []string{"agent_to_user"}},
+			OnFailed:    "reject",
+			Revision:    1,
+			CreatedAt:   now,
+			UpdatedAt:   now,
 		},
-		Coverage: cov,
+		Steps:             sampleSteps,
+		RejectReason:      "Prose choices are not permitted.",
+		RejectRemediation: "Revise the message.",
+		Coverage:          cov,
 	}
 
 	installMockMessagePolicyServer(t, func(w http.ResponseWriter, r *http.Request) {
@@ -139,6 +161,7 @@ func TestMessagePolicyCLI_CreateListGetDelete_TextAndJSON(t *testing.T) {
 			assert.Equal(t, "no-prose-choices", req.Name)
 			assert.Equal(t, []string{"agent_to_user"}, req.Scope.Surfaces)
 			assert.Equal(t, "reject", req.OnFailed)
+			assert.Equal(t, sampleSteps, req.Steps)
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(samplePolicy)
 
@@ -173,8 +196,9 @@ func TestMessagePolicyCLI_CreateListGetDelete_TextAndJSON(t *testing.T) {
 	assert.Contains(t, out, `Created message policy "no-prose-choices"`)
 	assert.Contains(t, out, "Coverage (this Hub):")
 	assert.NotContains(t, out, "M1")
-	assert.Contains(t, out, "enforced_surfaces:     agent_to_user, agent_to_conversation")
-	assert.Contains(t, out, "uncovered_agent_paths: agent_dm, group_post, group_set, mention_fanout, mention_delivery, broadcast")
+	assert.Contains(t, out, "enforced_surfaces:     agent_to_user, agent_to_conversation, agent_dm, mention_delivery")
+	assert.Contains(t, out, "uncovered_agent_paths: group_post, group_set, mention_fanout")
+	assert.NotContains(t, out, "broadcast")
 
 	// 2. Create from YAML file with --format json
 	specPath := filepath.Join(t.TempDir(), "policy.yaml")
@@ -184,7 +208,11 @@ mode: enforce
 scope:
   surfaces:
     - agent_to_user
-violation_rule: "!message.has_choices && message.body.contains('Option A')"
+steps:
+  - id: violation
+    role: violation
+    dialect: cel
+    expr: "!message.has_choices && message.body.contains('Option A')"
 on_failed: reject
 `), 0600))
 	jsonOut, err := runMessagePolicyCLI(t, "--format", "json", "create", "--file", specPath)
@@ -198,8 +226,9 @@ on_failed: reject
 	listOut, err := runMessagePolicyCLI(t, "list", "--mode", "enforce", "--enabled", "true")
 	require.NoError(t, err)
 	assert.Contains(t, listOut, "no-prose-choices")
-	assert.Contains(t, listOut, "enforced_surfaces:     agent_to_user, agent_to_conversation")
-	assert.Contains(t, listOut, "uncovered_agent_paths:")
+	assert.Contains(t, listOut, "enforced_surfaces:     agent_to_user, agent_to_conversation, agent_dm, mention_delivery")
+	assert.Contains(t, listOut, "uncovered_agent_paths: group_post, group_set, mention_fanout")
+	assert.NotContains(t, listOut, "broadcast")
 
 	listJSON, err := runMessagePolicyCLI(t, "--format", "json", "list")
 	require.NoError(t, err)
@@ -212,8 +241,9 @@ on_failed: reject
 	getOut, err := runMessagePolicyCLI(t, "get", "no-prose-choices")
 	require.NoError(t, err)
 	assert.Contains(t, getOut, "Name:               no-prose-choices")
-	assert.Contains(t, getOut, "Violation Rule:     !message.has_choices")
-	assert.Contains(t, getOut, "enforced_surfaces:     agent_to_user, agent_to_conversation")
+	assert.Contains(t, getOut, "Steps (1):")
+	assert.Contains(t, getOut, "!message.has_choices")
+	assert.Contains(t, getOut, "enforced_surfaces:     agent_to_user, agent_to_conversation, agent_dm, mention_delivery")
 
 	getJSON, err := runMessagePolicyCLI(t, "get", "no-prose-choices", "--json")
 	require.NoError(t, err)
@@ -455,7 +485,11 @@ policy:
   scope:
     surfaces:
       - agent_to_user
-  violation_rule: "message.body.contains('blocked')"
+  steps:
+    - id: violation
+      role: violation
+      dialect: cel
+      expr: "message.body.contains('blocked')"
   on_failed: admit
 sample:
   surface: agent_to_user
@@ -464,6 +498,14 @@ sample:
 
 	ruleFile := filepath.Join(t.TempDir(), "override.cel")
 	require.NoError(t, os.WriteFile(ruleFile, []byte(`true`), 0600))
+
+	stepsFile := filepath.Join(t.TempDir(), "override-steps.yaml")
+	require.NoError(t, os.WriteFile(stepsFile, []byte(`
+- id: violation
+  role: violation
+  dialect: cel
+  expr: "false"
+`), 0600))
 
 	serverCalls := 0
 	installMockMessagePolicyServer(t, func(w http.ResponseWriter, r *http.Request) {
@@ -487,6 +529,7 @@ sample:
 		{"--mode", "enforce"},
 		{"--rule", "false"},
 		{"--rule-file", ruleFile},
+		{"--steps-file", stepsFile},
 		{"--name", "other-name"},
 		{"--policy-surface", "agent_to_conversation"},
 		{"--on-uncertain", "reject"},
@@ -508,7 +551,11 @@ sample:
 	mixedFile := filepath.Join(t.TempDir(), "mixed-test.yaml")
 	require.NoError(t, os.WriteFile(mixedFile, []byte(`
 policy:
-  violation_rule: "true"
+  steps:
+    - id: violation
+      role: violation
+      dialect: cel
+      expr: "true"
   on_failed: admit
 mode: enforce
 sample:
@@ -531,4 +578,217 @@ func TestMessagePolicyCreateHelp_DocumentsContentTriggeredFailuresAndBodyTruncat
 	require.NoError(t, err)
 	assert.Contains(t, out, "body_truncated")
 	assert.Contains(t, out, "cost_limit, timeout, budget_exhausted and body_truncated can be triggered by message content; admit lets such messages through.")
+}
+
+func TestMessagePolicyCLI_StepsFileRuleSugarAndRemovedFlags(t *testing.T) {
+	cov := messagepolicy.Coverage()
+	stepsListYAML := filepath.Join(t.TempDir(), "steps-list.yaml")
+	require.NoError(t, os.WriteFile(stepsListYAML, []byte(`
+- id: skip_short
+  role: guard
+  dialect: cel
+  expr: "message.body.size() >= 10"
+- id: block_prose
+  role: violation
+  dialect: cel
+  expr: "!message.has_choices && message.body.contains('Option A')"
+`), 0600))
+
+	stepsObjJSON := filepath.Join(t.TempDir(), "steps-obj.json")
+	require.NoError(t, os.WriteFile(stepsObjJSON, []byte(`{
+  "steps": [
+    {"id": "v1", "role": "violation", "dialect": "cel", "expr": "message.body.contains('forbidden')"}
+  ]
+}`), 0600))
+
+	var (
+		createdReq hubclient.CreateMessagePolicyRequest
+		patchedReq hubclient.PatchMessagePolicyRequest
+		testedReq  hubclient.TestMessagePolicyRequest
+	)
+	installMockMessagePolicyServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/message-policies"):
+			createdReq = hubclient.CreateMessagePolicyRequest{}
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&createdReq))
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(hubclient.MessagePolicyResponse{
+				MessagePolicy: store.MessagePolicy{
+					ID:        "pol-chain-1",
+					ProjectID: "proj-1",
+					Name:      createdReq.Name,
+					Enabled:   true,
+					Mode:      "shadow",
+					Scope:     createdReq.Scope,
+					OnFailed:  createdReq.OnFailed,
+					Revision:  1,
+				},
+				Steps:             createdReq.Steps,
+				RejectReason:      createdReq.RejectReason,
+				RejectRemediation: createdReq.RejectRemediation,
+				Coverage:          cov,
+			})
+		case r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/message-policies/chain-pol"):
+			patchedReq = hubclient.PatchMessagePolicyRequest{}
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&patchedReq))
+			respSteps := []store.MessagePolicyStep{
+				{ID: "v1", Role: messagepolicy.StepRoleViolation, Dialect: messagepolicy.StepDialectCEL, Expr: "true"},
+			}
+			if patchedReq.Steps != nil {
+				respSteps = *patchedReq.Steps
+			}
+			_ = json.NewEncoder(w).Encode(hubclient.MessagePolicyResponse{
+				MessagePolicy: store.MessagePolicy{
+					ID:        "pol-chain-1",
+					ProjectID: "proj-1",
+					Name:      "chain-pol",
+					Enabled:   true,
+					Mode:      "enforce",
+					Scope:     store.MessagePolicyScope{Surfaces: []string{"agent_to_user"}},
+					OnFailed:  "reject",
+					Revision:  2,
+				},
+				Steps:    respSteps,
+				Coverage: cov,
+			})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/message-policies/test"):
+			testedReq = hubclient.TestMessagePolicyRequest{}
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&testedReq))
+			_ = json.NewEncoder(w).Encode(hubclient.TestMessagePolicyResponse{
+				PolicyName:   "inline",
+				Mode:         "shadow",
+				Surface:      "agent_to_user",
+				ScopeMatched: true,
+				Class:        "violation",
+				Outcome:      "reject",
+				Action:       "shadow",
+				BodyBytes:    len(testedReq.Sample.Body),
+			})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/message-policies/old-legacy"):
+			_ = json.NewEncoder(w).Encode(hubclient.MessagePolicyResponse{
+				MessagePolicy: store.MessagePolicy{
+					ID:        "pol-legacy-1",
+					ProjectID: "proj-1",
+					Name:      "old-legacy",
+					Enabled:   true,
+					Mode:      "shadow",
+					Scope:     store.MessagePolicyScope{Surfaces: []string{"agent_to_user"}},
+					OnFailed:  "admit",
+					Revision:  1,
+				},
+				Steps: []store.MessagePolicyStep{
+					{ID: "s1", Role: messagepolicy.StepRoleViolation, Dialect: messagepolicy.StepDialectCEL, Expr: "message.body.contains('old')"},
+				},
+				Coverage: cov,
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	// 1. --steps-file with bare YAML list + chain-level reject defaults.
+	createOut, err := runMessagePolicyCLI(t,
+		"create", "chain-pol",
+		"--surface", "agent_to_user",
+		"--steps-file", stepsListYAML,
+		"--on-failed", "reject",
+		"--reject-reason", "Blocked by chain",
+		"--reject-remediation", "Use structured choices",
+	)
+	require.NoError(t, err)
+	require.Len(t, createdReq.Steps, 2)
+	assert.Equal(t, "skip_short", createdReq.Steps[0].ID)
+	assert.Equal(t, messagepolicy.StepRoleGuard, createdReq.Steps[0].Role)
+	assert.Equal(t, "block_prose", createdReq.Steps[1].ID)
+	assert.Equal(t, messagepolicy.StepRoleViolation, createdReq.Steps[1].Role)
+	assert.Equal(t, "Blocked by chain", createdReq.RejectReason)
+	assert.Equal(t, "Use structured choices", createdReq.RejectRemediation)
+	assert.Contains(t, createOut, "Steps (2):")
+
+	// 2. --rule sugar produces a single-step CEL violation chain.
+	_, err = runMessagePolicyCLI(t,
+		"create", "sugar-pol",
+		"--surface", "agent_to_user",
+		"--rule", "message.body.contains('secret')",
+		"--on-failed", "reject",
+	)
+	require.NoError(t, err)
+	assert.Equal(t, []store.MessagePolicyStep{
+		{
+			ID:      "violation",
+			Role:    messagepolicy.StepRoleViolation,
+			Dialect: messagepolicy.StepDialectCEL,
+			Expr:    "message.body.contains('secret')",
+		},
+	}, createdReq.Steps)
+
+	// 3. --steps-file with {"steps": [...]} JSON wrapper on update + --expected-revision.
+	updateOut, err := runMessagePolicyCLI(t,
+		"update", "chain-pol",
+		"--mode", "enforce",
+		"--steps-file", stepsObjJSON,
+		"--expected-revision", "1",
+	)
+	require.NoError(t, err)
+	require.NotNil(t, patchedReq.Mode)
+	assert.Equal(t, "enforce", *patchedReq.Mode)
+	require.NotNil(t, patchedReq.Steps)
+	require.Len(t, *patchedReq.Steps, 1)
+	assert.Equal(t, "v1", (*patchedReq.Steps)[0].ID)
+	assert.Equal(t, int64(1), patchedReq.ExpectedRevision)
+	assert.Nil(t, patchedReq.OnFailed)
+	assert.Nil(t, patchedReq.Scope)
+	assert.Nil(t, patchedReq.Enabled)
+	assert.Contains(t, updateOut, "Updated message policy \"chain-pol\"")
+
+	// 4. --steps-file on test.
+	_, err = runMessagePolicyCLI(t,
+		"test",
+		"--steps-file", stepsObjJSON,
+		"--on-failed", "reject",
+		"--body", "forbidden text",
+	)
+	require.NoError(t, err)
+	require.Len(t, testedReq.Steps, 1)
+	assert.Equal(t, "v1", testedReq.Steps[0].ID)
+
+	// 5. --steps-file combined with --rule is refused.
+	_, err = runMessagePolicyCLI(t,
+		"create", "conflict",
+		"--surface", "agent_to_user",
+		"--steps-file", stepsListYAML,
+		"--rule", "true",
+		"--on-failed", "reject",
+	)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--steps-file")
+
+	// 6. Removed --system-one-rule / --system-one-rule-file / --recipient-kind flags are rejected on create and update.
+	for _, args := range [][]string{
+		{"create", "s1", "--surface", "agent_to_user", "--rule", "true", "--system-one-rule", "{}", "--on-failed", "reject"},
+		{"create", "s1", "--surface", "agent_to_user", "--rule", "true", "--system-one-rule-file", stepsObjJSON, "--on-failed", "reject"},
+		{"create", "s1", "--surface", "agent_to_user", "--rule", "true", "--recipient-kind", "user", "--on-failed", "reject"},
+		{"update", "chain-pol", "--system-one-rule", "{}"},
+		{"update", "chain-pol", "--system-one-rule-file", stepsObjJSON},
+		{"update", "chain-pol", "--recipient-kind", "user"},
+	} {
+		_, err := runMessagePolicyCLI(t, args...)
+		require.Error(t, err, "expected unknown flag error for %v", args)
+		assert.Contains(t, err.Error(), "unknown flag")
+	}
+
+	// 7. Policy response renders Steps without any legacy rule labels (R-D).
+	legacyOut, err := runMessagePolicyCLI(t, "get", "old-legacy")
+	require.NoError(t, err)
+	assert.NotContains(t, legacyOut, "Old-format policy")
+	assert.NotContains(t, legacyOut, "Violation Rule:")
+	assert.NotContains(t, legacyOut, "System One Rule:")
+	assert.Contains(t, legacyOut, "Steps (1):")
+
+	// 8. Agent mode keeps message-policy.update hidden (only list and get allowed).
+	assert.False(t, agentAllowed["message-policy.update"])
+	assert.True(t, agentAllowed["message-policy"])
+	assert.True(t, agentAllowed["message-policy.list"])
+	assert.True(t, agentAllowed["message-policy.get"])
 }

@@ -17,7 +17,12 @@
 package hub
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -495,4 +500,462 @@ func TestHandleAgentCloudLogs_SeverityCheckOrder(t *testing.T) {
 			t.Errorf("%s with no log service: code %q field %v, want %q severity", suffix, resp.Error.Code, resp.Error.Details["field"], ErrCodeValidationError)
 		}
 	}
+}
+
+type cancelLogsDispatcher struct {
+	createAgentDispatcher
+	onLogs func(ctx context.Context) (string, error)
+}
+
+func (d *cancelLogsDispatcher) DispatchAgentLogs(ctx context.Context, _ *store.Agent, _ int) (string, error) {
+	return d.onLogs(ctx)
+}
+
+type cancelLogQuerier struct {
+	fakeLogQuerier
+	onQuery func(ctx context.Context) (*LogQueryResult, error)
+}
+
+func (q *cancelLogQuerier) Query(ctx context.Context, _ LogQueryOptions) (*LogQueryResult, error) {
+	return q.onQuery(ctx)
+}
+
+// TestHandleAgentLogs_ClientCanceled verifies that a client-canceled agent
+// logs relay returns 499 request_canceled without an error-level log line,
+// while a non-canceled failure still logs at ERROR and answers 502
+// (ptone/scion#7137).
+func TestHandleAgentLogs_ClientCanceled(t *testing.T) {
+	srv, s := testServer(t)
+	agent := createTestAgent(t, s)
+
+	var logBuf bytes.Buffer
+	origLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(origLogger) })
+
+	// 1. Client cancels request mid-relay -> 499, no ERROR log.
+	ctx, cancel := context.WithCancel(context.Background())
+	srv.SetDispatcher(&cancelLogsDispatcher{
+		onLogs: func(ctx context.Context) (string, error) {
+			cancel()
+			return "", fmt.Errorf("broker relay: %w", ctx.Err())
+		},
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/agents/"+agent.ID+"/logs", nil).WithContext(ctx)
+	req.Header.Set("Authorization", "Bearer "+testDevToken)
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, req)
+
+	if w.Code != 499 {
+		t.Fatalf("client-canceled /logs status = %d, want 499; body = %s", w.Code, w.Body.String())
+	}
+	var errResp ErrorResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &errResp); err != nil {
+		t.Fatalf("unmarshal 499 body: %v", err)
+	}
+	if errResp.Error.Code != "request_canceled" {
+		t.Errorf("error code = %q, want %q", errResp.Error.Code, "request_canceled")
+	}
+	if strings.Contains(logBuf.String(), `"level":"ERROR"`) {
+		t.Errorf("expected no ERROR log on client cancel, got:\n%s", logBuf.String())
+	}
+
+	// 2. Non-cancel error (request context still live) -> 502 and ERROR log.
+	logBuf.Reset()
+	srv.SetDispatcher(&cancelLogsDispatcher{
+		onLogs: func(context.Context) (string, error) {
+			return "", errors.New("broker unreachable")
+		},
+	})
+
+	req2 := httptest.NewRequest(http.MethodGet, "/api/v1/agents/"+agent.ID+"/logs", nil)
+	req2.Header.Set("Authorization", "Bearer "+testDevToken)
+	w2 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w2, req2)
+
+	if w2.Code != http.StatusBadGateway {
+		t.Fatalf("broker-error /logs status = %d, want 502; body = %s", w2.Code, w2.Body.String())
+	}
+	if !strings.Contains(logBuf.String(), `"level":"ERROR"`) {
+		t.Errorf("expected ERROR log on broker failure, got:\n%s", logBuf.String())
+	}
+}
+
+// TestHandleAgentCloudLogs_ClientCanceled verifies that client-canceled cloud
+// and message log queries return 499 request_canceled without an ERROR log,
+// while non-canceled backend errors still log at ERROR and answer 500
+// (ptone/scion#7137).
+func TestHandleAgentCloudLogs_ClientCanceled(t *testing.T) {
+	srv, s := testServer(t)
+	agent := createTestAgent(t, s)
+
+	var logBuf bytes.Buffer
+	origLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(origLogger) })
+
+	endpoints := []string{
+		"/api/v1/agents/" + agent.ID + "/cloud-logs",
+		"/api/v1/agents/" + agent.ID + "/message-logs",
+		"/api/v1/projects/" + agent.ProjectID + "/message-logs",
+	}
+
+	for _, path := range endpoints {
+		t.Run("canceled_"+path, func(t *testing.T) {
+			logBuf.Reset()
+			ctx, cancel := context.WithCancel(context.Background())
+			srv.logQueryService = &cancelLogQuerier{
+				onQuery: func(ctx context.Context) (*LogQueryResult, error) {
+					cancel()
+					return nil, fmt.Errorf("cloud logging: %w", ctx.Err())
+				},
+			}
+
+			req := httptest.NewRequest(http.MethodGet, path, nil).WithContext(ctx)
+			req.Header.Set("Authorization", "Bearer "+testDevToken)
+			w := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(w, req)
+
+			if w.Code != 499 {
+				t.Fatalf("GET %s status = %d, want 499; body = %s", path, w.Code, w.Body.String())
+			}
+			var errResp ErrorResponse
+			if err := json.Unmarshal(w.Body.Bytes(), &errResp); err != nil {
+				t.Fatalf("unmarshal 499 body: %v", err)
+			}
+			if errResp.Error.Code != "request_canceled" {
+				t.Errorf("error code = %q, want %q", errResp.Error.Code, "request_canceled")
+			}
+			if strings.Contains(logBuf.String(), `"level":"ERROR"`) {
+				t.Errorf("GET %s: expected no ERROR log on client cancel, got:\n%s", path, logBuf.String())
+			}
+		})
+	}
+
+	// Non-cancel backend error still logs at ERROR and answers 500.
+	logBuf.Reset()
+	srv.logQueryService = &cancelLogQuerier{
+		onQuery: func(context.Context) (*LogQueryResult, error) {
+			return nil, errors.New("cloud logging unavailable")
+		},
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/agents/"+agent.ID+"/cloud-logs", nil)
+	req.Header.Set("Authorization", "Bearer "+testDevToken)
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, req)
+
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("backend-error /cloud-logs status = %d, want 500; body = %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(logBuf.String(), `"level":"ERROR"`) {
+		t.Errorf("expected ERROR log on cloud logging backend failure, got:\n%s", logBuf.String())
+	}
+}
+
+type tailRecordingLogsDispatcher struct {
+	createAgentDispatcher
+	calls []int
+	logs  string
+	err   error
+}
+
+func (d *tailRecordingLogsDispatcher) DispatchAgentLogs(_ context.Context, _ *store.Agent, tail int) (string, error) {
+	d.calls = append(d.calls, tail)
+	if d.err != nil {
+		return "", d.err
+	}
+	return d.logs, nil
+}
+
+// TestHandleAgentLogs_TailValidation checks that handleAgentLogs rejects
+// negative, non-numeric, and over-limit (> 10000) tail query values with
+// 400 validation_error (field "tail") without calling the dispatcher/broker,
+// while preserving 403/404 ahead of 400 and 400 ahead of 501.
+func TestHandleAgentLogs_TailValidation(t *testing.T) {
+	srv, s := testServer(t)
+	agent := createTestAgent(t, s)
+	other := createTestAgent(t, s)
+	disp := &tailRecordingLogsDispatcher{logs: "line1\n"}
+	srv.SetDispatcher(disp)
+
+	badValues := []string{
+		"-1",
+		"-500",
+		"abc",
+		"1.5",
+		"10lines",
+		" 10 ",
+		"99999999999999999999",
+		"10001",
+	}
+	for _, bad := range badValues {
+		t.Run("invalid_"+bad, func(t *testing.T) {
+			w := getWithDevToken(srv, "/api/v1/agents/"+agent.ID+"/logs?tail="+url.QueryEscape(bad))
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("tail=%q: status = %d, want 400; body = %s", bad, w.Code, w.Body.String())
+			}
+			var resp struct {
+				Error struct {
+					Code    string                 `json:"code"`
+					Message string                 `json:"message"`
+					Details map[string]interface{} `json:"details"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("tail=%q: unmarshal response: %v", bad, err)
+			}
+			if resp.Error.Code != ErrCodeValidationError {
+				t.Errorf("tail=%q: code = %q, want %q", bad, resp.Error.Code, ErrCodeValidationError)
+			}
+			if resp.Error.Details["field"] != "tail" {
+				t.Errorf("tail=%q: details.field = %v, want %q", bad, resp.Error.Details["field"], "tail")
+			}
+			if !strings.Contains(resp.Error.Message, "tail") {
+				t.Errorf("tail=%q: message = %q, want mention of tail", bad, resp.Error.Message)
+			}
+		})
+	}
+	if len(disp.calls) != 0 {
+		t.Fatalf("dispatcher called %d times for invalid tail values, want 0", len(disp.calls))
+	}
+
+	// Check order: 403 and 404 stay ahead of 400.
+	noReadToken := srv.generateRecordedAgentToken(t, agent.ID, agent.ProjectID, []AgentTokenScope{ScopeAgentStatusUpdate}, nil)
+	otherProjectToken := srv.generateRecordedAgentToken(t, other.ID, other.ProjectID, []AgentTokenScope{ScopeProjectRead}, nil)
+	if w := doRequestWithAgentToken(t, srv, http.MethodGet, "/api/v1/agents/"+agent.ID+"/logs?tail=-1", nil, noReadToken); w.Code != http.StatusForbidden {
+		t.Errorf("without read scope: status = %d, want 403", w.Code)
+	}
+	if w := doRequestWithAgentToken(t, srv, http.MethodGet, "/api/v1/agents/"+agent.ID+"/logs?tail=-1", nil, otherProjectToken); w.Code != http.StatusNotFound {
+		t.Errorf("other project: status = %d, want 404", w.Code)
+	}
+	if w := getWithDevToken(srv, "/api/v1/agents/nonexistent/logs?tail=-1"); w.Code != http.StatusNotFound {
+		t.Errorf("missing agent: status = %d, want 404", w.Code)
+	}
+
+	// Check order: 400 stays ahead of 501 (unconfigured dispatcher).
+	srv.SetDispatcher(nil)
+	if w := getWithDevToken(srv, "/api/v1/agents/"+agent.ID+"/logs?tail=10"); w.Code != http.StatusNotImplemented {
+		t.Errorf("nil dispatcher + valid tail: status = %d, want 501", w.Code)
+	}
+	if w := getWithDevToken(srv, "/api/v1/agents/"+agent.ID+"/logs?tail=-1"); w.Code != http.StatusBadRequest {
+		t.Errorf("nil dispatcher + invalid tail: status = %d, want 400", w.Code)
+	}
+}
+
+// TestHandleAgentLogs_TailValidForwarded checks that absent, empty, zero, and
+// valid positive tail values up to 10000 are accepted and forwarded to the
+// dispatcher unchanged.
+func TestHandleAgentLogs_TailValidForwarded(t *testing.T) {
+	srv, s := testServer(t)
+	agent := createTestAgent(t, s)
+	disp := &tailRecordingLogsDispatcher{logs: "ok\n"}
+	srv.SetDispatcher(disp)
+
+	cases := []struct {
+		name     string
+		query    string
+		wantTail int
+	}{
+		{name: "absent", query: "", wantTail: 0},
+		{name: "empty", query: "?tail=", wantTail: 0},
+		{name: "zero", query: "?tail=0", wantTail: 0},
+		{name: "one", query: "?tail=1", wantTail: 1},
+		{name: "fifty", query: "?tail=50", wantTail: 50},
+		{name: "max_limit", query: "?tail=10000", wantTail: 10000},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			disp.calls = nil
+			w := getWithDevToken(srv, "/api/v1/agents/"+agent.ID+"/logs"+tc.query)
+			if w.Code != http.StatusOK {
+				t.Fatalf("query=%q: status = %d, want 200; body = %s", tc.query, w.Code, w.Body.String())
+			}
+			if len(disp.calls) != 1 || disp.calls[0] != tc.wantTail {
+				t.Fatalf("query=%q: dispatcher calls = %v, want [%d]", tc.query, disp.calls, tc.wantTail)
+			}
+		})
+	}
+}
+
+// setupAgentWithBroker creates a broker, project, and agent in s so that
+// HTTPAgentDispatcher dispatches GET /logs through client to that broker.
+func setupAgentWithBroker(t *testing.T, s store.Store, brokerEndpoint string) (*store.RuntimeBroker, *store.Agent) {
+	t.Helper()
+	ctx := context.Background()
+	broker := &store.RuntimeBroker{
+		ID:       tid("broker-logs"),
+		Name:     "logs-broker",
+		Slug:     "logs-broker",
+		Endpoint: brokerEndpoint,
+		Status:   store.BrokerStatusOnline,
+	}
+	if err := s.CreateRuntimeBroker(ctx, broker); err != nil {
+		t.Fatalf("CreateRuntimeBroker: %v", err)
+	}
+	project := &store.Project{
+		ID:        tid("proj-logs"),
+		Name:      "logs-project",
+		Slug:      "logs-project-" + tid("p"),
+		GitRemote: "https://github.com/example/logs.git",
+	}
+	if err := s.CreateProject(ctx, project); err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	agent := &store.Agent{
+		ID:              tid("agent-logs"),
+		Slug:            "agent-logs",
+		Name:            "agent-logs",
+		ProjectID:       project.ID,
+		RuntimeBrokerID: broker.ID,
+		Phase:           "running",
+	}
+	if err := s.CreateAgent(ctx, agent); err != nil {
+		t.Fatalf("CreateAgent: %v", err)
+	}
+	return broker, agent
+}
+
+// TestHandleAgentLogs_Broker400Passthrough_BothTransports verifies end-to-end
+// through HTTPAgentDispatcher on both the HTTP transport and the control
+// channel transport that:
+//   - a broker 400 invalid_request is passed through as 400 invalid_request
+//     with a hub-owned fixed message (never leaking broker body text);
+//   - a broker 400 with another code or non-JSON body stays 502 internal_error;
+//   - a broker 500 or unreachable transport stays 502 internal_error.
+func TestHandleAgentLogs_Broker400Passthrough_BothTransports(t *testing.T) {
+	const hostileBrokerMsg = "leaked: /var/run/broker-secret internal-stack-trace"
+
+	type brokerCase struct {
+		name        string
+		status      int
+		body        string
+		unreachable bool
+		wantStatus  int
+		wantCode    string
+		wantNoLeak  bool
+	}
+
+	cases := []brokerCase{
+		{
+			name:       "broker_400_invalid_request_passthrough",
+			status:     http.StatusBadRequest,
+			body:       `{"error":{"code":"invalid_request","message":"` + hostileBrokerMsg + `"}}`,
+			wantStatus: http.StatusBadRequest,
+			wantCode:   ErrCodeInvalidRequest,
+			wantNoLeak: true,
+		},
+		{
+			name:       "broker_400_other_code_stays_502",
+			status:     http.StatusBadRequest,
+			body:       `{"error":{"code":"some_other_code","message":"other 400"}}`,
+			wantStatus: http.StatusBadGateway,
+			wantCode:   ErrCodeInternalError,
+		},
+		{
+			name:       "broker_400_non_json_proxy_stays_502",
+			status:     http.StatusBadRequest,
+			body:       `<html>Bad Request</html>`,
+			wantStatus: http.StatusBadGateway,
+			wantCode:   ErrCodeInternalError,
+		},
+		{
+			name:       "broker_500_stays_502",
+			status:     http.StatusInternalServerError,
+			body:       `{"error":{"code":"internal_error","message":"boom"}}`,
+			wantStatus: http.StatusBadGateway,
+			wantCode:   ErrCodeInternalError,
+		},
+		{
+			name:        "broker_unreachable_stays_502",
+			unreachable: true,
+			wantStatus:  http.StatusBadGateway,
+			wantCode:    ErrCodeInternalError,
+		},
+	}
+
+	assertCase := func(t *testing.T, tc brokerCase, w *httptest.ResponseRecorder) {
+		t.Helper()
+		if w.Code != tc.wantStatus {
+			t.Fatalf("%s: status = %d, want %d; body = %s", tc.name, w.Code, tc.wantStatus, w.Body.String())
+		}
+		var errResp ErrorResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &errResp); err != nil {
+			t.Fatalf("%s: unmarshal body %q: %v", tc.name, w.Body.String(), err)
+		}
+		if errResp.Error.Code != tc.wantCode {
+			t.Errorf("%s: code = %q, want %q", tc.name, errResp.Error.Code, tc.wantCode)
+		}
+		if tc.wantNoLeak {
+			if strings.Contains(w.Body.String(), "broker-secret") || strings.Contains(w.Body.String(), "internal-stack-trace") {
+				t.Errorf("%s: response leaked broker internals: %s", tc.name, w.Body.String())
+			}
+		}
+	}
+
+	t.Run("http_transport", func(t *testing.T) {
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var gotTail string
+				brokerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					gotTail = r.URL.Query().Get("tail")
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(tc.status)
+					_, _ = w.Write([]byte(tc.body))
+				}))
+				endpoint := brokerSrv.URL
+				if tc.unreachable {
+					brokerSrv.Close()
+				} else {
+					t.Cleanup(brokerSrv.Close)
+				}
+
+				srv, s := testServer(t)
+				_, agent := setupAgentWithBroker(t, s, endpoint)
+				disp := NewHTTPAgentDispatcherWithClient(s, NewHTTPRuntimeBrokerClient(), false, slog.Default())
+				srv.SetDispatcher(disp)
+
+				w := getWithDevToken(srv, "/api/v1/agents/"+agent.ID+"/logs?tail=25")
+				assertCase(t, tc, w)
+				if !tc.unreachable && gotTail != "25" {
+					t.Errorf("HTTP transport forwarded tail=%q, want %q", gotTail, "25")
+				}
+			})
+		}
+	})
+
+	t.Run("control_channel_transport", func(t *testing.T) {
+		runOverHubTunnels(t, func(t *testing.T, tr hubTunnelTransport) {
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					tunnel := &mockControlChannelTunnel{
+						connected: !tc.unreachable,
+						status:    tc.status,
+						body:      []byte(tc.body),
+					}
+					ccClient := &ControlChannelBrokerClient{manager: tr.wrap(t, tunnel)}
+
+					srv, s := testServer(t)
+					_, agent := setupAgentWithBroker(t, s, "http://unused.local")
+					disp := NewHTTPAgentDispatcherWithClient(s, ccClient, false, slog.Default())
+					srv.SetDispatcher(disp)
+
+					w := getWithDevToken(srv, "/api/v1/agents/"+agent.ID+"/logs?tail=25")
+					assertCase(t, tc, w)
+					if !tc.unreachable {
+						if tunnel.lastRequest == nil {
+							t.Fatalf("control channel did not receive request")
+						}
+						q, err := url.ParseQuery(tunnel.lastRequest.Query)
+						if err != nil {
+							t.Fatalf("parse tunnel query %q: %v", tunnel.lastRequest.Query, err)
+						}
+						if got := q.Get("tail"); got != "25" {
+							t.Errorf("control channel forwarded tail=%q, want %q", got, "25")
+						}
+					}
+				})
+			}
+		})
+	})
 }

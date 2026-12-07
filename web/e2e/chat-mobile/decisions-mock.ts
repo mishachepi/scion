@@ -361,7 +361,6 @@ export function responsesThread(): DecisionThread {
 export function responsesPhase2Thread(): DecisionThread {
   const otherPrompt = shipDecision('prompt-other', {
     key: 'D9',
-    ref: 'D9',
     question: 'When?',
     status: 'decided',
     decision: answer('2', '2 · Later', BOB_ID, 'Bob', 5),
@@ -527,7 +526,7 @@ export async function routeDecisionThread(
         projectId: PROJECT_A.id,
         _messageability:
           asker === 'denied'
-            ? { canMessage: false, reason: 'mode_lineage_no_ancestry' }
+            ? { canMessage: false, reason: 'mode_owner_only' }
             : { canMessage: true },
       },
     });

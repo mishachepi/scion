@@ -37,20 +37,14 @@ import (
 
 // Tests for message modes in group conversations (group_message_mode.go).
 
-var groupModeTestModes = []string{
-	store.MessageModeNone,
-	store.MessageModeLineage,
-	store.MessageModeBranch,
-	store.MessageModeProject,
-	store.MessageModeHub,
-}
+var groupModeTestModes = store.MessageModes()
 
 func groupModeIsProjectCell(mode string) bool {
 	return mode == store.MessageModeProject || mode == store.MessageModeHub
 }
 
 func groupModeIsNarrow(mode string) bool {
-	return mode == store.MessageModeLineage || mode == store.MessageModeBranch
+	return store.IsNarrowMessageMode(mode)
 }
 
 // groupModeAgent creates a running agent with the given mode in projectID.
@@ -138,14 +132,20 @@ func postOutboundGroupMsg(t *testing.T, srv *Server, a *store.Agent, recipientEm
 func postOutboundGroupWith(t *testing.T, srv *Server, a *store.Agent, recipientEmail, conversationID, threadID, channel, msg string) *httptest.ResponseRecorder {
 	t.Helper()
 	srv.chatSendLimiter = newChatSendLimiter()
-	r := OutboundMessageRequest{
-		Recipient:      "user:" + recipientEmail,
-		Msg:            msg,
-		ConversationID: conversationID,
-		ThreadID:       threadID,
-		Channel:        channel,
+	payload := map[string]any{
+		"recipient": "user:" + recipientEmail,
+		"msg":       msg,
 	}
-	body, err := json.Marshal(r)
+	if conversationID != "" {
+		payload["conversation_id"] = conversationID
+	}
+	if threadID != "" {
+		payload["thread_id"] = threadID
+	}
+	if channel != "" {
+		payload["channel"] = channel
+	}
+	body, err := json.Marshal(payload)
 	require.NoError(t, err)
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/agents/"+a.ID+"/outbound-message", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
@@ -160,6 +160,7 @@ func postOutboundGroupWith(t *testing.T, srv *Server, a *store.Agent, recipientE
 // threadID.
 func postInboundGroup(t *testing.T, srv *Server, sender, target *store.Agent, conversationID, threadID string) *httptest.ResponseRecorder {
 	t.Helper()
+	_ = threadID
 	sm := &messages.StructuredMessage{
 		Version:        messages.Version,
 		Timestamp:      time.Now().UTC().Format(time.RFC3339),
@@ -170,10 +171,6 @@ func postInboundGroup(t *testing.T, srv *Server, sender, target *store.Agent, co
 		RecipientID:    target.ID,
 		Msg:            "group post from " + sender.Slug,
 		ConversationID: conversationID,
-		ThreadID:       threadID,
-	}
-	if threadID != "" {
-		sm.Channel = "web"
 	}
 	body, err := json.Marshal(MessageRequest{StructuredMessage: sm})
 	require.NoError(t, err)
@@ -319,15 +316,15 @@ func TestGroupMessageMode_OutboundThreadPost(t *testing.T) {
 					addConvParticipant(t, s, conv.ID, "agent", a.ID)
 				}
 
-				rr := postOutboundGroup(t, srv, a, user.Email, "", threadID)
+				rr := postOutboundGroup(t, srv, a, user.Email, conv.ID, "")
 				allowed := groupModeIsProjectCell(mode) || (groupModeIsNarrow(mode) && added)
 				if allowed {
 					require.Equal(t, http.StatusOK, rr.Code, "body: %s", rr.Body.String())
 				} else {
 					requireGroupModeDenied(t, rr, "body: %s", rr.Body.String())
 				}
-				assert.Equal(t, added, groupModeIsParticipant(t, s, conv.ID, "agent", a.ID),
-					"posting by thread key never adds the sender")
+				assert.Equal(t, added || groupModeIsProjectCell(mode), groupModeIsParticipant(t, s, conv.ID, "agent", a.ID),
+					"project/hub agents join when posting by conversation_id; narrow/none do not")
 			})
 		}
 	}
@@ -341,7 +338,7 @@ func TestGroupMessageMode_InboundPost(t *testing.T) {
 	brokerID := target.RuntimeBrokerID
 
 	for _, mode := range groupModeTestModes {
-		for _, byThread := range []bool{false, true} {
+		for _, byThread := range []bool{false} {
 			for _, added := range []bool{true, false} {
 				name := mode
 				if byThread {
@@ -404,8 +401,8 @@ func TestGroupMessageMode_InboundRecipientJoin(t *testing.T) {
 	brokerID := target0.RuntimeBrokerID
 
 	t.Run("branch-parent-agent-sender", func(t *testing.T) {
-		parent := groupModeAgent(t, s, projectID, brokerID, store.MessageModeBranch)
-		child := groupModeAgent(t, s, projectID, brokerID, store.MessageModeBranch, parent.ID)
+		parent := groupModeAgent(t, s, projectID, brokerID, store.MessageModeDirect)
+		child := groupModeAgent(t, s, projectID, brokerID, store.MessageModeDirect, parent.ID)
 		conv := groupModeConversation(t, s, projectID, "")
 		addConvParticipant(t, s, conv.ID, "agent", parent.ID)
 
@@ -538,6 +535,9 @@ func TestGroupMessageMode_NewThreadPost(t *testing.T) {
 	brokerID := target.RuntimeBrokerID
 	ctx := context.Background()
 
+	// Under P5d, agent senders cannot create ad-hoc threads via legacy thread_id
+	// on /agents/{id}/message; legacy thread_id is rejected with 400 and creates
+	// no conversation regardless of mode.
 	for _, mode := range groupModeTestModes {
 		t.Run(mode, func(t *testing.T) {
 			a := groupModeAgent(t, s, projectID, brokerID, mode)
@@ -545,16 +545,30 @@ func TestGroupMessageMode_NewThreadPost(t *testing.T) {
 			extRef, err := messaging.ThreadConversationExternalRef(projectID, threadID)
 			require.NoError(t, err)
 
-			rr := postInboundGroup(t, srv, a, a, "", threadID)
+			body, err := json.Marshal(map[string]interface{}{
+				"structured_message": map[string]interface{}{
+					"version":   messages.Version,
+					"timestamp": time.Now().UTC().Format(time.RFC3339),
+					"type":      messages.TypeInstruction,
+					"sender":    "agent:" + a.Slug,
+					"recipient": "agent:" + a.Slug,
+					"msg":       "new thread from " + a.Slug,
+					"thread_id": threadID,
+				},
+			})
+			require.NoError(t, err)
+			req := httptest.NewRequest(http.MethodPost,
+				"/api/v1/projects/"+a.ProjectID+"/agents/"+a.ID+"/message", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			req = req.WithContext(groupModeAgentCtx(req.Context(), a))
+			rr := httptest.NewRecorder()
+			srv.handleAgentMessage(rr, req, a.ID)
+
 			_, lookupErr := s.GetConversationByExternalRef(ctx, "native", extRef)
-			if groupModeIsProjectCell(mode) {
-				assert.Contains(t, []int{http.StatusOK, http.StatusAccepted}, rr.Code, "body: %s", rr.Body.String())
-				assert.NoError(t, lookupErr)
-			} else {
-				requireGroupModeDenied(t, rr, "body: %s", rr.Body.String())
-				assert.True(t, errors.Is(lookupErr, store.ErrNotFound),
-					"a refused post creates no conversation (err=%v)", lookupErr)
-			}
+			assert.Equal(t, http.StatusBadRequest, rr.Code, "body: %s", rr.Body.String())
+			assert.Contains(t, rr.Body.String(), ErrCodeLegacyMessageField)
+			assert.True(t, errors.Is(lookupErr, store.ErrNotFound),
+				"a refused post creates no conversation (err=%v)", lookupErr)
 		})
 	}
 }
@@ -585,8 +599,8 @@ func TestGroupMessageMode_MentionJoin(t *testing.T) {
 		require.NoError(t, s.CreateAgent(ctx, a))
 		return a
 	}
-	parent := newAgent("gmm-mj-parent", store.MessageModeBranch, append([]string{}, sender.Ancestry...))
-	child := newAgent("gmm-mj-child", store.MessageModeBranch, append(append([]string{}, parent.Ancestry...), parent.ID))
+	parent := newAgent("gmm-mj-parent", store.MessageModeDirect, append([]string{}, sender.Ancestry...))
+	child := newAgent("gmm-mj-child", store.MessageModeDirect, append(append([]string{}, parent.Ancestry...), parent.ID))
 	peer := newAgent("gmm-mj-peer", store.MessageModeProject, append([]string{}, sender.Ancestry...))
 
 	t.Run("branch-child", func(t *testing.T) {
@@ -637,7 +651,7 @@ func TestGroupMessageMode_OutboundExternalThreadPost(t *testing.T) {
 			require.NoError(t, err)
 			addConvParticipant(t, s, conv.ID, "agent", a.ID)
 
-			rr := postOutboundGroupWith(t, srv, a, user.Email, "", threadID, "slack", "external thread post from "+a.Slug)
+			rr := postOutboundGroupWith(t, srv, a, user.Email, conv.ID, "", "", "external thread post from "+a.Slug)
 			if mode == store.MessageModeNone {
 				requireGroupModeDenied(t, rr, "body: %s", rr.Body.String())
 			} else {
@@ -645,7 +659,7 @@ func TestGroupMessageMode_OutboundExternalThreadPost(t *testing.T) {
 			}
 		})
 
-		t.Run(mode+"/new-thread", func(t *testing.T) {
+		t.Run(mode+"/new-thread-legacy-refused", func(t *testing.T) {
 			a := groupModeAgent(t, s, projectID, "", mode)
 			threadID := "gmm-slack-new-" + uuid.NewString()[:8]
 			extRef, err := messaging.ThreadConversationExternalRef(projectID, threadID)
@@ -653,14 +667,10 @@ func TestGroupMessageMode_OutboundExternalThreadPost(t *testing.T) {
 
 			rr := postOutboundGroupWith(t, srv, a, user.Email, "", threadID, "slack", "external thread post from "+a.Slug)
 			_, lookupErr := s.GetConversationByExternalRef(ctx, "slack", extRef)
-			if groupModeIsProjectCell(mode) {
-				require.Equal(t, http.StatusOK, rr.Code, "body: %s", rr.Body.String())
-				assert.NoError(t, lookupErr)
-			} else {
-				requireGroupModeDenied(t, rr, "body: %s", rr.Body.String())
-				assert.True(t, errors.Is(lookupErr, store.ErrNotFound),
-					"a refused post creates no conversation (err=%v)", lookupErr)
-			}
+			require.Equal(t, http.StatusBadRequest, rr.Code, "body: %s", rr.Body.String())
+			assert.Contains(t, rr.Body.String(), ErrCodeLegacyMessageField)
+			assert.True(t, errors.Is(lookupErr, store.ErrNotFound),
+				"a refused post creates no conversation (err=%v)", lookupErr)
 		})
 	}
 }

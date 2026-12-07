@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -33,15 +34,16 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agent"
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
+	"github.com/GoogleCloudPlatform/scion/pkg/agent/tmuxdeliver"
 	"github.com/GoogleCloudPlatform/scion/pkg/agenthome"
 	"github.com/GoogleCloudPlatform/scion/pkg/agentkeys"
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
-	"github.com/GoogleCloudPlatform/scion/pkg/brokercontrol"
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/harness"
 	"github.com/GoogleCloudPlatform/scion/pkg/hostedguard"
@@ -50,7 +52,9 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/projectfs"
 	"github.com/GoogleCloudPlatform/scion/pkg/projectkeys"
 	scionrt "github.com/GoogleCloudPlatform/scion/pkg/runtime"
+	"github.com/GoogleCloudPlatform/scion/pkg/scionfs"
 	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/dirfd"
+	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/firewallpolicy"
 	"github.com/GoogleCloudPlatform/scion/pkg/storage"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/templatecache"
@@ -142,14 +146,15 @@ func (s *Server) healthInfo(_ context.Context, conns []*HubConnection) *HealthRe
 		}
 	}
 
-	// project_storage: ONE evaluation site for both conditions that report on
+	// project_storage: ONE evaluation site for the conditions that report on
 	// this key. Invalid project storage settings win the value
 	// ("unavailable": the broker refuses every agent start; the fields at
 	// fault are in the startup log and in each refusal). Otherwise the share
-	// check on a shared Layout sets it: healthy, or share not visible, whose
-	// value names configuration fields, never the path. The status degrades
-	// when either condition holds (the worse of the two); readiness is
-	// unaffected, and stop, delete and status keep working.
+	// check on a shared Layout sets it: share not visible ("unhealthy", which
+	// degrades status), owner uid/gid mismatch ("warning", which does not
+	// degrade status or block agent starts), or "healthy". All detail strings
+	// name configuration fields and numeric ids only, never host paths.
+	// Readiness is unaffected, and stop, delete and status keep working.
 	storageInvalid := s.storageInvalid()
 	shareValue, shareNotVisible, shareChecked := s.shareHealthValue()
 	switch {
@@ -165,6 +170,13 @@ func (s *Server) healthInfo(_ context.Context, conns []*HubConnection) *HealthRe
 	if s.storageOverridesError() != nil {
 		checks[storageOverridesCheck] = storageOverridesCheckDegraded
 		status = degradeHealthStatus(status)
+	}
+
+	if rep := s.layoutReport.Load(); rep != nil {
+		checks[healthCheckLayout] = rep.HealthSummary()
+		if s.layoutDegraded.Load() {
+			status = degradeHealthStatus(status)
+		}
 	}
 
 	if addCommandPathChecks(checks, conns) {
@@ -445,7 +457,12 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 			// it has no files for the agent before provisioning it with a
 			// fresh workspace (ptone/scion#5441).
 			AgentMoveRecreate: true,
-			StartsInFlight:    s.startsInFlight != nil,
+			// This broker implements the portable workspace+$HOME bundle move
+			// endpoints (precheck, export, import) and WorkspaceSource="move-bundle"
+			// provision (ptone/scion#8960), using the same single rule as
+			// StaticCapabilities / heartbeat / registration.
+			AgentMoveBundle: moveBundleSupported(rt),
+			StartsInFlight:  s.startsInFlight != nil,
 			// This broker's reprovision reuses an empty-per-agent
 			// workspace in place (miller79/scion#167).
 			ReprovisionEmptyPerAgent: true,
@@ -460,6 +477,8 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 			// An explicit count limit of 0 is "no limit"
 			// (ptone/scion#5605).
 			UnlimitedCountLimits: true,
+			// Hub-supplied LimitCeilings clamping and effective echo (ptone/scion#9371).
+			LimitCeilings: true,
 			// The resources sub-field entries of cleared_fields are
 			// applied at start (ptone/scion#5676).
 			ClearedResourceSubfields: true,
@@ -468,6 +487,17 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 			TemplateTiers: true,
 			// Create-time HomeFiles provisioning (ptone/scion#8058).
 			HomeFiles: true,
+			// Installation-only GitHub token host-env passthrough guard (ptone/scion#8058).
+			GitHubTokenInstallationOnly: true,
+			// Broker-side GH_* credential lookup for PAT-resolved Hub gh:// skills (ptone/scion#9549).
+			HubGHCredentialRef: true,
+			AppSnapshots:       appSnapshotsSupported(rt),
+			// Project SSH key delivery over dispatch without host SSH fallback (ptone/scion#1421).
+			GitSSHKey: true,
+			// Broker-direct multi-provider SCM skill resolution (ptone/scion#1421).
+			SCMSkillProviders: SCMSkillProviders(),
+			// Custody hold on captureHold deletes (ptone/scion#10610).
+			CaptureHold: true,
 		},
 		Profiles:         s.buildInfoProfiles(runtimeType),
 		WorkspaceStorage: s.workspaceStorageDescriptor(),
@@ -877,7 +907,8 @@ func (s *Server) attachSkillResolver(ctx context.Context, r *http.Request, in sk
 			}, nil
 		}
 
-		router := buildSkillRouter(hubResolver, ghResolver, agent.NewGCPSkillResolver(gcpLookup))
+		scmResolver := agent.NewSCMSkillResolver(nil, in.ResolvedEnv, in.ProvisionCredentials, s.ghResolutionCache)
+		router := buildSkillRouter(hubResolver, ghResolver, agent.NewGCPSkillResolver(gcpLookup), scmResolver)
 
 		var resolver agent.SkillResolver = router
 		if s.skCache != nil {
@@ -961,6 +992,25 @@ func isShellCreateRequest(req CreateAgentRequest) bool {
 	return req.Config != nil && req.Config.HarnessConfig == config.ShellHarnessConfigName
 }
 
+// validateHubInitFirewall re-validates the top-level initFirewall field sent
+// by the Hub and checks that its union with this broker's own init_firewall
+// policy does not exceed the combined cap. Any error causes the request to
+// fail closed with HTTP 400 before any side effect or container creation.
+func (s *Server) validateHubInitFirewall(raw *RemoteInitFirewall) (firewallpolicy.Policy, error) {
+	var hubPolicy firewallpolicy.Policy
+	if raw != nil {
+		var err error
+		hubPolicy, err = firewallpolicy.Normalize(raw.AllowDomains, raw.AllowSSH)
+		if err != nil {
+			return firewallpolicy.Policy{}, err
+		}
+	}
+	if _, err := firewallpolicy.Union(hubPolicy, s.config.InitFirewall); err != nil {
+		return firewallpolicy.Policy{}, err
+	}
+	return hubPolicy, nil
+}
+
 func (s *Server) createAgent(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	createStart := time.Now()
@@ -972,8 +1022,7 @@ func (s *Server) createAgent(w http.ResponseWriter, r *http.Request) {
 	defer s.finishOwnedCreate(r.Context(), w, ownedAbandon)
 
 	var req CreateAgentRequest
-	if err := readJSON(r, &req); err != nil {
-		BadRequest(w, "Invalid request body: "+err.Error())
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 	// Every error answer to a home-resetting request says whether the home
@@ -1020,11 +1069,28 @@ func (s *Server) createAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Refuse creating/re-provisioning over a running agent currently held
+	// unverified due to a missing host bind mount source (ptone/scion#7171).
+	if s.refuseIfMountsUnverified(w, "create", req.Name, req.ProjectID) {
+		return
+	}
+	if slug := api.Slugify(req.Name); slug != "" && slug != req.Name {
+		if s.refuseIfMountsUnverified(w, "create", slug, req.ProjectID) {
+			return
+		}
+	}
+
 	// A request's template is a template slug or ID, never a host directory
 	// or a remote source: the broker resolves an absolute template directory
 	// only for the templates it hydrated itself (requestTemplateAllowed).
 	if req.Config != nil && !requestTemplateAllowed(req.Config.Template) {
 		ValidationError(w, requestTemplateRefusal, nil)
+		return
+	}
+
+	hubInitFirewall, fwErr := s.validateHubInitFirewall(req.InitFirewall)
+	if fwErr != nil {
+		ValidationError(w, "invalid initFirewall: "+fwErr.Error(), nil)
 		return
 	}
 
@@ -1053,6 +1119,16 @@ func (s *Server) createAgent(w http.ResponseWriter, r *http.Request) {
 		ValidationError(w, "moveReincarnationId is only valid on a provision-only request", nil)
 		return
 	}
+	if req.WorkspaceSource != "" {
+		if req.WorkspaceSource != api.WorkspaceSourceMoveBundle {
+			ValidationError(w, "unsupported workspaceSource", nil)
+			return
+		}
+		if !req.ProvisionOnly || req.Reprovision || req.ExpectExistingNFSWorkspace != agent.MoveWorkspaceFreshAgentDir || req.MoveReincarnationID == "" {
+			ValidationError(w, "workspaceSource=move-bundle is only valid on a fresh-agent-dir move provision-only request with moveReincarnationId", nil)
+			return
+		}
+	}
 	// A home reset belongs only on a reprovision (ptone/scion#7757), and its
 	// ID becomes part of a directory name.
 	if (req.ResetHome || req.ResetHomeID != "") && (!req.ProvisionOnly || !req.Reprovision || req.MoveReincarnationID != "") {
@@ -1073,8 +1149,9 @@ func (s *Server) createAgent(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	// No volume in the request may reach a Runtime Broker control path;
-	// refused before beginCreateAttempt, so the refusal has no side effect.
+	// No volume in the request may reach a Runtime Broker control path or use
+	// an unsupported volume type for the target runtime; refused before
+	// beginCreateAttempt, so the refusal has no side effect.
 	{
 		var cfgVols, inlineVols []api.VolumeMount
 		if req.Config != nil {
@@ -1083,15 +1160,8 @@ func (s *Server) createAgent(w http.ResponseWriter, r *http.Request) {
 		if req.InlineConfig != nil {
 			inlineVols = req.InlineConfig.Volumes
 		}
-		if err := checkRequestVolumes(cfgVols, inlineVols); err != nil {
-			span.SetStatus(codes.Error, brokercontrol.ErrorCode)
-			writeControlPathRefusal(w, err)
-			return
-		}
-		// On a hosted broker, member-written request config (volumes and
-		// inline config) may not name host resources. An unresolvable
-		// profile fails the create later; the default runtime's name is
-		// used for this check then.
+		// An unresolvable profile fails the create later; the default
+		// runtime's name is used for these checks then.
 		runtimeName := func() string {
 			name, _ := s.resolveRuntimeNameForOpts(api.StartOptions{
 				Name:        req.Name,
@@ -1100,10 +1170,26 @@ func (s *Server) createAgent(w http.ResponseWriter, r *http.Request) {
 			})
 			return name
 		}
+		if len(cfgVols) > 0 || len(inlineVols) > 0 {
+			if err := checkRequestVolumes(scionrt.EffectiveVolumeRuntimeKind(runtimeName()), cfgVols, inlineVols); err != nil {
+				span.SetStatus(codes.Error, volumeRefusalCode(err))
+				writeControlPathRefusal(w, err)
+				return
+			}
+		}
+		// On a hosted broker, member-written request config (volumes and
+		// inline config) may not name host resources.
 		if err := s.checkHostedRequestConfig(runtimeName, &api.ScionConfig{Volumes: cfgVols}, req.InlineConfig); err != nil {
 			span.SetStatus(codes.Error, hostedguard.ErrorCode)
 			writeHostedConfigRefusal(w, err)
 			return
+		}
+		if !s.config.WorkstationMode && req.Config != nil && req.Config.Workspace != "" {
+			if err := agent.ValidateHostedAbsoluteWorkspace(ctx, req.ProjectPath, req.Config.Workspace); err != nil {
+				span.SetStatus(codes.Error, api.LaunchCodeWorkspaceNotPermitted)
+				writeWorkspaceNotPermitted(w, nil)
+				return
+			}
 		}
 	}
 
@@ -1481,7 +1567,7 @@ func (s *Server) createAgent(w http.ResponseWriter, r *http.Request) {
 		if req.Config != nil && (req.Config.TemplateID != "" || req.Config.TemplateHash != "") {
 			hubConn := s.resolveHubConnection(r)
 			if hubConn != nil {
-				tplPath, err := s.hydrateTemplate(ctx, req.Config, hubConn)
+				tplPath, err := s.hydrateTemplate(hubclient.WithTemplateAgentID(ctx, req.ID), req.Config, hubConn)
 				if err != nil {
 					sce := &startContextError{
 						Status:      http.StatusInternalServerError,
@@ -1692,7 +1778,7 @@ func (s *Server) createAgent(w http.ResponseWriter, r *http.Request) {
 				s.writeStartContextError(w, sce, "create agent", "agent_id", req.ID, "profile", createRequestProfile(req))
 			}
 			if !tplHydrated && (req.Config.TemplateID != "" || req.Config.TemplateHash != "") {
-				tplPath, err := s.hydrateTemplate(ctx, req.Config, hubConn)
+				tplPath, err := s.hydrateTemplate(hubclient.WithTemplateAgentID(ctx, req.ID), req.Config, hubConn)
 				if err != nil {
 					failHydrate("template", err)
 					return
@@ -1839,32 +1925,36 @@ func (s *Server) createAgent(w http.ResponseWriter, r *http.Request) {
 		testHookCreateBeforeBuildStartContext(req)
 	}
 	sc, err := s.buildStartContext(ctx, startContextInputs{
-		Name:               req.Name,
-		AgentID:            req.ID,
-		Slug:               req.Slug,
-		ProjectPath:        req.ProjectPath,
-		ProjectSlug:        req.ProjectSlug,
-		ProjectID:          req.ProjectID,
-		HubGlobalProject:   hubGlobalProject,
-		Config:             req.Config,
-		InlineConfig:       req.InlineConfig,
-		SharedDirs:         req.SharedDirs,
-		HubEndpoint:        req.HubEndpoint,
-		AgentToken:         req.AgentToken,
-		CreatorName:        req.CreatorName,
-		ResolvedEnv:        req.ResolvedEnv,
-		EnvClassifications: req.EnvClassifications,
-		ResolvedSecrets:    req.ResolvedSecrets,
-		NoAuth:             req.NoAuth,
-		Attach:             req.Attach,
-		WorkspaceMode:      req.WorkspaceMode,
-		RunID:              req.RunID,
-		PreviousProjectIDs: req.PreviousProjectIDs,
-		Persistence:        req.Persistence,
-		HomeFiles:          req.HomeFiles,
-		HTTPRequest:        r,
-		Operation:          opCreate,
-		OwnedAbandon:       ownedAbandon,
+		Name:                        req.Name,
+		AgentID:                     req.ID,
+		Slug:                        req.Slug,
+		ProjectPath:                 req.ProjectPath,
+		ProjectSlug:                 req.ProjectSlug,
+		ProjectID:                   req.ProjectID,
+		HubGlobalProject:            hubGlobalProject,
+		Config:                      req.Config,
+		InlineConfig:                req.InlineConfig,
+		SharedDirs:                  req.SharedDirs,
+		AppSnapshot:                 req.AppSnapshot,
+		HubEndpoint:                 req.HubEndpoint,
+		AgentToken:                  req.AgentToken,
+		CreatorName:                 req.CreatorName,
+		ResolvedEnv:                 req.ResolvedEnv,
+		EnvClassifications:          req.EnvClassifications,
+		ResolvedSecrets:             req.ResolvedSecrets,
+		NoAuth:                      req.NoAuth,
+		Attach:                      req.Attach,
+		WorkspaceMode:               req.WorkspaceMode,
+		RunID:                       req.RunID,
+		PreviousProjectIDs:          req.PreviousProjectIDs,
+		Persistence:                 req.Persistence,
+		InitFirewall:                hubInitFirewall,
+		HomeFiles:                   req.HomeFiles,
+		HTTPRequest:                 r,
+		Operation:                   opCreate,
+		OwnedAbandon:                ownedAbandon,
+		GitHubTokenInstallationOnly: req.GitHubTokenInstallationOnly,
+		GitSSH:                      req.GitSSH,
 		// Threaded only for the workspace-source checks; the download
 		// itself runs after buildStartContext (below, or in runLaunch).
 		WorkspaceStoragePath: req.WorkspaceStoragePath,
@@ -2033,7 +2123,7 @@ func (s *Server) createAgent(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			markAttemptFailed(http.StatusInternalServerError, attemptMsg)
-			RuntimeError(w, httpMessage)
+			writeRuntimeErrorWithCause(w, httpMessage, dlErr)
 			return
 		}
 	}
@@ -2109,6 +2199,7 @@ func (s *Server) createAgent(w http.ResponseWriter, r *http.Request) {
 			// files it did not create. The provision marks the directory it
 			// creates with the move's reincarnation ID.
 			opts.MoveReincarnationID = req.MoveReincarnationID
+			opts.WorkspaceSource = req.WorkspaceSource
 			checker, ok := sc.Manager.(moveWorkspaceAbsenceChecker)
 			if !ok {
 				markAttemptFailed(http.StatusConflict, "moved agent workspace not confirmed")
@@ -2148,6 +2239,9 @@ func (s *Server) createAgent(w http.ResponseWriter, r *http.Request) {
 		if req.Reprovision {
 			opts.ResetHome = req.ResetHome
 			opts.ResetHomeID = req.ResetHomeID
+			if req.ResetHome {
+				s.runPreResetHarvest(ctx, r, sc.Manager, sc.RuntimeType, req, opts)
+			}
 			cfg, err = sc.Manager.Reprovision(ctx, opts)
 			if err != nil && errors.Is(err, agent.ErrHomeResetApplied) {
 				homeReset.markApplied()
@@ -2167,6 +2261,12 @@ func (s *Server) createAgent(w http.ResponseWriter, r *http.Request) {
 				markAttemptFailed(d.HTTPStatus, d.detail())
 				span.SetStatus(codes.Error, d.detail())
 				s.writeHarnessPolicyRefusal(w, d, "provision agent", req.ID, nil)
+				return
+			}
+			if workspaceNotPermittedFrom(err) {
+				markAttemptFailed(http.StatusBadRequest, launchFailureText[api.LaunchCodeWorkspaceNotPermitted])
+				span.SetStatus(codes.Error, api.LaunchCodeWorkspaceNotPermitted)
+				writeWorkspaceNotPermitted(w, nil)
 				return
 			}
 			// Design §3.4 Amendment A4.2: Reprovision wraps every refusal in
@@ -2221,6 +2321,11 @@ func (s *Server) createAgent(w http.ResponseWriter, r *http.Request) {
 			if re, ok := hostedConfigRefusalFrom(err); ok {
 				markAttemptFailed(http.StatusBadRequest, re.Error())
 				writeHostedConfigRefusalDetails(w, re, nil)
+				return
+			}
+			if tpe, ok := templatePreflightErrorFrom(err); ok {
+				markAttemptFailed(http.StatusUnprocessableEntity, tpe.PublicMessage())
+				writeTemplatePreflightError(w, "provision agent", tpe, nil)
 				return
 			}
 			markAttemptFailed(http.StatusInternalServerError, "failed to provision agent")
@@ -2300,9 +2405,13 @@ func (s *Server) createAgent(w http.ResponseWriter, r *http.Request) {
 		policyDecision, isPolicyErr := harnessPolicyRefusalFrom(err)
 		unusableErr, isUnusable := unusableProvisionerFrom(err)
 		hostedErr, isHostedRefusal := hostedConfigRefusalFrom(err)
+		agentPolicyErr, isAgentPolicyRefusal := agentPolicyErrorFrom(err)
+		hostNetRefusalMsg, isHostNetRefusal := agent.HostNetworkRefusalMessage(err)
+		isWorkspaceNotPermitted := workspaceNotPermittedFrom(err)
 		storageErr, isStorageRefusal := storageMigrationRequiredFrom(err)
 		resourceErr, isResourceRefusal := resourceLimitsErrorFrom(err)
-		isEmptyGenericCmd := emptyGenericCommandFrom(err)
+		genericCmdMsg, isGenericCmdErr := genericCommandErrorFrom(err)
+		templatePreflightErr, isTemplatePreflightErr := templatePreflightErrorFrom(err)
 		switch {
 		case isPolicyErr:
 			markAttemptFailed(policyDecision.HTTPStatus, policyDecision.detail())
@@ -2310,12 +2419,20 @@ func (s *Server) createAgent(w http.ResponseWriter, r *http.Request) {
 			markAttemptFailed(http.StatusUnprocessableEntity, unusableErr.PublicMessage())
 		case isHostedRefusal:
 			markAttemptFailed(http.StatusBadRequest, hostedErr.Error())
+		case isAgentPolicyRefusal:
+			markAttemptFailed(agentPolicyRefusedStatus, agentPolicyErr.PublicMessage())
+		case isHostNetRefusal:
+			markAttemptFailed(agentPolicyRefusedStatus, hostNetRefusalMsg)
+		case isWorkspaceNotPermitted:
+			markAttemptFailed(http.StatusBadRequest, launchFailureText[api.LaunchCodeWorkspaceNotPermitted])
 		case isStorageRefusal:
 			markAttemptFailed(http.StatusUnprocessableEntity, storageErr.PublicMessage())
 		case isResourceRefusal:
 			markAttemptFailed(resourceLimitsStatus, resourceErr.PublicMessage())
-		case isEmptyGenericCmd:
-			markAttemptFailed(emptyGenericCommandStatus, emptyGenericCommandMessage())
+		case isGenericCmdErr:
+			markAttemptFailed(emptyGenericCommandStatus, genericCmdMsg)
+		case isTemplatePreflightErr:
+			markAttemptFailed(http.StatusUnprocessableEntity, templatePreflightErr.PublicMessage())
 		case notFoundErr:
 			markAttemptFailed(http.StatusNotFound, "failed to create agent")
 		case isSkillErr:
@@ -2328,6 +2445,8 @@ func (s *Server) createAgent(w http.ResponseWriter, r *http.Request) {
 			markAttemptFailed(http.StatusServiceUnavailable, projectShareNotMountedText(err))
 		case errors.Is(err, scionrt.ErrImageLacksNetnsSetup):
 			markAttemptFailed(http.StatusUnprocessableEntity, launchFailureText[api.LaunchCodeImageLacksNetnsSetup])
+		case errors.Is(err, agent.ErrInvalidMaxDuration):
+			markAttemptFailed(http.StatusUnprocessableEntity, launchFailureText[api.LaunchCodeInvalidMaxDuration])
 		default:
 			markAttemptFailed(http.StatusInternalServerError, "failed to create agent")
 		}
@@ -2391,7 +2510,7 @@ func (s *Server) createAgent(w http.ResponseWriter, r *http.Request) {
 					// once its run ended and its files are proven gone
 					// (ptone/scion#5768).
 					if ownedAbandon != nil && cleanupErr == nil {
-						removed := s.filesRemovedAfterCleanup(ownedAbandon.key.projectID, ownedAbandon.slug, opts.ProjectPath, opts.HubProjectID)
+						removed := s.filesRemovedAfterCleanup(ownedAbandon.key.projectID, ownedAbandon.slug, opts.Name, opts.ProjectPath, opts.HubProjectID)
 						s.retireEndedCreate(ownedAbandon.key, removed, ownedAbandon.hold)
 					}
 				}
@@ -2406,14 +2525,22 @@ func (s *Server) createAgent(w http.ResponseWriter, r *http.Request) {
 			s.writeUnusableProvisioner(w, unusableErr, "create agent", req.ID, nil)
 		case isHostedRefusal:
 			writeHostedConfigRefusalDetails(w, hostedErr, nil)
+		case isAgentPolicyRefusal:
+			writeAgentPolicyRefused(w, agentPolicyErr, opCreateAgent, nil)
+		case isHostNetRefusal:
+			writeAgentPolicyRefusedMessage(w, hostNetRefusalMsg, opCreateAgent, nil)
+		case isWorkspaceNotPermitted:
+			writeWorkspaceNotPermitted(w, nil)
 		case isStorageRefusal:
 			s.writeStorageMigrationRequired(w, storageErr, "create agent", req.ID, nil)
 		case isResourceRefusal:
 			// The runtime refused the resource spec before creating
 			// anything (ptone/scion#7103). The full error is logged above.
 			writeResourceLimitsRefused(w, resourceErr, opCreateAgent, nil)
-		case isEmptyGenericCmd:
-			writeEmptyGenericCommandRefused(w, opCreateAgent, nil)
+		case isGenericCmdErr:
+			writeGenericCommandRefused(w, opCreateAgent, genericCmdMsg, nil)
+		case isTemplatePreflightErr:
+			writeTemplatePreflightError(w, opCreateAgent, templatePreflightErr, nil)
 		case errors.Is(err, agent.ErrContainerNameInUse):
 			// Fixed text, as restart and the async launch give: a wrapped
 			// error can carry runtime detail. The full error is logged above.
@@ -2443,6 +2570,8 @@ func (s *Server) createAgent(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusServiceUnavailable, ErrCodeProjectStorageUnavailable, projectShareNotMountedText(err), nil)
 		case errors.Is(err, scionrt.ErrImageLacksNetnsSetup):
 			writeError(w, http.StatusUnprocessableEntity, api.LaunchCodeImageLacksNetnsSetup, launchFailureText[api.LaunchCodeImageLacksNetnsSetup], nil)
+		case errors.Is(err, agent.ErrInvalidMaxDuration):
+			writeError(w, http.StatusUnprocessableEntity, api.LaunchCodeInvalidMaxDuration, launchFailureText[api.LaunchCodeInvalidMaxDuration], nil)
 		default:
 			writeCreateRuntimeError(w, err)
 		}
@@ -2536,8 +2665,9 @@ func (s *Server) logWorkspaceBootstrapFailure(req CreateAgentRequest, op string,
 	if op == opValidateWorkspaceDir {
 		level = slog.LevelWarn
 	}
-	s.agentLifecycleLog.Log(context.Background(), level, "GCS workspace bootstrap failed", "op", op,
-		"agent_id", req.ID, "project_id", req.ProjectID, "run_id", req.RunID, "error", cause)
+	args := []any{"op", op, "agent_id", req.ID, "project_id", req.ProjectID, "run_id", req.RunID, "error", cause}
+	args = append(args, runtimeFailureLogAttrs(cause)...)
+	s.agentLifecycleLog.Log(context.Background(), level, "GCS workspace bootstrap failed", args...)
 }
 
 // workspaceStorageBucket returns the bucket a create request's workspace
@@ -2724,7 +2854,13 @@ func (s *Server) downloadWorkspaceFromGCS(ctx context.Context, req CreateAgentRe
 		return s.finishWorkspaceBootstrap(req, opts, workspaceDir), "", "", nil
 	}
 
-	if mkErr := os.MkdirAll(workspaceDir, 0755); mkErr != nil {
+	var mkErr error
+	if handled, err := config.EnsurePrivateStateDir(workspaceDir, 0o755); handled {
+		mkErr = err
+	} else {
+		mkErr = os.MkdirAll(workspaceDir, 0755)
+	}
+	if mkErr != nil {
 		attemptMsg, httpMessage, err = s.workspaceBootstrapFailed(req, opCreateWorkspaceDir, mkErr)
 		return opts, attemptMsg, httpMessage, err
 	}
@@ -2747,7 +2883,7 @@ func (s *Server) downloadWorkspaceFromGCS(ctx context.Context, req CreateAgentRe
 
 // finishWorkspaceBootstrap records a host-local workspace bootstrap that
 // completed: the broker workspace record for a project directory created by
-// it, and the workspace marker. It returns opts with the workspace set.
+// it. It returns opts with the workspace set.
 func (s *Server) finishWorkspaceBootstrap(req CreateAgentRequest, opts api.StartOptions, workspaceDir string) api.StartOptions {
 	if req.ProjectSlug != "" {
 		if recErr := recordBrokerWorkspaceCopy(req.ProjectSlug, req.ProjectID, !req.workspaceAbsentAtAdmission); recErr != nil {
@@ -2760,14 +2896,6 @@ func (s *Server) finishWorkspaceBootstrap(req CreateAgentRequest, opts api.Start
 	// Keep opts.ProjectPath so that ProvisionAgent resolves the correct
 	// agent directory. The explicit workspace takes precedence over the
 	// worktree logic in ProvisionAgent, so no worktree will be created.
-
-	// Write a workspace marker so in-container CLI
-	// can discover the project context and use the Hub API.
-	if req.ProjectID != "" && req.ProjectSlug != "" {
-		if writeErr := config.WriteWorkspaceMarker(workspaceDir, req.ProjectID, req.ProjectSlug, req.ProjectSlug); writeErr != nil {
-			s.agentLifecycleLog.Warn("Failed to write workspace marker", "agent_id", req.ID, "project_id", req.ProjectID, "error", writeErr)
-		}
-	}
 	return opts
 }
 
@@ -3117,6 +3245,14 @@ func (s *Server) handleAgentByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Handle portable move-bundle endpoints (precheck, export, import).
+	// Reached over both direct HTTP and the control channel under the broker's
+	// HMAC auth middleware.
+	if subaction, ok := strings.CutPrefix(action, "move-bundle/"); ok {
+		s.handleMoveBundle(w, r, id, projectID, subaction)
+		return
+	}
+
 	// A delete the hub fenced with a deadline is refused once that deadline
 	// has passed, before anything below (the recorded-runtime check
 	// included) can act on it (ptone/scion#2906).
@@ -3217,10 +3353,19 @@ func (s *Server) deleteAgentFenced(w http.ResponseWriter, r *http.Request, id, p
 	)
 
 	query := r.URL.Query()
+	s.pendingResume.drop(pendingResumeKey(id, projectID))
+	defer func() {
+		s.releaseAppSnapshotLease(id)
+		if agentUUID := query.Get(api.AgentIDQueryParam); agentUUID != "" {
+			s.releaseAppSnapshotLease(agentUUID)
+		}
+	}()
 
 	deleteFiles := query.Get("deleteFiles") == "true"
 	removeBranch := query.Get("removeBranch") == "true"
 	softDelete := query.Get("softDelete") == "true"
+	forceDelete := query.Get(api.ForceDeleteQueryParam) == "true"
+	captureHold := query.Get(api.CaptureHoldQueryParam) == "true"
 	// localOnly removes only this broker's own state for the agent (its
 	// container, broker-local agent directory and home): never the agent's
 	// files on the shared NFS export and never its branch. The hub sends it
@@ -3333,6 +3478,12 @@ func (s *Server) deleteAgentFenced(w http.ResponseWriter, r *http.Request, id, p
 	// retainedPurgeRefusal), since that start may be of a restored agent.
 	if !purgeRetained {
 		s.cancelLocalLaunchForRun(launchKey{ProjectID: projectID, Slug: id}, hubAgentID, runID)
+		if reg := s.moveBundleJobs.Load(); reg != nil {
+			if err := reg.cancelAndWaitForAgent(ctx, projectID, id); err != nil {
+				s.agentLifecycleLog.Warn("Agent delete: timed out waiting for in-flight move-bundle job to stop",
+					"agent_id", id, "project_id", projectID, "error", err)
+			}
+		}
 	}
 
 	s.agentLifecycleLog.Debug("Agent delete: resolving target",
@@ -3477,6 +3628,15 @@ func (s *Server) deleteAgentFenced(w http.ResponseWriter, r *http.Request, id, p
 	// check below uses the same one.
 	deleteHubProjectID := projectID
 
+	// Capture any recorded NFS home subPath root before DeleteTarget removes
+	// the agent's local state directory (including home-storage.json). Only
+	// needed for move rollback deletes, which are the only deletes that remove
+	// broker-side NFS home leaves.
+	var moveHomeSubPathRoot string
+	if moveReincarnationID != "" && projectPath != "" {
+		moveHomeSubPathRoot = agent.ReadHomeStorageSubPathRoot(ctx, projectPath, deleteHubProjectID, target.name)
+	}
+
 	// A forced move's rollback delete removes nothing unless every agent
 	// directory it would remove that exists carries that move's marker,
 	// checked under the files lock taken above. Anything else was not
@@ -3489,7 +3649,8 @@ func (s *Server) deleteAgentFenced(w http.ResponseWriter, r *http.Request, id, p
 		var paths []string
 		chkErr := errors.New("this broker cannot check move markers")
 		if ok && projectPath != "" {
-			paths, chkErr = checker.CheckMoveMarkers(ctx, projectPath, agentProjectID, deleteHubProjectID, target.name, sharerKey, moveReincarnationID)
+			checkCtx := agent.WithDeleteHomeSubPathRoot(agent.WithDeleteHubAgentID(ctx, hubAgentID), moveHomeSubPathRoot)
+			paths, chkErr = checker.CheckMoveMarkers(checkCtx, projectPath, agentProjectID, deleteHubProjectID, target.name, sharerKey, moveReincarnationID)
 		} else if ok {
 			chkErr = errors.New("no project path to check the move markers in")
 		}
@@ -3643,6 +3804,79 @@ func (s *Server) deleteAgentFenced(w http.ResponseWriter, r *http.Request, id, p
 		}
 	}
 
+	// Tokenomics P6.1/P6.2 pre_delete harvest: runs before ownership
+	// transitions and file removal whenever files will be deleted (including
+	// purgeRetained) and at soft-delete time — skipped for localOnly deletes
+	// (where a moved agent's shared NFS home is now owned by another broker).
+	//
+	// Bounded by the delete's notAfter fence (if set), and the fence is
+	// rechecked immediately after harvest before beginOwnedDelete/DeleteTarget
+	// so a slow harvest never pushes file deletion past the Hub's deadline.
+	//
+	// When captureHold=true and the delete will actually remove agent files
+	// (hard delete, soft delete with retain_files=false, NFS home delete, or
+	// purgeRetained; never soft delete with retained files or localOnly), a
+	// harvest leaving pending capture or failing to run refuses with
+	// 409 capture_pending while leaving the container stopped and all files
+	// intact (P6.2 H2/R1).
+	willRemoveFiles := filesToDelete || (deleteFiles && projectPath == "" && deleteHubProjectID != "")
+	if (willRemoveFiles || softDelete) && !filesOfOtherRun && !localOnly {
+		rep, harvestStopFailed := s.runPreDeleteHarvestWithStopStatus(ctx, r, fence, target, hubAgentID, deleteHubProjectID, runID, projectPath)
+		if s.refuseStaleDelete(w, fence, "harvested", id, projectID, runID) {
+			return
+		}
+		retainFiles := softDelete && !deleteFiles
+		if captureHold && api.DeleteRemovesAgentFiles(willRemoveFiles, softDelete, retainFiles, purgeRetained, localOnly) && shouldHoldPreDelete(rep) {
+			span.SetStatus(codes.Error, "capture pending custody hold")
+			if rep == nil {
+				// H2 ("the container stays stopped"): runPreDeleteHarvest
+				// returned nil before reaching StopTarget (fence budget <= 0
+				// or no harvest engine/hub client resolvable). Perform a
+				// bounded stop before refusing so the container does not keep
+				// running while held; report stop failure in 409 details so
+				// the Hub does not falsely record phase=stopped (P6.2 O2).
+				stopFailed := false
+				if target.containerID != "" && target.mgr != nil {
+					stopTimeout := 5 * time.Second
+					skipStop := false
+					if fence.set {
+						remaining := fence.notAfter.Sub(s.deleteNow())
+						if remaining <= 0 {
+							skipStop = true
+							stopFailed = true
+							s.agentLifecycleLog.Warn("Agent delete held (harvest_not_run): skipped container stop because notAfter fence already elapsed",
+								"agent_id", id, "project_id", agentProjectID, "run_id", runID)
+						} else if remaining < stopTimeout {
+							stopTimeout = remaining
+						}
+					}
+					if !skipStop {
+						stopCtx, stopCancel := context.WithTimeout(ctx, stopTimeout)
+						stopErr := target.mgr.StopTarget(stopCtx, deleteRunRef(target, runID))
+						stopCancel()
+						if stopErr != nil {
+							stopFailed = true
+							s.agentLifecycleLog.Warn("Agent delete held (harvest_not_run): failed to stop container before 409",
+								"agent_id", id, "project_id", agentProjectID, "run_id", runID, "error", stopErr)
+						}
+					}
+				}
+				s.agentLifecycleLog.Info("Agent delete held: pre_delete harvest did not run under captureHold; files kept intact",
+					"agent_id", id, "project_id", agentProjectID, "run_id", runID,
+					"error_code", errCodeHarvestNotRun, "container_stop_failed", stopFailed)
+				CapturePendingWithStopStatus(w, 0, nil, 0, errCodeHarvestNotRun, stopFailed)
+				return
+			}
+			s.agentLifecycleLog.Info("Agent delete held: pre_delete harvest left capture pending; files kept intact",
+				"agent_id", id, "project_id", agentProjectID, "run_id", runID,
+				"outcome", rep.Outcome, "trajectory", rep.Trajectory, "usage", rep.Usage,
+				"pending_bytes", rep.PendingBytes, "usage_events_pending", rep.UsageEventsPending,
+				"error_code", rep.ErrorCode, "container_stop_failed", harvestStopFailed)
+			CapturePendingWithStopStatus(w, rep.PendingBytes, rep.OldestPendingAt, rep.UsageEventsPending, rep.ErrorCode, harvestStopFailed)
+			return
+		}
+	}
+
 	// Move what this delete acts on to deleting before anything is removed:
 	// a delete fenced to a run never transitions the record, another run,
 	// or the slug while another run is live, nor when the files are another
@@ -3658,10 +3892,18 @@ func (s *Server) deleteAgentFenced(w http.ResponseWriter, r *http.Request, id, p
 	s.agentLifecycleLog.Debug("Agent delete: resolved target",
 		"agent_id", id, "project_id", agentProjectID, "run_id", runID,
 		"container_id", target.containerID, "target_run_id", target.runID)
+
 	// The request's project ID is the Hub project ID the agent was started
 	// with (opts.HubProjectID); file deletion resolves the agent's state
 	// directory with it, as lookup does. Without one, nothing changes.
-	_, err = target.mgr.DeleteTarget(api.ContextWithHubProjectID(ctx, deleteHubProjectID), target.name, sharerKey, deleteRunRef(target, runID), filesToDelete, projectPath, removeBranch)
+	deleteCtx := api.ContextWithHubProjectID(ctx, deleteHubProjectID)
+	if forceDelete {
+		deleteCtx = api.ContextWithForceDelete(deleteCtx)
+	}
+	// The entry's image, already in hand, lets a delete-time ownership
+	// repair run its helper without DeleteTarget listing the runtime again.
+	deleteCtx = api.ContextWithDeleteRuntimeImage(deleteCtx, target.image)
+	_, err = target.mgr.DeleteTarget(deleteCtx, target.name, sharerKey, deleteRunRef(target, runID), filesToDelete, projectPath, removeBranch)
 	// A soft delete marks agent-info.json deleted only once the runtime
 	// entry is gone (ptone/scion#4766): some runtimes do not let the host
 	// write files in the container, so the host never writes the file while
@@ -3675,6 +3917,9 @@ func (s *Server) deleteAgentFenced(w http.ResponseWriter, r *http.Request, id, p
 	// or a start's failure cleanup (which takes the same lock), cannot come
 	// in between. A start itself does not take that lock.
 	runtimeDeleted := err == nil || errors.Is(err, agent.ErrAgentFilesDelete)
+	if runtimeDeleted {
+		s.triggerSharedDirsMigrationRetry()
+	}
 	if runtimeDeleted && softDelete && projectPath != "" && !filesOfOtherRun {
 		// Phase and deletedAt are written in one locked update (#4681).
 		var deletedAt time.Time
@@ -3773,7 +4018,17 @@ func (s *Server) deleteAgentFenced(w http.ResponseWriter, r *http.Request, id, p
 			// Each removal is audited with what it did: deleted, absent
 			// (nothing was there) or failed. A workspace moved aside is
 			// purged in the background, which audits its own result.
-			ds, rmErr := remover.RemoveNFSAgentFiles(agent.WithStorageAuditLogger(ctx, s.agentLifecycleLog), projectPath, agentProjectID, target.name)
+			rmCtx := agent.WithStorageAuditLogger(ctx, s.agentLifecycleLog)
+			if moveReincarnationID != "" {
+				rmCtx = agent.WithDeleteMoveReincarnationID(
+					agent.WithDeleteHomeSubPathRoot(
+						agent.WithDeleteHubAgentID(rmCtx, hubAgentID),
+						moveHomeSubPathRoot,
+					),
+					moveReincarnationID,
+				)
+			}
+			ds, rmErr := remover.RemoveNFSAgentFiles(rmCtx, projectPath, agentProjectID, target.name)
 			if rmErr != nil {
 				s.agentLifecycleLog.Warn("Agent delete: could not remove the agent's files on the NFS workspace; left in place",
 					"agent_id", id, "project_id", agentProjectID, "error", rmErr)
@@ -3806,6 +4061,7 @@ func (s *Server) deleteAgentFenced(w http.ResponseWriter, r *http.Request, id, p
 			"delete_files", deleteFiles, "remove_branch", removeBranch)
 	}
 
+	s.unverifiedMountTracker().ClearMatching(id, agentProjectID)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -3826,7 +4082,7 @@ func (s *Server) handleAgentAction(w http.ResponseWriter, r *http.Request, id, p
 	case api.AgentActionStop:
 		s.stopAgent(w, r, id, projectID)
 	case api.AgentActionSuspend:
-		s.stopAgent(w, r, id, projectID)
+		s.suspendAgent(w, r, id, projectID)
 	case api.AgentActionRestart:
 		s.restartAgent(w, r, id, projectID)
 	case api.AgentActionMessage:
@@ -3837,6 +4093,8 @@ func (s *Server) handleAgentAction(w http.ResponseWriter, r *http.Request, id, p
 		s.execCommand(w, r, id, projectID)
 	case api.AgentActionResetAuth:
 		s.resetAuth(w, r, id, projectID)
+	case api.AgentActionAcknowledgeMounts:
+		s.acknowledgeAgentMounts(w, r, id, projectID)
 	case api.AgentActionLogs:
 		s.getLogs(w, r, id, projectID)
 	case api.AgentActionStats:
@@ -3855,6 +4113,17 @@ func (s *Server) startAgent(w http.ResponseWriter, r *http.Request, id, projectI
 	// Refused while the broker has no usable project storage settings,
 	// before any tracker, registration or file work.
 	if s.refuseIfStorageInvalid(w, "start", id) {
+		return
+	}
+	// Refused while a move-bundle job (export or import) is running for this
+	// agent, before tracking or launching a container concurrently with
+	// tar/upload or extraction (ptone/scion#10733).
+	if s.refuseIfMoveBundleJobRunning(w, "start", id, projectID) {
+		return
+	}
+	// Refused while the agent's running container is held unverified due to a
+	// missing host bind mount source (ptone/scion#7171).
+	if s.refuseIfMountsUnverified(w, "start", id, projectID) {
 		return
 	}
 	// An async start's launch deadline is measured from here (design
@@ -3988,21 +4257,34 @@ func (s *Server) startAgent(w http.ResponseWriter, r *http.Request, id, projectI
 		// NoAuth is the agent's no-credential intent, under the key create
 		// uses (CreateAgentRequest.NoAuth); false from an older Hub.
 		NoAuth bool `json:"noAuth,omitempty"`
+		// GitHubTokenInstallationOnly mirrors CreateAgentRequest.GitHubTokenInstallationOnly.
+		GitHubTokenInstallationOnly bool `json:"githubTokenInstallationOnly,omitempty"`
+		// GitSSH mirrors CreateAgentRequest.GitSSH.
+		GitSSH *api.ProvisionGitSSH `json:"git_ssh,omitempty"`
 		// AsyncLaunch, LaunchID, LaunchTimeoutSeconds and
 		// LaunchKeepaliveSeconds request an async start, under the same
 		// wire keys and meaning as a create's (CreateAgentRequest; design
 		// wave 3 §2 D-f, ptone/scion#4669).
-		AsyncLaunch            bool             `json:"asyncLaunch,omitempty"`
-		LaunchID               string           `json:"launchId,omitempty"`
-		LaunchTimeoutSeconds   int              `json:"launchTimeoutSeconds,omitempty"`
-		LaunchKeepaliveSeconds int              `json:"launchKeepaliveSeconds,omitempty"`
-		PriorStatus            *api.PriorStatus `json:"priorStatus,omitempty"`
+		AsyncLaunch            bool                  `json:"asyncLaunch,omitempty"`
+		LaunchID               string                `json:"launchId,omitempty"`
+		LaunchTimeoutSeconds   int                   `json:"launchTimeoutSeconds,omitempty"`
+		LaunchKeepaliveSeconds int                   `json:"launchKeepaliveSeconds,omitempty"`
+		PriorStatus            *api.PriorStatus      `json:"priorStatus,omitempty"`
+		WakeForMessage         bool                  `json:"wakeForMessage,omitempty"`
+		WakeReadyHoldSeconds   int                   `json:"wakeReadyHoldSeconds,omitempty"`
+		InitFirewall           *RemoteInitFirewall   `json:"initFirewall,omitempty"`
+		AppSnapshot            *api.AppSnapshotMount `json:"appSnapshot,omitempty"`
 		// ProjectPreStartHookScript is the hook stamped on the agent at
 		// create; see CreateAgentConfig.ProjectPreStartHookScript.
 		ProjectPreStartHookScript string `json:"projectPreStartHookScript,omitempty"`
 	}
 	if r.Body != nil && r.ContentLength != 0 {
-		if err := json.NewDecoder(r.Body).Decode(&startReq); err != nil {
+		if err := readJSONWithLimit(w, r, defaultMaxJSONBodyBytes, &startReq); err != nil {
+			if isMaxBytesError(err) {
+				span.SetStatus(codes.Error, "start request body too large")
+				writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", defaultBodyTooLargeMsg, nil)
+				return
+			}
 			// A flat instance must not read an undecodable body as "no
 			// expectedRuntimeTargetId". Unknown keys still decode.
 			if s.isFlat() {
@@ -4094,6 +4376,12 @@ func (s *Server) startAgent(w http.ResponseWriter, r *http.Request, id, projectI
 		return
 	}
 
+	hubInitFirewall, fwErr := s.validateHubInitFirewall(startReq.InitFirewall)
+	if fwErr != nil {
+		ValidationError(w, "invalid initFirewall: "+fwErr.Error(), nil)
+		return
+	}
+
 	// Build config for buildStartContext (startAgent uses a subset of CreateAgentConfig)
 	var cfg *CreateAgentConfig
 	if startReq.Task != "" || startReq.HarnessConfig != "" || startReq.HarnessConfigID != "" || startReq.HarnessConfigHash != "" || len(startReq.SharedDirs) > 0 || startReq.SharedWorkspace || startReq.SharedWorkspaceClone != nil || startReq.GitClone != nil || startReq.Branch != "" || startReq.Image != "" {
@@ -4125,6 +4413,9 @@ func (s *Server) startAgent(w http.ResponseWriter, r *http.Request, id, projectI
 	// own worktree path, not the shared "worktrees" parent directory every
 	// agent's worktree lives under.
 	startAgentID := startReq.ResolvedEnv["SCION_AGENT_ID"]
+	if startAgentID == "" {
+		startAgentID = hubAgentID
+	}
 
 	// If the request names no project, recover the project path from the
 	// agent's existing container, found by the same project-scoped search
@@ -4177,32 +4468,36 @@ func (s *Server) startAgent(w http.ResponseWriter, r *http.Request, id, projectI
 		}
 	}()
 	sc, err := s.buildStartContext(ctx, startContextInputs{
-		Name:                     id,
-		AgentID:                  startAgentID,
-		ProjectID:                projectID,
-		ProjectPath:              startProjectPath,
-		ProjectPathFromContainer: startProjectPathFromContainer,
-		ProjectSlug:              startReq.ProjectSlug,
-		HubGlobalProject:         startHubGlobalProject,
-		PreviousProjectIDs:       startReq.PreviousProjectIDs,
-		Config:                   cfg,
-		InlineConfig:             startReq.InlineConfig,
-		HubEndpoint:              startReq.HubEndpoint,
-		ResolvedEnv:              startReq.ResolvedEnv,
-		EnvClassifications:       startReq.EnvClassifications,
-		ResolvedSecrets:          startReq.ResolvedSecrets,
-		NoAuth:                   startReq.NoAuth,
-		SharedDirs:               startReq.SharedDirs,
-		WorkspaceMode:            startReq.WorkspaceMode,
-		RunID:                    startReq.RunID,
-		TemplateName:             startReq.TemplateName,
-		TelemetryPolicy:          startReq.TelemetryPolicy,
-		TemplateID:               startReq.TemplateID,
-		TemplateHash:             startReq.TemplateHash,
-		HubProfile:               startReq.Profile,
-		Persistence:              startReq.Persistence,
-		HTTPRequest:              r,
-		Operation:                opHTTPStart,
+		Name:                        id,
+		AgentID:                     startAgentID,
+		ProjectID:                   projectID,
+		ProjectPath:                 startProjectPath,
+		ProjectPathFromContainer:    startProjectPathFromContainer,
+		ProjectSlug:                 startReq.ProjectSlug,
+		HubGlobalProject:            startHubGlobalProject,
+		PreviousProjectIDs:          startReq.PreviousProjectIDs,
+		Config:                      cfg,
+		InlineConfig:                startReq.InlineConfig,
+		HubEndpoint:                 startReq.HubEndpoint,
+		ResolvedEnv:                 startReq.ResolvedEnv,
+		EnvClassifications:          startReq.EnvClassifications,
+		ResolvedSecrets:             startReq.ResolvedSecrets,
+		NoAuth:                      startReq.NoAuth,
+		SharedDirs:                  startReq.SharedDirs,
+		AppSnapshot:                 startReq.AppSnapshot,
+		WorkspaceMode:               startReq.WorkspaceMode,
+		RunID:                       startReq.RunID,
+		TemplateName:                startReq.TemplateName,
+		TelemetryPolicy:             startReq.TelemetryPolicy,
+		InitFirewall:                hubInitFirewall,
+		TemplateID:                  startReq.TemplateID,
+		TemplateHash:                startReq.TemplateHash,
+		HubProfile:                  startReq.Profile,
+		Persistence:                 startReq.Persistence,
+		HTTPRequest:                 r,
+		Operation:                   opHTTPStart,
+		GitHubTokenInstallationOnly: startReq.GitHubTokenInstallationOnly,
+		GitSSH:                      startReq.GitSSH,
 	})
 	if err != nil {
 		if s.refuseCancelledStart(w, span, ss, id, projectID, trackedRunID) {
@@ -4355,10 +4650,11 @@ func (s *Server) startAgent(w http.ResponseWriter, r *http.Request, id, projectI
 	opts.ResolvedPlacement, opts.PlacementResolved = rp, true
 
 	// No volume in the Hub's inline config may reach a Runtime Broker
-	// control path; refused before it is merged into scion-agent.json.
+	// control path or use an unsupported volume type; refused before it is
+	// merged into scion-agent.json.
 	if startReq.InlineConfig != nil {
-		if err := checkRequestVolumes(startReq.InlineConfig.Volumes); err != nil {
-			span.SetStatus(codes.Error, brokercontrol.ErrorCode)
+		if err := checkRequestVolumes(resolvedRuntimeType, startReq.InlineConfig.Volumes); err != nil {
+			span.SetStatus(codes.Error, volumeRefusalCode(err))
 			writeControlPathRefusal(w, err)
 			return
 		}
@@ -4416,6 +4712,40 @@ func (s *Server) startAgent(w http.ResponseWriter, r *http.Request, id, projectI
 		opts.HarnessSessionID = agent.GetSavedHarnessSessionID(id, opts.ProjectPath)
 	}
 	opts.PriorStatus = startReq.PriorStatus
+	opts.WakeForMessage = startReq.WakeForMessage
+
+	// Clear any stale deferred resume instruction from an earlier run before
+	// starting. When WakeForMessage is set, AgentManager.Start registers an
+	// unarmed entry before Runtime.Run (OnDeferredResumePrepare), arms the TTL
+	// timer after Runtime.Run succeeds (OnDeferredResume), or drops it on
+	// failure/memory-restore (OnDeferredResumeCancel).
+	prKey := pendingResumeKey(id, projectID)
+	s.pendingResume.drop(prKey)
+	if opts.WakeForMessage {
+		runID := opts.RunID
+		var readyHoldTTL time.Duration
+		if startReq.WakeReadyHoldSeconds > 0 {
+			readyHoldTTL = time.Duration(startReq.WakeReadyHoldSeconds) * time.Second
+		}
+		opts.OnDeferredResumePrepare = func(wake, standalone string, ready api.ReadySpec) {
+			s.pendingResume.putUnarmed(prKey, pendingResume{
+				agentID:    id,
+				projectID:  projectID,
+				wake:       wake,
+				standalone: standalone,
+				runID:      runID,
+				readySpec:  ready,
+			})
+		}
+		opts.OnDeferredResume = func(_, _ string) {
+			s.pendingResume.arm(prKey, runID, func(spec api.ReadySpec) time.Duration {
+				return s.effectivePendingResumeTTL(spec, readyHoldTTL)
+			}, s.deliverStandaloneResume)
+		}
+		opts.OnDeferredResumeCancel = func() {
+			s.pendingResume.dropIfRun(prKey, runID)
+		}
+	}
 
 	ctx = s.withHarnessConfigPolicy(ctx)
 	if ss != nil {
@@ -4451,6 +4781,7 @@ func (s *Server) startAgent(w http.ResponseWriter, r *http.Request, id, projectI
 	agentInfo, err := mgr.Start(ctx, opts)
 	err = s.completeOwnedStart(ctx, mgr, opts.RunID, err, true)
 	if err != nil {
+		s.pendingResume.dropIfRun(prKey, opts.RunID)
 		span.SetStatus(codes.Error, spanErrorText(err))
 		if d, ok := harnessPolicyRefusalFrom(err); ok {
 			// Raised from inside Manager.Start, which may already have
@@ -4477,21 +4808,34 @@ func (s *Server) startAgent(w http.ResponseWriter, r *http.Request, id, projectI
 		var skillErr *agent.SkillResolutionError
 		ue, unusable := unusableProvisionerFrom(err)
 		hostedErr, isHostedRefusal := hostedConfigRefusalFrom(err)
+		agentPolicyErr, isAgentPolicyRefusal := agentPolicyErrorFrom(err)
+		hostNetRefusalMsg, isHostNetRefusal := agent.HostNetworkRefusalMessage(err)
+		isWorkspaceNotPermitted := workspaceNotPermittedFrom(err)
 		gitRefusal, isGitRefusal := util.StartRefusalText(err)
 		storageErr, isStorageRefusal := storageMigrationRequiredFrom(err)
 		resourceErr, isResourceRefusal := resourceLimitsErrorFrom(err)
+		genericCmdMsg, isGenericCmdErr := genericCommandErrorFrom(err)
+		templatePreflightErr, isTemplatePreflightErr := templatePreflightErrorFrom(err)
 		switch {
 		case unusable:
 			s.writeUnusableProvisioner(w, ue, "start agent", id, details)
 		case isHostedRefusal:
 			writeHostedConfigRefusalDetails(w, hostedErr, details)
+		case isAgentPolicyRefusal:
+			writeAgentPolicyRefused(w, agentPolicyErr, "start agent", details)
+		case isHostNetRefusal:
+			writeAgentPolicyRefusedMessage(w, hostNetRefusalMsg, "start agent", details)
+		case isWorkspaceNotPermitted:
+			writeWorkspaceNotPermitted(w, details)
 		case isStorageRefusal:
 			s.writeStorageMigrationRequired(w, storageErr, "start agent", id, details)
 		case isResourceRefusal:
 			// As on create (ptone/scion#7103); logged above.
 			writeResourceLimitsRefused(w, resourceErr, "start agent", details)
-		case emptyGenericCommandFrom(err):
-			writeEmptyGenericCommandRefused(w, "start agent", details)
+		case isGenericCmdErr:
+			writeGenericCommandRefused(w, "start agent", genericCmdMsg, details)
+		case isTemplatePreflightErr:
+			writeTemplatePreflightError(w, "start agent", templatePreflightErr, details)
 		case errors.Is(err, agent.ErrContainerNameInUse):
 			// Fixed text, as restart and the async launch give: a wrapped
 			// error can carry runtime detail. The full error is logged above.
@@ -4515,6 +4859,10 @@ func (s *Server) startAgent(w http.ResponseWriter, r *http.Request, id, projectI
 			writeError(w, http.StatusServiceUnavailable, ErrCodeProjectStorageUnavailable, projectShareNotMountedText(err), details)
 		case errors.Is(err, scionrt.ErrImageLacksNetnsSetup):
 			writeError(w, http.StatusUnprocessableEntity, api.LaunchCodeImageLacksNetnsSetup, launchFailureText[api.LaunchCodeImageLacksNetnsSetup], details)
+		case errors.Is(err, agent.ErrInvalidMaxDuration):
+			writeError(w, http.StatusUnprocessableEntity, api.LaunchCodeInvalidMaxDuration, launchFailureText[api.LaunchCodeInvalidMaxDuration], details)
+		case errors.Is(err, config.ErrHarnessConfigNotFound), errors.Is(err, config.ErrTemplateNotFound):
+			writeError(w, http.StatusNotFound, ErrCodeNotFound, notFoundMessage("start agent", err, opts.TemplateName), details)
 		default:
 			writeError(w, http.StatusInternalServerError, ErrCodeRuntimeError, runtimeOpError("start agent", err).Error(), details)
 		}
@@ -4609,7 +4957,11 @@ func (s *Server) applyInlineConfigUpdate(ctx context.Context, agentName, project
 		case "resolve":
 			s.agentLifecycleLog.Warn("applyInlineConfigUpdate: failed to resolve project dir", "agent", agentName, "error", err)
 		case "read":
-			s.agentLifecycleLog.Warn("applyInlineConfigUpdate: failed to read scion-agent.json", "agent", agentName, "path", loaded.path, "error", err)
+			if errors.Is(err, os.ErrNotExist) {
+				s.agentLifecycleLog.Debug("applyInlineConfigUpdate: scion-agent.json not present; inline config will be applied during provisioning", "agent", agentName, "path", loaded.path)
+			} else {
+				s.agentLifecycleLog.Warn("applyInlineConfigUpdate: failed to read scion-agent.json", "agent", agentName, "path", loaded.path, "error", err)
+			}
 		default:
 			s.agentLifecycleLog.Warn("applyInlineConfigUpdate: failed to parse scion-agent.json", "agent", agentName, "error", err)
 		}
@@ -4752,14 +5104,16 @@ func legacyAgentsInProject(agents []api.AgentInfo, projectID string) []api.Agent
 	return filtered
 }
 
-// projectScopedTarget resolves an agent slug to its project-scoped container
-// identifier (container ID for docker/podman, pod name for k8s) via
-// lookupAgentTarget, together with the agent.Manager whose runtime reported
-// that identifier. When multiple projects on this broker have an agent with
-// the same slug, this ensures single-container operations act on the agent
-// in the requested project rather than whichever the slug matches first,
-// and the returned manager is the one the identifier came from, so the
-// operation is dispatched to that same runtime.
+// projectScopedTargetFrom resolves an agent slug from a lookupAgentMatch
+// result to its project-scoped container identifier (container ID for
+// docker/podman, pod name for k8s), together with the agent.Manager whose
+// runtime reported that identifier, so callers such as restart can also read
+// the agent's project path from the same entry they stop. When multiple
+// projects on this broker have an agent with the same slug, this ensures
+// single-container operations act on the agent in the requested project rather
+// than whichever the slug matches first, and the returned manager is the one
+// the identifier came from, so the operation is dispatched to that same
+// runtime.
 //
 // When a projectID is supplied but the agent cannot be resolved, it returns
 // "" and a nil manager — callers must treat that as "not found in this
@@ -4781,14 +5135,6 @@ func legacyAgentsInProject(agents []api.AgentInfo, projectID string) []api.Agent
 // container id (e.g. a malformed or partial runtime entry that carries no
 // container id — nothing addressable to stop): that case is folded into
 // the same "not found" outcome as a genuine no-match.
-func (s *Server) projectScopedTarget(ctx context.Context, id, projectID string) (string, agent.Manager, error) {
-	m, err := s.lookupAgentMatch(ctx, id, projectID)
-	return s.projectScopedTargetFrom(ctx, id, projectID, m, err)
-}
-
-// projectScopedTargetFrom applies projectScopedTarget's rules to a
-// lookupAgentMatch result the caller already has, so restart can read the
-// agent's project path from the same entry it stops.
 func (s *Server) projectScopedTargetFrom(ctx context.Context, id, projectID string, m agentMatch, err error) (string, agent.Manager, error) {
 	if err == nil && m.containerID != "" {
 		return m.containerID, m.manager, nil
@@ -4869,283 +5215,25 @@ func (s *Server) hasRecordlessProber() bool {
 var testHookStopBetweenCancels func(key launchKey)
 
 func (s *Server) stopAgent(w http.ResponseWriter, r *http.Request, id, projectID string) {
-	ctx := r.Context()
-
-	ctx, span := tracer.Start(ctx, "broker.agent.stop")
+	ctx, span := tracer.Start(r.Context(), "broker.agent.stop")
 	defer span.End()
 	span.SetAttributes(
 		attribute.String("scion.agent.id", id),
 		attribute.String("scion.project.id", projectID),
 	)
 
-	// runId, when the hub sends it, names the run the stop is for
-	// (ptone/scion#2550). A stop for a run that no longer holds this name
-	// answers 404 and touches nothing, so a stale stop cannot stop an agent
-	// recreated under the same name. Without it, behaviour is as before.
-	runID := r.URL.Query().Get("runId")
-	span.SetAttributes(attribute.String("scion.agent.run_id", runID))
-	// agentId, when the hub sends it, keeps the launch cancels below from
-	// waking the start of a newer agent of the same name; see deleteAgent
-	// (ptone/scion#2632).
-	hubAgentID := r.URL.Query().Get(api.AgentIDQueryParam)
-	key := launchKey{ProjectID: projectID, Slug: id}
-
-	// Resolve the project-scoped container so that same-slug agents in
-	// different projects on this broker don't collide. An empty target means
-	// the agent isn't present in this project; treat that as an idempotent
-	// no-op rather than stopping a same-slug agent in another project.
-	//
-	// A lookup error other than ErrAgentNotFound (a runtime listing failed
-	// with no match found on any other runtime, or the match was ambiguous)
-	// is a real failure, not a successful stop: a failed List on the one
-	// runtime that may hold the agent must not be misread as "not found".
-	// The same lookup also supplies the manager Stop is dispatched through
-	// below — the manager whose List call actually produced the matched
-	// entry, not one re-resolved by a second, independent lookup that could
-	// land on a different runtime than the one the target came from.
-	var (
-		match     agentMatch
-		lookupErr error
-		// cancelledOwn counts the launch and tracked starts a run-scoped
-		// stop woke or cancelled as its own: those of the requested run, and
-		// unlabelled ones (no run recorded), which match any run. Always 0
-		// for a legacy stop.
-		cancelledOwn int
-	)
-	if runID == "" {
-		// Wake any local launch waiting on this agent (design §3.8.1); see
-		// the identical comment in deleteAgent.
-		woken := s.cancelLocalLaunchRecord(key, hubAgentID, "")
-		if testHookStopBetweenCancels != nil {
-			testHookStopBetweenCancels(key)
-		}
-		// Cancel a start of this agent still running on this broker and
-		// wait for its cleanup before stopping, so a start whose hub cancel
-		// was lost cannot create a container after this stop.
-		s.cancelInFlightStart(ctx, key)
-		// Then wake a launch again: an async start that registered after
-		// the first cancel and handed over to its launch before the tracker
-		// cancel reached it has a launch record by now, since its handler
-		// has returned (design wave 3 §2 D-f). Same
-		// agent scope as the first cancel; the record that cancel already
-		// woke is left alone.
-		s.recancelLocalLaunch(key, hubAgentID, "", woken)
-		match, lookupErr = s.lookupAgentMatch(ctx, id, projectID)
-		if own := s.ownRuntimeFor(ctx); own != nil && errors.Is(lookupErr, ErrAgentNotFound) {
-			// The agent's own runtime holds no container for it, but one
-			// may be left in a runtime its profile selected before
-			// (ptone/scion#4722): search the other registered runtimes, as
-			// restart and a run-scoped stop do, and stop the one found.
-			// More than one is ambiguous and stops nothing.
-			m, err := s.previousRuntimeMatch(ctx, own, id, projectID, match, lookupErr,
-				"Agent stop: runtime list failed while searching the other runtimes; skipped")
-			var ambiguous *previousRuntimeAmbiguousError
-			switch {
-			case errors.As(err, &ambiguous):
-				span.SetStatus(codes.Error, err.Error())
-				s.agentLifecycleLog.Warn("Agent stop refused: more than one container of the agent found in other runtimes",
-					"agent_id", id, "project_id", projectID, "containers", ambiguous.containers)
-				writeError(w, http.StatusConflict, ErrCodeConflict, fmt.Sprintf(
-					"agent '%s' was not stopped: %d containers of it were found in other runtimes", id, ambiguous.containers), nil)
-				return
-			case err == nil && m.containerID != "":
-				match, lookupErr = m, nil
-			}
-		}
-	} else {
-		// A run-scoped stop resolves first, so a stop for a run that no
-		// longer holds the name returns 404 before any side effect: no
-		// launch cancel, and no cancel of, or wait on, a start of another
-		// run.
-		match, lookupErr = s.lookupAgentMatchForRun(ctx, id, projectID, runID)
-		if s.refuseStopRunMismatch(w, span, key, id, runID, match, lookupErr, stopCheckWithInFlight) {
-			return
-		}
-		// Then the same protection as above, limited to this run: wake its
-		// launch, cancel and wait for its own in-flight starts (and
-		// unlabelled ones), and always resolve again: a cancelled start's
-		// cleanup may have changed what the runtime lists, and a start of
-		// this run may have finished (creating its container) between the
-		// lookup above and the cancel, which a stale miss would report as
-		// "not found" while that container runs.
-		woken := s.cancelLocalLaunchRecord(key, hubAgentID, runID)
-		if testHookStopBetweenCancels != nil {
-			testHookStopBetweenCancels(key)
-		}
-		cancelledOwn = s.cancelInFlightStartRun(ctx, key, runID)
-		// Again after the tracker wait, as for a legacy stop above,
-		// with the same agent and run scope.
-		wokeLaunch := woken != nil
-		if s.recancelLocalLaunch(key, hubAgentID, runID, woken) {
-			wokeLaunch = true
-		}
-		if wokeLaunch {
-			cancelledOwn++
-		}
-		match, lookupErr = s.lookupAgentMatchForRun(ctx, id, projectID, runID)
-		// Whatever the cancel did, a runtime entry of another run is never
-		// stopped. In-flight starts of other runs no longer count here: this
-		// run's own starts are already cancelled, so refusing for another
-		// run's start now would report a stop that did act as not done.
-		if current, mismatch := s.stopRunMismatch(key, runID, match, lookupErr, stopCheckEntryOnly); mismatch {
-			if cancelledOwn > 0 {
-				// This stop cancelled the requested run's own start or
-				// launch, and only another run's entry holds the name (for
-				// example the previous run's container during a restart):
-				// the requested run is gone, so the stop is accepted, as for
-				// a run with nothing left. A 404 here would make the hub keep
-				// showing the run as running. The other run's entry is left
-				// alone.
-				s.agentLifecycleLog.Warn("Agent stop: cancelled the requested run's start; another run holds the name and is left untouched",
-					"agent_id", id, "project_id", projectID, "run_id", runID, "current_run_id", current)
-				s.writeStopAccepted(w, id)
-				return
-			}
-			// Nothing of the requested run was cancelled, and another run's
-			// entry now holds the name (it appeared after the first lookup).
-			s.refuseStopRunMismatch(w, span, key, id, runID, match, lookupErr, stopCheckEntryOnly)
-			return
-		}
-	}
-
-	// A run-scoped stop never acts on the bare slug, which
-	// projectScopedTargetFrom falls back to for a project-blind request: a
-	// container of another run could take the name between the lookup and
-	// the Stop. When the lookup found no container (and did not fail),
-	// nothing of the requested run exists, so skip the target resolution
-	// and take the not-found path below.
-	var (
-		target string
-		mgr    agent.Manager
-		err    error
-	)
-	if runID == "" || match.containerID != "" || (lookupErr != nil && !errors.Is(lookupErr, ErrAgentNotFound)) {
-		target, mgr, err = s.projectScopedTargetFrom(ctx, id, projectID, match, lookupErr)
-	}
-	if err != nil {
-		span.SetStatus(codes.Error, err.Error())
-		if errors.Is(err, ErrAgentListUnavailable) {
-			AgentLookupUnavailable(w, err, id, "stop", "")
-			return
-		}
-		s.writeRuntimeOpError(w, ctx, "stop agent", err, "agent_id", id)
+	res, done := s.resolveStopLikeTarget(ctx, w, span, id, projectID, r.URL.Query().Get("runId"), r.URL.Query().Get(api.AgentIDQueryParam), stopOp)
+	if done {
 		return
 	}
-	if target == "" {
-		// Before treating an unresolved target as an idempotent no-op (the
-		// generic behaviour every runtime relies on), check whether a
-		// runtime process restart left at least one record-less actor in
-		// the runtime's own scope for this project (the optional
-		// RecordlessActorProber capability). Only runtimes that implement
-		// that capability take part, so every other runtime's Stop
-		// behaviour here is unchanged. Scoped to projectID != "" for the
-		// same reason as resolveDeleteTarget's equivalent check: a
-		// project-blind stop (solo/CLI) is unaffected, and a
-		// genuinely-absent slug in a project with no record-less actors
-		// still falls through to the idempotent 202 below.
-		//
-		// projectID != "" is, today, always true by the time control
-		// reaches here: projectScopedTarget only returns "" for a non-empty
-		// projectID (an empty projectID falls back to returning id itself,
-		// per its own doc comment). Kept anyway as defence-in-depth against
-		// a future change to projectScopedTarget's contract.
-		//
-		// hasRecordlessProber() gates the probe so a broker with no
-		// registered prober doesn't pay for allManagers() (lock + sort) and
-		// recordlessActorProbe's manager loop on every unresolved stop, for
-		// a type assertion that can never succeed.
-		if projectID != "" && s.hasRecordlessProber() {
-			managers := s.allManagers(ctx)
-			scope, recordless, perr := recordlessActorProbe(ctx, managers, projectID)
-			if perr != nil {
-				span.SetStatus(codes.Error, perr.Error())
-				// Same rule as the projectScopedTarget error above: perr may
-				// carry a raw runtime error; log it, keep the body fixed.
-				s.agentLifecycleLog.Warn("Agent stop: record-less actor probe failed", "agent_id", id, "project_id", projectID, "error", perr)
-				RuntimeError(w, "Failed to stop agent")
-				return
-			}
-			if len(recordless) > 0 {
-				// bodyMsg is generic and carries no runtime-specific scope;
-				// the prober-supplied scope is logged below only, never in
-				// the HTTP body.
-				bodyMsg := fmt.Sprintf("%d actor(s) with no runtime-process record after a runtime restart; agent identity unknown; operator cleanup required", len(recordless))
-				s.agentLifecycleLog.Warn("Agent stop: agent identity unknown after a runtime process restart",
-					"agent_id", id, "project_id", projectID, logKeyRuntimeScope, scope, "recordless_actors", recordless, "error", bodyMsg)
-				AgentIdentityUnknown(w, bodyMsg)
-				return
-			}
-		}
-		s.agentLifecycleLog.Info("Agent stopped (not found in project)",
-			"agent_id", id,
-			"phase", string(state.PhaseStopped))
-		s.writeStopAccepted(w, id)
-		return
+	stopRef := resolvedStopRef(res.target, res.match, res.runID)
+	if s.finishResolvedStop(ctx, w, span, id, projectID, res, stopRef, stopOp) {
+		s.clearStoppedUnverifiedHold(res, id, projectID)
 	}
-	// Stop exactly the resolved entry: StopTarget does not re-resolve by
-	// name, so the run checked above is the run stopped.
-	stopRef := resolvedStopRef(target, match, runID)
-	if err := mgr.StopTarget(ctx, stopRef); err != nil {
-		if errors.Is(err, scionrt.ErrRunMismatch) {
-			// The runtime enforces stopRef.RunID (Kubernetes Stop is a
-			// run-checked Delete, GoogleCloudPlatform/scion#2515): the
-			// resolved entry was replaced (by another run, or recreated)
-			// between the lookup and the stop, and the entry now holding
-			// the name was left running. Kubernetes reports this in two
-			// ways: the pod read already belonged to another run (nothing
-			// deleted), or the pod was replaced between its read and its
-			// delete, in which case the resolved entry's own Secrets and
-			// SecretProviderClass were already removed. Nothing of another
-			// run is touched either way. The runtime's error names the run
-			// now holding the name; the 404 leaves currentRunId out, since
-			// it is not known here.
-			if runID != "" && cancelledOwn > 0 {
-				// This stop already cancelled the requested run's own start
-				// or launch, so it did act: a 404 must have no side effects,
-				// and would make the hub keep showing the run as running.
-				// Accept it, as for the restart overlap above; the entry
-				// now holding the name is left alone.
-				s.agentLifecycleLog.Warn("Agent stop: cancelled the requested run's start; the runtime entry was replaced and is left untouched",
-					"agent_id", id, "project_id", projectID, "run_id", runID,
-					"resolved_run_id", stopRef.RunID, "error", err)
-				s.writeStopAccepted(w, id)
-				return
-			}
-			if runID != "" {
-				span.SetStatus(codes.Error, "run mismatch")
-				s.agentLifecycleLog.Info("Agent stop: runtime entry now belongs to another run; leaving it untouched",
-					"agent_id", id, "project_id", projectID, "run_id", runID,
-					"resolved_run_id", stopRef.RunID, "error", err)
-				RunMismatch(w, runID, "")
-				return
-			}
-			// A legacy stop names no run: the entry it resolved is gone,
-			// which is the "not found" outcome, answered as such. The newer
-			// run's entry is left running.
-			s.agentLifecycleLog.Info("Agent stopped (resolved entry replaced by another run)",
-				"agent_id", id, "project_id", projectID,
-				"resolved_run_id", stopRef.RunID, "error", err,
-				"phase", string(state.PhaseStopped))
-			s.writeStopAccepted(w, id)
-			return
-		}
-		if isContainerStopTolerable(err) {
-			// Container doesn't exist, is already stopped, or podman/docker can't find it.
-			// Treat as success so the hub can update its state.
-			s.agentLifecycleLog.Info("Agent stopped (already stopped/not found)",
-				"agent_id", id,
-				"phase", string(state.PhaseStopped))
-		} else {
-			s.writeRuntimeOpError(w, ctx, "stop agent", err, "agent_id", id)
-			return
-		}
-	} else {
-		s.agentLifecycleLog.Info("Agent stopped",
-			"agent_id", id,
-			"phase", string(state.PhaseStopped))
+	s.releaseAppSnapshotLease(id)
+	if agentUUID := r.URL.Query().Get(api.AgentIDQueryParam); agentUUID != "" {
+		s.releaseAppSnapshotLease(agentUUID)
 	}
-
-	s.writeStopAccepted(w, id)
 }
 
 // writeStopAccepted forces a heartbeat and answers a stop with 202
@@ -5260,8 +5348,9 @@ func (s *Server) trackedStartRunID(id, projectID, queryRunID, bodyRunID string) 
 // the resolved entry is stopped without re-resolving by name.
 //
 // A legacy entry with no run label carries requestRunID instead (empty for
-// a legacy stop and for restart's stop leg), as deleteRunRef does for a
-// run-scoped delete. A run-scoped stop therefore acts on an unlabelled pod
+// a legacy stop, or for a restart whose hub sent no previous run ID), as
+// deleteRunRef does for a run-scoped delete. A run-scoped stop therefore acts
+// on an unlabelled pod
 // exactly as a run-scoped delete does: the pod matches by name (a legacy
 // pod predates run IDs), and the runtime's run-checked path still applies,
 // so a pod recreated by another run after the lookup is left alone with
@@ -5328,6 +5417,17 @@ func (s *Server) restartAgent(w http.ResponseWriter, r *http.Request, id, projec
 	if s.refuseIfStorageInvalid(w, "restart", id) {
 		return
 	}
+	// Refused while a move-bundle job (export or import) is running for this
+	// agent, before tracking or launching a container concurrently with
+	// tar/upload or extraction (ptone/scion#10733).
+	if s.refuseIfMoveBundleJobRunning(w, "restart", id, projectID) {
+		return
+	}
+	// Refused while the agent's running container is held unverified due to a
+	// missing host bind mount source (ptone/scion#7171).
+	if s.refuseIfMountsUnverified(w, "restart", id, projectID) {
+		return
+	}
 	// Tracked until the start leg, including Run's deferred cleanup, has
 	// returned, with its run from the runId query parameter as on start.
 	queryRunID := r.URL.Query().Get("runId")
@@ -5359,8 +5459,17 @@ func (s *Server) restartAgent(w http.ResponseWriter, r *http.Request, id, projec
 		// RunID is the hub-minted identity of the run this restart starts
 		// (ptone/scion#2550); see CreateAgentRequest.RunID.
 		RunID string `json:"runId,omitempty"`
+		// PreviousRunID is the run identity the hub expects this restart's
+		// stop leg to replace (ptone/scion#3673). Empty keeps name-scoped
+		// stop behaviour for compatibility with older hubs or agents without
+		// a recorded run ID.
+		PreviousRunID string `json:"previousRunId,omitempty"`
 		// NoAuth mirrors the same field on the start path.
 		NoAuth bool `json:"noAuth,omitempty"`
+		// GitHubTokenInstallationOnly mirrors CreateAgentRequest.GitHubTokenInstallationOnly.
+		GitHubTokenInstallationOnly bool `json:"githubTokenInstallationOnly,omitempty"`
+		// GitSSH mirrors CreateAgentRequest.GitSSH.
+		GitSSH *api.ProvisionGitSSH `json:"git_ssh,omitempty"`
 		// TemplateName mirrors the same field on the start path.
 		TemplateName string `json:"templateName,omitempty"`
 		// Profile mirrors the same field on the start path.
@@ -5407,11 +5516,22 @@ func (s *Server) restartAgent(w http.ResponseWriter, r *http.Request, id, projec
 		// secrets the Hub resolved for this restart, handled exactly as on
 		// start (buildStartContext). An older Hub sends none.
 		ResolvedSecrets []api.ResolvedSecret `json:"resolvedSecrets,omitempty"`
+		// InlineConfig mirrors the start path's field (ptone/scion#6780):
+		// applied inline config edits, including cleared_fields and
+		// changed_fields. An older Hub sends none.
+		InlineConfig *api.ScionConfig `json:"inlineConfig,omitempty"`
 		// PriorStatus mirrors the start path's field (ptone/scion#8900).
 		PriorStatus *api.PriorStatus `json:"priorStatus,omitempty"`
+		// InitFirewall carries the hub's operator-authoritative egress firewall policy.
+		InitFirewall *RemoteInitFirewall   `json:"initFirewall,omitempty"`
+		AppSnapshot  *api.AppSnapshotMount `json:"appSnapshot,omitempty"`
 	}
 	if r.Body != nil && r.ContentLength != 0 {
-		if err := json.NewDecoder(r.Body).Decode(&restartReq); err != nil {
+		if err := readJSONWithLimit(w, r, defaultMaxJSONBodyBytes, &restartReq); err != nil {
+			if isMaxBytesError(err) {
+				writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", defaultBodyTooLargeMsg, nil)
+				return
+			}
 			if s.isFlat() {
 				BadRequest(w, "Invalid request body: "+err.Error())
 				return
@@ -5424,6 +5544,11 @@ func (s *Server) restartAgent(w http.ResponseWriter, r *http.Request, id, projec
 		ValidationError(w, requestTemplateRefusal, nil)
 		return
 	}
+	hubInitFirewall, fwErr := s.validateHubInitFirewall(restartReq.InitFirewall)
+	if fwErr != nil {
+		ValidationError(w, "invalid initFirewall: "+fwErr.Error(), nil)
+		return
+	}
 	// Checked before the stop leg and any runtime call, as on start.
 	if refusal := s.expectedTargetRefusal(restartReq.ExpectedRuntimeTargetID, false); refusal != nil {
 		refusal.write(w)
@@ -5432,6 +5557,7 @@ func (s *Server) restartAgent(w http.ResponseWriter, r *http.Request, id, projec
 	// Record the run this restart starts on the tracked start, so a
 	// run-scoped stop for another run leaves it alone (ptone/scion#2550).
 	s.startsInFlight.setRunID(ctx, s.trackedStartRunID(id, projectID, queryRunID, restartReq.RunID))
+	s.pendingResume.drop(pendingResumeKey(id, projectID))
 
 	// Inject skill resolver from Hub connection for skill provisioning, same
 	// as createAgent/startAgent (#1960).
@@ -5454,19 +5580,30 @@ func (s *Server) restartAgent(w http.ResponseWriter, r *http.Request, id, projec
 	// runtime checks.
 	agentName := id
 	var projectPath string
-	match, matchErr := s.lookupAgentMatch(ctx, id, projectID)
-	if own := s.ownRuntimeFor(ctx); own != nil && errors.Is(matchErr, ErrAgentNotFound) {
-		// Restart starts the agent in the runtime its saved profile selects
-		// now, which can differ from the one it is running in (the
-		// profile's runtime or namespace was changed). If the agent's own
-		// runtime holds no container for it, search the other registered
-		// runtimes (previousRuntimeMatch), so the stop below reaches a
-		// container left in a previous runtime instead of leaving it running
-		// beside the new one.
-		match, matchErr = s.previousRuntimeMatch(ctx, own, id, projectID, match, matchErr,
-			"Restart: runtime list failed while searching the other runtimes; skipped")
+	var match agentMatch
+	var matchErr error
+	if restartReq.PreviousRunID != "" {
+		match, matchErr = s.lookupAgentMatchForRun(ctx, id, projectID, restartReq.PreviousRunID)
+	} else {
+		match, matchErr = s.lookupAgentMatch(ctx, id, projectID)
+		if own := s.ownRuntimeFor(ctx); own != nil && errors.Is(matchErr, ErrAgentNotFound) {
+			// Restart starts the agent in the runtime its saved profile selects
+			// now, which can differ from the one it is running in (the
+			// profile's runtime or namespace was changed). If the agent's own
+			// runtime holds no container for it, search the other registered
+			// runtimes (previousRuntimeMatch), so the stop below reaches a
+			// container left in a previous runtime instead of leaving it running
+			// beside the new one.
+			match, matchErr = s.previousRuntimeMatch(ctx, own, id, projectID, match, matchErr,
+				"Restart: runtime list failed while searching the other runtimes; skipped")
+		}
 	}
 	if match.matched {
+		if match.containerID != "" {
+			if s.refuseIfContainerMountsUnverified(w, "restart", runtimeNameForMatch(match, nil), match.containerID, id, projectID) {
+				return
+			}
+		}
 		if match.entry.Name != "" {
 			agentName = match.entry.Name
 		}
@@ -5511,32 +5648,41 @@ func (s *Server) restartAgent(w http.ResponseWriter, r *http.Request, id, projec
 			s.releaseOwnedStart(sc.Opts.RunID)
 		}
 	}()
+	restartAgentID := restartReq.ResolvedEnv["SCION_AGENT_ID"]
+	if restartAgentID == "" {
+		restartAgentID = r.URL.Query().Get(api.AgentIDQueryParam)
+	}
 	sc, err := s.buildStartContext(ctx, startContextInputs{
 		Name: agentName,
 		// The Hub UUID, as on start: a worktree-per-agent restart resolves
 		// this agent's own worktree from it.
-		AgentID:                  restartReq.ResolvedEnv["SCION_AGENT_ID"],
-		ProjectPath:              projectPath,
-		ProjectPathFromContainer: projectPathFromContainer,
-		ProjectSlug:              restartProjectSlug,
-		HubGlobalProject:         restartHubGlobalProject,
-		PreviousProjectIDs:       restartReq.PreviousProjectIDs,
-		Config:                   restartCfg,
-		SharedDirs:               restartReq.SharedDirs,
-		WorkspaceMode:            restartReq.WorkspaceMode,
-		HubEndpoint:              restartReq.HubEndpoint,
-		ResolvedEnv:              restartReq.ResolvedEnv,
-		EnvClassifications:       restartReq.EnvClassifications,
-		ResolvedSecrets:          restartReq.ResolvedSecrets,
-		NoAuth:                   restartReq.NoAuth,
-		RunID:                    restartReq.RunID,
-		SharedWorkspace:          restartReq.SharedWorkspace,
-		HubProfile:               restartReq.Profile,
-		Persistence:              restartReq.Persistence,
-		TemplateName:             restartReq.TemplateName,
-		TelemetryPolicy:          restartReq.TelemetryPolicy,
-		TemplateID:               restartReq.TemplateID,
-		TemplateHash:             restartReq.TemplateHash,
+		AgentID:                     restartAgentID,
+		ProjectPath:                 projectPath,
+		ProjectPathFromContainer:    projectPathFromContainer,
+		ProjectSlug:                 restartProjectSlug,
+		HubGlobalProject:            restartHubGlobalProject,
+		PreviousProjectIDs:          restartReq.PreviousProjectIDs,
+		Config:                      restartCfg,
+		InlineConfig:                restartReq.InlineConfig,
+		SharedDirs:                  restartReq.SharedDirs,
+		AppSnapshot:                 restartReq.AppSnapshot,
+		WorkspaceMode:               restartReq.WorkspaceMode,
+		HubEndpoint:                 restartReq.HubEndpoint,
+		ResolvedEnv:                 restartReq.ResolvedEnv,
+		EnvClassifications:          restartReq.EnvClassifications,
+		ResolvedSecrets:             restartReq.ResolvedSecrets,
+		NoAuth:                      restartReq.NoAuth,
+		RunID:                       restartReq.RunID,
+		SharedWorkspace:             restartReq.SharedWorkspace,
+		HubProfile:                  restartReq.Profile,
+		Persistence:                 restartReq.Persistence,
+		TemplateName:                restartReq.TemplateName,
+		TelemetryPolicy:             restartReq.TelemetryPolicy,
+		InitFirewall:                hubInitFirewall,
+		TemplateID:                  restartReq.TemplateID,
+		TemplateHash:                restartReq.TemplateHash,
+		GitHubTokenInstallationOnly: restartReq.GitHubTokenInstallationOnly,
+		GitSSH:                      restartReq.GitSSH,
 		// The Hub-supplied project ID (the request's projectId) locates a
 		// shared-workspace agent's broker-side external state root, as on
 		// start; never the project-id marker inside the workspace.
@@ -5557,6 +5703,20 @@ func (s *Server) restartAgent(w http.ResponseWriter, r *http.Request, id, projec
 	opts.ProjectPreStartHookScript = restartReq.ProjectPreStartHookScript
 	if restartReq.Image != "" {
 		opts.Image = restartReq.Image
+	}
+
+	// Once ProjectPath is resolved, confirm agentName's agent directory
+	// resolves under this project's agents root before any file read/write
+	// (checkRestartLegacyPlacement, applyInlineConfigUpdate, ProvisionedProfile),
+	// matching startAgent.
+	if opts.ProjectPath != "" {
+		if projectDir, dirErr := config.GetResolvedProjectDir(opts.ProjectPath); dirErr == nil {
+			if _, containErr := agent.CheckAgentDirContained(projectDir, agentName, restartReq.SharedWorkspace); containErr != nil {
+				trace.SpanFromContext(ctx).SetStatus(codes.Error, containErr.Error())
+				ValidationError(w, "agent id resolves outside the project's agent directory", nil)
+				return
+			}
+		}
 	}
 
 	// Resolve the profile as on start (provisioned, else Hub-sent; see
@@ -5635,7 +5795,7 @@ func (s *Server) restartAgent(w http.ResponseWriter, r *http.Request, id, projec
 	// handler, whose refusal leaves the agent stopped.)
 	rp, perr := s.placementForStart(ctx, res, opts.ProjectPath)
 	if perr == nil {
-		perr = s.checkRestartLegacyPlacement(id, opts.ProjectPath, restartReq.SharedWorkspace, rp)
+		perr = s.checkRestartLegacyPlacement(agentName, opts.ProjectPath, restartReq.InlineConfig, restartReq.SharedWorkspace, rp)
 	}
 	if perr != nil {
 		trace.SpanFromContext(ctx).SetStatus(codes.Error, perr.Error())
@@ -5643,6 +5803,24 @@ func (s *Server) restartAgent(w http.ResponseWriter, r *http.Request, id, projec
 		return
 	}
 	opts.ResolvedPlacement, opts.PlacementResolved = rp, true
+
+	// No volume in the Hub's inline config may reach a Runtime Broker
+	// control path or use an unsupported volume type, and on a hosted broker
+	// member-written inline config may not name host resources; refused
+	// before this endpoint's stop so a refusal leaves the agent running
+	// (matching startAgent).
+	if restartReq.InlineConfig != nil {
+		if err := checkRequestVolumes(resolvedRuntimeType, restartReq.InlineConfig.Volumes); err != nil {
+			trace.SpanFromContext(ctx).SetStatus(codes.Error, volumeRefusalCode(err))
+			writeControlPathRefusal(w, err)
+			return
+		}
+		if err := s.checkHostedRequestConfig(func() string { return resolvedRuntimeType }, restartReq.InlineConfig); err != nil {
+			trace.SpanFromContext(ctx).SetStatus(codes.Error, hostedguard.ErrorCode)
+			writeHostedConfigRefusal(w, err)
+			return
+		}
+	}
 
 	// A profile (or its runtime entry) that still carries a removed storage
 	// override is refused before this endpoint's stop, with the profile the
@@ -5656,12 +5834,34 @@ func (s *Server) restartAgent(w http.ResponseWriter, r *http.Request, id, projec
 		}
 	}
 
-	// Stop then start — tolerate stop errors since the container may already
-	// be exited and the subsequent start will handle cleanup.
-	// The lookup also returns the manager whose runtime reported the
-	// target, so the stop goes to that same runtime (default or auxiliary).
-	stopTarget, stopMgr, err := s.projectScopedTargetFrom(ctx, id, projectID, match, matchErr)
+	// Stop then start — tolerate only "already stopped / not found" stop
+	// errors; any other stop failure aborts the restart so we never start a
+	// new run on top of an un-stopped one (ptone/scion#3063).
+	// When PreviousRunID is set (ptone/scion#3673), the lookup above was
+	// run-scoped and we never fall back to the bare slug when nothing of
+	// that run was found.
+	var stopTarget string
+	var stopMgr agent.Manager
+	err = nil
+	if restartReq.PreviousRunID == "" || match.containerID != "" || (matchErr != nil && !errors.Is(matchErr, ErrAgentNotFound)) {
+		stopTarget, stopMgr, err = s.projectScopedTargetFrom(ctx, id, projectID, match, matchErr)
+	}
 	if err != nil {
+		// Another run already holds the agent's name: abort without stopping
+		// it or starting a new run on top of it (ptone/scion#3673).
+		var otherRuns *otherRunsHoldNameError
+		if errors.As(err, &otherRuns) {
+			s.agentLifecycleLog.Warn("Restart: another run holds the agent name, aborting restart",
+				"agent_id", id, "project_id", projectID,
+				"previous_run_id", restartReq.PreviousRunID, "current_run_id", otherRuns.currentRunID)
+			trace.SpanFromContext(ctx).SetStatus(codes.Error, scionrt.ErrRunConflict.Error())
+			var details map[string]interface{}
+			if otherRuns.currentRunID != "" {
+				details = map[string]interface{}{api.BrokerErrorDetailCurrentRunID: otherRuns.currentRunID}
+			}
+			writeError(w, http.StatusConflict, ErrCodeConflict, scionrt.ErrRunConflict.Error(), details)
+			return
+		}
 		// A lookup error other than "not found" must abort the restart
 		// without starting a second container — otherwise a runtime hiccup
 		// during the stop-target lookup would leave two containers running
@@ -5681,13 +5881,37 @@ func (s *Server) restartAgent(w http.ResponseWriter, r *http.Request, id, projec
 	// the start below create it.
 	if stopTarget == "" {
 		s.agentLifecycleLog.Warn("Restart: agent not found in project, proceeding with start", "agent_id", id)
-	} else if err := stopMgr.StopTarget(ctx, resolvedStopRef(stopTarget, match, "")); err != nil {
+	} else if err := stopMgr.StopTarget(ctx, resolvedStopRef(stopTarget, match, restartReq.PreviousRunID)); err != nil {
 		if isContainerStopTolerable(err) {
 			s.agentLifecycleLog.Warn("Restart: stop target not found or already stopped, proceeding with start", "agent_id", id, "error", err)
+		} else if errors.Is(err, scionrt.ErrRunMismatch) {
+			s.agentLifecycleLog.Warn("Restart: stop target belongs to another run, aborting restart",
+				"agent_id", id, "project_id", projectID, "previous_run_id", restartReq.PreviousRunID, "error", err)
+			trace.SpanFromContext(ctx).SetStatus(codes.Error, scionrt.ErrRunConflict.Error())
+			var details map[string]interface{}
+			if current, ok := s.currentRunID(ctx, stopMgr, id, projectID); ok && current != "" {
+				details = map[string]interface{}{api.BrokerErrorDetailCurrentRunID: current}
+			}
+			writeError(w, http.StatusConflict, ErrCodeConflict, scionrt.ErrRunConflict.Error(), details)
+			return
 		} else {
-			s.agentLifecycleLog.Warn("Restart: stop failed, proceeding with start anyway", "agent_id", id, "error", err)
+			s.writeRuntimeOpError(w, ctx, "stop agent before restart", err, "agent_id", id, "project_id", projectID)
+			return
 		}
 	}
+
+	// Apply updated InlineConfig to scion-agent.json after the stop leg
+	// succeeds (so a stop failure or run-conflict abort never mutates the
+	// config of a still-running container) and before starting
+	// (ptone/scion#6780). Using opts.InlineConfig keeps buildStartContext's
+	// GitHubTokenInstallationOnly env filtering.
+	if opts.InlineConfig != nil && opts.ProjectPath != "" {
+		s.applyInlineConfigUpdate(ctx, agentName, opts.ProjectPath, opts.InlineConfig, restartReq.SharedWorkspace)
+	}
+	// The provision-rendered keys the hub changed or cleared since
+	// provisioning: the start leg renders their files again
+	// (ptone/scion#3982, ptone/scion#6780).
+	opts.RerenderKeys = api.RerenderConfigKeys(opts.InlineConfig)
 
 	// Policy is evaluated where Start resolves the harness-config; that
 	// runs after the stop above, so a refusal leaves the agent stopped, as
@@ -5726,6 +5950,18 @@ func (s *Server) restartAgent(w http.ResponseWriter, r *http.Request, id, projec
 			writeHostedConfigRefusalDetails(w, re, details)
 			return
 		}
+		if pe, ok := agentPolicyErrorFrom(err); ok {
+			writeAgentPolicyRefused(w, pe, "restart agent", details)
+			return
+		}
+		if msg, ok := agent.HostNetworkRefusalMessage(err); ok {
+			writeAgentPolicyRefusedMessage(w, msg, "restart agent", details)
+			return
+		}
+		if workspaceNotPermittedFrom(err) {
+			writeWorkspaceNotPermitted(w, details)
+			return
+		}
 		if se, ok := storageMigrationRequiredFrom(err); ok {
 			s.writeStorageMigrationRequired(w, se, "restart agent", id, details)
 			return
@@ -5735,8 +5971,12 @@ func (s *Server) restartAgent(w http.ResponseWriter, r *http.Request, id, projec
 			writeResourceLimitsRefused(w, re, "restart agent", details)
 			return
 		}
-		if emptyGenericCommandFrom(err) {
-			writeEmptyGenericCommandRefused(w, "restart agent", details)
+		if genericCmdMsg, ok := genericCommandErrorFrom(err); ok {
+			writeGenericCommandRefused(w, "restart agent", genericCmdMsg, details)
+			return
+		}
+		if tpe, ok := templatePreflightErrorFrom(err); ok {
+			writeTemplatePreflightError(w, "restart agent", tpe, details)
 			return
 		}
 		// Start can re-provision the agent: a required skill reference that
@@ -5766,6 +6006,10 @@ func (s *Server) restartAgent(w http.ResponseWriter, r *http.Request, id, projec
 		}
 		if errors.Is(err, scionrt.ErrImageLacksNetnsSetup) {
 			writeError(w, http.StatusUnprocessableEntity, api.LaunchCodeImageLacksNetnsSetup, launchFailureText[api.LaunchCodeImageLacksNetnsSetup], details)
+			return
+		}
+		if errors.Is(err, agent.ErrInvalidMaxDuration) {
+			writeError(w, http.StatusUnprocessableEntity, api.LaunchCodeInvalidMaxDuration, launchFailureText[api.LaunchCodeInvalidMaxDuration], details)
 			return
 		}
 		if errors.Is(err, agent.ErrContainerNameInUse) {
@@ -5811,6 +6055,16 @@ func (s *Server) restartAgent(w http.ResponseWriter, r *http.Request, id, projec
 	})
 }
 
+// maxBrokerSendMessageBodyBytes bounds POST /api/v1/agents/{id}/message at
+// 8 MiB. The Hub decodes user message requests up to 1 MiB and forwards a
+// single copy of the rendered text (top-level delivery_text plus metadata-only
+// structured_message, without HTML escaping), so signed Hub-to-broker HTTP
+// requests fit inside apiclient.MaxSignedRequestBodyBytes (2 MiB) enforced by
+// the HMAC middleware, while control-channel frames are capped by the WebSocket
+// frame limit. This handler cap bounds unsigned/local requests against
+// unbounded reads while accommodating near-limit local/test deliveries.
+const maxBrokerSendMessageBodyBytes int64 = 8 << 20
+
 func (s *Server) sendMessage(w http.ResponseWriter, r *http.Request, id, projectID string) {
 	ctx := r.Context()
 
@@ -5822,13 +6076,13 @@ func (s *Server) sendMessage(w http.ResponseWriter, r *http.Request, id, project
 		BadRequest(w, "Invalid request body: empty request body")
 		return
 	}
-	// No byte cap here, matching the previous behaviour: this route is
-	// Hub-only and HMAC-authenticated, and the Hub forwards a rebuilt
-	// request in which the message text can appear several times (msg plus
-	// the rendered delivery_text, nested and top level), so a cap tied to
-	// the Hub's public ingress limit would refuse ordinary messages.
+	r.Body = http.MaxBytesReader(w, r.Body, maxBrokerSendMessageBodyBytes)
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
+		if isMaxBytesError(err) {
+			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", defaultBodyTooLargeMsg, nil)
+			return
+		}
 		BadRequest(w, "Invalid request body: "+err.Error())
 		return
 	}
@@ -5869,9 +6123,32 @@ func (s *Server) sendMessage(w http.ResponseWriter, r *http.Request, id, project
 	} else if req.StructuredMessage != nil && req.StructuredMessage.DeliveryText != "" {
 		deliveryText = req.StructuredMessage.DeliveryText
 	} else if req.StructuredMessage != nil {
-		deliveryText = messages.FormatForDelivery(req.StructuredMessage)
+		sm := req.StructuredMessage
+		if sm.StoredMessageID == "" && req.MessageID != "" {
+			cp := *sm
+			cp.StoredMessageID = req.MessageID
+			sm = &cp
+		}
+		deliveryText = messages.FormatForDelivery(sm)
 	} else {
 		deliveryText = req.Message
+	}
+
+	// Refuse message injection/inbox exec while the agent's container is held
+	// unverified due to a missing host bind mount source (ptone/scion#7171).
+	if s.unverifiedMountTracker().HasAny() {
+		msgProjectID := projectID
+		if msgProjectID == "" {
+			msgProjectID = req.ProjectID
+		}
+		if s.refuseIfMountsUnverified(w, "message", id, msgProjectID) {
+			return
+		}
+		if target, _, rt, lookupErr := s.lookupAgentTarget(ctx, id, msgProjectID); lookupErr == nil && rt != nil && target != "" {
+			if s.refuseIfContainerMountsUnverified(w, "message", rt.Name(), target, id, msgProjectID) {
+				return
+			}
+		}
 	}
 
 	// Resolve the correct manager for this agent (may be on an auxiliary runtime like K8s)
@@ -5885,17 +6162,34 @@ func (s *Server) sendMessage(w http.ResponseWriter, r *http.Request, id, project
 		if projID == "" {
 			projID = req.ProjectID
 		}
-		// Report successful session injection back to the hub so the
-		// message moves from "dispatched" (Accepted) to "delivered"
-		// (ptone/scion#9015). AgentManager only invokes this on the exec
-		// injection path, never on conduit deliveries which the hub
-		// already finalizes directly.
+		// Report delivery outcomes back to the hub so the message moves from
+		// "dispatched" (Accepted) to "delivered" (with outcome/verified) or
+		// "partial" (unconfirmed) (ptone/scion#9015, #4484). AgentManager only
+		// invokes this on the exec injection path, never on conduit deliveries
+		// which the hub already finalizes directly.
 		delivery := hubclient.MessageDelivery{
 			MessageID: req.MessageID,
 			AgentID:   id,
 			ProjectID: projID,
 		}
+		var deliveryReported atomic.Bool
+		msgCtx = agent.WithDeliveryOutcomeHandler(msgCtx, func(res tmuxdeliver.Result) {
+			if !deliveryReported.CompareAndSwap(false, true) {
+				return
+			}
+			d := delivery
+			d.Outcome = res.Outcome
+			d.Stage = res.Stage
+			v := res.Verified
+			d.Verified = &v
+			d.Verify = res.Verify
+			d.Attempts = res.Attempts
+			go s.reportMessageDelivery(connName, d)
+		})
 		msgCtx = agent.WithDeliverySuccessHandler(msgCtx, func() {
+			if !deliveryReported.CompareAndSwap(false, true) {
+				return
+			}
 			go s.reportMessageDelivery(connName, delivery)
 		})
 		if !req.Interrupt {
@@ -5910,10 +6204,21 @@ func (s *Server) sendMessage(w http.ResponseWriter, r *http.Request, id, project
 			}
 			msgCtx = agent.WithDeliveryFailureHandler(msgCtx, func(deliveryErr error) {
 				f := failure
-				if errors.Is(deliveryErr, agent.ErrAwaitingSession) {
+				switch {
+				case errors.Is(deliveryErr, agent.ErrContainerNotRunning):
 					f.Code = hubclient.MessageFailureCodeAwaitingSession
+					f.Reason = "container_not_running"
+				case errors.Is(deliveryErr, agent.ErrHarnessNotReady):
+					if errors.Is(deliveryErr, agent.ErrAwaitingSession) {
+						f.Code = hubclient.MessageFailureCodeAwaitingSession
+					}
+					f.Reason = "not_ready"
+				default:
+					if errors.Is(deliveryErr, agent.ErrAwaitingSession) {
+						f.Code = hubclient.MessageFailureCodeAwaitingSession
+					}
+					f.Reason = "broker delivery failed: " + deliveryErr.Error()
 				}
-				f.Reason = "broker delivery failed: " + deliveryErr.Error()
 				go s.reportMessageFailure(connName, f)
 			})
 		}
@@ -5925,7 +6230,15 @@ func (s *Server) sendMessage(w http.ResponseWriter, r *http.Request, id, project
 	if inbox != nil {
 		msgCtx = agent.WithPreDelivery(msgCtx, inbox)
 	}
+	prKey := pendingResumeKey(id, projectID)
+	claimedResume, hasClaimedResume := s.pendingResume.take(prKey)
+	if hasClaimedResume {
+		msgCtx = agent.WithResumeSuffix(msgCtx, claimedResume.wake)
+	}
 	if err := mgr.Message(msgCtx, id, projectID, deliveryText, req.Interrupt); err != nil {
+		if hasClaimedResume {
+			s.pendingResume.restore(prKey, claimedResume, s.deliverStandaloneResume)
+		}
 		if inbox != nil {
 			inbox.Discard()
 		}
@@ -5935,24 +6248,31 @@ func (s *Server) sendMessage(w http.ResponseWriter, r *http.Request, id, project
 			if projID == "" {
 				projID = req.ProjectID
 			}
+			reason := "broker delivery failed: " + err.Error()
+			if errors.Is(err, agent.ErrHarnessNotReady) {
+				reason = "not_ready"
+			}
 			if _, held := s.reportMessageFailureSync(connName, hubclient.MessageFailure{
 				MessageID: req.MessageID,
 				AgentID:   id,
 				ProjectID: projID,
 				Code:      hubclient.MessageFailureCodeAwaitingSession,
-				Reason:    "broker delivery failed: " + err.Error(),
+				Reason:    reason,
 			}); held {
 				w.WriteHeader(http.StatusOK)
 				return
 			}
 		}
-		if strings.Contains(err.Error(), "not found") {
+		if errors.Is(err, ErrAgentNotFound) {
 			span.SetStatus(codes.Error, err.Error())
 			NotFound(w, "Agent")
 			return
 		}
 		s.writeRuntimeOpError(w, ctx, "send message to agent", err, "agent_id", id, "project_id", projectID)
 		return
+	}
+	if hasClaimedResume {
+		s.pendingResume.commit(prKey, claimedResume.seq)
 	}
 
 	// Log message acceptance. Non-interrupt messages are buffered with a
@@ -6093,6 +6413,24 @@ func (s *Server) sendKeys(w http.ResponseWriter, r *http.Request, id, projectID 
 	}
 	if want := recordedRuntimeFrom(rtCtx); want != "" {
 		ctx = withRecordedRuntime(ctx, want)
+	}
+
+	// Refuse terminal keystroke injection while the agent's container is held
+	// unverified due to a missing host bind mount source (ptone/scion#7171).
+	if s.unverifiedMountTracker().HasAny() {
+		if s.refuseIfMountsUnverified(w, "keys", id, projectID) {
+			return
+		}
+		if req.AgentID != "" && req.AgentID != id {
+			if s.refuseIfMountsUnverified(w, "keys", req.AgentID, projectID) {
+				return
+			}
+		}
+		if target, _, rt, lookupErr := s.lookupAgentTarget(ctx, id, projectID); lookupErr == nil && rt != nil && target != "" {
+			if s.refuseIfContainerMountsUnverified(w, "keys", rt.Name(), target, id, projectID) {
+				return
+			}
+		}
 	}
 
 	// Bind ctx to the capped deadline so SendKeys's own internal checks
@@ -6284,8 +6622,7 @@ func (s *Server) execCommand(w http.ResponseWriter, r *http.Request, id, project
 	ctx := r.Context()
 
 	var req ExecRequest
-	if err := readJSON(r, &req); err != nil {
-		BadRequest(w, "Invalid request body: "+err.Error())
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 
@@ -6348,6 +6685,10 @@ func (s *Server) execCommand(w http.ResponseWriter, r *http.Request, id, project
 		// rather than fall back to a default runtime that could differ
 		// from the one the target actually came from.
 		RuntimeUnavailable(w, "Agent runtime unavailable")
+		return
+	}
+
+	if s.refuseIfContainerMountsUnverified(w, "exec", rt.Name(), target, id, projectID) {
 		return
 	}
 
@@ -6485,8 +6826,7 @@ func (s *Server) resetAuth(w http.ResponseWriter, r *http.Request, id, projectID
 	ctx := r.Context()
 
 	var req ResetAuthRequest
-	if err := readJSON(r, &req); err != nil {
-		BadRequest(w, "Invalid request body: "+err.Error())
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 
@@ -6526,6 +6866,10 @@ func (s *Server) resetAuth(w http.ResponseWriter, r *http.Request, id, projectID
 	if rt == nil {
 		// Defensive only: see execCommand's matching guard.
 		RuntimeUnavailable(w, "Agent runtime unavailable")
+		return
+	}
+
+	if s.refuseIfContainerMountsUnverified(w, "reset-auth", rt.Name(), target, id, projectID) {
 		return
 	}
 
@@ -6609,7 +6953,54 @@ func (s *Server) resetAuth(w http.ResponseWriter, r *http.Request, id, projectID
 // maxAgentLogBytes bounds the amount of data read from an agent's agent.log file.
 const maxAgentLogBytes int64 = 10 << 20 // 10 MiB
 
+// parseLogsTail parses and validates the optional tail query parameter for
+// getLogs. An absent, empty, or 0 value means no line limit (return all lines),
+// matching the hub relay and hubclient conventions. Negative, non-numeric, or
+// out-of-range values (> api.MaxAgentLogTail) are rejected.
+func parseLogsTail(q url.Values) (int, error) {
+	raw := q.Get("tail")
+	if raw == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 || n > api.MaxAgentLogTail {
+		return 0, fmt.Errorf("invalid tail parameter: must be an integer between 0 and %d", api.MaxAgentLogTail)
+	}
+	return n, nil
+}
+
+// tailLines returns the last n lines of data, preserving original line endings
+// and trailing newline presence. When n <= 0 or data has at most n lines, data
+// is returned unchanged.
+func tailLines[T ~string | ~[]byte](data T, n int) T {
+	if n <= 0 || len(data) == 0 {
+		return data
+	}
+	end := len(data)
+	// Ignore a single trailing newline when counting lines so "a\nb\n" counts
+	// as 2 lines rather than 3.
+	if data[end-1] == '\n' {
+		end--
+	}
+	lines := 0
+	for i := end - 1; i >= 0; i-- {
+		if data[i] == '\n' {
+			lines++
+			if lines == n {
+				return data[i+1:]
+			}
+		}
+	}
+	return data
+}
+
 func (s *Server) getLogs(w http.ResponseWriter, r *http.Request, id, projectID string) {
+	tail, err := parseLogsTail(r.URL.Query())
+	if err != nil {
+		BadRequest(w, err.Error())
+		return
+	}
+
 	ctx := r.Context()
 
 	// Resolve the correct manager for this agent (may be on an auxiliary runtime like K8s)
@@ -6645,7 +7036,7 @@ func (s *Server) getLogs(w http.ResponseWriter, r *http.Request, id, projectID s
 		if err == nil {
 			w.Header().Set("Content-Type", "text/plain")
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(data)
+			_, _ = w.Write(tailLines(data, tail))
 			return
 		}
 		if !errors.Is(err, os.ErrNotExist) {
@@ -6691,7 +7082,7 @@ func (s *Server) getLogs(w http.ResponseWriter, r *http.Request, id, projectID s
 
 	w.Header().Set("Content-Type", "text/plain")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(logs))
+	_, _ = io.WriteString(w, tailLines(logs, tail))
 }
 
 // getStats answers the agent stats action. No runtime reports resource
@@ -6745,10 +7136,22 @@ func (s *Server) checkAgentPrompt(w http.ResponseWriter, r *http.Request, id, pr
 	if projectDir == "" {
 		projectDir = agent.ProjectPath
 	}
-	promptPath := filepath.Join(config.ResolveAgentDir(projectDir, agent.Name), "prompt.md")
-	content, err := os.ReadFile(promptPath)
+	agentDir := config.ResolveAgentDir(projectDir, agent.Name)
+	promptPath := filepath.Join(agentDir, "prompt.md")
+	dir, err := scionfs.Open(agentDir, scionfs.Options{Policy: scionfs.PolicyPrivateState})
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
+			writeJSON(w, http.StatusOK, HasPromptResponse{HasPrompt: false})
+			return
+		}
+		s.agentLifecycleLog.Warn("Failed to open agent dir for prompt.md", "agent_id", id, "path", agentDir, "error", err)
+		writeJSON(w, http.StatusOK, HasPromptResponse{HasPrompt: false})
+		return
+	}
+	content, err := dir.ReadFile("prompt.md")
+	_ = dir.Close()
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
 			writeJSON(w, http.StatusOK, HasPromptResponse{HasPrompt: false})
 			return
 		}
@@ -7214,7 +7617,7 @@ func (s *Server) extractRequiredEnvKeysChecked(req CreateAgentRequest, hydratedT
 					// broker's launch never reads its own env for auth
 					// (GatherAuthWithEnv in broker mode), and a member-written
 					// harness config must not make it read env by name.
-					if !altEnvKeySatisfied(req.ResolvedEnv, as.AlternativeEnvKeys, s.config.WorkstationMode) {
+					if !altEnvKeySatisfiedWithPolicy(req.ResolvedEnv, as.AlternativeEnvKeys, s.config.WorkstationMode, req.GitHubTokenInstallationOnly) {
 						required[as.Key] = struct{}{}
 						secretInfo[as.Key] = api.SecretKeyInfo{
 							Description: as.Description,
@@ -7236,11 +7639,13 @@ func (s *Server) extractRequiredEnvKeysChecked(req CreateAgentRequest, hydratedT
 			required[k] = struct{}{}
 		}
 
-		// Get harness config env keys
-		for _, hcfg := range settings.HarnessConfigs {
-			for k, v := range hcfg.Env {
-				if v == "" {
-					required[k] = struct{}{}
+		// Get harness config env keys for the selected harness config only.
+		if harnessConfigName != "" {
+			if hcfg, ok := settings.HarnessConfigs[harnessConfigName]; ok {
+				for k, v := range hcfg.Env {
+					if v == "" {
+						required[k] = struct{}{}
+					}
 				}
 			}
 		}
@@ -7310,18 +7715,24 @@ func (s *Server) extractRequiredEnvKeysChecked(req CreateAgentRequest, hydratedT
 	// Hub-only keys (TZ) are never required: an empty value means "unset",
 	// never "ask". Only the hub supplies them for a hub-dispatched agent, so
 	// asking for one would let a laptop or parent agent fill it in.
+	// Likewise, for an installation-only GitHub token agent, blocked GitHub
+	// token keys (GITHUB_TOKEN, GH_* aliases, SCION_USER_GITHUB_TOKEN) are
+	// never gathered from the caller.
+	omitRequiredKey := func(k string) bool {
+		return agent.IsHubOnlyEnvKey(k) || (req.GitHubTokenInstallationOnly && api.IsBlockedInstallationGitHubEnvKey(k))
+	}
 	for k := range required {
-		if agent.IsHubOnlyEnvKey(k) {
+		if omitRequiredKey(k) {
 			delete(required, k)
 		}
 	}
 	for k := range secretInfo {
-		if agent.IsHubOnlyEnvKey(k) {
+		if omitRequiredKey(k) {
 			delete(secretInfo, k)
 		}
 	}
 	for k := range alternatives {
-		if agent.IsHubOnlyEnvKey(k) {
+		if omitRequiredKey(k) {
 			delete(alternatives, k)
 		}
 	}
@@ -7412,11 +7823,22 @@ func fillAbsentDirEnv(base, expandedDirEnv map[string]string) map[string]string 
 // not refused for agents (util.IsAgentRefusedHostEnvName), in this process's
 // env.
 func altEnvKeySatisfied(resolvedEnv map[string]string, altKeys []string, processEnv bool) bool {
+	return altEnvKeySatisfiedWithPolicy(resolvedEnv, altKeys, processEnv, false)
+}
+
+// altEnvKeySatisfiedWithPolicy is altEnvKeySatisfied with an optional
+// installation-only GitHub token policy: when githubTokenInstallationOnly is
+// true, blocked GitHub token env keys are never satisfied from the broker
+// process environment.
+func altEnvKeySatisfiedWithPolicy(resolvedEnv map[string]string, altKeys []string, processEnv, githubTokenInstallationOnly bool) bool {
 	for _, altKey := range altKeys {
 		if v, ok := resolvedEnv[altKey]; ok && v != "" {
 			return true
 		}
 		if !processEnv || util.IsAgentRefusedHostEnvName(altKey) {
+			continue
+		}
+		if githubTokenInstallationOnly && api.IsBlockedInstallationGitHubEnvKey(altKey) {
 			continue
 		}
 		if v := os.Getenv(altKey); v != "" {
@@ -7504,7 +7926,7 @@ func (s *Server) resolveHarnessConfigForEnvGather(req CreateAgentRequest, settin
 	if req.Config != nil {
 		cliFlag = req.Config.HarnessConfig
 	}
-	if cliFlag == "" && req.Config != nil && req.Config.Template != "" {
+	if cliFlag == "" && req.Config != nil && req.Config.Template != "" && req.Config.Template != config.ShellHarnessConfigName {
 		tpl := req.Config.Template
 		if req.ProjectPath != "" {
 			if _, err := config.FindHarnessConfigDir(tpl, harnessConfigProjectTier(req.ProjectPath)); err == nil {
@@ -7614,7 +8036,7 @@ func (s *Server) findAgentRuntimeTarget(ctx context.Context, id, projectID strin
 	defMgr, defRT, _ := s.defaultPair()
 
 	// Try the default runtime first.
-	if useDefault {
+	if useDefault && defMgr != nil {
 		agents, err := defMgr.List(ctx, filter)
 		if err == nil && len(agents) > 0 {
 			return defMgr, defRT, true
@@ -7637,7 +8059,7 @@ func (s *Server) findAgentRuntimeTarget(ctx context.Context, id, projectID strin
 	// This supports pre-existing containers and solo/CLI mode.
 	if projectID != "" {
 		fallbackFilter := map[string]string{"scion.name": slug}
-		if useDefault {
+		if useDefault && defMgr != nil {
 			agents, err := defMgr.List(ctx, fallbackFilter)
 			if err == nil && hasAgentInProjectOrUnlabeled(agents, projectID) {
 				return defMgr, defRT, true
@@ -8495,7 +8917,7 @@ func (s *Server) logSavedProfileUnresolved(opts api.StartOptions, projectDir str
 // Retry-After: 30): the runtime the dispatch needs is not available on this
 // broker until its profile resolves. The suffix says what to fix for each
 // case. When the cause is one of the Hub's stored-profile errors
-// (config.IsStoredProfileError), the details carry
+// (storedProfileErrorDetails), the details carry
 // api.BrokerErrorReasonProfileUnresolved and the profile, so the Hub can
 // write its own text naming it (ptone/scion#4955).
 func writeProfileUnresolved(w http.ResponseWriter, err error) {
@@ -8603,26 +9025,25 @@ func (s *Server) findAuxiliaryRuntimeByType(runtimeType string) (auxiliaryRuntim
 // resolveProjectSettingsDir returns the directory containing settings.yaml for a project.
 // For linked projects, projectPath already points to the .scion directory.
 // For hub-managed projects, projectPath is the workspace root, so settings
-// live in its .scion subdirectory (or the external directory a .scion
-// marker file names). A workspace root's own settings file is workspace
-// content, never project settings, so it is not read when the root has a
-// .scion entry (hubEndpointFromProjectSettings reports one it ignores).
+// live in its .scion subdirectory or, for local-backend hub-managed projects
+// without a workspace .scion directory, in the external project-configs
+// directory identified by ~/.scion/broker-workspaces/<slug>. A workspace
+// root's own settings file is workspace content, never project settings.
 func resolveProjectSettingsDir(projectPath string) string {
 	if filepath.Base(projectPath) == config.DotScion {
 		return projectPath
 	}
 	candidate := filepath.Join(projectPath, config.DotScion)
-	if info, err := os.Lstat(candidate); err == nil {
-		if !info.IsDir() {
-			if resolved, err := config.ResolveProjectMarker(candidate); err == nil {
-				return resolved
-			}
-		}
+	if info, err := os.Lstat(candidate); err == nil && info.IsDir() {
 		return candidate
 	}
+	if extDir, ok := config.ResolveBrokerWorkspaceConfigDir(projectPath); ok {
+		return extDir
+	}
 	if isHubManagedProjectPath(projectPath) {
-		// A hub-managed workspace root without a .scion entry has no
-		// project settings; its own settings file is workspace content.
+		// A hub-managed workspace root without a .scion directory or broker
+		// workspace record has no project settings; its own settings file is
+		// workspace content.
 		return candidate
 	}
 	if config.GetSettingsPath(projectPath) != "" {
@@ -8792,6 +9213,7 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request, slug stri
 			s.agentLifecycleLog.Info("Removed hub-managed project config directory left by an earlier delete", "slug", slug, "path", dir)
 			s.auditBrokerDeletion(r.Context(), requestedID, projectfs.TreeProjectConfig, dir)
 		}
+		removeMatchingBrokerWorkspaceRecord(slug, requestedID)
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -8850,6 +9272,7 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request, slug stri
 		s.writeDeleteOpError(w, r.Context(), opRemoveProjectDir, err, "", "project_slug", slug, "path", projectPath)
 		return
 	}
+	removeMatchingBrokerWorkspaceRecord(slug, r.URL.Query().Get("project_id"))
 
 	s.agentLifecycleLog.Info("Removed hub-managed project directory", "slug", slug, "path", projectPath)
 	s.auditBrokerDeletion(r.Context(), r.URL.Query().Get("project_id"), projectfs.TreeProjectDir, projectPath)
@@ -8865,6 +9288,28 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request, slug stri
 		s.auditBrokerDeletion(r.Context(), r.URL.Query().Get("project_id"), projectfs.TreeProjectConfig, configDir)
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// removeMatchingBrokerWorkspaceRecord removes ~/.scion/broker-workspaces/<slug>
+// when requestedID is non-empty and the record's trimmed content matches
+// requestedID, so another project's workspace record is never deleted.
+func removeMatchingBrokerWorkspaceRecord(slug, requestedID string) {
+	if requestedID == "" {
+		return
+	}
+	recordPath, err := config.BrokerWorkspaceRecordPath(slug)
+	if err != nil {
+		return
+	}
+	recorded, readErr := config.ReadWorkspaceRecord(recordPath)
+	if readErr == nil && strings.TrimSpace(recorded) == requestedID {
+		if globalDir, gErr := config.GetGlobalDir(); gErr == nil && globalDir != "" {
+			if bwDir, oErr := scionfs.OpenBelow(globalDir, filepath.Base(filepath.Dir(recordPath)), scionfs.Options{Policy: scionfs.PolicyPrivateState}); oErr == nil {
+				_ = bwDir.Remove(filepath.Base(recordPath))
+				_ = bwDir.Close()
+			}
+		}
+	}
 }
 
 // brokerProjectDirOwner returns the project ID recorded for the hub-managed
@@ -8942,18 +9387,8 @@ func hubManagedProjectSharedDirsBase(globalDir, projectPath, slug, requestedProj
 		return "", fmt.Errorf("project records a different project ID")
 	}
 	var base string
-	if config.IsProjectMarkerFile(scionPath) {
-		marker, err := config.ReadProjectMarker(scionPath)
-		if err != nil {
-			return "", fmt.Errorf("read project marker: %w", err)
-		}
-		if marker.ProjectID != requestedProjectID || marker.ProjectSlug != slug {
-			return "", fmt.Errorf("project marker does not match the request")
-		}
-		ext, err := marker.ExternalProjectPath()
-		if err != nil {
-			return "", fmt.Errorf("resolve project marker: %w", err)
-		}
+	if ext, ok := config.ResolveBrokerWorkspaceConfigDir(projectPath); ok {
+		var err error
 		if base, err = config.GetSharedDirsBasePath(ext); err != nil {
 			return "", err
 		}
@@ -9012,12 +9447,8 @@ func projectConfigDirFor(globalDir, projectPath, slug, projectID string) string 
 	}
 	var ext string
 	var err error
-	if config.IsProjectMarkerFile(scionPath) {
-		marker, mErr := config.ReadProjectMarker(scionPath)
-		if mErr != nil || marker.ProjectID != projectID || marker.ProjectSlug != slug {
-			return ""
-		}
-		ext, err = marker.ExternalProjectPath()
+	if extDir, ok := config.ResolveBrokerWorkspaceConfigDir(projectPath); ok {
+		ext = extDir
 	} else {
 		ext, err = config.GetGitProjectExternalConfigDir(scionPath)
 	}
@@ -9349,6 +9780,8 @@ type deleteTarget struct {
 	containerID string // empty for a file-only (never started / container gone) agent
 	runID       string // the entry's scion.run_id label; empty for legacy or file-only entries
 	agentID     string // the entry's agent_id label; empty for file-only or unlabelled entries
+	harness     string // resolved harness/harness_config hint from runtime entry, if present
+	image       string // the entry's image; empty for a file-only entry
 	projectPath string
 	projectID   string
 }
@@ -9597,8 +10030,13 @@ func (s *Server) resolveDeleteTarget(ctx context.Context, id, projectID, runID, 
 			containerID: scionrt.AgentOperationID(m.entry),
 			runID:       m.entry.RunID,
 			agentID:     m.entry.Labels[api.LabelAgentID],
+			harness:     m.entry.Harness,
+			image:       m.entry.Image,
 			projectPath: m.entry.ProjectPath,
 			projectID:   m.entry.ProjectID,
+		}
+		if t.harness == "" {
+			t.harness = m.entry.HarnessConfig
 		}
 		if t.projectID == "" {
 			t.projectID = m.entry.Project
@@ -9919,23 +10357,23 @@ func findAgentInHubManagedProjects(agentName, projectID string) (string, error) 
 			if !entry.IsDir() {
 				continue
 			}
-			scionDir := filepath.Join(baseDir, entry.Name(), ".scion")
+			wsPath := filepath.Join(baseDir, entry.Name())
+			scionDir := filepath.Join(wsPath, ".scion")
 			if projectID != "" && projectIDAtPath(scionDir) != projectID {
 				continue
 			}
-			// A hub-managed project with no git remote has a .scion marker
-			// file rather than a directory; its agents live under its
-			// external project-configs dir (ptone/scion#2839). That dir is
-			// computed from the directory name and the project ID (the
-			// requested one, or the marker's own for an unscoped lookup)
-			// and used only if the marker agrees with it and it is a real
-			// directory inside project-configs.
-			if config.IsProjectMarkerFile(scionDir) {
-				markerProjectID := projectID
-				if markerProjectID == "" {
-					markerProjectID = projectIDAtPath(scionDir)
+			// A local-backend hub-managed project without a .scion directory
+			// keeps its agents under its external project-configs dir, keyed
+			// by its broker-private record in ~/.scion/broker-workspaces/<slug>.
+			if info, statErr := os.Lstat(scionDir); statErr != nil || !info.IsDir() {
+				recID, ok := config.BrokerWorkspaceProjectID(wsPath)
+				if !ok {
+					continue
 				}
-				resolved := hubMarkerProjectScionDir(globalDir, entry.Name(), markerProjectID, scionDir)
+				if projectID != "" && recID != projectID {
+					continue
+				}
+				resolved := hubBrokerWorkspaceScionDir(globalDir, entry.Name(), recID)
 				if resolved == "" {
 					continue
 				}

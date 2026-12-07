@@ -74,13 +74,17 @@ func checkBindSource(src string) (string, error) {
 // checkConfiguredVolumeSource applies the control-path check to a configured
 // volume (settings, profiles, templates, harness configs, shared dirs, the
 // Hub's inline config): inside the Scion global directory only the
-// agent-data subtrees of brokercontrol.VolumeAllowed are allowed. Read-only
-// volumes are checked the same way.
-func checkConfiguredVolumeSource(src string) error {
+// agent-data subtrees of brokercontrol.VolumeAllowed are allowed, plus
+// immutable app snapshot cache directories when readOnly is true.
+func checkConfiguredVolumeSource(src string, readOnly bool) error {
 	if isNamedVolume(src) {
 		return nil
 	}
-	if _, err := brokercontrol.Check(src, brokercontrol.VolumeAllowed); err != nil {
+	allow := brokercontrol.VolumeAllowed
+	if readOnly {
+		allow = brokercontrol.VolumeAllowedReadOnly
+	}
+	if _, err := brokercontrol.Check(src, allow); err != nil {
 		logControlPathRefusal(err)
 		return err
 	}
@@ -100,21 +104,42 @@ func checkHostFileSource(src string) (string, error) {
 	return resolved, nil
 }
 
+// volumeEnvRefuser returns the host-env refusal predicate for volume path
+// expansion. Server-reserved names are always refused; when
+// githubTokenInstallationOnly is true, blocked GitHub token env keys are
+// refused as well so broker host credentials cannot leak into agent-visible
+// mount paths or refusal logs.
+func volumeEnvRefuser(githubTokenInstallationOnly bool) func(string) bool {
+	if !githubTokenInstallationOnly {
+		return util.IsAgentRefusedHostEnvName
+	}
+	return func(name string) bool {
+		return util.IsAgentRefusedHostEnvName(name) || api.IsBlockedInstallationGitHubEnvKey(name)
+	}
+}
+
 // expandVolumeEnv expands environment variables in a volume path (e.g.
 // ${GOPATH}, $HOME). Mount paths are visible to the agent, so names refused
-// for agents expand to empty.
-func expandVolumeEnv(path string) string {
-	expanded, _, refused := util.ExpandEnvRefusing(path, util.IsAgentRefusedHostEnvName)
+// by refuse (defaulting to util.IsAgentRefusedHostEnvName) expand to empty.
+func expandVolumeEnv(path string, refuse func(string) bool) string {
+	if refuse == nil {
+		refuse = util.IsAgentRefusedHostEnvName
+	}
+	expanded, _, refused := util.ExpandEnvRefusing(path, refuse)
 	for _, name := range refused {
-		slog.Warn("volume path: host environment variable is reserved and is not expanded", "variable", name)
+		if util.IsAgentRefusedHostEnvName(name) {
+			slog.Warn("volume path: host environment variable is reserved and is not expanded", "variable", name)
+		} else {
+			slog.Warn("volume path: host environment variable is not passed to installation-only GitHub token agents", "variable", name)
+		}
 	}
 	return expanded
 }
 
 // expandHostSource expands a configured volume source on the host side the
 // way buildCommonRunArgs does: environment variables, then a leading "~".
-func expandHostSource(path string) string {
-	expanded := expandVolumeEnv(path)
+func expandHostSource(path string, refuse func(string) bool) string {
+	expanded := expandVolumeEnv(path, refuse)
 	hostHome, _ := os.UserHomeDir()
 	if strings.HasPrefix(expanded, "~/") {
 		return filepath.Join(hostHome, expanded[2:])
@@ -126,28 +151,48 @@ func expandHostSource(path string) string {
 }
 
 // CheckVolumeSources applies the configured-volume control-path check to
-// every host-path volume in vols, with each source expanded as it will be
-// when the agent's container is created. It is for configuration time: a
-// caller about to persist or start an agent configuration refuses it here,
-// before anything is written or run. Volume types that name no broker-host
-// path (gcs, cloudrun-volume, gke-shared-volume) are skipped, and so is a
-// volume at /workspace: that is the agent's workspace, judged where the
-// workspace is decided.
+// every host-path volume in vols for the default bind-runtime semantics, with
+// each source expanded as it will be when the agent's container is created.
+// Callers that know the target runtime should use CheckVolumeSourcesForRuntime
+// or CheckVolumeSourcesWithPolicy.
 func CheckVolumeSources(vols []api.VolumeMount) error {
+	return CheckVolumeSourcesWithPolicy(vols, "", false)
+}
+
+// CheckVolumeSourcesForRuntime is CheckVolumeSources for a specific runtime
+// kind, using default host-env expansion policy.
+func CheckVolumeSourcesForRuntime(vols []api.VolumeMount, runtimeKind string) error {
+	return CheckVolumeSourcesWithPolicy(vols, runtimeKind, false)
+}
+
+// CheckVolumeSourcesWithPolicy applies the configured-volume checks to vols
+// for runtimeKind, using RealizeVolume to decide how each entry is realized
+// and applying the agent's GitHubTokenInstallationOnly policy to host-env
+// expansion of volume sources. It is for configuration time: a caller about
+// to persist or start an agent configuration refuses unsupported volume types
+// and control-path mounts here, before anything is written or run.
+func CheckVolumeSourcesWithPolicy(vols []api.VolumeMount, runtimeKind string, githubTokenInstallationOnly bool) error {
+	refuse := volumeEnvRefuser(githubTokenInstallationOnly)
 	for i, v := range vols {
-		switch strings.ToLower(v.Type) {
-		case "gcs", "cloudrun-volume", "gke-shared-volume":
+		switch RealizeVolume(v, runtimeKind) {
+		case RealizeNamed, RealizeFUSE, RealizeCSI:
 			continue
-		}
-		if v.Target == "/workspace" {
-			// The workspace mount is resolved, filtered and validated where
-			// the workspace is decided (ValidateWorkspaceSource, which
-			// includes the control-path check), and every bind is checked
-			// again when the container is created.
+		case RealizeUnsupported:
+			if !isNonBindRuntime(runtimeKind) {
+				return unsupportedVolumeTypeError(i, v, runtimeKind)
+			}
 			continue
-		}
-		if err := checkConfiguredVolumeSource(expandHostSource(v.Source)); err != nil {
-			return fmt.Errorf("volumes[%d] (target %s): %w", i, v.Target, err)
+		case RealizeHostBind:
+			if v.Target == "/workspace" {
+				// The workspace mount is resolved, filtered and validated where
+				// the workspace is decided (ValidateWorkspaceSource, which
+				// includes the control-path check), and every bind is checked
+				// again when the container is created.
+				continue
+			}
+			if err := checkConfiguredVolumeSource(expandHostSource(v.Source, refuse), v.ReadOnly); err != nil {
+				return fmt.Errorf("volumes[%d] (target %s): %w", i, v.Target, err)
+			}
 		}
 	}
 	return nil
@@ -155,21 +200,41 @@ func CheckVolumeSources(vols []api.VolumeMount) error {
 
 // CheckWorkspaceVolumeSources applies the named control-path check and the
 // global-directory floor (checkBindSource, no allow list) to a volume at
-// /workspace in vols. It is for a request that is about to be persisted
-// (the Hub's create and start): which workspace shapes are allowed is
-// decided later, where the workspace is resolved, but a workspace that
-// reaches a control path is refused before anything is written.
+// /workspace in vols using default bind-runtime semantics.
 func CheckWorkspaceVolumeSources(vols []api.VolumeMount) error {
+	return CheckWorkspaceVolumeSourcesForRuntime(vols, "")
+}
+
+// CheckWorkspaceVolumeSourcesForRuntime applies the workspace volume checks
+// for runtimeKind using RealizeVolume. It is for a request that is about to
+// be persisted (the Runtime Broker's create and start handlers): which
+// workspace shapes are allowed is decided later, where the workspace is
+// resolved, but an unsupported volume type on a bind runtime or a workspace
+// that reaches a control path is refused before anything is written.
+func CheckWorkspaceVolumeSourcesForRuntime(vols []api.VolumeMount, runtimeKind string) error {
 	for i, v := range vols {
 		if v.Target != "/workspace" {
 			continue
 		}
-		switch strings.ToLower(v.Type) {
-		case "gcs", "cloudrun-volume", "gke-shared-volume":
+		switch RealizeVolume(v, runtimeKind) {
+		case RealizeNamed, RealizeFUSE, RealizeCSI:
 			continue
-		}
-		if _, err := checkBindSource(expandHostSource(v.Source)); err != nil {
-			return fmt.Errorf("volumes[%d] (target %s): %w", i, v.Target, err)
+		case RealizeHostBind:
+			if _, err := checkBindSource(expandHostSource(v.Source, nil)); err != nil {
+				return fmt.Errorf("volumes[%d] (target %s): %w", i, v.Target, err)
+			}
+		case RealizeUnsupported:
+			if !isNonBindRuntime(runtimeKind) {
+				return unsupportedVolumeTypeError(i, v, runtimeKind)
+			}
+			// On non-bind runtimes (e.g. Kubernetes), a /workspace entry with
+			// a host Source is still synced from the broker host, so check
+			// non-empty sources against broker control paths.
+			if v.Source != "" {
+				if _, err := checkBindSource(expandHostSource(v.Source, nil)); err != nil {
+					return fmt.Errorf("volumes[%d] (target %s): %w", i, v.Target, err)
+				}
+			}
 		}
 	}
 	return nil

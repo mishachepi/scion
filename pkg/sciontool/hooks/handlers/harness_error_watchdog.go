@@ -12,22 +12,34 @@ import (
 // SetHarnessErrorIf records harness_error with reason in detail.message,
 // in one locked update of agent-info.json, when allow accepts the current
 // activity and the phase is running (or not recorded). It reports whether
-// it wrote. sciontool init's watchdogs use it (ptone/scion#7858 design
-// §4.2 (2), (3)); allow lets each watchdog name the activities it may
-// replace, and a harness_error already set by the hook path is never
-// replaced when allow rejects it, so the hook path wins and the reason is
-// not duplicated.
+// it wrote.
 func (h *StatusHandler) SetHarnessErrorIf(reason string, allow func(state.Activity) bool) (bool, error) {
+	return h.SetHarnessFailureIf(state.ActivityHarnessError, reason, allow)
+}
+
+// SetHarnessFailureIf records a live-harness failure activity (harness_error,
+// quota_exhausted, or degenerate_output) with reason in detail.message, in one
+// locked update of agent-info.json, when allow accepts the current activity
+// and the phase is running (or not recorded). It reports whether it wrote.
+// sciontool init's watchdogs use it (ptone/scion#7858 design §4.2 (2), (3),
+// ptone/scion#8911, and ptone/scion#8368); allow lets each watchdog name the
+// activities it may replace, and a failure activity already set is never
+// replaced when allow rejects it, so the hook path wins and the reason is not
+// duplicated.
+func (h *StatusHandler) SetHarnessFailureIf(activity state.Activity, reason string, allow func(state.Activity) bool) (bool, error) {
+	if !isHarnessFailureActivity(activity) {
+		activity = state.ActivityHarnessError
+	}
 	wrote := false
-	err := h.update(func(info map[string]interface{}) bool {
+	err := h.updateWithMessage(func(info map[string]interface{}) bool {
 		if phase := stringField(info, "phase"); phase != "" && phase != string(state.PhaseRunning) {
 			return false
 		}
 		current := state.Activity(stringField(info, "activity"))
-		if current == state.ActivityHarnessError || current.IsTerminal() || allow == nil || !allow(current) {
+		if isHarnessFailureActivity(current) || current.IsTerminal() || allow == nil || !allow(current) {
 			return false
 		}
-		applyActivity(info, state.ActivityHarnessError, "")
+		applyActivity(info, activity, "")
 		applyMessage(info, reason)
 		wrote = true
 		return true
@@ -38,16 +50,16 @@ func (h *StatusHandler) SetHarnessErrorIf(reason string, allow func(state.Activi
 	return wrote, nil
 }
 
-// RestoreFromHarnessErrorIf replaces harness_error with `to`, and drops the
-// reason from detail.message, in one locked update, only while the activity
-// is harness_error and its reason is still `reason`. sciontool init's
-// first-turn watchdog uses it to retract its own report; a harness_error
-// with any other reason (the hook path's) is left alone. It reports
-// whether it wrote.
+// RestoreFromHarnessErrorIf replaces a live-harness failure activity with
+// `to`, and drops the reason from detail.message, in one locked update, only
+// while the activity is a harness failure activity and its reason is still
+// `reason`. sciontool init's first-turn watchdog uses it to retract its own
+// report; a failure with any other reason (the hook path's) is left alone. It
+// reports whether it wrote.
 func (h *StatusHandler) RestoreFromHarnessErrorIf(reason string, to state.Activity) (bool, error) {
 	wrote := false
 	err := h.update(func(info map[string]interface{}) bool {
-		if stringField(info, "activity") != string(state.ActivityHarnessError) || detailMessage(info) != reason {
+		if !isHarnessFailureActivity(state.Activity(stringField(info, "activity"))) || detailMessage(info) != reason {
 			return false
 		}
 		applyActivity(info, to, "")
@@ -61,14 +73,25 @@ func (h *StatusHandler) RestoreFromHarnessErrorIf(reason string, to state.Activi
 	return wrote, nil
 }
 
+// HarnessFailureStatusUpdate is the Hub status update that reports a
+// live-harness failure activity (harness_error, quota_exhausted, or
+// degenerate_output) with reason, shared by the hook path (HubHandler) and
+// sciontool init's watchdogs.
+func HarnessFailureStatusUpdate(activity state.Activity, reason string) hub.StatusUpdate {
+	if !isHarnessFailureActivity(activity) {
+		activity = state.ActivityHarnessError
+	}
+	as := state.AgentState{Phase: state.PhaseRunning, Activity: activity}
+	return hub.StatusUpdate{
+		Activity: activity,
+		Status:   as.DisplayStatus(),
+		Message:  reason,
+	}
+}
+
 // HarnessErrorStatusUpdate is the Hub status update that reports
 // harness_error with reason, shared by the hook path (HubHandler) and
 // sciontool init's watchdogs.
 func HarnessErrorStatusUpdate(reason string) hub.StatusUpdate {
-	as := state.AgentState{Phase: state.PhaseRunning, Activity: state.ActivityHarnessError}
-	return hub.StatusUpdate{
-		Activity: state.ActivityHarnessError,
-		Status:   as.DisplayStatus(),
-		Message:  reason,
-	}
+	return HarnessFailureStatusUpdate(state.ActivityHarnessError, reason)
 }

@@ -29,11 +29,12 @@ function exact(label: string): RegExp {
 
 /**
  * Every header control this journey grades (artifact-detail.ts renderHeader):
- * the access journey's five plus Retention…, Move… and Delete….
+ * the access journey's five plus Manage access, Retention…, Move… and Delete….
  */
 export const AO_HEADER_CONTROLS = [
   'Edit',
   'Review',
+  'Manage access',
   'Share',
   'Grant review access',
   'Retention…',
@@ -48,8 +49,8 @@ export const AO_SELECTORS = {
   ownerDeletedBadge: 'scion-page-artifact-detail scion-detail-header sl-badge.owner-deleted',
   /** The struck owner name in the meta (artifact-detail.ts goneOwner). */
   ownerGone: `${AA.headerMeta} .owner-gone`,
-  /** Review pending badge in the header (artifact-detail.ts renderHeader). */
-  reviewPending: 'scion-page-artifact-detail scion-detail-header sl-badge[variant="warning"]',
+  /** Review on latest badge in the header (artifact-detail.ts renderHeader). */
+  reviewOnLatest: 'scion-page-artifact-detail scion-detail-header sl-badge[variant="warning"]',
   /** Review editor (artifact-detail.ts renderReview). */
   reviewEditor: 'scion-page-artifact-detail scion-code-editor.review-editor .cm-content',
   reviewCounts: 'scion-page-artifact-detail .review-toolbar .counts',

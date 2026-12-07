@@ -68,7 +68,7 @@ func (sc gcsUseScenario) useDecision(t *testing.T, f *gcsFixture) Decision {
 	t.Helper()
 	agent, err := f.store.GetAgent(context.Background(), sc.agent.ID)
 	require.NoError(t, err)
-	return f.srv.authzService.decideStoredAgentServiceAccountUse(context.Background(), agent, sc.sa)
+	return f.srv.authzService.DecideStoredAgentServiceAccountUse(context.Background(), agent, sc.sa)
 }
 
 // gcsEnforceActAs turns on the enforce check mode with checker, keeping the
@@ -98,8 +98,8 @@ func TestGCSLink_SAUse_RecordedSourceWithAssignAdmitted(t *testing.T) {
 	requireGCSFetchAllowed(t, f, sc.fetch(t, f), sc.sa)
 	d := sc.useDecision(t, f)
 	require.True(t, d.Allowed, "cause=%q reason=%q", d.DenyCause, d.Reason)
-	require.NotNil(t, d.parentProof)
-	assert.Equal(t, gcsAssignerID(sc.agent), d.parentProof.SourcePrincipal.ID)
+	require.NotNil(t, d.ParentProof())
+	assert.Equal(t, gcsAssignerID(sc.agent), d.ParentProof().SourcePrincipal.ID)
 	assert.Contains(t, d.Reason, "parent proof: gcp_service_account.assign")
 }
 
@@ -219,7 +219,7 @@ func TestGCSLink_SAUse_AccessConstraint(t *testing.T) {
 			require.False(t, d.Allowed, "reason %q", d.Reason)
 			assert.Empty(t, d.DenyCause, "reason %q", d.Reason)
 			assert.Equal(t, "restriction removed permission: access_constraint - permission removed by access_constraint", d.Reason)
-			assert.Nil(t, d.parentProof, "the constraint denies before step 10")
+			assert.Nil(t, d.ParentProof(), "the constraint denies before step 10")
 		})
 	}
 }
@@ -258,7 +258,7 @@ func TestGCSLink_SAUse_AccessConstraintFailuresDeny(t *testing.T) {
 		{
 			"principal resolution error",
 			func(inner store.Store, fault *storeFaultSwitch) store.Store {
-				return &errorInjectingStore{Store: inner, fault: fault, getEffectiveGroupsForAgentErr: injected}
+				return newErrorInjectingStore(inner, errorInjectingStoreOpts{fault: fault, getEffectiveGroupsForAgentErr: injected})
 			},
 			"principal resolution error (fail-closed)",
 		},
@@ -273,7 +273,7 @@ func TestGCSLink_SAUse_AccessConstraintFailuresDeny(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newGCSFixture(t)
 			fault := &storeFaultSwitch{}
-			f.srv.authzService.store = tc.faulty(f.srv.authzService.store, fault)
+			f.srv.setTestAuthzStore(tc.faulty(f.srv.authzService.Store(), fault))
 			sc := newGCSUseScenario(t, f, "use-ac-fault")
 			control := sc.useDecision(t, f)
 			require.True(t, control.Allowed, "control: cause=%q reason=%q", control.DenyCause, control.Reason)
@@ -283,7 +283,7 @@ func TestGCSLink_SAUse_AccessConstraintFailuresDeny(t *testing.T) {
 			require.False(t, d.Allowed, "reason %q", d.Reason)
 			assert.Equal(t, DenyCauseResolutionError, d.DenyCause, "reason %q", d.Reason)
 			assert.Equal(t, tc.reason, d.Reason)
-			assert.Nil(t, d.parentProof, "the failure denies before step 10")
+			assert.Nil(t, d.ParentProof(), "the failure denies before step 10")
 		})
 	}
 }
@@ -312,7 +312,7 @@ func TestGCSLink_SAUse_AccessConstraintRestrictionsHaveCheck(t *testing.T) {
 	require.NoError(t, err)
 
 	r := gcpServiceAccountResource(sc.sa)
-	restrictions, err := f.srv.authzService.accessConstraintRestrictions(context.Background(),
+	restrictions, err := f.srv.authzService.AccessConstraintRestrictions(context.Background(),
 		map[string]struct{}{"agent:" + sc.agent.ID: {}},
 		ResourceContext{ResourceType: r.Type, ResourceID: r.ID, OwnerID: r.OwnerID, ProjectID: projectIDForResource(r), Ancestry: r.Ancestry})
 	require.NoError(t, err)
@@ -410,7 +410,7 @@ func TestGCSLink_SAUse_DecisionAlwaysAudited(t *testing.T) {
 	f := newGCSFixture(t)
 	f.srv.authzService.DecisionAuditSampleRate = 0
 	em := &recordingDecisionAuditEmitter{}
-	prev := f.srv.authzService.decisionAuditEmitter
+	prev := f.srv.authzService.DecisionAuditEmitter()
 	f.srv.authzService.SetDecisionAuditEmitter(em)
 	t.Cleanup(func() { f.srv.authzService.SetDecisionAuditEmitter(prev) })
 	sc := newGCSUseScenario(t, f, "use-audit")

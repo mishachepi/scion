@@ -118,8 +118,9 @@ type SecretRequestPromptInput struct {
 
 // CreatedSecretRequest is one row inserted by CreateSecretRequestPrompt.
 type CreatedSecretRequest struct {
-	Row      *SecretRequest
-	Replaced *SecretRequest // non-nil when an earlier pending/terminal row was linked
+	Row             *SecretRequest
+	Replaced        *SecretRequest // non-nil when an earlier pending/terminal row was linked
+	ReplacedExpired bool           // true when this call transitioned Replaced from pending to expired
 }
 
 // SecretRequestPromptResult is the result of CreateSecretRequestPrompt.
@@ -320,6 +321,17 @@ type ListAgentSecretRequestsResult struct {
 	NextCursor string
 }
 
+// SecretRequestHistoryQuery configures ListResolvedSecretRequests.
+type SecretRequestHistoryQuery struct {
+	ProjectIDs      []string
+	ViewerID        string
+	FilterProjectID string
+	FilterAgentID   string
+	CursorTime      *time.Time
+	CursorID        string
+	Limit           int
+}
+
 // SecretRequestStore defines persistence operations for agent-to-human secret requests.
 type SecretRequestStore interface {
 	// CreateSecretRequestPrompt inserts the secret-request message and its
@@ -360,17 +372,29 @@ type SecretRequestStore interface {
 	// ListAgentSecretRequests lists an agent's own secret requests filtered by state.
 	ListAgentSecretRequests(ctx context.Context, opts *ListAgentSecretRequestsOptions) (*ListAgentSecretRequestsResult, error)
 
-	// ExpireSecretRequests transitions pending rows with expires_at <= now to
-	// expired and returns the transitioned rows.
+	// ListOpenSecretRequests returns rows with status in (pending, fulfilling) and
+	// expires_at > now whose project_id is in projectIDs OR whose chat_key is a DM
+	// key ending in ":user:"+viewerID, newest first, at most limit rows.
+	ListOpenSecretRequests(ctx context.Context, projectIDs []string, viewerID string, now time.Time, limit int) ([]*SecretRequest, error)
+
+	// ListResolvedSecretRequests returns terminal, non-replaced rows in projectIDs
+	// (plus the viewer's DM keys), ordered (resolved_at DESC, id DESC) after cursor.
+	ListResolvedSecretRequests(ctx context.Context, q SecretRequestHistoryQuery) ([]*SecretRequest, error)
+
+	// ExpireSecretRequests transitions pending rows (and stale fulfilling rows)
+	// with expires_at <= now to expired (clearing claimer fields) and returns
+	// the transitioned rows.
 	ExpireSecretRequests(ctx context.Context, now time.Time, limit int) ([]*SecretRequest, error)
 
-	// RecoverStaleSecretRequestClaims transitions fulfilling rows with
-	// claimed_at <= cutoff back to pending and returns the recovered rows.
-	RecoverStaleSecretRequestClaims(ctx context.Context, cutoff time.Time, limit int) ([]*SecretRequest, error)
+	// RecoverStaleSecretRequestClaims transitions non-expired (expires_at > now)
+	// fulfilling rows with claimed_at <= cutoff back to pending and returns the
+	// recovered rows.
+	RecoverStaleSecretRequestClaims(ctx context.Context, cutoff, now time.Time, limit int) ([]*SecretRequest, error)
 
-	// WithdrawAgentSecretRequestsOnDelete transitions pending and fulfilling rows
-	// for agentID to withdrawn (reason "agent deleted", withdrawn_by "hub")
-	// inside the caller's transaction, returning the transitioned rows.
+	// WithdrawAgentSecretRequestsOnDelete transitions non-expired, non-replaced
+	// pending and fulfilling rows for agentID to withdrawn (reason "agent deleted",
+	// withdrawn_by "hub", clearing claimer fields) inside the caller's transaction,
+	// returning the transitioned rows.
 	WithdrawAgentSecretRequestsOnDelete(ctx context.Context, agentID string, now time.Time) ([]*SecretRequest, error)
 
 	// DeleteProjectSecretRequests removes all secret_requests rows for projectID

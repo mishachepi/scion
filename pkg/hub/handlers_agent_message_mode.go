@@ -21,9 +21,25 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
+	"strings"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
+
+// retiredMessageModeHintSuffix returns a parenthetical rename hint when mode
+// is a retired message mode name, or "" otherwise.
+func retiredMessageModeHintSuffix(mode string, templateContext bool) string {
+	repl, ok := api.RetiredMessageModeHint(mode)
+	if !ok {
+		return ""
+	}
+	if templateContext {
+		return fmt.Sprintf(" (%q was renamed to %q; update message_mode in the template's scion-agent.yaml)", mode, repl)
+	}
+	return fmt.Sprintf(" (%q was renamed to %q)", mode, repl)
+}
 
 // ---------------------------------------------------------------------------
 // set_message_mode endpoint types (D7, D10)
@@ -31,7 +47,7 @@ import (
 
 // SetMessageModeRequest is the request body for the set_message_mode action.
 type SetMessageModeRequest struct {
-	Mode    string `json:"mode"`              // Required: "none", "lineage", "branch", "project", "hub"
+	Mode    string `json:"mode"`              // Required: "none", "owner", "direct", "tree", "project", "hub"
 	Cascade bool   `json:"cascade,omitempty"` // Optional: apply to all descendants
 }
 
@@ -69,11 +85,14 @@ type CascadeResult struct {
 // are denied:
 //   - Agents without project:agent:set_message_mode scope (requires full role)
 //   - Agents targeting agents in a different project
+//   - Agents targeting an agent they are not an ancestor of (a project
+//     peer, or the agent itself)
 //   - Project admins who are not also project owners or lineage owners
 //   - Federated agents
 //
 // Allowed callers: super-admin, project owner, lineage owner (user in the
-// agent's ancestry chain), full-role agent (same project). A user access
+// agent's ancestry chain), full-role agent (same project) that is an
+// ancestor of the target. A user access
 // token of an allowed user needs the agent:set_message_mode selector and a
 // boundary that contains the agent's project; the project-admin denial and
 // the lineage-owner rule apply to it as to the user's session.
@@ -88,34 +107,14 @@ func (s *Server) handleSetMessageMode(w http.ResponseWriter, r *http.Request, id
 	// 0. Check for dryRun query parameter.
 	dryRun := r.URL.Query().Get("dryRun") == "true"
 
-	// 1. Parse request body.
-	r.Body = http.MaxBytesReader(w, r.Body, 64*1024) // 64KB limit
-	var req SetMessageModeRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		ValidationError(w, "invalid request body", nil)
-		return
-	}
-
-	// When dryRun=true, treat as implicit cascade — the purpose of dry-run
-	// is to preview cascade effects.
-	if dryRun && !req.Cascade {
-		req.Cascade = true
-	}
-
-	// 2. Validate mode value.
-	if !store.IsValidMessageMode(req.Mode) {
-		ValidationError(w, "invalid message mode: must be one of none, lineage, branch, project, hub", nil)
-		return
-	}
-
-	// 3. Fetch the target agent.
+	// 1. Fetch the target agent.
 	agent, err := s.store.GetAgent(ctx, id)
 	if err != nil {
 		writeErrorFromErr(w, err, "")
 		return
 	}
 
-	// 4. D7 (amended): allow "user", "dev", "federated_user", and
+	// 2. D7 (amended): allow "user", "dev", "federated_user", and
 	// "agent" callers with full role. All other identity types denied.
 	identity := GetIdentityFromContext(ctx)
 	if identity == nil {
@@ -149,6 +148,18 @@ func (s *Server) handleSetMessageMode(w http.ResponseWriter, r *http.Request, id
 			return
 		}
 
+		// Lineage constraint: an agent changes the message mode only of
+		// its own descendants. Message mode controls who may reach an
+		// agent and whether it is quarantined, and the agents in a project
+		// belong to different users, so a project peer (or the agent
+		// itself) is refused, the same rule as the ancestor relationship
+		// that grants agent.set_message_mode to agent principals.
+		if !slices.Contains(agent.Ancestry, agentIdent.ID()) || agent.ID == agentIdent.ID() {
+			writeError(w, http.StatusForbidden, ErrCodeForbidden,
+				"an agent may change the message mode only of agents it started (directly or through its descendants)", nil)
+			return
+		}
+
 		agentCallerAuthorized = true
 	default:
 		writeError(w, http.StatusForbidden, ErrCodeForbidden,
@@ -157,9 +168,9 @@ func (s *Server) handleSetMessageMode(w http.ResponseWriter, r *http.Request, id
 	}
 
 	if !agentCallerAuthorized {
-		// 5. D7: DENY project admins (non-owners). A user access token is
+		// 3. D7: DENY project admins (non-owners). A user access token is
 		// checked against its holder's membership here, and against its
-		// selector and boundary by the authorization in step 6.
+		// selector and boundary by the authorization in step 4.
 		// The generic authz bypass grants project admins full access, but D7
 		// restricts set_message_mode to project owners, lineage owners, and
 		// super-admins. Project admins who are NOT super-admins must be denied.
@@ -193,13 +204,36 @@ func (s *Server) handleSetMessageMode(w http.ResponseWriter, r *http.Request, id
 			}
 		}
 
-		// 6. Authorize: agent.set_message_mode permission (CapabilityResource).
+		// 4. Authorize: agent.set_message_mode permission (CapabilityResource).
 		// This checks: lineage owner (ancestry), project owner, super-admin,
 		// and for a user access token the agent:set_message_mode selector
 		// and the token boundary.
 		if !s.authorize(w, r, agentResource(agent), ActionSetMessageMode) {
 			return // authorize writes 403
 		}
+	}
+
+	// 5. Parse request body (after target-level authorization).
+	r.Body = http.MaxBytesReader(w, r.Body, 64*1024) // 64KB limit
+	var req SetMessageModeRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		ValidationError(w, "invalid request body", nil)
+		return
+	}
+
+	// When dryRun=true, treat as implicit cascade — the purpose of dry-run
+	// is to preview cascade effects.
+	if dryRun && !req.Cascade {
+		req.Cascade = true
+	}
+
+	// 6. Validate mode value.
+	if !store.IsValidMessageMode(req.Mode) {
+		msg := fmt.Sprintf("invalid message mode: must be one of %s%s",
+			strings.Join(store.MessageModes(), ", "),
+			retiredMessageModeHintSuffix(req.Mode, false))
+		ValidationError(w, msg, nil)
+		return
 	}
 
 	// 7. Hub-mode grant guard: if the requested mode is hub and the agent

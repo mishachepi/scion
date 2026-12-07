@@ -62,36 +62,63 @@ var requestPathSites = []requestPathSite{
 	{"auditlog.go", "routeTemplate", "URL.EscapedPath", 1, "classification only: maps the path to a constant route template for the artifact decision log; no path segment is logged"},
 	{"read.go", "serveFileTTL", "URL(bare)", 1, "not a request URL: the signed object-store URL a file read redirects to"},
 	{"handlers_workspace_download.go", "Server.handleWorkspaceDownload", "URL(bare)", 1, "SENSITIVE, not a request URL: the signed object-store GET URL (a bearer capability) each workspace download page returns to the broker; it must never be logged, and the no-log-call rule above still applies to it"},
+	{"handlers_move_bundle.go", "Server.handleMoveBundleUploadURL", "URL(bare)", 2, "SENSITIVE, not a request URL: the signed object-store PUT URL (a bearer capability) returned only to the authorized source broker; checked for non-emptiness and written to the JSON response, never logged, and the no-log-call rule above still applies to it"},
+	{"handlers_move_bundle.go", "Server.handleMoveBundleDownloadURLs", "URL(bare)", 2, "SENSITIVE, not a request URL: the signed object-store GET URL (a bearer capability) returned only to the authorized target broker; checked for non-emptiness and written to the JSON response, never logged, and the no-log-call rule above still applies to it"},
+	{"handlers_trajectory_segments.go", "Server.buildTrajectoryUploadInstruction", "URL(bare)", 2, "SENSITIVE, not a request URL: the signed object-store PUT URL (a bearer capability) returned only to the authorized agent; checked for non-emptiness and written to the JSON response, never logged"},
+	{"handlers_trajectory_read.go", "Server.buildTrajectoryDownloadLink", "URL(bare)", 2, "SENSITIVE, not a request URL: the signed object-store GET URL (a bearer capability) returned only to an authorized user after mandatory read-audit; checked for non-emptiness and written to the JSON response, never logged"},
+	{"handlers_trajectory_atif.go", "Server.buildTrajectoryATIFDownloadURL", "URL(bare)", 2, "SENSITIVE, not a request URL: the signed object-store GET URL (a bearer capability) for a converted ATIF object, returned only to an authorized user after mandatory read-audit; checked for non-emptiness and returned to the caller for the JSON response, never logged"},
+	{"handlers_trajectory_read.go", "Server.handleAgentTrajectorySegmentDownload", "URL(bare)", 1, "SENSITIVE, not a request URL: copies the signed download URL from buildTrajectoryDownloadLink into the JSON response; never logged"},
+	{"handlers_trajectory_read.go", "isSignedTrajectoryContentRequest", "URL.Path", 3, "comparison: shape check of a signed trajectory segment content read"},
 	{"handlers_projects_core.go", "Server.provisionSharedWorkspace", "URL(bare)", 3, "not a request URL: the project's git clone URL, checked before the clone on the hub host (the clone-URL check, the ssh-without-project-secret check, and sharedWorkspaceCloneError host extraction; none echo the full URL)"},
 	{"content_host.go", "Server.contentURLChecked", "URL(bare)", 1, "not a request URL: the server.hub.content_url setting value; compared, validated or used as a dedup key; never logged"},
-	{"content_host.go", "Server.contentURLView", "URL(bare)", 1, "not a request URL: the server.hub.content_url setting value; compared, validated or used as a dedup key; never logged"},
+	{"content_host.go", "Server.contentURLView", "URL(bare)", 2, "not a request URL: server.hub.content_url and server.hub.public_ingress.url setting values; compared or validated; never logged"},
+	{"content_host.go", "Server.hostRoleTableFor", "URL(bare)", 1, "not a request URL: server.hub.public_ingress.url cache key for cachedHostRoleTable; never logged"},
 	{"content_host.go", "classifyContentURL", "URL(bare)", 2, "not a request URL: the server.hub.content_url setting value; compared, validated or used as a dedup key; never logged"},
-	{"operational_settings.go", "ApplySnapshot", "URL(bare)", 2, "not a request URL: the server.hub.content_url setting value; compared, validated or used as a dedup key; never logged"},
+	{"operational_settings.go", "ApplySnapshot", "URL(bare)", 3, "not a request URL: server.hub.content_url and server.hub.public_ingress.url setting values; compared or validated; never logged"},
+	{"admin_settings.go", "Server.handlePutServerConfig", "URL(bare)", 1, "not a request URL: server.hub.public_ingress.url passed to validateContentURLRequest for host-conflict validation; never logged"},
+	{"admin_settings_db.go", "Server.handlePutServerConfigDB", "URL(bare)", 1, "not a request URL: server.hub.public_ingress.url passed to validateContentURLRequest for host-conflict validation; never logged"},
+	{"public_ingress.go", "Server.WarnPublicIngressNotInEffect", "URL(bare)", 1, "not a request URL: server.hub.public_ingress.url checked for non-emptiness; never logged"},
+	{"public_ingress.go", "publicIngressURLInEffect", "URL(bare)", 1, "not a request URL: server.hub.public_ingress.url validated, conflict-checked, and parsed as a hostguard origin; never logged"},
+	{"public_ingress.go", "Server.writePublicIngressDenied", "URL.Path", 1, "sanitized and rendered into Option 4D click-through link (query dropped, fixed origin, html/template escaped); denied path logged via logging.RequestPath"},
+	{"public_ingress.go", "buildPublicIngressClickThroughLink", "URL(bare)", 1, "not a request URL: constructs fixed-origin url.URL for Option 4D click-through link; never logged"},
+	{"public_ingress.go", "parseValidPublicHubOrigin", "URL(bare)", 2, "not a request URL: parses server.hub.public_url origin for Option 4D click-through link; never logged"},
+	{"public_ingress_routes.go", "exactCanonicalPath", "URL.EscapedPath", 1, "comparison: exact canonical path matching for publicIngressRoutes (not logged)"},
+	{"public_ingress_routes.go", "exactCanonicalPath", "URL.Path", 1, "comparison: exact canonical path matching for publicIngressRoutes (not logged)"},
 	{"admin_allow_list.go", "Server.handleAdminAllowListByEmail", "URL.Path", 1, "routing: extracts ids and sub-routes"},
 	{"admin_invites.go", "Server.handleAdminInviteByID", "URL.Path", 1, "routing: extracts ids and sub-routes"},
+	{"handlers_federated_workloads.go", "Server.handleAdminFederatedWorkloadByID", "URL.Path", 1, "routing: extracts workload id"},
 	{"admin_maintenance.go", "Server.handleAdminMaintenanceMigrations", "URL.Path", 1, "routing: extracts ids and sub-routes"},
 	{"admin_maintenance.go", "Server.handleAdminMaintenanceOps", "URL.Path", 1, "routing: extracts ids and sub-routes"},
-	{"admin_mode.go", "adminModeMiddleware", "URL.Path", 1, "comparison: matches admin-mode exempt paths"},
-	{"admin_mode.go", "WebServer.adminModeWebMiddleware", "URL.Path", 1, "comparison: matches admin-mode exempt paths"},
+	{"admin_mode.go", "adminModeMiddleware", "URL.Path", 2, "comparison: matches admin-mode exempt paths and SCIM /scim/v2/* paths for RFC 7644 503 formatting"},
+	{"admin_mode.go", "isMaintenanceBypassRequest", "URL(bare)", 1, "nil guard before calling r.URL.EscapedPath() (not logged)"},
+	{"admin_mode.go", "isMaintenanceBypassRequest", "URL.EscapedPath", 1, "comparison: matches maintenance-mode exempt paths on the escaped path http.ServeMux routes on (not logged)"},
 	{"admin_settings.go", "Server.handleAdminServerConfigSectionReset", "URL.Path", 1, "routing: extracts ids and sub-routes"},
 	{"agent_routes.go", "resolveAgentSubRouteForRequest", "URL.EscapedPath", 1, "routing: resolves the agent sub-route from the escaped path"},
 	{"agent_delegation_routes.go", "Server.admitDelegatedRequest", "URL.EscapedPath", 1, "routing: resolves the agent sub-route or the project resource route for the delegated-credential admission table"},
 	{"agent_run_scope.go", "runScopeRequestFrom", "URL.Path", 1, "classification only: classPath picks the run-scope route class and is never logged (the logged path is logging.RequestPath)"},
+	{"app_handlers.go", "Server.handleAppSnapshots", "URL.Path", 1, "routing: extracts the snapshot digest (a content hash) from the path; it is never logged"},
+	{"app_handlers.go", "Server.handleAppSnapshots", "URL(bare)", 3, "not a request URL: rewrites local-storage file:// blob download URLs to Hub HTTP proxy URLs"},
 	{"attachment_delivery.go", "Server.handleAttachmentDelivery", "URL.Path", 1, "routing: extracts the delivery capability token from the path; a refusal never logs it"},
 	{"attachment_delivery.go", "attachmentDelivery.Issue", "URL(bare)", 1, "not a request URL: the capability path a wire attachment carries to the broker"},
 	{"attachments_agent_upload.go", "Server.chatAttachmentRoute", "URL.Path", 1, "comparison: admits agents only on the upload collection path"},
 	{"artifacts_host.go", "isArtifactCapabilityRequest", "URL.EscapedPath", 1, "comparison: checks the shape of a credential-less artifact read on both path forms"},
 	{"artifacts_host.go", "isArtifactCapabilityRequest", "URL.Path", 4, "comparison: checks the shape of a credential-less artifact read on both path forms"},
-	{"auth.go", "UnifiedAuthMiddleware", "URL.Path", 2, "comparison: health and unauthenticated endpoint checks, and the port proxy route check for the no-credentials answer"},
+	{"audit.go", "AuditableBrokerAuthMiddleware", "URL.Path", 1, "comparison: skips broker HMAC auth for /scim/v2/* routes so SCIM bearer auth handles them (not logged)"},
+	{"auth.go", "UnifiedAuthMiddleware", "URL.Path", 3, "comparison: SCIM /scim/v2/* isolation check, health and unauthenticated endpoint checks, and the port proxy route check for the no-credentials answer"},
 	{"auth.go", "isConstraintAuditAuthFailureRoute", "URL.EscapedPath", 1, "comparison: matches the constraint-audit routes on both path forms"},
 	{"auth.go", "isConstraintAuditAuthFailureRoute", "URL.Path", 4, "comparison: matches the constraint-audit routes on both path forms"},
 	{"auth.go", "isConstraintAuditAuthFailureRoute", "URL.RawPath", 1, "comparison: matches the constraint-audit routes on both path forms"},
+	{"auth.go", "isWebhookIngressRequest", "URL.EscapedPath", 1, "comparison: matches the webhook ingress route on both path forms; no path segment is logged"},
+	{"auth.go", "isWebhookIngressRequest", "URL.Path", 1, "comparison: matches the webhook ingress route on both path forms; no path segment is logged"},
+	{"brokerauth.go", "BrokerAuthMiddleware", "URL.Path", 1, "comparison: skips broker HMAC auth for /scim/v2/* routes so SCIM bearer auth handles them (not logged)"},
 	{"cloud_handler.go", "mapToCloudHTTPRequest", "URL(bare)", 1, "not the served request: rebuilds a request from an already redacted log URL"},
 	{"decisions_agent.go", "Server.handleAgentDecisionRoutes", "URL.Path", 1, "routing: extracts the decision key or interpreted sub-route"},
 	{"decisions_batch.go", "Server.handleDecisionPromptRoutes", "URL.Path", 1, "routing: extracts the prompt message id and sub-route"},
 	{"decisions_answer.go", "Server.handleDecisionRoutes", "URL.Path", 1, "routing: extracts the decision row id and sub-route"},
 	{"secret_requests_handlers.go", "Server.handleSecretRequestRoutes", "URL.Path", 1, "routing: extracts the secret request card message id and sub-route; not logged"},
 	{"secret_requests_handlers.go", "Server.handleAgentSecretRequestRoutes", "URL.Path", 1, "routing: dispatches agent secret-request list and withdraw sub-routes; not logged"},
+	{"command_requests_handlers.go", "Server.handleCommandRequestRoutes", "URL.Path", 1, "routing: extracts the command request id and sub-route; not logged"},
+	{"command_requests_handlers.go", "Server.handleAgentCommandRequestRoutes", "URL.Path", 1, "routing: dispatches agent command-request list and withdraw sub-routes; not logged"},
 	{"conduit_hub_internal.go", "Server.serveHubInternal", "URL.Path", 1, "routing: picks the hub internal API operation from the path; not logged"},
 	{"conduit_ingress.go", "Server.proxyConduitDial", "URL.Path", 1, "not the served request: sets the fixed path /api/v1/conduit on the outgoing ingress leg to a relay; not logged"},
 	{"conduit_ingress.go", "Server.proxyConduitDial", "URL.RawPath", 1, "not the served request: clears the escaped path of the outgoing ingress leg to a relay; not logged"},
@@ -101,12 +128,17 @@ var requestPathSites = []requestPathSite{
 	{"conduit_relay_admit.go", "Server.hubAdmit", "URL(bare)", 1, "not the served request: the forwarded handshake request (fixed path /api/v1/conduit) a relay admission runs through the middleware chain"},
 	{"conduit_relay_admit.go", "relayServesHost", "URL(bare)", 1, "comparison: a URL built from the dialer's Host for hostname and port matching; not logged"},
 	{"devauth.go", "DevAuthMiddlewareWithDebug", "URL.Path", 2, "comparison: health endpoint checks"},
+	{"dispatch_git_ssh.go", "activeSSHCloneURL", "URL(bare)", 6, "not a request URL: GitCloneConfig.URL git repository remote; never logged"},
+	{"httpdispatcher.go", "HTTPAgentDispatcher.buildCreateRequestFor", "URL(bare)", 2, "not a request URL: GitCloneConfig.URL git repository remote; never logged"},
+	{"httpdispatcher.go", "HTTPAgentDispatcher.buildStartEnv", "URL(bare)", 2, "not a request URL: GitCloneConfig.URL git repository remote; never logged"},
 	{"dispatch_workspace.go", "checkDispatchCloneURLs", "URL(bare)", 4, "clone URL read only for the host-side clone-URL refusal check (CheckHostCloneURL), which returns a URL-free sentinel; never logged, never embedded in a returned error, never delivered."},
 	{"download_signing.go", "Server.signSkillFileDownloadURLs", "URL(bare)", 3, "not a request URL: a signed storage URL field"},
 	{"download_signing.go", "isSignedSkillFileRequest", "URL.Path", 3, "comparison: shape check of a signed skill file read"},
 	{"federation_visitor_messaging.go", "matchVisitorAgentSubRoute", "URL.EscapedPath", 1, "routing: resolves the agent sub-route a visitor may use from the percent-encoded path; compared only, never logged"},
+	{"federation_visitor_messaging.go", "matchVisitorConversationSubRoute", "URL.Path", 1, "routing: checks the /api/v1/conversations/ prefix before extracting the conversation id and action; compared only, never logged"},
 	{"federation_visitor_messaging.go", "matchVisitorDMSubRoute", "URL.Path", 1, "routing: matches the visitor DM sub-route and cuts its conversation key; compared only, never logged"},
 	{"federation_visitor_messaging.go", "matchVisitorProjectAgentsSubRoute", "URL.EscapedPath", 1, "routing: resolves the project agent list or agent read sub-route a visitor may use from the percent-encoded path; compared only, never logged"},
+	// pkgmove:ref-ok requestPathSites keys on filepath.Base; requestPathScanDirs explicitly scans pkg/hub/internal/googleid.
 	{"google_credential_validator.go", "NewGoogleCredentialValidator", "URL(bare)", 1, "not the served request: an outbound redirect to a pinned Google endpoint"},
 	{"handlers_access_constraints.go", "Server.handleAdminAccessConstraintByID", "URL.Path", 1, "routing: extracts ids and sub-routes"},
 	{"handlers_access_constraints.go", "Server.handleAdminAccessConstraintPreviews", "URL.Path", 1, "routing: extracts ids and sub-routes"},
@@ -134,19 +166,21 @@ var requestPathSites = []requestPathSite{
 	{"hub_pre_start_hook_handlers.go", "Server.handleHubPreStartHookByID", "URL.Path", 1, "routing: extracts ids and sub-routes"},
 	{"lifecycle_hook_executor.go", "HTTPExecutor.doHTTPRequest", "URL(bare)", 1, "not a request URL: a lifecycle hook action's configured URL"},
 	{"lifecycle_hook_executor.go", "HTTPExecutor.recordAudit", "URL(bare)", 2, "not a request URL: a lifecycle hook action's configured URL (only its host is recorded)"},
-	{"binary_update.go", "BinaryUpdateExecutor.RunWithBeforeRestart", "URL(bare)", 4, "not a request URL: outbound GitHub release asset download URLs (ReleaseAsset.URL), pinned by CheckAssetURL to the configured repo and tag before they are fetched or logged"},
+	{"binary_update.go", "BinaryUpdateExecutor.RunWithBeforeRestart", "URL(bare)", 1, "not a request URL: outbound GitHub release asset download URLs (ReleaseAsset.URL), pinned by CheckAssetURL to the configured repo and tag before they are fetched or logged"},
+	{"binary_update.go", "BinaryUpdateExecutor.downloadAndVerify", "URL(bare)", 3, "not a request URL: outbound GitHub release asset download URLs (ReleaseAsset.URL), pinned by CheckAssetURL to the configured repo and tag before they are fetched or logged"},
 	{"db_snapshot.go", "snapshotSourceDSN", "URL(bare)", 1, "not a request URL: the hub database file path encoded into a SQLite file URI for the snapshot's own read-only connection; never logged"},
 	{"plugin_lockstep.go", "BinaryUpdateExecutor.preparePlugins", "URL(bare)", 3, "not a request URL: outbound GitHub release asset download URLs of broker plugin assets (ReleaseAsset.URL), public GitHub release-asset URLs checked by CheckAssetURL against the configured repo and tag before they are fetched; they appear in the update run log and may appear in a returned pin-check or download error, but they are never a hub request path"},
 	{"plugin_lockstep.go", "BinaryUpdateExecutor.fetchReleaseSums", "URL(bare)", 2, "not a request URL: the outbound SHA256SUMS asset download URL (ReleaseAsset.URL) fetched for the downgrade risk list, a public GitHub release-asset URL checked by CheckAssetURL against the configured repo and tag before it is fetched; pin-check and fetch errors are discarded (the risk list then omits the per-line risks), so it is never logged and never a hub request path"},
 	{"releases.go", "GitHubReleases.FetchChecksums", "URL(bare)", 2, "not a request URL: the outbound SHA256SUMS asset download URL (ReleaseAsset.URL) of the release catalog, a public GitHub release-asset URL checked by CheckAssetURL against the configured repo and tag before it is fetched; it may appear in a logged fetch or pin-check error, but it is never a hub request path"},
 	{"perftrace_middleware.go", "perfHeadersAllowed", "URL.Path", 1, "comparison: decides whether timing headers may be added"},
+	{"port_forward_handlers.go", "agentPortPolicyMiddleware", "URL.Path", 1, "comparison: matches agent-port proxy routes to apply the sandbox page policy; never logged"},
 	{"port_view.go", "Server.handlePortView", "URL.EscapedPath", 1, "routing: cuts the escaped sub-path for the redirect to the port link; never logged"},
 	{"port_view.go", "Server.handlePortView", "URL.Path", 1, "routing: cuts the page link and the sub-path forwarded to the agent port; never logged"},
 	{"port_view.go", "Server.portViewRedirect", "URL.EscapedPath", 2, "routing: builds the relative Location of the page link from the port link's escaped path; never logged"},
 	{"port_view.go", "isPortViewRequest", "URL.EscapedPath", 1, "comparison: checks the shape of a credential-less page view request on both path forms"},
 	{"port_view.go", "isPortViewRequest", "URL.Path", 1, "comparison: checks the shape of a credential-less page view request on both path forms"},
 	{"port_view.go", "redirectToPortLink", "URL.EscapedPath", 1, "routing: builds the relative Location of the port link; never logged"},
-	{"proxy_write_guard.go", "acceptableWriteBody", "URL.Path", 2, "comparison: matches the upload and policy report routes for the accepted body types; never logged"},
+	{"proxy_write_guard.go", "acceptableWriteBody", "URL.Path", 3, "comparison: matches the multipart upload, chunked upload, and policy report routes for the accepted body types; never logged"},
 	{"proxy_write_guard.go", "isStateChangingAPIRequest", "URL.Path", 1, "comparison: limits the proxy-mode request checks to /api/v1 routes; never logged"},
 	{"proxy_write_guard.go", "isStateChangingWebAuthRequest", "URL.Path", 1, "comparison: limits the web proxy-mode request checks to /auth/* (excluding /auth/test-identity/redeem) and /api/v1/auth/test-login; never logged"},
 	{"pty_handlers.go", "Server.handleAgentPTY", "URL.Path", 1, "routing: extracts the agent id"},
@@ -164,7 +198,7 @@ var requestPathSites = []requestPathSite{
 	{"server.go", "extractAction", "URL.Path", 1, "routing: extracts id and action"},
 	{"server.go", "extractID", "URL.Path", 1, "routing: extracts an id"},
 	{"server.go", "traceableRequest", "URL(bare)", 1, "redaction: passes r.URL to IsCredentialURL"},
-	{"shutdown_state.go", "shutdownState.refuseDuringShutdown", "URL.Path", 1, "comparison: lets the health endpoints through during shutdown"},
+	{"shutdown_state.go", "shutdownState.refuseDuringShutdown", "URL.Path", 2, "comparison: lets the health endpoints through during shutdown and formats RFC 7644 503 on /scim/v2/* paths"},
 	{"skill_dispatch_resolve.go", "rewriteLocalDownloadURLsRelative", "URL(bare)", 2, "not a request URL: a signed storage URL field"},
 	{"skill_file_handlers.go", "withSkillVersionDownloadQuery", "URL(bare)", 2, "not a request URL: a signed storage URL field"},
 	{"skill_file_handlers.go", "withSkillVersionUploadQuery", "URL(bare)", 2, "not a request URL: a signed storage URL field"},
@@ -175,21 +209,21 @@ var requestPathSites = []requestPathSite{
 	{"storage_helpers.go", "generateUploadURLs", "URL(bare)", 2, "not a request URL: a signed storage URL field"},
 	{"storage_helpers.go", "rewriteLocalDownloadURLs", "URL(bare)", 2, "not a request URL: a signed storage URL field"},
 	{"storage_helpers.go", "rewriteLocalUploadURLs", "URL(bare)", 2, "not a request URL: a signed storage URL field"},
-	{"suspended_page.go", "WebServer.suspendedUserMiddleware", "URL.Path", 1, "comparison: lets the suspended page and its assets through"},
 	{"template_blobs.go", "Server.generateBlobRowDownloadURLs", "URL(bare)", 1, "not a request URL: a signed storage URL field"},
+	{"template_blobs.go", "appendAgentIDToDownloadURLs", "URL(bare)", 2, "not a request URL: a signed storage URL field"},
 	{"template_blobs.go", "generateStagingUploadURLs", "URL(bare)", 3, "not a request URL: a signed storage URL field"},
 	{"template_blobs.go", "rewriteLocalBlobDownloadURLs", "URL(bare)", 2, "not a request URL: a signed storage URL field"},
 	{"template_handlers.go", "Server.handleTemplateByIDV2", "URL.Path", 1, "routing: extracts ids and sub-routes"},
 	{"test_identity_workload_issuer.go", "isTestIdentityIssuanceRoute", "URL.Path", 1, "comparison: confines a workload delegation token to the test identity issuance routes (not logged)"},
 	{"test_identity_workload_issuer.go", "isTestIdentityIssuanceRoute", "URL.RawPath", 1, "comparison: refuses an escaped path for the workload delegation route check (not logged)"},
+	{"web.go", "isPublicRequest", "URL(bare)", 1, "nil guard before calling r.URL.EscapedPath() (not logged)"},
+	{"web.go", "isPublicRequest", "URL.EscapedPath", 1, "comparison: public-route check on the escaped path http.ServeMux routes on (not logged)"},
+	{"web.go", "WebServer.devAuthMiddleware", "URL.Path", 1, "comparison: skips dev-auth injection on /scim/v2/* routes so SCIM bearer auth runs cleanly (not logged)"},
 	{"web.go", "WebServer.handleOAuthCallback", "URL.Path", 1, "routing: extracts the OAuth provider"},
 	{"web.go", "WebServer.handleOAuthLogin", "URL.Path", 1, "routing: extracts the OAuth provider"},
-	{"web.go", "WebServer.keyringResaveMiddleware", "URL.Path", 1, "comparison: isPublicRoute check before the keyring session re-save (not logged)"},
 	{"web.go", "WebServer.MountHubAPI", "URL.Path", 1, "comparison: keeps non-GET create-collection requests out of the compression wrapper (not logged)"},
 	{"web.go", "WebServer.prefetchPageData", "URL.Path", 2, "routing: maps an SPA page path to its API prefetch"},
-	{"web.go", "WebServer.proxyAuthMiddleware", "URL.Path", 1, "comparison: skips auth for public web paths"},
 	{"web.go", "WebServer.serveStaticAsset", "URL.Path", 4, "routing: serves the static asset at the path, picks its Content-Type and Cache-Control from it, and compares it with its clean form (not logged)"},
-	{"web.go", "WebServer.sessionAuthMiddleware", "URL.Path", 1, "comparison: isPublicRoute check (not logged)"},
 	{"web.go", "WebServer.sessionAuthMiddleware", "URL.RequestURI", 2, "the post-login redirect target stored in the session cookie, and the sign-in page returnTo on a dev sign-in server (not logged)"},
 	{"web.go", "WebServer.sessionToBearerMiddleware", "URL.Path", 1, "comparison, and the post-login redirect target stored in the session cookie (not logged)"},
 	{"web.go", "WebServer.sessionToBearerMiddleware", "URL.RequestURI", 2, "the post-login redirect target stored in the session cookie, and the sign-in page returnTo on a dev sign-in server (not logged)"},
@@ -212,7 +246,7 @@ var requestPathSinks = []requestPathSite{
 		"logs the email after the fixed prefix /api/v1/admin/allow-list/; the handler is mounted only on that admin prefix, so artifact share-link and view URLs never reach it"},
 	{"web.go", "WebServer.handleOAuthLogin", "sink", 2,
 		"logs the segment after the fixed prefix /auth/login/ (the OAuth provider name, checked against the configured providers) and values derived from it; the handler is mounted only on that web prefix, so artifact share-link and view URLs never reach it"},
-	{"web.go", "WebServer.handleOAuthCallback", "sink", 12,
+	{"web.go", "WebServer.handleOAuthCallback", "sink", 11,
 		"logs the segment after the fixed prefix /auth/callback/ (the OAuth provider name, checked by IsKnownOAuthProvider first) and the user info the provider returns for it; the handler is mounted only on that web prefix, so artifact share-link and view URLs never reach it"},
 }
 
@@ -581,11 +615,15 @@ func goFiles(t *testing.T, dirs ...string) []string {
 
 // requestPathScanDirs returns the directories TestRequestPathSites scans
 // under pkgDir (the module's pkg directory): pkg/hub, each pkg/hub area
-// directory listed in hack/area-dirs.txt (entries), and pkg/artifacts. A
-// move that lists its directory there is scanned here without a change to
-// this file (ptone/scion#4275).
+// directory listed in hack/area-dirs.txt (entries), pkg/hub/internal/googleid
+// (which holds moved HTTP client redirect checks), and pkg/artifacts. A
+// move that lists its directory in area-dirs.txt is scanned here without a
+// change to this file (ptone/scion#4275).
 func requestPathScanDirs(pkgDir string, entries []areadirs.Entry) []string {
-	dirs := []string{filepath.Join(pkgDir, "hub")}
+	dirs := []string{
+		filepath.Join(pkgDir, "hub"),
+		filepath.Join(pkgDir, "hub", "internal", "googleid"),
+	}
 	for _, e := range entries {
 		dirs = append(dirs, filepath.Join(pkgDir, "hub", filepath.FromSlash(e.Dir)))
 	}
@@ -685,7 +723,7 @@ func TestRequestPathSitesCoversAreaDirs(t *testing.T) {
 	if !slices.Contains(dirs, ".") {
 		t.Errorf("scanned directories %v do not include this package", dirs)
 	}
-	for _, want := range []string{"hub", "artifacts"} {
+	for _, want := range []string{"hub", "hub/internal/googleid", "artifacts"} {
 		if !slices.Contains(dirs, filepath.Join("..", "..", filepath.FromSlash(want))) {
 			t.Errorf("scanned directories %v do not include pkg/%s", dirs, want)
 		}

@@ -85,6 +85,7 @@ var (
 	thinkingLevelFlag     string
 	agentRoleFlag         string
 	messageModeFlag       string
+	neverSuspendFlag      bool
 	serviceAccountFlag    string
 	agentLogLevelFlag     string
 	sendEnvFlag           bool
@@ -153,15 +154,7 @@ func agentLogLevelEnvValue() string {
 }
 
 func validateMessageMode(mode string) error {
-	if mode == "" {
-		return nil
-	}
-	switch mode {
-	case "none", "lineage", "branch", "project", "hub":
-		return nil
-	default:
-		return fmt.Errorf("invalid message mode %q: must be one of none, lineage, branch, project, hub", mode)
-	}
+	return api.ValidateMessageMode(mode)
 }
 
 func validateAgentRole(role string) error {
@@ -352,7 +345,7 @@ type HubContext struct {
 	IsGlobal    bool
 	// ForeignProject mirrors hubsync.HubContext.ForeignProject: the target
 	// project is not the one at ProjectPath, so ProjectPath supplies only
-	// hub settings — no workspace files, no local sync state.
+	// hub settings and no workspace files.
 	ForeignProject bool
 	// CredentialKind mirrors hubsync.HubContext.CredentialKind — see its doc
 	// for what it records and why (ptone/scion#2146). Zero value
@@ -363,23 +356,6 @@ type HubContext struct {
 	// from (profileAgentHubContext), or is empty. A profile context has no
 	// local project: commands using it touch no local project state.
 	TargetProfile string
-}
-
-// ownsLocalProject reports whether ProjectPath is the target project's own
-// local directory, so its workspace and sync state belong to the target.
-func (h *HubContext) ownsLocalProject() bool {
-	return h != nil && h.ProjectPath != "" && !h.ForeignProject
-}
-
-// recordSyncedAgent advances the local sync watermark to created and adds
-// agentName to the synced agents of the local project, when the target
-// project is that local project.
-func (h *HubContext) recordSyncedAgent(agentName string, created time.Time) {
-	if !h.ownsLocalProject() {
-		return
-	}
-	hubsync.UpdateLastSyncedAt(h.ProjectPath, created)
-	hubsync.AddSyncedAgent(h.ProjectPath, agentName)
 }
 
 // getHubAccessToken returns an access token for authenticating to the Hub over
@@ -1222,6 +1198,16 @@ func startAgentViaHub(cmd *cobra.Command, hubCtx *HubContext, agentName, task st
 func startAgentViaHubWithSecrets(cmd *cobra.Command, hubCtx *HubContext, agentName, task string, resume bool, inlineCfg *api.ScionConfig, createSecrets []hubclient.AgentSecretInput) error {
 	PrintUsingHub(hubCtx.Endpoint)
 
+	// Warn (without blocking) if a new start prompt references a local file
+	// path that does not exist in the workspace (ptone/scion#10831).
+	if !resume && strings.TrimSpace(task) != "" {
+		errOut := io.Writer(os.Stderr)
+		if cmd != nil {
+			errOut = cmd.ErrOrStderr()
+		}
+		warnMissingPromptPaths(errOut, task, resolvePromptCheckScope(hubCtx, projectPath, workspace, runtimeBrokerID))
+	}
+
 	// Get the project ID for this project
 	projectID, err := GetProjectID(hubCtx)
 	if err != nil {
@@ -1313,6 +1299,10 @@ func startAgentViaHubWithSecrets(cmd *cobra.Command, hubCtx *HubContext, agentNa
 	// Wire --service-account flag into the GCP identity assignment.
 	applyServiceAccountFlag(req, serviceAccountFlag)
 
+	if neverSuspendFlag {
+		req.SuspendPolicy = "never"
+	}
+
 	agentLogLevel := agentLogLevelEnvValue()
 
 	// Thread inline config from --config flag into the Hub request.
@@ -1343,6 +1333,13 @@ func startAgentViaHubWithSecrets(cmd *cobra.Command, hubCtx *HubContext, agentNa
 		if enableTelemetry {
 			configEnv["SCION_TELEMETRY_ENABLED"] = "true"
 		} else if disableTelemetry {
+			var cmdCtx context.Context
+			if cmd != nil {
+				cmdCtx = cmd.Context()
+			}
+			if err := checkDisableTelemetryAllowed(cmdCtx, hubCtx.Client, projectID); err != nil {
+				return err
+			}
 			configEnv["SCION_TELEMETRY_ENABLED"] = "false"
 		}
 		if len(configEnv) > 0 {
@@ -1470,6 +1467,9 @@ func startAgentViaHubWithSecrets(cmd *cobra.Command, hubCtx *HubContext, agentNa
 		printDeleteInProgressWarnings(os.Stderr, err)
 		return wrapHubError(fmt.Errorf("failed to start agent via Hub: %w", err))
 	}
+	if resp == nil || (resp.EnvGather == nil && (resp.Agent == nil || (resp.Agent.ID == "" && resp.Agent.Slug == ""))) {
+		return wrapHubError(fmt.Errorf("failed to start agent '%s': Hub returned an empty response with no agent created", agentName))
+	}
 	// On `scion resume`, warn about config flags the hub does not apply to an
 	// existing agent reused in place (only once the hub has accepted the
 	// request). Exclude provisioning + GatherEnv because the env-gather branch
@@ -1574,14 +1574,16 @@ func startAgentViaHubWithSecrets(cmd *cobra.Command, hubCtx *HubContext, agentNa
 			cleanup.cleanupAfterFailure(err)
 			return fmt.Errorf("env-gather failed: %w", err)
 		}
-		// Replace response with the finalized one
+		// Replace response with the finalized one, carrying forward any
+		// advisory warnings from the initial 202 response (deduplicated).
+		initialWarnings := resp.Warnings
 		resp = submitResp
-	}
-
-	// Advance watermark to the hub-assigned creation time so this agent
-	// won't trigger a sync warning on the next 'scion ls'.
-	if resp.Agent != nil && !resp.Agent.Created.IsZero() {
-		hubCtx.recordSyncedAgent(agentName, resp.Agent.Created)
+		if resp == nil || resp.Agent == nil || (resp.Agent.ID == "" && resp.Agent.Slug == "") {
+			return wrapHubError(fmt.Errorf("failed to start agent '%s': Hub returned an empty response after env submit with no agent created", agentName))
+		}
+		if len(initialWarnings) > 0 {
+			resp.Warnings = mergeUniqueWarnings(initialWarnings, resp.Warnings)
+		}
 	}
 
 	// Print info line when broker was auto-resolved (not explicitly specified)
@@ -1673,6 +1675,10 @@ func startAgentViaHubWithSecrets(cmd *cobra.Command, hubCtx *HubContext, agentNa
 // not already shown as workspace notices); JSON output carries all of
 // resp.Warnings.
 func finishHubStart(hubCtx *HubContext, projectID, agentName string, resume, restarted bool, resp *hubclient.CreateAgentResponse, textWarnings []string, workspaceFinalized bool) error {
+	if resp == nil || resp.Agent == nil || (resp.Agent.ID == "" && resp.Agent.Slug == "") {
+		return wrapHubError(fmt.Errorf("failed to start agent '%s': Hub returned an empty response with no agent created", agentName))
+	}
+
 	// Decide whether to wait for the agent to reach running:
 	//   - after a workspace finalize, which dispatches the start;
 	//   - when the Hub accepted the create for an asynchronous launch;
@@ -1688,6 +1694,18 @@ func finishHubStart(hubCtx *HubContext, projectID, agentName string, resume, res
 		needWait = true
 	}
 	waitStart := time.Now()
+
+	// When we are not polling for a launch, verify the create response itself
+	// did not already report a failed agent or failed launch; otherwise
+	// scion start would print success and exit 0.
+	if !needWait && !workspaceFinalized {
+		if done, err := launchOutcome(agentName, resp.Agent, ""); done && err != nil {
+			for _, w := range textWarnings {
+				fmt.Fprintf(os.Stderr, "Warning: %s\n", w)
+			}
+			return err
+		}
+	}
 
 	finalAgent := resp.Agent
 	// notFollowed is set when the Hub accepted the launch but the wait could
@@ -1831,7 +1849,9 @@ func finishHubStart(hubCtx *HubContext, projectID, agentName string, resume, res
 		launching = true
 	}
 	message := fmt.Sprintf("Agent '%s' %s via Hub.", agentName, displayStatus)
-	if launching {
+	if resp.AlreadyRunning {
+		message = fmt.Sprintf("Agent '%s' is already running.", agentName)
+	} else if launching {
 		message = fmt.Sprintf("Agent '%s' accepted by Hub and launching.", agentName)
 	}
 
@@ -1845,6 +1865,9 @@ func finishHubStart(hubCtx *HubContext, projectID, agentName string, resume, res
 			Message:  message,
 			Warnings: resp.Warnings,
 			Details:  map[string]interface{}{},
+		}
+		if resp.AlreadyRunning {
+			result.Details["alreadyRunning"] = true
 		}
 		if finalAgent != nil {
 			result.Details["slug"] = finalAgent.Slug
@@ -1894,6 +1917,11 @@ func finishHubStart(hubCtx *HubContext, projectID, agentName string, resume, res
 	}
 	for _, w := range textWarnings {
 		fmt.Fprintf(os.Stderr, "Warning: %s\n", w)
+	}
+	if finalAgent != nil && finalAgent.TrajectoryCapture != nil {
+		printTrajectoryCaptureNotice(finalAgent.TrajectoryCapture)
+	} else if resp.TrajectoryCapture != nil {
+		printTrajectoryCaptureNotice(resp.TrajectoryCapture)
 	}
 	printPendingSecretHint(context.Background(), os.Stderr, hubCtx.Client)
 	if startWaitReady {
@@ -2410,4 +2438,47 @@ func agentIsRunning(a *hubclient.Agent, phaseKnown bool) bool {
 	}
 	phase, _ := hubAgentPhaseActivity(a.Phase, a.Activity, a.Status)
 	return phase == string(state.PhaseRunning)
+}
+
+// mergeUniqueWarnings concatenates two warning slices while preserving order
+// and removing empty or duplicate entries.
+func mergeUniqueWarnings(first, second []string) []string {
+	seen := make(map[string]struct{}, len(first)+len(second))
+	merged := make([]string, 0, len(first)+len(second))
+	for _, list := range [][]string{first, second} {
+		for _, w := range list {
+			if w == "" {
+				continue
+			}
+			if _, ok := seen[w]; ok {
+				continue
+			}
+			seen[w] = struct{}{}
+			merged = append(merged, w)
+		}
+	}
+	return merged
+}
+
+// checkDisableTelemetryAllowed checks resolved project settings before sending
+// --disable-telemetry to a Hub. If the Hub reports telemetry is locked by the
+// hub operator, fail fast with a clear CLI message; if the endpoint is
+// unavailable (e.g. older Hub), fall through to the Hub's create validation.
+func checkDisableTelemetryAllowed(parentCtx context.Context, client hubclient.Client, projectID string) error {
+	if client == nil || projectID == "" {
+		return nil
+	}
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, 5*time.Second)
+	defer cancel()
+	resolved, err := client.Projects().GetResolvedSettings(ctx, projectID)
+	if err != nil || resolved == nil {
+		return nil
+	}
+	if entry, ok := resolved.Settings[store.AnnotationProjectTelemetryEnabled]; ok && entry.LockedBy != nil && *entry.LockedBy == "hub" {
+		return fmt.Errorf("cannot use --disable-telemetry: telemetry is enforced by the hub operator")
+	}
+	return nil
 }

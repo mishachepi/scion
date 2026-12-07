@@ -44,6 +44,7 @@ const windowsHubTokenPath = "hub" + ".token"
 // product decision.
 var windowsAllowed = map[string]bool{
 	"list":          true,
+	"show":          true, // pure Hub API read, no local writes (ptone/scion#8244)
 	"ssh":           true,
 	"ssh-config":    true,
 	"tunnel":        true,
@@ -52,6 +53,8 @@ var windowsAllowed = map[string]bool{
 
 	"message":          true,
 	"message.channels": true,
+	"message.get":      true,
+	"message.status":   true,
 	"messages":         true,
 	"messages.read":    true,
 
@@ -59,14 +62,20 @@ var windowsAllowed = map[string]bool{
 	"conversation.list":         true,
 	"conversation.messages":     true,
 	"conversation.create":       true,
+	"conversation.delete":       true,
+	"conversation.archive":      true,
+	"conversation.unarchive":    true,
 	"conversation.get":          true,
 	"conversation.get-message":  true,
+	"conversation.link":         true,
 	"conversation.set-default":  true,
 	"conversation.participants": true,
 	"conversation.join":         true,
 	"conversation.leave":        true,
 	"conversation.catch-up":     true,
 	"conversation.watch":        true,
+	"conversation.react":        true,
+	"conversation.reactions":    true,
 	"conversation.group":        true,
 	"conversation.group.list":   true,
 	"conversation.group.get":    true,
@@ -88,30 +97,65 @@ var windowsAllowed = map[string]bool{
 	// call, no local writes.
 	"inbox": true,
 
+	// Agent label curation (ptone/scion#9521): pure Hub API call, no local
+	// writes.
+	"label": true,
+
+	// Artifact review request and dismiss (ptone/scion#9306): pure Hub API
+	// calls, no local writes. The parent 'artifact' stays gated while its
+	// other subcommands write local files, as for project.use.
+	"artifact.request-review":  true,
+	"artifact.dismiss-review":  true,
+	"artifact.review-requests": true,
+
+	// Artifact review drafts (ptone/scion#8473): Hub API calls plus private
+	// local file writes through privatefs.
+	"artifact.drafts":      true,
+	"artifact.drafts.list": true,
+	"artifact.drafts.pull": true,
+	"artifact.drafts.rm":   true,
+
+	// Token usage summary and budgets (ptone/scion#9239 D10, ptone/scion#9240):
+	// pure Hub API calls, no local writes.
+	"usage":                  true,
+	"usage.budgets":          true,
+	"usage.budgets.override": true,
+
+	// Track 2 trajectory read/export (ptone/scion#9954):
+	// Purely client-side Hub API calls; local exports use privatefs + pathcanon.
+	"trajectory":        true,
+	"trajectory.list":   true,
+	"trajectory.export": true,
+
 	// Event triggers and webhook endpoints (ptone/scion#8028): pure Hub API
 	// calls, no local writes.
-	"trigger":                true,
-	"trigger.create":         true,
-	"trigger.update":         true,
-	"trigger.get":            true,
-	"trigger.list":           true,
-	"trigger.delete":         true,
-	"trigger.pause":          true,
-	"trigger.resume":         true,
-	"trigger.render":         true,
-	"trigger.history":        true,
-	"trigger.event":          true,
-	"trigger.event.list":     true,
-	"trigger.event.get":      true,
-	"trigger.webhook":        true,
-	"trigger.webhook.create": true,
-	"trigger.webhook.get":    true,
-	"trigger.webhook.list":   true,
-	"trigger.webhook.delete": true,
-	"trigger.preset":         true,
-	"trigger.preset.list":    true,
-	"trigger.preset.show":    true,
-	"trigger.preset.apply":   true,
+	"trigger":                       true,
+	"trigger.create":                true,
+	"trigger.update":                true,
+	"trigger.get":                   true,
+	"trigger.list":                  true,
+	"trigger.delete":                true,
+	"trigger.pause":                 true,
+	"trigger.resume":                true,
+	"trigger.render":                true,
+	"trigger.simulate":              true,
+	"trigger.history":               true,
+	"trigger.event":                 true,
+	"trigger.event.list":            true,
+	"trigger.event.get":             true,
+	"trigger.webhook":               true,
+	"trigger.webhook.create":        true,
+	"trigger.webhook.get":           true,
+	"trigger.webhook.list":          true,
+	"trigger.webhook.update":        true,
+	"trigger.webhook.disable":       true,
+	"trigger.webhook.enable":        true,
+	"trigger.webhook.rotate-secret": true,
+	"trigger.webhook.delete":        true,
+	"trigger.preset":                true,
+	"trigger.preset.list":           true,
+	"trigger.preset.show":           true,
+	"trigger.preset.apply":          true,
 	// GitHub trigger source status, settings, and primary routing
 	// (ptone/scion#8092): pure Hub API calls, no local writes.
 	"trigger.github":               true,
@@ -121,6 +165,16 @@ var windowsAllowed = map[string]bool{
 	"trigger.github.primary.list":  true,
 	"trigger.github.primary.set":   true,
 	"trigger.github.primary.unset": true,
+	// R4-1 chat trigger bindings (ptone/scion#10048, decision card r4_1_cli_modes).
+	"trigger.chat":          true,
+	"trigger.chat.bind":     true,
+	"trigger.chat.bindings": true,
+	"trigger.chat.unbind":   true,
+	// Jira trigger source status and settings (ptone/scion#10055): pure Hub API
+	// calls, no local writes.
+	"trigger.jira":          true,
+	"trigger.jira.status":   true,
+	"trigger.jira.settings": true,
 
 	// Project message policies (ptone/scion#8047): pure Hub API calls and
 	// read-only user input files (--file, --rule-file, --body-file); no local
@@ -129,9 +183,27 @@ var windowsAllowed = map[string]bool{
 	"message-policy.create":    true,
 	"message-policy.list":      true,
 	"message-policy.get":       true,
+	"message-policy.update":    true,
 	"message-policy.delete":    true,
 	"message-policy.test":      true,
 	"message-policy.decisions": true,
+
+	// Rule authoring proposals (ptone/scion#10467; agent/Windows availability
+	// confirmed by ptone, decision rule_proposals_cli_modes): pure Hub API calls,
+	// no local writes.
+	"rule":                    true,
+	"rule.proposals":          true,
+	"rule.proposals.list":     true,
+	"rule.proposals.show":     true,
+	"rule.proposals.approve":  true,
+	"rule.proposals.reject":   true,
+	"rule.proposals.withdraw": true,
+
+	// Standalone System One evaluation (ptone/scion#10138, ptone/scion#10139, D7(a)):
+	// pure Hub API calls and read-only user input files (--spec, --input); no local writes.
+	"system-one":           true,
+	"system-one.evaluate":  true,
+	"system-one.instances": true,
 
 	// 'scion use' and its alias 'scion project use' run on Windows. Their
 	// local writes all go through the private-file primitives:
@@ -150,10 +222,56 @@ var windowsAllowed = map[string]bool{
 	"project.settings.get":   true,
 	"project.settings.set":   true,
 	"project.settings.unset": true,
+	// Pure Hub API client commands for per-project System One allowlist (ptone/scion#8045 D1).
+	"project.system-one":        true,
+	"project.system-one.list":   true,
+	"project.system-one.add":    true,
+	"project.system-one.remove": true,
+	"project.system-one.set":    true,
 	// Leaving a project: Hub API calls only (the dry run, the agent deletes
 	// and the leave), no local writes. The parent 'project' stays gated, as
 	// for project.use.
 	"project.leave": true,
+	// Project template bundle export, import, and offline validate (ptone/scion#1174):
+	// export/import are pure Hub API calls plus privatefs owner-only file write on
+	// export; bundle validate is read-only offline validation. The parent 'project'
+	// stays gated, as for project.use.
+	"project.export":          true,
+	"project.import":          true,
+	"project.bundle":          true,
+	"project.bundle.validate": true,
+	// Scion Applications inspection (ptone/scion#11027): pure Hub API read,
+	// no local writes. Not available in agent mode (cmd/cli_mode.go).
+	"project.app":      true,
+	"project.app.show": true,
+	// Project GitHub App integration (ptone/scion#9327): pure Hub API calls,
+	// no local writes. The parent 'project' stays gated, as for project.use.
+	"project.github":                   true,
+	"project.github.status":            true,
+	"project.github.bind":              true,
+	"project.github.unbind":            true,
+	"project.github.permissions":       true,
+	"project.github.permissions.set":   true,
+	"project.github.permissions.reset": true,
+	"project.github.repos":             true,
+	"project.github.repos.list":        true,
+	"project.github.repos.add":         true,
+	"project.github.repos.remove":      true,
+	// Project Jira Cloud commands (ptone/scion#10054, Phase A3):
+	// pure Hub API calls, no local writes.
+	"project.jira":        true,
+	"project.jira.status": true,
+	"project.jira.bind":   true,
+	"project.jira.unbind": true,
+	"project.jira.verify": true,
+
+	// Pure Hub API client commands for project Git SSH keys (no local writes).
+	"project.git-key":          true,
+	"project.git-key.show":     true,
+	"project.git-key.generate": true,
+	"project.git-key.set":      true,
+	"project.git-key.remove":   true,
+	"project.git-key.pin-host": true,
 
 	"config":            true,
 	"config.list":       true,
@@ -166,6 +284,11 @@ var windowsAllowed = map[string]bool{
 	"config.cd-config":  true,
 	"config.cd-project": true,
 	"config.schema":     true,
+
+	// Top-level alias of 'hub auth login' (ptone/scion#9744): client-side only;
+	// local writes go through pkg/credentials (credentials.json) and
+	// pkg/config/cli_context.go (context.yaml), both using privatefs.
+	"login": true,
 
 	"hub":                       true,
 	"hub.auth":                  true,
@@ -201,6 +324,22 @@ var windowsAllowed = map[string]bool{
 	"hub.experiments.enable":     true,
 	"hub.experiments.disable":    true,
 	"hub.experiments.reset":      true,
+	// Jira Cloud integration admin commands (ptone/scion#10054, Phases A1-A3):
+	// pure Hub API calls, no local writes.
+	"hub.jira":                        true,
+	"hub.jira.show":                   true,
+	"hub.jira.set":                    true,
+	"hub.jira.rotate-webhook-secret":  true,
+	"hub.jira.links":                  true,
+	"hub.jira.assign":                 true,
+	"hub.jira.unassign":               true,
+	"hub.jira.service-account":        true,
+	"hub.jira.service-account.list":   true,
+	"hub.jira.service-account.show":   true,
+	"hub.jira.service-account.add":    true,
+	"hub.jira.service-account.update": true,
+	"hub.jira.service-account.verify": true,
+	"hub.jira.service-account.remove": true,
 	// hub.secret.migrate and hub.secret.migrate-names are deliberately
 	// absent: they are hub-server-host admin tools that open the local hub
 	// database read-write (schema migration, WAL) and can write a foreign-key
@@ -272,7 +411,6 @@ var windowsAllowed = map[string]bool{
 	"hub.allow-list.remove":         true,
 	"hub.allow-list.list":           true,
 	"hub.allow-list.import":         true,
-	"hub.shadow":                    true,
 	"hub.add":                       true,
 	"hub.list":                      true,
 	"hub.rename":                    true,
@@ -287,8 +425,9 @@ var windowsAllowed = map[string]bool{
 
 	// Hub System One provider instance administration: pure Hub API calls and
 	// read-only user-supplied input files (--key-file, --spec-file,
-	// --text-file), with no local file writes. admin.promote opens the local
-	// Hub database directly and deliberately stays gated off Windows.
+	// --text-file), with no local file writes. admin.promote and
+	// admin.settings.reset open the local Hub database directly and
+	// deliberately stay gated off Windows.
 	"admin":                            true,
 	"admin.system-one":                 true,
 	"admin.system-one.instance":        true,
@@ -296,6 +435,17 @@ var windowsAllowed = map[string]bool{
 	"admin.system-one.instance.list":   true,
 	"admin.system-one.instance.delete": true,
 	"admin.system-one.instance.probe":  true,
+
+	// Hub pricing configuration export/import (ptone/scion#9266):
+	// Hub API calls only; local -o file writes go through privatefs.
+	"admin.pricing":        true,
+	"admin.pricing.export": true,
+	"admin.pricing.import": true,
+
+	// Hub legacy attachment backfill (ptone/scion#4600):
+	// pure Hub API call, no local file writes.
+	"admin.attachments":          true,
+	"admin.attachments.backfill": true,
 
 	"version":    true,
 	"help":       true,

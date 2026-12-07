@@ -78,6 +78,19 @@ func printTriggerRenderResult(resp *hubclient.TriggerRenderResponse) {
 	}
 
 	printedAny := false
+	if resp.EffectiveAgentRole != "" {
+		roleDisplay := triggerTerminalText(resp.EffectiveAgentRole, false)
+		if resp.AgentRoleSource != "" {
+			roleDisplay += " (" + triggerTerminalText(resp.AgentRoleSource, false) + ")"
+		}
+		fmt.Printf("Effective Role: %s\n", roleDisplay)
+		if resp.StoredAgentRole == "" {
+			fmt.Printf("Stored Role:    default (resolved at fire)\n")
+		} else if resp.StoredAgentRole != resp.EffectiveAgentRole {
+			fmt.Printf("Stored Role:    %s\n", triggerTerminalText(resp.StoredAgentRole, false))
+		}
+		printedAny = true
+	}
 	printSlot := func(name string, slot *hubclient.TriggerRenderSlotResult, keepLines bool) {
 		if slot == nil {
 			return
@@ -87,9 +100,6 @@ func printTriggerRenderResult(resp *hubclient.TriggerRenderResponse) {
 		}
 		printedAny = true
 		fmt.Printf("Slot: %s\n", triggerTerminalText(name, false))
-		if slot.Templating != "" {
-			fmt.Printf("  Templating: %s\n", triggerTerminalText(slot.Templating, false))
-		}
 		if len(slot.Used) > 0 {
 			parts := make([]string, len(slot.Used))
 			for i, u := range slot.Used {

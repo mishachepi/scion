@@ -180,7 +180,10 @@ func TestAssignStatusAndStatusViewAndWarnings_Creatable(t *testing.T) {
 	assert.Equal(t, "wi-agents", mappings[0].Namespace)
 	assert.Equal(t, api.BrokerKSASourceCreated, mappings[0].Source)
 
-	step := gcpSANextStep(true, mappings, []GCPServiceAccountDefault{{Kind: GCPSADefaultProfile, Profile: "gke"}})
+	step := gcpSANextStepForBinding(true, mappings, []GCPServiceAccountDefault{{Kind: GCPSADefaultProfile, Profile: "gke"}}, GCPServiceAccountBinding{
+		State:  GCPSABindingUnknown,
+		Reason: GCPSABindingReasonNotChecked,
+	})
 	assert.Equal(t, GCPSANextStepNone, step.Code, "creatable profile must not report a missing mapping nextStep")
 
 	mappedCount, reportedCount, _ := gcpSAMappedCountFor(mintedGSA, true, rows, now)
@@ -229,9 +232,10 @@ func TestStatusView_CreatableProfile_WorkloadIdentityBoundAndNotBound(t *testing
 			},
 		}
 		srv := &Server{gcpIAMAdmin: admin}
+		svc := srv.gcpSvc()
 		rows := srv.brokerKubernetesProfileMappings([]*store.RuntimeBroker{b})
 		mappings := gcpSAProfileMappingsFor(mintedGSA, true, rows, now)
-		binding := srv.evaluateWorkloadIdentityStatus(context.Background(), sa, []*store.RuntimeBroker{b}, mappings, now)
+		binding := svc.evaluateWorkloadIdentityStatus(context.Background(), sa, []*store.RuntimeBroker{b}, mappings, now)
 		step := gcpSANextStepForBinding(true, mappings, defaults, binding)
 
 		assign := assignStatusForWithCreate(ab, "gke", mintedGSA, true, now)
@@ -265,9 +269,10 @@ func TestStatusView_CreatableProfile_WorkloadIdentityBoundAndNotBound(t *testing
 			},
 		}
 		srv := &Server{gcpIAMAdmin: admin}
+		svc := srv.gcpSvc()
 		rows := srv.brokerKubernetesProfileMappings([]*store.RuntimeBroker{b})
 		mappings := gcpSAProfileMappingsFor(mintedGSA, true, rows, now)
-		binding := srv.evaluateWorkloadIdentityStatus(context.Background(), sa, []*store.RuntimeBroker{b}, mappings, now)
+		binding := svc.evaluateWorkloadIdentityStatus(context.Background(), sa, []*store.RuntimeBroker{b}, mappings, now)
 		step := gcpSANextStepForBinding(true, mappings, defaults, binding)
 
 		assign := assignStatusForWithCreate(ab, "gke", mintedGSA, true, now)

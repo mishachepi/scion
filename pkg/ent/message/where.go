@@ -130,6 +130,11 @@ func DispatchedAt(v time.Time) predicate.Message {
 	return predicate.Message(sql.FieldEQ(FieldDispatchedAt, v))
 }
 
+// DeliveredAt applies equality check predicate on the "delivered_at" field. It's identical to DeliveredAtEQ.
+func DeliveredAt(v time.Time) predicate.Message {
+	return predicate.Message(sql.FieldEQ(FieldDeliveredAt, v))
+}
+
 // DeliveryID applies equality check predicate on the "delivery_id" field. It's identical to DeliveryIDEQ.
 func DeliveryID(v string) predicate.Message {
 	return predicate.Message(sql.FieldEQ(FieldDeliveryID, v))
@@ -155,6 +160,11 @@ func HoldLaunchID(v string) predicate.Message {
 	return predicate.Message(sql.FieldEQ(FieldHoldLaunchID, v))
 }
 
+// HoldKind applies equality check predicate on the "hold_kind" field. It's identical to HoldKindEQ.
+func HoldKind(v string) predicate.Message {
+	return predicate.Message(sql.FieldEQ(FieldHoldKind, v))
+}
+
 // NotReached applies equality check predicate on the "not_reached" field. It's identical to NotReachedEQ.
 func NotReached(v string) predicate.Message {
 	return predicate.Message(sql.FieldEQ(FieldNotReached, v))
@@ -165,14 +175,24 @@ func NotReachedAt(v time.Time) predicate.Message {
 	return predicate.Message(sql.FieldEQ(FieldNotReachedAt, v))
 }
 
+// ChatV2Origin applies equality check predicate on the "chat_v2_origin" field. It's identical to ChatV2OriginEQ.
+func ChatV2Origin(v bool) predicate.Message {
+	return predicate.Message(sql.FieldEQ(FieldChatV2Origin, v))
+}
+
+// FanoutCopy applies equality check predicate on the "fanout_copy" field. It's identical to FanoutCopyEQ.
+func FanoutCopy(v bool) predicate.Message {
+	return predicate.Message(sql.FieldEQ(FieldFanoutCopy, v))
+}
+
+// FanoutPrimaryID applies equality check predicate on the "fanout_primary_id" field. It's identical to FanoutPrimaryIDEQ.
+func FanoutPrimaryID(v uuid.UUID) predicate.Message {
+	return predicate.Message(sql.FieldEQ(FieldFanoutPrimaryID, v))
+}
+
 // Channel applies equality check predicate on the "channel" field. It's identical to ChannelEQ.
 func Channel(v string) predicate.Message {
 	return predicate.Message(sql.FieldEQ(FieldChannel, v))
-}
-
-// ThreadID applies equality check predicate on the "thread_id" field. It's identical to ThreadIDEQ.
-func ThreadID(v string) predicate.Message {
-	return predicate.Message(sql.FieldEQ(FieldThreadID, v))
 }
 
 // ConversationID applies equality check predicate on the "conversation_id" field. It's identical to ConversationIDEQ.
@@ -208,6 +228,11 @@ func DelegationGrantID(v string) predicate.Message {
 // ScheduledEventID applies equality check predicate on the "scheduled_event_id" field. It's identical to ScheduledEventIDEQ.
 func ScheduledEventID(v string) predicate.Message {
 	return predicate.Message(sql.FieldEQ(FieldScheduledEventID, v))
+}
+
+// TriggerFireID applies equality check predicate on the "trigger_fire_id" field. It's identical to TriggerFireIDEQ.
+func TriggerFireID(v string) predicate.Message {
+	return predicate.Message(sql.FieldEQ(FieldTriggerFireID, v))
 }
 
 // Created applies equality check predicate on the "created" field. It's identical to CreatedEQ.
@@ -1035,6 +1060,56 @@ func DispatchedAtNotNil() predicate.Message {
 	return predicate.Message(sql.FieldNotNull(FieldDispatchedAt))
 }
 
+// DeliveredAtEQ applies the EQ predicate on the "delivered_at" field.
+func DeliveredAtEQ(v time.Time) predicate.Message {
+	return predicate.Message(sql.FieldEQ(FieldDeliveredAt, v))
+}
+
+// DeliveredAtNEQ applies the NEQ predicate on the "delivered_at" field.
+func DeliveredAtNEQ(v time.Time) predicate.Message {
+	return predicate.Message(sql.FieldNEQ(FieldDeliveredAt, v))
+}
+
+// DeliveredAtIn applies the In predicate on the "delivered_at" field.
+func DeliveredAtIn(vs ...time.Time) predicate.Message {
+	return predicate.Message(sql.FieldIn(FieldDeliveredAt, vs...))
+}
+
+// DeliveredAtNotIn applies the NotIn predicate on the "delivered_at" field.
+func DeliveredAtNotIn(vs ...time.Time) predicate.Message {
+	return predicate.Message(sql.FieldNotIn(FieldDeliveredAt, vs...))
+}
+
+// DeliveredAtGT applies the GT predicate on the "delivered_at" field.
+func DeliveredAtGT(v time.Time) predicate.Message {
+	return predicate.Message(sql.FieldGT(FieldDeliveredAt, v))
+}
+
+// DeliveredAtGTE applies the GTE predicate on the "delivered_at" field.
+func DeliveredAtGTE(v time.Time) predicate.Message {
+	return predicate.Message(sql.FieldGTE(FieldDeliveredAt, v))
+}
+
+// DeliveredAtLT applies the LT predicate on the "delivered_at" field.
+func DeliveredAtLT(v time.Time) predicate.Message {
+	return predicate.Message(sql.FieldLT(FieldDeliveredAt, v))
+}
+
+// DeliveredAtLTE applies the LTE predicate on the "delivered_at" field.
+func DeliveredAtLTE(v time.Time) predicate.Message {
+	return predicate.Message(sql.FieldLTE(FieldDeliveredAt, v))
+}
+
+// DeliveredAtIsNil applies the IsNil predicate on the "delivered_at" field.
+func DeliveredAtIsNil() predicate.Message {
+	return predicate.Message(sql.FieldIsNull(FieldDeliveredAt))
+}
+
+// DeliveredAtNotNil applies the NotNil predicate on the "delivered_at" field.
+func DeliveredAtNotNil() predicate.Message {
+	return predicate.Message(sql.FieldNotNull(FieldDeliveredAt))
+}
+
 // DeliveryIDEQ applies the EQ predicate on the "delivery_id" field.
 func DeliveryIDEQ(v string) predicate.Message {
 	return predicate.Message(sql.FieldEQ(FieldDeliveryID, v))
@@ -1360,6 +1435,81 @@ func HoldLaunchIDContainsFold(v string) predicate.Message {
 	return predicate.Message(sql.FieldContainsFold(FieldHoldLaunchID, v))
 }
 
+// HoldKindEQ applies the EQ predicate on the "hold_kind" field.
+func HoldKindEQ(v string) predicate.Message {
+	return predicate.Message(sql.FieldEQ(FieldHoldKind, v))
+}
+
+// HoldKindNEQ applies the NEQ predicate on the "hold_kind" field.
+func HoldKindNEQ(v string) predicate.Message {
+	return predicate.Message(sql.FieldNEQ(FieldHoldKind, v))
+}
+
+// HoldKindIn applies the In predicate on the "hold_kind" field.
+func HoldKindIn(vs ...string) predicate.Message {
+	return predicate.Message(sql.FieldIn(FieldHoldKind, vs...))
+}
+
+// HoldKindNotIn applies the NotIn predicate on the "hold_kind" field.
+func HoldKindNotIn(vs ...string) predicate.Message {
+	return predicate.Message(sql.FieldNotIn(FieldHoldKind, vs...))
+}
+
+// HoldKindGT applies the GT predicate on the "hold_kind" field.
+func HoldKindGT(v string) predicate.Message {
+	return predicate.Message(sql.FieldGT(FieldHoldKind, v))
+}
+
+// HoldKindGTE applies the GTE predicate on the "hold_kind" field.
+func HoldKindGTE(v string) predicate.Message {
+	return predicate.Message(sql.FieldGTE(FieldHoldKind, v))
+}
+
+// HoldKindLT applies the LT predicate on the "hold_kind" field.
+func HoldKindLT(v string) predicate.Message {
+	return predicate.Message(sql.FieldLT(FieldHoldKind, v))
+}
+
+// HoldKindLTE applies the LTE predicate on the "hold_kind" field.
+func HoldKindLTE(v string) predicate.Message {
+	return predicate.Message(sql.FieldLTE(FieldHoldKind, v))
+}
+
+// HoldKindContains applies the Contains predicate on the "hold_kind" field.
+func HoldKindContains(v string) predicate.Message {
+	return predicate.Message(sql.FieldContains(FieldHoldKind, v))
+}
+
+// HoldKindHasPrefix applies the HasPrefix predicate on the "hold_kind" field.
+func HoldKindHasPrefix(v string) predicate.Message {
+	return predicate.Message(sql.FieldHasPrefix(FieldHoldKind, v))
+}
+
+// HoldKindHasSuffix applies the HasSuffix predicate on the "hold_kind" field.
+func HoldKindHasSuffix(v string) predicate.Message {
+	return predicate.Message(sql.FieldHasSuffix(FieldHoldKind, v))
+}
+
+// HoldKindIsNil applies the IsNil predicate on the "hold_kind" field.
+func HoldKindIsNil() predicate.Message {
+	return predicate.Message(sql.FieldIsNull(FieldHoldKind))
+}
+
+// HoldKindNotNil applies the NotNil predicate on the "hold_kind" field.
+func HoldKindNotNil() predicate.Message {
+	return predicate.Message(sql.FieldNotNull(FieldHoldKind))
+}
+
+// HoldKindEqualFold applies the EqualFold predicate on the "hold_kind" field.
+func HoldKindEqualFold(v string) predicate.Message {
+	return predicate.Message(sql.FieldEqualFold(FieldHoldKind, v))
+}
+
+// HoldKindContainsFold applies the ContainsFold predicate on the "hold_kind" field.
+func HoldKindContainsFold(v string) predicate.Message {
+	return predicate.Message(sql.FieldContainsFold(FieldHoldKind, v))
+}
+
 // NotReachedEQ applies the EQ predicate on the "not_reached" field.
 func NotReachedEQ(v string) predicate.Message {
 	return predicate.Message(sql.FieldEQ(FieldNotReached, v))
@@ -1485,6 +1635,76 @@ func NotReachedAtNotNil() predicate.Message {
 	return predicate.Message(sql.FieldNotNull(FieldNotReachedAt))
 }
 
+// ChatV2OriginEQ applies the EQ predicate on the "chat_v2_origin" field.
+func ChatV2OriginEQ(v bool) predicate.Message {
+	return predicate.Message(sql.FieldEQ(FieldChatV2Origin, v))
+}
+
+// ChatV2OriginNEQ applies the NEQ predicate on the "chat_v2_origin" field.
+func ChatV2OriginNEQ(v bool) predicate.Message {
+	return predicate.Message(sql.FieldNEQ(FieldChatV2Origin, v))
+}
+
+// FanoutCopyEQ applies the EQ predicate on the "fanout_copy" field.
+func FanoutCopyEQ(v bool) predicate.Message {
+	return predicate.Message(sql.FieldEQ(FieldFanoutCopy, v))
+}
+
+// FanoutCopyNEQ applies the NEQ predicate on the "fanout_copy" field.
+func FanoutCopyNEQ(v bool) predicate.Message {
+	return predicate.Message(sql.FieldNEQ(FieldFanoutCopy, v))
+}
+
+// FanoutPrimaryIDEQ applies the EQ predicate on the "fanout_primary_id" field.
+func FanoutPrimaryIDEQ(v uuid.UUID) predicate.Message {
+	return predicate.Message(sql.FieldEQ(FieldFanoutPrimaryID, v))
+}
+
+// FanoutPrimaryIDNEQ applies the NEQ predicate on the "fanout_primary_id" field.
+func FanoutPrimaryIDNEQ(v uuid.UUID) predicate.Message {
+	return predicate.Message(sql.FieldNEQ(FieldFanoutPrimaryID, v))
+}
+
+// FanoutPrimaryIDIn applies the In predicate on the "fanout_primary_id" field.
+func FanoutPrimaryIDIn(vs ...uuid.UUID) predicate.Message {
+	return predicate.Message(sql.FieldIn(FieldFanoutPrimaryID, vs...))
+}
+
+// FanoutPrimaryIDNotIn applies the NotIn predicate on the "fanout_primary_id" field.
+func FanoutPrimaryIDNotIn(vs ...uuid.UUID) predicate.Message {
+	return predicate.Message(sql.FieldNotIn(FieldFanoutPrimaryID, vs...))
+}
+
+// FanoutPrimaryIDGT applies the GT predicate on the "fanout_primary_id" field.
+func FanoutPrimaryIDGT(v uuid.UUID) predicate.Message {
+	return predicate.Message(sql.FieldGT(FieldFanoutPrimaryID, v))
+}
+
+// FanoutPrimaryIDGTE applies the GTE predicate on the "fanout_primary_id" field.
+func FanoutPrimaryIDGTE(v uuid.UUID) predicate.Message {
+	return predicate.Message(sql.FieldGTE(FieldFanoutPrimaryID, v))
+}
+
+// FanoutPrimaryIDLT applies the LT predicate on the "fanout_primary_id" field.
+func FanoutPrimaryIDLT(v uuid.UUID) predicate.Message {
+	return predicate.Message(sql.FieldLT(FieldFanoutPrimaryID, v))
+}
+
+// FanoutPrimaryIDLTE applies the LTE predicate on the "fanout_primary_id" field.
+func FanoutPrimaryIDLTE(v uuid.UUID) predicate.Message {
+	return predicate.Message(sql.FieldLTE(FieldFanoutPrimaryID, v))
+}
+
+// FanoutPrimaryIDIsNil applies the IsNil predicate on the "fanout_primary_id" field.
+func FanoutPrimaryIDIsNil() predicate.Message {
+	return predicate.Message(sql.FieldIsNull(FieldFanoutPrimaryID))
+}
+
+// FanoutPrimaryIDNotNil applies the NotNil predicate on the "fanout_primary_id" field.
+func FanoutPrimaryIDNotNil() predicate.Message {
+	return predicate.Message(sql.FieldNotNull(FieldFanoutPrimaryID))
+}
+
 // ChannelEQ applies the EQ predicate on the "channel" field.
 func ChannelEQ(v string) predicate.Message {
 	return predicate.Message(sql.FieldEQ(FieldChannel, v))
@@ -1558,81 +1778,6 @@ func ChannelEqualFold(v string) predicate.Message {
 // ChannelContainsFold applies the ContainsFold predicate on the "channel" field.
 func ChannelContainsFold(v string) predicate.Message {
 	return predicate.Message(sql.FieldContainsFold(FieldChannel, v))
-}
-
-// ThreadIDEQ applies the EQ predicate on the "thread_id" field.
-func ThreadIDEQ(v string) predicate.Message {
-	return predicate.Message(sql.FieldEQ(FieldThreadID, v))
-}
-
-// ThreadIDNEQ applies the NEQ predicate on the "thread_id" field.
-func ThreadIDNEQ(v string) predicate.Message {
-	return predicate.Message(sql.FieldNEQ(FieldThreadID, v))
-}
-
-// ThreadIDIn applies the In predicate on the "thread_id" field.
-func ThreadIDIn(vs ...string) predicate.Message {
-	return predicate.Message(sql.FieldIn(FieldThreadID, vs...))
-}
-
-// ThreadIDNotIn applies the NotIn predicate on the "thread_id" field.
-func ThreadIDNotIn(vs ...string) predicate.Message {
-	return predicate.Message(sql.FieldNotIn(FieldThreadID, vs...))
-}
-
-// ThreadIDGT applies the GT predicate on the "thread_id" field.
-func ThreadIDGT(v string) predicate.Message {
-	return predicate.Message(sql.FieldGT(FieldThreadID, v))
-}
-
-// ThreadIDGTE applies the GTE predicate on the "thread_id" field.
-func ThreadIDGTE(v string) predicate.Message {
-	return predicate.Message(sql.FieldGTE(FieldThreadID, v))
-}
-
-// ThreadIDLT applies the LT predicate on the "thread_id" field.
-func ThreadIDLT(v string) predicate.Message {
-	return predicate.Message(sql.FieldLT(FieldThreadID, v))
-}
-
-// ThreadIDLTE applies the LTE predicate on the "thread_id" field.
-func ThreadIDLTE(v string) predicate.Message {
-	return predicate.Message(sql.FieldLTE(FieldThreadID, v))
-}
-
-// ThreadIDContains applies the Contains predicate on the "thread_id" field.
-func ThreadIDContains(v string) predicate.Message {
-	return predicate.Message(sql.FieldContains(FieldThreadID, v))
-}
-
-// ThreadIDHasPrefix applies the HasPrefix predicate on the "thread_id" field.
-func ThreadIDHasPrefix(v string) predicate.Message {
-	return predicate.Message(sql.FieldHasPrefix(FieldThreadID, v))
-}
-
-// ThreadIDHasSuffix applies the HasSuffix predicate on the "thread_id" field.
-func ThreadIDHasSuffix(v string) predicate.Message {
-	return predicate.Message(sql.FieldHasSuffix(FieldThreadID, v))
-}
-
-// ThreadIDIsNil applies the IsNil predicate on the "thread_id" field.
-func ThreadIDIsNil() predicate.Message {
-	return predicate.Message(sql.FieldIsNull(FieldThreadID))
-}
-
-// ThreadIDNotNil applies the NotNil predicate on the "thread_id" field.
-func ThreadIDNotNil() predicate.Message {
-	return predicate.Message(sql.FieldNotNull(FieldThreadID))
-}
-
-// ThreadIDEqualFold applies the EqualFold predicate on the "thread_id" field.
-func ThreadIDEqualFold(v string) predicate.Message {
-	return predicate.Message(sql.FieldEqualFold(FieldThreadID, v))
-}
-
-// ThreadIDContainsFold applies the ContainsFold predicate on the "thread_id" field.
-func ThreadIDContainsFold(v string) predicate.Message {
-	return predicate.Message(sql.FieldContainsFold(FieldThreadID, v))
 }
 
 // ConversationIDEQ applies the EQ predicate on the "conversation_id" field.
@@ -2058,6 +2203,81 @@ func ScheduledEventIDEqualFold(v string) predicate.Message {
 // ScheduledEventIDContainsFold applies the ContainsFold predicate on the "scheduled_event_id" field.
 func ScheduledEventIDContainsFold(v string) predicate.Message {
 	return predicate.Message(sql.FieldContainsFold(FieldScheduledEventID, v))
+}
+
+// TriggerFireIDEQ applies the EQ predicate on the "trigger_fire_id" field.
+func TriggerFireIDEQ(v string) predicate.Message {
+	return predicate.Message(sql.FieldEQ(FieldTriggerFireID, v))
+}
+
+// TriggerFireIDNEQ applies the NEQ predicate on the "trigger_fire_id" field.
+func TriggerFireIDNEQ(v string) predicate.Message {
+	return predicate.Message(sql.FieldNEQ(FieldTriggerFireID, v))
+}
+
+// TriggerFireIDIn applies the In predicate on the "trigger_fire_id" field.
+func TriggerFireIDIn(vs ...string) predicate.Message {
+	return predicate.Message(sql.FieldIn(FieldTriggerFireID, vs...))
+}
+
+// TriggerFireIDNotIn applies the NotIn predicate on the "trigger_fire_id" field.
+func TriggerFireIDNotIn(vs ...string) predicate.Message {
+	return predicate.Message(sql.FieldNotIn(FieldTriggerFireID, vs...))
+}
+
+// TriggerFireIDGT applies the GT predicate on the "trigger_fire_id" field.
+func TriggerFireIDGT(v string) predicate.Message {
+	return predicate.Message(sql.FieldGT(FieldTriggerFireID, v))
+}
+
+// TriggerFireIDGTE applies the GTE predicate on the "trigger_fire_id" field.
+func TriggerFireIDGTE(v string) predicate.Message {
+	return predicate.Message(sql.FieldGTE(FieldTriggerFireID, v))
+}
+
+// TriggerFireIDLT applies the LT predicate on the "trigger_fire_id" field.
+func TriggerFireIDLT(v string) predicate.Message {
+	return predicate.Message(sql.FieldLT(FieldTriggerFireID, v))
+}
+
+// TriggerFireIDLTE applies the LTE predicate on the "trigger_fire_id" field.
+func TriggerFireIDLTE(v string) predicate.Message {
+	return predicate.Message(sql.FieldLTE(FieldTriggerFireID, v))
+}
+
+// TriggerFireIDContains applies the Contains predicate on the "trigger_fire_id" field.
+func TriggerFireIDContains(v string) predicate.Message {
+	return predicate.Message(sql.FieldContains(FieldTriggerFireID, v))
+}
+
+// TriggerFireIDHasPrefix applies the HasPrefix predicate on the "trigger_fire_id" field.
+func TriggerFireIDHasPrefix(v string) predicate.Message {
+	return predicate.Message(sql.FieldHasPrefix(FieldTriggerFireID, v))
+}
+
+// TriggerFireIDHasSuffix applies the HasSuffix predicate on the "trigger_fire_id" field.
+func TriggerFireIDHasSuffix(v string) predicate.Message {
+	return predicate.Message(sql.FieldHasSuffix(FieldTriggerFireID, v))
+}
+
+// TriggerFireIDIsNil applies the IsNil predicate on the "trigger_fire_id" field.
+func TriggerFireIDIsNil() predicate.Message {
+	return predicate.Message(sql.FieldIsNull(FieldTriggerFireID))
+}
+
+// TriggerFireIDNotNil applies the NotNil predicate on the "trigger_fire_id" field.
+func TriggerFireIDNotNil() predicate.Message {
+	return predicate.Message(sql.FieldNotNull(FieldTriggerFireID))
+}
+
+// TriggerFireIDEqualFold applies the EqualFold predicate on the "trigger_fire_id" field.
+func TriggerFireIDEqualFold(v string) predicate.Message {
+	return predicate.Message(sql.FieldEqualFold(FieldTriggerFireID, v))
+}
+
+// TriggerFireIDContainsFold applies the ContainsFold predicate on the "trigger_fire_id" field.
+func TriggerFireIDContainsFold(v string) predicate.Message {
+	return predicate.Message(sql.FieldContainsFold(FieldTriggerFireID, v))
 }
 
 // CreatedEQ applies the EQ predicate on the "created" field.

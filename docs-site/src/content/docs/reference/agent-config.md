@@ -43,7 +43,7 @@ Edits to a template's `env` take effect on an agent's next start. Its job keys a
 | `task_flag` | string | CLI flag name for passing the task (e.g., `--input`). When set, the task is delivered as a flag value instead of a positional argument. |
 | `model` | string | LLM model identifier override. |
 | `thinking_level` | int | Harness-agnostic thinking level from 0 to 100, mapped by the harness-config to a native tier (see [Thinking Level Map](/scion/reference/harness-settings/#thinking-level-map-thinking)). |
-| `message_mode` | string | Hub only: the initial message mode (`none`, `lineage`, `branch`, `project`, `hub`) for agents created from this template when the create request names none. A `none` (sealed) agent still runs the task given at creation, which is passed to the harness at start rather than sent as a message; later messages reach it only from a super-admin (see [Piercing Rules](/scion/reference/messaging-authorization/#piercing-rules)). |
+| `message_mode` | string | Hub only: the initial message mode (`none`, `owner`, `direct`, `tree`, `project`, `hub`) for agents created from this template when the create request names none. A `none` (sealed) agent still runs the task given at creation, which is passed to the harness at start rather than sent as a message; later messages reach it only from a super-admin (see [Piercing Rules](/scion/reference/messaging-authorization/#piercing-rules)). |
 
 :::caution[Harness Field Deprecated]
 The `harness` field is no longer supported in `scion-agent.yaml`. Templates must be harness-agnostic. Use `default_harness_config` to specify a preferred harness, which can be overridden by users at runtime.
@@ -68,6 +68,18 @@ These platform skills are managed by Scion and do not need to be manually includ
 | `max_duration` | string | Maximum runtime duration (e.g., `"2h"`, `"30m"`). Exceeding this triggers a `LIMITS_EXCEEDED` state and termination. `"0"` means no limit; leave the key out to inherit. |
 
 Each limit has three states: left out (or `null`), which inherits the value from the template chain and then from the hub and broker default limits; an explicit "no limit" (`0` for a count, `"0"` for a duration), which overrides an inherited limit and is never filled by a default; and a limit. A negative count is invalid. Before count limits were typed, a `max_turns: 0` or `max_model_calls: 0` in a template or config file was accepted silently and meant "inherit"; it now means no limit, so remove the key to inherit. A Runtime Broker logs each template that sets a count limit to `0` when it provisions an agent. An explicit count limit of `0` takes effect only on a Runtime Broker that advertises the `unlimitedCountLimits` capability: at create or start an older broker keeps the inherited limit and the Hub warns about it, while a configuration edit (`PATCH /api/v1/agents/:id` or `PATCH /api/v1/projects/:id/agents/:agentId`) that changes `max_turns` or `max_model_calls` to `0` is refused with `422 validation_error` (`unlimited_not_supported_by_broker`, or `broker_unknown` when the agent's Runtime Broker is not registered).
+
+**Hub ceilings (experimental):** with the `agent_policy.limit_ceilings` [experiment](/scion/reference/experiments/) on, a Hub admin can cap each limit Hub-wide in the `agent_limits` settings section (`max_turns`, `max_model_calls`, `max_duration`; left out or empty means no ceiling). While a ceiling is set, every effective value of that limit is between 1 and the ceiling, so "no limit" is not available: a request that asks for more than the ceiling, or for no limit, fails with `400 limit_exceeds_hub_ceiling` (with `field`, `ceiling` and `requested` in the error details), a limit that no setting or default fills gets the ceiling, and the Runtime Broker clamps the limits it resolves to the ceilings. Hub `agent_defaults` limits must fit within the ceilings. Agents can be dispatched only to Runtime Brokers that advertise the `limitCeilings` capability; others are refused with `412` (`limit_ceilings_unsupported`).
+
+**Enforcement boundaries:**
+
+- **Count limits (`max_turns`, `max_model_calls`) are cooperative budget guardrails.** Their counters are tracked inside the container by harness hooks and are not an adversarial security boundary.
+- **Duration (`max_duration`) is enforced externally by the Runtime Broker** when the `agent_policy.duration_backstop` experiment is enabled and an agent launches with a positive effective `max_duration`. At launch, the broker computes an immutable hard-stop deadline (`launch + max_duration + 12m`, comprising a `2m` cooperative shutdown grace plus a `10m` startup allowance for image pull, container/pod creation, in-container git clone, and pre-start hooks so `sciontool`'s cooperative timer normally exits cleanly first) and records it as `scion.dev/run-deadline` (RFC3339 UTC):
+  - **Docker, Podman, Apple Container, Cloud Run Sandbox:** container/sandbox label `scion.dev/run-deadline`.
+  - **Kubernetes:** pod annotation `scion.dev/run-deadline` and `spec.activeDeadlineSeconds` set to the same `max_duration + 12m` budget (because image pull, init containers, and in-container clone all count against a pod's active deadline; kubelet enforces it even if the broker is down).
+  - **Cloud Run Instances:** instance annotation `scion.dev/run-deadline` (Cloud Run Instances has no native hard run-duration timeout, so enforcement relies on the broker sweep).
+  - **Substrate:** stored in the broker's in-memory agent record labels (`scion.dev/run-deadline`), so enforcement covers the run while the broker process is alive and does not survive a broker restart.
+- A 60-second broker sweep stops any running agent whose stamped deadline has passed and reports `activity=limits_exceeded` with reason `max_duration_backstop`. Because the deadline is stored on the runtime object rather than broker memory, enforcement survives broker restarts. Turning `agent_policy.duration_backstop` off stops stamping new launches; already-stamped runs continue to be enforced by the sweeper until they exit.
 
 ### Environment variables (`env`)
 
@@ -119,6 +131,10 @@ resources:
     memory: "2Gi"
   disk: "10Gi"
 ```
+
+Inside the container, `nproc` and `free` report host totals rather than these limits. Docker, Podman and Kubernetes agents get `GOMAXPROCS` and `GOMEMLIMIT` derived from `limits` (unless the agent's `env` sets them), and `sciontool` prints the effective CPU and memory limits in a one-line banner at the top of the tmux `agent` window. See [Effective limits visibility](/scion/reference/orchestrator-settings/#resource-specification-resources).
+
+Docker agent containers are also capped at 4,096 processes and threads (`--pids-limit 4096`), whatever `resources` sets; see the [resource defaults](/scion/reference/orchestrator-settings/#resource-specification-resources).
 
 ### Sidecar Services (`services`)
 

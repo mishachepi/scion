@@ -123,6 +123,23 @@ type DeliverySpec struct {
 	ExtraSubmits int
 	// ExtraSubmitDelay is the wait before each extra submit.
 	ExtraSubmitDelay time.Duration
+	// EscapeJSONSlashCommands, when true, escapes whitespace-preceded
+	// slash-plus-letter tokens (e.g. " /plan", "\n/compact") as "\/" inside
+	// JSON message envelopes before pasting into the harness terminal,
+	// preventing TUI inline slash-command expansion while keeping the JSON
+	// valid. Plain (non-envelope) deliveries are left untouched.
+	EscapeJSONSlashCommands bool
+	// Verify controls post-paste delivery confirmation: "none" (default,
+	// unverified paste) or "hook" (confirm via /tmp/scion-prompt-events).
+	Verify string
+	// VerifyEvents lists the normalised hook events that confirm delivery when
+	// Verify is "hook" (e.g. "prompt-submit", "model-start").
+	VerifyEvents []string
+	// VerifyTimeout bounds the wait for a confirmation hook event after submit.
+	VerifyTimeout time.Duration
+	// Retries is the maximum number of re-paste retries when unconfirmed and
+	// the harness stayed idle.
+	Retries int
 }
 
 // ReadySpec is the resolved form of a harness-config ready block: how the
@@ -140,4 +157,7 @@ type ReadySpec struct {
 	// Timeout is the deadline from launch for the hook strategy; zero for
 	// delay.
 	Timeout time.Duration
+	// PanePattern is an optional Go RE2 regex that the tmux pane capture must
+	// match before the harness counts as ready (AND-ed with Strategy).
+	PanePattern string
 }

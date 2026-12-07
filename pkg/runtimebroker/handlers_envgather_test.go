@@ -1260,7 +1260,7 @@ profiles:
     secrets:
       - key: PROFILE_TOKEN
         description: "Profile token"
-        type: variable
+        type: file
 `
 	srv, _, projectDir := newTestServerWithProjectPath(t, settings)
 
@@ -1307,11 +1307,11 @@ profiles:
 		t.Errorf("expected FILE_CERT type='file', got %q", info.Type)
 	}
 
-	// Check PROFILE_TOKEN has type "variable"
+	// Check PROFILE_TOKEN has type "file"
 	if info, ok := envReqs.SecretInfo["PROFILE_TOKEN"]; !ok {
 		t.Error("expected PROFILE_TOKEN in SecretInfo")
-	} else if info.Type != "variable" {
-		t.Errorf("expected PROFILE_TOKEN type='variable', got %q", info.Type)
+	} else if info.Type != "file" {
+		t.Errorf("expected PROFILE_TOKEN type='file', got %q", info.Type)
 	}
 
 	// ANTHROPIC_API_KEY is a harness key — should have no type (empty string)
@@ -3813,4 +3813,94 @@ profiles:
 	if w.Code != http.StatusAccepted {
 		t.Fatalf("expected 202 (dir-env keys are literal, not expanded against host env), got %d: %s", w.Code, w.Body.String())
 	}
+}
+
+// TestExtractRequiredEnvKeys_Phase2SelectedHarnessConfigOnly verifies
+// ptone/scion#6104: Phase 2 settings-based empty-value env key extraction
+// only marks empty env keys from the selected harness config as required,
+// never from unrelated harness_configs entries.
+func TestExtractRequiredEnvKeys_Phase2SelectedHarnessConfigOnly(t *testing.T) {
+	srv, _, projectDir := newTestServerWithHarnessConfig(t, "claude",
+		"harness: claude\nimage: test-image\nuser: scion\n",
+		`
+schema_version: "1"
+harness_configs:
+  claude:
+    harness: claude
+    env:
+      CLAUDE_EMPTY_KEY: ""
+      CLAUDE_SET_KEY: "present"
+  gemini:
+    harness: gemini
+    env:
+      GEMINI_EMPTY_KEY: ""
+      GEMINI_SET_KEY: "present"
+profiles:
+  default:
+    runtime: mock
+`)
+
+	toSet := func(keys []string) map[string]bool {
+		m := make(map[string]bool, len(keys))
+		for _, k := range keys {
+			m[k] = true
+		}
+		return m
+	}
+
+	t.Run("selects_claude_only", func(t *testing.T) {
+		req := CreateAgentRequest{
+			Name:        "agent-claude",
+			ProjectPath: projectDir,
+			Config: &CreateAgentConfig{
+				HarnessConfig: "claude",
+				Profile:       "default",
+			},
+		}
+		required, _, _, _ := srv.extractRequiredEnvKeys(req, "")
+		got := toSet(required)
+		if !got["CLAUDE_EMPTY_KEY"] {
+			t.Errorf("expected CLAUDE_EMPTY_KEY in required keys, got %v", required)
+		}
+		if got["CLAUDE_SET_KEY"] {
+			t.Errorf("did not expect non-empty CLAUDE_SET_KEY in required keys, got %v", required)
+		}
+		if got["GEMINI_EMPTY_KEY"] {
+			t.Errorf("unselected harness config key GEMINI_EMPTY_KEY leaked into required keys: %v", required)
+		}
+	})
+
+	t.Run("selects_gemini_only", func(t *testing.T) {
+		req := CreateAgentRequest{
+			Name:        "agent-gemini",
+			ProjectPath: projectDir,
+			Config: &CreateAgentConfig{
+				HarnessConfig: "gemini",
+				Profile:       "default",
+			},
+		}
+		required, _, _, _ := srv.extractRequiredEnvKeys(req, "")
+		got := toSet(required)
+		if !got["GEMINI_EMPTY_KEY"] {
+			t.Errorf("expected GEMINI_EMPTY_KEY in required keys, got %v", required)
+		}
+		if got["CLAUDE_EMPTY_KEY"] {
+			t.Errorf("unselected harness config key CLAUDE_EMPTY_KEY leaked into required keys: %v", required)
+		}
+	})
+
+	t.Run("no_harness_config_selected", func(t *testing.T) {
+		req := CreateAgentRequest{
+			Name:        "agent-none",
+			ProjectPath: projectDir,
+			Config: &CreateAgentConfig{
+				Profile: "default",
+			},
+		}
+		required, _, _, _ := srv.extractRequiredEnvKeys(req, "")
+		got := toSet(required)
+		if got["CLAUDE_EMPTY_KEY"] || got["GEMINI_EMPTY_KEY"] {
+			t.Errorf("expected no harness_configs env keys when no harness config is selected, got %v", required)
+		}
+	})
 }

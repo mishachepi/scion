@@ -22,28 +22,6 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/observability/ssemetrics"
 )
 
-type heartbeatTriggerKey struct{}
-
-// WithHeartbeatTrigger marks ctx so that an agent status event published
-// with it counts as trigger=heartbeat in scion.hub.events.published. The
-// heartbeat paths set it: an agent heartbeat report with nothing else in it,
-// and the Runtime Broker heartbeat loop. It changes nothing but the count.
-func WithHeartbeatTrigger(ctx context.Context) context.Context {
-	return context.WithValue(ctx, heartbeatTriggerKey{}, true)
-}
-
-// Trigger returns the scion.hub.events.published trigger for a publish made
-// with ctx: ssemetrics.TriggerHeartbeat if WithHeartbeatTrigger marked it,
-// ssemetrics.TriggerChange otherwise.
-func Trigger(ctx context.Context) string {
-	if ctx != nil {
-		if v, _ := ctx.Value(heartbeatTriggerKey{}).(bool); v {
-			return ssemetrics.TriggerHeartbeat
-		}
-	}
-	return ssemetrics.TriggerChange
-}
-
 // subjectIDPosition is the token position of the resource id in subjects of
 // each category, keyed by the category's leading tokens. Categories absent
 // here carry no id (admin.*, notification.*, conduit.*).
@@ -114,5 +92,19 @@ func (c *PublishCounter) SetMetrics(rec ssemetrics.Recorder) {
 func (c *PublishCounter) Count(subject, trigger string) {
 	if b := c.rec.Load(); b != nil {
 		b.rec.IncPublished(context.Background(), SubjectClass(subject), trigger)
+	}
+}
+
+// CountDropped counts one event dropped because a subscriber buffer was full.
+func (c *PublishCounter) CountDropped(subject string) {
+	if b := c.rec.Load(); b != nil {
+		b.rec.IncDropped(context.Background(), SubjectClass(subject))
+	}
+}
+
+// CountSubscriberEvicted counts one stalled subscriber evicted from the event bus.
+func (c *PublishCounter) CountSubscriberEvicted(reason string) {
+	if b := c.rec.Load(); b != nil {
+		b.rec.IncSubscribersEvicted(context.Background(), reason)
 	}
 }

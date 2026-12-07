@@ -26,6 +26,9 @@ import (
 // RefScheme prefixes an artifact reference: scion://artifact/<id>[@<seq>].
 const RefScheme = "scion://artifact/"
 
+// AttachmentRefScheme prefixes an attachment reference: scion://attachment/<id>.
+const AttachmentRefScheme = "scion://attachment/"
+
 // FormatRef returns the reference string of an artifact, pinned to version
 // seq when seq > 0.
 func FormatRef(id string, seq int) string {
@@ -35,8 +38,38 @@ func FormatRef(id string, seq int) string {
 	return RefScheme + id
 }
 
+// FormatAttachmentRef returns the canonical reference string of an attachment.
+func FormatAttachmentRef(id string) string {
+	return AttachmentRefScheme + id
+}
+
 // ErrBadRef is returned by ParseRef for a malformed reference.
 var ErrBadRef = errors.New("artifact reference must be scion://artifact/<id>[@<seq>] or a bare id")
+
+// ErrBadAttachmentRef is returned by ParseAttachmentRef for a malformed
+// attachment reference.
+var ErrBadAttachmentRef = errors.New("attachment reference must be scion://attachment/<id>")
+
+// IsAttachmentRef reports whether ref starts with AttachmentRefScheme
+// (ignoring surrounding space).
+func IsAttachmentRef(ref string) bool {
+	return strings.HasPrefix(strings.TrimSpace(ref), AttachmentRefScheme)
+}
+
+// ParseAttachmentRef parses scion://attachment/<id>. The id must be a UUID in
+// its canonical 36-character form (any case); the returned id is lowercase.
+func ParseAttachmentRef(ref string) (string, error) {
+	s := strings.TrimSpace(ref)
+	id, ok := strings.CutPrefix(s, AttachmentRefScheme)
+	if !ok {
+		return "", ErrBadAttachmentRef
+	}
+	u, perr := uuid.Parse(id)
+	if perr != nil || len(id) != 36 {
+		return "", ErrBadAttachmentRef
+	}
+	return u.String(), nil
+}
 
 // ParseRef parses scion://artifact/<id>[@<seq>] or a bare <id>[@<seq>].
 // seq is 0 when the reference names the current version. The id must be a
@@ -87,6 +120,12 @@ type ArtifactResponse struct {
 	// a steward, or an owner or admin of its home project (the custodian
 	// clause), each a user whose credential permits artifact.manage there.
 	CanRetire bool `json:"canRetire,omitempty"`
+	// CanTransfer, on a GET of the artifact or of one of its versions, is
+	// true when hub.artifacts_transfer is on, the owner is an agent, the
+	// caller holds a steward authority with a session or dev credential, and
+	// the live-owner rule passes. Advisory only; POST /{id}/transfer decides
+	// again.
+	CanTransfer bool `json:"canTransfer,omitempty"`
 	// CanPublish, on a GET of the artifact or of one of its versions, is
 	// true when the caller may publish new versions of it of any kind
 	// (edit, upload or review; see canWriteErr): the decision POST
@@ -111,6 +150,52 @@ type ArtifactResponse struct {
 	// woken, or remains suspended (ptone/scion#8946). Omitted for running
 	// agents and non-agent owners.
 	ReviewDelivery *ReviewDeliveryInfo `json:"reviewDelivery,omitempty"`
+	// ReviewState, on a GET of the artifact or of one of its versions,
+	// reports the artifact's review state for the caller (ptone/scion#9296).
+	// RequestedOfMe is populated only while hub.artifacts_review_requests is on;
+	// MyDraft and DraftsInProgress are populated only while
+	// hub.artifacts_review_drafts is on.
+	ReviewState *ReviewStateInfo `json:"reviewState,omitempty"`
+}
+
+// ReviewDraftSummary describes the caller's saved review draft on an artifact
+// without exposing its body or note.
+type ReviewDraftSummary struct {
+	Base    int       `json:"base"`
+	SavedAt time.Time `json:"savedAt"`
+}
+
+// ReviewStateInfo carries viewer-specific review state on ArtifactResponse.
+type ReviewStateInfo struct {
+	ReviewOnLatest   bool                `json:"reviewOnLatest"`
+	RequestedOfMe    *ReviewRequestInfo  `json:"requestedOfMe,omitempty"`
+	MyDraft          *ReviewDraftSummary `json:"myDraft,omitempty"`
+	DraftsInProgress int                 `json:"draftsInProgress,omitempty"`
+}
+
+// ReviewRequestPrincipal identifies a reviewer or requester in API responses.
+type ReviewRequestPrincipal struct {
+	Kind        string `json:"kind,omitempty"`
+	Ref         string `json:"ref"`
+	DisplayName string `json:"displayName,omitempty"`
+}
+
+// ReviewRequestInfo is the JSON representation of one artifact review request.
+type ReviewRequestInfo struct {
+	ID                string                 `json:"id"`
+	Reviewer          ReviewRequestPrincipal `json:"reviewer"`
+	Requester         ReviewRequestPrincipal `json:"requester"`
+	RequestedSeq      int                    `json:"requestedSeq"`
+	Note              string                 `json:"note,omitempty"`
+	Access            string                 `json:"access"`
+	State             string                 `json:"state"`
+	ResponseNote      string                 `json:"responseNote,omitempty"`
+	ResolvedSeq       *int                   `json:"resolvedSeq,omitempty"`
+	CreatedAt         time.Time              `json:"createdAt"`
+	RemindedAt        *time.Time             `json:"remindedAt,omitempty"`
+	ResolvedAt        *time.Time             `json:"resolvedAt,omitempty"`
+	ReviewerCanReview *bool                  `json:"reviewerCanReview,omitempty"`
+	InDraft           bool                   `json:"inDraft,omitempty"`
 }
 
 // ReviewDeliveryStatus values describe what happened to the review notice
@@ -139,9 +224,15 @@ type ReviewDeliveryInfo struct {
 // (append a pending version). Title, Key and Scope apply to the first form
 // only.
 type CreateVersionRequest struct {
-	Title string `json:"title,omitempty"`
-	Key   string `json:"key,omitempty"`
-	Scope string `json:"scope,omitempty"`
+	// FromAttachment, when set on POST /api/v1/artifacts, publishes an
+	// existing attachment as an artifact version by reference with no bytes
+	// copied (ptone/scion#4599).
+	FromAttachment string `json:"fromAttachment,omitempty"`
+	Title          string `json:"title,omitempty"`
+	Key            string `json:"key,omitempty"`
+	Scope          string `json:"scope,omitempty"`
+	// ScopeRef is an alias for Scope used by fromAttachment requests.
+	ScopeRef string `json:"scopeRef,omitempty"`
 	// Kind is the version kind; "" means publish.
 	Kind  string `json:"kind,omitempty"`
 	Entry string `json:"entry"`
@@ -258,6 +349,12 @@ type ArtifactInfo struct {
 	// (a deleted agent or user; see the owner liveness reconciler). The
 	// artifact is otherwise unchanged.
 	OwnerDeleted bool `json:"ownerDeleted,omitempty"`
+	// FormerOwnerKind, FormerOwnerRef and TransferredAt record the most
+	// recent ownership transfer of the artifact, omitted when never
+	// transferred. Read-gated alongside the rest of ArtifactInfo.
+	FormerOwnerKind string     `json:"formerOwnerKind,omitempty"`
+	FormerOwnerRef  string     `json:"formerOwnerRef,omitempty"`
+	TransferredAt   *time.Time `json:"transferredAt,omitempty"`
 }
 
 // VersionInfo describes one version and its files.
@@ -274,6 +371,20 @@ type VersionInfo struct {
 	CreatedAt     time.Time  `json:"createdAt"`
 	State         string     `json:"state"`
 	Files         []FileInfo `json:"files,omitempty"`
+	// SourceAttachmentID is the attachment id this version was published
+	// from by reference, omitted for ordinary publishes (ptone/scion#4599).
+	SourceAttachmentID string `json:"sourceAttachmentId,omitempty"`
+	// SourceMessageID is the message id the source attachment was sent in,
+	// populated only when the viewer may read that message.
+	SourceMessageID string `json:"sourceMessageId,omitempty"`
+	// SourceConversationKey is the web chat conversation key (topic/thread id
+	// or "dm:...") of the source message, populated only under the same viewer
+	// gate as SourceMessageID.
+	SourceConversationKey string `json:"sourceConversationKey,omitempty"`
+	// SourceProjectID is the owning project id of a project-thread source
+	// message (empty for DMs), populated only under the same viewer gate as
+	// SourceMessageID.
+	SourceProjectID string `json:"sourceProjectId,omitempty"`
 }
 
 // FileInfo describes one file of a version.
@@ -295,7 +406,10 @@ func artifactInfo(a *Artifact) ArtifactInfo {
 		ID: a.ID, Ref: FormatRef(a.ID, 0), ScopeKind: a.ScopeKind, ScopeRef: a.ScopeRef,
 		OwnerKind: a.OwnerKind, OwnerRef: a.OwnerRef, Key: a.Key, Title: a.Title,
 		CurrentSeq: a.CurrentSeq, ExpiresAt: a.ExpiresAt, CreatedAt: a.CreatedAt, UpdatedAt: a.UpdatedAt,
-		OwnerDeleted: a.OrphanedAt != nil,
+		OwnerDeleted:    a.OrphanedAt != nil,
+		FormerOwnerKind: a.FormerOwnerKind,
+		FormerOwnerRef:  a.FormerOwnerRef,
+		TransferredAt:   a.TransferredAt,
 	}
 }
 
@@ -304,6 +418,7 @@ func versionInfo(v *Version, files []File) *VersionInfo {
 		Seq: v.Seq, Ref: FormatRef(v.ArtifactID, v.Seq), Kind: v.Kind, EntryPath: v.EntryPath, Note: v.Note,
 		TotalBytes: v.TotalBytes, FileCount: v.FileCount, CreatedByKind: v.CreatedByKind,
 		CreatedByRef: v.CreatedByRef, CreatedAt: v.CreatedAt, State: v.State, Files: []FileInfo{},
+		SourceAttachmentID: v.SourceAttachmentID,
 	}
 	for _, f := range files {
 		fi := FileInfo{Path: f.Path, Size: f.Size, SHA256: f.SHA256, MediaType: f.MediaType}

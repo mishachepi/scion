@@ -40,9 +40,13 @@ and it is the default conduit relay instance ID. If `hub.extraEnv` already sets
 
 The hub pod runs the Hub and the Runtime Broker in one process. The chart sets the
 pod's `terminationGracePeriodSeconds` to 45 (`hub.terminationGracePeriodSeconds`)
-instead of the Kubernetes default of 30. On shutdown the broker spends up to 10
-seconds ending the agent launches in progress, out of a 30-second shutdown budget, and
-the extra time lets the rest of the shutdown finish before the pod is killed. See
+instead of the Kubernetes default of 30, and renders `server.hub.conduit.shutdown_grace`
+with a 10-second margin (`35s` by default, clamped to `1s` when
+`terminationGracePeriodSeconds` is 10 or less) so the whole-process shutdown budget
+fits inside the pod grace period (respecting an explicit override in `config.extra` or
+`SCION_SERVER_HUB_CONDUIT_SHUTDOWNGRACE` in `hub.extraEnv`). On shutdown the broker
+spends up to 10 seconds ending the agent launches in progress, and the extra time lets
+the rest of the shutdown finish before the pod is killed. See
 [Broker restarts during a launch](/scion/reference/server-config/#asynchronous-agent-create).
 
 The chart does **not** create an Ingress, Gateway, load balancer, IAP
@@ -85,10 +89,10 @@ image expects. A value of 0 for either is refused. The chart needs the non-root
 `hub-gke` stage of the repository's root `Dockerfile`, which also embeds the web
 UI.
 
-:::danger[Do not use the published scion-hub image]
-The published `scion-hub` image (built from `image-build/hub/Dockerfile`) runs
-as root and is built without the web UI. Under this chart it fails pod admission
-because of `runAsNonRoot`.
+:::danger[Do not use the published scion-hub-dev image]
+The published `scion-hub-dev` image (built from `image-build/hub/Dockerfile`,
+formerly named `scion-hub`) runs as root and is built without the web UI. Under
+this chart it fails pod admission because of `runAsNonRoot`.
 :::
 
 `image-build/cloudbuild-hub-gke.yaml` builds the `hub-gke` stage for
@@ -293,8 +297,29 @@ sign in.
 ingress connects to the Hub from, rendered as `server.trusted_proxies` in the
 Hub settings Secret. When empty (the default), the key is omitted: the Hub
 honours no forwarded client address for per-IP rate limits or audit records,
-and its Runtime Broker transport check trusts only loopback. See
+and its Runtime Broker transport check trusts only loopback. For a GKE global
+external Application Load Balancer (`modules/hub-lb`), list Google's documented
+health-check and ALB proxy ranges (`130.211.0.0/22` and `35.191.0.0/16`). See
 [Runtime Broker transport and trusted proxies](/scion/reference/server-config/#runtime-broker-transport-and-trusted-proxies).
+
+### Public ingress
+
+`hub.publicIngress` configures the Hub's optional non-IAP public ingress origin
+(rendered as `server.hub.public_ingress` in `settings.yaml`, active when the
+`hub.public_ingress` experiment is enabled):
+
+```yaml
+hub:
+  publicIngress:
+    url: https://public.example.com
+    disabledCategories: [] # optional narrowing: health, oidc, webhooks
+```
+
+Traffic arrives on the existing single `hub.webPort` listener (`:8080`) with
+`Host` pinned by the front door (for example `modules/hub-lb`'s
+`host_rewrite`); no second container or Service port is created. Pair this with
+`hub.trustedProxies` so per-IP webhook rate limits key on real caller IPs. See
+[Proxy Auth (Google IAP) — Public unauthenticated ingress](/scion/hosted/ha/auth-proxy-iap/#public-unauthenticated-ingress-webhooks-oidc-health-probes).
 
 ### Example: HA hosted values
 
@@ -481,14 +506,16 @@ to a non-loopback relay listener set through `config.extra` with
 and a pre-release sorts below its release) and a `nightly-YYYYMMDD` tag by date;
 a tag that starts like a version but is not valid semver, or has a version
 number longer than 19 digits, is refused. An `image.digest`, or a tag that is
-not a version (such as `latest`), cannot be checked: the render is allowed,
-`NOTES.txt` prints a warning, and the Deployment is annotated
+not a version (such as `latest`), cannot be checked and fails the render unless
+you explicitly acknowledge it with `conduit.internalTls.allowUnverifiedImage:
+true` (this does not bypass known-old version tags). When acknowledged,
+`NOTES.txt` still prints a warning and the Deployment is annotated
 `scion.io/relay-tls-image-check: unverified`. Check such an image yourself.
 The floor is `nightly-20261029` for a nightly tag and `v0.3.0-preview.5` for a
 release tag. The chart's `appVersion` (the default image tag) is below the
 floor, so with relay TLS on (the default above one replica), set `image.tag` to
 `nightly-20261029` or later or to a release at or after `v0.3.0-preview.5`, or
-set `image.digest`.
+set `image.digest` together with `conduit.internalTls.allowUnverifiedImage: true`.
 
 **Rolling back.** Hub releases before `v0.3.0-preview.5` (or `nightly-20261029`)
 ignore the `internal_tls_*` settings and would serve this listener in plaintext.

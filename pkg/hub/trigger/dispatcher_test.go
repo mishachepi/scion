@@ -19,8 +19,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"maps"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -45,11 +47,12 @@ import (
 )
 
 type fakeCore struct {
-	enabled           atomic.Bool
-	githubDisabled    atomic.Bool
-	admitFn           func(ctx, itemCtx context.Context) (context.Context, context.Context, func(), bool)
-	fireFn            func(ctx context.Context, req hubfire.FireRequest) hubfire.FireOutcome
-	authorizeSourceFn func(ctx context.Context, ev *store.TriggerEvent) (bool, error)
+	enabled                  atomic.Bool
+	githubDisabled           atomic.Bool
+	admitFn                  func(ctx, itemCtx context.Context) (context.Context, context.Context, func(), bool)
+	fireFn                   func(ctx context.Context, req hubfire.FireRequest) hubfire.FireOutcome
+	authorizeSourceFn        func(ctx context.Context, ev *store.TriggerEvent) (bool, error)
+	checkRecordedAuthorityFn func(ctx context.Context, tr *store.Trigger) (string, error)
 }
 
 func (c *fakeCore) Fire(ctx context.Context, req hubfire.FireRequest) hubfire.FireOutcome {
@@ -82,6 +85,13 @@ func (c *fakeCore) AuthorizeEventSource(ctx context.Context, ev *store.TriggerEv
 		return c.authorizeSourceFn(ctx, ev)
 	}
 	return true, nil
+}
+
+func (c *fakeCore) CheckRecordedAuthority(ctx context.Context, tr *store.Trigger) (string, error) {
+	if c.checkRecordedAuthorityFn != nil {
+		return c.checkRecordedAuthorityFn(ctx, tr)
+	}
+	return "", nil
 }
 
 type nopLease struct{}
@@ -121,11 +131,32 @@ func (m *memTriggerStore) ListWebhookEndpoints(context.Context, store.WebhookEnd
 	return &store.ListResult[store.WebhookEndpoint]{}, nil
 }
 func (m *memTriggerStore) CountWebhookEndpoints(context.Context, string) (int, error) { return 0, nil }
+func (m *memTriggerStore) CountBoundWebhookEndpoints(context.Context, string, string) (int, error) {
+	return 0, nil
+}
+func (m *memTriggerStore) UpdateWebhookEndpoint(context.Context, *store.WebhookEndpoint, store.WebhookEndpointFieldMask) error {
+	return nil
+}
+func (m *memTriggerStore) RotateWebhookEndpointSecret(context.Context, string, string, int, time.Time) (*store.WebhookEndpoint, error) {
+	return nil, store.ErrNotFound
+}
 func (m *memTriggerStore) FlushWebhookEndpointCounters(context.Context, string, int, int, *time.Time) error {
 	return nil
 }
 func (m *memTriggerStore) DeleteWebhookEndpoint(context.Context, string, string) ([]string, []string, error) {
 	return nil, nil, nil
+}
+func (m *memTriggerStore) DeleteWebhookEndpointForBoundAgent(context.Context, string, string, string) ([]string, []string, []string, error) {
+	return nil, nil, nil, nil
+}
+func (m *memTriggerStore) UnbindWebhookEndpointForAgent(context.Context, string, string, string) (bool, error) {
+	return false, nil
+}
+func (m *memTriggerStore) PurgeExpiredRotatedWebhookSecrets(context.Context, time.Time, time.Duration) (int, error) {
+	return 0, nil
+}
+func (m *memTriggerStore) ListOrphanedBoundWebhookEndpoints(context.Context, int) ([]store.WebhookEndpoint, error) {
+	return nil, nil
 }
 func (m *memTriggerStore) CreateTrigger(_ context.Context, tr *store.Trigger) error {
 	m.mu.Lock()
@@ -198,7 +229,7 @@ func (m *memTriggerStore) RecordTriggerFire(_ context.Context, id string, firedA
 	for _, tr := range m.triggers {
 		if tr.ID == id {
 			tr.FireCount++
-			if status == store.TriggerFireStatusFailed || status == store.TriggerFireStatusRefused {
+			if status == store.TriggerFireStatusFailed || status == store.TriggerFireStatusRefused || status == store.TriggerFireStatusExpired {
 				tr.ErrorCount++
 			}
 			t := firedAt
@@ -207,6 +238,108 @@ func (m *memTriggerStore) RecordTriggerFire(_ context.Context, id string, firedA
 			tr.LastFireError = errMsg
 			return nil
 		}
+	}
+	return store.ErrNotFound
+}
+func (m *memTriggerStore) FlushTriggerEventCounters(_ context.Context, triggerID, eventID string, firedAt time.Time, status, errMsg string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	isErr := func(s string) bool {
+		return s == store.TriggerFireStatusFailed || s == store.TriggerFireStatusRefused || s == store.TriggerFireStatusExpired
+	}
+	isTerm := func(s string) bool {
+		return s == store.TriggerFireStatusFired || s == store.TriggerFireStatusFailed || s == store.TriggerFireStatusRefused || s == store.TriggerFireStatusSkipped || s == store.TriggerFireStatusExpired
+	}
+	var (
+		alreadyCounted       bool
+		priorFlushedError    bool
+		unflushedErrStatus   string
+		unflushedErrMsg      string
+		unflushedErrAt       time.Time
+		firstUnflushedStatus string
+		firstUnflushedErr    string
+		firstUnflushedAt     time.Time
+		terminalUnflushed    []*store.TriggerFire
+	)
+	for _, f := range m.byFireID {
+		if f.TriggerID != triggerID || f.EventID != eventID {
+			continue
+		}
+		if f.CounterFlushed {
+			alreadyCounted = true
+			if isErr(f.Status) {
+				priorFlushedError = true
+			}
+			continue
+		}
+		if !isTerm(f.Status) {
+			continue
+		}
+		terminalUnflushed = append(terminalUnflushed, f)
+		var fAt time.Time
+		if f.FinishedAt != nil {
+			fAt = f.FinishedAt.UTC()
+		}
+		if firstUnflushedStatus == "" {
+			firstUnflushedStatus = f.Status
+			firstUnflushedErr = f.Error
+			firstUnflushedAt = fAt
+		}
+		if isErr(f.Status) && unflushedErrStatus == "" {
+			unflushedErrStatus = f.Status
+			unflushedErrMsg = f.Error
+			unflushedErrAt = fAt
+		}
+	}
+	if len(terminalUnflushed) == 0 && status == "" {
+		return nil
+	}
+	effStatus, effErr, effAt := status, errMsg, firedAt.UTC()
+	if !isErr(effStatus) && unflushedErrStatus != "" {
+		effStatus = unflushedErrStatus
+		effErr = unflushedErrMsg
+		if effAt.IsZero() {
+			effAt = unflushedErrAt
+		}
+	}
+	if effStatus == "" {
+		effStatus = firstUnflushedStatus
+		effErr = firstUnflushedErr
+		if effAt.IsZero() {
+			effAt = firstUnflushedAt
+		}
+	}
+	if effAt.IsZero() {
+		effAt = time.Now().UTC()
+	}
+	for _, tr := range m.triggers {
+		if tr.ID != triggerID {
+			continue
+		}
+		if !alreadyCounted {
+			tr.FireCount++
+			if isErr(effStatus) {
+				tr.ErrorCount++
+			}
+			if tr.LastFireAt == nil || effAt.After(*tr.LastFireAt) {
+				t := effAt
+				tr.LastFireAt = &t
+				tr.LastFireStatus = effStatus
+				tr.LastFireError = effErr
+			}
+		} else if isErr(effStatus) && !priorFlushedError {
+			tr.ErrorCount++
+			if tr.LastFireAt == nil || !effAt.Before(*tr.LastFireAt) {
+				t := effAt
+				tr.LastFireAt = &t
+				tr.LastFireStatus = effStatus
+				tr.LastFireError = effErr
+			}
+		}
+		for _, f := range terminalUnflushed {
+			f.CounterFlushed = true
+		}
+		return nil
 	}
 	return store.ErrNotFound
 }
@@ -306,7 +439,7 @@ func (m *memTriggerStore) ReconcileOrphanedPendingTriggerEvents(context.Context,
 func (m *memTriggerStore) ClaimTriggerFire(_ context.Context, fire *store.TriggerFire) (bool, *store.TriggerFire, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	key := fire.EventID + "|" + fire.TriggerID
+	key := fmt.Sprintf("%s|%s|%d", fire.EventID, fire.TriggerID, fire.ActionIndex)
 	if ex, exists := m.fires[key]; exists {
 		cp := *ex
 		return false, &cp, nil
@@ -324,7 +457,7 @@ func (m *memTriggerStore) ClaimTriggerFireSubjectSkip(_ context.Context, fire *s
 	m.claimSubjectSkipCalls.Add(1)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	key := fire.EventID + "|" + fire.TriggerID
+	key := fmt.Sprintf("%s|%s|%d", fire.EventID, fire.TriggerID, fire.ActionIndex)
 	if ex, exists := m.fires[key]; exists {
 		cp := *ex
 		return false, false, &cp, nil
@@ -332,6 +465,7 @@ func (m *memTriggerStore) ClaimTriggerFireSubjectSkip(_ context.Context, fire *s
 	busy := false
 	for _, f := range m.byFireID {
 		if f.TriggerID == fire.TriggerID &&
+			f.ActionIndex == fire.ActionIndex &&
 			f.Subject == fire.Subject &&
 			f.Status == store.TriggerFireStatusFiring &&
 			f.LeaseUntil.After(now.UTC()) {
@@ -362,7 +496,7 @@ func (m *memTriggerStore) ClaimTriggerFireCoalescing(_ context.Context, fire *st
 	if leaseHorizon <= 0 {
 		leaseHorizon = trigger.FireLeaseHorizon
 	}
-	key := fire.EventID + "|" + fire.TriggerID
+	key := fmt.Sprintf("%s|%s|%d", fire.EventID, fire.TriggerID, fire.ActionIndex)
 	if ex, exists := m.fires[key]; exists {
 		if ex.Status == store.TriggerFireStatusCoalescing || ex.Status == store.TriggerFireStatusDeferred {
 			if ex.NotBefore != nil && ex.NotBefore.UTC().After(now) {
@@ -370,6 +504,7 @@ func (m *memTriggerStore) ClaimTriggerFireCoalescing(_ context.Context, fire *st
 				return false, false, nil, &cp, nil
 			}
 			ex.Status = store.TriggerFireStatusFiring
+			ex.Error = ""
 			ex.LeaseUntil = now.Add(leaseHorizon)
 			cp := *ex
 			*fire = cp
@@ -393,7 +528,7 @@ func (m *memTriggerStore) ClaimTriggerFireCoalescing(_ context.Context, fire *st
 		isPendingOrReaped := f.Status == store.TriggerFireStatusCoalescing ||
 			f.Status == store.TriggerFireStatusDeferred ||
 			(f.Status == store.TriggerFireStatusFailed && (f.Error == trigger.ErrFireReapedDuringCoalesce || f.Error == trigger.ErrFireReapedDuringDefer))
-		if f.TriggerID == fire.TriggerID && f.Subject == fire.Subject && isPendingOrReaped {
+		if f.TriggerID == fire.TriggerID && f.ActionIndex == fire.ActionIndex && f.Subject == fire.Subject && isPendingOrReaped {
 			f.Status = store.TriggerFireStatusSkipped
 			f.Error = coalesceError
 			fin := now
@@ -411,7 +546,7 @@ func (m *memTriggerStore) ClaimTriggerFireCoalescing(_ context.Context, fire *st
 	*fire = cp
 	return true, false, superseded, nil, nil
 }
-func (m *memTriggerStore) DeferTriggerFire(_ context.Context, id string, deferredAt, notBefore, leaseUntil time.Time) (bool, error) {
+func (m *memTriggerStore) DeferTriggerFire(_ context.Context, id string, deferredAt, notBefore, leaseUntil time.Time, errMsg string) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	f, ok := m.byFireID[id]
@@ -419,6 +554,7 @@ func (m *memTriggerStore) DeferTriggerFire(_ context.Context, id string, deferre
 		return false, nil
 	}
 	f.Status = store.TriggerFireStatusDeferred
+	f.Error = errMsg
 	if f.DeferredAt == nil && !deferredAt.IsZero() {
 		da := deferredAt.UTC()
 		f.DeferredAt = &da
@@ -457,10 +593,19 @@ func (m *memTriggerStore) FinishPendingTriggerFire(_ context.Context, id, status
 	return true, nil
 }
 func (m *memTriggerStore) FinishTriggerFire(_ context.Context, id, status, resultRef, targetAgentID, errMsg string, finishedAt time.Time) (bool, error) {
+	return m.finishTriggerFire(id, status, resultRef, targetAgentID, errMsg, finishedAt, nil)
+}
+func (m *memTriggerStore) FinishClaimedTriggerFire(_ context.Context, id, status, resultRef, targetAgentID, errMsg string, finishedAt time.Time, expectedAttempts int) (bool, error) {
+	return m.finishTriggerFire(id, status, resultRef, targetAgentID, errMsg, finishedAt, &expectedAttempts)
+}
+func (m *memTriggerStore) finishTriggerFire(id, status, resultRef, targetAgentID, errMsg string, finishedAt time.Time, expectedAttempts *int) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	f, ok := m.byFireID[id]
 	if !ok || f.Status != store.TriggerFireStatusFiring {
+		return false, nil
+	}
+	if expectedAttempts != nil && f.Attempts != *expectedAttempts {
 		return false, nil
 	}
 	f.Status = status
@@ -472,6 +617,118 @@ func (m *memTriggerStore) FinishTriggerFire(_ context.Context, id, status, resul
 	t := finishedAt
 	f.FinishedAt = &t
 	return true, nil
+}
+func (m *memTriggerStore) ParkTriggerFireWaiting(_ context.Context, id, projectID, targetAgentID, errMsg string, waitUntil time.Time, maxPerTarget, maxPerProject int) (bool, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if maxPerTarget > 0 || maxPerProject > 0 {
+		var targetCount, projCount int
+		for _, f := range m.byFireID {
+			if f.Status != store.TriggerFireStatusWaiting {
+				continue
+			}
+			if f.TargetAgentID == targetAgentID {
+				targetCount++
+			}
+			if f.ProjectID == projectID {
+				projCount++
+			}
+		}
+		if (maxPerTarget > 0 && targetCount >= maxPerTarget) || (maxPerProject > 0 && projCount >= maxPerProject) {
+			return false, true, nil
+		}
+	}
+	f, ok := m.byFireID[id]
+	if !ok || f.Status != store.TriggerFireStatusFiring {
+		return false, false, nil
+	}
+	f.Status = store.TriggerFireStatusWaiting
+	f.DeliveryStartedAt = nil
+	f.TargetAgentID = targetAgentID
+	wu := waitUntil.UTC()
+	f.WaitUntil = &wu
+	f.Attempts = 1
+	f.Error = errMsg
+	f.FinishedAt = nil
+	return true, false, nil
+}
+func (m *memTriggerStore) FinishWaitingTriggerFire(_ context.Context, id, status, resultRef, targetAgentID, errMsg string, finishedAt time.Time, attempts int) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	f, ok := m.byFireID[id]
+	if !ok || f.Status != store.TriggerFireStatusWaiting {
+		return false, nil
+	}
+	f.Status = status
+	f.ResultRef = resultRef
+	if targetAgentID != "" {
+		f.TargetAgentID = targetAgentID
+	}
+	f.Error = errMsg
+	if attempts > 0 {
+		f.Attempts = attempts
+	}
+	t := finishedAt
+	f.FinishedAt = &t
+	return true, nil
+}
+func (m *memTriggerStore) ClaimWaitingTriggerFire(_ context.Context, id string, attempts int, leaseUntil time.Time) (bool, error) {
+	if leaseUntil.IsZero() || attempts <= 0 {
+		return false, store.ErrInvalidInput
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	f, ok := m.byFireID[id]
+	if !ok || f.Status != store.TriggerFireStatusWaiting || f.Attempts != attempts-1 || f.DeliveryStartedAt != nil {
+		return false, nil
+	}
+	f.Status = store.TriggerFireStatusFiring
+	f.ExecutorKind = store.TriggerFireExecutorKindTriggerRetryDrainer
+	f.LeaseUntil = leaseUntil.UTC()
+	f.FinishedAt = nil
+	f.Attempts = attempts
+	return true, nil
+}
+func (m *memTriggerStore) StartTriggerFireDelivery(_ context.Context, id string, expectedAttempts int, now time.Time) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	f, ok := m.byFireID[id]
+	if !ok || f.Status != store.TriggerFireStatusFiring {
+		return false, nil
+	}
+	now = now.UTC().Truncate(time.Microsecond)
+	if !f.LeaseUntil.After(now) || f.Attempts != expectedAttempts || f.DeliveryStartedAt != nil {
+		return false, nil
+	}
+	f.DeliveryStartedAt = &now
+	return true, nil
+}
+func (m *memTriggerStore) ReturnFiringTriggerFireToWaiting(_ context.Context, id string, expectedAttempts int, errMsg string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	f, ok := m.byFireID[id]
+	if !ok || f.Status != store.TriggerFireStatusFiring || f.Attempts != expectedAttempts {
+		return false, nil
+	}
+	f.Status = store.TriggerFireStatusWaiting
+	f.DeliveryStartedAt = nil
+	f.FinishedAt = nil
+	f.Error = errMsg
+	return true, nil
+}
+func (m *memTriggerStore) ListWaitingFiresForTarget(_ context.Context, targetAgentID string, limit int) ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var ids []string
+	for _, f := range m.byFireID {
+		if f.Status == store.TriggerFireStatusWaiting && f.TargetAgentID == targetAgentID {
+			ids = append(ids, f.ID)
+			if limit > 0 && len(ids) >= limit {
+				break
+			}
+		}
+	}
+	return ids, nil
 }
 func (m *memTriggerStore) GetTriggerFire(_ context.Context, id string) (*store.TriggerFire, error) {
 	m.mu.Lock()
@@ -504,10 +761,24 @@ func (m *memTriggerStore) ListTriggerFires(_ context.Context, filter store.Trigg
 func (m *memTriggerStore) CountTriggerFiresSince(context.Context, string, time.Time, ...string) (int, error) {
 	return 0, nil
 }
-func (m *memTriggerStore) HasLiveTriggerFireForSubject(_ context.Context, triggerID, subject string, now time.Time) (bool, error) {
-	return m.HasLiveTriggerFireForSubjectExcluding(context.Background(), triggerID, subject, "", true, now)
+func (m *memTriggerStore) CountTriggerActionFiresSince(context.Context, string, string, string, time.Time, ...string) (int, error) {
+	return 0, nil
 }
-func (m *memTriggerStore) HasLiveTriggerFireForSubjectExcluding(_ context.Context, triggerID, subject, excludeFireID string, includeFiring bool, now time.Time) (bool, error) {
+func (m *memTriggerStore) CountRecentTriggerFires(context.Context, string, time.Time, string) (int, error) {
+	return 0, nil
+}
+func (m *memTriggerStore) RecordTriggerFireRateDecision(_ context.Context, fireID, decision string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if f, ok := m.byFireID[fireID]; ok && f.RateDecision == "" {
+		f.RateDecision = decision
+	}
+	return nil
+}
+func (m *memTriggerStore) HasLiveTriggerFireForSubject(_ context.Context, triggerID string, actionIndex int, subject string, now time.Time) (bool, error) {
+	return m.HasLiveTriggerFireForSubjectExcluding(context.Background(), triggerID, actionIndex, subject, "", true, now)
+}
+func (m *memTriggerStore) HasLiveTriggerFireForSubjectExcluding(_ context.Context, triggerID string, actionIndex int, subject, excludeFireID string, includeFiring bool, now time.Time) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, f := range m.byFireID {
@@ -518,6 +789,7 @@ func (m *memTriggerStore) HasLiveTriggerFireForSubjectExcluding(_ context.Contex
 			f.Status == store.TriggerFireStatusDeferred ||
 			(includeFiring && f.Status == store.TriggerFireStatusFiring)
 		if f.TriggerID == triggerID &&
+			f.ActionIndex == actionIndex &&
 			f.Subject == subject &&
 			statusMatch &&
 			f.LeaseUntil.After(now.UTC()) {
@@ -547,13 +819,75 @@ func (m *memTriggerStore) AgentHasFiredTriggerForEvent(context.Context, string, 
 func (m *memTriggerStore) EventHasTriggerFireForResultRef(context.Context, string, string) (bool, error) {
 	return false, nil
 }
-func (m *memTriggerStore) ReapExpiredTriggerFires(context.Context, time.Time, int) (int, error) {
-	return 0, nil
+func (m *memTriggerStore) ReapExpiredTriggerFires(ctx context.Context, now time.Time, limit int) (int, error) {
+	return m.ReapExpiredTriggerFiresWithOptions(ctx, now, limit, store.ReapTriggerFiresOptions{})
+}
+func (m *memTriggerStore) ReapExpiredTriggerFiresWithOptions(_ context.Context, now time.Time, limit int, opts store.ReapTriggerFiresOptions) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	reaped := 0
+	for _, f := range m.byFireID {
+		if f.Status == store.TriggerFireStatusFiring && !f.LeaseUntil.After(now.UTC()) {
+			if opts.ReclaimUndelivered && f.ExecutorKind == store.TriggerFireExecutorKindTriggerRetryDrainer && f.DeliveryStartedAt == nil {
+				if f.WaitUntil != nil && !f.WaitUntil.UTC().After(now.UTC()) {
+					f.Status = store.TriggerFireStatusExpired
+					f.Error = "offline queue expired"
+					fin := now.UTC()
+					f.FinishedAt = &fin
+				} else {
+					f.Status = store.TriggerFireStatusWaiting
+					f.Error = "reclaimed: delivery never started"
+					f.FinishedAt = nil
+				}
+			} else {
+				f.Status = store.TriggerFireStatusFailed
+				f.Error = "hub restarted during fire"
+				fin := now.UTC()
+				f.FinishedAt = &fin
+			}
+			reaped++
+			if limit > 0 && reaped >= limit {
+				break
+			}
+		}
+	}
+	return reaped, nil
 }
 func (m *memTriggerStore) PurgeOldTriggerHistory(context.Context, time.Time) (int, int, error) {
 	return 0, 0, nil
 }
-func (m *memTriggerStore) ClaimTriggerSubject(context.Context, string, string, string, string, time.Time, time.Time) (*store.TriggerSubjectClaim, *store.TriggerSubjectClaim, error) {
+func (m *memTriggerStore) PurgeOldTriggerHistoryWithPayloadRefs(context.Context, time.Time) (int, int, []string, error) {
+	return 0, 0, nil, nil
+}
+func (m *memTriggerStore) SumTriggerEventOverflowBytes(_ context.Context, projectID string, since time.Time) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var total int64
+	for _, ev := range m.events {
+		if ev.ProjectID == projectID && ev.PayloadRef != "" && !ev.CreatedAt.Before(since) {
+			total += int64(ev.PayloadBytes)
+		}
+	}
+	return total, nil
+}
+func (m *memTriggerStore) ExistingTriggerEventPayloadRefs(_ context.Context, projectID string, refs []string) (map[string]bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	present := make(map[string]bool, len(m.events))
+	for _, ev := range m.events {
+		if ev.ProjectID == projectID && ev.PayloadRef != "" {
+			present[ev.PayloadRef] = true
+		}
+	}
+	out := make(map[string]bool)
+	for _, ref := range refs {
+		if present[ref] {
+			out[ref] = true
+		}
+	}
+	return out, nil
+}
+func (m *memTriggerStore) ClaimTriggerSubject(context.Context, string, int, string, string, string, time.Time, time.Time) (*store.TriggerSubjectClaim, *store.TriggerSubjectClaim, error) {
 	return nil, nil, nil
 }
 func (m *memTriggerStore) BindTriggerSubjectClaim(context.Context, string, string, string, time.Time) (bool, error) {
@@ -562,7 +896,7 @@ func (m *memTriggerStore) BindTriggerSubjectClaim(context.Context, string, strin
 func (m *memTriggerStore) ReleaseTriggerSubjectClaim(context.Context, string, string, time.Time) (bool, error) {
 	return false, nil
 }
-func (m *memTriggerStore) GetActiveTriggerSubjectClaim(context.Context, string, string) (*store.TriggerSubjectClaim, error) {
+func (m *memTriggerStore) GetActiveTriggerSubjectClaim(context.Context, string, int, string) (*store.TriggerSubjectClaim, error) {
 	return nil, store.ErrNotFound
 }
 func (m *memTriggerStore) ReleaseTriggerSubjectClaimsForAgent(context.Context, string, time.Time) (int, error) {
@@ -1717,6 +2051,87 @@ func TestDispatcher_UngrantedStoredDialectAtEval_SkipsFailClosed(t *testing.T) {
 	assert.Equal(t, "temp_dialect", firesRes.Items[0].DecidedDialect)
 }
 
+func TestDispatcher_UngrantedSystemOneAtEval_SkipsFailClosedZeroProviderCalls(t *testing.T) {
+	ctx := context.Background()
+	ms := newMemTriggerStore()
+	core := &fakeCore{}
+	core.enabled.Store(true)
+
+	s1Dialect := &testDispatchDialect{name: "system_one"}
+	re, rules := newTestTriggerEngineWithDialects(t, s1Dialect)
+
+	// Consumer "trigger" holds only Grant("cel"); system_one is NOT granted (J16c / ptone/scion#9916).
+	require.NoError(t, re.AllowConsumerDialects(triggerrule.ConsumerName, ruleengine.Grant(ruleengine.DialectCEL)))
+
+	projID := uuid.NewString()
+	epID := uuid.NewString()
+	trID := uuid.NewString()
+	evID := uuid.NewString()
+	t0 := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+
+	require.NoError(t, ms.CreateTrigger(ctx, &store.Trigger{
+		ID:         trID,
+		ProjectID:  projID,
+		Name:       "ungranted-s1-tr",
+		SourceKind: store.TriggerSourceKindWebhook,
+		SourceID:   epID,
+		MatchTypes: []string{"webhook.received"},
+		MatchRules: []store.TriggerMatchRule{
+			{Dialect: "cel", Expr: "true"},
+			{Dialect: "system_one", Expr: "Does this PR touch authentication?"},
+		},
+		ActionType: store.TriggerActionMessage,
+		Status:     store.TriggerStatusActive,
+	}))
+	require.NoError(t, ms.CreateTriggerEvent(ctx, &store.TriggerEvent{
+		ID:         evID,
+		ProjectID:  projID,
+		SourceKind: store.TriggerSourceKindWebhook,
+		SourceID:   epID,
+		Type:       "webhook.received",
+		Subject:    "webhook:" + epID,
+		DedupKey:   "d-ungranted-s1",
+		OccurredAt: t0,
+		ReceivedAt: t0,
+		Payload:    `{}`,
+		Status:     store.TriggerEventStatusPending,
+	}))
+
+	var fired bool
+	core.fireFn = func(_ context.Context, _ hubfire.FireRequest) hubfire.FireOutcome {
+		fired = true
+		return hubfire.FireOutcome{Status: hubfire.FireStatusFired}
+	}
+
+	disp, err := trigger.NewDispatcher(trigger.DispatcherConfig{
+		Core:  core,
+		Store: ms,
+		Rules: rules,
+		Now:   func() time.Time { return t0 },
+	})
+	require.NoError(t, err)
+
+	raw, _ := json.Marshal(trigger.EventQueuePayload{Version: 1, EventID: evID})
+	res := disp.HandleItem(ctx, durablequeue.Item{
+		Kind:     trigger.EventQueueKind,
+		DedupKey: evID,
+		Payload:  raw,
+	}, nopLease{})
+	require.NoError(t, res.Err)
+	assert.True(t, res.Done)
+	assert.False(t, fired, "un-granted system_one at evaluation must never fire")
+	assert.Empty(t, s1Dialect.evalCalls, "0 provider/dialect calls when system_one is not granted")
+
+	firesRes, err := ms.ListTriggerFires(ctx, store.TriggerFireFilter{}, store.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, firesRes.Items, 1)
+	assert.Equal(t, store.TriggerFireStatusSkipped, firesRes.Items[0].Status)
+	assert.Equal(t, triggerrule.SkipReasonEvalFailed, firesRes.Items[0].Error)
+	assert.Equal(t, "2/2", firesRes.Items[0].MatchedThrough)
+	assert.Equal(t, "system_one", firesRes.Items[0].DecidedDialect)
+	assert.Contains(t, firesRes.Items[0].RuleTrace, `"reason":"dialect_not_allowed"`)
+}
+
 func TestDispatcher_SubjectRuleDerivationAndFallbacks(t *testing.T) {
 	ctx := context.Background()
 	ms := newMemTriggerStore()
@@ -2022,6 +2437,7 @@ func TestDispatcher_LegacyScalarMatchRuleAndEmptyRulesBehavior(t *testing.T) {
 }
 
 func TestDispatcher_GitHubCandidateQueryMatchesEmptyAndExactSourceIDOnlyForGitHub(t *testing.T) {
+	registerGitHubTestPolicies(t)
 	ms := newMemTriggerStore()
 	now := time.Date(2026, 11, 18, 21, 0, 0, 0, time.UTC)
 
@@ -2126,6 +2542,7 @@ func TestDispatcher_GitHubCandidateQueryMatchesEmptyAndExactSourceIDOnlyForGitHu
 }
 
 func TestDispatcher_GitHubSourceAuthorizerRefusesAllMatchedCandidatesOnce(t *testing.T) {
+	registerGitHubTestPolicies(t)
 	ms := newMemTriggerStore()
 	now := time.Date(2026, 11, 18, 21, 5, 0, 0, time.UTC)
 
@@ -2242,7 +2659,7 @@ func TestDispatcher_GitHubSourceAuthorizerRefusesAllMatchedCandidatesOnce(t *tes
 	for _, f := range fires.Items {
 		gotTrIDs = append(gotTrIDs, f.TriggerID)
 		assert.Equal(t, store.TriggerFireStatusRefused, f.Status)
-		assert.Equal(t, trigger.ErrFireGitHubAssociationUnauthorized, f.Error)
+		assert.Equal(t, trigger.ErrFireSourceAssociationUnauthorized, f.Error)
 		assert.NotNil(t, f.FinishedAt)
 	}
 	assert.ElementsMatch(t, []string{trMatch1, trMatch2}, gotTrIDs)
@@ -2253,11 +2670,12 @@ func TestDispatcher_GitHubSourceAuthorizerRefusesAllMatchedCandidatesOnce(t *tes
 		assert.Equal(t, 1, tr.FireCount)
 		assert.Equal(t, 1, tr.ErrorCount)
 		assert.Equal(t, store.TriggerFireStatusRefused, tr.LastFireStatus)
-		assert.Equal(t, trigger.ErrFireGitHubAssociationUnauthorized, tr.LastFireError)
+		assert.Equal(t, trigger.ErrFireSourceAssociationUnauthorized, tr.LastFireError)
 	}
 }
 
 func TestDispatcher_GitHubEventWaitsWhenGitHubTriggersExperimentDisabled(t *testing.T) {
+	registerGitHubTestPolicies(t)
 	ms := newMemTriggerStore()
 	now := time.Date(2026, 11, 18, 21, 10, 0, 0, time.UTC)
 
@@ -2330,6 +2748,7 @@ func TestDispatcher_GitHubEventWaitsWhenGitHubTriggersExperimentDisabled(t *test
 }
 
 func TestDispatcher_GitHubSourceAuthorizerTransientErrorLeavesPendingAndRetries(t *testing.T) {
+	registerGitHubTestPolicies(t)
 	ms := newMemTriggerStore()
 	now := time.Date(2026, 11, 19, 10, 0, 0, 0, time.UTC)
 
@@ -2444,6 +2863,7 @@ func (c *coreWithoutSourceAuthorizer) Experiment(name string) bool {
 }
 
 func TestDispatcher_GitHubFailsClosedWithoutSourceAuthorizer(t *testing.T) {
+	registerGitHubTestPolicies(t)
 	ms := newMemTriggerStore()
 	now := time.Date(2026, 11, 20, 6, 15, 0, 0, time.UTC)
 
@@ -2556,6 +2976,7 @@ func TestDispatcher_GitHubFailsClosedWithoutSourceAuthorizer(t *testing.T) {
 }
 
 func TestDispatcher_GitHubSourceAuthorizationPrecedesRuleEvaluation(t *testing.T) {
+	registerGitHubTestPolicies(t)
 	now := time.Date(2026, 11, 20, 12, 55, 0, 0, time.UTC)
 
 	setup := func(t *testing.T, authFn func(context.Context, *store.TriggerEvent) (bool, error)) (*memTriggerStore, *trigger.Dispatcher, string, string, string, string, string, *atomic.Int32, *atomic.Int32) {
@@ -2665,7 +3086,7 @@ func TestDispatcher_GitHubSourceAuthorizationPrecedesRuleEvaluation(t *testing.T
 		}
 		for _, id := range []string{trCorruptID, trMatchCELID, trNoMatchCELID} {
 			assert.Equal(t, store.TriggerFireStatusRefused, byTr[id].Status)
-			assert.Equal(t, trigger.ErrFireGitHubAssociationUnauthorized, byTr[id].Error)
+			assert.Equal(t, trigger.ErrFireSourceAssociationUnauthorized, byTr[id].Error)
 		}
 	})
 
@@ -3053,6 +3474,7 @@ func TestDispatcher_SubjectModeSkip_DerivedSubjectRuleCoalescesAndPreservesSourc
 }
 
 func TestDispatcher_GitHubSubjectModeSkip_UnauthorizedRefusesWithoutSkipClaimAndAuthorizedCoalesces(t *testing.T) {
+	registerGitHubTestPolicies(t)
 	ctx := context.Background()
 	ms := newMemTriggerStore()
 	core := &fakeCore{}
@@ -3217,7 +3639,7 @@ func TestDispatcher_GitHubSubjectModeSkip_UnauthorizedRefusesWithoutSkipClaimAnd
 	}
 
 	assert.Equal(t, store.TriggerFireStatusRefused, byEv[evUnauth].Status)
-	assert.Equal(t, trigger.ErrFireGitHubAssociationUnauthorized, byEv[evUnauth].Error)
+	assert.Equal(t, trigger.ErrFireSourceAssociationUnauthorized, byEv[evUnauth].Error)
 	assert.Equal(t, "github:octo-org/octo-repo#42", byEv[evUnauth].Subject)
 
 	assert.Equal(t, store.TriggerFireStatusFired, byEv[evAuth1].Status)
@@ -3612,4 +4034,282 @@ func TestNormalizeFireSkipReason_CompileBudgetExhaustedAndAgentNameInUse(t *test
 		trigger.NormalizeFireSkipReason("  comment rate limited  "))
 	assert.Equal(t, trigger.FireSkipReasonOther,
 		trigger.NormalizeFireSkipReason("some free-text error"))
+}
+
+type maintenanceCountingTriggerStore struct {
+	*memTriggerStore
+	reapCalled    int
+	reconcileCall int
+	purgeCalled   int
+	releaseCalled int
+	claimPurge    int
+	secretPurge   int
+}
+
+func (m *maintenanceCountingTriggerStore) ReapExpiredTriggerFires(_ context.Context, _ time.Time, _ int) (int, error) {
+	m.reapCalled++
+	return 2, nil
+}
+
+func (m *maintenanceCountingTriggerStore) ReconcileOrphanedPendingTriggerEvents(_ context.Context, _ string, _, _ time.Time, _ string, _ int) (int, error) {
+	m.reconcileCall++
+	return 1, nil
+}
+
+func (m *maintenanceCountingTriggerStore) PurgeOldTriggerHistory(_ context.Context, _ time.Time) (int, int, error) {
+	m.purgeCalled++
+	return 3, 4, nil
+}
+
+func (m *maintenanceCountingTriggerStore) PurgeOldTriggerHistoryWithPayloadRefs(_ context.Context, _ time.Time) (int, int, []string, error) {
+	m.purgeCalled++
+	return 3, 4, nil, nil
+}
+
+func (m *maintenanceCountingTriggerStore) ReleaseTerminalTriggerSubjectClaims(_ context.Context, _ time.Time) (int, error) {
+	m.releaseCalled++
+	return 5, nil
+}
+
+func (m *maintenanceCountingTriggerStore) PurgeOldTriggerSubjectClaims(_ context.Context, _ time.Time) (int, error) {
+	m.claimPurge++
+	return 6, nil
+}
+
+func (m *maintenanceCountingTriggerStore) PurgeExpiredRotatedWebhookSecrets(_ context.Context, _ time.Time, _ time.Duration) (int, error) {
+	m.secretPurge++
+	return 7, nil
+}
+
+// providerChatBindingWrapper reproduces an embedding wrapper (like
+// hub.purgeCountingStore) whose embedded store.Store is nil, declaring its
+// chat-binding backing store explicitly via store.ChatTriggerBindingStoreProvider.
+type providerChatBindingWrapper struct {
+	store.Store
+	inner    store.TriggerStore
+	provided store.ChatTriggerBindingStore
+}
+
+func (w *providerChatBindingWrapper) ReapExpiredTriggerFires(ctx context.Context, now time.Time, limit int) (int, error) {
+	return w.inner.ReapExpiredTriggerFires(ctx, now, limit)
+}
+
+func (w *providerChatBindingWrapper) ReconcileOrphanedPendingTriggerEvents(ctx context.Context, kind string, cutoff, now time.Time, reason string, limit int) (int, error) {
+	return w.inner.ReconcileOrphanedPendingTriggerEvents(ctx, kind, cutoff, now, reason, limit)
+}
+
+func (w *providerChatBindingWrapper) PurgeOldTriggerHistory(ctx context.Context, before time.Time) (int, int, error) {
+	return w.inner.PurgeOldTriggerHistory(ctx, before)
+}
+
+func (w *providerChatBindingWrapper) PurgeOldTriggerHistoryWithPayloadRefs(ctx context.Context, before time.Time) (int, int, []string, error) {
+	return w.inner.PurgeOldTriggerHistoryWithPayloadRefs(ctx, before)
+}
+
+func (w *providerChatBindingWrapper) ReleaseTerminalTriggerSubjectClaims(ctx context.Context, now time.Time) (int, error) {
+	return w.inner.ReleaseTerminalTriggerSubjectClaims(ctx, now)
+}
+
+func (w *providerChatBindingWrapper) PurgeOldTriggerSubjectClaims(ctx context.Context, before time.Time) (int, error) {
+	return w.inner.PurgeOldTriggerSubjectClaims(ctx, before)
+}
+
+func (w *providerChatBindingWrapper) PurgeExpiredRotatedWebhookSecrets(ctx context.Context, now time.Time, grace time.Duration) (int, error) {
+	return w.inner.PurgeExpiredRotatedWebhookSecrets(ctx, now, grace)
+}
+
+func (w *providerChatBindingWrapper) ChatTriggerBindingStore() store.ChatTriggerBindingStore {
+	return w.provided
+}
+
+type fakeOrphanChatBindingStore struct {
+	store.ChatTriggerBindingStore
+	orphanIDs []string
+	deleteErr map[string]error
+	deleted   []string
+}
+
+func (f *fakeOrphanChatBindingStore) ListOrphanChatTriggerBindingConversationIDs(_ context.Context) ([]string, error) {
+	return append([]string(nil), f.orphanIDs...), nil
+}
+
+func (f *fakeOrphanChatBindingStore) DeleteChatTriggerDataForConversation(_ context.Context, convID string) (int, int, int, error) {
+	f.deleted = append(f.deleted, convID)
+	if err := f.deleteErr[convID]; err != nil {
+		return 0, 0, 0, err
+	}
+	return 1, 2, 3, nil
+}
+
+// typedNilTriggerAndChatStore is a TriggerStore + ChatTriggerBindingStore whose
+// trigger-maintenance methods tolerate a nil receiver while its chat-binding
+// sweep method dereferences a field (panicking if called on a typed-nil receiver).
+// This pins the typed-nil guard in resolveChatTriggerBindingStore.
+type typedNilTriggerAndChatStore struct {
+	store.TriggerStore
+	store.ChatTriggerBindingStore
+	mustNotDeref *int
+}
+
+func (*typedNilTriggerAndChatStore) ReapExpiredTriggerFires(_ context.Context, _ time.Time, _ int) (int, error) {
+	return 2, nil
+}
+
+func (*typedNilTriggerAndChatStore) ReconcileOrphanedPendingTriggerEvents(_ context.Context, _ string, _, _ time.Time, _ string, _ int) (int, error) {
+	return 1, nil
+}
+
+func (*typedNilTriggerAndChatStore) PurgeOldTriggerHistory(_ context.Context, _ time.Time) (int, int, error) {
+	return 3, 4, nil
+}
+
+func (*typedNilTriggerAndChatStore) PurgeOldTriggerHistoryWithPayloadRefs(_ context.Context, _ time.Time) (int, int, []string, error) {
+	return 3, 4, nil, nil
+}
+
+func (*typedNilTriggerAndChatStore) ReleaseTerminalTriggerSubjectClaims(_ context.Context, _ time.Time) (int, error) {
+	return 5, nil
+}
+
+func (*typedNilTriggerAndChatStore) PurgeOldTriggerSubjectClaims(_ context.Context, _ time.Time) (int, error) {
+	return 6, nil
+}
+
+func (*typedNilTriggerAndChatStore) PurgeExpiredRotatedWebhookSecrets(_ context.Context, _ time.Time, _ time.Duration) (int, error) {
+	return 7, nil
+}
+
+func (s *typedNilTriggerAndChatStore) ListOrphanChatTriggerBindingConversationIDs(_ context.Context) ([]string, error) {
+	_ = *s.mustNotDeref // panics if called on a typed-nil receiver
+	return nil, nil
+}
+
+func TestRunMaintenanceWithStorage_OrphanChatSweepCapabilityAndObservableSkip(t *testing.T) {
+	now := time.Date(2026, 12, 4, 22, 0, 0, 0, time.UTC)
+
+	t.Run("wrapper implementing provider with nil backing skips observably without panic", func(t *testing.T) {
+		inner := &maintenanceCountingTriggerStore{memTriggerStore: newMemTriggerStore()}
+		wrapper := &providerChatBindingWrapper{inner: inner, provided: nil}
+
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+		var res trigger.MaintenanceResult
+		var err error
+		require.NotPanics(t, func() {
+			res, err = trigger.RunMaintenanceWithStorage(context.Background(), wrapper, nil, now, trigger.MaintenanceOptions{Logger: logger})
+		})
+		require.NoError(t, err)
+		assert.True(t, res.ChatSweepSkipped)
+		assert.Equal(t, "chat_trigger_binding_store_provider_nil", res.ChatSweepSkipReason)
+		assert.Equal(t, 1, strings.Count(logBuf.String(), "level=WARN"), "must log exactly one WARN per maintenance run")
+		assert.Contains(t, logBuf.String(), "chat_trigger_binding_store_provider_nil")
+		// All other maintenance steps completed unaffected.
+		assert.Equal(t, 2, res.FiresReaped)
+		assert.Equal(t, 1, res.EventsReconciled)
+		assert.Equal(t, 3, res.EventsPurged)
+		assert.Equal(t, 4, res.FiresPurged)
+		assert.Equal(t, 5, res.ClaimsReleased)
+		assert.Equal(t, 6, res.ClaimsPurged)
+		assert.Equal(t, 7, res.RotatedSecretsPurged)
+		assert.Equal(t, 0, res.ChatBindingsPurged)
+		assert.Equal(t, 1, inner.reapCalled)
+		assert.Equal(t, 1, inner.reconcileCall)
+		assert.Equal(t, 1, inner.purgeCalled)
+		assert.Equal(t, 1, inner.releaseCalled)
+		assert.Equal(t, 1, inner.claimPurge)
+		assert.Equal(t, 1, inner.secretPurge)
+	})
+
+	t.Run("wrapper implementing provider returning typed-nil backing skips observably without panic", func(t *testing.T) {
+		inner := &maintenanceCountingTriggerStore{memTriggerStore: newMemTriggerStore()}
+		var typedNil *fakeOrphanChatBindingStore
+		wrapper := &providerChatBindingWrapper{inner: inner, provided: typedNil}
+
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+		var res trigger.MaintenanceResult
+		var err error
+		require.NotPanics(t, func() {
+			res, err = trigger.RunMaintenanceWithStorage(context.Background(), wrapper, nil, now, trigger.MaintenanceOptions{Logger: logger})
+		})
+		require.NoError(t, err)
+		assert.True(t, res.ChatSweepSkipped)
+		assert.Equal(t, "chat_trigger_binding_store_provider_nil", res.ChatSweepSkipReason)
+		assert.Equal(t, 1, strings.Count(logBuf.String(), "level=WARN"))
+		assert.Equal(t, 2, res.FiresReaped)
+		assert.Equal(t, 0, res.ChatBindingsPurged)
+	})
+
+	t.Run("typed-nil ts skips observably without calling chat-binding methods", func(t *testing.T) {
+		var typedNilTS *typedNilTriggerAndChatStore
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+		var res trigger.MaintenanceResult
+		var err error
+		require.NotPanics(t, func() {
+			res, err = trigger.RunMaintenanceWithStorage(context.Background(), typedNilTS, nil, now, trigger.MaintenanceOptions{Logger: logger})
+		})
+		require.NoError(t, err)
+		assert.True(t, res.ChatSweepSkipped)
+		assert.Equal(t, "chat_trigger_binding_store_unsupported", res.ChatSweepSkipReason)
+		assert.Equal(t, 1, strings.Count(logBuf.String(), "level=WARN"))
+		assert.Contains(t, logBuf.String(), "chat_trigger_binding_store_unsupported")
+		assert.Equal(t, 2, res.FiresReaped)
+		assert.Equal(t, 1, res.EventsReconciled)
+		assert.Equal(t, 3, res.EventsPurged)
+		assert.Equal(t, 4, res.FiresPurged)
+		assert.Equal(t, 5, res.ClaimsReleased)
+		assert.Equal(t, 6, res.ClaimsPurged)
+		assert.Equal(t, 7, res.RotatedSecretsPurged)
+		assert.Equal(t, 0, res.ChatBindingsPurged)
+	})
+
+	t.Run("store without ChatTriggerBindingStore skips observably", func(t *testing.T) {
+		inner := &maintenanceCountingTriggerStore{memTriggerStore: newMemTriggerStore()}
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+		res, err := trigger.RunMaintenanceWithStorage(context.Background(), inner, nil, now, trigger.MaintenanceOptions{Logger: logger})
+		require.NoError(t, err)
+		assert.True(t, res.ChatSweepSkipped)
+		assert.Equal(t, "chat_trigger_binding_store_unsupported", res.ChatSweepSkipReason)
+		assert.Equal(t, 1, strings.Count(logBuf.String(), "level=WARN"))
+		assert.Equal(t, 2, res.FiresReaped)
+		assert.Equal(t, 0, res.ChatBindingsPurged)
+	})
+
+	t.Run("provider with backing store runs sweep and collects per-conversation errors", func(t *testing.T) {
+		inner := &maintenanceCountingTriggerStore{memTriggerStore: newMemTriggerStore()}
+		backing := &fakeOrphanChatBindingStore{
+			orphanIDs: []string{"conv-ok-1", "conv-fail", "conv-ok-2"},
+			deleteErr: map[string]error{"conv-fail": errors.New("boom")},
+		}
+		wrapper := &providerChatBindingWrapper{inner: inner, provided: backing}
+
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+		res, err := trigger.RunMaintenanceWithStorage(context.Background(), wrapper, nil, now, trigger.MaintenanceOptions{Logger: logger})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "conv-fail")
+		assert.False(t, res.ChatSweepSkipped)
+		assert.Empty(t, res.ChatSweepSkipReason)
+		assert.Empty(t, logBuf.String(), "must not emit skip WARN when sweep runs")
+		assert.Equal(t, []string{"conv-ok-1", "conv-fail", "conv-ok-2"}, backing.deleted)
+		assert.Equal(t, 2, res.ChatBindingsPurged)
+		assert.Equal(t, 3+4, res.EventsPurged)
+		assert.Equal(t, 4+6, res.FiresPurged)
+	})
+}
+
+// TestDispatcher_NoRecoverInDispatcherSource pins the triggers-arch ruling that
+// pkg/hub/trigger/dispatcher.go must never use recover() so genuine production
+// panics in the H2 deletion backstop are never silently swallowed.
+func TestDispatcher_NoRecoverInDispatcherSource(t *testing.T) {
+	src, err := os.ReadFile("dispatcher.go")
+	require.NoError(t, err)
+	assert.NotContains(t, string(src), "recover(", "dispatcher.go must not contain recover()")
 }

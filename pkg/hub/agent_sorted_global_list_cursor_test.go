@@ -133,8 +133,8 @@ func TestListAgentsSorted_MalformedV2CursorRejectedBeforeAnyRead(t *testing.T) {
 	parts[3] = "not-a-time"
 	malformed := base64.URLEncoding.EncodeToString([]byte(strings.Join(parts, ",")))
 
-	spy := &globalCallSpyStore{Store: f.store}
-	f.srv.store = spy
+	spy := newGlobalCallSpyStore(f.store)
+	f.srv.store = spy.asStore()
 	emitter := &recordingDecisionAuditEmitter{}
 	f.srv.authzService.SetDecisionAuditEmitter(emitter)
 
@@ -263,11 +263,11 @@ func TestListAgentsSorted_ShortCircuitsValidateSortAndDir(t *testing.T) {
 	} {
 		rec := doRequestAsUser(t, srv, user, http.MethodGet, "/api/v1/agents?"+tc.query, nil)
 		require.Equal(t, http.StatusBadRequest, rec.Code, "none-scope query=%q body=%s", tc.query, rec.Body.String())
-		assert.Equal(t, tc.msg, decodeErrorMessage(t, rec.Body.Bytes()))
+		assert.Equal(t, tc.msg, decodeAPIError(t, rec.Body.Bytes()).Error.Message)
 
 		rec = listAgentsUnauthenticated(srv, tc.query)
 		require.Equal(t, http.StatusBadRequest, rec.Code, "unauthenticated query=%q body=%s", tc.query, rec.Body.String())
-		assert.Equal(t, tc.msg, decodeErrorMessage(t, rec.Body.Bytes()))
+		assert.Equal(t, tc.msg, decodeAPIError(t, rec.Body.Bytes()).Error.Message)
 	}
 }
 

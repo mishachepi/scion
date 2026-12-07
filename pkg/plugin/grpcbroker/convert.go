@@ -36,16 +36,13 @@ func StructuredMessageToProto(msg *messages.StructuredMessage) *brokerv1.Structu
 		SenderId:       msg.SenderID,
 		Recipient:      msg.Recipient,
 		RecipientId:    msg.RecipientID,
-		Recipients:     msg.Recipients,
 		Msg:            msg.Msg,
 		Type:           msg.Type,
 		Plain:          msg.Plain,
 		Urgent:         msg.Urgent,
 		Broadcasted:    msg.Broadcasted,
-		ObserverOnly:   msg.ObserverOnly,
 		Status:         msg.Status,
 		Channel:        msg.Channel,
-		ThreadId:       msg.ThreadID,
 		ConversationId: msg.ConversationID,
 		DeliveryText:   msg.DeliveryText,
 	}
@@ -57,6 +54,15 @@ func StructuredMessageToProto(msg *messages.StructuredMessage) *brokerv1.Structu
 		pb.Metadata = make(map[string]string, len(msg.Metadata))
 		for k, v := range msg.Metadata {
 			pb.Metadata[k] = v
+		}
+	}
+	if msg.Conversation != nil {
+		pb.Conversation = &brokerv1.Conversation{
+			Surface:     msg.Conversation.Surface,
+			ExternalRef: msg.Conversation.ExternalRef,
+			ParentRef:   msg.Conversation.ParentRef,
+			DisplayName: msg.Conversation.DisplayName,
+			Kind:        msg.Conversation.Kind,
 		}
 	}
 	return pb
@@ -74,16 +80,13 @@ func ProtoToStructuredMessage(pb *brokerv1.StructuredMessage) *messages.Structur
 		SenderID:       pb.SenderId,
 		Recipient:      pb.Recipient,
 		RecipientID:    pb.RecipientId,
-		Recipients:     pb.Recipients,
 		Msg:            pb.Msg,
 		Type:           pb.Type,
 		Plain:          pb.Plain,
 		Urgent:         pb.Urgent,
 		Broadcasted:    pb.Broadcasted,
-		ObserverOnly:   pb.ObserverOnly,
 		Status:         pb.Status,
 		Channel:        pb.Channel,
-		ThreadID:       pb.ThreadId,
 		ConversationID: pb.ConversationId,
 		DeliveryText:   pb.DeliveryText,
 	}
@@ -95,6 +98,15 @@ func ProtoToStructuredMessage(pb *brokerv1.StructuredMessage) *messages.Structur
 		msg.Metadata = make(map[string]string, len(pb.Metadata))
 		for k, v := range pb.Metadata {
 			msg.Metadata[k] = v
+		}
+	}
+	if pb.Conversation != nil {
+		msg.Conversation = &messages.Conversation{
+			Surface:     pb.Conversation.Surface,
+			ExternalRef: pb.Conversation.ExternalRef,
+			ParentRef:   pb.Conversation.ParentRef,
+			DisplayName: pb.Conversation.DisplayName,
+			Kind:        pb.Conversation.Kind,
 		}
 	}
 	return msg

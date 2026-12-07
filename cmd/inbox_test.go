@@ -32,16 +32,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestInboxSummaryClientTypeMatchesHub keeps hubclient.InboxSummaryResponse
-// and hubclient.InboxApprovalPreview in step with pkg/hub's wire types.
-//
-// TODO(ptone/scion#8962): add parity pairs once the remaining category preview
-// types land on main:
-//   - hub.InboxWaitingAgentPreview <-> hubclient.InboxWaitingAgentPreview (P2)
-//   - hub.InboxDecisionPreview     <-> hubclient.InboxDecisionPreview     (P3)
-//   - hub.InboxDecisionInline      <-> hubclient.InboxDecisionInline      (P3)
-//   - hub.InboxReviewPreview       <-> hubclient.InboxReviewPreview       (P4)
-//   - hub.InboxChatPreview         <-> hubclient.InboxChatPreview         (P5)
+// TestInboxSummaryClientTypeMatchesHub keeps hubclient's inbox wire types in
+// step with pkg/hub across the summary envelope and all five preview shapes.
 func TestInboxSummaryClientTypeMatchesHub(t *testing.T) {
 	pairs := []struct {
 		name       string
@@ -59,9 +51,34 @@ func TestInboxSummaryClientTypeMatchesHub(t *testing.T) {
 			clientType: reflect.TypeOf(hubclient.InboxCategory{}),
 		},
 		{
-			name:       "InboxApprovalPreview",
-			hubType:    reflect.TypeOf(hub.InboxApprovalPreview{}),
-			clientType: reflect.TypeOf(hubclient.InboxApprovalPreview{}),
+			name:       "InboxPendingSecretPreview",
+			hubType:    reflect.TypeOf(hub.InboxPendingSecretPreview{}),
+			clientType: reflect.TypeOf(hubclient.InboxPendingSecretPreview{}),
+		},
+		{
+			name:       "InboxWaitingAgentPreview",
+			hubType:    reflect.TypeOf(hub.InboxWaitingAgentPreview{}),
+			clientType: reflect.TypeOf(hubclient.InboxWaitingAgentPreview{}),
+		},
+		{
+			name:       "InboxDecisionPreview",
+			hubType:    reflect.TypeOf(hub.InboxDecisionPreview{}),
+			clientType: reflect.TypeOf(hubclient.InboxDecisionPreview{}),
+		},
+		{
+			name:       "InboxDecisionInline",
+			hubType:    reflect.TypeOf(hub.InboxDecisionInline{}),
+			clientType: reflect.TypeOf(hubclient.InboxDecisionInline{}),
+		},
+		{
+			name:       "InboxReviewPreview",
+			hubType:    reflect.TypeOf(hub.InboxReviewPreview{}),
+			clientType: reflect.TypeOf(hubclient.InboxReviewPreview{}),
+		},
+		{
+			name:       "InboxChatPreview",
+			hubType:    reflect.TypeOf(hub.InboxChatPreview{}),
+			clientType: reflect.TypeOf(hubclient.InboxChatPreview{}),
 		},
 	}
 
@@ -94,10 +111,24 @@ func TestInboxSummaryClientTypeMatchesHub(t *testing.T) {
 
 func TestInboxConstantsMatchHub(t *testing.T) {
 	assert.Equal(t, hub.InboxCategoryDecisions, hubclient.InboxCategoryDecisions)
+	assert.Equal(t, hub.InboxCategoryAgentSecrets, hubclient.InboxCategoryAgentSecrets)
+	assert.Equal(t, hub.InboxCategoryAgentExecutions, hubclient.InboxCategoryAgentExecutions)
 	assert.Equal(t, hub.InboxCategoryWaiting, hubclient.InboxCategoryWaiting)
 	assert.Equal(t, hub.InboxCategoryReviews, hubclient.InboxCategoryReviews)
-	assert.Equal(t, hub.InboxCategoryApprovals, hubclient.InboxCategoryApprovals)
+	assert.Equal(t, hub.InboxCategoryPendingSecrets, hubclient.InboxCategoryPendingSecrets)
 	assert.Equal(t, hub.InboxCategoryChat, hubclient.InboxCategoryChat)
+
+	assert.Equal(t, hub.InboxBreakdownAgents, hubclient.InboxBreakdownAgents)
+	assert.Equal(t, hub.InboxBreakdownProjects, hubclient.InboxBreakdownProjects)
+	assert.Equal(t, hub.InboxBreakdownToAddress, hubclient.InboxBreakdownToAddress)
+	assert.Equal(t, hub.InboxBreakdownToAddressCapped, hubclient.InboxBreakdownToAddressCapped)
+	assert.Equal(t, hub.InboxBreakdownRequested, hubclient.InboxBreakdownRequested)
+	assert.Equal(t, hub.InboxBreakdownRequestedCapped, hubclient.InboxBreakdownRequestedCapped)
+	assert.Equal(t, hub.InboxBreakdownDrafts, hubclient.InboxBreakdownDrafts)
+	assert.Equal(t, hub.InboxBreakdownDraftsCapped, hubclient.InboxBreakdownDraftsCapped)
+	assert.Equal(t, hub.InboxBreakdownUnreadConversations, hubclient.InboxBreakdownUnreadConversations)
+	assert.Equal(t, hub.InboxBreakdownDMs, hubclient.InboxBreakdownDMs)
+	assert.Equal(t, hub.InboxBreakdownMentions, hubclient.InboxBreakdownMentions)
 
 	assert.Equal(t, hub.InboxStateOK, hubclient.InboxStateOK)
 	assert.Equal(t, hub.InboxStateDisabled, hubclient.InboxStateDisabled)
@@ -111,7 +142,7 @@ func TestInboxConstantsMatchHub(t *testing.T) {
 	assert.Equal(t, hub.InboxChatFilterDMs, hubclient.InboxChatFilterDMs)
 	assert.Equal(t, hub.InboxChatFilterMentions, hubclient.InboxChatFilterMentions)
 
-	assert.Equal(t, hub.InboxApprovalKindPendingSecret, hubclient.InboxApprovalKindPendingSecret)
+	assert.Equal(t, hub.InboxPendingSecretKind, hubclient.InboxPendingSecretKind)
 }
 
 func withInboxFakeHub(t *testing.T, handler http.HandlerFunc) {
@@ -165,6 +196,7 @@ func TestInboxCmd_HumanOutput_AllStatesAndCategories(t *testing.T) {
       "capped": false,
       "countsTowardTotal": true,
       "href": "/profile/decisions?tab=pending",
+      "breakdown": {"agents": 2, "projects": 1},
       "previews": [
         {
           "id": "d1",
@@ -187,8 +219,9 @@ func TestInboxCmd_HumanOutput_AllStatesAndCategories(t *testing.T) {
       "count": 1,
       "capped": false,
       "countsTowardTotal": true,
-      "href": "/agents",
+      "href": "/agents?q=activity%3Awaiting_for_input",
       "agentIds": ["a1"],
+      "breakdown": {"projects": 1},
       "previews": [
         {
           "id": "a1",
@@ -204,12 +237,14 @@ func TestInboxCmd_HumanOutput_AllStatesAndCategories(t *testing.T) {
         }
       ]
     },
-    "approvals": {
+    "pending_secrets": {
       "state": "ok",
       "count": 2,
       "capped": true,
       "countsTowardTotal": true,
       "href": "/profile/secrets",
+      "breakdown": {"agents": 1, "projects": 1},
+      "nextExpiresAt": "2026-11-24T20:02:00Z",
       "previews": [
         {
           "id": "ps1",
@@ -232,7 +267,7 @@ func TestInboxCmd_HumanOutput_AllStatesAndCategories(t *testing.T) {
       "count": 2,
       "capped": false,
       "countsTowardTotal": true,
-      "href": "/artifacts?review_pending=1&owner=me",
+      "href": "/artifacts?review_on_latest=1&owner=me",
       "breakdown": {"toAddress": 1, "requested": 1},
       "previews": [
         {
@@ -295,30 +330,97 @@ func TestInboxCmd_HumanOutput_AllStatesAndCategories(t *testing.T) {
 		require.NoError(t, err)
 
 		assert.Contains(t, out, "INBOX  22+ waiting on you  (generated 18:02:00 UTC)")
-		assert.Contains(t, out, "Decisions          3   scion decisions list")
+		assert.Contains(t, out, "Decisions           3   scion decisions list")
+		assert.Contains(t, out, "  3 decisions from 2 agents in 1 project")
 		assert.Contains(t, out, `• core-api · "Pick migration strategy?" · deploy-bot · 2h ago`)
-		assert.Contains(t, out, "Agents waiting     1   scion look <agent>")
-		assert.Contains(t, out, `• web / fe-dev · "Need staging creds?" · 14m ago`)
-		assert.Contains(t, out, "Approvals         2+")
+		assert.Contains(t, out, "Secrets            2+")
+		assert.Contains(t, out, "  2+ pending secrets to approve, across 1 project")
 		assert.Contains(t, out, "/profile/secrets")
 		assert.Contains(t, out, "• STRIPE_API_KEY · billing-dev · core-api · expires in 2h")
-		assert.Contains(t, out, "Reviews            2   (1 to address, 1 requested)  scion notifications")
-		assert.Contains(t, out, "/artifacts?review_pending=1&owner=me")
+		assert.Contains(t, out, "Agents Waiting      1   scion look <agent>")
+		assert.Contains(t, out, "  1 agent waiting in 1 project")
+		assert.Contains(t, out, `• web / fe-dev · "Need staging creds?" · 14m ago`)
+		assert.Contains(t, out, "Artifact Reviews    2   scion notifications")
+		assert.Contains(t, out, "  1 review to address, 1 review requested")
+		assert.Contains(t, out, "/artifacts?review_on_latest=1&owner=me")
 		assert.Contains(t, out, "• [to address] API Migration Spec · core-api · 1h ago")
 		assert.Contains(t, out, "• [requested] UI Design Doc · web · from alice · 30m ago")
-		assert.Contains(t, out, "Chat              14   (2 DMs, 1 mention)")
+		assert.Contains(t, out, "Chat               14")
+		assert.Contains(t, out, "  14 unread conversations, 1 with mentions")
 		assert.Contains(t, out, "• [DM] bob · core-api · 7m ago")
 
-		// Verify canonical order: Decisions -> Agents waiting -> Approvals -> Reviews -> Chat.
+		// Verify canonical order: Decisions -> Secrets -> Agents Waiting -> Artifact Reviews -> Chat.
 		idxDec := strings.Index(out, "Decisions")
-		idxWait := strings.Index(out, "Agents waiting")
-		idxApp := strings.Index(out, "Approvals")
-		idxRev := strings.Index(out, "Reviews")
+		idxSec := strings.Index(out, "Secrets")
+		idxWait := strings.Index(out, "Agents Waiting")
+		idxRev := strings.Index(out, "Artifact Reviews")
 		idxChat := strings.Index(out, "Chat")
-		assert.True(t, idxDec < idxWait && idxWait < idxApp && idxApp < idxRev && idxRev < idxChat, "unexpected category order:\n%s", out)
+		assert.True(t, idxDec < idxSec && idxSec < idxWait && idxWait < idxRev && idxRev < idxChat, "unexpected category order:\n%s", out)
 	})
 
-	t.Run("token-like view with unavailable approvals, disabled omitted, and error category exits 0", func(t *testing.T) {
+	t.Run("merged Secrets line combines agent_secrets and pending_secrets with union projects and previews", func(t *testing.T) {
+		fixture := `{
+  "generatedAt": "2026-11-24T18:02:00Z",
+  "total": 7,
+  "totalCapped": false,
+  "categories": {
+    "agent_secrets": {
+      "state": "ok",
+      "count": 5,
+      "capped": false,
+      "countsTowardTotal": true,
+      "href": "/profile/agent-secrets",
+      "breakdown": {"agents": 2, "projects": 1, "secretsProjects": 2},
+      "previews": [
+        {
+          "id": "sr1",
+          "projectName": "core-api",
+          "key": "GITHUB_TOKEN",
+          "createdAt": "2026-11-24T17:42:00Z"
+        }
+      ]
+    },
+    "pending_secrets": {
+      "state": "ok",
+      "count": 2,
+      "capped": false,
+      "countsTowardTotal": true,
+      "href": "/profile/secrets",
+      "breakdown": {"agents": 1, "projects": 1},
+      "previews": [
+        {
+          "id": "ps1",
+          "kind": "pending_secret",
+          "projectId": "p2",
+          "projectName": "web",
+          "createdAt": "2026-11-24T17:30:00Z",
+          "href": "/profile/secrets",
+          "key": "STRIPE_API_KEY",
+          "agentSlug": "billing-dev",
+          "expiresAt": "2026-11-24T20:02:00Z"
+        }
+      ]
+    }
+  }
+}`
+		withInboxFakeHub(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(fixture))
+		})
+
+		out, err := runInboxCmdForTest(t, "")
+		require.NoError(t, err)
+		assert.Contains(t, out, "Secrets             7")
+		assert.Contains(t, out, "  5 secret requests from 2 agents, 2 pending secrets to approve, across 2 projects")
+		assert.Contains(t, out, "/profile/agent-secrets")
+		assert.Contains(t, out, "/profile/secrets")
+		assert.Contains(t, out, "• core-api · GITHUB_TOKEN · 20m ago")
+		assert.Contains(t, out, "• STRIPE_API_KEY · billing-dev · web · expires in 2h")
+		assert.NotContains(t, out, "Agent Secrets")
+		assert.NotContains(t, out, "Pending Secrets")
+	})
+
+	t.Run("token-like view with unavailable pending_secrets, disabled omitted, and error category exits 0", func(t *testing.T) {
 		fixture := `{
   "generatedAt": "2026-11-24T18:02:00Z",
   "total": 4,
@@ -330,6 +432,7 @@ func TestInboxCmd_HumanOutput_AllStatesAndCategories(t *testing.T) {
       "capped": false,
       "countsTowardTotal": true,
       "href": "/profile/decisions?tab=pending",
+      "breakdown": {"agents": 2, "projects": 1},
       "previews": []
     },
     "waiting": {
@@ -337,14 +440,14 @@ func TestInboxCmd_HumanOutput_AllStatesAndCategories(t *testing.T) {
       "count": 1,
       "capped": false,
       "countsTowardTotal": true,
-      "href": "/agents",
+      "href": "/agents?q=activity%3Awaiting_for_input",
       "previews": []
     },
-    "approvals": {
+    "pending_secrets": {
       "state": "unavailable",
       "count": 0,
       "capped": false,
-      "countsTowardTotal": true,
+      "countsTowardTotal": false,
       "href": "/profile/secrets",
       "previews": []
     },
@@ -353,7 +456,7 @@ func TestInboxCmd_HumanOutput_AllStatesAndCategories(t *testing.T) {
       "count": 0,
       "capped": false,
       "countsTowardTotal": true,
-      "href": "/artifacts?review_pending=1&owner=me",
+      "href": "/artifacts?review_on_latest=1&owner=me",
       "previews": []
     },
     "chat": {
@@ -361,7 +464,7 @@ func TestInboxCmd_HumanOutput_AllStatesAndCategories(t *testing.T) {
       "count": 0,
       "capped": false,
       "countsTowardTotal": true,
-      "href": "/chat?filter=unread",
+      "href": "/chat",
       "errorCode": "timeout",
       "previews": []
     }
@@ -376,10 +479,86 @@ func TestInboxCmd_HumanOutput_AllStatesAndCategories(t *testing.T) {
 		out, err := runInboxCmdForTest(t, "")
 		require.NoError(t, err, "category-level errors must still exit 0")
 		assert.Contains(t, out, "INBOX  4 waiting on you")
-		assert.Contains(t, out, "Approvals          –   unavailable with token auth (open ")
+		assert.Contains(t, out, "Secrets             –   unavailable with token auth (open ")
 		assert.Contains(t, out, "/profile/secrets in the browser)")
-		assert.NotContains(t, out, "Reviews", "disabled category must be omitted")
-		assert.Contains(t, out, "Chat               !   error (timeout)")
+		assert.NotContains(t, out, "Artifact Reviews", "disabled category must be omitted")
+		assert.Contains(t, out, "Chat                !   error (timeout)")
+	})
+
+	t.Run("Agent Executions renders after Secrets with prose, and shows unavailable under UAT", func(t *testing.T) {
+		okFixture := `{
+  "generatedAt": "2026-11-24T18:02:00Z",
+  "total": 5,
+  "totalCapped": false,
+  "categories": {
+    "pending_secrets": {
+      "state": "ok",
+      "count": 1,
+      "capped": false,
+      "countsTowardTotal": true,
+      "href": "/profile/secrets",
+      "breakdown": {"agents": 1, "projects": 1},
+      "previews": []
+    },
+    "agent_executions": {
+      "state": "ok",
+      "count": 3,
+      "capped": false,
+      "countsTowardTotal": true,
+      "href": "/profile/agent-executions",
+      "breakdown": {"agents": 2, "projects": 1},
+      "previews": []
+    },
+    "waiting": {
+      "state": "ok",
+      "count": 1,
+      "capped": false,
+      "countsTowardTotal": true,
+      "href": "/agents?q=activity%3Awaiting_for_input",
+      "breakdown": {"projects": 1},
+      "previews": []
+    }
+  }
+}`
+		withInboxFakeHub(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(okFixture))
+		})
+
+		out, err := runInboxCmdForTest(t, "")
+		require.NoError(t, err)
+		assert.Contains(t, out, "Agent Executions    3")
+		assert.Contains(t, out, "/profile/agent-executions")
+		assert.Contains(t, out, "  3 execution requests from 2 agents in 1 project")
+		idxSec := strings.Index(out, "Secrets")
+		idxExec := strings.Index(out, "Agent Executions")
+		idxWait := strings.Index(out, "Agents Waiting")
+		assert.True(t, idxSec < idxExec && idxExec < idxWait, "Agent Executions must appear after Secrets and before Agents Waiting:\n%s", out)
+
+		uatFixture := `{
+  "generatedAt": "2026-11-24T18:02:00Z",
+  "total": 0,
+  "totalCapped": false,
+  "categories": {
+    "agent_executions": {
+      "state": "unavailable",
+      "count": 0,
+      "capped": false,
+      "countsTowardTotal": false,
+      "href": "/profile/agent-executions",
+      "previews": []
+    }
+  }
+}`
+		withInboxFakeHub(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(uatFixture))
+		})
+
+		uatOut, err := runInboxCmdForTest(t, "")
+		require.NoError(t, err)
+		assert.Contains(t, uatOut, "Agent Executions    –   unavailable with token auth (open ")
+		assert.Contains(t, uatOut, "/profile/agent-executions in the browser)")
 	})
 }
 
@@ -390,11 +569,11 @@ func TestInboxCmd_JSONOutputVerbatim(t *testing.T) {
   "totalCapped": false,
   "extraHubField": {"v": 2},
   "categories": {
-    "approvals": {
+    "pending_secrets": {
       "state": "unavailable",
       "count": 0,
       "capped": false,
-      "countsTowardTotal": true,
+      "countsTowardTotal": false,
       "href": "/profile/secrets",
       "previews": []
     },
@@ -433,10 +612,10 @@ func TestInboxCmd_ChatMentionsAndPreviewsFlags(t *testing.T) {
 			"total":       5,
 			"totalCapped": false,
 			"categories": map[string]any{
-				"decisions": map[string]any{"state": "disabled", "count": 0, "capped": false, "countsTowardTotal": true, "href": "/profile/decisions?tab=pending", "previews": []any{}},
-				"waiting":   map[string]any{"state": "disabled", "count": 0, "capped": false, "countsTowardTotal": true, "href": "/agents", "previews": []any{}},
-				"approvals": map[string]any{"state": "disabled", "count": 0, "capped": false, "countsTowardTotal": true, "href": "/profile/secrets", "previews": []any{}},
-				"reviews":   map[string]any{"state": "disabled", "count": 0, "capped": false, "countsTowardTotal": true, "href": "/artifacts?review_pending=1&owner=me", "previews": []any{}},
+				"decisions":       map[string]any{"state": "disabled", "count": 0, "capped": false, "countsTowardTotal": true, "href": "/profile/decisions?tab=pending", "previews": []any{}},
+				"waiting":         map[string]any{"state": "disabled", "count": 0, "capped": false, "countsTowardTotal": true, "href": "/agents", "previews": []any{}},
+				"pending_secrets": map[string]any{"state": "disabled", "count": 0, "capped": false, "countsTowardTotal": true, "href": "/profile/secrets", "previews": []any{}},
+				"reviews":         map[string]any{"state": "disabled", "count": 0, "capped": false, "countsTowardTotal": true, "href": "/artifacts?review_on_latest=1&owner=me", "previews": []any{}},
 				"chat": map[string]any{
 					"state":             "ok",
 					"count":             5,
@@ -486,6 +665,36 @@ func TestInboxCmd_ExperimentDisabled404(t *testing.T) {
 	_, err := runInboxCmdForTest(t, "")
 	require.Error(t, err)
 	assert.Equal(t, "Inbox is not enabled on this hub (experiment web.inbox_dashboard)", err.Error())
+}
+
+func TestInboxCmd_Forbidden403HintAndUnauthorized401NoHint(t *testing.T) {
+	t.Run("403 appends neutral inbox:read / caller-kind hint", func(t *testing.T) {
+		withInboxFakeHub(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"code":"forbidden","message":"missing required scope"}}`))
+		})
+
+		_, err := runInboxCmdForTest(t, "")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "missing required scope")
+		assert.Contains(t, err.Error(), errHintInboxForbiddenScope)
+		assert.Contains(t, err.Error(), "a user access token needs the inbox:read scope")
+		assert.Contains(t, err.Error(), "agents, visitors and federated users cannot read the inbox")
+	})
+
+	t.Run("401 does not append 403 scope hint", func(t *testing.T) {
+		withInboxFakeHub(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"code":"unauthorized","message":"authentication required"}}`))
+		})
+
+		_, err := runInboxCmdForTest(t, "")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "authentication required")
+		assert.NotContains(t, err.Error(), errHintInboxForbiddenScope)
+	})
 }
 
 func TestInboxCmd_FlagValidation(t *testing.T) {
@@ -593,7 +802,7 @@ func TestInboxCmd_UnknownCategoryRendersAfterChat(t *testing.T) {
 
 	out, err := runInboxCmdForTest(t, "")
 	require.NoError(t, err)
-	assert.Contains(t, out, "foo                1   http://")
+	assert.Contains(t, out, "foo                 1   http://")
 	assert.Contains(t, out, "/foo")
 	assert.Contains(t, out, "• core-api · Custom future item · 10m ago")
 	assert.Less(t, strings.Index(out, "Chat"), strings.Index(out, "foo"),

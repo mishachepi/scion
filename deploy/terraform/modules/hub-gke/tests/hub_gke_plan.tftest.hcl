@@ -187,6 +187,33 @@ run "client_id_set_installs_the_hub" {
     condition     = google_storage_bucket.artifacts.name == "tfha-test-project-tfha-gke-h3-artifacts" && google_storage_bucket.artifacts.uniform_bucket_level_access
     error_message = "artifacts bucket must be <project>-<hub>-artifacts with UBLA."
   }
+
+  assert {
+    condition = anytrue([
+      for r in google_storage_bucket.artifacts.lifecycle_rule :
+      one(r.condition).with_state == "ARCHIVED" && one(r.condition).age == 30 && one(r.action).type == "Delete"
+    ])
+    error_message = "artifacts bucket must keep the ARCHIVED Delete (age 30) lifecycle rule."
+  }
+
+  assert {
+    condition = anytrue([
+      for r in google_storage_bucket.artifacts.lifecycle_rule :
+      one(r.condition).with_state == "ANY" && one(r.condition).age == 7 && one(r.action).type == "AbortIncompleteMultipartUpload"
+    ])
+    error_message = "artifacts bucket must keep the AbortIncompleteMultipartUpload (age 7) lifecycle rule."
+  }
+
+  assert {
+    condition = anytrue([
+      for r in google_storage_bucket.artifacts.lifecycle_rule :
+      one(r.action).type == "Delete" &&
+      one(r.condition).age == 8 &&
+      one(r.condition).with_state == "ANY" &&
+      one(r.condition).matches_prefix == tolist(["uploads-staging/"])
+    ])
+    error_message = "artifacts bucket must include a Delete lifecycle rule with age = 8 and matches_prefix = [\"uploads-staging/\"] (ptone/scion#8654 §3.13, p4-staging-lifecycle-age)."
+  }
 }
 
 run "hub_run_as_ids_reach_the_security_context" {
@@ -643,4 +670,27 @@ run "relay_pdb_with_single_relay_replica_is_rejected" {
   }
 
   expect_failures = [var.enable_relay_pdb]
+}
+
+run "public_ingress_url_reaches_the_chart" {
+  command = plan
+
+  variables {
+    public_ingress_url = "https://public.example.com"
+  }
+
+  assert {
+    condition     = output.chart_values.hub.publicIngress.url == "https://public.example.com"
+    error_message = "public_ingress_url must reach chart_values.hub.publicIngress.url when set."
+  }
+}
+
+run "public_ingress_url_with_path_rejected" {
+  command = plan
+
+  variables {
+    public_ingress_url = "https://public.example.com/hooks"
+  }
+
+  expect_failures = [var.public_ingress_url]
 }

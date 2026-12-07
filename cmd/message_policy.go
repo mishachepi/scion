@@ -32,6 +32,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/clitime"
 	"github.com/GoogleCloudPlatform/scion/pkg/hubclient"
 	"github.com/GoogleCloudPlatform/scion/pkg/messagepolicy"
+	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 	"gopkg.in/yaml.v3"
@@ -43,7 +44,7 @@ const (
 	// maxMessagePolicySpecFileBytes bounds policy spec/rule files read by CLI commands.
 	maxMessagePolicySpecFileBytes = 64 * 1024
 
-	// maxMessagePolicyTestInputBytes bounds dry-run test sample/request files so
+	// maxMessagePolicyTestInputBytes bounds policy test sample/request files so
 	// 16 KiB+ bodies (for testing UTF-8 truncation behavior) fit comfortably.
 	maxMessagePolicyTestInputBytes = 256 * 1024
 
@@ -74,18 +75,18 @@ var messagePolicyCmd = newMessagePolicyCmd()
 func newMessagePolicyCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "message-policy",
-		Short: "Manage CEL project message policies",
-		Long: `Author, inspect, dry-run test, and audit CEL message policies for a project.
+		Short: "Manage project message policies",
+		Long: `Author, inspect, test, and audit project message policies.
 
 Each Hub reports its active enforcement coverage (coverage.enforced_surfaces and
 coverage.uncovered_agent_paths) in list and get responses. Currently enforced
 outbound agent surfaces are agent_to_user and agent_to_conversation; uncovered
-agent paths (agent_dm, group_post, group_set, mention_fanout, mention_delivery,
-broadcast), scheduled deliveries, user-originated sends, and inbound external
+agent paths (agent_dm, group_post, group_set, mention_fanout, mention_delivery),
+scheduled deliveries, user-originated sends, and inbound external
 bridges are NOT evaluated.
 
 In agent mode, only read-only inspection ('list' and 'get') is available;
-policy authoring, deletion, dry-run testing, and decision log queries are
+policy authoring, updates, deletion, sample testing, and decision log queries are
 human-mode operations requiring project owner/admin or Hub admin permissions.`,
 		// Args/Run make this command Runnable so cobra validates subcommand
 		// names, as for "scion artifact" and "scion hub": an unrecognized
@@ -104,6 +105,7 @@ human-mode operations requiring project owner/admin or Hub admin permissions.`,
 		newMessagePolicyCreateCmd(),
 		newMessagePolicyListCmd(),
 		newMessagePolicyGetCmd(),
+		newMessagePolicyUpdateCmd(),
 		newMessagePolicyDeleteCmd(),
 		newMessagePolicyTestCmd(),
 		newMessagePolicyDecisionsCmd(),
@@ -157,8 +159,19 @@ func formatMessagePolicyAPIError(err error) error {
 	}
 
 	msg := strings.TrimSpace(apiErr.Message)
-	if apiErr.Code == "experiment_disabled" ||
-		(apiErr.StatusCode == http.StatusNotFound && strings.EqualFold(msg, "route not found")) {
+	if apiErr.Code == "experiment_disabled" {
+		if exp := detailString(apiErr.Details, "experiment"); exp != "" && exp != "hub.message_policies" {
+			return &formattedMessagePolicyError{
+				msg:   fmt.Sprintf("experiment_disabled: %s", safeText(msg)),
+				cause: err,
+			}
+		}
+		return &formattedMessagePolicyError{
+			msg:   errMsgMessagePoliciesExperimentRequired,
+			cause: err,
+		}
+	}
+	if apiErr.StatusCode == http.StatusNotFound && strings.EqualFold(msg, "route not found") {
 		return &formattedMessagePolicyError{
 			msg:   errMsgMessagePoliciesExperimentRequired,
 			cause: err,
@@ -166,10 +179,13 @@ func formatMessagePolicyAPIError(err error) error {
 	}
 
 	switch apiErr.Code {
-	case messagepolicy.ErrCodeInvalidRule:
+	case messagepolicy.ErrCodeInvalidRule, messagepolicy.ErrCodeNotYetSupported:
 		var qualifiers []string
 		if cat := detailString(apiErr.Details, "category"); cat != "" {
 			qualifiers = append(qualifiers, "category="+safeText(cat))
+		}
+		if path := detailString(apiErr.Details, "path"); path != "" {
+			qualifiers = append(qualifiers, "path="+safeText(path))
 		}
 		if line, ok := detailInt(apiErr.Details, "line"); ok && line > 0 {
 			qualifiers = append(qualifiers, fmt.Sprintf("line=%d", line))
@@ -180,7 +196,7 @@ func formatMessagePolicyAPIError(err error) error {
 		if field := detailString(apiErr.Details, "field"); field != "" && len(qualifiers) == 0 {
 			qualifiers = append(qualifiers, "field="+safeText(field))
 		}
-		prefix := "invalid_rule"
+		prefix := safeText(apiErr.Code)
 		if len(qualifiers) > 0 {
 			prefix += " [" + strings.Join(qualifiers, ", ") + "]"
 		}
@@ -334,9 +350,6 @@ func writeMessagePolicyDetail(out io.Writer, pol *hubclient.MessagePolicyRespons
 	} else {
 		_, _ = fmt.Fprintln(out, "Sender Agents:      all project agents")
 	}
-	if len(pol.Scope.Recipient.Kinds) > 0 {
-		_, _ = fmt.Fprintf(out, "Recipient Kinds:    %s\n", safeListOrNone(pol.Scope.Recipient.Kinds))
-	}
 	_, _ = fmt.Fprintf(out, "On Failed:          %s\n", safeText(pol.OnFailed))
 	if pol.OnUncertain != "" {
 		_, _ = fmt.Fprintf(out, "On Uncertain:       %s\n", safeText(pol.OnUncertain))
@@ -359,7 +372,19 @@ func writeMessagePolicyDetail(out io.Writer, pol *hubclient.MessagePolicyRespons
 	if pol.RejectRemediation != "" {
 		_, _ = fmt.Fprintf(out, "Reject Remediation: %s\n", safeText(pol.RejectRemediation))
 	}
-	_, _ = fmt.Fprintf(out, "Violation Rule:     %s\n", collapseSingleLine(pol.ViolationRule))
+	if len(pol.Steps) > 0 {
+		_, _ = fmt.Fprintf(out, "Steps (%d):\n", len(pol.Steps))
+		for i, st := range pol.Steps {
+			detail := collapseSingleLine(st.Expr)
+			if detail == "" && len(st.SystemOne) > 0 {
+				detail = collapseSingleLine(string(st.SystemOne))
+			}
+			_, _ = fmt.Fprintf(out, "  %d. [%s/%s] %s: %s\n", i+1, safeText(st.Role), safeText(st.Dialect), safeText(st.ID), detail)
+		}
+	}
+	if len(pol.SystemOneRefs) > 0 {
+		_, _ = fmt.Fprintf(out, "System One Refs:    %s\n", safeListOrNone(pol.SystemOneRefs))
+	}
 	if !pol.CreatedAt.IsZero() {
 		_, _ = fmt.Fprintf(out, "Created:            %s\n", clitime.Format(pol.CreatedAt, clitime.Full))
 	}
@@ -421,6 +446,62 @@ func decodeYAMLOrJSONStrict(data []byte, out any, label string) error {
 		return fmt.Errorf("invalid %s: %w", label, err)
 	}
 	return nil
+}
+
+// oneStepViolationChain wraps a single CEL boolean violation expression as a
+// one-step ordered chain (CLI sugar for --rule / --rule-file).
+func oneStepViolationChain(expr string) []store.MessagePolicyStep {
+	return []store.MessagePolicyStep{
+		{
+			ID:      "violation",
+			Role:    store.MessagePolicyStepRoleViolation,
+			Dialect: store.MessagePolicyStepDialectCEL,
+			Expr:    expr,
+		},
+	}
+}
+
+// loadMessagePolicyStepsFile reads a YAML or JSON steps file (bounded by
+// maxMessagePolicySpecFileBytes; "-" reads stdin). It accepts either a bare
+// array of steps ([...]) or a wrapper object ({"steps": [...]}) and rejects
+// unknown fields strictly.
+func loadMessagePolicyStepsFile(cmd *cobra.Command, path string) ([]store.MessagePolicyStep, error) {
+	raw, err := readBoundedInput(cmd, path, maxMessagePolicySpecFileBytes, "steps file")
+	if err != nil {
+		return nil, err
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, fmt.Errorf("steps file is empty")
+	}
+	var probe any
+	if err := yaml.NewDecoder(bytes.NewReader(trimmed)).Decode(&probe); err != nil {
+		return nil, fmt.Errorf("failed to parse steps file: %w", err)
+	}
+	switch probe.(type) {
+	case []any:
+		var steps []store.MessagePolicyStep
+		if err := decodeYAMLOrJSONStrict(trimmed, &steps, "steps file"); err != nil {
+			return nil, err
+		}
+		if len(steps) == 0 {
+			return nil, fmt.Errorf("steps file must contain at least one step")
+		}
+		return steps, nil
+	case map[string]any:
+		var doc struct {
+			Steps []store.MessagePolicyStep `json:"steps"`
+		}
+		if err := decodeYAMLOrJSONStrict(trimmed, &doc, "steps file"); err != nil {
+			return nil, err
+		}
+		if len(doc.Steps) == 0 {
+			return nil, fmt.Errorf("steps file must contain at least one step under 'steps'")
+		}
+		return doc.Steps, nil
+	default:
+		return nil, fmt.Errorf("invalid steps file: expected a YAML/JSON list of steps or an object with a 'steps' list")
+	}
 }
 
 func parseKeyValuePairs(entries []string, flagName string) (map[string]string, error) {

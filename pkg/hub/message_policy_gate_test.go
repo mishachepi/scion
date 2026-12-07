@@ -86,6 +86,7 @@ type mpgFaultStore struct {
 	failListProjectMembers atomic.Bool
 	failListParticipants   atomic.Bool
 	failCreateMessage      atomic.Bool
+	failGetConvByExtRef    atomic.Bool
 }
 
 func (f *mpgFaultStore) ListMessagePolicies(ctx context.Context, filter store.MessagePolicyFilter, opts store.ListOptions) (*store.ListResult[store.MessagePolicy], error) {
@@ -134,6 +135,13 @@ func (f *mpgFaultStore) CreateMessage(ctx context.Context, msg *store.Message) e
 		return errors.New("injected CreateMessage fault")
 	}
 	return f.Store.CreateMessage(ctx, msg)
+}
+
+func (f *mpgFaultStore) GetConversationByExternalRef(ctx context.Context, surface, externalRef string) (*store.Conversation, error) {
+	if f.failGetConvByExtRef.Load() {
+		return nil, errors.New("injected GetConversationByExternalRef fault")
+	}
+	return f.Store.GetConversationByExternalRef(ctx, surface, externalRef)
 }
 
 // mpgRecordingChannel captures channel deliveries on the direct user path.
@@ -321,7 +329,7 @@ func newMpgFixture(t *testing.T, policiesOn bool) *mpgFixture {
 
 func (f *mpgFixture) sendOutbound(t testing.TB, req OutboundMessageRequest) *httptest.ResponseRecorder {
 	t.Helper()
-	raw, err := json.Marshal(req)
+	raw, err := marshalTestOutboundRequest(req)
 	require.NoError(t, err)
 	httpReq := httptest.NewRequest(http.MethodPost,
 		"/api/v1/projects/"+f.project.ID+"/agents/"+f.sender.ID+"/outbound-message",
@@ -347,7 +355,7 @@ func TestMessagePolicyGate_FlagOff_LoadsNothingAndDelivers(t *testing.T) {
 	ctx := context.Background()
 
 	// Seed an active enforce reject-all policy directly on the underlying store.
-	require.NoError(t, f.s.CreateMessagePolicy(ctx, &store.MessagePolicy{
+	seedChainPolicy(t, ctx, f.s, &store.MessagePolicy{
 		ProjectID: f.project.ID,
 		Name:      "reject-everything",
 		Enabled:   true,
@@ -356,10 +364,9 @@ func TestMessagePolicyGate_FlagOff_LoadsNothingAndDelivers(t *testing.T) {
 			Surfaces: []string{store.MessagePolicySurfaceAgentToUser, store.MessagePolicySurfaceAgentToConversation},
 			Sender:   store.MessagePolicySenderSelector{AllAgents: true},
 		},
-		ViolationRule: "true",
-		OnFailed:      messagepolicy.OutcomeReject,
-		RejectReason:  "should never run when flag is off",
-	}))
+		Chain:    testChainSpec("true", "", "should never run when flag is off", ""),
+		OnFailed: messagepolicy.OutcomeReject,
+	})
 
 	// Arm store fault on ListMessagePolicies / CreateMessagePolicyDecision.
 	f.faultSwitch.Arm()
@@ -378,13 +385,13 @@ func TestMessagePolicyGate_FlagOff_LoadsNothingAndDelivers(t *testing.T) {
 	})
 	require.Equal(t, http.StatusOK, rrGroup.Code, "body: %s", rrGroup.Body.String())
 
-	// 3. Choice prompt succeeds.
-	var choices []messages.DecisionInput
-	require.NoError(t, json.Unmarshal([]byte(mpgOneDecision), &choices))
+	// 3. Decision prompt succeeds.
+	var decisions []messages.DecisionInput
+	require.NoError(t, json.Unmarshal([]byte(mpgOneDecision), &decisions))
 	rrChoice := f.sendOutbound(t, OutboundMessageRequest{
 		Recipient: "user:" + f.alice.Email,
 		Msg:       "Choose one:",
-		Choices:   choices,
+		Decisions: decisions,
 	})
 	require.Equal(t, http.StatusOK, rrChoice.Code, "body: %s", rrChoice.Body.String())
 
@@ -418,12 +425,10 @@ func TestMessagePolicyGate_H2EnforceViolation_ZeroSideEffectsAnd422WireShape(t *
 			},
 			Sender: store.MessagePolicySenderSelector{AllAgents: true},
 		},
-		ViolationRule:     `recipient.kind != "agent" && !message.has_choices && message.body.matches("(?i)\\b(option a|option b)\\b")`,
-		OnFailed:          messagepolicy.OutcomeReject,
-		RejectReason:      "Policy {policy} blocked prose choices to {recipient}",
-		RejectRemediation: "Resend with --choices-file (see scion-messaging)",
+		Chain:    testChainSpec(`recipient.kind != "agent" && !message.has_choices && message.body.matches("(?i)\\b(option a|option b)\\b")`, "", "Policy {policy} blocked prose choices to {recipient}", "Resend with --choices-file (see scion-messaging)"),
+		OnFailed: messagepolicy.OutcomeReject,
 	}
-	require.NoError(t, f.s.CreateMessagePolicy(ctx, pol))
+	seedChainPolicy(t, ctx, f.s, pol)
 	// Promote to enforce so revision is 2.
 	pol.Mode = store.MessagePolicyModeEnforce
 	require.NoError(t, f.s.UpdateMessagePolicy(ctx, pol))
@@ -522,13 +527,13 @@ func TestMessagePolicyGate_H2EnforceViolation_ZeroSideEffectsAnd422WireShape(t *
 	assert.NotContains(t, string(rawDecs), secretMarker, "decision rows must never contain message text")
 	assert.NotContains(t, string(rawDecs), "Option A", "decision rows must never contain message text")
 
-	// Case C: Resending with structured choices passes the policy and delivers.
-	var choices []messages.DecisionInput
-	require.NoError(t, json.Unmarshal([]byte(mpgOneDecision), &choices))
+	// Case C: Resending with structured decisions passes the policy and delivers.
+	var decisions []messages.DecisionInput
+	require.NoError(t, json.Unmarshal([]byte(mpgOneDecision), &decisions))
 	rrAdmit := f.sendOutbound(t, OutboundMessageRequest{
 		Recipient: "user:" + f.alice.Email,
 		Msg:       "Do you prefer Option A or Option B?",
-		Choices:   choices,
+		Decisions: decisions,
 	})
 	require.Equal(t, http.StatusOK, rrAdmit.Code, "body: %s", rrAdmit.Body.String())
 	var okResp struct {
@@ -572,7 +577,7 @@ func TestMessagePolicyGate_DefaultReasonAndOmitEmptyRemediation(t *testing.T) {
 	f := newMpgFixture(t, true)
 	ctx := context.Background()
 
-	require.NoError(t, f.s.CreateMessagePolicy(ctx, &store.MessagePolicy{
+	seedChainPolicy(t, ctx, f.s, &store.MessagePolicy{
 		ProjectID: f.project.ID,
 		Name:      "bare-policy",
 		Enabled:   true,
@@ -581,9 +586,9 @@ func TestMessagePolicyGate_DefaultReasonAndOmitEmptyRemediation(t *testing.T) {
 			Surfaces: []string{store.MessagePolicySurfaceAgentToUser},
 			Sender:   store.MessagePolicySenderSelector{AllAgents: true},
 		},
-		ViolationRule: "true",
-		OnFailed:      messagepolicy.OutcomeReject,
-	}))
+		Chain:    testChainSpec("true", "", "", ""),
+		OnFailed: messagepolicy.OutcomeReject,
+	})
 
 	rr := f.sendOutbound(t, OutboundMessageRequest{
 		Recipient: "user:" + f.alice.Email,
@@ -620,7 +625,7 @@ func TestMessagePolicyGate_MultipleEnforceOrderingAndCap10(t *testing.T) {
 			if i == 12 {
 				onFailed = messagepolicy.OutcomeAdmit
 			}
-			require.NoError(t, f.s.CreateMessagePolicy(ctx, &store.MessagePolicy{
+			seedChainPolicy(t, ctx, f.s, &store.MessagePolicy{
 				ProjectID: f.project.ID,
 				Name:      name,
 				Enabled:   true,
@@ -629,10 +634,9 @@ func TestMessagePolicyGate_MultipleEnforceOrderingAndCap10(t *testing.T) {
 					Surfaces: []string{store.MessagePolicySurfaceAgentToUser},
 					Sender:   store.MessagePolicySenderSelector{AllAgents: true},
 				},
-				ViolationRule: rule,
-				OnFailed:      onFailed,
-				RejectReason:  "rejected by {policy}",
-			}))
+				Chain:    testChainSpec(rule, "", "rejected by {policy}", ""),
+				OnFailed: onFailed,
+			})
 		}
 
 		rr := f.sendOutbound(t, OutboundMessageRequest{
@@ -688,15 +692,14 @@ func TestMessagePolicyGate_MultipleEnforceOrderingAndCap10(t *testing.T) {
 					Surfaces: []string{store.MessagePolicySurfaceAgentToUser},
 					Sender:   store.MessagePolicySenderSelector{AllAgents: true},
 				},
-				ViolationRule: "false",
-				OnFailed:      messagepolicy.OutcomeReject,
-				RejectReason:  "cap exceeded on {policy}",
+				Chain:    testChainSpec("false", "", "cap exceeded on {policy}", ""),
+				OnFailed: messagepolicy.OutcomeReject,
 			}
 			if i == 11 {
-				pol.ViolationRule = "true"
+				pol.Chain = testChainSpec("true", "", "cap exceeded on {policy}", "")
 				p11 = pol
 			}
-			require.NoError(t, f.s.CreateMessagePolicy(ctx, pol))
+			seedChainPolicy(t, ctx, f.s, pol)
 		}
 
 		rr := f.sendOutbound(t, OutboundMessageRequest{
@@ -747,7 +750,7 @@ func TestMessagePolicyGate_MultipleEnforceOrderingAndCap10(t *testing.T) {
 		// Seed 12 shadow policies sorting ahead of z-enforce-01; shadow is capped
 		// separately at 10 and must not consume enforce capacity.
 		for i := 1; i <= 12; i++ {
-			require.NoError(t, f.s.CreateMessagePolicy(ctx, &store.MessagePolicy{
+			seedChainPolicy(t, ctx, f.s, &store.MessagePolicy{
 				ProjectID: f.project.ID,
 				Name:      fmt.Sprintf("a-trial-%02d", i),
 				Enabled:   true,
@@ -756,9 +759,9 @@ func TestMessagePolicyGate_MultipleEnforceOrderingAndCap10(t *testing.T) {
 					Surfaces: []string{store.MessagePolicySurfaceAgentToUser},
 					Sender:   store.MessagePolicySenderSelector{AllAgents: true},
 				},
-				ViolationRule: "false",
-				OnFailed:      messagepolicy.OutcomeAdmit,
-			}))
+				Chain:    testChainSpec("false", "", "", ""),
+				OnFailed: messagepolicy.OutcomeAdmit,
+			})
 		}
 		enforcePol := &store.MessagePolicy{
 			ProjectID: f.project.ID,
@@ -769,11 +772,10 @@ func TestMessagePolicyGate_MultipleEnforceOrderingAndCap10(t *testing.T) {
 				Surfaces: []string{store.MessagePolicySurfaceAgentToUser},
 				Sender:   store.MessagePolicySenderSelector{AllAgents: true},
 			},
-			ViolationRule: "true",
-			OnFailed:      messagepolicy.OutcomeReject,
-			RejectReason:  "blocked by {policy}",
+			Chain:    testChainSpec("true", "", "blocked by {policy}", ""),
+			OnFailed: messagepolicy.OutcomeReject,
 		}
-		require.NoError(t, f.s.CreateMessagePolicy(ctx, enforcePol))
+		seedChainPolicy(t, ctx, f.s, enforcePol)
 
 		rr := f.sendOutbound(t, OutboundMessageRequest{
 			Recipient: "user:" + f.alice.Email,
@@ -833,11 +835,10 @@ func TestMessagePolicyGate_ShadowMode_DeliversAndRecordsOffHotPath(t *testing.T)
 			Surfaces: []string{store.MessagePolicySurfaceAgentToUser},
 			Sender:   store.MessagePolicySenderSelector{AllAgents: true},
 		},
-		ViolationRule: `message.body.matches("(?i)option a")`,
-		OnFailed:      messagepolicy.OutcomeReject,
-		RejectReason:  "shadow hit on {policy}",
+		Chain:    testChainSpec(`message.body.matches("(?i)option a")`, "", "shadow hit on {policy}", ""),
+		OnFailed: messagepolicy.OutcomeReject,
 	}
-	require.NoError(t, f.s.CreateMessagePolicy(ctx, pol))
+	seedChainPolicy(t, ctx, f.s, pol)
 
 	const secretText = "SHADOW-SECRET-PAYLOAD-445566"
 	rr := f.sendOutbound(t, OutboundMessageRequest{
@@ -882,7 +883,7 @@ func TestMessagePolicyGate_ShadowPoolBoundedDrop(t *testing.T) {
 	f := newMpgFixture(t, true)
 	ctx := context.Background()
 
-	require.NoError(t, f.s.CreateMessagePolicy(ctx, &store.MessagePolicy{
+	seedChainPolicy(t, ctx, f.s, &store.MessagePolicy{
 		ProjectID: f.project.ID,
 		Name:      "shadow-drop-probe",
 		Enabled:   true,
@@ -891,9 +892,9 @@ func TestMessagePolicyGate_ShadowPoolBoundedDrop(t *testing.T) {
 			Surfaces: []string{store.MessagePolicySurfaceAgentToUser},
 			Sender:   store.MessagePolicySenderSelector{AllAgents: true},
 		},
-		ViolationRule: "true",
-		OnFailed:      messagepolicy.OutcomeReject,
-	}))
+		Chain:    testChainSpec("true", "", "", ""),
+		OnFailed: messagepolicy.OutcomeReject,
+	})
 
 	// Disable chat send rate limit for this queue-capacity test so rapid sends
 	// reach the shadow pool rather than getting 429'd before the gate.
@@ -946,11 +947,10 @@ func TestMessagePolicyGate_FailuresAndBudgetExhaustion(t *testing.T) {
 				Surfaces: []string{store.MessagePolicySurfaceAgentToUser},
 				Sender:   store.MessagePolicySenderSelector{AllAgents: true},
 			},
-			ViolationRule: `judgment_flags.asks_choice`,
-			OnFailed:      messagepolicy.OutcomeReject,
-			RejectReason:  "policy failed closed",
+			Chain:    testChainSpec(`judgment_flags.asks_choice`, "", "policy failed closed", ""),
+			OnFailed: messagepolicy.OutcomeReject,
 		}
-		require.NoError(t, f.s.CreateMessagePolicy(ctx, pol))
+		seedChainPolicy(t, ctx, f.s, pol)
 
 		rr := f.sendOutbound(t, OutboundMessageRequest{
 			Recipient: "user:" + f.alice.Email,
@@ -1002,14 +1002,13 @@ func TestMessagePolicyGate_FailuresAndBudgetExhaustion(t *testing.T) {
 				Surfaces: []string{store.MessagePolicySurfaceAgentToUser},
 				Sender:   store.MessagePolicySenderSelector{AllAgents: true},
 			},
-			ViolationRule: costExpr,
-			OnFailed:      messagepolicy.OutcomeAdmit,
+			Chain:    testChainSpec(costExpr, "", "cost limit rejected", ""),
+			OnFailed: messagepolicy.OutcomeAdmit,
 			OnFailedReasons: map[string]string{
 				"cost_limit": messagepolicy.OutcomeReject,
 			},
-			RejectReason: "cost limit rejected",
 		}
-		require.NoError(t, f.s.CreateMessagePolicy(ctx, polCost))
+		seedChainPolicy(t, ctx, f.s, polCost)
 
 		fullBody := strings.Repeat("word ", 3000) // 15,000 chars (<= messages.MaxMessageLength=16,000)
 		rr := f.sendOutbound(t, OutboundMessageRequest{
@@ -1038,11 +1037,10 @@ func TestMessagePolicyGate_FailuresAndBudgetExhaustion(t *testing.T) {
 				Surfaces: []string{store.MessagePolicySurfaceAgentToUser},
 				Sender:   store.MessagePolicySenderSelector{AllAgents: true},
 			},
-			ViolationRule: "1 / (message.has_choices ? 1 : 0) == 1",
-			OnFailed:      messagepolicy.OutcomeReject,
-			RejectReason:  "runtime eval error rejected",
+			Chain:    testChainSpec("1 / (message.has_choices ? 1 : 0) == 1", "", "runtime eval error rejected", ""),
+			OnFailed: messagepolicy.OutcomeReject,
 		}
-		require.NoError(t, f.s.CreateMessagePolicy(ctx, polDiv))
+		seedChainPolicy(t, ctx, f.s, polDiv)
 
 		rrDiv := f.sendOutbound(t, OutboundMessageRequest{
 			Recipient: "user:" + f.alice.Email,
@@ -1074,8 +1072,8 @@ func TestMessagePolicyGate_FailuresAndBudgetExhaustion(t *testing.T) {
 				Surfaces: []string{store.MessagePolicySurfaceAgentToUser},
 				Sender:   store.MessagePolicySenderSelector{AllAgents: true},
 			},
-			ViolationRule: "false",
-			OnFailed:      messagepolicy.OutcomeAdmit,
+			Chain:    testChainSpec("false", "", "", ""),
+			OnFailed: messagepolicy.OutcomeAdmit,
 		}
 		pol2 := &store.MessagePolicy{
 			ProjectID: f.project.ID,
@@ -1086,12 +1084,11 @@ func TestMessagePolicyGate_FailuresAndBudgetExhaustion(t *testing.T) {
 				Surfaces: []string{store.MessagePolicySurfaceAgentToUser},
 				Sender:   store.MessagePolicySenderSelector{AllAgents: true},
 			},
-			ViolationRule: "false",
-			OnFailed:      messagepolicy.OutcomeReject,
-			RejectReason:  "budget exhausted on {policy}",
+			Chain:    testChainSpec("false", "", "budget exhausted on {policy}", ""),
+			OnFailed: messagepolicy.OutcomeReject,
 		}
-		require.NoError(t, f.s.CreateMessagePolicy(ctx, pol1))
-		require.NoError(t, f.s.CreateMessagePolicy(ctx, pol2))
+		seedChainPolicy(t, ctx, f.s, pol1)
+		seedChainPolicy(t, ctx, f.s, pol2)
 
 		// Inject a tiny budget tracker via test seam that pol1 exhausts so pol2
 		// hits budget_exhausted.
@@ -1141,7 +1138,7 @@ func TestMessagePolicyGate_FactsActivationOnGroupConversation(t *testing.T) {
 		fmt.Sprintf(`%q in conversation.user_participant_ids`, f.alice.ID),
 	}, " && ")
 
-	require.NoError(t, f.s.CreateMessagePolicy(ctx, &store.MessagePolicy{
+	seedChainPolicy(t, ctx, f.s, &store.MessagePolicy{
 		ProjectID: f.project.ID,
 		Name:      "assert-all-facts",
 		Enabled:   true,
@@ -1150,10 +1147,9 @@ func TestMessagePolicyGate_FactsActivationOnGroupConversation(t *testing.T) {
 			Surfaces: []string{store.MessagePolicySurfaceAgentToConversation},
 			Sender:   store.MessagePolicySenderSelector{AgentIDs: []string{f.sender.ID}},
 		},
-		ViolationRule: expr,
-		OnFailed:      messagepolicy.OutcomeAdmit,
-		RejectReason:  "all facts matched expected values",
-	}))
+		Chain:    testChainSpec(expr, "", "all facts matched expected values", ""),
+		OnFailed: messagepolicy.OutcomeAdmit,
+	})
 
 	rr := f.sendOutbound(t, OutboundMessageRequest{
 		ConversationRef: "conv:" + f.groupConv.ID,
@@ -1253,11 +1249,10 @@ func TestMessagePolicyGate_AdmissionFailureAndWrappedErrors(t *testing.T) {
 				Surfaces: []string{store.MessagePolicySurfaceAgentToUser},
 				Sender:   store.MessagePolicySenderSelector{AllAgents: true},
 			},
-			ViolationRule: "false",
-			OnFailed:      messagepolicy.OutcomeReject,
-			RejectReason:  "admission failure failed closed",
+			Chain:    testChainSpec("false", "", "admission failure failed closed", ""),
+			OnFailed: messagepolicy.OutcomeReject,
 		}
-		require.NoError(t, f.s.CreateMessagePolicy(ctx, pol))
+		seedChainPolicy(t, ctx, f.s, pol)
 
 		// Simulate an evaluation-time consumer admission misconfiguration by
 		// replacing message_policy's grants with an unrelated dialect so CEL is
@@ -1344,8 +1339,8 @@ func TestMessagePolicyGate_AdmissionFailureAndWrappedErrors(t *testing.T) {
 				Surfaces: []string{store.MessagePolicySurfaceAgentToUser},
 				Sender:   store.MessagePolicySenderSelector{AllAgents: true},
 			},
-			ViolationRule: "false",
-			OnFailed:      messagepolicy.OutcomeAdmit,
+			Chain:    testChainSpec("false", "", "", ""),
+			OnFailed: messagepolicy.OutcomeAdmit,
 		}
 		pol2 := &store.MessagePolicy{
 			ProjectID: f.project.ID,
@@ -1356,8 +1351,8 @@ func TestMessagePolicyGate_AdmissionFailureAndWrappedErrors(t *testing.T) {
 				Surfaces: []string{store.MessagePolicySurfaceAgentToUser},
 				Sender:   store.MessagePolicySenderSelector{AllAgents: true},
 			},
-			ViolationRule: "false",
-			OnFailed:      messagepolicy.OutcomeAdmit,
+			Chain:    testChainSpec("false", "", "", ""),
+			OnFailed: messagepolicy.OutcomeAdmit,
 		}
 		pol3 := &store.MessagePolicy{
 			ProjectID: f.project.ID,
@@ -1368,13 +1363,12 @@ func TestMessagePolicyGate_AdmissionFailureAndWrappedErrors(t *testing.T) {
 				Surfaces: []string{store.MessagePolicySurfaceAgentToUser},
 				Sender:   store.MessagePolicySenderSelector{AllAgents: true},
 			},
-			ViolationRule: "false",
-			OnFailed:      messagepolicy.OutcomeReject,
-			RejectReason:  "wrapped admission rejected",
+			Chain:    testChainSpec("false", "", "wrapped admission rejected", ""),
+			OnFailed: messagepolicy.OutcomeReject,
 		}
-		require.NoError(t, f.s.CreateMessagePolicy(ctx, pol1))
-		require.NoError(t, f.s.CreateMessagePolicy(ctx, pol2))
-		require.NoError(t, f.s.CreateMessagePolicy(ctx, pol3))
+		seedChainPolicy(t, ctx, f.s, pol1)
+		seedChainPolicy(t, ctx, f.s, pol2)
+		seedChainPolicy(t, ctx, f.s, pol3)
 
 		f.srv.messagePolicyGate.evalOverride = func(_ context.Context, p *store.MessagePolicy, _ messagepolicy.Activation, _ *ruleengine.BudgetTracker) (messagepolicy.Classification, bool) {
 			switch p.Name {
@@ -1565,11 +1559,10 @@ func TestMessagePolicyGate_FactsUnavailableFailsClosed(t *testing.T) {
 				Surfaces: []string{store.MessagePolicySurfaceAgentToConversation},
 				Sender:   store.MessagePolicySenderSelector{AllAgents: true},
 			},
-			ViolationRule: `size(conversation.agent_participant_ids) > 0 && size(mentioned_agent_ids) == 0`,
-			OnFailed:      messagepolicy.OutcomeReject,
-			RejectReason:  "facts unavailable on {policy}",
+			Chain:    testChainSpec(`size(conversation.agent_participant_ids) > 0 && size(mentioned_agent_ids) == 0`, "", "facts unavailable on {policy}", ""),
+			OnFailed: messagepolicy.OutcomeReject,
 		}
-		require.NoError(t, f.s.CreateMessagePolicy(ctx, pol))
+		seedChainPolicy(t, ctx, f.s, pol)
 
 		// Arm ListParticipants fault right after ListMessagePolicies runs (so
 		// upstream conversation routing succeeds and the fault hits H2 facts).
@@ -1625,11 +1618,10 @@ func TestMessagePolicyGate_FactsUnavailableFailsClosed(t *testing.T) {
 				Surfaces: []string{store.MessagePolicySurfaceAgentToUser},
 				Sender:   store.MessagePolicySenderSelector{AllAgents: true},
 			},
-			ViolationRule: "false",
-			OnFailed:      messagepolicy.OutcomeReject,
-			RejectReason:  "mention facts unavailable",
+			Chain:    testChainSpec("false", "", "mention facts unavailable", ""),
+			OnFailed: messagepolicy.OutcomeReject,
 		}
-		require.NoError(t, f.s.CreateMessagePolicy(ctx, pol))
+		seedChainPolicy(t, ctx, f.s, pol)
 
 		// 1. ListAgents fault on @peer-agent mention -> 422 failed{facts_unavailable}.
 		f.faultWrapper.onAfterListPolicies = func() {
@@ -1705,10 +1697,10 @@ func TestMessagePolicyGate_ShutdownDrainAndCancel(t *testing.T) {
 				Surfaces: []string{store.MessagePolicySurfaceAgentToUser},
 				Sender:   store.MessagePolicySenderSelector{AllAgents: true},
 			},
-			ViolationRule: "true",
-			OnFailed:      messagepolicy.OutcomeReject,
+			Chain:    testChainSpec("true", "", "", ""),
+			OnFailed: messagepolicy.OutcomeReject,
 		}
-		require.NoError(t, f.s.CreateMessagePolicy(ctx, pol))
+		seedChainPolicy(t, ctx, f.s, pol)
 
 		workerEntered := make(chan struct{}, 1)
 		releaseWorker := make(chan struct{})
@@ -1769,7 +1761,7 @@ func TestMessagePolicyGate_ShutdownDrainAndCancel(t *testing.T) {
 		// blocks until workerCtx is canceled (returning failed/canceled from
 		// ClassifyError); s03 trails in the same job, plus a second queued job.
 		for i := 1; i <= 3; i++ {
-			require.NoError(t, f.s.CreateMessagePolicy(ctx, &store.MessagePolicy{
+			seedChainPolicy(t, ctx, f.s, &store.MessagePolicy{
 				ProjectID: f.project.ID,
 				Name:      fmt.Sprintf("s%02d", i),
 				Enabled:   true,
@@ -1778,9 +1770,9 @@ func TestMessagePolicyGate_ShutdownDrainAndCancel(t *testing.T) {
 					Surfaces: []string{store.MessagePolicySurfaceAgentToUser},
 					Sender:   store.MessagePolicySenderSelector{AllAgents: true},
 				},
-				ViolationRule: "false",
-				OnFailed:      messagepolicy.OutcomeReject,
-			}))
+				Chain:    testChainSpec("false", "", "", ""),
+				OnFailed: messagepolicy.OutcomeReject,
+			})
 		}
 
 		s02Blocked := make(chan struct{}, 1)
@@ -1841,7 +1833,7 @@ func TestMessagePolicyGate_UnstoredSendDoesNotRecordDanglingMessageID(t *testing
 	f := newMpgFixture(t, true)
 	ctx := context.Background()
 
-	require.NoError(t, f.s.CreateMessagePolicy(ctx, &store.MessagePolicy{
+	seedChainPolicy(t, ctx, f.s, &store.MessagePolicy{
 		ProjectID: f.project.ID,
 		Name:      "enforce-pass",
 		Enabled:   true,
@@ -1850,10 +1842,10 @@ func TestMessagePolicyGate_UnstoredSendDoesNotRecordDanglingMessageID(t *testing
 			Surfaces: []string{store.MessagePolicySurfaceAgentToUser},
 			Sender:   store.MessagePolicySenderSelector{AllAgents: true},
 		},
-		ViolationRule: "false",
-		OnFailed:      messagepolicy.OutcomeReject,
-	}))
-	require.NoError(t, f.s.CreateMessagePolicy(ctx, &store.MessagePolicy{
+		Chain:    testChainSpec("false", "", "", ""),
+		OnFailed: messagepolicy.OutcomeReject,
+	})
+	seedChainPolicy(t, ctx, f.s, &store.MessagePolicy{
 		ProjectID: f.project.ID,
 		Name:      "shadow-watch",
 		Enabled:   true,
@@ -1862,9 +1854,9 @@ func TestMessagePolicyGate_UnstoredSendDoesNotRecordDanglingMessageID(t *testing
 			Surfaces: []string{store.MessagePolicySurfaceAgentToUser},
 			Sender:   store.MessagePolicySenderSelector{AllAgents: true},
 		},
-		ViolationRule: "true",
-		OnFailed:      messagepolicy.OutcomeAdmit,
-	}))
+		Chain:    testChainSpec("true", "", "", ""),
+		OnFailed: messagepolicy.OutcomeAdmit,
+	})
 
 	// 1. Direct path store failure (500): message is never stored, so zero
 	// decision rows may reference it.
@@ -1902,11 +1894,22 @@ func TestMessagePolicyGate_UnstoredSendDoesNotRecordDanglingMessageID(t *testing
 	t.Cleanup(bp.Stop)
 	f.srv.SetMessageBrokerProxy(bp)
 
-	rrReserved := f.sendOutbound(t, OutboundMessageRequest{
-		Recipient: "user:" + f.alice.Email,
-		Channel:   eventbus.InProcessBusName,
-		Msg:       "reserved channel must fail with 400",
+	reservedRaw, err := json.Marshal(map[string]any{
+		"recipient": "user:" + f.alice.Email,
+		"channel":   eventbus.InProcessBusName,
+		"msg":       "reserved channel must fail with 400",
 	})
+	require.NoError(t, err)
+	reservedReq := httptest.NewRequest(http.MethodPost,
+		"/api/v1/projects/"+f.project.ID+"/agents/"+f.sender.ID+"/outbound-message",
+		bytes.NewReader(reservedRaw))
+	reservedReq.Header.Set("Content-Type", "application/json")
+	reservedReq = reservedReq.WithContext(contextWithIdentity(reservedReq.Context(), &agentIdentityWrapper{&AgentTokenClaims{
+		Claims:    jwt.Claims{Subject: f.sender.ID},
+		ProjectID: f.project.ID,
+	}}))
+	rrReserved := httptest.NewRecorder()
+	f.srv.handleAgentOutboundMessage(rrReserved, reservedReq, f.sender.ID)
 	require.Equal(t, http.StatusBadRequest, rrReserved.Code)
 	f.srv.SetMessageBrokerProxy(nil)
 
@@ -1947,7 +1950,7 @@ func TestMessagePolicyGate_UnstoredSendDoesNotRecordDanglingMessageID(t *testing
 
 	// 4. N1: nil evaluator on a bare Server fails closed with consumer_not_registered.
 	bareSrv := &Server{}
-	c := bareSrv.evalOneMessagePolicy(ctx, enfPol, messagepolicy.Activation{}, nil)
+	c, _ := bareSrv.evaluateChainPolicyOnUnit(ctx, enfPol, store.MessagePolicyModeEnforce, 0, h2FactSnapshot{}, &policyEvalUnit{hasFacts: true}, nil)
 	assert.Equal(t, messagepolicy.ClassFailed, c.Class)
 	assert.Equal(t, ruleengine.ReasonConsumerNotRegistered, c.Reason)
 	assert.True(t, c.AdmissionError)
@@ -1999,10 +2002,8 @@ func TestMessagePolicyGate_DeriveH2FactSnapshot_Classification(t *testing.T) {
 		snap := deriveH2FactSnapshot(&h2PolicyInput{
 			agent: agent,
 			req: &OutboundMessageRequest{
-				Channel:  "slack",
-				ThreadID: "1700000000.123",
-				Msg:      "hello",
-				Type:     "input-needed",
+				Msg:  "hello",
+				Type: "input-needed",
 			},
 			routing: &routingResult{
 				Recipient:      "user:alice@example.com",
@@ -2030,9 +2031,7 @@ func TestMessagePolicyGate_DeriveH2FactSnapshot_Classification(t *testing.T) {
 		spoofedPrefixSnap := deriveH2FactSnapshot(&h2PolicyInput{
 			agent: agent,
 			req: &OutboundMessageRequest{
-				Channel:  "slack",
-				ThreadID: "1700000000.123",
-				Msg:      "hello",
+				Msg: "hello",
 			},
 			routing: &routingResult{
 				Recipient:    "thread:spoofed",
@@ -2139,8 +2138,7 @@ func TestMessagePolicyGate_DeriveH2FactSnapshot_Classification(t *testing.T) {
 		snap := deriveH2FactSnapshot(&h2PolicyInput{
 			agent: agent,
 			req: &OutboundMessageRequest{
-				ThreadID: dmKey,
-				Msg:      "hello group",
+				Msg: "hello group",
 			},
 			routing: &routingResult{
 				Recipient:      "user:alice@example.com",
@@ -2164,11 +2162,10 @@ func TestMessagePolicyGate_DeriveH2FactSnapshot_Classification(t *testing.T) {
 		groupByThread := deriveH2FactSnapshot(&h2PolicyInput{
 			agent: agent,
 			req: &OutboundMessageRequest{
-				ThreadID: "1700000000.123",
-				Msg:      "thread fallback",
+				Msg: "thread fallback",
 			},
 			routing: &routingResult{
-				Recipient:   "user:alice@example.com",
+				Recipient:   "conv:t-conv",
 				RecipientID: "t-conv",
 			},
 		})
@@ -2179,8 +2176,7 @@ func TestMessagePolicyGate_DeriveH2FactSnapshot_Classification(t *testing.T) {
 		directFallback := deriveH2FactSnapshot(&h2PolicyInput{
 			agent: agent,
 			req: &OutboundMessageRequest{
-				ThreadID: dmKey,
-				Msg:      "dm fallback",
+				Msg: "dm fallback",
 			},
 			routing: &routingResult{
 				Recipient:    "user:alice@example.com",
@@ -2225,7 +2221,7 @@ func TestMessagePolicyGate_DirectConvNonDMThreadID_EnforceRejectsEndToEnd(t *tes
 	require.NoError(t, err)
 	dmConv, err := f.s.UpsertConversationByExternalRef(ctx, &store.Conversation{
 		Kind:        "direct",
-		Surface:     "native",
+		Surface:     "slack",
 		ExternalRef: dmKey,
 		DriftState:  "active",
 	})
@@ -2241,17 +2237,14 @@ func TestMessagePolicyGate_DirectConvNonDMThreadID_EnforceRejectsEndToEnd(t *tes
 			Sender:    store.MessagePolicySenderSelector{AllAgents: true},
 			Recipient: store.MessagePolicyRecipientSelector{Kinds: []string{"user"}},
 		},
-		ViolationRule: `surface == "agent_to_user" && recipient.kind == "user" && conversation.kind == "direct" && message.body.matches("(?i)option a")`,
-		OnFailed:      messagepolicy.OutcomeReject,
-		RejectReason:  "DM blocked by {policy} to {recipient}",
+		Chain:    testChainSpec(`surface == "agent_to_user" && recipient.kind == "user" && conversation.kind == "direct" && message.body.matches("(?i)option a")`, "", "DM blocked by {policy} to {recipient}", ""),
+		OnFailed: messagepolicy.OutcomeReject,
 	}
-	require.NoError(t, f.s.CreateMessagePolicy(ctx, pol))
+	seedChainPolicy(t, ctx, f.s, pol)
 
-	// 1. Bypass attempt via conversation_ref + external channel + non-dm: thread_id -> 422.
+	// 1. Bypass attempt via conversation_ref on an external-surface DM -> 422.
 	rrRef := f.sendOutbound(t, OutboundMessageRequest{
 		ConversationRef: "conv:" + dmConv.ID,
-		Channel:         "slack",
-		ThreadID:        "1700000000.123",
 		Msg:             "Do you want Option A?",
 	})
 	require.Equal(t, http.StatusUnprocessableEntity, rrRef.Code, "body: %s", rrRef.Body.String())
@@ -2261,12 +2254,10 @@ func TestMessagePolicyGate_DirectConvNonDMThreadID_EnforceRejectsEndToEnd(t *tes
 	assert.Equal(t, string(MessageDenialPolicyRejected), refErr.Error.Code)
 	assert.Equal(t, "DM blocked by dm-only-guard to alice@example.com", refErr.Error.Message)
 
-	// 2. Bypass attempt via raw conversation_id + explicit recipient + non-dm: thread_id -> 422.
+	// 2. Bypass attempt via raw conversation_id + explicit recipient -> 422.
 	rrID := f.sendOutbound(t, OutboundMessageRequest{
 		ConversationID: dmConv.ID,
 		Recipient:      "user:" + f.alice.Email,
-		Channel:        "slack",
-		ThreadID:       "1700000000.456",
 		Msg:            "Still asking Option A?",
 	})
 	require.Equal(t, http.StatusUnprocessableEntity, rrID.Code, "body: %s", rrID.Body.String())
@@ -2291,19 +2282,19 @@ func TestMessagePolicyGate_DirectConvNonDMThreadID_EnforceRejectsEndToEnd(t *tes
 		assert.Empty(t, d.MessageID)
 	}
 
-	// 3. Compliant send with the exact same conversation_ref + external channel +
-	// non-dm: thread_id succeeds and delivers to the slack spoke, proving the 422s
-	// above came strictly from H2 agent_to_user policy evaluation.
+	// 3. Compliant send with the exact same conversation_ref succeeds and
+	// delivers to the slack spoke, proving the 422s above came strictly from
+	// H2 agent_to_user policy evaluation.
 	rrOK := f.sendOutbound(t, OutboundMessageRequest{
 		ConversationRef: "conv:" + dmConv.ID,
-		Channel:         "slack",
-		ThreadID:        "1700000000.789",
 		Msg:             "Deployment finished cleanly.",
 	})
 	require.Equal(t, http.StatusOK, rrOK.Code, "body: %s", rrOK.Body.String())
 	delivered := slackSpoke.snapshot()
 	require.Len(t, delivered, 1)
-	assert.Equal(t, "1700000000.789", delivered[0].ThreadID)
+	require.NotNil(t, delivered[0].Conversation)
+	assert.Equal(t, "direct", delivered[0].Conversation.Kind)
+	assert.Equal(t, "slack", delivered[0].Channel)
 	assert.Equal(t, "user:"+f.alice.Email, delivered[0].Recipient)
 
 	admDecs, err := f.s.ListMessagePolicyDecisions(ctx, store.MessagePolicyDecisionFilter{
@@ -2347,10 +2338,10 @@ func TestMessagePolicyGate_ShadowDropMetrics_ConsistentUnitAndReasons(t *testing
 				Surfaces: []string{store.MessagePolicySurfaceAgentToUser},
 				Sender:   store.MessagePolicySenderSelector{AllAgents: true},
 			},
-			ViolationRule: "false",
-			OnFailed:      messagepolicy.OutcomeAdmit,
+			Chain:    testChainSpec("false", "", "", ""),
+			OnFailed: messagepolicy.OutcomeAdmit,
 		}
-		require.NoError(t, f.s.CreateMessagePolicy(ctx, p))
+		seedChainPolicy(t, ctx, f.s, p)
 		created = append(created, p)
 	}
 
@@ -2474,11 +2465,10 @@ func TestMessagePolicyGate_TwoAgentDirectConvUncovered_HumanDMStillRejected(t *t
 			Surfaces: []string{store.MessagePolicySurfaceAgentToUser},
 			Sender:   store.MessagePolicySenderSelector{AllAgents: true},
 		},
-		ViolationRule: `recipient.kind != "agent" && !message.has_choices && message.body.matches("(?i)option a")`,
-		OnFailed:      messagepolicy.OutcomeReject,
-		RejectReason:  "Blocked by {policy} to {recipient}",
+		Chain:    testChainSpec(`recipient.kind != "agent" && !message.has_choices && message.body.matches("(?i)option a")`, "", "Blocked by {policy} to {recipient}", ""),
+		OnFailed: messagepolicy.OutcomeReject,
 	}
-	require.NoError(t, f.s.CreateMessagePolicy(ctx, enfPol))
+	seedChainPolicy(t, ctx, f.s, enfPol)
 
 	shadowPol := &store.MessagePolicy{
 		ProjectID: f.project.ID,
@@ -2489,10 +2479,10 @@ func TestMessagePolicyGate_TwoAgentDirectConvUncovered_HumanDMStillRejected(t *t
 			Surfaces: []string{store.MessagePolicySurfaceAgentToUser},
 			Sender:   store.MessagePolicySenderSelector{AllAgents: true},
 		},
-		ViolationRule: `true`,
-		OnFailed:      messagepolicy.OutcomeAdmit,
+		Chain:    testChainSpec(`true`, "", "", ""),
+		OnFailed: messagepolicy.OutcomeAdmit,
 	}
-	require.NoError(t, f.s.CreateMessagePolicy(ctx, shadowPol))
+	seedChainPolicy(t, ctx, f.s, shadowPol)
 
 	// Exercise both lexical UUID orders in dm:agent:<id1>:agent:<id2> and both
 	// RecipientID == "" and RecipientID == peerID.
@@ -2672,9 +2662,10 @@ func TestMessagePolicyGate_TwoAgentDirectConvNoExplicitRecipient_RoutesToExecute
 	})
 	require.NoError(t, err)
 
-	// Seed a catch-all enforce policy AND arm the store fault switch on
-	// ListMessagePolicies / CreateMessagePolicyDecision so reaching H2 (either
-	// covered or uncovered) would be immediately observable.
+	// Seed a catch-all enforce policy scoped strictly to H2 surfaces
+	// (agent_to_user / agent_to_conversation). ExecuteAgentDM now evaluates
+	// agent_dm policies in Slice B, so H2-only policies must not match or
+	// reject this DM, and the H2 uncovered fallback must never fire.
 	pol := &store.MessagePolicy{
 		ProjectID: f.project.ID,
 		Name:      "reject-everything-at-h2",
@@ -2687,11 +2678,10 @@ func TestMessagePolicyGate_TwoAgentDirectConvNoExplicitRecipient_RoutesToExecute
 			},
 			Sender: store.MessagePolicySenderSelector{AllAgents: true},
 		},
-		ViolationRule: `true`,
-		OnFailed:      messagepolicy.OutcomeReject,
+		Chain:    testChainSpec(`true`, "", "", ""),
+		OnFailed: messagepolicy.OutcomeReject,
 	}
-	require.NoError(t, f.s.CreateMessagePolicy(ctx, pol))
-	f.faultSwitch.Arm()
+	seedChainPolicy(t, ctx, f.s, pol)
 
 	rr := f.sendOutbound(t, OutboundMessageRequest{
 		ConversationRef: "conv:" + agentDMConv.ID,
@@ -2705,9 +2695,8 @@ func TestMessagePolicyGate_TwoAgentDirectConvNoExplicitRecipient_RoutesToExecute
 	assert.Equal(t, f.peerAgent.ID, calls[0].Agent.ID)
 	assert.Zero(t, f.recordChannel.count(), "agent DM must not deliver through user channels")
 
-	// H2 was never reached at all (neither policy load nor H2 uncovered counter).
-	assert.Zero(t, f.faultWrapper.listCalls.Load(), "ExecuteAgentDM path must never reach H2 ListMessagePolicies")
-	assert.Zero(t, f.faultWrapper.decisionCalls.Load(), "ExecuteAgentDM path must never persist H2 policy decisions")
+	// H2-only policy did not match agent_dm and H2 uncovered counter never fired.
+	assert.Zero(t, f.faultWrapper.decisionCalls.Load(), "H2-only policy must not persist decisions on agent_dm")
 	assert.Zero(t, f.srv.messagePolicyUncovered.Load(), "ExecuteAgentDM path returns before H2 and must not hit H2 uncovered fallback")
 
 	msgs, err := f.s.ListMessages(ctx, store.MessageFilter{SenderID: f.sender.ID}, store.ListOptions{Limit: 10})
@@ -2786,11 +2775,10 @@ func TestMessagePolicyGate_BodyExceedsMaxBodyBytes_FailsBodyTruncated(t *testing
 						Surfaces: []string{store.MessagePolicySurfaceAgentToUser},
 						Sender:   store.MessagePolicySenderSelector{AllAgents: true},
 					},
-					ViolationRule: tc.rule,
-					OnFailed:      messagepolicy.OutcomeReject,
-					RejectReason:  "Oversize message rejected by {policy}",
+					Chain:    testChainSpec(tc.rule, "", "Oversize message rejected by {policy}", ""),
+					OnFailed: messagepolicy.OutcomeReject,
 				}
-				require.NoError(t, f.s.CreateMessagePolicy(ctx, pol))
+				seedChainPolicy(t, ctx, f.s, pol)
 
 				rr := f.sendOutbound(t, OutboundMessageRequest{
 					Recipient: "user:" + f.alice.Email,
@@ -2836,10 +2824,10 @@ func TestMessagePolicyGate_BodyExceedsMaxBodyBytes_FailsBodyTruncated(t *testing
 				Surfaces: []string{store.MessagePolicySurfaceAgentToUser},
 				Sender:   store.MessagePolicySenderSelector{AllAgents: true},
 			},
-			ViolationRule: `message.urgent && recipient.kind == "user"`,
-			OnFailed:      messagepolicy.OutcomeReject,
+			Chain:    testChainSpec(`message.urgent && recipient.kind == "user"`, "", "", ""),
+			OnFailed: messagepolicy.OutcomeReject,
 		}
-		require.NoError(t, f.s.CreateMessagePolicy(ctx, pol))
+		seedChainPolicy(t, ctx, f.s, pol)
 
 		shadowPol := &store.MessagePolicy{
 			ProjectID: f.project.ID,
@@ -2850,10 +2838,10 @@ func TestMessagePolicyGate_BodyExceedsMaxBodyBytes_FailsBodyTruncated(t *testing
 				Surfaces: []string{store.MessagePolicySurfaceAgentToUser},
 				Sender:   store.MessagePolicySenderSelector{AllAgents: true},
 			},
-			ViolationRule: `message.has_choices`,
-			OnFailed:      messagepolicy.OutcomeReject,
+			Chain:    testChainSpec(`message.has_choices`, "", "", ""),
+			OnFailed: messagepolicy.OutcomeReject,
 		}
-		require.NoError(t, f.s.CreateMessagePolicy(ctx, shadowPol))
+		seedChainPolicy(t, ctx, f.s, shadowPol)
 
 		rrShort := f.sendOutbound(t, OutboundMessageRequest{
 			Recipient: "user:" + f.alice.Email,
@@ -2877,7 +2865,8 @@ func TestMessagePolicyGate_BodyExceedsMaxBodyBytes_FailsBodyTruncated(t *testing
 			Name:            pol.Name,
 			Mode:            pol.Mode,
 			Scope:           messagepolicy.Scope{Surfaces: []string{messagepolicy.SurfaceAgentToUser}},
-			ViolationRule:   pol.ViolationRule,
+			HasSteps:        true,
+			Steps:           chainStepSpecsFromStore(pol.Chain.Steps),
 			OnFailed:        messagepolicy.OutcomeReject,
 			OnFailedReasons: map[string]string{messagepolicy.ReasonBodyTruncated: messagepolicy.OutcomeAdmit},
 		})
@@ -2963,18 +2952,18 @@ func TestMessagePolicyGate_RequestCanceledDuringEval_AbortsWithoutDelivery(t *te
 			Surfaces: []string{store.MessagePolicySurfaceAgentToUser},
 			Sender:   store.MessagePolicySenderSelector{AllAgents: true},
 		},
-		ViolationRule:   `true`,
+		Chain:           testChainSpec(`true`, "", "", ""),
 		OnFailed:        messagepolicy.OutcomeAdmit,
 		OnFailedReasons: map[string]string{celengine.ReasonCanceled: messagepolicy.OutcomeAdmit},
 	}
-	require.NoError(t, f.s.CreateMessagePolicy(ctx, pol))
+	seedChainPolicy(t, ctx, f.s, pol)
 
 	reqCtx, cancelReq := context.WithCancel(context.Background())
 	defer cancelReq()
 
 	f.srv.messagePolicyGate.evalOverride = func(evalCtx context.Context, p *store.MessagePolicy, act messagepolicy.Activation, tracker *ruleengine.BudgetTracker) (messagepolicy.Classification, bool) {
 		cancelReq()
-		c := f.srv.MessagePolicyEvaluator().EvaluateViolation(evalCtx, p.ID, p.Revision, p.ViolationRule, act, messagepolicy.WithBudget(tracker))
+		c := f.srv.MessagePolicyEvaluator().EvaluateChain(evalCtx, p.ID, p.Revision, chainStepInputsFromStore(p.Chain.Steps), "", "", messagepolicy.Facts{}, messagepolicy.WithBudget(tracker))
 		require.Equal(t, messagepolicy.ClassFailed, c.Class)
 		require.Equal(t, celengine.ReasonCanceled, c.Reason)
 		return c, true
@@ -2983,7 +2972,6 @@ func TestMessagePolicyGate_RequestCanceledDuringEval_AbortsWithoutDelivery(t *te
 
 	raw, err := json.Marshal(OutboundMessageRequest{
 		Recipient: "user:" + f.alice.Email,
-		Channel:   "slack",
 		Msg:       "must never deliver on canceled request",
 	})
 	require.NoError(t, err)
@@ -3041,10 +3029,10 @@ func mpgSeedShadowBenchmarkPolicies(tb testing.TB, ctx context.Context, s store.
 				Surfaces: []string{store.MessagePolicySurfaceAgentToUser},
 				Sender:   store.MessagePolicySenderSelector{AllAgents: true},
 			},
-			ViolationRule: sp.rule,
-			OnFailed:      messagepolicy.OutcomeAdmit,
+			Chain:    testChainSpec(sp.rule, "", "", ""),
+			OnFailed: messagepolicy.OutcomeAdmit,
 		}
-		require.NoError(tb, s.CreateMessagePolicy(ctx, pol))
+		seedChainPolicy(tb, ctx, s, pol)
 		out = append(out, pol)
 	}
 	return out
@@ -3224,7 +3212,7 @@ func BenchmarkMessagePolicyGate_ShadowCacheMiss(b *testing.B) {
 	ctx := context.Background()
 
 	pol := policies[0]
-	act := messagepolicy.NewActivation(messagepolicy.Facts{
+	benchFacts := messagepolicy.Facts{
 		Surface: messagepolicy.SurfaceAgentToUser,
 		Sender: messagepolicy.SenderFacts{
 			ID:        sender.ID,
@@ -3243,14 +3231,21 @@ func BenchmarkMessagePolicyGate_ShadowCacheMiss(b *testing.B) {
 		Conversation: messagepolicy.ConversationFacts{
 			Kind: "direct",
 		},
-	})
+	}
+	benchUnit := &policyEvalUnit{
+		isOrigin: true,
+		snap:     h2FactSnapshot{surface: messagepolicy.SurfaceAgentToUser, projectID: proj.ID, msgBody: benchFacts.Message.Body},
+		facts:    benchFacts,
+		act:      messagepolicy.NewChainBaseActivation(benchFacts),
+		hasFacts: true,
+	}
 
 	durations := make([]time.Duration, 0, b.N)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		b.StopTimer()
-		srv.RuleEngine().Invalidate(ruleengine.DialectCEL, messagepolicy.EnvironmentName, celengine.CacheScope{
+		srv.RuleEngine().Invalidate(ruleengine.DialectCEL, messagepolicy.ChainEnvironmentName, celengine.CacheScope{
 			Consumer: messagepolicy.ConsumerName,
 			ID:       pol.ID,
 			Revision: pol.Revision,
@@ -3259,7 +3254,7 @@ func BenchmarkMessagePolicyGate_ShadowCacheMiss(b *testing.B) {
 		b.StartTimer()
 
 		t0 := time.Now()
-		c := srv.evalOneMessagePolicy(ctx, pol, act, budget)
+		c, _ := srv.evaluateChainPolicyOnUnit(ctx, pol, store.MessagePolicyModeShadow, 0, benchUnit.snap, benchUnit, budget)
 		d := time.Since(t0)
 		if c.Class != messagepolicy.ClassViolation {
 			b.Fatalf("expected ClassViolation on cache-miss eval, got %+v", c)

@@ -18,25 +18,52 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/celengine"
 	"github.com/GoogleCloudPlatform/scion/pkg/ruleengine"
+	"github.com/GoogleCloudPlatform/scion/pkg/systemone"
 )
 
 // Evaluator compiles, caches, invalidates, and evaluates message_policy CEL
 // rules over a shared *ruleengine.Engine. It owns no cel.Env or program cache
 // of its own.
 type Evaluator struct {
-	engine *ruleengine.Engine
+	engine        *ruleengine.Engine
+	batchObserver atomic.Pointer[func(context.Context, ruleengine.BatchReport)]
+}
+
+// SetBatchReportObserver installs an optional observer invoked after each
+// scheduler round that executes one or more batched dialect calls (O-7).
+// Passing nil clears the observer.
+func (e *Evaluator) SetBatchReportObserver(fn func(ctx context.Context, report ruleengine.BatchReport)) {
+	if e == nil {
+		return
+	}
+	if fn == nil {
+		e.batchObserver.Store(nil)
+		return
+	}
+	e.batchObserver.Store(&fn)
+}
+
+func (e *Evaluator) notifyBatchReport(ctx context.Context, report ruleengine.BatchReport) {
+	if e == nil || len(report.Entries) == 0 {
+		return
+	}
+	if p := e.batchObserver.Load(); p != nil && *p != nil {
+		(*p)(ctx, report)
+	}
 }
 
 // Engine aliases Evaluator for callers referencing *messagepolicy.Engine.
 type Engine = Evaluator
 
 // New wraps a shared *ruleengine.Engine on which ConsumerName ("message_policy")
-// is admitted to DialectCEL and the "message_policy" CEL environment is registered.
+// is admitted to DialectCEL and the "message_policy_chain" CEL environment is registered.
 func New(engine *ruleengine.Engine) (*Evaluator, error) {
 	if engine == nil {
 		return nil, errors.New("messagepolicy: nil ruleengine.Engine")
@@ -46,9 +73,20 @@ func New(engine *ruleengine.Engine) (*Evaluator, error) {
 		return nil, fmt.Errorf("messagepolicy: engine does not support dialect %q for consumer %q: %w", ruleengine.DialectCEL, ConsumerName, err)
 	}
 	if cd, isCEL := d.(*ruleengine.CELDialect); isCEL {
-		if _, hasEnv := cd.CELEngine(EnvironmentName); !hasEnv {
-			return nil, fmt.Errorf("messagepolicy: CEL dialect is missing environment %q", EnvironmentName)
+		if _, hasEnv := cd.CELEngine(ChainEnvironmentName); !hasEnv {
+			return nil, fmt.Errorf("messagepolicy: CEL dialect is missing environment %q", ChainEnvironmentName)
 		}
+	}
+	// Register the consumer-local synthetic IO dialect for /test and admit it
+	// exclusively for TestConsumerName ("message_policy_test"), never for
+	// ConsumerName ("message_policy") or triggers (P4+P5 §1.5).
+	if !slices.Contains(engine.Dialects(), SyntheticDialectName) {
+		if err := engine.Register(&syntheticSystemOneDialect{}); err != nil {
+			return nil, fmt.Errorf("messagepolicy: register synthetic dialect: %w", err)
+		}
+	}
+	if err := engine.AllowConsumerDialects(TestConsumerName, ruleengine.GrantIO(SyntheticDialectName)); err != nil {
+		return nil, fmt.Errorf("messagepolicy: grant synthetic dialect to test consumer: %w", err)
 	}
 	return &Evaluator{engine: engine}, nil
 }
@@ -67,14 +105,43 @@ func ScopeForPolicy(policyID string, revision int64) celengine.CacheScope {
 	}
 }
 
-// CompileViolation validates and compiles expr for authoring-time checks without
-// populating the runtime program LRU cache.
-func (e *Evaluator) CompileViolation(ctx context.Context, expr string) error {
+// CompileChainStep validates and compiles a CEL step expression against the
+// message_policy_chain v2 CEL environment without populating the runtime LRU
+// cache.
+func (e *Evaluator) CompileChainStep(ctx context.Context, expr string) (ruleengine.Compiled, error) {
 	if strings.TrimSpace(expr) == "" {
-		return errors.New("messagepolicy: violation_rule must not be empty")
+		return ruleengine.Compiled{}, errors.New("messagepolicy: step expr must not be empty")
 	}
-	_, err := e.engine.Compile(ctx, ruleengine.DialectCEL, expr, KindViolation, ViolationEnvironmentRef())
-	return err
+	return e.engine.Compile(ctx, ruleengine.DialectCEL, expr, ruleengine.KindFilter, ChainStepEnvironmentRef())
+}
+
+// CompileSystemOne validates and compiles a System One judgments rule JSON
+// against the message_policy v1 ContentEnvironment via ruleengine.Engine.
+func (e *Evaluator) CompileSystemOne(ctx context.Context, rawRule string) (ruleengine.Compiled, error) {
+	if strings.TrimSpace(rawRule) == "" {
+		return ruleengine.Compiled{}, errors.New("messagepolicy: system_one rule must not be empty")
+	}
+	return e.engine.Compile(ctx, systemone.DialectName, rawRule, KindJudgments, SystemOneEnvironmentRef())
+}
+
+func (e *Evaluator) classifySystemOneCompileError(err error) Classification {
+	// When hub.system_one is turned off after a policy was authored,
+	// Dialect.Compile returns UnsupportedDialectError{Reason: unknown_dialect}
+	// even though the dialect is registered and admitted for message_policy.
+	// Surface that as FailedError{Reason: dialect_disabled} (without
+	// AdmissionError) so on_failed_reasons["dialect_disabled"] is reachable
+	// on the real evaluation path while authoring stays 400 unsupported_dialect.
+	var unsup *ruleengine.UnsupportedDialectError
+	if errors.As(err, &unsup) &&
+		unsup.Dialect == systemone.DialectName &&
+		unsup.Reason == ruleengine.ReasonUnknownDialect &&
+		e.engine.Supports(ConsumerName, systemone.DialectName) {
+		return ClassifyError(&ruleengine.FailedError{
+			Reason: systemone.ReasonDialectDisabled,
+			Cause:  err,
+		})
+	}
+	return ClassifyError(err)
 }
 
 // Invalidate removes cached compiled program bindings for policyID at or below
@@ -84,14 +151,15 @@ func (e *Evaluator) Invalidate(policyID string, revision int64) {
 	e.InvalidateScope(ScopeForPolicy(policyID, revision))
 }
 
-// InvalidateScope removes cached compiled program bindings for scope, ensuring
-// scope.Consumer is ConsumerName ("message_policy").
+// InvalidateScope removes cached compiled program bindings for scope in the
+// message_policy_chain v2 CEL environment, ensuring scope.Consumer is
+// ConsumerName ("message_policy").
 func (e *Evaluator) InvalidateScope(scope celengine.CacheScope) {
 	scope.Consumer = ConsumerName
-	e.engine.Invalidate(ruleengine.DialectCEL, EnvironmentName, scope)
+	e.engine.Invalidate(ruleengine.DialectCEL, ChainEnvironmentName, scope)
 }
 
-// EvalOption configures per-evaluation bounds on EvaluateViolation / EvaluateExpr.
+// EvalOption configures per-evaluation bounds on chain evaluation helpers.
 type EvalOption func(*evalConfig)
 
 type evalConfig struct {
@@ -121,97 +189,4 @@ func applyEvalOpts(opts []EvalOption) evalConfig {
 		}
 	}
 	return cfg
-}
-
-// EvaluateViolation compiles (via the engine's content-addressed cache) and
-// evaluates expr for policyID@revision against act, returning its Classification.
-func (e *Evaluator) EvaluateViolation(
-	ctx context.Context,
-	policyID string,
-	revision int64,
-	expr string,
-	act Activation,
-	opts ...EvalOption,
-) Classification {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return ClassifyError(&ruleengine.FailedError{Reason: celengine.ReasonCanceled, Cause: err})
-		}
-	}
-	cfg := applyEvalOpts(opts)
-	if cfg.tracker != nil && cfg.tracker.Exhausted() {
-		return ClassifyError(ruleengine.ErrBudgetExhausted)
-	}
-
-	compileStart := time.Now()
-	compiled, err := e.engine.CachedCompile(
-		ctx,
-		ruleengine.DialectCEL,
-		ScopeForPolicy(policyID, revision),
-		expr,
-		KindViolation,
-		ViolationEnvironmentRef(),
-	)
-	if cfg.tracker != nil {
-		cfg.tracker.Charge(time.Since(compileStart))
-	}
-	if err != nil {
-		return ClassifyError(err)
-	}
-	return e.evalCompiled(ctx, compiled, act, cfg)
-}
-
-// EvaluateExpr compiles expr without caching and evaluates it against act.
-// Used by dry-run / test endpoints so transient authoring probes do not churn
-// the runtime LRU cache.
-func (e *Evaluator) EvaluateExpr(
-	ctx context.Context,
-	expr string,
-	act Activation,
-	opts ...EvalOption,
-) Classification {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return ClassifyError(&ruleengine.FailedError{Reason: celengine.ReasonCanceled, Cause: err})
-		}
-	}
-	cfg := applyEvalOpts(opts)
-	if cfg.tracker != nil && cfg.tracker.Exhausted() {
-		return ClassifyError(ruleengine.ErrBudgetExhausted)
-	}
-
-	compileStart := time.Now()
-	compiled, err := e.engine.Compile(
-		ctx,
-		ruleengine.DialectCEL,
-		expr,
-		KindViolation,
-		ViolationEnvironmentRef(),
-	)
-	if cfg.tracker != nil {
-		cfg.tracker.Charge(time.Since(compileStart))
-	}
-	if err != nil {
-		return ClassifyError(err)
-	}
-	return e.evalCompiled(ctx, compiled, act, cfg)
-}
-
-func (e *Evaluator) evalCompiled(
-	ctx context.Context,
-	compiled ruleengine.Compiled,
-	act Activation,
-	cfg evalConfig,
-) Classification {
-	dec, err := e.engine.Evaluate(ctx, compiled, ruleengine.Input{
-		Activation: act.Map(),
-	}, ruleengine.Budget{
-		MaxEvalTime: cfg.maxEvalTime,
-		Tracker:     cfg.tracker,
-	})
-	var stats celengine.EvalStats
-	if s, ok := dec.Detail.(celengine.EvalStats); ok {
-		stats = s
-	}
-	return ClassifyDecision(dec.Bool, stats, err)
 }

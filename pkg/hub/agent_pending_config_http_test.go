@@ -29,6 +29,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -387,8 +388,8 @@ func TestAgentPendingConfig_RestartAppliesHeldEdit(t *testing.T) {
 }
 
 // TestAgentPendingConfig_ReconcileRestartKeepsPending: a reconcile-driven
-// restart (the broker's /restart, which carries no inline config) neither
-// applies nor clears pending edits.
+// restart (the broker's /restart, which sends only already-applied inline
+// config) neither applies nor clears pending edits.
 func TestAgentPendingConfig_ReconcileRestartKeepsPending(t *testing.T) {
 	srv, s, disp, agent := heldEditsFixture(t, state.PhaseRunning)
 	patchPending(t, srv, agent.ID, map[string]interface{}{
@@ -1155,7 +1156,7 @@ func TestAgentPendingConfig_HeldSaveUsesTheStartRules(t *testing.T) {
 		assert.Contains(t, starts[0].inline.ClearedFields, "max_duration")
 		assert.Contains(t, starts[0].inline.ClearedFields, api.ClearedEnvPathPrefix+"DROP")
 		assert.Empty(t, starts[0].inline.MaxDuration)
-		assert.NotContains(t, starts[0].inline.Env, "DROP")
+		testutil.AssertEnvMapNotContainsKey(t, starts[0].inline.Env, "DROP")
 		assert.Nil(t, pendingReloadAgent(t, s, agent.ID).PendingConfig)
 	})
 
@@ -1269,4 +1270,66 @@ func TestAgentPendingConfig_HeldSaveUsesTheStartRules(t *testing.T) {
 		assert.Equal(t, []string{"config.skills"}, pendingConfigKeys(after.PendingConfig))
 		effectAssertNoAppliedAudit(t, s, agent.ID)
 	})
+}
+
+// TestAgentPendingConfig_TaskClearHeld verifies ptone/scion#5647 with
+// hub.agent_edit_held on: clearing a running agent's task (including one set
+// only on AppliedConfig.Task at creation) saves "task": "" in pendingConfig,
+// reports config.task under heldForReincarnate (since a plain start keeps
+// prompt.md), shows empty effectiveNextRun.task, stays pending through a plain
+// start, and can be superseded by a later non-empty task edit that folds at
+// start.
+func TestAgentPendingConfig_TaskClearHeld(t *testing.T) {
+	disp := &inlineCaptureDispatcher{reincarnateTestDispatcher: newReincarnateTestDispatcher()}
+	srv, s, project, broker := setupReincarnateTestServer(t, disp)
+	setHeldEditsExperiment(t, srv, true)
+	agent := newReincarnateTestAgent(t, s, project, broker, func(a *store.Agent) {
+		a.Phase = string(state.PhaseRunning)
+		a.AppliedConfig.Task = "initial task"
+		a.AppliedConfig.InlineConfig = &api.ScionConfig{Harness: "claude", Model: "old-model"}
+	})
+
+	// Hold a task clear while running.
+	resp := patchPending(t, srv, agent.ID, map[string]interface{}{
+		"config": map[string]interface{}{"task": nil},
+	})
+	assert.Empty(t, resp.Disposition.Held)
+	assert.Equal(t, []string{"config.task"}, resp.Disposition.HeldForReincarnate)
+	require.NotNil(t, resp.PendingConfig)
+	assert.Contains(t, resp.PendingConfig.Config, "task")
+	assert.Equal(t, `""`, strings.TrimSpace(string(resp.PendingConfig.Config["task"])))
+	assert.Equal(t, "initial task", resp.AppliedConfig.Task, "live applied task is unchanged while held")
+
+	// GET ?view=edit reflects the pending clear in effectiveNextRun.
+	getRec := doRequest(t, srv, http.MethodGet, "/api/v1/agents/"+agent.ID+"?view=edit", nil)
+	require.Equal(t, http.StatusOK, getRec.Code, getRec.Body.String())
+	var getResp struct {
+		EffectiveNextRun *store.AgentAppliedConfig `json:"effectiveNextRun"`
+	}
+	require.NoError(t, json.Unmarshal(getRec.Body.Bytes(), &getResp))
+	require.NotNil(t, getResp.EffectiveNextRun)
+	assert.Empty(t, getResp.EffectiveNextRun.Task, "effectiveNextRun must reflect pending task clear")
+
+	// Plain stop + start keeps the task clear pending (held for reincarnation).
+	pendingLifecycleWarnings(t, srv, agent.ID, "stop")
+	warnings := pendingLifecycleWarnings(t, srv, agent.ID, "start")
+	assert.Contains(t, warnings, heldForReincarnateWarning([]string{"config.task"}))
+	afterStart := pendingReloadAgent(t, s, agent.ID)
+	assert.Equal(t, "initial task", afterStart.AppliedConfig.Task)
+	require.NotNil(t, afterStart.PendingConfig)
+	assert.Equal(t, []string{"config.task"}, pendingConfigKeys(afterStart.PendingConfig))
+
+	// Replacing the held clear with a new task while running moves it to held,
+	// and the next start folds it into AppliedConfig.Task.
+	replaceResp := patchPending(t, srv, agent.ID, map[string]interface{}{
+		"config": map[string]interface{}{"task": "replacement task"},
+	})
+	assert.Equal(t, []string{"config.task"}, replaceResp.Disposition.Held)
+	assert.Empty(t, replaceResp.Disposition.HeldForReincarnate)
+
+	pendingLifecycleWarnings(t, srv, agent.ID, "stop")
+	pendingLifecycleWarnings(t, srv, agent.ID, "start")
+	afterReplace := pendingReloadAgent(t, s, agent.ID)
+	assert.Equal(t, "replacement task", afterReplace.AppliedConfig.Task)
+	assert.Nil(t, afterReplace.PendingConfig)
 }

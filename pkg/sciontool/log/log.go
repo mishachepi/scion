@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,6 +20,12 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/util/logging"
 	"github.com/GoogleCloudPlatform/scion/pkg/util/logging/loglevel"
 )
+
+// EnvLogPath overrides the default sciontool log file path
+// (/home/scion/agent.log or $HOME/agent.log) when SetLogPath has not been
+// called. Intended for sandboxing local runs inside an agent container so they
+// do not append to the live agent's agent.log.
+const EnvLogPath = "SCION_LOG_PATH"
 
 var (
 	logPath string
@@ -53,7 +60,17 @@ var (
 	// already-verified fd. SetLogPath and the /tmp/agent.log fallback both
 	// close and nil this so the next line reopens against the new path.
 	logFile *os.File
+	// nowFunc returns the current time for log timestamps; tests may replace
+	// it to inject a non-UTC zone without mutating process-global time.Local.
+	nowFunc atomic.Pointer[func() time.Time]
 )
+
+func now() time.Time {
+	if fn := nowFunc.Load(); fn != nil {
+		return (*fn)()
+	}
+	return time.Now()
+}
 
 // Timestamp formats t the way sciontool stamps the log files it writes for
 // the system (agent.log and the service lifecycle logs): a UTC RFC 3339
@@ -110,17 +127,7 @@ func initLocked() {
 	initRuns.Add(1)
 
 	if logPath == "" {
-		// Priority 1: Check if /home/scion exists (standard agent home)
-		if _, err := os.Stat("/home/scion"); err == nil {
-			logPath = "/home/scion/agent.log"
-		} else {
-			// Priority 2: Use HOME env var
-			home := os.Getenv("HOME")
-			if home == "" {
-				home = "/home/scion"
-			}
-			logPath = filepath.Join(home, "agent.log")
-		}
+		logPath = resolveDefaultLogPath()
 	}
 
 	// Levels come from the shared parser: SCION_LOG_LEVEL, or the
@@ -132,6 +139,25 @@ func initLocked() {
 	slog.SetDefault(slog.New(defaultSlogHandler()))
 
 	initialized.Store(true)
+}
+
+// resolveDefaultLogPath returns the log path used when SetLogPath has not been
+// called: SCION_LOG_PATH if set, otherwise /home/scion/agent.log when
+// /home/scion exists, otherwise $HOME/agent.log.
+func resolveDefaultLogPath() string {
+	if override := strings.TrimSpace(os.Getenv(EnvLogPath)); override != "" {
+		return filepath.Clean(override)
+	}
+	// Priority 1: Check if /home/scion exists (standard agent home)
+	if _, err := os.Stat("/home/scion"); err == nil {
+		return "/home/scion/agent.log"
+	}
+	// Priority 2: Use HOME env var
+	home := os.Getenv("HOME")
+	if home == "" {
+		home = "/home/scion"
+	}
+	return filepath.Join(home, "agent.log")
 }
 
 // SetDebug enables or disables debug logging.
@@ -274,7 +300,7 @@ func logf(level, tag, format string, args ...interface{}) {
 func write(level, tag, format string, args ...interface{}) {
 	ensureInit()
 
-	timestamp := Timestamp(time.Now())
+	timestamp := Timestamp(now())
 	message := fmt.Sprintf(format, args...)
 
 	tagStr := ""
@@ -351,7 +377,7 @@ func getLogFileLocked() (*os.File, error) {
 	}
 	logFile = f
 	// Write the fallback message to the new log file too
-	_, _ = logFile.WriteString(Timestamp(time.Now()) + " " + fallbackMsg)
+	_, _ = logFile.WriteString(Timestamp(now()) + " " + fallbackMsg)
 	return logFile, nil
 }
 

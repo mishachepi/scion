@@ -411,9 +411,7 @@ func TestGCSLink_ParityVector_RequiredExchangeURIEndToEnd(t *testing.T) {
 
 func TestGCSLink_FeatureOff(t *testing.T) {
 	srv, s := attachmentTestServer(t)
-	// No SetGCPTokenGenerator call: s.gcpTokenGenerator stays nil. The
-	// web.gcs_links experiment defaults off too (production registry
-	// default), so this denies on either/both grounds.
+	// No SetGCPTokenGenerator call: s.gcpTokenGenerator stays nil.
 	viewer := gcsTestUser(t, s, "off-viewer")
 
 	rec := doRequestAsUser(t, srv, viewer, http.MethodGet, gcsRequestPath(tid("off-msg"), "bkt", "o.txt"), nil)
@@ -433,33 +431,6 @@ func TestGCSLink_Deny_FeatureOffDespiteValidFixture(t *testing.T) {
 	f.source.putObject("bkt", "o.txt", &storage.ObjectAttrs{Size: 2, Generation: 1}, []byte("hi"))
 
 	f.srv.SetGCPTokenGenerator(nil)
-
-	rec := doRequestAsUser(t, f.srv, viewer, http.MethodGet, gcsRequestPath(msg.ID, "bkt", "o.txt"), nil)
-	require.Equal(t, http.StatusNotFound, rec.Code)
-	require.JSONEq(t, gcsExpected404Body, rec.Body.String())
-	require.Zero(t, f.gen.mintCount())
-	attrsCalls, openCalls := f.source.counts()
-	require.Zero(t, attrsCalls)
-	require.Zero(t, openCalls)
-
-	events := f.audit.all()
-	require.Len(t, events, 1)
-	require.Equal(t, GCSLinkReasonFeatureOff, events[0].Reason)
-}
-
-// TestGCSLink_Deny_ExperimentOffDespiteValidFixture is
-// TestGCSLink_Deny_FeatureOffDespiteValidFixture's counterpart for the other
-// half of step 1's condition: every other step would succeed, and the token
-// generator is present, so only the web.gcs_links experiment being off
-// denies the fetch. newGCSFixture turns the experiment on by default (the
-// production registry default is off); this flips it back off via the same
-// admin-override mechanism to isolate the check (ptone/scion#2545).
-func TestGCSLink_Deny_ExperimentOffDespiteValidFixture(t *testing.T) {
-	f := newGCSFixture(t)
-	viewer, msg := gcsHappyPathFixture(t, f, "experimentoffvalid", "gs://bkt/o.txt")
-	f.source.putObject("bkt", "o.txt", &storage.ObjectAttrs{Size: 2, Generation: 1}, []byte("hi"))
-
-	setGCSLinksExperiment(t, f.srv, false)
 
 	rec := doRequestAsUser(t, f.srv, viewer, http.MethodGet, gcsRequestPath(msg.ID, "bkt", "o.txt"), nil)
 	require.Equal(t, http.StatusNotFound, rec.Code)
@@ -590,7 +561,8 @@ func TestGCSLink_RealSource_MintFailureSurfacesEagerly(t *testing.T) {
 	gen := &fakeGCSTokenGenerator{failMint: true}
 	srv := &Server{gcpTokenGenerator: gen}
 
-	_, release, err := srv.gcsObjectSourceFor(context.Background(), "sa@test.iam.gserviceaccount.com")
+	svc := srv.gcpSvc()
+	_, release, err := svc.gcsObjectSourceFor(context.Background(), "sa@test.iam.gserviceaccount.com")
 	release()
 	require.Error(t, err)
 	require.Equal(t, 1, gen.mintCount())
@@ -692,7 +664,8 @@ func gcsConcurrentSourceCalls(t *testing.T, srv *Server, email string, n int, ct
 			defer wg.Done()
 			ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 			defer cancel()
-			_, release, err := srv.gcsObjectSourceFor(ctx, email)
+			svc := srv.gcpSvc()
+			_, release, err := svc.gcsObjectSourceFor(ctx, email)
 			release()
 			results[i] = err
 		}(i)
@@ -2346,5 +2319,5 @@ func TestGCSLink_NewBaseTransport_ClonesRealDefaultTransport(t *testing.T) {
 func TestGCSLink_RequestDeadlineProductionValue(t *testing.T) {
 	require.Equal(t, 60*time.Second, gcsLinkRequestDeadline, "the request deadline must be exactly 60s")
 	f := newGCSFixture(t)
-	require.Equal(t, 60*time.Second, gcsLinkEffectiveRequestDeadline(f.srv))
+	require.Equal(t, 60*time.Second, gcsLinkEffectiveRequestDeadline(gcpDeps{s: f.srv}.GCSLink()))
 }

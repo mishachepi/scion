@@ -67,6 +67,14 @@ scion runtime-broker register
 
 This command checks that the local broker server is running, then exchanges credentials with the Hub, linking your machine's broker to your Hub user account. Each Hub connection is saved to `~/.scion/hub-credentials/<name>.json`, one file per connection (`--name`, derived from the Hub endpoint by default; registration does not write `hub_connections` into settings files, and `scion config set` refuses `hub_connections` keys as not writable). List the connections with `scion runtime-broker hubs`.
 
+#### Re-registering a broker that is online
+
+Re-registering a broker replaces its credentials, which disconnects the running broker. The Hub therefore refuses to re-register a broker that is currently online (connected to the Hub, or reported online with a heartbeat in the last few minutes) unless the request sets `force`. It answers `409` with code `broker_online`, and `error.details` names the broker (`brokerId`, `brokerName`, `status`).
+
+On a terminal, `scion runtime-broker register` asks before it takes over the online broker (default No). Without a terminal it fails, even with `--yes`, and tells you to re-run with `--force` to take over the broker's identity, or with `--broker-name` to register a separate broker under another name. `--force` skips the question.
+
+Re-minting a join token that keeps the broker's settings (`scion hub brokers join-token create`) does not need `force`: the running broker stays connected until the new token is redeemed.
+
 ### 3. Provide Compute for a Project
 
 Even after registration, your broker will not accept arbitrary agents. It only executes agents for specific **Projects** (projects) that you explicitly authorize it to serve.
@@ -157,9 +165,9 @@ See [Brokers behind IAP](/scion/hosted/ha/auth-proxy-iap/#brokers-behind-iap) fo
 
 ## In-Cluster Runtime Broker for the Substrate Runtime
 
-The `substrate` runtime runs each agent as an [Agent Substrate](https://github.com/agent-substrate/substrate) actor on GKE. Because Substrate's control API (`ateapi`) and inbound router (`atenet-router`) have no authorization of their own, the Runtime Broker for this runtime must run **inside** the GKE cluster rather than reaching in over a LoadBalancer or Ingress. Inside each actor, `sciontool substrate-serve` runs as PID 1 and serves the Runtime Broker's bootstrap, exec and health requests with the enforced privilege drop in place. Agent egress is limited to the Hub, git, model and telemetry hosts plus any public hostnames the operator lists in the runtime's `egress_allow`. The agent image must be pinned by digest.
+The `substrate` runtime runs each agent as an [Agent Substrate](https://github.com/agent-substrate/substrate) actor on GKE. Because Substrate's control API (`ateapi`) authenticates callers with in-cluster Kubernetes ServiceAccount `TokenRequest` credentials and its inbound router (`atenet-router`) enforces TLS 1.3 mTLS with cluster SPIFFE pod identities, the Runtime Broker for this runtime runs **inside** the GKE cluster rather than exposing `ateapi` or `atenet-router` through a LoadBalancer or Ingress. Inside each actor, `sciontool substrate-serve` runs as PID 1 and serves the Runtime Broker's bootstrap, exec and health requests with the enforced privilege drop in place. Agent egress is limited to the Hub, git, model and telemetry hosts plus any public hostnames the operator lists in the runtime's `egress_allow`. The agent image must be pinned by digest.
 
-Configure it with a runtime entry of `type: substrate` and a `substrate:` block (`api_endpoint`, `router_endpoint`, `sandbox_class`, `worker_selector`, `snapshot_storage`, `egress_allow`, …). The cluster prerequisites, Runtime Broker manifest, example settings and day-2 operations live in [`deploy/substrate/`](https://github.com/GoogleCloudPlatform/scion/tree/main/deploy/substrate).
+Configure it with a runtime entry of `type: substrate` and a `substrate:` block (`api_endpoint`, `router_endpoint`, `router_client_cert_file`, `worker_selector`, `snapshot_storage`, `egress_allow`, …). The cluster prerequisites, Runtime Broker manifest, example settings and day-2 operations live in [`deploy/substrate/`](https://github.com/GoogleCloudPlatform/scion/tree/main/deploy/substrate).
 
 ## Security & Isolation
 

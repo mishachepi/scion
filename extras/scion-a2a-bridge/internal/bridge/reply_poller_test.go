@@ -38,14 +38,14 @@ const (
 var pollTestBase = time.Date(2026, 10, 18, 12, 0, 30, 250_000_000, time.UTC)
 
 // dmRow builds a conversation message created offset after pollTestBase.
-func dmRow(id, senderID, msgType, threadID, text string, offset time.Duration) hubstore.Message {
+func dmRow(id, senderID, msgType, channel, text string, offset time.Duration) hubstore.Message {
 	return hubstore.Message{
 		ID:        id,
 		Sender:    "agent:helper",
 		SenderID:  senderID,
 		Msg:       text,
 		Type:      msgType,
-		ThreadID:  threadID,
+		Channel:   channel,
 		CreatedAt: pollTestBase.Add(offset),
 	}
 }
@@ -354,27 +354,34 @@ func TestReplyWaitKey_SameCallerOnly(t *testing.T) {
 	bob := &CallerIdentity{UserID: "bob-id"}
 
 	b := &Bridge{}
-	if !b.acquireReplyWait(replyWaitKey(alice, admin, pollTestAgentID)) {
-		t.Fatalf("first call by alice was refused")
+	ctx := context.Background()
+	const ttl = time.Minute
+	if ok, err := b.acquireReplyWait(ctx, replyWaitKey(alice, admin, pollTestAgentID), "h1", "t1", ttl); err != nil || !ok {
+		t.Fatalf("first call by alice was refused: ok=%v err=%v", ok, err)
 	}
-	if b.acquireReplyWait(replyWaitKey(&CallerIdentity{UserID: "alice-id"}, admin, pollTestAgentID)) {
-		t.Fatalf("second concurrent call by alice to the same agent was admitted")
+	if ok, err := b.acquireReplyWait(ctx, replyWaitKey(&CallerIdentity{UserID: "alice-id"}, admin, pollTestAgentID), "h2", "t2", ttl); err != nil || ok {
+		t.Fatalf("second concurrent call by alice to the same agent was admitted: ok=%v err=%v", ok, err)
 	}
-	if !b.acquireReplyWait(replyWaitKey(bob, admin, pollTestAgentID)) {
-		t.Fatalf("bob's call was refused while alice's call to the same agent waits")
+	if ok, err := b.acquireReplyWait(ctx, replyWaitKey(bob, admin, pollTestAgentID), "h3", "t3", ttl); err != nil || !ok {
+		t.Fatalf("bob's call was refused while alice's call to the same agent waits: ok=%v err=%v", ok, err)
 	}
-	if !b.acquireReplyWait(replyWaitKey(nil, admin, pollTestAgentID)) {
-		t.Fatalf("a call without a caller was refused while user calls to the same agent wait")
+	if ok, err := b.acquireReplyWait(ctx, replyWaitKey(nil, admin, pollTestAgentID), "h4", "t4", ttl); err != nil || !ok {
+		t.Fatalf("a call without a caller was refused while user calls to the same agent wait: ok=%v err=%v", ok, err)
 	}
-	if b.acquireReplyWait(replyWaitKey(nil, admin, pollTestAgentID)) {
-		t.Fatalf("a second concurrent call without a caller to the same agent was admitted")
+	if ok, err := b.acquireReplyWait(ctx, replyWaitKey(nil, admin, pollTestAgentID), "h5", "t5", ttl); err != nil || ok {
+		t.Fatalf("a second concurrent call without a caller to the same agent was admitted: ok=%v err=%v", ok, err)
 	}
-	if !b.acquireReplyWait(replyWaitKey(alice, admin, "agent-uuid-2")) {
-		t.Fatalf("alice's call to another agent was refused")
+	if ok, err := b.acquireReplyWait(ctx, replyWaitKey(alice, admin, "agent-uuid-2"), "h6", "t6", ttl); err != nil || !ok {
+		t.Fatalf("alice's call to another agent was refused: ok=%v err=%v", ok, err)
 	}
-	b.releaseReplyWait(replyWaitKey(alice, admin, pollTestAgentID))
-	if !b.acquireReplyWait(replyWaitKey(alice, admin, pollTestAgentID)) {
-		t.Fatalf("alice's call was refused after her earlier call ended")
+	// Wrong holder must not release alice's active wait.
+	b.releaseReplyWait(ctx, replyWaitKey(alice, admin, pollTestAgentID), "wrong-holder")
+	if ok, err := b.acquireReplyWait(ctx, replyWaitKey(alice, admin, pollTestAgentID), "h7", "t7", ttl); err != nil || ok {
+		t.Fatalf("alice's call was admitted after release by wrong holder: ok=%v err=%v", ok, err)
+	}
+	b.releaseReplyWait(ctx, replyWaitKey(alice, admin, pollTestAgentID), "h1")
+	if ok, err := b.acquireReplyWait(ctx, replyWaitKey(alice, admin, pollTestAgentID), "h8", "t8", ttl); err != nil || !ok {
+		t.Fatalf("alice's call was refused after her earlier call ended: ok=%v err=%v", ok, err)
 	}
 }
 

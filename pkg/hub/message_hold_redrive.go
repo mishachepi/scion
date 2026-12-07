@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"slices"
 	"strconv"
@@ -34,10 +35,14 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/conduit/registry"
 	"github.com/GoogleCloudPlatform/scion/pkg/conduit/router"
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/hubfire"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/authz"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/permissions"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/trigger"
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 	"github.com/GoogleCloudPlatform/scion/pkg/messaging"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/triggertemplate"
 	"github.com/google/uuid"
 )
 
@@ -46,6 +51,8 @@ import (
 // expiry, re-validation, or re-drive failures.
 const (
 	holdFailReasonSessionTimeout       = "agent session did not connect"
+	holdFailReasonReadyTimeout         = store.MessageHoldFailReasonReadyTimeout
+	holdFailReasonSuspendedTimeout     = store.MessageHoldFailReasonSuspendedTimeout
 	holdFailReasonAgentStopped         = "agent stopped"
 	holdFailReasonCannotReceiveConduit = "agent cannot receive messages over conduit"
 	holdFailReasonAgentRestarted       = "agent restarted before delivery"
@@ -88,21 +95,27 @@ var (
 	// messageHoldBatchSettleCap bounds inter-batch waiting when draining >64
 	// held rows so batches arrive in order without hanging indefinitely.
 	messageHoldBatchSettleCap = 30 * time.Second
+
+	// messageNotReadyRedriveBackoff suppresses immediate re-drives after a
+	// not_ready hold until an activity/readiness change occurs or this window
+	// elapses (ptone/scion#11062).
+	messageNotReadyRedriveBackoff = 15 * time.Second
 )
 
 // messageHoldRuntime coordinates coalesced per-agent re-drive workers and the
 // 30s backstop sweep on a Server replica.
 type messageHoldRuntime struct {
-	mu               sync.Mutex
-	stopped          bool
-	stopLoop         context.CancelFunc
-	abortCtx         context.Context
-	abort            context.CancelFunc
-	inFlight         map[string]bool
-	pending          map[string]bool
-	running          sync.WaitGroup
-	maxHeldOverride  int           // >0 overrides maxHeldMessagesPerAgent in tests
-	leaseTTLOverride time.Duration // >0 overrides messageHoldRedriveLeaseTTL in tests
+	mu                   sync.Mutex
+	stopped              bool
+	stopLoop             context.CancelFunc
+	abortCtx             context.Context
+	abort                context.CancelFunc
+	inFlight             map[string]bool
+	pending              map[string]bool
+	notReadyBackoffUntil map[string]time.Time
+	running              sync.WaitGroup
+	maxHeldOverride      int           // >0 overrides maxHeldMessagesPerAgent in tests
+	leaseTTLOverride     time.Duration // >0 overrides messageHoldRedriveLeaseTTL in tests
 }
 
 func (s *Server) holdRuntime() *messageHoldRuntime {
@@ -111,10 +124,11 @@ func (s *Server) holdRuntime() *messageHoldRuntime {
 	if s.messageHold == nil {
 		abortCtx, abort := context.WithCancel(context.Background())
 		s.messageHold = &messageHoldRuntime{
-			abortCtx: abortCtx,
-			abort:    abort,
-			inFlight: make(map[string]bool),
-			pending:  make(map[string]bool),
+			abortCtx:             abortCtx,
+			abort:                abort,
+			inFlight:             make(map[string]bool),
+			pending:              make(map[string]bool),
+			notReadyBackoffUntil: make(map[string]time.Time),
 		}
 	}
 	return s.messageHold
@@ -158,6 +172,65 @@ func heldMessageTargetPhaseEligible(phase string) bool {
 	default:
 		return false
 	}
+}
+
+// agentAcceptsInput reports whether a is non-nil and its (Phase, Activity)
+// accepts harness input (Phase == running and Activity != "" and != initializing).
+func agentAcceptsInput(a *store.Agent) bool {
+	if a == nil {
+		return false
+	}
+	return (state.AgentState{Phase: state.Phase(a.Phase), Activity: state.Activity(a.Activity)}).AcceptsInput()
+}
+
+// agentShouldRedriveOnStatusChange reports whether a status transition from
+// before to after should immediately trigger held-message redrive: either the
+// agent just became input-ready (e.g. initializing -> idle), or its activity
+// changed while input-ready (e.g. harness_error -> idle after a not_ready hold;
+// ptone/scion#11062).
+func agentShouldRedriveOnStatusChange(before, after *store.Agent) bool {
+	if before == nil || !agentAcceptsInput(after) {
+		return false
+	}
+	return !agentAcceptsInput(before) || before.Activity != after.Activity
+}
+
+func (s *Server) recordNotReadyBackoff(agentID string) {
+	if s == nil || agentID == "" || messageNotReadyRedriveBackoff <= 0 {
+		return
+	}
+	rt := s.holdRuntime()
+	rt.mu.Lock()
+	rt.notReadyBackoffUntil[agentID] = time.Now().Add(messageNotReadyRedriveBackoff)
+	rt.mu.Unlock()
+}
+
+func (s *Server) clearNotReadyBackoff(agentID string) {
+	if s == nil || agentID == "" {
+		return
+	}
+	rt := s.holdRuntime()
+	rt.mu.Lock()
+	delete(rt.notReadyBackoffUntil, agentID)
+	rt.mu.Unlock()
+}
+
+func (s *Server) notReadyBackoffActive(agentID string) bool {
+	if s == nil || agentID == "" {
+		return false
+	}
+	rt := s.holdRuntime()
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	until, ok := rt.notReadyBackoffUntil[agentID]
+	if !ok {
+		return false
+	}
+	if time.Now().Before(until) {
+		return true
+	}
+	delete(rt.notReadyBackoffUntil, agentID)
+	return false
 }
 
 type agentDeliverSessionState int
@@ -233,7 +306,7 @@ func (s *Server) onAgentConduitSessionAdmitted(agentID string, rpcRoutes []strin
 		}
 		st, err := s.agentConduitDeliverSessionState(ctx, agent)
 		if err == nil && st == agentDeliverSessionUnsupported {
-			s.expireHeldMessagesForAgent(ctx, agentID, holdFailReasonCannotReceiveConduit)
+			s.expireHeldMessagesForAgent(ctx, agentID, holdFailReasonCannotReceiveConduit, store.MessageHoldKindSession)
 		}
 	}()
 }
@@ -314,9 +387,31 @@ func (s *Server) maybeScheduleHeldMessageRedriveIfConnected(agentID string) {
 			}
 			s.scheduleHeldMessageRedrive(agentID)
 		case agentDeliverSessionUnsupported:
-			s.expireHeldMessagesForAgent(ctx, agentID, holdFailReasonCannotReceiveConduit)
+			s.expireHeldMessagesForAgent(ctx, agentID, holdFailReasonCannotReceiveConduit, store.MessageHoldKindSession)
 		}
 	}()
+}
+
+// maybeScheduleHeldMessageRedriveIfReady checks whether agentID already
+// accepts input (for example, an A1/A2 ready report landed while the ready
+// hold was committing) and immediately schedules re-drive so the row does not
+// wait for the 30s backstop sweep (ptone/scion#10319).
+func (s *Server) maybeScheduleHeldMessageRedriveIfReady(ctx context.Context, agentID string) {
+	if s == nil || s.store == nil || agentID == "" {
+		return
+	}
+	if s.notReadyBackoffActive(agentID) {
+		return
+	}
+	finCtx, finCancel := finalizationContext(ctx)
+	agent, err := s.store.GetAgent(finCtx, agentID)
+	finCancel()
+	if err != nil || agent == nil {
+		return
+	}
+	if agentAcceptsInput(agent) {
+		s.scheduleHeldMessageRedrive(agentID)
+	}
 }
 
 // scheduleHeldMessageRedrive coalesces re-drive triggers per agent (singleflight
@@ -464,9 +559,22 @@ func (s *Server) sweepHeldMessages(parentCtx context.Context) {
 		slog.Error("message-hold: expire due held messages failed", "error", err)
 	} else if len(expired) > 0 {
 		if s.messageLog != nil {
+			var readyExpired, suspendedExpired, sessionExpired int
+			for i := range expired {
+				switch expired[i].HoldKind {
+				case store.MessageHoldKindReady:
+					readyExpired++
+				case store.MessageHoldKindSuspended:
+					suspendedExpired++
+				default:
+					sessionExpired++
+				}
+			}
 			s.messageLog.Warn("expired held messages past hold_until",
 				"expired_count", len(expired),
-				"reason", holdFailReasonSessionTimeout,
+				"ready_expired_count", readyExpired,
+				"suspended_expired_count", suspendedExpired,
+				"session_expired_count", sessionExpired,
 			)
 		}
 		s.notifyExpiredHeldMessages(ctx, expired, holdFailReasonSessionTimeout)
@@ -500,27 +608,47 @@ func (s *Server) sweepHeldMessages(parentCtx context.Context) {
 		if agent.IdleSuspendClaimActive || !heldMessageTargetPhaseEligible(agent.Phase) {
 			continue
 		}
+		if s.notReadyBackoffActive(agentID) {
+			continue
+		}
+		ready := agentAcceptsInput(agent)
 		if !conduitDeliverOn {
+			if ready {
+				s.scheduleHeldMessageRedrive(agentID)
+			}
 			continue
 		}
 		sessState, serr := s.agentConduitDeliverSessionState(ctx, agent)
 		if serr != nil {
+			if ready {
+				s.scheduleHeldMessageRedrive(agentID)
+			}
 			continue
 		}
 		switch sessState {
 		case agentDeliverSessionReady:
 			s.scheduleHeldMessageRedrive(agentID)
 		case agentDeliverSessionUnsupported:
-			s.expireHeldMessagesForAgent(ctx, agentID, holdFailReasonCannotReceiveConduit)
+			// Fail only session-hold rows promptly; ready-hold rows stay
+			// governed by readiness redrive / ready TTL.
+			s.expireHeldMessagesForAgent(ctx, agentID, holdFailReasonCannotReceiveConduit, store.MessageHoldKindSession)
+			if ready {
+				s.scheduleHeldMessageRedrive(agentID)
+			}
+		case agentDeliverSessionNone:
+			if ready {
+				s.scheduleHeldMessageRedrive(agentID)
+			}
 		}
 	}
 }
 
-// expireHeldMessagesForAgent fails all awaiting_session rows for agentID with
-// fixedReason, deletes its agent_delivery_holds marker, and sends sender
-// failure notices. Runs a cheap HasAgentDeliveryHold PK check first so normal
+// expireHeldMessagesForAgent fails awaiting_session rows for agentID with
+// fixedReason, syncs or deletes its agent_delivery_holds marker, and sends
+// sender failure notices. When holdKinds is non-empty, only matching hold_kind
+// rows are expired. Runs a cheap HasAgentDeliveryHold PK check first so normal
 // lifecycle transitions on agents without held messages incur negligible work.
-func (s *Server) expireHeldMessagesForAgent(ctx context.Context, agentID, fixedReason string) {
+func (s *Server) expireHeldMessagesForAgent(ctx context.Context, agentID, fixedReason string, holdKinds ...string) {
 	if s == nil || s.store == nil || agentID == "" {
 		return
 	}
@@ -536,7 +664,7 @@ func (s *Server) expireHeldMessagesForAgent(ctx context.Context, agentID, fixedR
 			if !hasHold {
 				return nil
 			}
-			expired, err := s.store.ExpireHeldMessagesForAgent(finCtx, agentID, fixedReason)
+			expired, err := s.store.ExpireHeldMessagesForAgent(finCtx, agentID, fixedReason, holdKinds...)
 			if err != nil {
 				slog.Error("message-hold: expire held messages for agent failed",
 					"agent_id", agentID, "reason", fixedReason, "error", err)
@@ -578,10 +706,23 @@ func (s *Server) expirePastDeadlineHeldMessagesForAgent(ctx context.Context, age
 		return
 	}
 	if s.messageLog != nil {
+		var readyExpired, suspendedExpired, sessionExpired int
+		for i := range expired {
+			switch expired[i].HoldKind {
+			case store.MessageHoldKindReady:
+				readyExpired++
+			case store.MessageHoldKindSuspended:
+				suspendedExpired++
+			default:
+				sessionExpired++
+			}
+		}
 		s.messageLog.Warn("expired held messages past hold_until",
 			"agent_id", agentID,
 			"expired_count", len(expired),
-			"reason", holdFailReasonSessionTimeout,
+			"ready_expired_count", readyExpired,
+			"suspended_expired_count", suspendedExpired,
+			"session_expired_count", sessionExpired,
 		)
 	}
 	s.notifyExpiredHeldMessages(finCtx, expired, holdFailReasonSessionTimeout)
@@ -603,26 +744,29 @@ func (s *Server) notifyExpiredHeldMessages(ctx context.Context, expired []store.
 			}
 			agentCache[targetID] = agent
 		}
-		s.notifyStoredMessageSenderFailed(ctx, agent, msg, reason)
+		rowReason := reason
+		if msg.DispatchFailureReason != nil && *msg.DispatchFailureReason != "" {
+			rowReason = *msg.DispatchFailureReason
+		}
+		s.notifyStoredMessageSenderFailed(ctx, agent, msg, rowReason)
 	}
 }
 
-func heldTargetIdlePreserved(target *store.Agent) bool {
+func heldTargetSuspendedPreserved(target *store.Agent) bool {
 	if target == nil {
 		return false
 	}
 	if target.IdleSuspendClaimActive {
 		return true
 	}
-	return target.Phase == string(state.PhaseSuspended) &&
-		target.SuspendReason == string(state.SuspendReasonIdle)
+	return target.Phase == string(state.PhaseSuspended)
 }
 
 func (s *Server) heldTargetEligible(ctx context.Context, target *store.Agent) (bool, error) {
 	if target == nil || !target.DeletedAt.IsZero() ||
 		target.DeletionHoldsRow(time.Now()) ||
 		reincarnationInFlight(target) ||
-		(!heldMessageTargetPhaseEligible(target.Phase) && !heldTargetIdlePreserved(target)) {
+		(!heldMessageTargetPhaseEligible(target.Phase) && !heldTargetSuspendedPreserved(target)) {
 		return false, nil
 	}
 	held, err := s.agentHeld(ctx, target.ID)
@@ -649,7 +793,7 @@ const (
 // reconstruction via storedMessageDispatch (A2-S1), back-to-back dispatch, and
 // inter-batch settling (AC A2-3b).
 func (s *Server) redriveAgentHeldMessagesOnce(parentCtx context.Context, agentID string) {
-	if s == nil || s.store == nil || agentID == "" || !s.conduitDeliverEnabled() {
+	if s == nil || s.store == nil || agentID == "" {
 		return
 	}
 	ctx, cancel := context.WithTimeout(parentCtx, messageHoldRedriveTimeout)
@@ -680,17 +824,21 @@ func (s *Server) redriveAgentHeldMessagesOnce(parentCtx context.Context, agentID
 		return
 	}
 
-	sessState, err := s.agentConduitDeliverSessionState(ctx, agent)
-	if err != nil {
-		return
+	canRedriveReady := agentAcceptsInput(agent) && !s.notReadyBackoffActive(agentID)
+	canRedriveSession := false
+	if s.conduitDeliverEnabled() {
+		sessState, serr := s.agentConduitDeliverSessionState(ctx, agent)
+		if serr == nil {
+			switch sessState {
+			case agentDeliverSessionUnsupported:
+				s.expireHeldMessagesForAgent(ctx, agentID, holdFailReasonCannotReceiveConduit, store.MessageHoldKindSession)
+			case agentDeliverSessionReady:
+				canRedriveSession = true
+			}
+		}
 	}
-	switch sessState {
-	case agentDeliverSessionUnsupported:
-		s.expireHeldMessagesForAgent(ctx, agentID, holdFailReasonCannotReceiveConduit)
+	if !canRedriveReady && !canRedriveSession {
 		return
-	case agentDeliverSessionNone:
-		return
-	case agentDeliverSessionReady:
 	}
 
 	dispatcher := s.GetDispatcher()
@@ -736,9 +884,11 @@ func (s *Server) redriveAgentHeldMessagesOnce(parentCtx context.Context, agentID
 			slog.Error("message-hold: release redrive lease failed", "agent_id", agentID, "error", rerr)
 			return
 		}
-		// Reschedule only when this pass actually claimed progress (RV3-R1), so an
-		// unswept past-deadline marker can never self-schedule into a tight loop.
-		if claimedAny && !reheldOnTransient && ctx.Err() == nil && s.conduitDeliverEnabled() {
+		// Reschedule only when this pass actually claimed progress (RV3-R1) and
+		// not_ready backoff is not active (ptone/scion#11062), so an unswept
+		// past-deadline marker or a batch that just hit not_ready can never
+		// self-schedule into a tight loop.
+		if claimedAny && !reheldOnTransient && !s.notReadyBackoffActive(agentID) && ctx.Err() == nil {
 			chkCtx, chkCancel := finalizationContext(ctx)
 			stillHeld, herr := s.store.HasAgentDeliveryHold(chkCtx, agentID)
 			chkCancel()
@@ -749,29 +899,72 @@ func (s *Server) redriveAgentHeldMessagesOnce(parentCtx context.Context, agentID
 	}()
 
 	claimCtx := store.WithRedriveLeaseOwner(ctx, leaseOwner)
+	var claimKinds []string
+	switch {
+	case canRedriveReady && canRedriveSession:
+		// All hold kinds (session, ready, suspended) are eligible; claim in FIFO order.
+	case canRedriveReady:
+		claimKinds = []string{store.MessageHoldKindReady, store.MessageHoldKindSuspended}
+	case canRedriveSession:
+		claimKinds = []string{store.MessageHoldKindSession}
+	}
 	var pendingSettleIDs []string
 	webMentionCache := newHeldWebMentionCache()
 
+	flushPendingSettle := func() (reheld, leaseLost bool) {
+		if len(pendingSettleIDs) == 0 {
+			return false, false
+		}
+		if !renewLease() {
+			return false, true
+		}
+		renewIfDue := func() bool {
+			if time.Since(lastLeaseRenew) < leaseTTL/2 {
+				return true
+			}
+			return renewLease()
+		}
+		reheldDuringFlush, lost := s.waitForBatchBoundOrSettled(ctx, pendingSettleIDs, leaseTTL, renewIfDue)
+		if lost {
+			return false, true
+		}
+		if reheldDuringFlush {
+			reheldOnTransient = true
+			return true, false
+		}
+		pendingSettleIDs = pendingSettleIDs[:0]
+		return false, false
+	}
+
 	for {
-		if ctx.Err() != nil || !s.conduitDeliverEnabled() {
+		if ctx.Err() != nil {
 			return
 		}
 		claimLimit := messageHoldClaimBatchSize - len(pendingSettleIDs)
 		if claimLimit <= 0 {
 			claimLimit = messageHoldClaimBatchSize
 		}
-		claimed, err := s.store.ClaimHeldMessages(claimCtx, agentID, claimLimit)
+		claimed, err := s.store.ClaimHeldMessages(claimCtx, agentID, claimLimit, claimKinds...)
 		if err != nil {
 			slog.Error("message-hold: claim held messages failed", "agent_id", agentID, "error", err)
 			return
 		}
 		if len(claimed) == 0 {
+			// Wait for any partial final batch (< 64 rows) to leave 'dispatched'
+			// before releasing the redrive lease and deleting the hold marker, so
+			// concurrent live sends cannot bypass the marker and overtake it.
+			if len(pendingSettleIDs) > 0 {
+				reheldDuringFlush, leaseLost := flushPendingSettle()
+				if leaseLost || reheldDuringFlush {
+					return
+				}
+			}
 			s.expirePastDeadlineHeldMessagesForAgent(ctx, agentID)
 			return
 		}
 		claimedAny = true
 		if s.messageLog != nil {
-			s.messageLog.Info("claimed held messages for conduit re-drive",
+			s.messageLog.Info("claimed held messages for re-drive",
 				"agent_id", agentID,
 				"project_id", agent.ProjectID,
 				"claimed_count", len(claimed),
@@ -820,24 +1013,10 @@ func (s *Server) redriveAgentHeldMessagesOnce(parentCtx context.Context, agentID
 		// again before claiming the next batch so batches arrive strictly in
 		// order without lease lapse (AC A2-3b, REQ-2, O-1).
 		if len(pendingSettleIDs) >= messageHoldClaimBatchSize || (len(pendingSettleIDs) > 0 && len(claimed) == claimLimit) {
-			if !renewLease() {
+			reheldDuringFlush, leaseLost := flushPendingSettle()
+			if leaseLost || reheldDuringFlush {
 				return
 			}
-			renewIfDue := func() bool {
-				if time.Since(lastLeaseRenew) < leaseTTL/2 {
-					return true
-				}
-				return renewLease()
-			}
-			reheldDuringFlush, leaseLost := s.waitForBatchBoundOrSettled(ctx, pendingSettleIDs, leaseTTL, renewIfDue)
-			if leaseLost {
-				return
-			}
-			if reheldDuringFlush {
-				reheldOnTransient = true
-				return
-			}
-			pendingSettleIDs = pendingSettleIDs[:0]
 			if !renewLease() {
 				return
 			}
@@ -903,6 +1082,56 @@ func (s *Server) processClaimedHeldRow(
 			s.failClaimedHeldMessage(ctx, target, row, decisionFailReason)
 			return claimedRowFailed
 		}
+	} else if row.Type == messages.TypeCommandResponse {
+		// Group-conversation command-response rows store status + exit code only
+		// so other participants never see run reason or shared output tails;
+		// reconstruct the full asking-agent outcome and command_* metadata on
+		// re-drive (design §4.9, §15, R2).
+		if cmdTransientErr := s.enrichHeldCommandResponse(ctx, row, sm); cmdTransientErr != nil || ctx.Err() != nil {
+			errToLog := cmdTransientErr
+			if errToLog == nil {
+				errToLog = ctx.Err()
+			}
+			slog.Warn("message-hold: transient error enriching command-response; re-holding row",
+				"agent_id", agentID, "message_id", row.ID, "error", errToLog)
+			s.reholdOrFailClaimedRow(ctx, agentID, row)
+			return claimedRowReheldTransient
+		}
+	} else if row.Type == messages.TypeReactionNotice {
+		// Reaction notices store a target-content-free fallback body; reconstruct
+		// the reaction_* metadata and delivery-time target excerpt (omitted if
+		// the target was deleted) on re-drive (ptone/scion#1039, design §3.7).
+		if rxTransientErr := s.enrichHeldReactionNotice(ctx, row, sm); rxTransientErr != nil || ctx.Err() != nil {
+			errToLog := rxTransientErr
+			if errToLog == nil {
+				errToLog = ctx.Err()
+			}
+			slog.Warn("message-hold: transient error enriching reaction-notice; re-holding row",
+				"agent_id", agentID, "message_id", row.ID, "error", errToLog)
+			s.reholdOrFailClaimedRow(ctx, agentID, row)
+			return claimedRowReheldTransient
+		}
+	} else if isArtifactNoticeMessageRow(row) {
+		if sm.Metadata == nil {
+			sm.Metadata = make(map[string]string, 1)
+		}
+		sm.Metadata["system_category"] = messages.SystemCategoryArtifactReview
+	} else if row.TriggerFireID != "" {
+		trigFailReason, trigTransientErr := s.enrichHeldTriggerMessage(ctx, row, sm)
+		if trigTransientErr != nil || ctx.Err() != nil {
+			errToLog := trigTransientErr
+			if errToLog == nil {
+				errToLog = ctx.Err()
+			}
+			slog.Warn("message-hold: transient error enriching trigger message; re-holding row",
+				"agent_id", agentID, "message_id", row.ID, "error", errToLog)
+			s.reholdOrFailClaimedRow(ctx, agentID, row)
+			return claimedRowReheldTransient
+		}
+		if trigFailReason != "" {
+			s.failClaimedHeldMessage(ctx, target, row, trigFailReason)
+			return claimedRowFailed
+		}
 	} else if shouldTranslateHeldWebMentions(row) {
 		if mentionTransientErr := s.enrichHeldWebMentions(ctx, row, sm, webMentionCache); mentionTransientErr != nil || ctx.Err() != nil {
 			errToLog := mentionTransientErr
@@ -916,34 +1145,33 @@ func (s *Server) processClaimedHeldRow(
 		}
 	}
 
-	if s.writeDenyEnabled() {
-		var convRes *messaging.ConversationResult
-		if row.ConversationID != "" {
-			conv, cerr := s.store.GetConversation(ctx, row.ConversationID)
-			if cerr != nil && !errors.Is(cerr, store.ErrNotFound) {
-				slog.Warn("message-hold: transient error loading conversation; re-holding row",
-					"agent_id", agentID, "message_id", row.ID, "error", cerr)
-				s.reholdOrFailClaimedRow(ctx, agentID, row)
-				return claimedRowReheldTransient
-			}
-			if conv != nil {
-				convRes = &messaging.ConversationResult{
-					ConversationID: conv.ID,
-					ExternalRef:    conv.ExternalRef,
-					Kind:           conv.Kind,
-					Surface:        conv.Surface,
-					DisplayName:    conv.DisplayName,
-				}
+	var convRes *messaging.ConversationResult
+	if row.ConversationID != "" {
+		conv, cerr := s.store.GetConversation(ctx, row.ConversationID)
+		if cerr != nil && !errors.Is(cerr, store.ErrNotFound) {
+			slog.Warn("message-hold: transient error loading conversation; re-holding row",
+				"agent_id", agentID, "message_id", row.ID, "error", cerr)
+			s.reholdOrFailClaimedRow(ctx, agentID, row)
+			return claimedRowReheldTransient
+		}
+		if conv != nil {
+			convRes = &messaging.ConversationResult{
+				ConversationID: conv.ID,
+				ExternalRef:    conv.ExternalRef,
+				Kind:           conv.Kind,
+				Surface:        conv.Surface,
+				DisplayName:    conv.DisplayName,
 			}
 		}
-		sm.DeliveryText = messaging.RenderDeliveryText(messaging.RenderDeliveryInput{
-			MessageID:  row.ID,
-			ConvResult: convRes,
-			Msg:        sm,
-			CreatedAt:  row.CreatedAt,
-			IsMention:  row.Type == messages.TypeMention,
-		})
 	}
+	sm.DeliveryText = messaging.RenderDeliveryText(messaging.RenderDeliveryInput{
+		MessageID:     row.ID,
+		ConvResult:    convRes,
+		Msg:           sm,
+		CreatedAt:     row.CreatedAt,
+		IsMention:     row.Type == messages.TypeMention,
+		FirstDelivery: isFirstDeliveryForAgent(ctx, s.store, target, row.ID),
+	})
 
 	if ctx.Err() != nil {
 		s.reholdOrFailClaimedRow(ctx, agentID, row)
@@ -992,6 +1220,12 @@ func (s *Server) reholdOrFailClaimedRow(ctx context.Context, agentID string, row
 
 	var target *store.Agent
 	reason := holdFailReasonSessionTimeout
+	switch row.HoldKind {
+	case store.MessageHoldKindReady:
+		reason = holdFailReasonReadyTimeout
+	case store.MessageHoldKindSuspended:
+		reason = holdFailReasonSuspendedTimeout
+	}
 	agent, gerr := s.store.GetAgent(finCtx, agentID)
 	switch {
 	case errors.Is(gerr, store.ErrNotFound):
@@ -1049,25 +1283,10 @@ func shouldTranslateHeldWebMentions(row *store.Message) bool {
 	if row.ProjectID == "" || row.ProjectID == uuid.Nil.String() {
 		return false
 	}
-	if !hasCandidateChatV2Key(row.ThreadID, row.SenderID) {
+	if row.ChatV2Origin && row.ConversationID == "" {
 		return false
 	}
 	return strings.Contains(row.Msg, "@")
-}
-
-// hasCandidateChatV2Key mirrors chatKeyReadAudience + authorizeDMKeyParticipant
-// + authorizeDMPeer (handlers_chat_send.go) and isWebThreadMessage
-// (chat_member_fanout.go / events.go) on pure row fields: either a canonical
-// chat-v2 agent DM key naming senderID, or a valid non-"agent:" candidate
-// topic key to be verified against WebChatStore.
-func hasCandidateChatV2Key(key, senderID string) bool {
-	if !validChatTopicKey(key) {
-		return false
-	}
-	if strings.HasPrefix(key, "dm:") {
-		return isCanonicalChatAgentDMKey(key, senderID)
-	}
-	return !strings.HasPrefix(key, "agent:")
 }
 
 func isCanonicalChatAgentDMKey(key, senderID string) bool {
@@ -1088,14 +1307,38 @@ func (s *Server) enrichHeldWebMentions(
 	sm *messages.StructuredMessage,
 	cache *heldWebMentionCache,
 ) error {
-	if !strings.HasPrefix(row.ThreadID, "dm:") {
-		isTopic, err := s.isProjectChatV2Topic(ctx, row.ProjectID, row.ThreadID, cache)
+	if !row.ChatV2Origin || row.ConversationID == "" {
+		return nil
+	}
+	conv, err := s.store.GetConversation(ctx, row.ConversationID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		return fmt.Errorf("held mention conversation lookup: %w", err)
+	}
+	if conv == nil || (conv.Surface != "" && conv.Surface != "native") {
+		return nil
+	}
+	switch conv.Kind {
+	case "direct":
+		if !isCanonicalChatAgentDMKey(conv.ExternalRef, row.SenderID) {
+			return nil
+		}
+	case "group":
+		_, topicID, parseErr := messaging.ParseThreadConversationExternalRef(conv.ExternalRef)
+		if parseErr != nil || topicID == "" {
+			return nil
+		}
+		isTopic, err := s.isProjectChatV2Topic(ctx, row.ProjectID, topicID, cache)
 		if err != nil {
 			return err
 		}
 		if !isTopic {
 			return nil
 		}
+	default:
+		return nil
 	}
 
 	var (
@@ -1154,6 +1397,21 @@ func (s *Server) isProjectChatV2Topic(
 	return true, nil
 }
 
+func (s *Server) decisionRouteContextForHeldRow(ctx context.Context, row *store.Message, d *store.Decision) *decisionRouteContext {
+	if row == nil || d == nil || d.AskerAgentID == "" || row.AgentID == "" || row.AgentID == d.AskerAgentID {
+		return nil
+	}
+	chatKey := d.ChatKey
+	if chatKey == "" && row.ConversationID != "" {
+		chatKey, _ = s.chatKeyForConversationID(ctx, row.ConversationID)
+	}
+	return &decisionRouteContext{
+		OriginalAskerID:   d.AskerAgentID,
+		OriginalAskerName: d.AskerAgentName,
+		IsDM:              strings.HasPrefix(chatKey, "dm:"),
+	}
+}
+
 func (s *Server) enrichHeldDecisionResponse(
 	ctx context.Context,
 	row *store.Message,
@@ -1170,13 +1428,17 @@ func (s *Server) enrichHeldDecisionResponse(
 
 	if len(answers) == 1 && answers[0].BatchID == "" {
 		a := answers[0]
-		var overridden *store.DecisionAnswer
-		if a.Outcome == store.DecisionOutcomeOverride && a.DecisionRowID != "" {
-			d, derr := s.store.GetDecision(ctx, a.DecisionRowID)
+		var (
+			d          *store.Decision
+			overridden *store.DecisionAnswer
+		)
+		if a.DecisionRowID != "" {
+			var derr error
+			d, derr = s.store.GetDecision(ctx, a.DecisionRowID)
 			if derr != nil && !errors.Is(derr, store.ErrNotFound) {
 				return "", fmt.Errorf("decision lookup: %w", derr)
 			}
-			if d != nil {
+			if d != nil && a.Outcome == store.DecisionOutcomeOverride {
 				for _, cand := range d.Answers {
 					if cand.Provenance == store.DecisionProvenanceAgentInterpreted {
 						overridden = cand
@@ -1185,10 +1447,11 @@ func (s *Server) enrichHeldDecisionResponse(
 				}
 			}
 		}
-		sm.Msg = decisionResponseAgentLine(a, overridden)
+		routeCtx := s.decisionRouteContextForHeldRow(ctx, row, d)
+		sm.Msg = decisionResponseAgentLine(a, overridden, routeCtx)
 		sm.Metadata = messaging.StripReservedMetadata(sm.Metadata)
 		if sm.Metadata == nil {
-			sm.Metadata = make(map[string]string, 4)
+			sm.Metadata = make(map[string]string, 6)
 		}
 		sm.Metadata[messages.MetadataDecisionKey] = a.Key
 		sm.Metadata[messages.MetadataDecisionVersion] = strconv.Itoa(a.Version)
@@ -1196,6 +1459,17 @@ func (s *Server) enrichHeldDecisionResponse(
 		sm.Metadata[messages.MetadataDecisionProvenance] = a.Provenance
 		if a.ChoiceID == messages.ChoiceIDOther && a.OtherText != "" {
 			sm.Metadata[messages.MetadataDecisionOtherText] = a.OtherText
+		}
+		if a.Comment != "" {
+			sm.Metadata[messages.MetadataDecisionComment] = a.Comment
+		}
+		if routeCtx != nil {
+			if routeCtx.OriginalAskerID != "" {
+				sm.Metadata[messages.MetadataDecisionOriginalAskerID] = routeCtx.OriginalAskerID
+			}
+			if routeCtx.OriginalAskerName != "" {
+				sm.Metadata[messages.MetadataDecisionOriginalAskerName] = routeCtx.OriginalAskerName
+			}
 		}
 		return "", nil
 	}
@@ -1271,13 +1545,32 @@ func (s *Server) enrichHeldDecisionResponse(
 			}
 		}
 	}
-	sm.Msg = decisionSetAgentLines(promptID, ordered, overridden)
+	var firstDecision *store.Decision
+	for _, a := range ordered {
+		if d := rowsByID[a.DecisionRowID]; d != nil {
+			firstDecision = d
+			break
+		}
+	}
+	routeCtx := s.decisionRouteContextForHeldRow(ctx, row, firstDecision)
+	sm.Msg = decisionSetAgentLines(promptID, ordered, overridden, routeCtx)
 	sm.Metadata = messaging.StripReservedMetadata(sm.Metadata)
 	if sm.Metadata == nil {
-		sm.Metadata = make(map[string]string, 2)
+		sm.Metadata = make(map[string]string, 4)
 	}
 	sm.Metadata[messages.MetadataDecisionBatch] = batchID
 	sm.Metadata[messages.MetadataDecisionAnswers] = decisionAnswersMetadata(ordered)
+	if setComment := firstSetComment(ordered); setComment != "" {
+		sm.Metadata[messages.MetadataDecisionComment] = setComment
+	}
+	if routeCtx != nil {
+		if routeCtx.OriginalAskerID != "" {
+			sm.Metadata[messages.MetadataDecisionOriginalAskerID] = routeCtx.OriginalAskerID
+		}
+		if routeCtx.OriginalAskerName != "" {
+			sm.Metadata[messages.MetadataDecisionOriginalAskerName] = routeCtx.OriginalAskerName
+		}
+	}
 	return "", nil
 }
 
@@ -1472,6 +1765,43 @@ func (s *Server) revalidateHeldMessageSender(ctx context.Context, row *store.Mes
 		return s.revalidateScheduledHeldMessage(ctx, row, target)
 	}
 
+	// 1b. Hub-emitted command-response outcome: selected ONLY from hub-recorded
+	// immutable provenance (system:hub sender tuple + TypeCommandResponse +
+	// command_runs.outcome_message_id == row.ID + asking agent == target.ID).
+	if row.Sender == "system:hub" && row.Type == messages.TypeCommandResponse {
+		if row.SenderID != "system:hub" || row.DelegationGrantID != "" || row.AuthorizingUserID != "" {
+			return false, nil
+		}
+		return s.revalidateCommandResponseHeldMessage(ctx, row, target)
+	}
+
+	// 1c. Hub-emitted artifact review, review-request dismiss, or ownership
+	// transfer notice: selected ONLY from hub-recorded immutable provenance
+	// (system + system:artifact-notice + TypeSystem + reservedArtifactReviewChannel
+	// + no delegation fields; ptone/scion#10417). External callers cannot set
+	// Sender="system" or reservedArtifactReviewChannel. Re-check agent hold
+	// state so an agent placed on hold while awaiting readiness does not receive
+	// the notice.
+	if isArtifactNoticeMessageRow(row) {
+		if row.DelegationGrantID != "" || row.AuthorizingUserID != "" {
+			return false, nil
+		}
+		return s.revalidateArtifactNoticeHeldMessage(ctx, row, target)
+	}
+
+	// 1d. Trigger-defined message fire: selected ONLY from hub-recorded
+	// immutable provenance (row.TriggerFireID plus the trigger system sender
+	// tuple and reservedTriggerChannel), never from client-controllable
+	// fields (ptone/scion#10417).
+	if row.TriggerFireID != "" {
+		if row.Sender != "trigger" || row.SenderID != "TRIGGER" ||
+			row.Type != messages.TypeSystem || row.Channel != reservedTriggerChannel ||
+			row.DelegationGrantID != "" || row.AuthorizingUserID != "" {
+			return false, nil
+		}
+		return s.revalidateTriggerHeldMessage(ctx, row, target)
+	}
+
 	// 2. Delegated agent sender (AuthorizingUserID / DelegationGrantID set).
 	if row.DelegationGrantID != "" || row.AuthorizingUserID != "" {
 		return s.revalidateDelegatedHeldMessage(ctx, row, target)
@@ -1501,6 +1831,272 @@ func (s *Server) revalidateHeldMessageSender(ctx context.Context, row *store.Mes
 	}
 
 	return false, nil
+}
+
+func (s *Server) revalidateArtifactNoticeHeldMessage(ctx context.Context, row *store.Message, target *store.Agent) (bool, error) {
+	if row == nil || target == nil || target.ID == "" || !target.DeletedAt.IsZero() || reincarnationInFlight(target) {
+		return false, nil
+	}
+	if row.RecipientID != "" && row.RecipientID != target.ID {
+		return false, nil
+	}
+	held, err := s.agentHeld(ctx, target.ID)
+	if err != nil {
+		return false, fmt.Errorf("artifact notice target hold lookup: %w", err)
+	}
+	if held {
+		return false, nil
+	}
+	return true, nil
+}
+
+// revalidateTriggerHeldMessage re-evaluates a held trigger-defined message
+// row's trigger liveness, revision, System One authority (with current
+// hub.rule_proposals flag state and HasSystemOne derived from the reloaded
+// trigger's rules), and live recorded-principal message authorization
+// (ptone/scion#10417, #10466 Q2). Never mutates the terminal trigger_fires row.
+func (s *Server) revalidateTriggerHeldMessage(ctx context.Context, row *store.Message, target *store.Agent) (bool, error) {
+	if row == nil || row.TriggerFireID == "" || target == nil {
+		return false, nil
+	}
+	fire, err := s.store.GetTriggerFire(ctx, row.TriggerFireID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrInvalidInput) {
+			return false, nil
+		}
+		return false, fmt.Errorf("trigger fire lookup: %w", err)
+	}
+	if fire == nil || fire.TriggerID == "" {
+		return false, nil
+	}
+	if fire.ActionType != "message" && fire.ActionType != "notify" {
+		return false, nil
+	}
+	if fire.TargetAgentID != "" && fire.TargetAgentID != target.ID {
+		return false, nil
+	}
+	if row.RecipientID != "" && row.RecipientID != target.ID {
+		return false, nil
+	}
+
+	tr, err := s.store.GetTrigger(ctx, fire.TriggerID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrInvalidInput) {
+			return false, nil
+		}
+		return false, fmt.Errorf("trigger lookup: %w", err)
+	}
+	if tr == nil || tr.ProjectID == "" {
+		return false, nil
+	}
+	if tr.Status != store.TriggerStatusActive || tr.AuthorizationRevision != fire.AuthorizationRevision {
+		return false, nil
+	}
+	if row.SenderProjectID == nil || *row.SenderProjectID != tr.ProjectID {
+		return false, nil
+	}
+	if fire.ActionIndex != store.TriggerFireActionIndexNotify {
+		actions, actErr := trigger.Actions(*tr)
+		if actErr != nil || fire.ActionIndex < 0 || fire.ActionIndex >= len(actions) || actions[fire.ActionIndex].Type != fire.ActionType {
+			return false, nil
+		}
+	}
+
+	// Derive HasSystemOne from the reloaded trigger's rules and set
+	// RuleProposalsSnapshot to the current flag state (release is action time;
+	// flag off now => fail closed).
+	matchRules, matchErr := trigger.MatchRules(*tr)
+	if matchErr != nil {
+		return false, nil
+	}
+	hasSystemOne := trigger.HasSystemOneMatchRule(matchRules)
+	ruleProposalsNow := s.ruleProposalsEnabled()
+
+	recAuth := hubfire.RecordedAuthority{
+		Attribution:    tr.InitiatorAttribution,
+		Ceiling:        tr.AuthorityCeiling,
+		DefinitionKind: hubfire.DefinitionKindTrigger,
+		DefinitionID:   tr.ID,
+		FireID:         fire.ID,
+	}
+	checkReq := hubfire.FireRequest{
+		ProjectID: tr.ProjectID,
+		Authority: recAuth,
+		Event: &hubfire.FireEvent{
+			Trigger: &hubfire.FireTriggerRef{
+				ID:                    tr.ID,
+				Name:                  tr.Name,
+				ActionIndex:           fire.ActionIndex,
+				SubjectMode:           tr.SubjectMode,
+				FireSubject:           fire.Subject,
+				HasSystemOne:          hasSystemOne,
+				RuleProposalsSnapshot: ruleProposalsNow,
+			},
+		},
+	}
+	if refused, rErr := s.recheckActionSystemOneAuthority(ctx, nil, checkReq); rErr != nil {
+		return false, fmt.Errorf("trigger system_one authority recheck: %w", rErr)
+	} else if refused {
+		return false, nil
+	}
+
+	return s.revalidateHeldScheduledMessageAuthority(ctx, tr.ProjectID, recAuth, tr.CreatedBy, target)
+}
+
+func (s *Server) enrichHeldTriggerMessage(ctx context.Context, row *store.Message, sm *messages.StructuredMessage) (string, error) {
+	if sm.Metadata == nil {
+		sm.Metadata = make(map[string]string, 1)
+	}
+	sm.Metadata["system_category"] = messages.SystemCategoryTrigger
+
+	fire, err := s.store.GetTriggerFire(ctx, row.TriggerFireID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrInvalidInput) {
+			return holdFailReasonSenderUnauthorized, nil
+		}
+		return "", fmt.Errorf("trigger fire lookup: %w", err)
+	}
+	if fire == nil || fire.TriggerID == "" {
+		return holdFailReasonSenderUnauthorized, nil
+	}
+	tr, err := s.store.GetTrigger(ctx, fire.TriggerID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrInvalidInput) {
+			return holdFailReasonSenderUnauthorized, nil
+		}
+		return "", fmt.Errorf("trigger lookup: %w", err)
+	}
+	if tr == nil {
+		return holdFailReasonSenderUnauthorized, nil
+	}
+	// Re-parsing the current trigger's action template at redrive equals the
+	// fire-time template ONLY because action edits bump AuthorizationRevision
+	// and we enforce tr.AuthorizationRevision == fire.AuthorizationRevision
+	// here (and in revalidateTriggerHeldMessage). If action edits are ever
+	// decoupled from AuthorizationRevision, this check must be replaced with
+	// persisted fire-time template metadata.
+	if tr.AuthorizationRevision != fire.AuthorizationRevision {
+		return holdFailReasonSenderUnauthorized, nil
+	}
+	var templatedVars []string
+	if fire.ActionIndex != store.TriggerFireActionIndexNotify {
+		actions, actErr := trigger.Actions(*tr)
+		// Fail closed unless the recorded action is a message action and still
+		// matches the fire's recorded type.
+		if actErr != nil || fire.ActionIndex < 0 || fire.ActionIndex >= len(actions) ||
+			actions[fire.ActionIndex].Type != store.TriggerActionMessage ||
+			actions[fire.ActionIndex].Type != fire.ActionType {
+			return holdFailReasonMessageUnrecoverable, nil
+		}
+		var payload MessageEventPayload
+		if err := json.Unmarshal([]byte(actions[fire.ActionIndex].Payload), &payload); err != nil {
+			return holdFailReasonMessageUnrecoverable, nil
+		}
+		sm.Plain = payload.Plain
+		tmpl, err := triggertemplate.Parse(payload.Message, triggertemplate.SlotMessage)
+		if err != nil {
+			return holdFailReasonMessageUnrecoverable, nil
+		}
+		templatedVars = tmpl.Untrusted()
+	}
+	if fire.EventID == "" {
+		return "", nil
+	}
+	ev, err := s.store.GetTriggerEvent(ctx, fire.EventID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrInvalidInput) {
+			return holdFailReasonMessageUnrecoverable, nil
+		}
+		return "", fmt.Errorf("trigger event lookup: %w", err)
+	}
+	if ev == nil {
+		return holdFailReasonMessageUnrecoverable, nil
+	}
+
+	var rawPayload []byte
+	if ev.Payload != "" {
+		rawPayload = []byte(ev.Payload)
+	}
+	var overflowPreview []byte
+	if ev.PayloadRef != "" {
+		if stor := s.GetStorage(); stor != nil {
+			prev, pErr := trigger.ReadOverflowPayloadPreview(ctx, stor, ev.ProjectID, ev.PayloadRef, trigger.DefaultOverflowDownloadTimeout)
+			if pErr != nil {
+				slog.Warn("message-hold: failed to read overflow payload preview for held trigger message",
+					"eventID", ev.ID, "fireID", fire.ID, "payloadRef", ev.PayloadRef, "error", pErr)
+			} else {
+				overflowPreview = prev
+			}
+		}
+	}
+	rebuildReq := hubfire.FireRequest{
+		ProjectID: tr.ProjectID,
+		Authority: hubfire.RecordedAuthority{
+			DefinitionKind: hubfire.DefinitionKindTrigger,
+			DefinitionID:   tr.ID,
+			FireID:         fire.ID,
+		},
+		Event: &hubfire.FireEvent{
+			ID:             ev.ID,
+			ProjectID:      ev.ProjectID,
+			SourceKind:     ev.SourceKind,
+			SourceID:       ev.SourceID,
+			Type:           ev.Type,
+			Subject:        ev.Subject,
+			OccurredAt:     ev.OccurredAt,
+			ReceivedAt:     ev.ReceivedAt,
+			Attributes:     maps.Clone(ev.Attributes),
+			Lists:          copyTriggerStringListMap(ev.Lists),
+			Payload:        rawPayload,
+			PayloadPreview: overflowPreview,
+			PayloadBytes:   ev.PayloadBytes,
+			PayloadRef:     ev.PayloadRef,
+			FactsJSON:      []byte(ev.Facts),
+			MaxFactsBytes:  store.MaxTriggerEventFactsBytes,
+			Origin:         ev.Origin,
+			Trigger: &hubfire.FireTriggerRef{
+				ID:          tr.ID,
+				Name:        tr.Name,
+				ActionIndex: fire.ActionIndex,
+				SubjectMode: tr.SubjectMode,
+				FireSubject: fire.Subject,
+			},
+		},
+	}
+	if err := ApplyDispatchedEventEnvelope(sm, rebuildReq, templatedVars...); err != nil {
+		return holdFailReasonMessageUnrecoverable, nil
+	}
+	return "", nil
+}
+
+func (s *Server) revalidateCommandResponseHeldMessage(ctx context.Context, row *store.Message, target *store.Agent) (bool, error) {
+	if row == nil || row.ID == "" || target == nil || target.ID == "" || !target.DeletedAt.IsZero() {
+		return false, nil
+	}
+	run, err := s.store.GetCommandRunByOutcomeMessageID(ctx, row.ID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrInvalidInput) {
+			return false, nil
+		}
+		return false, fmt.Errorf("command run lookup by outcome message: %w", err)
+	}
+	if run == nil || run.OutcomeMessageID != row.ID {
+		return false, nil
+	}
+	req, err := s.store.GetCommandRequest(ctx, run.RequestID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return false, nil
+		}
+		return false, fmt.Errorf("command request lookup: %w", err)
+	}
+	if req == nil || req.AgentID != target.ID {
+		return false, nil
+	}
+	if row.RecipientID != "" && row.RecipientID != target.ID {
+		return false, nil
+	}
+	return true, nil
 }
 
 func (s *Server) revalidateScheduledHeldMessage(ctx context.Context, row *store.Message, target *store.Agent) (bool, error) {
@@ -1563,15 +2159,7 @@ func (s *Server) revalidateUserHeldMessage(ctx context.Context, row *store.Messa
 		if !s.experimentEnabled(experiments.FederationProjectVisitors) {
 			return false, nil
 		}
-		email := u.Email
-		if u.FederatedEmail != nil && *u.FederatedEmail != "" {
-			email = *u.FederatedEmail
-		}
-		issuer := ""
-		if u.HomeIssuer != nil {
-			issuer = *u.HomeIssuer
-		}
-		identity = NewVisitorIdentity(u.ID, issuer, u.ID, email, u.DisplayName)
+		identity = s.visitorIdentityFromUser(u)
 	case u != nil:
 		identity = NewAuthenticatedUser(u.ID, u.Email, u.DisplayName, u.Role, "redrive")
 	default:
@@ -1630,7 +2218,7 @@ func (s *Server) revalidateDelegatedHeldMessage(ctx context.Context, row *store.
 		}
 		return false, fmt.Errorf("delegation issuer lookup: %w", err)
 	}
-	if issuer == nil || issuer.Status != store.UserStatusActive ||
+	if !userAccountActive(issuer) ||
 		(issuer.ExpiresAt != nil && !now.Before(*issuer.ExpiresAt)) ||
 		s.isTransportIdentity(issuer.Email) || !issuer.IsHumanKind() || isReservedTestIdentityEmail(issuer.Email) {
 		return false, nil
@@ -1649,7 +2237,7 @@ func (s *Server) revalidateDelegatedHeldMessage(ctx context.Context, row *store.
 		return false, nil
 	}
 	if err := s.agentStanding(ctx, actor.ID); err != nil {
-		if errors.Is(err, errAgentNotInStanding) {
+		if errors.Is(err, authz.ErrAgentNotInStanding) {
 			return false, nil
 		}
 		return false, fmt.Errorf("delegation actor standing: %w", err)
@@ -1659,7 +2247,7 @@ func (s *Server) revalidateDelegatedHeldMessage(ctx context.Context, row *store.
 	issuerPC := principalContextForIdentity(issuerIdent)
 	adm, err := s.authzService.ProjectTargetAdmission(ctx, issuerPC, actor.ProjectID, agentDelegationCreatePermission, agentResource(actor), nil)
 	if err != nil {
-		if errors.Is(err, ErrProjectAccessDenied) && !isProjectAccessLookupFault(err) {
+		if errors.Is(err, authz.ErrProjectAccessDenied) && !isProjectAccessLookupFault(err) {
 			return false, nil
 		}
 		return false, fmt.Errorf("delegation issuer project admission: %w", err)
@@ -1698,7 +2286,7 @@ func (s *Server) revalidateIdentityToAgent(ctx context.Context, identity Identit
 
 	if agentIdent, ok := identity.(AgentIdentity); ok {
 		if agentIdent.ID() == target.ID {
-			if err := s.agentStanding(ctx, agentIdent.ID()); err != nil && !errors.Is(err, errAgentNotInStanding) {
+			if err := s.agentStanding(ctx, agentIdent.ID()); err != nil && !errors.Is(err, authz.ErrAgentNotInStanding) {
 				return false, fmt.Errorf("self-message standing lookup: %w", err)
 			}
 			return false, nil
@@ -1736,7 +2324,7 @@ func (s *Server) revalidateIdentityToAgent(ctx context.Context, identity Identit
 				}
 			}
 		}
-		if err := s.agentStanding(ctx, senderAgent.ID); err != nil && !errors.Is(err, errAgentNotInStanding) {
+		if err := s.agentStanding(ctx, senderAgent.ID); err != nil && !errors.Is(err, authz.ErrAgentNotInStanding) {
 			return false, fmt.Errorf("sender agent standing lookup: %w", err)
 		}
 		return false, nil
@@ -1758,7 +2346,7 @@ func (s *Server) revalidateIdentityToAgent(ctx context.Context, identity Identit
 			uatDeniesMessage = true
 		}
 		if !uatDeniesMessage && AncestryIsHubAttested(identity) && canAccessAsAncestor(userIdent.ID(), targetRes) {
-			if _, fault := s.authzService.messageAncestorProjectAccess(ctx, identity, target.ProjectID, targetRes); fault {
+			if _, fault := s.authzService.MessageAncestorProjectAccess(ctx, identity, target.ProjectID, targetRes); fault {
 				return false, errors.New("ancestor project access lookup failed")
 			}
 		}

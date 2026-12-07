@@ -29,6 +29,7 @@ import (
 	"testing"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/artifacts"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/authz"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/permissions"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
@@ -238,14 +239,15 @@ func sortedAgentRoleKeys(m map[string][]AgentTokenScope) []string {
 }
 
 // stockAgentRoleBundles returns ScopesForRole for every AgentRole constant
-// declared in agentrole.go (plus DefaultFederationScopes), failing if an
-// AgentRole constant is missing from ValidAgentRole.
+// declared in internal/agentrole/agentrole.go (plus DefaultFederationScopes),
+// failing if an AgentRole constant is missing from ValidAgentRole.
 func stockAgentRoleBundles(t *testing.T) map[string][]AgentTokenScope {
 	t.Helper()
 	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, "agentrole.go", nil, 0)
+	agentrolePath := filepath.Join("internal", "agentrole", "agentrole.go")
+	f, err := parser.ParseFile(fset, agentrolePath, nil, 0)
 	if err != nil {
-		t.Fatalf("parse agentrole.go: %v", err)
+		t.Fatalf("parse %s: %v", agentrolePath, err)
 	}
 	bundles := map[string][]AgentTokenScope{
 		"DefaultFederationScopes": DefaultFederationScopes,
@@ -268,11 +270,11 @@ func stockAgentRoleBundles(t *testing.T) map[string][]AgentTokenScope {
 				}
 				val, ok := stringLit(vs.Values[i])
 				if !ok {
-					t.Fatalf("agentrole.go constant %s is not a string literal", name.Name)
+					t.Fatalf("%s constant %s is not a string literal", agentrolePath, name.Name)
 				}
 				role := AgentRole(val)
 				if !ValidAgentRole(role) {
-					t.Fatalf("agentrole.go constant %s (%q) is rejected by ValidAgentRole", name.Name, role)
+					t.Fatalf("%s constant %s (%q) is rejected by ValidAgentRole", agentrolePath, name.Name, role)
 				}
 				bundles[val] = ScopesForRole(role)
 				found++
@@ -280,7 +282,7 @@ func stockAgentRoleBundles(t *testing.T) map[string][]AgentTokenScope {
 		}
 	}
 	if found < 4 {
-		t.Fatalf("expected at least 4 AgentRole constants in agentrole.go, found %d", found)
+		t.Fatalf("expected at least 4 AgentRole constants in %s, found %d", agentrolePath, found)
 	}
 	return bundles
 }
@@ -409,7 +411,7 @@ func TestCheckRowsEnforcedOrReserved_NonRouteUseIsNotEvidence(t *testing.T) {
 // package. The constant declarations themselves do not count, nor do the
 // role tables in pkg/hub/seed.go (BuiltInRoles and the *PermissionIDs
 // functions), nor the test-admin policy classification table
-// (testAdminPermissionPolicy, test_admin_policy.go): a role listing a
+// (testAdminPermissionPolicy, authz_test_admin_policy.go): a role listing a
 // permission is a grant, and a classification lists every permission,
 // neither is a check, and
 // TestPermissionRegistryRowsEnforcedOrReserved fails any role holding a
@@ -417,12 +419,13 @@ func TestCheckRowsEnforcedOrReserved_NonRouteUseIsNotEvidence(t *testing.T) {
 // applicability tables live in pkg/hub/permissions, which is not scanned.
 func TestArtifactPermissionsConsumedUnlessReserved(t *testing.T) {
 	constants := map[string]string{
-		"PermissionRead":    artifacts.PermissionRead,
-		"PermissionCreate":  artifacts.PermissionCreate,
-		"PermissionUpdate":  artifacts.PermissionUpdate,
-		"PermissionDelete":  artifacts.PermissionDelete,
-		"PermissionManage":  artifacts.PermissionManage,
-		"PermissionSteward": artifacts.PermissionSteward,
+		"PermissionRead":          artifacts.PermissionRead,
+		"PermissionCreate":        artifacts.PermissionCreate,
+		"PermissionUpdate":        artifacts.PermissionUpdate,
+		"PermissionDelete":        artifacts.PermissionDelete,
+		"PermissionManage":        artifacts.PermissionManage,
+		"PermissionSteward":       artifacts.PermissionSteward,
+		"PermissionRequestReview": artifacts.PermissionRequestReview,
 	}
 	uses := artifactPermissionUses(t, constants, isSeedRoleTable)
 	seen := map[string]bool{}
@@ -475,7 +478,7 @@ func artifactPermissionUses(t *testing.T, constants map[string]string, skipHubFu
 			if vs, ok := n.(*ast.ValueSpec); ok {
 				// The test-admin policy classification lists every
 				// permission ID; a classification is not a check.
-				if !inArtifacts && fileName == "test_admin_policy.go" && len(vs.Names) == 1 && vs.Names[0].Name == "testAdminPermissionPolicy" {
+				if !inArtifacts && fileName == "internal/authz/authz_test_admin_policy.go" && len(vs.Names) == 1 && vs.Names[0].Name == "TestAdminPermissionPolicy" {
 					skip[vs] = true
 					return false
 				}
@@ -559,17 +562,17 @@ func artifactPermissionUses(t *testing.T, constants map[string]string, skipHubFu
 }
 
 func TestCapabilityActionMapsAreRegistryDerived(t *testing.T) {
-	assertActionMapEqual(t, "resource actions", ResourceActions, permissions.ResourceActions())
-	assertActionMapEqual(t, "scope actions", ScopeActions, permissions.ScopeActions())
+	assertActionMapEqual(t, "resource actions", authz.ResourceActions, permissions.ResourceActions())
+	assertActionMapEqual(t, "scope actions", authz.ScopeActions, permissions.ScopeActions())
 
-	if !slices.Contains(ResourceActions["project"], ActionUpdate) {
+	if !slices.Contains(authz.ResourceActions["project"], ActionUpdate) {
 		t.Fatal("project:update must appear in resource capabilities")
 	}
-	if !slices.Contains(ResourceActions["agent"], ActionPortAccess) {
+	if !slices.Contains(authz.ResourceActions["agent"], ActionPortAccess) {
 		t.Fatal("agent:port_access must appear in resource capabilities")
 	}
 	for _, stale := range []Action{ActionStart, ActionStop, ActionMessage} {
-		if slices.Contains(ResourceActions["agent"], stale) {
+		if slices.Contains(authz.ResourceActions["agent"], stale) {
 			t.Fatalf("agent:%s is not independently enforced and must not appear in capabilities", stale)
 		}
 	}
@@ -656,11 +659,20 @@ func TestAgentTokenScopesMapToRegistry(t *testing.T) {
 		// project. Deliberately excludes artifact.delete and artifact.manage,
 		// and the Reserved artifact.update (ptone/scion#3652).
 		ScopeProjectArtifactWrite: {"artifact.create"},
+		// Requesting reviews on artifacts owned by the agent in its own
+		// project (ptone/scion#5548). Ceiling-optional in baseline and full so
+		// legacy chains and UAT ceilings without artifact.request_review keep
+		// fitting without widening authority.
+		ScopeProjectArtifactRequestReview: {"artifact.request_review"},
 		// Reading artifacts has its own ceiling-optional scope rather than
 		// riding on project:read, so ceilings frozen before artifacts existed
 		// keep admitting project:read (see ceilingOptionalRoleScopes).
 		ScopeProjectArtifactRead: {"artifact.read"},
 		ScopeAgentSetMessageMode: {"agent.set_message_mode"},
+		// Standalone System One evaluation (ptone/scion#10138). Ceiling-optional
+		// in baseline and full so legacy chains and UAT ceilings without
+		// system_one.evaluate keep fitting without widening authority.
+		ScopeSystemOneEvaluate: {"system_one.evaluate"},
 	}
 	for scope, wantIDs := range want {
 		gotIDs := registryPermissionIDsForAgentScope(string(scope))

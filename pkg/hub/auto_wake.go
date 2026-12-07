@@ -64,6 +64,20 @@ const (
 	autoWakeAwait
 )
 
+// isHubAutoSuspending reports whether agent has an in-flight hub auto-suspend
+// (either an active idle-suspend claim on the store row or an in-flight
+// auto-suspend tracked on this replica) and is not deleted, deleting, or
+// reincarnating. Plain user/creator stops and suspends return false.
+func (s *Server) isHubAutoSuspending(agent *store.Agent) bool {
+	if agent == nil || !agent.DeletedAt.IsZero() || agent.DeletionHoldsRow(time.Now()) || reincarnationInFlight(agent) {
+		return false
+	}
+	if agent.IdleSuspendClaimActive {
+		return true
+	}
+	return s != nil && s.autoSuspending.isActive(agent.ID)
+}
+
 // autoWakeModeOf classifies agent as read by a synchronous sender (see
 // autoWakeMode). It requires the lifecycle.idle_suspend experiment and a
 // suspend reason that auto-wakes; holds are checked by the callers. A
@@ -77,7 +91,7 @@ func (s *Server) autoWakeModeOf(agent *store.Agent) autoWakeMode {
 	if agent == nil {
 		return autoWakeNone
 	}
-	if agent.IdleSuspendClaimActive {
+	if s.isHubAutoSuspending(agent) {
 		if !s.experimentEnabled(experiments.IdleSuspend) {
 			return autoWakeNone
 		}
@@ -113,34 +127,87 @@ func (s *Server) shouldAutoWake(agent *store.Agent) bool {
 // shouldQueueAutoWake reports whether a background-queued delivery path
 // (mention fan-out, web chat secondaries, notifications) should queue behind
 // runAutoWake: either the agent is already hub-suspended (shouldAutoWake), or
-// an idle auto-suspend claim is actively stopping its container. Unlike a
-// starting target (whose container is coming up and accepts broker-buffered
-// messages), a stopping target must settle and resume before dispatch.
+// a hub auto-suspend is actively stopping its container. Unlike a starting
+// target (whose container is coming up and accepts broker-buffered messages),
+// an auto-suspending target must settle and resume before dispatch.
 func (s *Server) shouldQueueAutoWake(agent *store.Agent) bool {
 	if s.shouldAutoWake(agent) {
 		return true
 	}
-	return agent != nil && agent.IdleSuspendClaimActive && s != nil && s.experimentEnabled(experiments.IdleSuspend)
+	return s.isHubAutoSuspending(agent) && s.experimentEnabled(experiments.IdleSuspend)
 }
 
-// syncAutoWakeForDM waits for an in-flight idle auto-suspend to settle and
-// resumes a hub-suspended target when dispatchMarkedAgentMessage observes
-// *errAgentIdleSuspending on a synchronous DM path.
-func (s *Server) syncAutoWakeForDM(wakeCtx context.Context, agent *store.Agent) error {
-	if s.autoWakeModeOf(agent) == autoWakeNone {
-		return &errAutoWakeRefused{dmErr: s.validateAgentDeliverable(agent)}
+// errWakeStillInitializing is returned by syncWakeForDM when the target was
+// resumed (or an in-flight start was awaited) and waitForAgentReady timed out
+// while the agent was still initializing. Callers with a persisted message row
+// should hold the row with hold_kind=ready (and return errHeldAfterAutoWake
+// from withSyncAutoWakeHook) rather than dispatching into broker memory.
+var errWakeStillInitializing = errors.New("agent resumed but is still initializing")
+
+// syncWakeForDM handles mid-dispatch wake recovery on synchronous DM paths
+// when either markAgentForDispatch observes an in-flight auto-suspend /
+// phase change or DispatchAgentMessage fails with a container-not-running
+// error. It re-reads the target from the store, enforces hold and
+// authorization checks, waits for any in-flight hub auto-suspend to settle,
+// and wakes the target when either auto-wake applies or allowExplicitWake is
+// true with lifecycle permission.
+//
+// When the target is still running and not auto-suspending (so no wake
+// recovery applies), it returns errNoWakeRecovery so the caller either
+// retries once (from markAgentForDispatch) or preserves the original broker
+// error without retrying.
+func (s *Server) syncWakeForDM(wakeCtx context.Context, agent *store.Agent, allowExplicitWake bool, senderIdentity Identity) error {
+	if agent == nil {
+		return errNoWakeRecovery
+	}
+	if s != nil && s.store != nil {
+		if fresh, err := s.store.GetAgent(wakeCtx, agent.ID); err == nil && fresh != nil {
+			*agent = *fresh
+		}
 	}
 	if dmErr := s.heldTargetRefusal(wakeCtx, agent); dmErr != nil {
 		return &errAutoWakeRefused{dmErr: dmErr}
 	}
-	dmErr, awaitErr := s.wakeOrAwaitStart(wakeCtx, agent)
-	if dmErr != nil {
+	if s.autoWakeModeOf(agent) != autoWakeNone {
+		stillInit, dmErr, awaitErr := s.wakeOrAwaitStart(wakeCtx, agent)
+		if dmErr != nil {
+			return &errAutoWakeRefused{dmErr: dmErr}
+		}
+		if awaitErr != nil {
+			return &errAutoWakeRefused{dmErr: startInProgressDMError(agent, awaitErr), awaitErr: awaitErr}
+		}
+		if stillInit {
+			return errWakeStillInitializing
+		}
+		return nil
+	}
+	suspendingOrSuspended := s.isHubAutoSuspending(agent) ||
+		state.Phase(store.EffectiveRestingPhase(agent)) == state.PhaseSuspended
+	if allowExplicitWake && suspendingOrSuspended {
+		if denial := s.wakeResumeDenial(wakeCtx, senderIdentity, agent); denial != nil {
+			return &errAutoWakeRefused{dmErr: denial}
+		}
+		wakeRes, wakeErr := s.wakeAgentForDMAuthorized(wakeCtx, agent, s.explicitWakeAuthorize(wakeCtx, senderIdentity))
+		if wakeErr != nil {
+			return &errAutoWakeRefused{dmErr: wakeErr}
+		}
+		stillInit := wakeRes != nil && wakeRes.StillInitializing
+		if wakeRes != nil && wakeRes.Outcome == WakeDeferred {
+			var awaitErr error
+			stillInit, awaitErr = s.awaitStartInProgress(wakeCtx, agent)
+			if awaitErr != nil {
+				return &errAutoWakeRefused{dmErr: startInProgressDMError(agent, awaitErr), awaitErr: awaitErr}
+			}
+		}
+		if stillInit {
+			return errWakeStillInitializing
+		}
+		return nil
+	}
+	if dmErr := s.validateAgentDeliverable(agent); dmErr != nil {
 		return &errAutoWakeRefused{dmErr: dmErr}
 	}
-	if awaitErr != nil {
-		return &errAutoWakeRefused{dmErr: startInProgressDMError(agent, awaitErr), awaitErr: awaitErr}
-	}
-	return nil
+	return errNoWakeRecovery
 }
 
 // agentHeldOrUnknown reports whether agentID is held, or its hold could not
@@ -168,9 +235,12 @@ type autoWakeItem struct {
 	// for the same wake is dropped (for example one drain of parked
 	// notifications covers every notification that asked for it).
 	key string
-	// deliver runs once the agent is ready, with the agent as re-read
-	// after the wake.
-	deliver func(ctx context.Context, woken *store.Agent)
+	// deliver runs once the agent is woken, with the agent as re-read after
+	// the wake. stillInitializing is true when waitForAgentReady timed out
+	// while the agent was still initializing; items backed by a persisted
+	// store.Message should hold it with hold_kind=ready rather than
+	// dispatching into broker memory.
+	deliver func(ctx context.Context, woken *store.Agent, stillInitializing bool)
 	// fail runs when the agent could not be woken; dmErr says why.
 	fail func(ctx context.Context, dmErr *AgentDMError)
 }
@@ -182,10 +252,57 @@ type autoWakeRun struct {
 }
 
 // autoWakeRuns holds the background wakes in flight, one per agent, so
-// concurrent items for one agent share a single resume.
+// concurrent items for one agent share a single resume, as well as a
+// refcounted set of synchronous wake-with-message deliveries in flight.
 type autoWakeRuns struct {
-	mu   sync.Mutex
-	runs map[string]*autoWakeRun
+	mu             sync.Mutex
+	runs           map[string]*autoWakeRun
+	syncDeliveries map[string]int
+}
+
+// beginWakeDelivery marks an in-process synchronous wake-with-message flow as
+// active for agentID so NotificationDispatcher suppresses stale IDLE notices
+// emitted between StartClaimWake release (wake_dm.go) and waking-message
+// persistence/dispatch (ptone/scion#11238). The returned function is idempotent
+// and must be called (typically via defer) once delivery/persistence finishes
+// or the wake aborts.
+func (s *Server) beginWakeDelivery(agentID string) func() {
+	if s == nil || agentID == "" {
+		return func() {}
+	}
+	s.autoWakes.mu.Lock()
+	if s.autoWakes.syncDeliveries == nil {
+		s.autoWakes.syncDeliveries = make(map[string]int)
+	}
+	s.autoWakes.syncDeliveries[agentID]++
+	s.autoWakes.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.autoWakes.mu.Lock()
+			if n := s.autoWakes.syncDeliveries[agentID]; n <= 1 {
+				delete(s.autoWakes.syncDeliveries, agentID)
+			} else {
+				s.autoWakes.syncDeliveries[agentID] = n - 1
+			}
+			s.autoWakes.mu.Unlock()
+		})
+	}
+}
+
+// hasActiveAutoWake reports whether a background auto-wake run or synchronous
+// wake-with-message delivery is currently in flight for agentID.
+func (s *Server) hasActiveAutoWake(agentID string) bool {
+	if s == nil || agentID == "" {
+		return false
+	}
+	s.autoWakes.mu.Lock()
+	defer s.autoWakes.mu.Unlock()
+	if _, ok := s.autoWakes.runs[agentID]; ok {
+		return true
+	}
+	return s.autoWakes.syncDeliveries[agentID] > 0
 }
 
 // queueAutoWake queues item behind a background wake of agent, starting
@@ -232,7 +349,7 @@ func (r *autoWakeRun) add(item autoWakeItem) {
 // queued while they run, until none is left; the run then ends and a later
 // item starts a new one (which finds the agent running).
 func (s *Server) runAutoWake(ctx context.Context, agent *store.Agent, run *autoWakeRun) {
-	woken, dmErr := s.autoWakeAgent(ctx, agent)
+	woken, stillInit, dmErr := s.autoWakeAgent(ctx, agent)
 	if dmErr != nil {
 		s.messageLog.Warn("auto-wake: agent not woken; queued work is left as it would be without a wake",
 			"agent_id", agent.ID, "code", dmErr.Code, "error", dmErr.Message)
@@ -255,33 +372,34 @@ func (s *Server) runAutoWake(ctx context.Context, agent *store.Agent, run *autoW
 				continue
 			}
 			if it.deliver != nil {
-				it.deliver(ctx, woken)
+				it.deliver(ctx, woken, stillInit)
 			}
 		}
 	}
 }
 
 // autoWakeAgent resumes agent for queued work and returns it as re-read
-// once ready. It re-reads the agent first: a target held, deleted, or
-// suspended by a user since the work was queued is not woken; one already
-// running needs nothing. A start already in progress (the row reads
-// starting, or WakeDeferred) is waited for, as a scheduled wake does.
-func (s *Server) autoWakeAgent(ctx context.Context, agent *store.Agent) (*store.Agent, *AgentDMError) {
+// once ready (or still initializing at wakeReadyTimeout). It re-reads the
+// agent first: a target held, deleted, or suspended by a user since the work
+// was queued is not woken; one already running needs nothing. A start already
+// in progress (the row reads starting, or WakeDeferred) is waited for, as a
+// scheduled wake does.
+func (s *Server) autoWakeAgent(ctx context.Context, agent *store.Agent) (*store.Agent, bool, *AgentDMError) {
 	readCtx, cancelRead := context.WithTimeout(ctx, autoWakeBudget)
 	current, err := s.store.GetAgent(readCtx, agent.ID)
 	cancelRead()
 	if err != nil || current == nil {
-		return nil, &AgentDMError{Code: ErrCodeAgentNotRunning, Message: "agent could not be read for auto-wake", HTTPStatus: http.StatusConflict}
+		return nil, false, &AgentDMError{Code: ErrCodeAgentNotRunning, Message: "agent could not be read for auto-wake", HTTPStatus: http.StatusConflict}
 	}
-	if current.IdleSuspendClaimActive || current.IdleSuspendClaimUntil != nil {
-		if err := s.waitForIdleSuspendToSettle(ctx, current); err != nil {
-			return nil, startInProgressDMError(current, err)
+	if s.isHubAutoSuspending(current) || (current.IdleSuspendClaimUntil != nil && !deletionActive(current) && !reincarnationInFlight(current)) {
+		if err := s.waitForHubAutoSuspendToSettle(ctx, current); err != nil {
+			return nil, false, startInProgressDMError(current, err)
 		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, autoWakeBudget)
 	defer cancel()
 	if dmErr := s.heldTargetRefusal(ctx, current); dmErr != nil {
-		return nil, dmErr
+		return nil, false, dmErr
 	}
 	// The same classification as the sync paths decides, so an error row
 	// that remembers a suspended resume (wakeAgentForDM acts on the
@@ -290,29 +408,29 @@ func (s *Server) autoWakeAgent(ctx context.Context, agent *store.Agent) (*store.
 	// target needs nothing; a starting one is only waited on.
 	switch state.Phase(current.Phase) {
 	case state.PhaseRunning:
-		return current, nil
+		return current, false, nil
 	case state.PhaseStarting:
 	default:
 		if s.autoWakeModeOf(current) == autoWakeNone {
-			return nil, s.validateAgentDeliverable(current)
+			return nil, false, s.validateAgentDeliverable(current)
 		}
 	}
 
 	// A target another start is already bringing up (phase starting, or a
 	// held start claim) is waited for, then delivered to (wakeOrAwaitStart).
-	dmErr, awaitErr := s.wakeOrAwaitStart(ctx, current)
+	stillInit, dmErr, awaitErr := s.wakeOrAwaitStart(ctx, current)
 	if dmErr != nil {
-		return nil, dmErr
+		return nil, false, dmErr
 	}
 	if awaitErr != nil {
-		return nil, startInProgressDMError(current, awaitErr)
+		return nil, false, startInProgressDMError(current, awaitErr)
 	}
 	fresh, err := s.store.GetAgent(ctx, current.ID)
 	if err != nil || fresh == nil {
 		// The wake succeeded; deliver on the row the wake updated.
-		return current, nil
+		return current, stillInit, nil
 	}
-	return fresh, nil
+	return fresh, stillInit, nil
 }
 
 // stopAutoWakes refuses new background auto-wakes and waits, up to
@@ -334,16 +452,24 @@ func (s *Server) chatSecondaryAutoWakeItem(messageID, addressee, content string,
 
 func (s *Server) chatSecondaryAutoWakeItemWithLog(messageID, addressee, content string, msg *messages.StructuredMessage, recordLog *slog.Logger) autoWakeItem {
 	return autoWakeItem{
-		deliver: func(ctx context.Context, woken *store.Agent) {
+		deliver: func(ctx context.Context, woken *store.Agent, stillInitializing bool) {
 			var err error
-			if dispatcher := s.GetDispatcher(); dispatcher == nil {
-				err = errors.New("dispatch not available")
-			} else {
+			var held bool
+			if stillInitializing && messageID != "" {
 				dctx, cancel := context.WithTimeout(withDispatchMessageID(ctx, messageID), chatWakeDeliveryBudget)
-				_, err = s.holdOrDispatch(dctx, woken, messageID, nil, func() error {
-					return dispatchWithBrokerRetry(dctx, s.deliveryMarker(), recordLog, dispatcher, woken, content, false, msg)
-				})
+				held, err = s.holdMessageAwaitingReady(dctx, woken, messageID, nil)
 				cancel()
+			}
+			if !held && err == nil {
+				if dispatcher := s.GetDispatcher(); dispatcher == nil {
+					err = errors.New("dispatch not available")
+				} else {
+					dctx, cancel := context.WithTimeout(withDispatchMessageID(ctx, messageID), chatWakeDeliveryBudget)
+					_, err = s.holdOrDispatch(dctx, woken, messageID, nil, func() error {
+						return dispatchWithBrokerRetry(dctx, s.deliveryMarker(), recordLog, dispatcher, woken, content, false, msg)
+					})
+					cancel()
+				}
 			}
 			// The settle writes run on a short detached context, so a wake
 			// cut short at shutdown still records its outcome.
@@ -380,7 +506,7 @@ func (s *Server) autoWakeNotificationSubscriber(subscriber *store.Agent) bool {
 	}
 	return s.queueAutoWake(subscriber, autoWakeItem{
 		key: "notifications",
-		deliver: func(ctx context.Context, woken *store.Agent) {
+		deliver: func(ctx context.Context, woken *store.Agent, _ bool) {
 			s.drainUndispatchedNotifications(ctx, woken.RuntimeBrokerID)
 		},
 		fail: func(_ context.Context, dmErr *AgentDMError) {
@@ -464,6 +590,20 @@ func (s *Server) convertHubSuspendToUser(ctx context.Context, w http.ResponseWri
 		return true
 	}
 
+	// Converting an auto-waking hub suspend (idle/stalled) to a non-auto-waking
+	// user suspend on a never-suspend agent requires the same human-only force
+	// override and audit as suspending a running never-suspend agent.
+	forced := false
+	if reason.AutoWakes() {
+		var overrideErr error
+		ctx, forced, overrideErr = s.neverSuspendOverride(ctx, agent)
+		if overrideErr != nil {
+			writeNeverSuspendError(w, agent.ID, overrideErr)
+			return true
+		}
+	}
+
+	preActionPhase, preActionSuspendReason, preActionActivity := agent.Phase, agent.SuspendReason, agent.Activity
 	err := s.store.UpdateAgentStatus(ctx, agent.ID, store.AgentStatusUpdate{
 		Phase:            string(state.PhaseSuspended),
 		SuspendReason:    string(state.SuspendReasonUser),
@@ -497,7 +637,9 @@ func (s *Server) convertHubSuspendToUser(ctx context.Context, w http.ResponseWri
 		writeErrorFromErr(w, err, "")
 		return true
 	}
-	preActionPhase, preActionSuspendReason := agent.Phase, agent.SuspendReason
+	if forced {
+		s.emitForcedSuspendAudit(ctx, agent, preActionPhase, preActionActivity, string(state.PhaseSuspended))
+	}
 	s.syncAgentAfterStopRecord(ctx, agent, string(state.PhaseSuspended), string(state.SuspendReasonUser))
 	s.expireHeldMessagesForAgent(ctx, agent.ID, holdFailReasonAgentStopped)
 	if isRealThirdPartyLifecycleTransition(preActionPhase, preActionSuspendReason, api.AgentActionSuspend) {

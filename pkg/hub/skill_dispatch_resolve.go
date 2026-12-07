@@ -144,7 +144,7 @@ func (s *Server) resolveRegistrySkillRef(
 		defer func() {
 			if r := recover(); r != nil {
 				slog.Error("panic incrementing skill version download count",
-					"version_id", versionID, "panic", r)
+					"version_id", versionID, "panic_type", fmt.Sprintf("%T", r))
 			}
 		}()
 		_ = s.store.IncrementSkillVersionDownloadCount(context.Background(), versionID)
@@ -187,7 +187,7 @@ func isHubRegistrySkillURI(raw string) (*api.SkillURI, bool) {
 // (template, hub, user, project and progeny injections) plus the skills
 // declared in the Hub template's scion-agent.yaml.
 func (s *Server) dispatchSkillRefs(ctx context.Context, agent *store.Agent) []api.SkillReference {
-	if agent == nil || agent.AppliedConfig == nil {
+	if agent == nil || agent.AppliedConfig == nil || isShellAgent(agent) {
 		return nil
 	}
 	var refs []api.SkillReference
@@ -256,7 +256,7 @@ func (s *Server) creatorIdentityForAgent(ctx context.Context, agent *store.Agent
 		scopes := append(ScopesForRole(role), additionalScopes...)
 		// The scopes an agent rooted at an admin-kind test identity is
 		// issued (admin tier A3); a root lookup error resolves no creator.
-		scopes, err := s.authzService.clampTestAdminRootedScopes(ctx, creator, scopes)
+		scopes, err := s.authzService.ClampTestAdminRootedScopes(ctx, creator, scopes)
 		if err != nil {
 			return nil
 		}
@@ -270,7 +270,7 @@ func (s *Server) creatorIdentityForAgent(ctx context.Context, agent *store.Agent
 		return nil
 	}
 	user, err := s.store.GetUser(ctx, agent.CreatedBy)
-	if err != nil || user == nil || user.Status != store.UserStatusActive {
+	if err != nil || !userAccountActive(user) {
 		return nil
 	}
 	return NewAuthenticatedUser(user.ID, user.Email, user.DisplayName, user.Role, "dispatch")

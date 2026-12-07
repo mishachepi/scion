@@ -98,6 +98,17 @@ func (HarnessConfig) Fields() []ent.Field {
 			Optional(),
 		field.String("source_url").
 			Optional(),
+		field.String("source_commit").
+			Optional(),
+		// managed_by marks rows owned by a bound Scion Application ("app") so
+		// user write handlers refuse edits with 409 app_managed (ptone/scion#11027).
+		field.String("managed_by").
+			Optional().
+			Nillable(),
+		// app_slug records the original application slug when renamed at install.
+		field.String("app_slug").
+			Optional().
+			Nillable(),
 		field.Time("created").
 			Default(time.Now).
 			Immutable(),
@@ -111,6 +122,7 @@ func (HarnessConfig) Fields() []ent.Field {
 func (HarnessConfig) Indexes() []ent.Index {
 	return []ent.Index{
 		index.Fields("slug", "scope", "scope_id").Unique(),
+		index.Fields("scope", "scope_id"),
 		index.Fields("harness"),
 		index.Fields("status"),
 		index.Fields("content_hash"),

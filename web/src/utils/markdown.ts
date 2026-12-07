@@ -24,10 +24,11 @@
  * All rendered HTML is sanitized via DOMPurify. A DOMPurify hook
  * ensures anchors open in a new tab with rel="noopener noreferrer".
  *
- * `renderFragment` is the one place where rendered markdown becomes markup:
- * the sanitizer parses it once and hands back DOM nodes. Callers change
- * those nodes with DOM calls only and attach them as nodes, so no step after
- * it parses markup again.
+ * `renderFragment` and `renderInertFragment` are the one place where rendered
+ * markdown becomes markup: the sanitizer parses it once and hands back DOM
+ * nodes (`renderInertFragment` before adopting into `document`, `renderFragment`
+ * already adopted). Callers change those nodes with DOM calls only and attach
+ * or serialize them, so no step after it parses markup again.
  */
 
 import { criticToSentinels, renderCriticSentinels } from './critic.js';
@@ -36,9 +37,10 @@ import { criticToSentinels, renderCriticSentinels } from './critic.js';
 export interface MarkdownRenderOptions {
   /**
    * Keep only images the page's own origin serves (relative and
-   * same-origin URLs, and data: images). Images from any other host are
-   * replaced by their alt text, so showing the content makes the viewer's
-   * browser fetch nothing from elsewhere.
+   * same-origin URLs, and data: images). Off-origin http(s) images are
+   * replaced by links the viewer can open (or plain text if already inside
+   * a link or using another scheme), so showing the content makes the
+   * viewer's browser fetch nothing from elsewhere.
    */
   sameOriginImagesOnly?: boolean;
   /**
@@ -63,6 +65,14 @@ export interface MarkdownRenderer {
    * from strings) and attach it as nodes.
    */
   renderFragment(markdown: string, options?: MarkdownRenderOptions): DocumentFragment;
+  /**
+   * Renders and sanitizes markdown to nodes in the sanitizer's own inert
+   * document, before they are adopted into the page document. Callers can
+   * rewrite images or links on the returned nodes (or drop them entirely)
+   * before adopting them into `document` or serializing them, with no
+   * premature image fetches and no second parse of markup from a string.
+   */
+  renderInertFragment(markdown: string, options?: MarkdownRenderOptions): DocumentFragment;
 }
 
 /**
@@ -81,14 +91,56 @@ export function isSameOriginImageSrc(src: string, origin: string): boolean {
 }
 
 /**
- * Replaces every image in root not served by origin with its alt text.
+ * Resolves a raw image URL against origin and returns its canonical href
+ * when it uses http: or https:; returns null for any other scheme or
+ * invalid URL.
+ */
+function toHttpImageUrl(raw: string, origin: string): string | null {
+  const value = raw.trim();
+  if (value === '') return null;
+  try {
+    const parsed = new URL(value, origin + '/');
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.href;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** Extracts the first URL token from an HTML srcset attribute value. */
+function firstSrcsetUrl(srcset: string): string {
+  const firstCandidate = (srcset.split(',')[0] ?? '').trim();
+  return firstCandidate.split(/\s+/)[0] ?? '';
+}
+
+/**
+ * Replaces every image in root not served by origin with an openable link
+ * (for http(s) URLs not already inside an anchor) or plain text (for other
+ * schemes or images nested inside an anchor).
  * Call it before the nodes join the page's document (see toInertFragment).
  */
 function dropOffOriginImages(root: DocumentFragment, origin: string): void {
+  const doc = root.ownerDocument;
   for (const img of Array.from(root.querySelectorAll('img'))) {
-    const src = img.getAttribute('src') ?? '';
+    const src = (img.getAttribute('src') ?? '').trim();
     if (img.hasAttribute('srcset') || !isSameOriginImageSrc(src, origin)) {
-      img.replaceWith(root.ownerDocument.createTextNode(img.getAttribute('alt') ?? ''));
+      const alt = img.getAttribute('alt') ?? '';
+      const candidate = src !== '' ? src : firstSrcsetUrl(img.getAttribute('srcset') ?? '');
+      const href = toHttpImageUrl(candidate, origin);
+      const label = alt.trim() !== '' ? alt : (href ?? alt);
+
+      if (href !== null && img.closest('a') === null) {
+        const link = doc.createElement('a');
+        link.setAttribute('href', href);
+        link.setAttribute('target', '_blank');
+        link.setAttribute('rel', 'noopener noreferrer');
+        link.textContent = label;
+        img.replaceWith(link);
+      } else {
+        img.replaceWith(doc.createTextNode(label));
+      }
     }
   }
 }
@@ -118,10 +170,34 @@ export async function getMarkdownRenderer(): Promise<MarkdownRenderer> {
       // Escape raw HTML tokens so angle-bracket text like <template> is
       // rendered as visible text instead of being interpreted as real HTML
       // elements (which can truncate content — see miller79/scion#10).
+      // Also preserve the `no-execute` info-string token on fenced code blocks
+      // as `data-no-execute="true"` (design §4.14).
+      const escapeHtmlAttr = (s: string): string =>
+        s
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
       marked.use({
         renderer: {
           html({ text }: { text: string }): string {
             return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+          },
+          code({ text, lang }: { text: string; lang?: string }): string {
+            const tokens = (lang ?? '').trim().split(/\s+/).filter(Boolean);
+            const firstWord = tokens[0] ?? '';
+            const hasNoExecute = tokens.slice(1).some((t) => t.toLowerCase() === 'no-execute');
+            const escapedCode = escapeHtmlAttr(text) + (text.length > 0 ? '\n' : '');
+            const attrs: string[] = [];
+            if (firstWord) {
+              attrs.push(`class="language-${escapeHtmlAttr(firstWord)}"`);
+            }
+            if (hasNoExecute) {
+              attrs.push('data-no-execute="true"');
+            }
+            const attrStr = attrs.length > 0 ? ' ' + attrs.join(' ') : '';
+            return `<pre><code${attrStr}>${escapedCode}</code></pre>\n`;
           },
         },
       });
@@ -164,6 +240,9 @@ export async function getMarkdownRenderer(): Promise<MarkdownRenderer> {
         },
         renderFragment(markdown: string, options?: MarkdownRenderOptions): DocumentFragment {
           return document.adoptNode(toInertFragment(markdown, options));
+        },
+        renderInertFragment(markdown: string, options?: MarkdownRenderOptions): DocumentFragment {
+          return toInertFragment(markdown, options);
         },
       };
     })();

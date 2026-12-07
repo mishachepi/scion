@@ -38,6 +38,10 @@ type APIError struct {
 	// an HTTP-date form, which this field does not parse); callers must not
 	// treat 0 as "retry immediately."
 	RetryAfterSeconds int
+	// NonJSONBody is true when the error response body did not decode as the
+	// Hub's structured JSON error envelope (for example an HTML or plain-text
+	// 401/403 returned by IAP or Cloud Run invoker IAM before reaching the Hub).
+	NonJSONBody bool
 }
 
 // Error implements the error interface.
@@ -52,8 +56,8 @@ func (e *APIError) Error() string {
 
 // messageDeniedSuffix returns the server's denial reason and the two
 // message modes for a message_denied error, e.g.
-// " [reason: mode_branch_no_edge, sender mode: branch, recipient mode:
-// branch]". The reason is the Hub's API-safe denial code. The Hub sends these as details on every message_denied
+// " [reason: mode_direct_no_edge, sender mode: direct, recipient mode:
+// direct]". The reason is the Hub's API-safe denial code. The Hub sends these as details on every message_denied
 // response; without them the CLI could only say "Message delivery denied"
 // (ptone/scion#4411). It returns "" for any other error, or when the
 // details carry none of the fields.
@@ -188,6 +192,12 @@ const (
 	// Details carry every missing scope under "scopes" (and the first under
 	// "scope").
 	ErrCodeMissingScope = "missing_scope"
+	// ErrCodeAgentNeverSuspend is the hub's 409 code when a manual suspend
+	// targets an agent with an active never-suspend policy without force=true.
+	ErrCodeAgentNeverSuspend = "agent_never_suspend"
+	// ErrCodeForceSuspendForbidden is the hub's 403 code when an agent
+	// principal attempts a forced suspend of a never-suspend agent.
+	ErrCodeForceSuspendForbidden = "force_suspend_forbidden"
 )
 
 // errorResponse matches the API error response format.
@@ -234,22 +244,29 @@ func ParseErrorResponse(resp *http.Response) *APIError {
 	}
 
 	if resp.Body == nil {
+		apiErr.NonJSONBody = true
 		return apiErr
 	}
 
 	// Try to parse the response body
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxErrorResponseBodyBytes))
 	if err != nil {
+		apiErr.NonJSONBody = true
 		return apiErr
 	}
 
 	var errResp errorResponse
 	if err := json.Unmarshal(body, &errResp); err != nil {
+		apiErr.NonJSONBody = true
 		// If we can't parse the error, use the body as the message
 		if len(body) > 0 && len(body) < 500 {
 			apiErr.Message = string(body)
 		}
 		return apiErr
+	}
+
+	if errResp.Error.Code == "" && errResp.Error.Message == "" {
+		apiErr.NonJSONBody = true
 	}
 
 	if errResp.Error.Code != "" {
@@ -339,6 +356,26 @@ func IsConflictError(err error) bool {
 	var apiErr *APIError
 	if errors.As(err, &apiErr) {
 		return apiErr.IsConflict()
+	}
+	return false
+}
+
+// IsAgentNeverSuspendError reports whether err is a Hub 409 refusal stating
+// that the agent has an active never-suspend policy and requires force=true.
+func IsAgentNeverSuspendError(err error) bool {
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode == http.StatusConflict && apiErr.Code == ErrCodeAgentNeverSuspend
+	}
+	return false
+}
+
+// IsForceSuspendForbiddenError reports whether err is a Hub 403 refusal stating
+// that only human principals may force-suspend a never-suspend agent.
+func IsForceSuspendForbiddenError(err error) bool {
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode == http.StatusForbidden && apiErr.Code == ErrCodeForceSuspendForbidden
 	}
 	return false
 }

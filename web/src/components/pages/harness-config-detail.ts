@@ -25,24 +25,37 @@
 
 import { LitElement, html, css, nothing, type PropertyValues } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
+import { DialogKeyboardController, keyboardSafeDialogStyles } from '../shared/dialog-keyboard.js';
 
 import type { PageData, HarnessConfig } from '../../shared/types.js';
 import { can } from '../../shared/types.js';
 import { apiFetch, extractApiError } from '../../client/api.js';
-import { current, scopedResourceTrail, type Named } from '../../client/crumbs.js';
+import {
+  current,
+  scopedResourceTrail,
+  type Named,
+  type ResourceScope,
+} from '../../client/crumbs.js';
 import { dispatchPageTitle } from '../../client/page-title.js';
 import { projectLabelNow, resolveProjectLabel } from '../../client/project-label.js';
+import type { Crumb } from '../shared/breadcrumb.js';
 import '../shared/detail-header.js';
 import '../shared/file-browser.js';
 import '../shared/file-editor.js';
 import { HarnessConfigFileBrowserDataSource } from '../shared/file-browser.js';
 import type { FileBrowserDataSource } from '../shared/file-browser.js';
 import { HarnessConfigFileEditorDataSource } from '../shared/file-editor.js';
-import type { FileEditorDataSource } from '../shared/file-editor.js';
+import type { FileEditorDataSource, ScionFileEditor } from '../shared/file-editor.js';
 import '../shared/hash-display.js';
 import { showToast } from '../../utils/toast.js';
-import { navigateTo } from '../../client/navigation.js';
-import { describeSourceUrl } from '../../shared/source-url.js';
+import { formatInstantWithZone, formatRelative } from '../../utils/time.js';
+import { DisplayZoneController } from '../../utils/display-zone-controller.js';
+import { addLeaveGuard, navigateTo } from '../../client/navigation.js';
+import {
+  commitTreeUrl,
+  describeSourceUrl,
+  isTemplateSourceRefreshable,
+} from '../../shared/source-url.js';
 
 /**
  * The image to show and check for a harness-config: the image the hub last
@@ -94,6 +107,8 @@ interface ImageBuildRun {
 
 @customElement('scion-page-harness-config-detail')
 export class ScionPageHarnessConfigDetail extends LitElement {
+  readonly _dialogKeyboard = new DialogKeyboardController(this);
+  readonly _zone = new DisplayZoneController(this);
   @property({ type: Object })
   pageData: PageData | null = null;
 
@@ -188,10 +203,13 @@ export class ScionPageHarnessConfigDetail extends LitElement {
 
   private fileBrowserDataSource: FileBrowserDataSource | null = null;
   private fileEditorDataSource: FileEditorDataSource | null = null;
+  private removeLeaveGuard: (() => void) | null = null;
   private buildPollTimer: ReturnType<typeof setTimeout> | null = null;
   private buildPollErrors = 0;
 
   static override styles = css`
+    ${keyboardSafeDialogStyles}
+
     :host {
       display: block;
       padding: 1.5rem;
@@ -215,6 +233,7 @@ export class ScionPageHarnessConfigDetail extends LitElement {
     }
     .resource-meta-row {
       display: flex;
+      flex-wrap: wrap;
       gap: 1rem;
       margin-top: 0.5rem;
       font-size: 0.75rem;
@@ -526,8 +545,18 @@ export class ScionPageHarnessConfigDetail extends LitElement {
         }
       }
     }
+    this.removeLeaveGuard?.();
+    this.removeLeaveGuard = addLeaveGuard(
+      () => !this.editorDirty || window.confirm('You have unsaved changes. Leave anyway?')
+    );
     this.syncProjectLabel();
     void this.loadHarnessConfig();
+  }
+
+  private get editorDirty(): boolean {
+    if (this.editingFilePath === null) return false;
+    const editor = this.shadowRoot?.querySelector<ScionFileEditor>('scion-file-editor');
+    return editor?.dirty ?? false;
   }
 
   protected override willUpdate(changed: PropertyValues<this>): void {
@@ -554,28 +583,21 @@ export class ScionPageHarnessConfigDetail extends LitElement {
     });
   }
 
-  private projectParentCrumbs(allowPending: boolean) {
-    const id = this.projectId.trim();
-    const resolved = this.projectNamed?.id === id ? this.projectNamed : projectLabelNow(id);
-    const project: Named = allowPending ? resolved : { id: resolved.id, label: resolved.label };
-    return scopedResourceTrail(
-      { kind: 'project', project },
-      {
-        plural: 'Harness Configs',
-        projectTab: 'harness-configs',
-        hubTab: 'harness-configs',
-      }
-    );
-  }
-
-  /** Non-project back-navigation links (hub scope migrates in Phase 2b). */
-  private backLinks(): Array<{
-    href: string;
-    label: string;
-    truncate?: boolean;
-    tooltip?: string;
-  }> {
-    return [{ href: '/settings?tab=harness-configs', label: 'Hub Resources' }];
+  private parentCrumbs(allowPending: boolean) {
+    let resourceScope: ResourceScope;
+    if (this.projectId) {
+      const id = this.projectId.trim();
+      const resolved = this.projectNamed?.id === id ? this.projectNamed : projectLabelNow(id);
+      const project: Named = allowPending ? resolved : { id: resolved.id, label: resolved.label };
+      resourceScope = { kind: 'project', project };
+    } else {
+      resourceScope = { kind: 'hub' };
+    }
+    return scopedResourceTrail(resourceScope, {
+      plural: 'Harness Configs',
+      projectTab: 'harness-configs',
+      hubTab: 'harness-configs',
+    });
   }
 
   private async loadHarnessConfig(): Promise<void> {
@@ -633,7 +655,19 @@ export class ScionPageHarnessConfigDetail extends LitElement {
     this.editorInitialPreview = false;
   }
 
-  private handleFileSaved(): void {
+  private async requestCloseEditor(): Promise<void> {
+    const editor = this.shadowRoot?.querySelector<ScionFileEditor>('scion-file-editor');
+    if (editor) {
+      await editor.requestClose();
+      return;
+    }
+    this.handleEditorClosed();
+  }
+
+  private handleFileSaved(e: CustomEvent<{ path: string }>): void {
+    if (this.editingFilePath === '' && e.detail?.path) {
+      this.editingFilePath = e.detail.path;
+    }
     this.refreshFileBrowser();
   }
 
@@ -649,17 +683,13 @@ export class ScionPageHarnessConfigDetail extends LitElement {
   override render() {
     if (this.loading) {
       return html`
-        ${this.projectId
-          ? html`<scion-breadcrumb .crumbs=${this.projectParentCrumbs(true)}></scion-breadcrumb>`
-          : nothing}
+        <scion-breadcrumb .crumbs=${this.parentCrumbs(true)}></scion-breadcrumb>
         <div class="loading-state"><sl-spinner></sl-spinner></div>
       `;
     }
     if (this.error) {
       return html`
-        ${this.projectId
-          ? html`<scion-breadcrumb .crumbs=${this.projectParentCrumbs(false)}></scion-breadcrumb>`
-          : nothing}
+        <scion-breadcrumb .crumbs=${this.parentCrumbs(false)}></scion-breadcrumb>
         <div class="error-state">
           <sl-icon name="exclamation-triangle"></sl-icon>
           <p>${this.error}</p>
@@ -675,26 +705,40 @@ export class ScionPageHarnessConfigDetail extends LitElement {
     `;
   }
 
+  private selfPath(hc: HarnessConfig): string {
+    const id = encodeURIComponent((this.harnessConfigId || hc.id).trim());
+    if (this.projectId) {
+      return `/projects/${encodeURIComponent(this.projectId.trim())}/harness-configs/${id}`;
+    }
+    return `/settings/harness-configs/${id}`;
+  }
+
+  private headerCrumbs(hc: HarnessConfig): Crumb[] {
+    const entityLabel = hc.displayName || hc.name || this.harnessConfigId;
+    if (this.editingFilePath !== null) {
+      return [
+        ...this.parentCrumbs(true),
+        {
+          label: entityLabel,
+          href: this.selfPath(hc),
+          truncate: true,
+          onActivate: (e: MouseEvent) => {
+            e.preventDefault();
+            void this.requestCloseEditor();
+          },
+        },
+        current(this.editingFilePath || 'New file'),
+      ];
+    }
+    return [...this.parentCrumbs(true), current(entityLabel)];
+  }
+
   private renderHeader() {
     const hc = this.harnessConfig!;
     const canDelete = can(hc._capabilities, 'delete') || can(hc._capabilities, 'manage');
     return html`
       <scion-detail-header heading=${hc.displayName || hc.name}>
-        ${this.projectId
-          ? html`<scion-breadcrumb
-              slot="back"
-              .crumbs=${[...this.projectParentCrumbs(true), current(hc.displayName || hc.name)]}
-            ></scion-breadcrumb>`
-          : this.backLinks().map(
-              (link) =>
-                html`<scion-back-link
-                  slot="back"
-                  href=${link.href}
-                  ?truncate=${!!link.truncate}
-                  tooltip=${link.tooltip ?? ''}
-                  >${link.label}</scion-back-link
-                >`
-            )}
+        <scion-breadcrumb slot="back" .crumbs=${this.headerCrumbs(hc)}></scion-breadcrumb>
         <sl-icon slot="icon" name="sliders"></sl-icon>
         ${hc.harness ? html`<span class="harness-badge">${hc.harness}</span>` : ''}
         ${hc.description
@@ -703,6 +747,7 @@ export class ScionPageHarnessConfigDetail extends LitElement {
         <div slot="meta" class="resource-meta-row">
           <span>Scope: ${hc.scope}</span>
           <span>Status: ${hc.status}</span>
+          ${this.renderUpdated(hc.updated)}
           ${hc.contentHash
             ? html`<span class="hash-meta"
                 >Hash:
@@ -710,6 +755,7 @@ export class ScionPageHarnessConfigDetail extends LitElement {
               ></span>`
             : ''}
           ${this.renderSourceUrl(hc.sourceUrl)}
+          ${this.renderSourceCommit(hc.sourceUrl, hc.sourceCommit)}
         </div>
         ${this.reimportStatus
           ? html`<p slot="meta" class="reimport-status success">${this.reimportStatus}</p>`
@@ -757,6 +803,16 @@ export class ScionPageHarnessConfigDetail extends LitElement {
     `;
   }
 
+  private renderUpdated(updated: string | undefined): unknown {
+    if (!updated) return nothing;
+    const date = new Date(updated);
+    if (Number.isNaN(date.getTime()) || date.getUTCFullYear() < 2000) return nothing;
+    const absolute = formatInstantWithZone(updated);
+    return html`<span class="updated-meta" title=${absolute}
+      >Updated: ${formatRelative(updated)}</span
+    >`;
+  }
+
   private renderSourceUrl(sourceUrl: string | undefined): unknown {
     const shown = describeSourceUrl(sourceUrl);
     if (!shown) return '';
@@ -767,6 +823,30 @@ export class ScionPageHarnessConfigDetail extends LitElement {
       >Source:
       <a href=${shown.href} target="_blank" rel="noopener noreferrer">${shown.text}</a>
     </span>`;
+  }
+
+  private renderSourceCommit(
+    sourceUrl: string | undefined,
+    sourceCommit: string | undefined
+  ): unknown {
+    if (sourceCommit) {
+      const href = commitTreeUrl(sourceUrl, sourceCommit) ?? '';
+      return html`<span class="hash-meta source-commit-meta"
+        >Source commit:
+        <scion-hash-display
+          .hash=${sourceCommit}
+          .displayText=${sourceCommit.slice(0, 7)}
+          .href=${href}
+          max-width="9ch"
+        ></scion-hash-display
+      ></span>`;
+    }
+    if (isTemplateSourceRefreshable(sourceUrl)) {
+      return html`<span class="source-commit-empty"
+        >Source commit: not recorded — refresh from source to record</span
+      >`;
+    }
+    return '';
   }
 
   private renderFilesSection() {
@@ -780,7 +860,11 @@ export class ScionPageHarnessConfigDetail extends LitElement {
         ${isEditorOpen
           ? html`
               <div class="editor-back-row">
-                <sl-button size="small" variant="text" @click=${this.handleEditorClosed}>
+                <sl-button
+                  size="small"
+                  variant="text"
+                  @click=${() => void this.requestCloseEditor()}
+                >
                   <sl-icon slot="prefix" name="arrow-left"></sl-icon>
                   Back to files
                 </sl-button>
@@ -1588,9 +1672,10 @@ export class ScionPageHarnessConfigDetail extends LitElement {
         );
       }
       this.deleteDialogOpen = false;
+      this.editingFilePath = null;
       // Navigate back to the list view
-      const backLink = this.backLinks()[0];
-      navigateTo(backLink.href);
+      const listHref = this.parentCrumbs(false).at(-1)?.href ?? '/settings?tab=harness-configs';
+      navigateTo(listHref);
     } catch (err) {
       this.deleteError = err instanceof Error ? err.message : 'Delete failed';
     } finally {
@@ -1600,6 +1685,8 @@ export class ScionPageHarnessConfigDetail extends LitElement {
 
   override disconnectedCallback(): void {
     super.disconnectedCallback();
+    this.removeLeaveGuard?.();
+    this.removeLeaveGuard = null;
     this.stopBuildPolling();
   }
 }

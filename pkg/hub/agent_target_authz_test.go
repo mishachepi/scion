@@ -28,6 +28,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/wsprotocol"
 	"github.com/go-jose/go-jose/v4/jwt"
@@ -361,6 +362,17 @@ func TestAgentFullHistory_Messages(t *testing.T) {
 	agent, err := s.GetAgent(ctx, agentID)
 	require.NoError(t, err)
 
+	// Non-web channel queries apply agentFullHistoryDecision (web/empty
+	// channel queries always scope to the caller's own DM conversation).
+	now := time.Now()
+	for _, m := range []*store.Message{
+		{ID: uuid.NewString(), ProjectID: agent.ProjectID, Sender: "user:alice", SenderID: alice.ID, Recipient: "agent:privacy-agent", RecipientID: agentID, Msg: "discord alice", Type: "instruction", Channel: "discord", AgentID: agentID, CreatedAt: now},
+		{ID: uuid.NewString(), ProjectID: agent.ProjectID, Sender: "agent:privacy-agent", SenderID: agentID, Recipient: "user:alice", RecipientID: alice.ID, Msg: "discord reply", Type: "state-change", Channel: "discord", AgentID: agentID, CreatedAt: now},
+		{ID: uuid.NewString(), ProjectID: agent.ProjectID, Sender: "user:carol", SenderID: tid("msg-carol"), Recipient: "agent:privacy-agent", RecipientID: agentID, Msg: "discord carol", Type: "instruction", Channel: "discord", AgentID: agentID, CreatedAt: now},
+	} {
+		require.NoError(t, s.CreateMessage(ctx, m))
+	}
+
 	dave := &store.User{
 		ID: tid("msg-dave"), Email: "dave@msg.test", DisplayName: "Dave",
 		Role: store.UserRoleMember, Status: "active", Created: time.Now(),
@@ -383,7 +395,7 @@ func TestAgentFullHistory_Messages(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			rec := requestAsIdentity(t, srv, tc.identity, http.MethodGet, "/api/v1/agents/"+agentID+"/messages", nil)
+			rec := requestAsIdentity(t, srv, tc.identity, http.MethodGet, "/api/v1/agents/"+agentID+"/messages?channel=discord", nil)
 			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 			var result store.ListResult[store.Message]
 			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &result))
@@ -404,10 +416,15 @@ func TestAgentFullHistory_Messages(t *testing.T) {
 }
 
 // streamMessagesAs opens GET /agents/{id}/messages/stream as identity,
-// publishes a non-participant message and a marker message addressed to
-// marker until the marker arrives, and returns the stream body.
+// publishes a non-participant message and a marker message in the caller's DM
+// conversation until the marker arrives, and returns the stream body.
 func streamMessagesAs(t *testing.T, srv *Server, events *ChannelEventPublisher, identity UserIdentity, agentID, marker string) string {
 	t.Helper()
+	dmKey, err := messages.DMConversationKey("agent", agentID, "user", identity.ID())
+	require.NoError(t, err)
+	dmConvID := seedConversation(t, srv.store, "native", dmKey, "direct")
+	otherConvID := uuid.NewString()
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/agents/"+agentID+"/messages/stream", nil)
@@ -423,10 +440,10 @@ func streamMessagesAs(t *testing.T, srv *Server, events *ChannelEventPublisher, 
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) && !strings.Contains(rec.String(), "marker-message") {
 		events.PublishRaw(subject, UserMessageEvent{
-			ID: uuid.NewString(), SenderID: tid("stream-carol"), RecipientID: agentID, Msg: "carol-message",
+			ID: uuid.NewString(), SenderID: tid("stream-carol"), RecipientID: agentID, ConversationID: otherConvID, Msg: "carol-message",
 		})
 		events.PublishRaw(subject, UserMessageEvent{
-			ID: uuid.NewString(), SenderID: agentID, RecipientID: marker, Msg: "marker-message",
+			ID: uuid.NewString(), SenderID: agentID, RecipientID: marker, ConversationID: dmConvID, Msg: "marker-message",
 		})
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -437,9 +454,9 @@ func streamMessagesAs(t *testing.T, srv *Server, events *ChannelEventPublisher, 
 	return body
 }
 
-// TestAgentFullHistory_MessagesStream pins the same rule on the message
-// stream: agent.attach holders receive every message, other readers only
-// messages they participate in.
+// TestAgentFullHistory_MessagesStream verifies that GET /agents/{id}/messages/stream
+// scopes delivery to the caller's own DM conversation with the agent, even for
+// the owner.
 func TestAgentFullHistory_MessagesStream(t *testing.T) {
 	srv, s, alice, bob, agentID := setupMessagePrivacyTest(t)
 	events := NewChannelEventPublisher()
@@ -448,9 +465,9 @@ func TestAgentFullHistory_MessagesStream(t *testing.T) {
 	agent, err := s.GetAgent(context.Background(), agentID)
 	require.NoError(t, err)
 
-	t.Run("owner sees every message", func(t *testing.T) {
+	t.Run("owner sees only its own DM conversation", func(t *testing.T) {
 		body := streamMessagesAs(t, srv, events, authUser(alice), agentID, alice.ID)
-		assert.Contains(t, body, "carol-message")
+		assert.NotContains(t, body, "carol-message")
 	})
 	t.Run("UAT without agent:attach sees only its own", func(t *testing.T) {
 		uat := NewScopedUserIdentity(authUser(alice), agent.ProjectID, []string{"agent:read", "agent:lifecycle"})
@@ -619,6 +636,7 @@ func TestInstallationAgent_CrossAgentAttachAndLifecycleRefused(t *testing.T) {
 	})
 
 	t.Run("peer_env_redacted_in_list_and_get_for_installation_caller", func(t *testing.T) {
+		const peerPlainEnv = "plainval_peer_non_gh_env"
 		const peerGHToken = "plainval_peer_gh_token_pat"
 		const childAllowedEnv = "child_allowed_env_val"
 
@@ -628,8 +646,9 @@ func TestInstallationAgent_CrossAgentAttachAndLifecycleRefused(t *testing.T) {
 
 		f.sibling.AppliedConfig = &store.AgentAppliedConfig{
 			Env: map[string]string{
-				"GITHUB_TOKEN": "ghp_peer_pat_never_serialized",
-				"GH_TOKEN":     peerGHToken,
+				"GITHUB_TOKEN":   "ghp_peer_pat_never_serialized",
+				"GH_TOKEN":       peerGHToken,
+				"PEER_PLAIN_ENV": peerPlainEnv,
 			},
 		}
 		require.NoError(t, f.store.UpdateAgent(ctx, f.sibling))
@@ -640,10 +659,13 @@ func TestInstallationAgent_CrossAgentAttachAndLifecycleRefused(t *testing.T) {
 		}
 		require.NoError(t, f.store.UpdateAgent(ctx, f.child))
 
-		// Control: user_preferred caller sees peer GH_TOKEN in project agent list.
+		// Control: user_preferred caller sees non-installation peer plain and GH_TOKEN env
+		// in project agent list, while GITHUB_TOKEN is always stripped by the store serializer.
 		recCtrl := f.asAgent(t, http.MethodGet, "/api/v1/projects/"+f.proj.ID+"/agents", nil, scopes...)
 		require.Equal(t, http.StatusOK, recCtrl.Code, recCtrl.Body.String())
-		assert.Contains(t, recCtrl.Body.String(), peerGHToken, "control user_preferred caller sees peer env")
+		assert.Contains(t, recCtrl.Body.String(), peerPlainEnv, "control user_preferred caller sees peer plain env")
+		assert.Contains(t, recCtrl.Body.String(), peerGHToken, "control user_preferred caller sees non-installation peer GH_TOKEN")
+		assert.NotContains(t, recCtrl.Body.String(), "ghp_peer_pat_never_serialized")
 
 		// Switch caller to installation-only: peer env is redacted in project list,
 		// global list, and single-agent GET, while own installation child env stays visible.
@@ -652,12 +674,14 @@ func TestInstallationAgent_CrossAgentAttachAndLifecycleRefused(t *testing.T) {
 
 		recList := f.asAgent(t, http.MethodGet, "/api/v1/projects/"+f.proj.ID+"/agents", nil, scopes...)
 		require.Equal(t, http.StatusOK, recList.Code, recList.Body.String())
+		assert.NotContains(t, recList.Body.String(), peerPlainEnv, "installation caller must not see peer env in project list")
 		assert.NotContains(t, recList.Body.String(), peerGHToken, "installation caller must not see peer GH_TOKEN in project list")
 		assert.NotContains(t, recList.Body.String(), "ghp_peer_pat_never_serialized")
 		assert.Contains(t, recList.Body.String(), childAllowedEnv, "installation caller still sees own installation child env")
 
 		recGlobal := f.asAgent(t, http.MethodGet, "/api/v1/agents", nil, scopes...)
 		require.Equal(t, http.StatusOK, recGlobal.Code, recGlobal.Body.String())
+		assert.NotContains(t, recGlobal.Body.String(), peerPlainEnv, "installation caller must not see peer env in global list")
 		assert.NotContains(t, recGlobal.Body.String(), peerGHToken, "installation caller must not see peer GH_TOKEN in global list")
 
 		// Direct helper parity check for single-agent GET / PendingConfig / EffectiveNextRun

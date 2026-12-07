@@ -153,6 +153,20 @@ func (_c *TriggerFireCreate) SetActionType(v string) *TriggerFireCreate {
 	return _c
 }
 
+// SetActionIndex sets the "action_index" field.
+func (_c *TriggerFireCreate) SetActionIndex(v int) *TriggerFireCreate {
+	_c.mutation.SetActionIndex(v)
+	return _c
+}
+
+// SetNillableActionIndex sets the "action_index" field if the given value is not nil.
+func (_c *TriggerFireCreate) SetNillableActionIndex(v *int) *TriggerFireCreate {
+	if v != nil {
+		_c.SetActionIndex(*v)
+	}
+	return _c
+}
+
 // SetStatus sets the "status" field.
 func (_c *TriggerFireCreate) SetStatus(v string) *TriggerFireCreate {
 	_c.mutation.SetStatus(v)
@@ -163,6 +177,34 @@ func (_c *TriggerFireCreate) SetStatus(v string) *TriggerFireCreate {
 func (_c *TriggerFireCreate) SetNillableStatus(v *string) *TriggerFireCreate {
 	if v != nil {
 		_c.SetStatus(*v)
+	}
+	return _c
+}
+
+// SetRateDecision sets the "rate_decision" field.
+func (_c *TriggerFireCreate) SetRateDecision(v string) *TriggerFireCreate {
+	_c.mutation.SetRateDecision(v)
+	return _c
+}
+
+// SetNillableRateDecision sets the "rate_decision" field if the given value is not nil.
+func (_c *TriggerFireCreate) SetNillableRateDecision(v *string) *TriggerFireCreate {
+	if v != nil {
+		_c.SetRateDecision(*v)
+	}
+	return _c
+}
+
+// SetCounterFlushed sets the "counter_flushed" field.
+func (_c *TriggerFireCreate) SetCounterFlushed(v bool) *TriggerFireCreate {
+	_c.mutation.SetCounterFlushed(v)
+	return _c
+}
+
+// SetNillableCounterFlushed sets the "counter_flushed" field if the given value is not nil.
+func (_c *TriggerFireCreate) SetNillableCounterFlushed(v *bool) *TriggerFireCreate {
+	if v != nil {
+		_c.SetCounterFlushed(*v)
 	}
 	return _c
 }
@@ -251,6 +293,34 @@ func (_c *TriggerFireCreate) SetNillableTargetAgentID(v *uuid.UUID) *TriggerFire
 	return _c
 }
 
+// SetWaitUntil sets the "wait_until" field.
+func (_c *TriggerFireCreate) SetWaitUntil(v time.Time) *TriggerFireCreate {
+	_c.mutation.SetWaitUntil(v)
+	return _c
+}
+
+// SetNillableWaitUntil sets the "wait_until" field if the given value is not nil.
+func (_c *TriggerFireCreate) SetNillableWaitUntil(v *time.Time) *TriggerFireCreate {
+	if v != nil {
+		_c.SetWaitUntil(*v)
+	}
+	return _c
+}
+
+// SetAttempts sets the "attempts" field.
+func (_c *TriggerFireCreate) SetAttempts(v int) *TriggerFireCreate {
+	_c.mutation.SetAttempts(v)
+	return _c
+}
+
+// SetNillableAttempts sets the "attempts" field if the given value is not nil.
+func (_c *TriggerFireCreate) SetNillableAttempts(v *int) *TriggerFireCreate {
+	if v != nil {
+		_c.SetAttempts(*v)
+	}
+	return _c
+}
+
 // SetExecutorKind sets the "executor_kind" field.
 func (_c *TriggerFireCreate) SetExecutorKind(v string) *TriggerFireCreate {
 	_c.mutation.SetExecutorKind(v)
@@ -316,6 +386,20 @@ func (_c *TriggerFireCreate) SetNillableDeferredAt(v *time.Time) *TriggerFireCre
 // SetStartedAt sets the "started_at" field.
 func (_c *TriggerFireCreate) SetStartedAt(v time.Time) *TriggerFireCreate {
 	_c.mutation.SetStartedAt(v)
+	return _c
+}
+
+// SetDeliveryStartedAt sets the "delivery_started_at" field.
+func (_c *TriggerFireCreate) SetDeliveryStartedAt(v time.Time) *TriggerFireCreate {
+	_c.mutation.SetDeliveryStartedAt(v)
+	return _c
+}
+
+// SetNillableDeliveryStartedAt sets the "delivery_started_at" field if the given value is not nil.
+func (_c *TriggerFireCreate) SetNillableDeliveryStartedAt(v *time.Time) *TriggerFireCreate {
+	if v != nil {
+		_c.SetDeliveryStartedAt(*v)
+	}
 	return _c
 }
 
@@ -415,9 +499,25 @@ func (_c *TriggerFireCreate) ExecX(ctx context.Context) {
 
 // defaults sets the default values of the builder before save.
 func (_c *TriggerFireCreate) defaults() {
+	if _, ok := _c.mutation.ActionIndex(); !ok {
+		v := triggerfire.DefaultActionIndex
+		_c.mutation.SetActionIndex(v)
+	}
 	if _, ok := _c.mutation.Status(); !ok {
 		v := triggerfire.DefaultStatus
 		_c.mutation.SetStatus(v)
+	}
+	if _, ok := _c.mutation.RateDecision(); !ok {
+		v := triggerfire.DefaultRateDecision
+		_c.mutation.SetRateDecision(v)
+	}
+	if _, ok := _c.mutation.CounterFlushed(); !ok {
+		v := triggerfire.DefaultCounterFlushed
+		_c.mutation.SetCounterFlushed(v)
+	}
+	if _, ok := _c.mutation.Attempts(); !ok {
+		v := triggerfire.DefaultAttempts
+		_c.mutation.SetAttempts(v)
 	}
 	if _, ok := _c.mutation.ExecutorKind(); !ok {
 		v := triggerfire.DefaultExecutorKind
@@ -464,8 +564,22 @@ func (_c *TriggerFireCreate) check() error {
 			return &ValidationError{Name: "action_type", err: fmt.Errorf(`ent: validator failed for field "TriggerFire.action_type": %w`, err)}
 		}
 	}
+	if _, ok := _c.mutation.ActionIndex(); !ok {
+		return &ValidationError{Name: "action_index", err: errors.New(`ent: missing required field "TriggerFire.action_index"`)}
+	}
 	if _, ok := _c.mutation.Status(); !ok {
 		return &ValidationError{Name: "status", err: errors.New(`ent: missing required field "TriggerFire.status"`)}
+	}
+	if _, ok := _c.mutation.RateDecision(); !ok {
+		return &ValidationError{Name: "rate_decision", err: errors.New(`ent: missing required field "TriggerFire.rate_decision"`)}
+	}
+	if v, ok := _c.mutation.RateDecision(); ok {
+		if err := triggerfire.RateDecisionValidator(v); err != nil {
+			return &ValidationError{Name: "rate_decision", err: fmt.Errorf(`ent: validator failed for field "TriggerFire.rate_decision": %w`, err)}
+		}
+	}
+	if _, ok := _c.mutation.CounterFlushed(); !ok {
+		return &ValidationError{Name: "counter_flushed", err: errors.New(`ent: missing required field "TriggerFire.counter_flushed"`)}
 	}
 	if v, ok := _c.mutation.MatchedThrough(); ok {
 		if err := triggerfire.MatchedThroughValidator(v); err != nil {
@@ -481,6 +595,9 @@ func (_c *TriggerFireCreate) check() error {
 		if err := triggerfire.RuleTraceValidator(v); err != nil {
 			return &ValidationError{Name: "rule_trace", err: fmt.Errorf(`ent: validator failed for field "TriggerFire.rule_trace": %w`, err)}
 		}
+	}
+	if _, ok := _c.mutation.Attempts(); !ok {
+		return &ValidationError{Name: "attempts", err: errors.New(`ent: missing required field "TriggerFire.attempts"`)}
 	}
 	if _, ok := _c.mutation.ExecutorKind(); !ok {
 		return &ValidationError{Name: "executor_kind", err: errors.New(`ent: missing required field "TriggerFire.executor_kind"`)}
@@ -581,9 +698,21 @@ func (_c *TriggerFireCreate) createSpec() (*TriggerFire, *sqlgraph.CreateSpec) {
 		_spec.SetField(triggerfire.FieldActionType, field.TypeString, value)
 		_node.ActionType = value
 	}
+	if value, ok := _c.mutation.ActionIndex(); ok {
+		_spec.SetField(triggerfire.FieldActionIndex, field.TypeInt, value)
+		_node.ActionIndex = value
+	}
 	if value, ok := _c.mutation.Status(); ok {
 		_spec.SetField(triggerfire.FieldStatus, field.TypeString, value)
 		_node.Status = value
+	}
+	if value, ok := _c.mutation.RateDecision(); ok {
+		_spec.SetField(triggerfire.FieldRateDecision, field.TypeString, value)
+		_node.RateDecision = value
+	}
+	if value, ok := _c.mutation.CounterFlushed(); ok {
+		_spec.SetField(triggerfire.FieldCounterFlushed, field.TypeBool, value)
+		_node.CounterFlushed = value
 	}
 	if value, ok := _c.mutation.Error(); ok {
 		_spec.SetField(triggerfire.FieldError, field.TypeString, value)
@@ -609,6 +738,14 @@ func (_c *TriggerFireCreate) createSpec() (*TriggerFire, *sqlgraph.CreateSpec) {
 		_spec.SetField(triggerfire.FieldTargetAgentID, field.TypeUUID, value)
 		_node.TargetAgentID = &value
 	}
+	if value, ok := _c.mutation.WaitUntil(); ok {
+		_spec.SetField(triggerfire.FieldWaitUntil, field.TypeTime, value)
+		_node.WaitUntil = &value
+	}
+	if value, ok := _c.mutation.Attempts(); ok {
+		_spec.SetField(triggerfire.FieldAttempts, field.TypeInt, value)
+		_node.Attempts = value
+	}
 	if value, ok := _c.mutation.ExecutorKind(); ok {
 		_spec.SetField(triggerfire.FieldExecutorKind, field.TypeString, value)
 		_node.ExecutorKind = value
@@ -632,6 +769,10 @@ func (_c *TriggerFireCreate) createSpec() (*TriggerFire, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.StartedAt(); ok {
 		_spec.SetField(triggerfire.FieldStartedAt, field.TypeTime, value)
 		_node.StartedAt = value
+	}
+	if value, ok := _c.mutation.DeliveryStartedAt(); ok {
+		_spec.SetField(triggerfire.FieldDeliveryStartedAt, field.TypeTime, value)
+		_node.DeliveryStartedAt = &value
 	}
 	if value, ok := _c.mutation.FinishedAt(); ok {
 		_spec.SetField(triggerfire.FieldFinishedAt, field.TypeTime, value)
@@ -859,6 +1000,30 @@ func (u *TriggerFireUpsert) UpdateStatus() *TriggerFireUpsert {
 	return u
 }
 
+// SetRateDecision sets the "rate_decision" field.
+func (u *TriggerFireUpsert) SetRateDecision(v string) *TriggerFireUpsert {
+	u.Set(triggerfire.FieldRateDecision, v)
+	return u
+}
+
+// UpdateRateDecision sets the "rate_decision" field to the value that was provided on create.
+func (u *TriggerFireUpsert) UpdateRateDecision() *TriggerFireUpsert {
+	u.SetExcluded(triggerfire.FieldRateDecision)
+	return u
+}
+
+// SetCounterFlushed sets the "counter_flushed" field.
+func (u *TriggerFireUpsert) SetCounterFlushed(v bool) *TriggerFireUpsert {
+	u.Set(triggerfire.FieldCounterFlushed, v)
+	return u
+}
+
+// UpdateCounterFlushed sets the "counter_flushed" field to the value that was provided on create.
+func (u *TriggerFireUpsert) UpdateCounterFlushed() *TriggerFireUpsert {
+	u.SetExcluded(triggerfire.FieldCounterFlushed)
+	return u
+}
+
 // SetError sets the "error" field.
 func (u *TriggerFireUpsert) SetError(v string) *TriggerFireUpsert {
 	u.Set(triggerfire.FieldError, v)
@@ -967,6 +1132,42 @@ func (u *TriggerFireUpsert) ClearTargetAgentID() *TriggerFireUpsert {
 	return u
 }
 
+// SetWaitUntil sets the "wait_until" field.
+func (u *TriggerFireUpsert) SetWaitUntil(v time.Time) *TriggerFireUpsert {
+	u.Set(triggerfire.FieldWaitUntil, v)
+	return u
+}
+
+// UpdateWaitUntil sets the "wait_until" field to the value that was provided on create.
+func (u *TriggerFireUpsert) UpdateWaitUntil() *TriggerFireUpsert {
+	u.SetExcluded(triggerfire.FieldWaitUntil)
+	return u
+}
+
+// ClearWaitUntil clears the value of the "wait_until" field.
+func (u *TriggerFireUpsert) ClearWaitUntil() *TriggerFireUpsert {
+	u.SetNull(triggerfire.FieldWaitUntil)
+	return u
+}
+
+// SetAttempts sets the "attempts" field.
+func (u *TriggerFireUpsert) SetAttempts(v int) *TriggerFireUpsert {
+	u.Set(triggerfire.FieldAttempts, v)
+	return u
+}
+
+// UpdateAttempts sets the "attempts" field to the value that was provided on create.
+func (u *TriggerFireUpsert) UpdateAttempts() *TriggerFireUpsert {
+	u.SetExcluded(triggerfire.FieldAttempts)
+	return u
+}
+
+// AddAttempts adds v to the "attempts" field.
+func (u *TriggerFireUpsert) AddAttempts(v int) *TriggerFireUpsert {
+	u.Add(triggerfire.FieldAttempts, v)
+	return u
+}
+
 // SetExecutorKind sets the "executor_kind" field.
 func (u *TriggerFireUpsert) SetExecutorKind(v string) *TriggerFireUpsert {
 	u.Set(triggerfire.FieldExecutorKind, v)
@@ -1039,6 +1240,24 @@ func (u *TriggerFireUpsert) ClearDeferredAt() *TriggerFireUpsert {
 	return u
 }
 
+// SetDeliveryStartedAt sets the "delivery_started_at" field.
+func (u *TriggerFireUpsert) SetDeliveryStartedAt(v time.Time) *TriggerFireUpsert {
+	u.Set(triggerfire.FieldDeliveryStartedAt, v)
+	return u
+}
+
+// UpdateDeliveryStartedAt sets the "delivery_started_at" field to the value that was provided on create.
+func (u *TriggerFireUpsert) UpdateDeliveryStartedAt() *TriggerFireUpsert {
+	u.SetExcluded(triggerfire.FieldDeliveryStartedAt)
+	return u
+}
+
+// ClearDeliveryStartedAt clears the value of the "delivery_started_at" field.
+func (u *TriggerFireUpsert) ClearDeliveryStartedAt() *TriggerFireUpsert {
+	u.SetNull(triggerfire.FieldDeliveryStartedAt)
+	return u
+}
+
 // SetFinishedAt sets the "finished_at" field.
 func (u *TriggerFireUpsert) SetFinishedAt(v time.Time) *TriggerFireUpsert {
 	u.Set(triggerfire.FieldFinishedAt, v)
@@ -1088,6 +1307,9 @@ func (u *TriggerFireUpsertOne) UpdateNewValues() *TriggerFireUpsertOne {
 		}
 		if _, exists := u.create.mutation.ActionType(); exists {
 			s.SetIgnore(triggerfire.FieldActionType)
+		}
+		if _, exists := u.create.mutation.ActionIndex(); exists {
+			s.SetIgnore(triggerfire.FieldActionIndex)
 		}
 		if _, exists := u.create.mutation.StartedAt(); exists {
 			s.SetIgnore(triggerfire.FieldStartedAt)
@@ -1301,6 +1523,34 @@ func (u *TriggerFireUpsertOne) UpdateStatus() *TriggerFireUpsertOne {
 	})
 }
 
+// SetRateDecision sets the "rate_decision" field.
+func (u *TriggerFireUpsertOne) SetRateDecision(v string) *TriggerFireUpsertOne {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.SetRateDecision(v)
+	})
+}
+
+// UpdateRateDecision sets the "rate_decision" field to the value that was provided on create.
+func (u *TriggerFireUpsertOne) UpdateRateDecision() *TriggerFireUpsertOne {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.UpdateRateDecision()
+	})
+}
+
+// SetCounterFlushed sets the "counter_flushed" field.
+func (u *TriggerFireUpsertOne) SetCounterFlushed(v bool) *TriggerFireUpsertOne {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.SetCounterFlushed(v)
+	})
+}
+
+// UpdateCounterFlushed sets the "counter_flushed" field to the value that was provided on create.
+func (u *TriggerFireUpsertOne) UpdateCounterFlushed() *TriggerFireUpsertOne {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.UpdateCounterFlushed()
+	})
+}
+
 // SetError sets the "error" field.
 func (u *TriggerFireUpsertOne) SetError(v string) *TriggerFireUpsertOne {
 	return u.Update(func(s *TriggerFireUpsert) {
@@ -1427,6 +1677,48 @@ func (u *TriggerFireUpsertOne) ClearTargetAgentID() *TriggerFireUpsertOne {
 	})
 }
 
+// SetWaitUntil sets the "wait_until" field.
+func (u *TriggerFireUpsertOne) SetWaitUntil(v time.Time) *TriggerFireUpsertOne {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.SetWaitUntil(v)
+	})
+}
+
+// UpdateWaitUntil sets the "wait_until" field to the value that was provided on create.
+func (u *TriggerFireUpsertOne) UpdateWaitUntil() *TriggerFireUpsertOne {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.UpdateWaitUntil()
+	})
+}
+
+// ClearWaitUntil clears the value of the "wait_until" field.
+func (u *TriggerFireUpsertOne) ClearWaitUntil() *TriggerFireUpsertOne {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.ClearWaitUntil()
+	})
+}
+
+// SetAttempts sets the "attempts" field.
+func (u *TriggerFireUpsertOne) SetAttempts(v int) *TriggerFireUpsertOne {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.SetAttempts(v)
+	})
+}
+
+// AddAttempts adds v to the "attempts" field.
+func (u *TriggerFireUpsertOne) AddAttempts(v int) *TriggerFireUpsertOne {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.AddAttempts(v)
+	})
+}
+
+// UpdateAttempts sets the "attempts" field to the value that was provided on create.
+func (u *TriggerFireUpsertOne) UpdateAttempts() *TriggerFireUpsertOne {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.UpdateAttempts()
+	})
+}
+
 // SetExecutorKind sets the "executor_kind" field.
 func (u *TriggerFireUpsertOne) SetExecutorKind(v string) *TriggerFireUpsertOne {
 	return u.Update(func(s *TriggerFireUpsert) {
@@ -1508,6 +1800,27 @@ func (u *TriggerFireUpsertOne) UpdateDeferredAt() *TriggerFireUpsertOne {
 func (u *TriggerFireUpsertOne) ClearDeferredAt() *TriggerFireUpsertOne {
 	return u.Update(func(s *TriggerFireUpsert) {
 		s.ClearDeferredAt()
+	})
+}
+
+// SetDeliveryStartedAt sets the "delivery_started_at" field.
+func (u *TriggerFireUpsertOne) SetDeliveryStartedAt(v time.Time) *TriggerFireUpsertOne {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.SetDeliveryStartedAt(v)
+	})
+}
+
+// UpdateDeliveryStartedAt sets the "delivery_started_at" field to the value that was provided on create.
+func (u *TriggerFireUpsertOne) UpdateDeliveryStartedAt() *TriggerFireUpsertOne {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.UpdateDeliveryStartedAt()
+	})
+}
+
+// ClearDeliveryStartedAt clears the value of the "delivery_started_at" field.
+func (u *TriggerFireUpsertOne) ClearDeliveryStartedAt() *TriggerFireUpsertOne {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.ClearDeliveryStartedAt()
 	})
 }
 
@@ -1730,6 +2043,9 @@ func (u *TriggerFireUpsertBulk) UpdateNewValues() *TriggerFireUpsertBulk {
 			if _, exists := b.mutation.ActionType(); exists {
 				s.SetIgnore(triggerfire.FieldActionType)
 			}
+			if _, exists := b.mutation.ActionIndex(); exists {
+				s.SetIgnore(triggerfire.FieldActionIndex)
+			}
 			if _, exists := b.mutation.StartedAt(); exists {
 				s.SetIgnore(triggerfire.FieldStartedAt)
 			}
@@ -1943,6 +2259,34 @@ func (u *TriggerFireUpsertBulk) UpdateStatus() *TriggerFireUpsertBulk {
 	})
 }
 
+// SetRateDecision sets the "rate_decision" field.
+func (u *TriggerFireUpsertBulk) SetRateDecision(v string) *TriggerFireUpsertBulk {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.SetRateDecision(v)
+	})
+}
+
+// UpdateRateDecision sets the "rate_decision" field to the value that was provided on create.
+func (u *TriggerFireUpsertBulk) UpdateRateDecision() *TriggerFireUpsertBulk {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.UpdateRateDecision()
+	})
+}
+
+// SetCounterFlushed sets the "counter_flushed" field.
+func (u *TriggerFireUpsertBulk) SetCounterFlushed(v bool) *TriggerFireUpsertBulk {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.SetCounterFlushed(v)
+	})
+}
+
+// UpdateCounterFlushed sets the "counter_flushed" field to the value that was provided on create.
+func (u *TriggerFireUpsertBulk) UpdateCounterFlushed() *TriggerFireUpsertBulk {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.UpdateCounterFlushed()
+	})
+}
+
 // SetError sets the "error" field.
 func (u *TriggerFireUpsertBulk) SetError(v string) *TriggerFireUpsertBulk {
 	return u.Update(func(s *TriggerFireUpsert) {
@@ -2069,6 +2413,48 @@ func (u *TriggerFireUpsertBulk) ClearTargetAgentID() *TriggerFireUpsertBulk {
 	})
 }
 
+// SetWaitUntil sets the "wait_until" field.
+func (u *TriggerFireUpsertBulk) SetWaitUntil(v time.Time) *TriggerFireUpsertBulk {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.SetWaitUntil(v)
+	})
+}
+
+// UpdateWaitUntil sets the "wait_until" field to the value that was provided on create.
+func (u *TriggerFireUpsertBulk) UpdateWaitUntil() *TriggerFireUpsertBulk {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.UpdateWaitUntil()
+	})
+}
+
+// ClearWaitUntil clears the value of the "wait_until" field.
+func (u *TriggerFireUpsertBulk) ClearWaitUntil() *TriggerFireUpsertBulk {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.ClearWaitUntil()
+	})
+}
+
+// SetAttempts sets the "attempts" field.
+func (u *TriggerFireUpsertBulk) SetAttempts(v int) *TriggerFireUpsertBulk {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.SetAttempts(v)
+	})
+}
+
+// AddAttempts adds v to the "attempts" field.
+func (u *TriggerFireUpsertBulk) AddAttempts(v int) *TriggerFireUpsertBulk {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.AddAttempts(v)
+	})
+}
+
+// UpdateAttempts sets the "attempts" field to the value that was provided on create.
+func (u *TriggerFireUpsertBulk) UpdateAttempts() *TriggerFireUpsertBulk {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.UpdateAttempts()
+	})
+}
+
 // SetExecutorKind sets the "executor_kind" field.
 func (u *TriggerFireUpsertBulk) SetExecutorKind(v string) *TriggerFireUpsertBulk {
 	return u.Update(func(s *TriggerFireUpsert) {
@@ -2150,6 +2536,27 @@ func (u *TriggerFireUpsertBulk) UpdateDeferredAt() *TriggerFireUpsertBulk {
 func (u *TriggerFireUpsertBulk) ClearDeferredAt() *TriggerFireUpsertBulk {
 	return u.Update(func(s *TriggerFireUpsert) {
 		s.ClearDeferredAt()
+	})
+}
+
+// SetDeliveryStartedAt sets the "delivery_started_at" field.
+func (u *TriggerFireUpsertBulk) SetDeliveryStartedAt(v time.Time) *TriggerFireUpsertBulk {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.SetDeliveryStartedAt(v)
+	})
+}
+
+// UpdateDeliveryStartedAt sets the "delivery_started_at" field to the value that was provided on create.
+func (u *TriggerFireUpsertBulk) UpdateDeliveryStartedAt() *TriggerFireUpsertBulk {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.UpdateDeliveryStartedAt()
+	})
+}
+
+// ClearDeliveryStartedAt clears the value of the "delivery_started_at" field.
+func (u *TriggerFireUpsertBulk) ClearDeliveryStartedAt() *TriggerFireUpsertBulk {
+	return u.Update(func(s *TriggerFireUpsert) {
+		s.ClearDeliveryStartedAt()
 	})
 }
 

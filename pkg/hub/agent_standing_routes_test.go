@@ -308,6 +308,18 @@ func TestAgentStanding_CredentialRoutesCoverage(t *testing.T) {
 			},
 		},
 		{
+			key:    "POST /api/v1/agents/{id}/jira-token",
+			method: http.MethodPost,
+			path: func(_ *standingCoverageFixture, a *store.Agent) string {
+				return "/api/v1/agents/" + a.ID + "/jira-token"
+			},
+			body: func(*standingCoverageFixture) any { return nil },
+			wantDen: func(t *testing.T, rec *httptest.ResponseRecorder, label string) {
+				assertForbidden(t, rec, label)
+				assert.Contains(t, rec.Body.String(), "Insufficient permissions", label)
+			},
+		},
+		{
 			key:    "POST /api/v1/agents/{id}/delegations/{grantId}/exchange",
 			method: http.MethodPost,
 			path: func(f *standingCoverageFixture, a *store.Agent) string {
@@ -326,6 +338,15 @@ func TestAgentStanding_CredentialRoutesCoverage(t *testing.T) {
 				return "/api/v1/agents/" + a.ID + "/secrets/API_KEY"
 			},
 			body:    func(*standingCoverageFixture) any { return nil },
+			wantDen: assertForbidden,
+		},
+		{
+			key:    "POST /api/v1/agents/{id}/trajectory/segments:prepare",
+			method: http.MethodPost,
+			path: func(_ *standingCoverageFixture, a *store.Agent) string {
+				return "/api/v1/agents/" + a.ID + "/trajectory/segments:prepare"
+			},
+			body:    func(*standingCoverageFixture) any { return map[string]any{} },
 			wantDen: assertForbidden,
 		},
 		{
@@ -496,6 +517,17 @@ func TestAgentStanding_CredentialRoutesCoverage(t *testing.T) {
 			wantDen: assertForbidden,
 		},
 		{
+			key:    "POST /api/v1/projects/{projectId}/webhook-endpoints/{id}/rotate-secret",
+			method: http.MethodPost,
+			path: func(f *standingCoverageFixture, _ *store.Agent) string {
+				return "/api/v1/projects/" + f.projectID + "/webhook-endpoints/00000000-0000-4000-8000-000000000001/rotate-secret"
+			},
+			body: func(*standingCoverageFixture) any {
+				return nil
+			},
+			wantDen: assertForbidden,
+		},
+		{
 			key:    "POST /api/v1/templates",
 			method: http.MethodPost,
 			path:   func(*standingCoverageFixture, *store.Agent) string { return "/api/v1/templates" },
@@ -580,11 +612,13 @@ func TestAgentStanding_CredentialRoutesCoverage(t *testing.T) {
 
 	// Explicit exempt RouteAgentToken routes (non-credential routes).
 	exemptAgentTokenRoutes := map[string]string{
-		"GET /api/v1/agent/hub":          "returns only the hub's non-secret hub_id identifier; issues no credentials, tokens, or secrets",
-		"/api/v1/agent/decisions":        "reads and records agent decisions; issues no credentials, tokens, or secrets",
-		"/api/v1/agent/decisions/":       "reads and records agent decisions; issues no credentials, tokens, or secrets",
-		"/api/v1/agent/secret-requests":  "lists and withdraws the calling agent's secret request metadata; never reads, writes, or returns secret values",
-		"/api/v1/agent/secret-requests/": "lists and withdraws the calling agent's secret request metadata; never reads, writes, or returns secret values",
+		"GET /api/v1/agent/hub":           "returns only the hub's non-secret hub_id identifier; issues no credentials, tokens, or secrets",
+		"/api/v1/agent/decisions":         "reads and records agent decisions; issues no credentials, tokens, or secrets",
+		"/api/v1/agent/decisions/":        "reads and records agent decisions; issues no credentials, tokens, or secrets",
+		"/api/v1/agent/secret-requests":   "lists and withdraws the calling agent's secret request metadata; never reads, writes, or returns secret values",
+		"/api/v1/agent/secret-requests/":  "lists and withdraws the calling agent's secret request metadata; never reads, writes, or returns secret values",
+		"/api/v1/agent/command-requests":  "lists and withdraws the calling agent's own command request metadata and run status; never executes commands or issues credentials",
+		"/api/v1/agent/command-requests/": "lists and withdraws the calling agent's own command request metadata and run status; never executes commands or issues credentials",
 	}
 
 	// Explicit pre-authentication public credential routes (ExemptionPublicEndpoint).
@@ -602,6 +636,20 @@ func TestAgentStanding_CredentialRoutesCoverage(t *testing.T) {
 	// Explicit ResponseCredential routes that do not admit agent tokens at all
 	// (every entry is behaviorally probed below with an active agent token).
 	nonAgentCallableCredentialRoutes := map[string]nonAgentCredentialRoute{
+		"GET /api/v1/agents/{id}/trajectory/segments/{segmentId}/download": {
+			reason: "user-only audit-logged trajectory download; refuses agent tokens",
+			method: http.MethodGet,
+			path: func(f *standingCoverageFixture) string {
+				return "/api/v1/agents/" + f.agentA.ID + "/trajectory/segments/seg-1/download"
+			},
+		},
+		"GET /api/v1/agents/{id}/trajectory/runs/{runId}/sessions/{sessionId}/download": {
+			reason: "user-only audit-logged trajectory ATIF download; refuses agent tokens",
+			method: http.MethodGet,
+			path: func(f *standingCoverageFixture) string {
+				return "/api/v1/agents/" + f.agentA.ID + "/trajectory/runs/run-1/sessions/sess-1/download"
+			},
+		},
 		"POST /api/v1/agents/{id}/workspace/sync-from": {
 			reason: "user/broker-only workspace sync; refuses agent tokens",
 			method: http.MethodPost,
@@ -651,6 +699,14 @@ func TestAgentStanding_CredentialRoutesCoverage(t *testing.T) {
 				return map[string]any{"brokerId": f.brokerID, "joinToken": "invalid-token"}
 			},
 		},
+		"POST /api/v1/brokers/{id}/agents/{agentId}/trajectory/segments:prepare": {
+			reason: "broker-HMAC trajectory harvest prepare; refuses agent tokens",
+			method: http.MethodPost,
+			path: func(f *standingCoverageFixture) string {
+				return "/api/v1/brokers/" + f.brokerID + "/agents/" + f.agentA.ID + "/trajectory/segments:prepare"
+			},
+			body: func(*standingCoverageFixture) any { return map[string]any{} },
+		},
 		"GET /api/v1/runtime-brokers/{id}/env": {
 			reason: "broker/user material read; refuses agent tokens",
 			method: http.MethodGet,
@@ -676,6 +732,20 @@ func TestAgentStanding_CredentialRoutesCoverage(t *testing.T) {
 			method: http.MethodPost,
 			path: func(f *standingCoverageFixture) string {
 				return "/api/v1/runtime-brokers/" + f.brokerID + "/agents/" + f.agentA.ID + "/workspace-download"
+			},
+		},
+		"POST /api/v1/runtime-brokers/{id}/agents/{agentId}/move-bundle/{rid}/upload-url": {
+			reason: "broker-only move-bundle upload URL; refuses agent tokens",
+			method: http.MethodPost,
+			path: func(f *standingCoverageFixture) string {
+				return "/api/v1/runtime-brokers/" + f.brokerID + "/agents/" + f.agentA.ID + "/move-bundle/rid-test/upload-url"
+			},
+		},
+		"POST /api/v1/runtime-brokers/{id}/agents/{agentId}/move-bundle/{rid}/download-urls": {
+			reason: "broker-only move-bundle download URLs; refuses agent tokens",
+			method: http.MethodPost,
+			path: func(f *standingCoverageFixture) string {
+				return "/api/v1/runtime-brokers/" + f.brokerID + "/agents/" + f.agentA.ID + "/move-bundle/rid-test/download-urls"
 			},
 		},
 		"GET /api/v1/env [scope=user]": {
@@ -722,6 +792,11 @@ func TestAgentStanding_CredentialRoutesCoverage(t *testing.T) {
 			reason: "user session only; refuses agent tokens",
 			method: http.MethodPost,
 			path:   func(*standingCoverageFixture) string { return "/api/v1/pending-secrets/ps-1/reveal" },
+		},
+		"GET /api/v1/command-requests/{id}/output": {
+			reason: "user session only (approver + live attach); refuses agent tokens",
+			method: http.MethodGet,
+			path:   func(*standingCoverageFixture) string { return "/api/v1/command-requests/cr-1/output" },
 		},
 		"POST /api/v1/projects/register": {
 			reason: "user/broker project registration; refuses agent tokens",
@@ -831,6 +906,12 @@ func TestAgentStanding_CredentialRoutesCoverage(t *testing.T) {
 			method: http.MethodPost,
 			path:   func(*standingCoverageFixture) string { return "/api/v1/test-identities/ti-1/web-login-code" },
 			body:   func(*standingCoverageFixture) any { return map[string]any{} },
+		},
+		"POST /api/v1/admin/scim/tokens": {
+			reason: "super-admin session only (hub.scim.update); refuses agent tokens",
+			method: http.MethodPost,
+			path:   func(*standingCoverageFixture) string { return "/api/v1/admin/scim/tokens" },
+			body:   func(*standingCoverageFixture) any { return map[string]any{"name": "ci"} },
 		},
 	}
 
@@ -963,9 +1044,12 @@ func TestAgentStanding_CredentialRoutesCoverage(t *testing.T) {
 		var active []experiments.Experiment
 		for _, e := range cur.All() {
 			if e.Name == experiments.AgentDelegation ||
+				e.Name == experiments.JiraIntegration ||
 				e.Name == experiments.Triggers ||
 				e.Name == experiments.Artifacts ||
 				e.Name == experiments.FederationProjectVisitors ||
+				e.Name == experiments.CommandRequests ||
+				e.Name == experiments.TokenomicsTrajectoryCapture ||
 				e.Name == conduitExperiment {
 				e.Default = true
 			}
@@ -1072,7 +1156,7 @@ func TestAgentStanding_CredentialRoutesCoverage(t *testing.T) {
 		tplID := tid(name + "-tpl")
 		tplSlug := "standing-tpl-" + name
 		tplStoragePath := "templates/project/" + f.projectID + "/" + tplSlug
-		tplContent := []byte("harness: claude\n")
+		tplContent := []byte("default_harness_config: claude\n")
 		_, err = stor.Upload(ctx, tplStoragePath+"/scion-agent.yaml", bytes.NewReader(tplContent), storage.UploadOptions{})
 		require.NoError(t, err)
 		require.NoError(t, f.s.CreateTemplate(ctx, &store.Template{
@@ -1386,8 +1470,7 @@ func TestAgentStanding_CredentialRoutesCoverage(t *testing.T) {
 		// active; only the handler's agentStandingForbidden check refuses it.
 		a, err := f.s.GetAgent(ctx, f.agentA.ID)
 		require.NoError(t, err)
-		a.DeletedAt = time.Now().UTC()
-		require.NoError(t, f.s.UpdateAgent(ctx, a))
+		markAgentSoftDeletedAt(t, ctx, f.s, a.ID, time.Now().UTC())
 		require.False(t, f.held(f.agentA.ID))
 		requireStandingReason(t, f.srv.agentStanding(ctx, f.agentA.ID), standingReasonAgentDeleted)
 

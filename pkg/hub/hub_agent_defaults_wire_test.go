@@ -129,7 +129,8 @@ func TestDispatch_HubAgentDefaults_OnWire(t *testing.T) {
 		}
 		if req.InlineConfig.MaxTurns != nil || req.InlineConfig.MaxModelCalls != nil ||
 			req.InlineConfig.MaxDuration != "" || req.InlineConfig.Resources != nil {
-			t.Errorf("hub defaults leaked into InlineConfig (alternative A5): %+v", req.InlineConfig)
+			t.Errorf("hub defaults leaked into InlineConfig (alternative A5): max_turns=%v max_model_calls=%v max_duration=%q resources=%v",
+				req.InlineConfig.MaxTurns, req.InlineConfig.MaxModelCalls, req.InlineConfig.MaxDuration, req.InlineConfig.Resources != nil)
 		}
 	})
 
@@ -305,6 +306,11 @@ func TestRemoteHubAgentDefaults_WireCompatibleWithBroker(t *testing.T) {
 		},
 		AutoExposePorts: func() *bool { b := true; return &b }(),
 		CreateKSA:       true,
+		LimitCeilings: &api.LimitCeilings{
+			MaxTurns:      50,
+			MaxModelCalls: 150,
+			MaxDuration:   "90m",
+		},
 	}
 
 	blob, err := json.Marshal(&RemoteAgentConfig{HubAgentDefaults: sent})
@@ -332,9 +338,11 @@ func TestRemoteHubAgentDefaults_WireCompatibleWithBroker(t *testing.T) {
 		*got.HubAgentDefaults.Resources != *want.Resources ||
 		got.HubAgentDefaults.AutoExposePorts == nil ||
 		!*got.HubAgentDefaults.AutoExposePorts ||
-		!got.HubAgentDefaults.CreateKSA {
-		t.Errorf("wire round-trip mismatch:\n sent %+v\n got  %+v (resources %+v)",
-			want, got.HubAgentDefaults, got.HubAgentDefaults.Resources)
+		!got.HubAgentDefaults.CreateKSA ||
+		got.HubAgentDefaults.LimitCeilings == nil ||
+		*got.HubAgentDefaults.LimitCeilings != *sent.LimitCeilings {
+		t.Errorf("wire round-trip mismatch:\n sent %+v\n got  %+v (resources %+v, ceilings %+v)",
+			want, got.HubAgentDefaults, got.HubAgentDefaults.Resources, got.HubAgentDefaults.LimitCeilings)
 	}
 }
 

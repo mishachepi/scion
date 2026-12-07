@@ -157,12 +157,17 @@ ensure_google_keyring() {
 # Playwright's browser registry to it). Its codec graph largely overlaps
 # chromium and playwright-deps, so --no-install-recommends adds ~3 MiB on
 # core-base.
+#
+# The shellcheck linter checks shell scripts locally in agent containers
+# (matching CI's shellcheck job) without rootless downloads or CI round-trips;
+# it adds 0 new transitive dependencies on Debian trixie (~34 MiB installed on
+# amd64).
 COMMON_PACKAGES="
   tmux ca-certificates libexpat1 zlib1g python3 python3-venv make g++ man-db
   curl wget dnsutils less jq bc unzip rsync ripgrep procps psmisc lsof socat
   sudo fzf zsh gnupg2 iptables ipset iproute2 aggregate nano vim openssh-client
   lsb-release dbus-x11 gnome-keyring libsecret-1-0 libsecret-tools tzdata
-  ffmpeg
+  ffmpeg shellcheck
 "
 
 step_apt_common() {
@@ -433,6 +438,17 @@ step_gcloud() {
 }
 
 step_kubectl() {
+  if [ -n "${KUBECTL_VERSION:-}${KUBECTL_SHA256_AMD64:-}${KUBECTL_SHA256_ARM64:-}" ]; then
+    local want="${KUBECTL_VERSION:-}" sha
+    case "$(deb_arch)" in
+    amd64) sha="${KUBECTL_SHA256_AMD64:-}" ;;
+    arm64) sha="${KUBECTL_SHA256_ARM64:-}" ;;
+    *) echo "FAIL: unsupported architecture for pinned kubectl" >&2; return 1 ;;
+    esac
+    install_pinned_tool kubectl "$want" "$sha" \
+      "https://dl.k8s.io/release/v${want}/bin/linux/$(deb_arch)/kubectl" ""
+    return
+  fi
   if command -v kubectl >/dev/null 2>&1; then
     skip "kubectl already present ($(command -v kubectl))"
     return 0
@@ -545,6 +561,19 @@ helm_version_of() {
 }
 
 step_golangci_lint() {
+  if [ -n "${GOLANGCI_LINT_VERSION:-}${GOLANGCI_LINT_SHA256_AMD64:-}${GOLANGCI_LINT_SHA256_ARM64:-}" ]; then
+    local want="${GOLANGCI_LINT_VERSION:-}" sha arch
+    arch="$(deb_arch)"
+    case "$arch" in
+    amd64) sha="${GOLANGCI_LINT_SHA256_AMD64:-}" ;;
+    arm64) sha="${GOLANGCI_LINT_SHA256_ARM64:-}" ;;
+    *) echo "FAIL: unsupported architecture for pinned golangci-lint" >&2; return 1 ;;
+    esac
+    install_pinned_tool golangci-lint "$want" "$sha" \
+      "https://github.com/golangci/golangci-lint/releases/download/v${want}/golangci-lint-${want}-linux-${arch}.tar.gz" \
+      "golangci-lint-${want}-linux-${arch}/golangci-lint"
+    return
+  fi
   if command -v golangci-lint >/dev/null 2>&1; then
     skip "golangci-lint already present"
     return 0
@@ -554,22 +583,90 @@ step_golangci_lint() {
     sh -s -- -b /usr/local/bin
 }
 
+# Optional manifest-derived pins are exact, even if another version is present.
+install_pinned_tool() {
+  local name="$1" want="$2" sha="$3" url="$4" member="$5" download_dir source
+  if [[ ! "$want" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || [[ ! "$sha" =~ ^[a-f0-9]{64}$ ]]; then
+    echo "FAIL: pinned $name requires a concrete version and architecture SHA256" >&2
+    return 1
+  fi
+  download_dir="$(mktemp -d)"
+  source="$download_dir/download"
+  if ! curl -fsSL "$url" -o "$source" ||
+    ! printf '%s  %s\n' "$sha" "$source" | sha256sum -c - >/dev/null; then
+    echo "FAIL: download or SHA256 verification failed for pinned $name $want" >&2
+    rm -r "$download_dir"
+    return 1
+  fi
+  if [ -n "$member" ]; then
+    if ! tar -xzf "$source" -C "$download_dir" "$member"; then
+      echo "FAIL: extracting pinned $name $want" >&2
+      rm -r "$download_dir"
+      return 1
+    fi
+    source="$download_dir/$member"
+  fi
+  if ! install -o root -g root -m 0755 "$source" "/usr/local/bin/$name"; then
+    echo "FAIL: installing pinned $name $want" >&2
+    rm -r "$download_dir"
+    return 1
+  fi
+  rm -r "$download_dir"
+}
+
 step_npm_global() {
   log "creating npm global prefix"
   mkdir -p /usr/local/share/npm-global
 }
 
+# Pinned @playwright/cli version and the Playwright major.minor line it targets.
+# @playwright/cli uses its own 0.1.x release series (not Playwright's 1.x.y);
+# 0.1.17 is the latest release whose playwright/playwright-core dependency
+# tracks the 1.62 line pinned in web/package-lock.json (1.62.1).
+# Keep PLAYWRIGHT_CLI_PLAYWRIGHT_MINOR in sync with web/package-lock.json
+# (enforced by TestToolchainPlaywrightCLIPin in cmd/toolchain_script_contract_test.go).
+PLAYWRIGHT_CLI_VERSION="${PLAYWRIGHT_CLI_VERSION-0.1.17}"
+# shellcheck disable=SC2034 # verified against web/package-lock.json by TestToolchainPlaywrightCLIPin
+PLAYWRIGHT_CLI_PLAYWRIGHT_MINOR="${PLAYWRIGHT_CLI_PLAYWRIGHT_MINOR-1.62}"
+
+# resolve_playwright_cli_version [ver] — validate and print the pinned
+# @playwright/cli semver version. Fails clearly on empty, floating (e.g.
+# "latest", "next"), or non-semver values rather than falling back to @latest.
+resolve_playwright_cli_version() {
+  local ver
+  if [ "$#" -gt 0 ]; then
+    ver="$1"
+  else
+    ver="${PLAYWRIGHT_CLI_VERSION:-}"
+  fi
+  if [ -z "$ver" ]; then
+    echo "FAIL: @playwright/cli version is not set (set PLAYWRIGHT_CLI_VERSION to a concrete semver like 0.1.17)." >&2
+    return 1
+  fi
+  if [[ ! "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+    echo "FAIL: @playwright/cli version '${ver}' must be a concrete semver pin (not a floating tag like 'latest')." >&2
+    return 1
+  fi
+  printf '%s\n' "$ver"
+}
+
 # Global npm tooling. NPM_CONFIG_PREFIX must already be exported by the
 # Dockerfile (ENV cannot be set from here) or these land in the wrong place.
 step_npm_tools() {
-  log "installing global npm tooling"
-  npm install -g chrome-devtools-mcp @playwright/cli@latest
+  local pw_cli_ver
+  if [ "$#" -gt 0 ]; then
+    pw_cli_ver="$(resolve_playwright_cli_version "$1")" || return 1
+  else
+    pw_cli_ver="$(resolve_playwright_cli_version)" || return 1
+  fi
+  log "installing global npm tooling (@playwright/cli@${pw_cli_ver})"
+  npm install -g chrome-devtools-mcp "@playwright/cli@${pw_cli_ver}"
 }
 
 # Baseline Playwright ffmpeg registry revisions: covers Playwright 1.40 (1009)
 # through 1.66 (1013), including web/package-lock.json (1.62 -> 1011) and
-# @playwright/cli (1.66 -> 1013). step_playwright_ffmpeg also inspects the
-# installed @playwright/cli browsers.json so a newer @playwright/cli@latest
+# newer Playwright lines (1.66 -> 1013). step_playwright_ffmpeg also inspects
+# the installed @playwright/cli browsers.json so a bumped @playwright/cli
 # revision is wired automatically at image-build time.
 PLAYWRIGHT_FFMPEG_REVISIONS="1009 1010 1011 1012 1013"
 

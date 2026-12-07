@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/testutil"
 )
 
 func TestCheckMemberConfig_Volumes(t *testing.T) {
@@ -46,12 +47,13 @@ func TestCheckMemberConfig_Volumes(t *testing.T) {
 		{name: "gcs on podman", vol: api.VolumeMount{Type: "gcs", Bucket: "b", Target: "/b"}, runtimeKind: "podman", wantRefused: true, wantReason: "only for agents run on Kubernetes"},
 		{name: "gcs on apple container", vol: api.VolumeMount{Type: "gcs", Bucket: "b", Target: "/b"}, runtimeKind: "container", wantRefused: true, wantReason: "only for agents run on Kubernetes"},
 		{name: "gcs on kubernetes", vol: api.VolumeMount{Type: "gcs", Bucket: "b", Target: "/b"}, runtimeKind: RuntimeKubernetes},
-		{name: "gcs upper case on kubernetes", vol: api.VolumeMount{Type: "GCS", Bucket: "b", Target: "/b"}, runtimeKind: RuntimeKubernetes, wantRefused: true, wantReason: "volume type must be spelled"},
-		{name: "gcs upper case runtime unknown", vol: api.VolumeMount{Type: "GCS", Bucket: "b", Target: "/b"}, wantRefused: true, wantReason: "volume type must be spelled"},
-		{name: "gcs upper case on docker", vol: api.VolumeMount{Type: "GCS", Bucket: "b", Target: "/b"}, runtimeKind: "docker", wantRefused: true, wantReason: "volume type must be spelled"},
-		{name: "gcs mixed case runtime unknown", vol: api.VolumeMount{Type: "Gcs", Bucket: "b", Target: "/b"}, wantRefused: true, wantReason: "volume type must be spelled"},
-		{name: "gcs mixed case on docker", vol: api.VolumeMount{Type: "Gcs", Bucket: "b", Target: "/b"}, runtimeKind: "docker", wantRefused: true, wantReason: "volume type must be spelled"},
-		{name: "gcs padded runtime unknown", vol: api.VolumeMount{Type: " gcs", Bucket: "b", Target: "/b"}, wantRefused: true, wantReason: "volume type must be spelled"},
+		{name: "gcs upper case on kubernetes", vol: api.VolumeMount{Type: "GCS", Bucket: "b", Target: "/b"}, runtimeKind: RuntimeKubernetes},
+		{name: "gcs upper case runtime unknown", vol: api.VolumeMount{Type: "GCS", Bucket: "b", Target: "/b"}},
+		{name: "gcs upper case on docker", vol: api.VolumeMount{Type: "GCS", Bucket: "b", Target: "/b"}, runtimeKind: "docker", wantRefused: true, wantReason: "only for agents run on Kubernetes"},
+		{name: "gcs mixed case runtime unknown", vol: api.VolumeMount{Type: "Gcs", Bucket: "b", Target: "/b"}},
+		{name: "gcs mixed case on docker", vol: api.VolumeMount{Type: "Gcs", Bucket: "b", Target: "/b"}, runtimeKind: "docker", wantRefused: true, wantReason: "only for agents run on Kubernetes"},
+		{name: "gcs padded runtime unknown", vol: api.VolumeMount{Type: " gcs", Bucket: "b", Target: "/b"}},
+		{name: "gcs upper case runtime undetermined", vol: api.VolumeMount{Type: "GCS", Bucket: "b", Target: "/b"}, runtimeKind: RuntimeUndetermined, wantRefused: true, wantReason: "runtime could not be determined"},
 		{name: "gcs runtime unknown", vol: api.VolumeMount{Type: "gcs", Bucket: "b", Target: "/b"}},
 		{name: "gcs runtime undetermined", vol: api.VolumeMount{Type: "gcs", Bucket: "b", Target: "/b"}, runtimeKind: RuntimeUndetermined, wantRefused: true, wantReason: "runtime could not be determined"},
 		{name: "host bind runtime undetermined", vol: api.VolumeMount{Source: "/etc", Target: "/e"}, runtimeKind: RuntimeUndetermined, wantRefused: true, wantReason: "host volumes"},
@@ -215,7 +217,7 @@ func TestCheckMemberEnv_MessageNeverHasValue(t *testing.T) {
 	} {
 		err := CheckMemberEnv(env, Origin{Kind: OriginHarnessConfig, Name: "claude"})
 		if err == nil {
-			t.Fatalf("env %v not refused", env)
+			t.Fatalf("env %s not refused", testutil.FormatEnvMap(env))
 		}
 		if strings.Contains(err.Error(), secret) {
 			t.Errorf("message %q echoes the value", err.Error())

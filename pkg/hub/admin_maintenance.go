@@ -30,9 +30,12 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/apierr"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/maintenance"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/rebuildpreflight"
 	"github.com/GoogleCloudPlatform/scion/pkg/preflight"
+	scionruntime "github.com/GoogleCloudPlatform/scion/pkg/runtime"
+	"github.com/GoogleCloudPlatform/scion/pkg/secret"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/store/entadapter"
 	"github.com/GoogleCloudPlatform/scion/pkg/util/logging"
@@ -137,6 +140,12 @@ func (s *Server) executeMigration(w http.ResponseWriter, r *http.Request, key st
 
 	log.Debug("Execute migration requested", maintenanceLogAttrs(key, "user", user.Email())...)
 
+	if !s.maintenanceOperationAvailable(key) {
+		log.Debug("Migration not available", maintenanceLogAttrs(key)...)
+		writeError(w, http.StatusNotFound, ErrCodeNotFound, "Migration not found", nil)
+		return
+	}
+
 	// Look up the migration.
 	op, err := s.store.GetMaintenanceOperation(ctx, key)
 	if err != nil {
@@ -175,6 +184,10 @@ func (s *Server) executeMigration(w http.ResponseWriter, r *http.Request, key st
 	// than silently starting a real run (ptone/scion#1976).
 	params, err := parseMigrationRunRequest(r)
 	if err != nil {
+		if apierr.IsMaxBytesError(err) {
+			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds maximum size", nil)
+			return
+		}
 		writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, err.Error(), nil)
 		return
 	}
@@ -196,16 +209,36 @@ func (s *Server) executeMigration(w http.ResponseWriter, r *http.Request, key st
 		return
 	}
 
-	// Mark the migration as running.
+	// Mark the migration as running atomically so concurrent requests cannot
+	// both pass the status checks above and launch duplicate migration runs.
 	now := time.Now()
-	op.Status = store.MaintenanceStatusRunning
-	op.StartedAt = &now
-	op.StartedBy = user.Email()
-	if err := s.store.UpdateMaintenanceOperation(ctx, op); err != nil {
+	ownerID := s.InstanceID()
+	allowRerunCompleted := rerunnableMigrations[key] && params["dryRun"] != "true"
+	if err := s.store.ClaimMaintenanceOperationRunning(ctx, key, user.Email(), ownerID, now, allowRerunCompleted); err != nil {
+		if errors.Is(err, store.ErrVersionConflict) {
+			msg := "Migration is already running"
+			if cur, gerr := s.store.GetMaintenanceOperation(ctx, key); gerr == nil && cur.Status == store.MaintenanceStatusCompleted {
+				if params["dryRun"] == "true" && rerunnableMigrations[key] {
+					msg = "Migration already completed; a re-run is idempotent, so run it without dryRun"
+				} else {
+					msg = "Migration already completed"
+				}
+			}
+			writeError(w, http.StatusConflict, ErrCodeConflict, msg, nil)
+			return
+		}
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, ErrCodeNotFound, "Migration not found", nil)
+			return
+		}
 		log.Error("Failed to update migration status", maintenanceLogAttrs(key, "error", err)...)
 		writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "Failed to update migration status", nil)
 		return
 	}
+	op.Status = store.MaintenanceStatusRunning
+	op.StartedAt = &now
+	op.StartedBy = user.Email()
+	op.ClaimedByInstance = ownerID
 
 	log.Info("Migration started", maintenanceLogAttrs(key, "user", user.Email())...)
 
@@ -213,17 +246,21 @@ func (s *Server) executeMigration(w http.ResponseWriter, r *http.Request, key st
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
-				log.Error("Migration executor panicked", maintenanceLogAttrs(key, "panic", fmt.Sprint(r))...)
+				log.Error("Migration executor panicked", maintenanceLogAttrs(key, "panic_type", fmt.Sprintf("%T", r))...)
 				finishedAt := time.Now()
 				op.CompletedAt = &finishedAt
 				op.Status = store.MaintenanceStatusFailed
 				result := map[string]interface{}{
-					"error": fmt.Sprintf("executor panic: %v", r),
+					"error": "executor panic",
 				}
 				resultJSON, _ := json.Marshal(result)
 				op.Result = string(resultJSON)
-				if err := s.store.UpdateMaintenanceOperation(context.Background(), op); err != nil {
-					log.Error("Failed to update migration after panic", maintenanceLogAttrs(key, "error", err)...)
+				if err := s.store.FinishMaintenanceOperation(context.Background(), op, ownerID); err != nil {
+					if errors.Is(err, store.ErrVersionConflict) {
+						log.Warn("Migration claim was reclaimed; outcome not recorded", maintenanceLogAttrs(key, "status", op.Status)...)
+					} else {
+						log.Error("Failed to update migration after panic", maintenanceLogAttrs(key, "error", err)...)
+					}
 				}
 			}
 		}()
@@ -260,8 +297,12 @@ func (s *Server) executeMigration(w http.ResponseWriter, r *http.Request, key st
 			log.Info("Migration completed", maintenanceLogAttrs(key, "status", op.Status)...)
 		}
 
-		if err := s.store.UpdateMaintenanceOperation(context.Background(), op); err != nil {
-			log.Error("Failed to update migration record", maintenanceLogAttrs(key, "error", err)...)
+		if err := s.store.FinishMaintenanceOperation(context.Background(), op, ownerID); err != nil {
+			if errors.Is(err, store.ErrVersionConflict) {
+				log.Warn("Migration claim was reclaimed; outcome not recorded", maintenanceLogAttrs(key, "status", op.Status)...)
+			} else {
+				log.Error("Failed to update migration record", maintenanceLogAttrs(key, "error", err)...)
+			}
 		}
 	}()
 
@@ -280,8 +321,9 @@ func parseMigrationRunRequest(r *http.Request) (map[string]string, error) {
 	var body map[string]interface{}
 	if r.Body != nil {
 		defer func() { _ = r.Body.Close() }()
+		r.Body = http.MaxBytesReader(nil, r.Body, apierr.DefaultMaxJSONBodyBytes)
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
-			return nil, fmt.Errorf("invalid request body: %v", err)
+			return nil, fmt.Errorf("invalid request body: %w", err)
 		}
 	}
 	params := parseMigrationParams(body)
@@ -344,32 +386,20 @@ func (s *Server) resolveMaintenanceExecutor(key string) (MaintenanceExecutor, er
 			return nil, fmt.Errorf("no secret backend configured; cannot run secret migration")
 		}
 		return NewSecretMigrationExecutor(s.store, backend, s.cipher), nil
-	case "applied-config-env-cleanup":
-		return &AppliedConfigEnvCleanupExecutor{
-			Store:         s.store,
-			SecretBackend: s.GetSecretBackend(),
-		}, nil
-	case entadapter.AppliedConfigTZCleanupKey:
-		return &AppliedConfigTZCleanupExecutor{Store: s.store}, nil
-	case entadapter.AutoExposeEnvNormalizeKey:
-		return &AutoExposeEnvNormalizeExecutor{Store: s.store}, nil
-	case entadapter.UTCTimestampNormalizeKey:
-		db, dbDialect := s.storeDB()
-		return &UTCTimestampNormalizeExecutor{DB: db, Dialect: dbDialect}, nil
 	case entadapter.TemplateBlobGCKey:
 		return &TemplateBlobGCExecutor{srv: s}, nil
 	case entadapter.PassthroughTranslationReviewKey:
 		return &PassthroughTranslationReviewExecutor{srv: s}, nil
-	case entadapter.GroupParticipantModeCleanupKey:
-		return &GroupParticipantModeCleanupExecutor{Store: s.store}, nil
 	case entadapter.ProjectStorageMigrateKey:
 		return &ProjectStorageMigrateExecutor{srv: s}, nil
-	case entadapter.ChatStarReconcileKey:
-		return &ChatStarReconcileExecutor{srv: s}, nil
 	case entadapter.ChatRetentionPreviewKey:
 		return &ChatRetentionPreviewExecutor{srv: s}, nil
 	case entadapter.ChatRetentionRunKey:
 		return &ChatRetentionRunExecutor{srv: s}, nil
+	case entadapter.DecisionRetentionPreviewKey:
+		return &DecisionRetentionPreviewExecutor{srv: s}, nil
+	case entadapter.DecisionRetentionRunKey:
+		return &DecisionRetentionRunExecutor{srv: s}, nil
 	case entadapter.NFSOrphanScanKey:
 		return &NFSOrphanScanExecutor{srv: s}, nil
 	case "pull-images":
@@ -446,6 +476,7 @@ func (s *Server) resolveMaintenanceExecutor(key string) (MaintenanceExecutor, er
 			Catalog:        s.updateReleaseCatalog(),
 			Snapshotter:    s.updateSnapshotter(context.Background()),
 			SettingsCheck:  s.requiredSettingsCheck,
+			ConfigPath:     s.config.ConfigPath,
 			PluginDir:      updatePluginDir(),
 			DowngradeFloor: downgradeFloor,
 		}), nil
@@ -496,9 +527,10 @@ func (s *Server) executeOperation(w http.ResponseWriter, r *http.Request, key st
 	// sufficient here, and is preferable to an in-process mutex:
 	//   - It survives a hub restart and works across multiple hub processes,
 	//     whereas a mutex would be lost on restart and scoped to one process.
-	//   - Stale "running" runs left behind by a crash are reset to "failed" by
-	//     AbortRunningMaintenanceOps() at startup, so the guard cannot wedge an
-	//     operation permanently.
+	//   - Stale "running" runs left behind when their owning hub instance is
+	//     gone are reset to "failed" by AbortRunningMaintenanceOps() (at hub
+	//     start and periodically by the maintenance-claim-reaper), so the guard
+	//     cannot wedge an operation permanently.
 	// Operations that install the hub binary (update-binary, rebuild-server)
 	// form one exclusive group: a run of either blocks both. This is a fast
 	// early check; createExclusiveMaintenanceRun repeats it atomically (for
@@ -518,7 +550,11 @@ func (s *Server) executeOperation(w http.ResponseWriter, r *http.Request, key st
 	var body map[string]interface{}
 	if r.Body != nil {
 		defer func() { _ = r.Body.Close() }()
-		_ = json.NewDecoder(r.Body).Decode(&body)
+		r.Body = http.MaxBytesReader(w, r.Body, apierr.DefaultMaxJSONBodyBytes)
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && apierr.IsMaxBytesError(err) {
+			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds maximum size", nil)
+			return
+		}
 	}
 	// Check the request as sent, before the parameter parser trims or
 	// drops anything (for example the branch of a Rebuild from git, or
@@ -643,11 +679,12 @@ func (s *Server) executeOperation(w http.ResponseWriter, r *http.Request, key st
 	runID := api.NewUUID()
 	now := time.Now()
 	run := &store.MaintenanceOperationRun{
-		ID:           runID,
-		OperationKey: key,
-		Status:       store.MaintenanceStatusRunning,
-		StartedAt:    now,
-		StartedBy:    user.Email(),
+		ID:                runID,
+		OperationKey:      key,
+		Status:            store.MaintenanceStatusRunning,
+		StartedAt:         now,
+		StartedBy:         user.Email(),
+		ClaimedByInstance: s.InstanceID(),
 	}
 	// CN5-c: record rerunOf at creation time so F1/F13 banners hold even
 	// before Write 1.
@@ -700,6 +737,8 @@ func (s *Server) executeOperation(w http.ResponseWriter, r *http.Request, key st
 //     forcedBy = override verbatim + {runId} onto the failed run.
 //   - Write 1b: set overrideApplied = true on the forced run and persist.
 func (s *Server) makeMaintenanceCheckpoint(run *store.MaintenanceOperationRun, buf *runLogBuffer, grant *rebuildpreflight.ForceGrant) func(map[string]any) error {
+	ownerID := run.ClaimedByInstance
+	log := s.maintenanceLog
 	return func(result map[string]any) error {
 		ctx, cancel := context.WithTimeout(context.Background(), maintenanceCleanupTimeout)
 		defer cancel()
@@ -716,7 +755,11 @@ func (s *Server) makeMaintenanceCheckpoint(run *store.MaintenanceOperationRun, b
 		}
 		run.Result = enc
 		run.Log = buf.String()
-		if err := s.store.UpdateMaintenanceRun(ctx, run); err != nil {
+		if err := s.store.UpdateRunningMaintenanceRun(ctx, run, ownerID); err != nil {
+			if errors.Is(err, store.ErrVersionConflict) {
+				log.Warn("Operation claim was reclaimed; checkpoint not recorded",
+					maintenanceLogAttrs(run.OperationKey, "run_id", run.ID)...)
+			}
 			return fmt.Errorf("checkpoint write 1: %w", err)
 		}
 
@@ -759,7 +802,11 @@ func (s *Server) makeMaintenanceCheckpoint(run *store.MaintenanceOperationRun, b
 			}
 			run.Result = enc1b
 			run.Log = buf.String()
-			if err := s.store.UpdateMaintenanceRun(ctx, run); err != nil {
+			if err := s.store.UpdateRunningMaintenanceRun(ctx, run, ownerID); err != nil {
+				if errors.Is(err, store.ErrVersionConflict) {
+					log.Warn("Operation claim was reclaimed; checkpoint 1b not recorded",
+						maintenanceLogAttrs(run.OperationKey, "run_id", run.ID)...)
+				}
 				return fmt.Errorf("checkpoint write 1b update: %w", err)
 			}
 		}
@@ -800,15 +847,15 @@ const resultErrorKey = "resultError"
 // panicRunResult is the Result of a run whose executor panicked. RunResult
 // is called inside its own recover, so a panic there cannot crash the hub:
 // the Result then keeps only the error, with resultError "internal", and
-// the recovered value is returned for the caller to log.
-func panicRunResult(executor MaintenanceExecutor, errText string) (result map[string]any, resultPanic any) {
+// the recovered value's Go type is returned for the caller to log.
+func panicRunResult(executor MaintenanceExecutor, errText string) (result map[string]any, resultPanicType string) {
 	defer func() {
 		if r := recover(); r != nil {
 			result = map[string]any{rebuildpreflight.ErrorKey: errText, resultErrorKey: "internal"}
-			resultPanic = r
+			resultPanicType = fmt.Sprintf("%T", r)
 		}
 	}()
-	return rebuildpreflight.MergeFinal(reportedRunResult(executor), errText), nil
+	return rebuildpreflight.MergeFinal(reportedRunResult(executor), errText), ""
 }
 
 // encodeRunResult is a run Result as stored: "" for none, else its JSON. A
@@ -904,10 +951,10 @@ func (s *Server) listMaintenanceOperations(w http.ResponseWriter, r *http.Reques
 			continue
 		}
 		if op.Category == store.MaintenanceCategoryMigration {
-			migrations = append(migrations, toMaintenanceOperationResponse(op))
+			migrations = append(migrations, s.toMaintenanceOperationResponse(op))
 		} else {
 			resp := maintenanceOperationWithLastRunResponse{
-				maintenanceOperationResponse: toMaintenanceOperationResponse(op),
+				maintenanceOperationResponse: s.toMaintenanceOperationResponse(op),
 			}
 
 			// Fetch the most recent run for this operation.
@@ -967,7 +1014,7 @@ func (s *Server) getMaintenanceOperation(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	writeJSON(w, http.StatusOK, toMaintenanceOperationResponse(*op))
+	writeJSON(w, http.StatusOK, s.toMaintenanceOperationResponse(*op))
 }
 
 // Response types for maintenance operations API.
@@ -979,11 +1026,42 @@ type maintenanceOperationResponse struct {
 	Description string      `json:"description"`
 	Category    string      `json:"category"`
 	Status      string      `json:"status"`
+	Applicable  bool        `json:"applicable"`
 	CreatedAt   interface{} `json:"createdAt"`
 	StartedAt   interface{} `json:"startedAt"`
 	CompletedAt interface{} `json:"completedAt"`
 	StartedBy   interface{} `json:"startedBy"`
 	Result      interface{} `json:"result"`
+}
+
+// maintenanceOperationApplicable reports whether operation key applies to this
+// hub's configured environment. Operations whose prerequisites are not
+// configured remain registered and callable via API (where their executors
+// report the missing prerequisite), while the /admin/maintenance UI hides
+// cards marked applicable=false.
+func (s *Server) maintenanceOperationApplicable(key string) bool {
+	switch key {
+	case entadapter.SecretHubIDMigrationKey:
+		_, ok := s.GetSecretBackend().(*secret.GCPBackend)
+		return ok
+	case entadapter.ProjectStorageMigrateKey:
+		return s.workspaceBackendShared()
+	case entadapter.PassthroughTranslationReviewKey:
+		return s.saAssignCheckModeValue() == SAAssignCheckEnforce
+	case "pull-images":
+		if s.maintenanceImageRegistry() == "" {
+			return false
+		}
+		s.mu.RLock()
+		runtimeBin := s.config.MaintenanceConfig.RuntimeBin
+		s.mu.RUnlock()
+		if runtimeBin == "" {
+			runtimeBin = scionruntime.DetectContainerRuntime()
+		}
+		return runtimeBin != ""
+	default:
+		return true
+	}
 }
 
 type maintenanceOperationWithLastRunResponse struct {
@@ -1002,7 +1080,7 @@ type maintenanceRunResponse struct {
 	Log          interface{} `json:"log,omitempty"`
 }
 
-func toMaintenanceOperationResponse(op store.MaintenanceOperation) maintenanceOperationResponse {
+func (s *Server) toMaintenanceOperationResponse(op store.MaintenanceOperation) maintenanceOperationResponse {
 	resp := maintenanceOperationResponse{
 		ID:          op.ID,
 		Key:         op.Key,
@@ -1010,6 +1088,7 @@ func toMaintenanceOperationResponse(op store.MaintenanceOperation) maintenanceOp
 		Description: op.Description,
 		Category:    op.Category,
 		Status:      op.Status,
+		Applicable:  s.maintenanceOperationApplicable(op.Key),
 		CreatedAt:   op.CreatedAt,
 	}
 	if op.StartedAt != nil {

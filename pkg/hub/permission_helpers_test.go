@@ -73,6 +73,11 @@ func loadReferenceConstants(t *testing.T) referenceConstants {
 		}
 		dirs = append(dirs, struct{ path, prefix string }{rel, guardScanPackage(rel) + "."})
 	}
+	type constAlias struct {
+		key    string
+		target string
+	}
+	var aliases []constAlias
 	for _, dir := range dirs {
 		files, err := parseNonTestGoFiles(dir.path)
 		if err != nil {
@@ -92,10 +97,24 @@ func loadReferenceConstants(t *testing.T) referenceConstants {
 						}
 						if v, ok := stringLit(vs.Values[i]); ok {
 							out[dir.prefix+name.Name] = v
+						} else if sel, ok := vs.Values[i].(*ast.SelectorExpr); ok {
+							if pkg, ok := sel.X.(*ast.Ident); ok {
+								aliases = append(aliases, constAlias{
+									key:    dir.prefix + name.Name,
+									target: pkg.Name + "." + sel.Sel.Name,
+								})
+							}
 						}
 					}
 				}
 			}
+		}
+	}
+	// Resolve single-hop const selector aliases (e.g., ScopeX = principal.ScopeX)
+	// against constants loaded above; multi-hop aliases stay unresolved and fail closed.
+	for _, a := range aliases {
+		if v, ok := out[a.target]; ok {
+			out[a.key] = v
 		}
 	}
 	return out
@@ -142,9 +161,9 @@ func parseNonTestGoFiles(dir string) ([]*ast.File, error) {
 // nonRouteCallSites maps a registry row ID to the functions that check it.
 var nonRouteCallSites = map[string][]permissionCallSite{
 	"agent.message": {
-		{"authorize_message.go", "AuthzService.uatMessageGate"},
-		{"authorize_message.go", "AuthzService.messageAncestorProjectAccess"},
-		{"authorize_message.go", "Server.authorizeUserToAgent"},
+		{"internal/authz/authz_message_gates.go", "AuthzService.UatMessageGate"},
+		{"internal/authz/authz_message_gates.go", "AuthzService.MessageAncestorProjectAccess"},
+		{"internal/authorize/authorize_message.go", "AuthorizeService.AuthorizeUserToAgent"},
 	},
 	"hub.auth_reset.execute": {{"agent_scope_reissue.go", "Server.authorizeScopeReissue"}},
 	"hub.admin_mode.update":  {{"admin_mode.go", "Server.handleAdminMaintenance"}},
@@ -158,7 +177,13 @@ var nonRouteCallSites = map[string][]permissionCallSite{
 		{"handlers_access_constraints.go", "Server.canReadConstraintAudit"},
 	},
 	"project.clone":       {{"project_clone.go", "Server.handleProjectClone"}},
+	"project.export":      {{"project_export_handlers.go", "Server.authorizeProjectExport"}},
+	"project.import":      {{"project_import_handlers.go", "Server.authorizeProjectBundleImport"}},
 	"agent.status_update": {{"handlers_agent_lifecycle.go", "Server.updateAgentStatus"}},
+	"rule.author_direct": {
+		{"rule_proposals.go", "Server.agentHoldsDirectRuleAuthoring"},
+		{"firecore_authority.go", "Server.checkRecordedTriggerCreateAuthorityWithStore"},
+	},
 	"project.secret_read": {
 		{"material_runtime.go", "Server.materialRuntimePrecheckAllowViewer"},
 		{"handlers_env_secrets.go", "checkAgentProjectSecretReadScope"},
@@ -168,6 +193,7 @@ var nonRouteCallSites = map[string][]permissionCallSite{
 	"agent.token_refresh": {
 		{"handlers_agents_core.go", "Server.handleAgentTokenRefresh"},
 		{"handlers_agent_messaging.go", "Server.handleAgentGitHubTokenRefresh"},
+		{"jira_token_delivery.go", "Server.handleAgentJiraTokenRefresh"},
 	},
 	"agent.port_forward": {
 		{"port_forward_handlers.go", "Server.authorizePortRegistration"},
@@ -180,10 +206,10 @@ var nonRouteCallSites = map[string][]permissionCallSite{
 	// the GCS link proxy decides it for the stored sending agent.
 	"gcp_service_account.use": {
 		{"handlers_gcp_identity_mint_authority.go", "Server.authorizeAgentGCPMint"},
-		{"authz_resource_parent_ceiling.go", "AuthzService.decideStoredAgentServiceAccountUse"},
+		{"internal/authz/authz_resource_parent_ceiling.go", "AuthzService.DecideStoredAgentServiceAccountUse"},
 	},
 	"github_trigger.comment": {
-		{"trigger_authz.go", "Server.authorizeGitHubCommentAuthoringPermission"},
+		{"action_github_comment.go", "Server.authorizeGitHubCommentAuthoringPermission"},
 		{"action_github_comment.go", "Server.authorizeGitHubCommentFire"},
 	},
 }

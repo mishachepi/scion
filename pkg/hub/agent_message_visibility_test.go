@@ -54,10 +54,10 @@ func TestSSEHandler_AgentMessagesFollowHistoryRule(t *testing.T) {
 		{ID: "to-other", ProjectID: projectID, AgentID: agentID, Channel: "web",
 			Sender: "agent:a", SenderID: agentID, Recipient: "user:" + other, RecipientID: other},
 		// Legacy agent:<slug> thread with another user.
-		{ID: "legacy-thread", ProjectID: projectID, AgentID: agentID, Channel: "web", ThreadID: "agent:a",
+		{ID: "legacy-thread", ProjectID: projectID, AgentID: agentID, Channel: "web",
 			Sender: "agent:a", SenderID: agentID, Recipient: "user:" + other, RecipientID: other},
 		// DM with another user relayed from another channel.
-		{ID: "relayed-dm", ProjectID: projectID, AgentID: agentID, Channel: "slack", ThreadID: "C123:1700000000.0001",
+		{ID: "relayed-dm", ProjectID: projectID, AgentID: agentID, Channel: "slack",
 			Sender: "user:" + other, SenderID: other, Recipient: "agent:a", RecipientID: agentID},
 		{ID: "relayed-reply", ProjectID: projectID, AgentID: agentID, Channel: "slack",
 			Sender: "agent:a", SenderID: agentID, Recipient: "user:" + other, RecipientID: other},
@@ -304,7 +304,7 @@ func TestAgentMessagesStream_ConversationSettingOwnDM(t *testing.T) {
 func TestAgentStreamConversation(t *testing.T) {
 	calls := 0
 	current := ""
-	c := &agentStreamConversation{enabled: true, resolve: func() (string, error) {
+	c := &agentStreamConversation{resolve: func() (string, error) {
 		calls++
 		return current, nil
 	}}
@@ -322,9 +322,8 @@ func TestAgentStreamConversation(t *testing.T) {
 	assert.False(t, c.includes("conv-2", true))
 	assert.Equal(t, 2, calls)
 
-	failing := &agentStreamConversation{enabled: true, resolve: func() (string, error) {
+	failing := &agentStreamConversation{resolve: func() (string, error) {
 		return "", errors.New("lookup failed")
 	}}
 	assert.False(t, failing.includes("conv-1", true))
-	assert.True(t, (&agentStreamConversation{}).includes("", false), "setting off: no filter")
 }

@@ -431,18 +431,15 @@ func decodeJSONCanonical(data []byte) (interface{}, error) {
 	return doc, nil
 }
 
-// ValidateTemplateAgentConfig validates a template's agent config file the way
-// the runtime reads it. name is the file name (selects YAML vs JSON).
-//
-// Empty, comments-only, or null-root files return no findings, matching
-// LoadConfig and ParseScionAgentConfig. YAML files normalize top-level
-// hyphenated keys to underscored keys before validation; JSON files recursively
-// canonicalize schema-declared object keys in document order using Unicode
-// simple case folding (strings.EqualFold), matching encoding/json.
-func ValidateTemplateAgentConfig(name string, data []byte) ([]ValidationError, error) {
-	const schemaVersion = "1"
-	schemaPath := agentSchemaFiles[schemaVersion]
+// reservedTemplateMCPServerNames maps MCP server names reserved for Hub
+// auto-injection to a human-readable warning reason. Templates should not
+// define these names because Hub-injected entries sit in the override position
+// at MergeScionConfig and overwrite template entries.
+var reservedTemplateMCPServerNames = map[string]string{
+	"scion-jira": "reserved for Hub auto-injection (overridden at dispatch)",
+}
 
+func parseTemplateAgentConfigDoc(name string, data []byte) (interface{}, error) {
 	var doc interface{}
 	ext := strings.ToLower(filepath.Ext(name))
 	if ext == ".yaml" || ext == ".yml" {
@@ -460,26 +457,105 @@ func ValidateTemplateAgentConfig(name string, data []byte) ([]ValidationError, e
 		if doc == nil {
 			return nil, nil
 		}
-		doc = convertYAMLToJSON(doc)
-	} else {
-		if len(bytes.TrimSpace(data)) == 0 {
-			return nil, nil
-		}
-		var err error
-		doc, err = decodeJSONCanonical(data)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse agent config %s: %w", name, err)
-		}
-		if doc == nil {
-			return nil, nil
-		}
+		return convertYAMLToJSON(doc), nil
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil, nil
+	}
+	var err error
+	doc, err = decodeJSONCanonical(data)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse agent config %s: %w", name, err)
+	}
+	return doc, nil
+}
+
+// ValidateTemplateAgentConfig validates a template's agent config file the way
+// the runtime reads it. name is the file name (selects YAML vs JSON).
+//
+// Empty, comments-only, or null-root files return no findings, matching
+// LoadConfig and ParseScionAgentConfig. YAML files normalize top-level
+// hyphenated keys to underscored keys before validation; JSON files recursively
+// canonicalize schema-declared object keys in document order using Unicode
+// simple case folding (strings.EqualFold), matching encoding/json.
+func ValidateTemplateAgentConfig(name string, data []byte) ([]ValidationError, error) {
+	const schemaVersion = "1"
+	schemaPath := agentSchemaFiles[schemaVersion]
+
+	doc, err := parseTemplateAgentConfigDoc(name, data)
+	if err != nil || doc == nil {
+		return nil, err
 	}
 
 	schemaData, err := schemasFS.ReadFile(schemaPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read embedded schema: %w", err)
 	}
-	return validateDocAgainstSchemaJSON(doc, schemaPath, schemaData)
+	schemaFindings, err := validateDocAgainstSchemaJSON(doc, schemaPath, schemaData)
+	if err != nil {
+		return nil, err
+	}
+	preflightFindings, preflightErr := ValidateTemplatePreflightBytes(name, data)
+	if preflightErr != nil {
+		if len(schemaFindings) > 0 {
+			return schemaFindings, nil
+		}
+		return nil, preflightErr
+	}
+	if len(preflightFindings) == 0 {
+		return schemaFindings, nil
+	}
+	seen := make(map[string]bool, len(schemaFindings))
+	for _, f := range schemaFindings {
+		seen[f.Path] = true
+		if i := strings.IndexByte(f.Path, '/'); i > 0 {
+			seen[f.Path[:i]] = true
+		}
+	}
+	for _, pf := range preflightFindings {
+		if !seen[pf.Path] {
+			schemaFindings = append(schemaFindings, pf)
+		}
+	}
+	return schemaFindings, nil
+}
+
+// TemplateAgentConfigWarnings returns non-fatal warnings for a template's
+// effective agent config file (YAML or JSON), such as defining a reserved
+// mcp_servers name. Unparseable or empty files return nil (handled by
+// ValidateTemplateAgentConfig).
+func TemplateAgentConfigWarnings(name string, data []byte) []string {
+	doc, err := parseTemplateAgentConfigDoc(name, data)
+	if err != nil || doc == nil {
+		return nil
+	}
+	obj, ok := doc.(map[string]interface{})
+	if !ok {
+		return nil
+	}
+	rawMCP, ok := obj["mcp_servers"]
+	if !ok {
+		return nil
+	}
+	mcpMap, ok := rawMCP.(map[string]interface{})
+	if !ok || len(mcpMap) == 0 {
+		return nil
+	}
+	var names []string
+	for k := range mcpMap {
+		if _, reserved := reservedTemplateMCPServerNames[k]; reserved {
+			names = append(names, k)
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	sort.Strings(names)
+	warnings := make([]string, 0, len(names))
+	for _, srvName := range names {
+		warnings = append(warnings, fmt.Sprintf("mcp_servers/%s: %s", srvName, reservedTemplateMCPServerNames[srvName]))
+	}
+	return warnings
 }
 
 const maxFormattedAgentConfigFindings = 5
@@ -526,7 +602,7 @@ func ValidateHarnessConfig(data []byte) ([]ValidationError, error) {
 // TestHarnessConfigs_ValidateAgainstPre3698Schema).
 func validateHarnessConfigWith(data []byte, validateSettings func([]byte) ([]ValidationError, error)) ([]ValidationError, error) {
 	var doc interface{}
-	if err := yaml.Unmarshal(data, &doc); err != nil {
+	if err := unmarshalSettingsYAML(data, &doc); err != nil {
 		return nil, fmt.Errorf("failed to parse harness config: %w", err)
 	}
 
@@ -609,14 +685,14 @@ func validateDocAgainstSchemaJSON(doc interface{}, schemaPath string, schemaData
 	}
 
 	// Extract validation errors.
-	return extractValidationErrors(err), nil
+	return ExtractValidationErrors(err), nil
 }
 
-// extractValidationErrors converts jsonschema validation errors into our
+// ExtractValidationErrors converts jsonschema validation errors into our
 // ValidationError type using the DetailedOutput tree so wrapper units with
 // child errors (such as "validation failed") are dropped and leaf findings
 // name the specific failing field.
-func extractValidationErrors(err error) []ValidationError {
+func ExtractValidationErrors(err error) []ValidationError {
 	validationErr, ok := err.(*jsonschema.ValidationError)
 	if !ok {
 		return []ValidationError{{Message: err.Error()}}

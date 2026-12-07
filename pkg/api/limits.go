@@ -17,6 +17,37 @@ package api
 import (
 	"fmt"
 	"strconv"
+	"time"
+)
+
+// Duration backstop constants (ptone/scion#9372).
+const (
+	// LabelRunDeadline is the container label (Docker/Podman/Apple/Cloud Run
+	// Sandbox) or resource annotation (Kubernetes/Cloud Run Instances) storing
+	// an agent run's absolute UTC RFC3339 deadline for the broker backstop.
+	LabelRunDeadline = "scion.dev/run-deadline"
+
+	// DurationBackstopGrace is the cooperative shutdown grace added on top of
+	// effective max_duration, matching limitsExceededStopGrace so sciontool's
+	// clean exit-10 path normally wins before the broker hard stop fires.
+	DurationBackstopGrace = 2 * time.Minute
+
+	// DurationBackstopStartupAllowance covers image pull, container/pod/instance
+	// creation, in-container git clone, and pre-start hooks that execute before
+	// sciontool arms its own max_duration timer, so slow startups do not cause
+	// the broker backstop (or Kubernetes activeDeadlineSeconds) to fire ahead
+	// of sciontool.
+	DurationBackstopStartupAllowance = 10 * time.Minute
+
+	// DurationBackstopTotalGrace is the total grace added to effective
+	// max_duration (2m cooperative grace + 10m startup allowance = 12m) when
+	// stamping scion.dev/run-deadline and Kubernetes spec.activeDeadlineSeconds.
+	DurationBackstopTotalGrace = DurationBackstopGrace + DurationBackstopStartupAllowance
+
+	// ReasonMaxDurationBackstop is the status message / reason reported when
+	// the broker backstop (or Kubernetes activeDeadlineSeconds) terminates an
+	// expired run.
+	ReasonMaxDurationBackstop = "max_duration_backstop"
 )
 
 // Count limits (ScionConfig.MaxTurns and MaxModelCalls) are optional typed
@@ -77,6 +108,17 @@ func ValidateCountLimit(key string, p *int) error {
 	return nil
 }
 
+// ValidateDurationLimit rejects a duration string that fails ParseDuration
+// (negative, whitespace-padded, whitespace-only, or malformed). Empty ""
+// (inherit/unset), "0"/"0s" (explicit no limit), and positive Go durations
+// are valid.
+func ValidateDurationLimit(key, s string) error {
+	if _, err := ParseDuration(s); err != nil {
+		return fmt.Errorf("%s must be a non-negative duration (e.g., \"30m\", \"2h\", or \"0\" for no limit): %w", key, err)
+	}
+	return nil
+}
+
 // TurnLimit returns the effective turn limit of c (see CountLimit).
 func (c *ScionConfig) TurnLimit() (n int, limited bool) {
 	if c == nil {
@@ -101,4 +143,32 @@ func FormatCountLimit(p *int) string {
 		return "unset"
 	}
 	return strconv.Itoa(*p)
+}
+
+// LimitCeilings carries Hub-operator upper bounds on agent run limits.
+// A zero count or empty duration means no ceiling for that field.
+// When a ceiling is set (> 0), effective limits are clamped into [1, ceiling]:
+// explicit 0 / "0" (unlimited) and unset values are clamped/filled to the
+// ceiling.
+type LimitCeilings struct {
+	MaxTurns      int    `json:"maxTurns,omitempty"`
+	MaxModelCalls int    `json:"maxModelCalls,omitempty"`
+	MaxDuration   string `json:"maxDuration,omitempty"`
+}
+
+// IsEmpty reports whether no ceiling is set. Safe on a nil receiver.
+func (c *LimitCeilings) IsEmpty() bool {
+	if c == nil {
+		return true
+	}
+	return c.MaxTurns <= 0 && c.MaxModelCalls <= 0 && c.MaxDuration == ""
+}
+
+// Clone returns a copy of c, or nil when c is nil.
+func (c *LimitCeilings) Clone() *LimitCeilings {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	return &cp
 }

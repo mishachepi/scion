@@ -27,9 +27,11 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/authzop"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/permissions"
+	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/stretchr/testify/require"
 )
 
@@ -51,6 +53,38 @@ var bearerMatrixExclusions = map[liveInventoryKey]bearerMatrixExclusion{
 		Reason: "the route answers 404 while the hub.flat_runtime_brokers experiment is off, as in this fixture, and for a Runtime Broker that never reported a conversion plan, so the admitting token cannot reach a target here. The dedicated test enables the experiment, stores a plan from the broker's heartbeat and drives the route with a broker:read token and a token without it",
 		Pin:    "TestConversionPlanGet_ScopedTokens",
 	},
+	{OperationID: "inbox.conversation.delete", Method: "DELETE", Pattern: "/api/v1/conversations/{id}"}: {
+		Reason: "the route answers 404 while the hub.conversation_lifecycle experiment is off, as in this fixture, so the admitting token cannot reach the handler here. The dedicated test enables hub.conversation_lifecycle and drives DELETE with session, agent, non-participant, and scoped UATs carrying and lacking inbox:write and matching/mismatched project boundaries",
+		Pin:    "TestConversationLifecycle_DeleteDM_AuthzMatrix",
+	},
+	{OperationID: "inbox.conversation.archive", Method: "POST", Pattern: "/api/v1/conversations/{id}/archive"}: {
+		Reason: "the route answers 404 while the hub.conversation_lifecycle experiment is off, as in this fixture, so the admitting token cannot reach the handler here. The dedicated test enables hub.conversation_lifecycle and drives POST /archive with session, agent, non-participant, and scoped UATs carrying and lacking inbox:write",
+		Pin:    "TestConversationLifecycle_ArchiveUnarchive_AuthzMatrix",
+	},
+	{OperationID: "inbox.conversation.archive", Method: "POST", Pattern: "/api/v1/conversations/{id}/unarchive"}: {
+		Reason: "the route answers 404 while the hub.conversation_lifecycle experiment is off, as in this fixture, so the admitting token cannot reach the handler here. The dedicated test enables hub.conversation_lifecycle and drives POST /unarchive with session, agent, non-participant, and scoped UATs carrying and lacking inbox:write",
+		Pin:    "TestConversationLifecycle_ArchiveUnarchive_AuthzMatrix",
+	},
+	{OperationID: "inbox.conversation.bulk", Method: "POST", Pattern: "/api/v1/conversations/bulk"}: {
+		Reason: "the route answers 404 while the hub.conversation_lifecycle experiment is off, as in this fixture, so the admitting token cannot reach the handler here. The dedicated test enables hub.conversation_lifecycle and drives POST /bulk with session, agent, project viewer without chat_post, and scoped UATs carrying and lacking inbox:write and matching/mismatched project boundaries",
+		Pin:    "TestConversationLifecycle_Bulk_AuthzMatrix",
+	},
+	{OperationID: "chat.reaction.add", Method: "PUT", Pattern: "/api/v1/conversations/{id}/messages/{messageId}/reactions/{emoji}"}: {
+		Reason: "the route answers 404 experiment_disabled while the web.chat_reactions experiment is off, as in this fixture, so the admitting token cannot reach the handler here. The dedicated test enables web.chat_reactions and drives PUT with session, read-only member, agent, non-participant, and scoped UATs carrying and lacking inbox:write and matching/mismatched project boundaries",
+		Pin:    "TestChatReactions_AuthzAndErrors",
+	},
+	{OperationID: "chat.reaction.remove", Method: "DELETE", Pattern: "/api/v1/conversations/{id}/messages/{messageId}/reactions/{emoji}"}: {
+		Reason: "the route answers 404 experiment_disabled while the web.chat_reactions experiment is off, as in this fixture, so the admitting token cannot reach the handler here. The dedicated test enables web.chat_reactions and drives DELETE with session, read-only member, agent, non-participant, and scoped UATs carrying and lacking inbox:write and matching/mismatched project boundaries",
+		Pin:    "TestChatReactions_AuthzAndErrors",
+	},
+	{OperationID: "chat.reaction.list.group", Method: "GET", Pattern: "/api/v1/conversations/{id}/messages/{messageId}/reactions"}: {
+		Reason: "the route answers 404 experiment_disabled while the web.chat_reactions experiment is off, as in this fixture, so the admitting token cannot reach the handler here. The dedicated test enables web.chat_reactions and drives GET on a project thread with session, read-only member, agent, non-participant, and scoped UATs carrying and lacking project:read and matching/mismatched project boundaries",
+		Pin:    "TestChatReactions_GetDetailRoute",
+	},
+	{OperationID: "chat.reaction.list.direct", Method: "GET", Pattern: "/api/v1/conversations/{id}/messages/{messageId}/reactions"}: {
+		Reason: "the route answers 404 experiment_disabled while the web.chat_reactions experiment is off, as in this fixture, so the admitting token cannot reach the handler here. The dedicated test enables web.chat_reactions and drives GET on a direct conversation with scoped UATs carrying and lacking inbox:read",
+		Pin:    "TestChatReactions_GetDetailRoute",
+	},
 	{OperationID: "hub.githubapp.read", Method: "GET", Pattern: "/api/v1/github-app/repo-routing"}: {
 		Reason: "the route answers 404 while the hub.github_triggers experiment is off, as in this fixture, so the admitting token cannot reach the handler here. The dedicated test enables the experiment and drives GET, PUT and DELETE with hub- and project-boundary tokens carrying and lacking hub_github_app:read and hub_github_app:update",
 		Pin:    "TestGitHubAppRepoRouting_ScopedTokens",
@@ -58,6 +92,22 @@ var bearerMatrixExclusions = map[liveInventoryKey]bearerMatrixExclusion{
 	{OperationID: "hub.githubapp.update", Method: "PUT", Pattern: "/api/v1/github-app/repo-routing/{owner}/{repo}"}: {
 		Reason: "the route answers 404 while the hub.github_triggers experiment is off, as in this fixture, so the admitting token cannot reach the handler here. The dedicated test enables the experiment and drives GET, PUT and DELETE with hub- and project-boundary tokens carrying and lacking hub_github_app:read and hub_github_app:update",
 		Pin:    "TestGitHubAppRepoRouting_ScopedTokens",
+	},
+	{OperationID: "project.workspacemigrate", Method: "POST", Pattern: "/api/v1/projects/{id}/workspace-migrations"}: {
+		Reason: "the route answers 404 while the hub.workspace_migration experiment is off, as in this fixture, so the admitting token cannot reach the handler here. The dedicated test enables hub.workspace_migration and drives POST with project.update authorization",
+		Pin:    "TestProjectWorkspaceMigration_FullFlowAndGuards",
+	},
+	{OperationID: "project.workspacemigrate", Method: "GET", Pattern: "/api/v1/projects/{id}/workspace-migrations/latest"}: {
+		Reason: "the route answers 404 while the hub.workspace_migration experiment is off, as in this fixture, so the admitting token cannot reach the handler here. The dedicated test enables hub.workspace_migration and drives GET with project.update authorization",
+		Pin:    "TestProjectWorkspaceMigration_FullFlowAndGuards",
+	},
+	{OperationID: "hub.workspacemigrate.resolve", Method: "POST", Pattern: "/api/v1/projects/{id}/workspace-migrations/{mid}/resolve"}: {
+		Reason: "the route answers 404 while the hub.workspace_migration experiment is off, as in this fixture, so the session-only check is not reached here. The dedicated test enables hub.workspace_migration and drives POST with admin session, non-admin session, and scoped UAT",
+		Pin:    "TestProjectWorkspaceMigration_ResolveAndReconciler",
+	},
+	{OperationID: "project.workspacemigrate", Method: "POST", Pattern: "/api/v1/projects/{id}/workspace-migrations/{mid}/reincarnate"}: {
+		Reason: "the route answers 404 while the hub.workspace_migration experiment is off, as in this fixture, so the admitting token cannot reach the handler here. The dedicated test enables hub.workspace_migration and drives POST with project.update authorization",
+		Pin:    "TestProjectWorkspaceMigration_BatchReincarnate",
 	},
 	{OperationID: "hub.githubapp.update", Method: "DELETE", Pattern: "/api/v1/github-app/repo-routing/{owner}/{repo}"}: {
 		Reason: "the route answers 404 while the hub.github_triggers experiment is off, as in this fixture, so the admitting token cannot reach the handler here. The dedicated test enables the experiment and drives GET, PUT and DELETE with hub- and project-boundary tokens carrying and lacking hub_github_app:read and hub_github_app:update",
@@ -70,6 +120,50 @@ var bearerMatrixExclusions = map[liveInventoryKey]bearerMatrixExclusion{
 	{OperationID: "project.triggersources.github.update", Method: "PUT", Pattern: "/api/v1/projects/{id}/trigger-sources/github"}: {
 		Reason: "the route answers 404 while the hub.github_triggers experiment is off, as in this fixture, so the admitting token cannot reach the handler here. The dedicated test enables the experiment and drives GET and PUT with project- and hub-boundary tokens carrying and lacking project:read and github_trigger:configure",
 		Pin:    "TestProjectGitHubTriggerSettings_ScopedTokens",
+	},
+	{OperationID: "project.triggersources.jira.read", Method: "GET", Pattern: "/api/v1/projects/{id}/trigger-sources/jira"}: {
+		Reason: "the route answers 404 while the hub.jira_triggers experiment is off, as in this fixture, so the admitting token cannot reach the handler here. The dedicated test enables the experiment and drives GET and PUT with project- and hub-boundary tokens carrying and lacking project:read and project:update, cross-project tokens, viewer/non-member RBAC, and visitors",
+		Pin:    "TestProjectJiraTriggerSettings_ScopedTokensAndRBAC",
+	},
+	{OperationID: "project.triggersources.jira.update", Method: "PUT", Pattern: "/api/v1/projects/{id}/trigger-sources/jira"}: {
+		Reason: "the route answers 404 while the hub.jira_triggers experiment is off, as in this fixture, so the admitting token cannot reach the handler here. The dedicated test enables the experiment and drives GET and PUT with project- and hub-boundary tokens carrying and lacking project:read and project:update, cross-project tokens, viewer/non-member RBAC, and visitors",
+		Pin:    "TestProjectJiraTriggerSettings_ScopedTokensAndRBAC",
+	},
+	{OperationID: "trigger.github.options.read", Method: "GET", Pattern: "/api/v1/projects/{id}/github/options"}: {
+		Reason: "the route answers 404 while the hub.github_triggers experiment is off, as in this fixture, so the admitting token cannot reach the handler here. The dedicated test enables the experiment and drives GET with project- and hub-boundary tokens carrying and lacking trigger:create",
+		Pin:    "TestProjectGitHubOptions_ScopedTokens",
+	},
+	{OperationID: "project.github.write", Method: "PUT", Pattern: "/api/v1/projects/{id}/github-extra-repos"}: {
+		Reason: "the route answers 404 while the hub.github_extra_repos experiment is off, as in this fixture, so the admitting token cannot reach the handler here. The dedicated test enables the experiment and drives PUT with project- and hub-boundary UATs carrying and lacking project:update and hub_github_app:update across project_admin and hub_admin policies",
+		Pin:    "TestGitHubExtraRepos_ScopedTokens",
+	},
+	{OperationID: "project.github.write", Method: "DELETE", Pattern: "/api/v1/projects/{id}/github-extra-repos"}: {
+		Reason: "the route answers 404 while the hub.github_extra_repos experiment is off, as in this fixture, so the admitting token cannot reach the handler here. The dedicated test enables the experiment and drives DELETE with project- and hub-boundary UATs carrying and lacking project:update",
+		Pin:    "TestGitHubExtraRepos_ScopedTokens",
+	},
+	{OperationID: "project.github.read", Method: "GET", Pattern: "/api/v1/projects/{id}/git/ssh-key"}: {
+		Reason: "the route answers 404 while the git.project_ssh_key experiment is off, as in this fixture, so the admitting token cannot reach the handler here. Dedicated tests enable the experiment and cover project-read and project-admin authz",
+		Pin:    "TestProjectGitSSHKey_AuthzNonAdminCannotMutate",
+	},
+	{OperationID: "project.github.read", Method: "GET", Pattern: "/api/v1/projects/{id}/git/ssh-known-hosts"}: {
+		Reason: "the route answers 404 while the git.project_ssh_key experiment is off, as in this fixture, so the admitting token cannot reach the handler here. Dedicated tests enable the experiment and cover project-read and project-admin authz",
+		Pin:    "TestProjectGitSSHKey_AuthzNonAdminCannotMutate",
+	},
+	{OperationID: "project.github.write", Method: "PUT", Pattern: "/api/v1/projects/{id}/git/ssh-key"}: {
+		Reason: "the route answers 404 while the git.project_ssh_key experiment is off, as in this fixture, so the admitting token cannot reach the handler here. Dedicated tests enable the experiment and cover project-admin authz",
+		Pin:    "TestProjectGitSSHKey_AuthzNonAdminCannotMutate",
+	},
+	{OperationID: "project.github.write", Method: "DELETE", Pattern: "/api/v1/projects/{id}/git/ssh-key"}: {
+		Reason: "the route answers 404 while the git.project_ssh_key experiment is off, as in this fixture, so the admitting token cannot reach the handler here. Dedicated tests enable the experiment and cover project-admin authz",
+		Pin:    "TestProjectGitSSHKey_AuthzNonAdminCannotMutate",
+	},
+	{OperationID: "project.github.write", Method: "PUT", Pattern: "/api/v1/projects/{id}/git/ssh-known-hosts"}: {
+		Reason: "the route answers 404 while the git.project_ssh_key experiment is off, as in this fixture, so the admitting token cannot reach the handler here. Dedicated tests enable the experiment and cover project-admin authz",
+		Pin:    "TestProjectGitSSHKey_AuthzNonAdminCannotMutate",
+	},
+	{OperationID: "project.github.write", Method: "POST", Pattern: "/api/v1/projects/{id}/git/ssh-known-hosts/scan"}: {
+		Reason: "the route answers 404 while the git.project_ssh_key experiment is off, as in this fixture, so the admitting token cannot reach the handler here. Dedicated tests enable the experiment and cover project-admin authz",
+		Pin:    "TestProjectGitSSHKey_AuthzNonAdminCannotMutate",
 	},
 	{OperationID: "role.binding.effectivepermissions", Method: "GET", Pattern: "/api/v1/admin/effective-permissions"}: {
 		Reason: "the route answers 404 while the hub.effective_permissions experiment is off, as in this fixture, so the admitting token cannot reach the handler here. The dedicated test enables the experiment and drives GET and HEAD with hub- and project-boundary tokens carrying and lacking role_binding:read",
@@ -131,6 +225,14 @@ var bearerMatrixExclusions = map[liveInventoryKey]bearerMatrixExclusion{
 		Reason: "a token acts on membership only through its holder's project role, and the fixture super-admin holds no role in the fixture project. The dedicated test drives the route with real tokens on both boundaries and with the holder's session",
 		Pin:    "TestMembershipToken_SelectorAndBoundaryPerRoute",
 	},
+	{OperationID: "project.membership.rolebinding.replace", Method: "POST", Pattern: "/api/v1/admin/role-bindings/replace"}: {
+		Reason: "a token acts on membership only through its holder's project role, and the fixture super-admin holds no role in the fixture project; a grant also needs selectors for every permission of the granted role (CanDelegate). The dedicated test drives the route with real tokens and with the holder's session",
+		Pin:    "TestAdminRoleBindingReplace_ProjectBuiltIn",
+	},
+	{OperationID: "role.binding.replace", Method: "POST", Pattern: "/api/v1/admin/role-bindings/replace"}: {
+		Reason: "atomic replacement requires both role_binding:delete and role_binding:create together (a single-scope token with only role_binding:create is refused with 403), and system-scoped replacements are session-only via CanDelegate. The dedicated test drives the route with real tokens and sessions",
+		Pin:    "TestAdminRoleBindingReplace_SystemScopeAndInvariants",
+	},
 	{OperationID: "project.lifecycle.create", Method: "POST", Pattern: "/api/v1/projects"}: {
 		Reason: "the creator is bound to the seeded project-owner role, and a token must cover every permission of that role, some of which have no selector; the dedicated test narrows the owner role to permissions with selectors and drives the route with real tokens on both boundaries and with the holder's session",
 		Pin:    "TestProjectCreateToken_RequiresCreateSelectorAndHubBoundary",
@@ -140,8 +242,20 @@ var bearerMatrixExclusions = map[liveInventoryKey]bearerMatrixExclusion{
 		Pin:    "TestProjectRegisterToken_EnforcesProjectCreate",
 	},
 	{OperationID: "project.clone", Method: "POST", Pattern: "/api/v1/projects/{id}/clone"}: {
-		Reason: "a clone needs project:read, project:clone and project:create together, the creator is bound to the seeded project-owner role (some of its permissions have no selector), and only a super-admin who is a member of the source project can mint project:clone; the dedicated test sets this up and drives the route with real tokens and with the holder's session",
+		Reason: "a clone needs project:update, project:clone and project:create together, the creator is bound to the seeded project-owner role (some of its permissions have no selector), and only a super-admin can mint project:clone; the dedicated test sets this up and drives the route with real tokens and with the holder's session",
 		Pin:    "TestProjectCloneToken_RequiresSourceReadCloneAndCreate",
+	},
+	{OperationID: "project.export", Method: "GET", Pattern: "/api/v1/projects/{id}/export-inventory"}: {
+		Reason: "project export-inventory requires both project:update and project:export on a scoped token; the single-selector matrix cannot satisfy both at once, so TestProjectBundle_ScopedTokenAuthz pins the token ceiling and boundary checks directly",
+		Pin:    "TestProjectBundle_ScopedTokenAuthz",
+	},
+	{OperationID: "project.export", Method: "POST", Pattern: "/api/v1/projects/{id}/export"}: {
+		Reason: "project export requires both project:update and project:export on a scoped token; the single-selector matrix cannot satisfy both at once, so TestProjectBundle_ScopedTokenAuthz pins the token ceiling and boundary checks directly",
+		Pin:    "TestProjectBundle_ScopedTokenAuthz",
+	},
+	{OperationID: "project.import", Method: "POST", Pattern: "/api/v1/projects/import"}: {
+		Reason: "project import requires both project:create and project:import on a hub-boundary scoped token; the single-selector matrix cannot satisfy both at once, so TestProjectBundle_ScopedTokenAuthz pins the token ceiling and boundary checks directly",
+		Pin:    "TestProjectBundle_ScopedTokenAuthz",
 	},
 	{OperationID: "project.lifecycle.delete", Method: "DELETE", Pattern: "/api/v1/projects/{id}"}: {
 		Reason: "project.delete has no token selector, so a token is refused by the deletion service's base permission check (403 project_delete_forbidden) before its session-only credential step is reached; the session-only step and its IRREVERSIBLE_CASCADE reason are pinned at the service",
@@ -215,6 +329,34 @@ var bearerMatrixExclusions = map[liveInventoryKey]bearerMatrixExclusion{
 		Reason: "the default seeded scheduledEvent is a message event (404), and reading exec output requires both scheduled_event:read and live agent:attach on the target agent; the pin drives the full principal and UAT-scope matrix on a real capture run",
 		Pin:    "TestScheduledResponses_RouteEnumerationGuard",
 	},
+	{OperationID: "project.systemoneinstances.read", Method: "GET", Pattern: "/api/v1/projects/{id}/system-one/instances"}: {
+		Reason: "the route answers 404 while the hub.system_one experiment is off, as in this fixture; the dedicated test enables the experiment and drives the full credential and role matrix",
+		Pin:    "TestProjectSystemOneInstances_AuthzMatrixAndExperimentGate",
+	},
+	{OperationID: "project.systemoneinstances.manage", Method: "PUT", Pattern: "/api/v1/projects/{id}/system-one/instances"}: {
+		Reason: "404 while hub.system_one is off in this fixture, and management also requires active project owner/admin or unscoped local hub admin on the underlying user; the dedicated test enables the experiment and drives the full credential and role matrix",
+		Pin:    "TestProjectSystemOneInstances_AuthzMatrixAndExperimentGate",
+	},
+	{OperationID: "project.systemoneinstances.manage", Method: "PUT", Pattern: "/api/v1/projects/{id}/system-one/instances/{name}"}: {
+		Reason: "404 while hub.system_one is off in this fixture, and management also requires active project owner/admin or unscoped local hub admin on the underlying user; the dedicated test enables the experiment and drives the full credential and role matrix",
+		Pin:    "TestProjectSystemOneInstances_AuthzMatrixAndExperimentGate",
+	},
+	{OperationID: "project.systemoneinstances.manage", Method: "DELETE", Pattern: "/api/v1/projects/{id}/system-one/instances/{name}"}: {
+		Reason: "404 while hub.system_one is off in this fixture, and management also requires active project owner/admin or unscoped local hub admin on the underlying user; the dedicated test enables the experiment and drives the full credential and role matrix",
+		Pin:    "TestProjectSystemOneInstances_AuthzMatrixAndExperimentGate",
+	},
+	{OperationID: "project.systemoneinstances.available", Method: "GET", Pattern: "/api/v1/projects/{id}/system-one/available-instances"}: {
+		Reason: "404 while hub.system_one or hub.message_policies is off in this fixture, and discovery reuses authorizeProjectSystemOneManage (active project owner/admin or unscoped local hub admin); the dedicated test enables both experiments and drives the full credential and role matrix",
+		Pin:    "TestProjectSystemOneAvailableInstances_AuthzAndNoSecretLeakage",
+	},
+	{OperationID: "project.systemone.evaluate", Method: "POST", Pattern: "/api/v1/projects/{id}/system-one/evaluations"}: {
+		Reason: "404 while hub.system_one or hub.system_one_evaluate is off in this fixture; the dedicated test enables both experiments and drives session, project/hub/other-project UAT, and same/other-project agent callers",
+		Pin:    "TestProjectSystemOneEvaluate_StubAuthzAndExperimentGate",
+	},
+	{OperationID: "project.systemone.evaluationinstances.list", Method: "GET", Pattern: "/api/v1/projects/{id}/system-one/evaluation-instances"}: {
+		Reason: "404 while hub.system_one or hub.system_one_evaluate is off in this fixture; the dedicated test enables both experiments and drives session, project/hub/other-project UAT, and same/other-project agent callers",
+		Pin:    "TestProjectSystemOneEvaluationInstances_RefusalMatrixZeroIO",
+	},
 	{OperationID: "project.messagepolicy.read", Method: "GET", Pattern: "/api/v1/projects/{id}/message-policies"}: {
 		Reason: "the route answers 404 while the hub.message_policies experiment is off, as in this fixture; the dedicated test enables the experiment and drives the full §4 credential matrix across session, dev, project/hub/other-project UATs, member, viewer, agent, delegated/broker/hub-delivery/federation/visitor, and hub admin",
 		Pin:    "TestMessagePolicyAuthz_Target7_CredentialMatrix",
@@ -234,6 +376,66 @@ var bearerMatrixExclusions = map[liveInventoryKey]bearerMatrixExclusion{
 	{OperationID: "project.messagepolicy.delete", Method: "DELETE", Pattern: "/api/v1/projects/{id}/message-policies/{policyId}"}: {
 		Reason: "404 while hub.message_policies is off in this fixture, and management also requires active project owner/admin or unscoped local hub admin on the underlying user; the dedicated test enables the experiment and drives the full §4 credential matrix",
 		Pin:    "TestMessagePolicyAuthz_Target7_CredentialMatrix",
+	},
+	{OperationID: "trigger.proposals.read", Method: "GET", Pattern: "/api/v1/projects/{projectId}/rule-proposals"}: {
+		Reason: "the route answers 404 while the hub.rule_proposals experiment is off, as in this fixture; the dedicated test enables the experiment and drives GET through srv.Handler() with admitting project/hub UATs (200), project viewer (403), UAT without trigger:create (403), other-project UAT (403), full agent JWT (200), agent JWT without project:read (403), and other-project agent JWT (403)",
+		Pin:    "TestRuleProposals_ApproveRejectRefusalMatrix",
+	},
+	{OperationID: "trigger.proposals.read", Method: "GET", Pattern: "/api/v1/projects/{projectId}/rule-proposals/{id}"}: {
+		Reason: "same as GET /api/v1/projects/{projectId}/rule-proposals above: 404 while hub.rule_proposals is off in this fixture; the dedicated test enables the experiment and drives GET through srv.Handler() across the same UAT, viewer, and agent-scope matrix",
+		Pin:    "TestRuleProposals_ApproveRejectRefusalMatrix",
+	},
+	{OperationID: "trigger.proposals.approve", Method: "POST", Pattern: "/api/v1/projects/{projectId}/rule-proposals/{id}/approve"}: {
+		Reason: "the route answers 404 while the hub.rule_proposals experiment is off, as in this fixture; the dedicated test enables the experiment and drives POST approve through srv.Handler() with admitting project UAT (reaches handler), proposer and other agent JWTs (403), project viewer (403), UAT without trigger:create (403), and other-project UAT (403)",
+		Pin:    "TestRuleProposals_ApproveRejectRefusalMatrix",
+	},
+	{OperationID: "trigger.proposals.reject", Method: "POST", Pattern: "/api/v1/projects/{projectId}/rule-proposals/{id}/reject"}: {
+		Reason: "the route answers 404 while the hub.rule_proposals experiment is off, as in this fixture; the dedicated test enables the experiment and drives POST reject through srv.Handler() with admitting hub UAT (200), proposer and other agent JWTs (403), project viewer (403), UAT without trigger:create (403), and other-project UAT (403)",
+		Pin:    "TestRuleProposals_ApproveRejectRefusalMatrix",
+	},
+	{OperationID: "inbox.message.delivery.read", Method: "GET", Pattern: "/api/v1/messages/{id}/delivery"}: {
+		Reason: "the route answers 404 while the hub.message_delivery_status experiment is off, as in this fixture; the dedicated test enables the experiment and drives participant, conversation-reader, DM, scoped-UAT, and agent authz checks",
+		Pin:    "TestMessageDeliveryStatus_AuthzAndExperiment",
+	},
+	{OperationID: "project.workspace.read", Method: "GET", Pattern: "/api/v1/projects/{id}/workspace/uploads/{sid}"}: {
+		Reason: "the route answers 404 while the hub.large_uploads experiment is off, as in this fixture; the dedicated test enables the experiment and verifies owner/scope binding and agent refusal",
+		Pin:    "TestWorkspaceUploads_OwnerScopeBindingAndAgentRefused",
+	},
+	{OperationID: "project.workspace.write", Method: "POST", Pattern: "/api/v1/projects/{id}/workspace/uploads"}: {
+		Reason: "the route answers 404 while the hub.large_uploads experiment is off, as in this fixture; the dedicated test enables the experiment and verifies owner/scope binding and agent refusal",
+		Pin:    "TestWorkspaceUploads_OwnerScopeBindingAndAgentRefused",
+	},
+	{OperationID: "project.workspace.write", Method: "PUT", Pattern: "/api/v1/projects/{id}/workspace/uploads/{sid}"}: {
+		Reason: "the route answers 404 while the hub.large_uploads experiment is off, as in this fixture; the dedicated test enables the experiment and verifies owner/scope binding and agent refusal",
+		Pin:    "TestWorkspaceUploads_OwnerScopeBindingAndAgentRefused",
+	},
+	{OperationID: "project.workspace.write", Method: "POST", Pattern: "/api/v1/projects/{id}/workspace/uploads/{sid}/complete"}: {
+		Reason: "the route answers 404 while the hub.large_uploads experiment is off, as in this fixture; the dedicated test enables the experiment and verifies owner/scope binding and agent refusal",
+		Pin:    "TestWorkspaceUploads_OwnerScopeBindingAndAgentRefused",
+	},
+	{OperationID: "project.workspace.write", Method: "DELETE", Pattern: "/api/v1/projects/{id}/workspace/uploads/{sid}"}: {
+		Reason: "the route answers 404 while the hub.large_uploads experiment is off, as in this fixture; the dedicated test enables the experiment and verifies owner/scope binding and agent refusal",
+		Pin:    "TestWorkspaceUploads_OwnerScopeBindingAndAgentRefused",
+	},
+	{OperationID: "project.shareddir.read", Method: "GET", Pattern: "/api/v1/projects/{id}/shared-dirs/{name}/uploads/{sid}"}: {
+		Reason: "the route answers 404 while the hub.large_uploads experiment is off, as in this fixture; the dedicated test enables the experiment and verifies owner/scope binding and agent refusal",
+		Pin:    "TestSharedDirUploads_OwnerScopeBindingAndAgentRefused",
+	},
+	{OperationID: "project.shareddir.write", Method: "POST", Pattern: "/api/v1/projects/{id}/shared-dirs/{name}/uploads"}: {
+		Reason: "the route answers 404 while the hub.large_uploads experiment is off, as in this fixture; the dedicated test enables the experiment and verifies owner/scope binding and agent refusal",
+		Pin:    "TestSharedDirUploads_OwnerScopeBindingAndAgentRefused",
+	},
+	{OperationID: "project.shareddir.write", Method: "PUT", Pattern: "/api/v1/projects/{id}/shared-dirs/{name}/uploads/{sid}"}: {
+		Reason: "the route answers 404 while the hub.large_uploads experiment is off, as in this fixture; the dedicated test enables the experiment and verifies owner/scope binding and agent refusal",
+		Pin:    "TestSharedDirUploads_OwnerScopeBindingAndAgentRefused",
+	},
+	{OperationID: "project.shareddir.write", Method: "POST", Pattern: "/api/v1/projects/{id}/shared-dirs/{name}/uploads/{sid}/complete"}: {
+		Reason: "the route answers 404 while the hub.large_uploads experiment is off, as in this fixture; the dedicated test enables the experiment and verifies owner/scope binding and agent refusal",
+		Pin:    "TestSharedDirUploads_OwnerScopeBindingAndAgentRefused",
+	},
+	{OperationID: "project.shareddir.write", Method: "DELETE", Pattern: "/api/v1/projects/{id}/shared-dirs/{name}/uploads/{sid}"}: {
+		Reason: "the route answers 404 while the hub.large_uploads experiment is off, as in this fixture; the dedicated test enables the experiment and verifies owner/scope binding and agent refusal",
+		Pin:    "TestSharedDirUploads_OwnerScopeBindingAndAgentRefused",
 	},
 	{OperationID: "project.messagepolicy.test", Method: "POST", Pattern: "/api/v1/projects/{id}/message-policies/test"}: {
 		Reason: "404 while hub.message_policies is off in this fixture, and management also requires active project owner/admin or unscoped local hub admin on the underlying user; the dedicated test enables the experiment and drives the full §4 credential matrix",
@@ -331,9 +533,49 @@ var bearerMatrixExclusions = map[liveInventoryKey]bearerMatrixExclusion{
 		Reason: "the upload takes a multipart form, which the matrix body cannot express, and the matrix server configures no attachment store",
 		Pin:    "TestChatProjectUpload_RequiresInboxWriteAndProjectRead",
 	},
+	{OperationID: "chat.attachment.upload.project", Method: "POST", Pattern: "/api/v1/chat/attachments/uploads"}: {
+		Reason: "the route answers 404 while the hub.large_uploads experiment is off, as in this fixture; the dedicated test enables the experiment and verifies owner/scope binding, project authz, and agent refusal",
+		Pin:    "TestChatUploads_OwnerScopeBindingAndAuthz",
+	},
+	{OperationID: "chat.attachment.upload.project", Method: "PUT", Pattern: "/api/v1/chat/attachments/uploads/{sid}"}: {
+		Reason: "the route answers 404 while the hub.large_uploads experiment is off, as in this fixture; the dedicated test enables the experiment and verifies owner/scope binding, project authz, and agent refusal",
+		Pin:    "TestChatUploads_OwnerScopeBindingAndAuthz",
+	},
+	{OperationID: "chat.attachment.upload.project", Method: "GET", Pattern: "/api/v1/chat/attachments/uploads/{sid}"}: {
+		Reason: "the route answers 404 while the hub.large_uploads experiment is off, as in this fixture; the dedicated test enables the experiment and verifies owner/scope binding, project authz, and agent refusal",
+		Pin:    "TestChatUploads_OwnerScopeBindingAndAuthz",
+	},
+	{OperationID: "chat.attachment.upload.project", Method: "POST", Pattern: "/api/v1/chat/attachments/uploads/{sid}/complete"}: {
+		Reason: "the route answers 404 while the hub.large_uploads experiment is off, as in this fixture; the dedicated test enables the experiment and verifies owner/scope binding, project authz, and agent refusal",
+		Pin:    "TestChatUploads_OwnerScopeBindingAndAuthz",
+	},
+	{OperationID: "chat.attachment.upload.project", Method: "DELETE", Pattern: "/api/v1/chat/attachments/uploads/{sid}"}: {
+		Reason: "the route answers 404 while the hub.large_uploads experiment is off, as in this fixture; the dedicated test enables the experiment and verifies owner/scope binding, project authz, and agent refusal",
+		Pin:    "TestChatUploads_OwnerScopeBindingAndAuthz",
+	},
 	{OperationID: "chat.attachment.upload.noproject", Method: "POST", Pattern: "/api/v1/chat/attachments"}: {
 		Reason: "the upload takes a multipart form, which the matrix body cannot express, and the matrix server configures no attachment store",
 		Pin:    "TestChatProjectlessUpload_RequiresHubBoundary",
+	},
+	{OperationID: "chat.attachment.upload.noproject", Method: "POST", Pattern: "/api/v1/chat/attachments/uploads"}: {
+		Reason: "the route answers 404 while the hub.large_uploads experiment is off, as in this fixture; the dedicated test enables the experiment and verifies owner/scope binding, project-less authz, and agent refusal",
+		Pin:    "TestChatUploads_OwnerScopeBindingAndAuthz",
+	},
+	{OperationID: "chat.attachment.upload.noproject", Method: "PUT", Pattern: "/api/v1/chat/attachments/uploads/{sid}"}: {
+		Reason: "the route answers 404 while the hub.large_uploads experiment is off, as in this fixture; the dedicated test enables the experiment and verifies owner/scope binding, project-less authz, and agent refusal",
+		Pin:    "TestChatUploads_OwnerScopeBindingAndAuthz",
+	},
+	{OperationID: "chat.attachment.upload.noproject", Method: "GET", Pattern: "/api/v1/chat/attachments/uploads/{sid}"}: {
+		Reason: "the route answers 404 while the hub.large_uploads experiment is off, as in this fixture; the dedicated test enables the experiment and verifies owner/scope binding, project-less authz, and agent refusal",
+		Pin:    "TestChatUploads_OwnerScopeBindingAndAuthz",
+	},
+	{OperationID: "chat.attachment.upload.noproject", Method: "POST", Pattern: "/api/v1/chat/attachments/uploads/{sid}/complete"}: {
+		Reason: "the route answers 404 while the hub.large_uploads experiment is off, as in this fixture; the dedicated test enables the experiment and verifies owner/scope binding, project-less authz, and agent refusal",
+		Pin:    "TestChatUploads_OwnerScopeBindingAndAuthz",
+	},
+	{OperationID: "chat.attachment.upload.noproject", Method: "DELETE", Pattern: "/api/v1/chat/attachments/uploads/{sid}"}: {
+		Reason: "the route answers 404 while the hub.large_uploads experiment is off, as in this fixture; the dedicated test enables the experiment and verifies owner/scope binding, project-less authz, and agent refusal",
+		Pin:    "TestChatUploads_OwnerScopeBindingAndAuthz",
 	},
 	{OperationID: "chat.attachment.download.project", Method: "GET", Pattern: "/api/v1/chat/attachments/{id}"}: {
 		Reason: "the matrix server configures no attachment store, so every caller gets 503 before the attachment is looked up",
@@ -363,6 +605,34 @@ var bearerMatrixExclusions = map[liveInventoryKey]bearerMatrixExclusion{
 		Reason: "the route answers 404 while the hub.agent_secrets experiment is off, as in this fixture, so the session-only probe gets 404 before the credential check. The dedicated test enables the experiment and drives the route with a user access token, agent token, non-recipient, and recipient without agent.attach",
 		Pin:    "TestSecretRequests_EndToEnd",
 	},
+	{OperationID: "chat.usersecretrequests.list", Method: "GET", Pattern: "/api/v1/users/me/secret-requests"}: {
+		Reason: "the route answers 404 while the hub.agent_secrets experiment is off, as in this fixture, so the session-only probe gets 404 before the credential check. TestUserMeSecretRequests_AuthorizationAndScope enables the experiment and drives GET with a user access token, agent token, visitor, and session users",
+		Pin:    "TestUserMeSecretRequests_AuthorizationAndScope",
+	},
+	{OperationID: "chat.usercommandrequests.list", Method: "GET", Pattern: "/api/v1/users/me/command-requests"}: {
+		Reason: "the route answers 404 while the hub.command_requests experiment is off, as in this fixture, so the session-only probe gets 404 before the credential check. TestUserMeCommandRequests_AuthorizationAndScope enables the experiment and drives GET with a user access token, agent token, visitor, federated identity, and session users",
+		Pin:    "TestUserMeCommandRequests_AuthorizationAndScope",
+	},
+	{OperationID: "chat.commandrequest.read", Method: "GET", Pattern: "/api/v1/command-requests/{id}"}: {
+		Reason: "the route answers 404 while the hub.command_requests experiment is off, as in this fixture, so the session-only probe gets 404 before the credential check. TestCommandRequests_EndToEnd enables the experiment and drives GET with a real CLI session token, real PAT through Handler(), real agent JWT through Handler(), visitor identity, federated identity, and non-recipient",
+		Pin:    "TestCommandRequests_EndToEnd",
+	},
+	{OperationID: "chat.commandrequest.approve", Method: "POST", Pattern: "/api/v1/command-requests/{id}/approve"}: {
+		Reason: "the route answers 404 while the hub.command_requests experiment is off, as in this fixture, so the session-only probe gets 404 before the credential check. TestCommandRequests_EndToEnd enables the experiment and drives POST with a real CLI session token, real PAT through Handler(), real agent JWT through Handler(), visitor identity, federated identity, and non-approver",
+		Pin:    "TestCommandRequests_EndToEnd",
+	},
+	{OperationID: "chat.commandrequest.output", Method: "GET", Pattern: "/api/v1/command-requests/{id}/output"}: {
+		Reason: "the route answers 404 while the hub.command_requests experiment is off, as in this fixture, so the session-only probe gets 404 before the credential check. TestCommandRequestOutput_AuthzAndSharing enables the experiment and drives GET with a real CLI session token, real PAT through Handler(), real agent JWT through Handler(), visitor identity, federated identity, non-approver, revoked attach, and deleted container",
+		Pin:    "TestCommandRequestOutput_AuthzAndSharing",
+	},
+	{OperationID: "chat.commandrequest.frommessage", Method: "POST", Pattern: "/api/v1/command-requests/from-message"}: {
+		Reason: "the route answers 404 while the hub.command_requests experiment is off, as in this fixture, so the session-only probe gets 404 before the credential check. TestCommandRequests_FromMessage_EndToEnd enables the experiment and drives POST with a real session, real PAT/agent JWT/visitor/federated refusals, non-recipient, and non-addressed group participant",
+		Pin:    "TestCommandRequests_FromMessage_EndToEnd",
+	},
+	{OperationID: "chat.commandrequest.dismiss", Method: "POST", Pattern: "/api/v1/command-requests/{id}/dismiss"}: {
+		Reason: "the route answers 404 while the hub.command_requests experiment is off, as in this fixture, so the session-only probe gets 404 before the credential check. TestCommandRequests_DismissAndWithdraw enables the experiment and drives POST with a real session, real PAT through Handler(), real agent JWT through Handler(), visitor identity, and non-approver",
+		Pin:    "TestCommandRequests_DismissAndWithdraw",
+	},
 	{OperationID: "chat.decision.answer", Method: "POST", Pattern: "/api/v1/decisions/{rowId}/answer"}: {
 		Reason: "the route answers 404 while the web.decisions experiment is off, as in this fixture, so the session-only probe gets 404 before the credential check. The dedicated test enables the experiment and drives the route with a user access token and a visitor",
 		Pin:    "TestDecisionRoutes_TokenAndVisitorForbidden",
@@ -371,13 +641,33 @@ var bearerMatrixExclusions = map[liveInventoryKey]bearerMatrixExclusion{
 		Reason: "the route answers 404 while the web.decisions experiment is off, as in this fixture; the dedicated test enables the experiment and drives the route across session, project and hub UATs (with and without inbox:read and project:read), wrong-project UATs, agent tokens, federated users and visitors",
 		Pin:    "TestProjectDecisions_TokenAndCallerAuthz",
 	},
+	{OperationID: "chat.projectdecisions.suggestions", Method: "GET", Pattern: "/api/v1/projects/{id}/decisions/suggestions"}: {
+		Reason: "the route answers 404 while web.decisions is off, as in this fixture; the dedicated test enables web.decisions and drives the route across session, UATs, agent tokens, federated users and visitors",
+		Pin:    "TestProjectDecisionSuggestions_AuthzScopeAndExperiments",
+	},
 	{OperationID: "chat.userdecisions.list", Method: "GET", Pattern: "/api/v1/users/me/decisions"}: {
 		Reason: "the route answers 404 while the web.decisions experiment is off, and when on it filters candidate member projects by project:read rather than refusing a UAT without project:read; the dedicated test enables the experiment and drives the route across session, project-bounded and hub-bounded UATs (with and without inbox:read and project:read), agent tokens, federated users and visitors",
 		Pin:    "TestUserMeDecisions_TokenAndCallerAuthz",
 	},
+	{OperationID: "chat.userdecisions.suggestions", Method: "GET", Pattern: "/api/v1/users/me/decisions/suggestions"}: {
+		Reason: "the route answers 404 while web.decisions is off, as in this fixture; the dedicated test enables web.decisions and drives the route across session, UATs, agent tokens, federated users and visitors",
+		Pin:    "TestUserMeDecisionSuggestions_AuthzScopeAndValidation",
+	},
+	{OperationID: "chat.conversation.decisions.topic", Method: "GET", Pattern: "/api/v1/chat/conversations/{id}/decisions"}: {
+		Reason: "the route answers 404 while the web.decisions experiment is off, as in this fixture; the dedicated test enables the experiment and drives the route across session users, non-readers, UATs with and without inbox:read, wrong-project UATs, agents and visitors",
+		Pin:    "TestConversationDecisions_Authz",
+	},
+	{OperationID: "chat.conversation.decisions.dm", Method: "GET", Pattern: "/api/v1/chat/conversations/{id}/decisions"}: {
+		Reason: "the route answers 404 while the web.decisions experiment is off, as in this fixture; the dedicated test enables the experiment and drives the route across DM participants, non-participants, admins, UATs with and without inbox:read, user-to-user DMs, agents and visitors",
+		Pin:    "TestConversationDecisions_Authz",
+	},
 	{OperationID: "inbox.summary.read", Method: "GET", Pattern: "/api/v1/users/me/inbox/summary"}: {
 		Reason: "the route answers 404 while the web.inbox_dashboard experiment is off, as in this fixture; the dedicated test enables the experiment and drives the route across session, hub-bounded and project-bounded UATs (with and without inbox:read), agent tokens, federated users and visitors",
 		Pin:    "TestUserMeInboxSummary_AuthAndValidation",
+	},
+	{OperationID: "inbox.messages.stream", Method: "GET", Pattern: "/api/v1/users/me/messages/stream"}: {
+		Reason: "the route answers 404 while the hub.mcp_server experiment is off, as in this fixture, and streams SSE; the dedicated test enables the experiment and drives the route across session, hub-bounded and project-bounded UATs (with and without inbox:read), agent tokens, federated users and visitors",
+		Pin:    "TestUserMeMessagesStream_AuthAndExperiment",
 	},
 	{OperationID: "agent.screen.read", Method: "GET", Pattern: "/api/v1/agents/{id}/screen"}: {
 		Reason: "the route answers 404 while the hub.suspend_screen experiment is off, as in this fixture, so the admitting token gets 404 before authz; the dedicated test enables the experiment and drives RBAC on GET",
@@ -514,6 +804,10 @@ var bearerMatrixExclusions = map[liveInventoryKey]bearerMatrixExclusion{
 		Reason: "same as the PUT entry above: the generic refusal probes get the artifact service's 404 for a caller that cannot read the artifact where the matrix expects 403, and the admitting super-admin is neither the owner nor a grantee; TestArtifactsManageAndVersionRoutesUserAccessTokensAreBounded drives DELETE with user access tokens and TestArtifactsOpenReviewOnRoutes with principals",
 		Pin:    "TestArtifactsManageAndVersionRoutesUserAccessTokensAreBounded",
 	},
+	{OperationID: "artifact.review.draft.list", Method: "GET", Pattern: "/api/v1/artifacts/review-drafts"}: {
+		Reason: "the review-draft list filters each row by the caller's own principal plus read and review access instead of refusing the request, so a token without artifact:read/create or bounded to another project gets 200 with no rows rather than 403 or 404 (no existence oracle); TestArtifactsReviewDraftsListRoute drives GET /api/v1/artifacts/review-drafts with session, agent, and scoped UAT callers",
+		Pin:    "TestArtifactsReviewDraftsListRoute",
+	},
 	{OperationID: "artifact.review.draft.read", Method: "GET", Pattern: "/api/v1/artifacts/{id}/review-draft"}: {
 		Reason: "the admitting token carries only artifact:create, not artifact:read, so readableArtifact answers it 404; with artifact:read added, the super-admin is neither the fixture artifact's owner nor a write, admin or review grantee, so canWriteErr would answer 403. TestArtifactsManageAndVersionRoutesUserAccessTokensAreBounded drives GET, PUT and DELETE with user access tokens (without artifact:read or bounded to another project 404, read only 403, artifact:read and artifact:create reach the handler) and TestArtifactsReviewDraftsAgentCreatorAndScopedTokenIsolation pins C1 scoped-token isolation",
 		Pin:    "TestArtifactsManageAndVersionRoutesUserAccessTokensAreBounded",
@@ -525,6 +819,22 @@ var bearerMatrixExclusions = map[liveInventoryKey]bearerMatrixExclusion{
 	{OperationID: "artifact.review.draft.write", Method: "DELETE", Pattern: "/api/v1/artifacts/{id}/review-draft"}: {
 		Reason: "same as the PUT /api/v1/artifacts/{id}/review-draft entry above: the generic refusal probes get 404 for a caller that cannot read the artifact where the matrix expects 403, and the admitting super-admin lacks artifact:read and holds no grant on the fixture artifact; TestArtifactsManageAndVersionRoutesUserAccessTokensAreBounded and TestArtifactsReviewDraftsAgentCreatorAndScopedTokenIsolation drive DELETE with user access tokens",
 		Pin:    "TestArtifactsManageAndVersionRoutesUserAccessTokensAreBounded",
+	},
+	{OperationID: "artifact.review.request.list", Method: "GET", Pattern: "/api/v1/artifacts/{id}/review-requests"}: {
+		Reason: "the route is gated by default-off hub.artifacts_review_requests (404 while off) and answers 404 for callers that cannot read the artifact; TestArtifactsReviewRequestsOnRoutes exercises publisher and self-only views with session and scoped UAT callers",
+		Pin:    "TestArtifactsReviewRequestsOnRoutes",
+	},
+	{OperationID: "artifact.review.request.create", Method: "POST", Pattern: "/api/v1/artifacts/{id}/review-requests"}: {
+		Reason: "the route is gated by default-off hub.artifacts_review_requests (404 while off), answers 404 for callers that cannot read the artifact, and refuses non-interactive user credentials at the route level with 403 interactive_session_required before charging the limiter while admitting owning agents on the bounded path; TestArtifactsReviewRequestsOnRoutes exercises interactive/dev session, scoped UAT (ceiling lacking artifact:request_review -> 403, boundary excluding project -> 404, admitting UAT -> 403 interactive_session_required) and owning/non-owning agent callers",
+		Pin:    "TestArtifactsReviewRequestsOnRoutes",
+	},
+	{OperationID: "artifact.review.request.withdraw", Method: "POST", Pattern: "/api/v1/artifacts/{id}/review-requests/{rid}/withdraw"}: {
+		Reason: "the route is gated by default-off hub.artifacts_review_requests (404 while off) and answers 404 for callers that cannot read the artifact or when the request id does not exist; TestArtifactsReviewRequestsOnRoutes exercises withdraw authorization and lifecycle",
+		Pin:    "TestArtifactsReviewRequestsOnRoutes",
+	},
+	{OperationID: "artifact.review.request.dismiss", Method: "POST", Pattern: "/api/v1/artifacts/{id}/review-request/dismiss"}: {
+		Reason: "the route is gated by default-off hub.artifacts_review_requests (404 while off) and answers uniform 404 when the caller's credential lacks artifact:read in the artifact's home scope or when no open review request exists; TestArtifactsReviewRequestsOnRoutes exercises session and scoped UAT (boundary excluding project -> 404 row unchanged, ceiling lacking artifact:read -> 404 row unchanged, admitting UAT -> 200) dismiss with the experiment on and off",
+		Pin:    "TestArtifactsReviewRequestsOnRoutes",
 	},
 	{OperationID: "artifact.version.upload", Method: "PUT", Pattern: "/api/v1/artifacts/{id}/versions/{seq}/files/{path}"}: {
 		Reason: "the artifact service answers a caller that cannot read the artifact with 404, as for a missing artifact, on every method, so the generic refusal probes get 404 where the matrix expects 403 for a non-GET method; the admitting token carries only artifact:create, not artifact:read, so the read check answers it 404 too; with artifact:read added, the super-admin is neither the fixture artifact's owner nor a write, admin or review grantee, so the write check would answer 403",
@@ -654,32 +964,34 @@ var bearerMatrixCompanionSelectors = map[authzop.OperationID][]string{
 	// Binding a GitHub App installation is admin-only: besides project
 	// update it requires the hub GitHub App update permission
 	// (githubInstallationBindPermission), as its catalog entry states.
-	"project.github.installation.bind":       {"hub_github_app:update"},
-	"inbox.conversation.create":              {"project:read"},
-	"inbox.conversation.direct.read":         {"agent:read"},
-	"inbox.conversation.defaultagent.set":    {"project:read"},
-	"inbox.conversation.participant.add":     {"project:read"},
-	"inbox.conversation.resolve":             {"project:read"},
-	"inbox.notification.subscription.create": {"project:read"},
-	"inbox.notification.template.create":     {"project:read"},
-	"inbox.threadgroup.create":               {"project:read"},
-	"inbox.threadgroup.update":               {"project:read"},
-	"inbox.threadgroup.delete":               {"project:read"},
-	"chat.prefs.read":                        {"agent:read"},
-	"chat.prefs.update":                      {"agent:read"},
-	"chat.thread.create":                     {"project:read"},
-	"chat.space.markread":                    {"project:read"},
-	"chat.topic.update":                      {"project:read"},
-	"chat.topic.delete":                      {"project:read"},
-	"chat.conversation.history.dm":           {"agent:read"},
-	"chat.conversation.send.topic":           {"project:read"},
-	"chat.conversation.send.dmagent":         {"agent:message"},
-	"chat.message.edit":                      {"project:read"},
-	"chat.message.delete":                    {"project:read"},
-	// Resuming a message schedule re-authorizes message delivery to the
-	// target agent (ptone/scion#8588); without agent:message (or agent:read),
-	// the target is masked as 404.
+	"project.github.installation.bind":               {"hub_github_app:update"},
+	"inbox.conversation.create":                      {"project:read"},
+	"inbox.conversation.direct.read":                 {"agent:read"},
+	"inbox.conversation.message.attachment.download": {"project:read"},
+	"inbox.conversation.defaultagent.set":            {"project:read"},
+	"inbox.conversation.participant.add":             {"project:read"},
+	"inbox.conversation.resolve":                     {"project:read"},
+	"inbox.notification.subscription.create":         {"project:read"},
+	"inbox.notification.template.create":             {"project:read"},
+	"inbox.threadgroup.create":                       {"project:read"},
+	"inbox.threadgroup.update":                       {"project:read"},
+	"inbox.threadgroup.delete":                       {"project:read"},
+	"chat.prefs.read":                                {"agent:read"},
+	"chat.prefs.update":                              {"agent:read"},
+	"chat.thread.create":                             {"project:read"},
+	"chat.space.markread":                            {"project:read"},
+	"chat.topic.update":                              {"project:read"},
+	"chat.topic.delete":                              {"project:read"},
+	"chat.conversation.history.dm":                   {"agent:read"},
+	"chat.conversation.send.topic":                   {"project:read"},
+	"chat.conversation.send.dmagent":                 {"agent:message"},
+	"chat.message.edit":                              {"project:read"},
+	"chat.message.delete":                            {"project:read"},
+	// Resuming or manually running a message schedule re-authorizes message
+	// delivery to the target agent (ptone/scion#8588); without agent:message
+	// (or agent:read), the target is masked as 404.
 	"schedule.event.update":              {"agent:message"},
+	"schedule.event.run":                 {"agent:message"},
 	"chat.conversation.readstate.dm":     {"agent:read"},
 	"chat.conversation.markread.topic":   {"project:read"},
 	"chat.conversation.markread.dm":      {"agent:read"},
@@ -971,8 +1283,12 @@ var bearerMatrixPositiveServerErrors = map[liveInventoryKey]bearerMatrixPositive
 		http.StatusServiceUnavailable, "the test server configures no agent dispatcher"},
 	{"project.messagelogs.read", http.MethodGet, "/api/v1/projects/{id}/message-logs"}: {
 		http.StatusNotImplemented, "the test server configures no log query service"},
-	{"project.metrics.read", http.MethodGet, "/api/v1/projects/{id}/metrics"}: {
-		http.StatusServiceUnavailable, "the test server configures no telemetry project for the metrics dashboard"},
+	// project.metrics.read (GET /api/v1/projects/{id}/metrics) and
+	// hub.metrics.read (GET /api/v1/metrics/{name}, GET /api/v1/admin/metrics-dashboard)
+	// are not listed: seedLiveInventoryFixtures enables tokenomics.usage_ledger,
+	// so without a telemetry project they serve 200 from HubRollupSource rather
+	// than 503. Experiment-off 503 behavior for all three routes is pinned by
+	// TestMetricsDashboard_SourceSelectionMatrix.
 	{"hub.messaging.update", http.MethodPut, "/api/v1/admin/messaging"}: {
 		http.StatusNotImplemented, "the test server configures no operational settings"},
 	{"hub.experiments.update", http.MethodGet, "/api/v1/admin/experiments"}: {
@@ -991,10 +1307,6 @@ var bearerMatrixPositiveServerErrors = map[liveInventoryKey]bearerMatrixPositive
 		http.StatusNotImplemented, "the test server configures no log query service"},
 	{"hub.diagnostics.read", http.MethodGet, "/api/v1/admin/diagnostics/logs/stream"}: {
 		http.StatusNotImplemented, "the test server configures no log query service"},
-	{"hub.metrics.read", http.MethodGet, "/api/v1/metrics/{name}"}: {
-		http.StatusServiceUnavailable, "the test server configures no telemetry project"},
-	{"hub.metrics.read", http.MethodGet, "/api/v1/admin/metrics-dashboard"}: {
-		http.StatusServiceUnavailable, "the test server configures no telemetry project"},
 	{"hub.githubapp.update", http.MethodPut, "/api/v1/github-app/installations/{id}"}: {
 		http.StatusInternalServerError, "the empty update body fails at the store write"},
 	{"hub.githubapp.update", http.MethodPost, "/api/v1/github-app/installations/discover"}: {
@@ -1162,4 +1474,824 @@ func TestBearerMatrixExclusions_NotStaleAndPinned(t *testing.T) {
 			t.Errorf("operation %s: bearer Pin %q is not a declared test in pkg/hub", spec.ID, pin)
 		}
 	}
+}
+
+func specAdmitsAgentJWT(spec authzop.OperationSpec) bool {
+	hasPrincipal := false
+	for _, p := range spec.Principals {
+		if p == authzop.PrincipalAgent {
+			hasPrincipal = true
+			break
+		}
+	}
+	if !hasPrincipal {
+		return false
+	}
+	for _, c := range spec.Credentials {
+		if c == authzop.CredentialAgentJWT {
+			return true
+		}
+	}
+	return false
+}
+
+// mintAgentTokenWithScopes signs and records a real agent JWT for agentID in
+// projectID carrying the exact scopes given (bypassing dev-auth role upgrades
+// so tests can exercise tokens lacking ScopeProjectRead).
+func (m *bearerMatrixFixture) mintAgentTokenWithScopes(t *testing.T, agentID, projectID string, scopes []AgentTokenScope) string {
+	t.Helper()
+	tok, cred, err := m.srv.agentTokenService.SignAgentToken(AgentTokenGrant{
+		AgentID:   agentID,
+		ProjectID: projectID,
+		Scopes:    scopes,
+	}, "")
+	require.NoError(t, err, "sign agent token with scopes %v", scopes)
+	require.NoError(t, m.store.CreateAgentCredential(t.Context(), cred), "record agent credential")
+	return tok
+}
+
+// agentProjectReadScopeExemptions lists catalogued GET entry points that admit
+// PrincipalAgent + CredentialAgentJWT but by policy are NOT gated by
+// ScopeProjectRead (agent self-service routes, caller-owned inbox/DM routes,
+// hub-level discovery routes, or routes gated by a different scope/authority
+// such as project:secret:read, project:artifact:read, or agent.attach).
+//
+// Routes that refuse every agent token (including routes whose handlers call
+// checkAgentReadScope before a kernel or user-only refusal) belong in
+// agentProjectReadRefusedForAllAgents instead, so both token dispositions are
+// pinned rather than skipped.
+//
+// Every entry must carry a non-empty policy reason and is staleness-checked
+// against both the live catalog and live enforcement behavior.
+var agentProjectReadScopeExemptions = map[liveInventoryKey]string{
+	{"agent.messages.read", http.MethodGet, "/api/v1/agents/{id}/messages/stream"}:                                          "user-only stream endpoint (agents are refused with a stream backend installed; 501 without publisher in fixture)",
+	{"agent.portaccess", http.MethodGet, "/api/v1/agents/{id}/ports/{port}/proxy"}:                                          "self-only port proxy (authorizePortAccess admits only the owning agent)",
+	{"agent.portaccess", http.MethodGet, "/api/v1/agents/{id}/ports/{port}/proxy/{subpath}"}:                                "self-only port proxy (authorizePortAccess admits only the owning agent)",
+	{"agent.port.list", http.MethodGet, "/api/v1/agents/{id}/ports"}:                                                        "agent self-service route listing only the calling agent's own exposed ports",
+	{"agent.port.tunnel", http.MethodGet, "/api/v1/agents/{id}/ports/tunnel"}:                                               "agent self-service WebSocket tunnel gated by self-ownership and agent:port:forward",
+	{"agent.usage.capabilities", http.MethodGet, "/api/v1/agents/{id}/usage/capabilities"}:                                  "agent self-service capabilities check (self-only; reads no project data)",
+	{"agent.secrets.access", http.MethodGet, "/api/v1/agents/{id}/secrets"}:                                                 "agent self-service secret access gated by self-identity, not project:read",
+	{"agent.secrets.access", http.MethodGet, "/api/v1/agents/{id}/secrets/{key}"}:                                           "agent self-service secret access gated by self-identity, not project:read",
+	{"agent.screen.read", http.MethodGet, "/api/v1/agents/{id}/screen"}:                                                     "gated by agent.attach lifecycle authority rather than project:read",
+	{"agent.screen.read", http.MethodGet, "/api/v1/projects/{projectId}/agents/{id}/screen"}:                                "gated by agent.attach lifecycle authority rather than project:read",
+	{"agent.attach", http.MethodGet, "/api/v1/agents/{id}/pty"}:                                                             "gated by agent.attach lifecycle authority rather than project:read",
+	{"project.secret.read", http.MethodGet, "/api/v1/projects/{id}/secrets"}:                                                "gated by project:secret:read scope rather than project:read",
+	{"project.secret.read", http.MethodGet, "/api/v1/projects/{id}/secrets/{key}"}:                                          "gated by project:secret:read scope rather than project:read",
+	{"artifact.list", http.MethodGet, "/api/v1/artifacts"}:                                                                  "gated per row by project:artifact:read scope (requires mine=1), not project:read",
+	{"artifact.read", http.MethodGet, "/api/v1/artifacts/{id}"}:                                                             "gated by project:artifact:read scope rather than project:read",
+	{"artifact.read", http.MethodGet, "/api/v1/artifacts/{id}/files/{path}"}:                                                "gated by project:artifact:read scope rather than project:read",
+	{"artifact.read", http.MethodGet, "/api/v1/artifacts/{id}/versions/{seq}/files/{path}"}:                                 "gated by project:artifact:read scope rather than project:read",
+	{"artifact.read", http.MethodGet, "/api/v1/artifacts/{id}/versions/{seq}/archive"}:                                      "gated by project:artifact:read scope rather than project:read",
+	{"artifact.review.draft.list", http.MethodGet, "/api/v1/artifacts/review-drafts"}:                                       "gated per row by project:artifact:read/create scope rather than project:read",
+	{"artifact.review.draft.read", http.MethodGet, "/api/v1/artifacts/{id}/review-draft"}:                                   "gated by project:artifact:read/create scope rather than project:read",
+	{"artifact.review.request.list", http.MethodGet, "/api/v1/artifacts/{id}/review-requests"}:                              "gated by project:artifact:read scope rather than project:read",
+	{"artifact.version.read", http.MethodGet, "/api/v1/artifacts/{id}/versions"}:                                            "gated by project:artifact:read scope rather than project:read",
+	{"artifact.version.read", http.MethodGet, "/api/v1/artifacts/{id}/versions/{seq}"}:                                      "gated by project:artifact:read scope rather than project:read",
+	{"inbox.capabilities.read", http.MethodGet, "/api/v1/messaging/capabilities"}:                                           "static self-service messaging capability discovery",
+	{"inbox.channels.list", http.MethodGet, "/api/v1/message-channels"}:                                                     "static self-service message channel discovery",
+	{"inbox.conversation.list", http.MethodGet, "/api/v1/conversations"}:                                                    "caller's own inbox conversations (group rows require project:read separately)",
+	{"inbox.conversation.direct.read", http.MethodGet, "/api/v1/conversations/{id}"}:                                        "participant-scoped direct conversation owned by the calling agent",
+	{"inbox.conversation.direct.read", http.MethodGet, "/api/v1/conversations/{id}/messages"}:                               "participant-scoped direct conversation messages owned by the calling agent",
+	{"inbox.conversation.direct.read", http.MethodGet, "/api/v1/conversations/{id}/messages/{messageId}"}:                   "participant-scoped direct conversation message owned by the calling agent",
+	{"inbox.conversation.direct.read", http.MethodGet, "/api/v1/conversations/{id}/watch"}:                                  "participant-scoped direct conversation watch owned by the calling agent",
+	{"inbox.message.delivery.read", http.MethodGet, "/api/v1/messages/{id}/delivery"}:                                       "participant-scoped message delivery status owned by the calling agent (group conversation readers require project access separately)",
+	{"agent.message.target.resolve", http.MethodGet, "/api/v1/messaging/targets/resolve"}:                                   "gated by cross-project messaging setting and authorizeAgentMessage, not project:read",
+	{"chat.attachment.probe", http.MethodGet, "/api/v1/chat/attachments"}:                                                   "static self-service chat attachment capability probe",
+	{"user.self.profile", http.MethodGet, "/api/v1/auth/me"}:                                                                "caller self-profile endpoint",
+	{"hub.experiments.read", http.MethodGet, "/api/v1/experiments"}:                                                         "hub-level experiment flag discovery for any signed-in identity",
+	{"hub.profiling.read", http.MethodGet, "/api/v1/profiling"}:                                                             "hub-level profiling status discovery for any signed-in identity",
+	{"hub.scmproviders.read", http.MethodGet, "/api/v1/scm/providers"}:                                                      "hub-level built-in SaaS SCM host table discovery for any signed-in identity",
+	{"hub.injectedskills.read", http.MethodGet, "/api/v1/hub/settings/injected-skills"}:                                     "hub-level injected skills settings for any signed-in identity",
+	{"hub.conduitgrantkeys.read", http.MethodGet, "/api/v1/conduit/grant-keys"}:                                             "hub-level conduit grant public keys for any signed-in identity",
+	{"hub.triggerpresets.read", http.MethodGet, "/api/v1/trigger-presets"}:                                                  "hub-level trigger presets discovery, not a project read",
+	{"env.hub.list", http.MethodGet, "/api/v1/env"}:                                                                         "hub-level env listing, not a project read",
+	{"env.hub.read", http.MethodGet, "/api/v1/env/{key}"}:                                                                   "hub-level env key lookup, not a project read",
+	{"secret.hub.read", http.MethodGet, "/api/v1/secrets"}:                                                                  "hub-level secret listing, not a project read",
+	{"secret.hub.read", http.MethodGet, "/api/v1/secrets/{key}"}:                                                            "hub-level secret key lookup, not a project read",
+	{"agent.delegation.list", http.MethodGet, "/api/v1/agents/{id}/delegations"}:                                            "agent self-service listing only its own delegations",
+	{"agent.delegation.read", http.MethodGet, "/api/v1/agents/{id}/delegations/{grantId}"}:                                  "agent self-service reading only its own delegation grant",
+	{"project.systemone.evaluationinstances.list", http.MethodGet, "/api/v1/projects/{id}/system-one/evaluation-instances"}: "gated by system_one:evaluate scope (plus hub.system_one/hub.system_one_evaluate experiments and project opt-in) rather than project:read",
+}
+
+// agentProjectReadRefusedPin describes the expected refusal behavior for a
+// catalogued GET entry point that refuses all agent tokens (both with and
+// without ScopeProjectRead).
+type agentProjectReadRefusedPin struct {
+	// RequireScopeRefusal is true when the handler calls checkAgentReadScope
+	// before the downstream agent refusal, so the token lacking
+	// ScopeProjectRead must specifically receive the project:read scope refusal.
+	RequireScopeRefusal bool
+	Reason              string
+}
+
+// agentProjectReadRefusedForAllAgents pins catalogued GET entry points that
+// refuse every agent token (both without and with ScopeProjectRead). Unlike
+// agentProjectReadScopeExemptions, every entry here is actively asserted for
+// both token kinds and fails if either token is admitted or if a
+// checkAgentReadScope-guarded route stops returning the scope refusal.
+// Entries are staleness-checked against the live catalog and live responses.
+var agentProjectReadRefusedForAllAgents = map[liveInventoryKey]agentProjectReadRefusedPin{
+	{"agent.logs.read", http.MethodGet, "/api/v1/agents/{id}/logs"}: {
+		RequireScopeRefusal: true,
+		Reason:              "handleAgentLogs calls checkAgentReadScope then authorizeAgentLogsRead (kernel agent.read refuses all agent tokens)",
+	},
+	{"agent.logs.read", http.MethodGet, "/api/v1/projects/{projectId}/agents/{id}/logs"}: {
+		RequireScopeRefusal: true,
+		Reason:              "handleAgentLogs calls checkAgentReadScope then authorizeAgentLogsRead (kernel agent.read refuses all agent tokens)",
+	},
+	{"agent.logs.read", http.MethodGet, "/api/v1/agents/{id}/cloud-logs"}: {
+		RequireScopeRefusal: true,
+		Reason:              "handleAgentCloudLogs calls checkAgentReadScope then authorizeAgentLogsRead (kernel agent.read refuses all agent tokens)",
+	},
+	{"agent.logs.read", http.MethodGet, "/api/v1/projects/{projectId}/agents/{id}/cloud-logs"}: {
+		RequireScopeRefusal: true,
+		Reason:              "handleAgentCloudLogs calls checkAgentReadScope then authorizeAgentLogsRead (kernel agent.read refuses all agent tokens)",
+	},
+	{"agent.logs.read", http.MethodGet, "/api/v1/agents/{id}/cloud-logs/stream"}: {
+		RequireScopeRefusal: true,
+		Reason:              "handleAgentCloudLogsStream calls checkAgentReadScope then authorizeAgentLogsRead (kernel agent.read refuses all agent tokens)",
+	},
+	{"agent.logs.read", http.MethodGet, "/api/v1/projects/{projectId}/agents/{id}/cloud-logs/stream"}: {
+		RequireScopeRefusal: true,
+		Reason:              "handleAgentCloudLogsStream calls checkAgentReadScope then authorizeAgentLogsRead (kernel agent.read refuses all agent tokens)",
+	},
+	{"agent.messages.read", http.MethodGet, "/api/v1/agents/{id}/messages"}: {
+		RequireScopeRefusal: true,
+		Reason:              "handleAgentMessages calls checkAgentReadScope then requires a UserIdentity (refuses all agent tokens)",
+	},
+	{"agent.delegation.list", http.MethodGet, "/api/v1/users/me/delegations"}: {
+		RequireScopeRefusal: false,
+		Reason:              "handleUserMeDelegations is session-only (admitAgentDelegationCaller refuses all agent tokens)",
+	},
+	{"gcp.identity.read", http.MethodGet, "/api/v1/gcp-service-accounts/{id}"}: {
+		RequireScopeRefusal: false,
+		Reason:              "flat by-ID route requires a user identity; agent callers get 404",
+	},
+	{"project.workspace.read", http.MethodGet, "/api/v1/projects/{id}/workspace/uploads/{sid}"}: {
+		RequireScopeRefusal: false,
+		Reason:              "handleProjectWorkspaceUploads requires a user principal (404 while hub.large_uploads is off, 403 for agents when on)",
+	},
+	{"project.shareddir.read", http.MethodGet, "/api/v1/projects/{id}/shared-dirs/{name}/uploads/{sid}"}: {
+		RequireScopeRefusal: false,
+		Reason:              "resumable shared-dir uploads require a user principal (404 while hub.large_uploads is off, 403 for agents when on)",
+	},
+	{"template.read", http.MethodGet, "/api/v1/templates/{id}/validate"}: {
+		RequireScopeRefusal: false,
+		Reason:              "handleTemplateValidate calls s.authorizeRead directly (refuses all agent tokens with 404)",
+	},
+}
+
+// agentProjectReadFixturePending lists catalogued GET entry points that cannot
+// reach a positive control in the generic bearer-matrix fixture (for example,
+// behind a default-off experiment or requiring specialized execution fixtures).
+// They are NOT counted as enforced and are staleness-checked so any route that
+// begins passing the positive control must be promoted out of this list.
+var agentProjectReadFixturePending = map[liveInventoryKey]string{
+	{"schedule.event.read", http.MethodGet, "/api/v1/projects/{projectId}/scheduled-events/{id}/output"}:       "requires an exec-type scheduled event with captured output and live agent:attach on the target agent",
+	{"project.messagepolicy.read", http.MethodGet, "/api/v1/projects/{id}/message-policies"}:                   "answers 404 while hub.message_policies experiment is off in the bearer-matrix fixture",
+	{"project.messagepolicy.read", http.MethodGet, "/api/v1/projects/{id}/message-policies/{policyId}"}:        "answers 404 while hub.message_policies experiment is off in the bearer-matrix fixture",
+	{"trigger.proposals.read", http.MethodGet, "/api/v1/projects/{projectId}/rule-proposals"}:                  "answers 404 while hub.rule_proposals experiment is off in the bearer-matrix fixture",
+	{"trigger.proposals.read", http.MethodGet, "/api/v1/projects/{projectId}/rule-proposals/{id}"}:             "answers 404 while hub.rule_proposals experiment is off in the bearer-matrix fixture",
+	{"project.github.read", http.MethodGet, "/api/v1/projects/{id}/git/ssh-key"}:                               "answers 404 while git.project_ssh_key experiment is off in the bearer-matrix fixture",
+	{"project.github.read", http.MethodGet, "/api/v1/projects/{id}/git/ssh-known-hosts"}:                       "answers 404 while git.project_ssh_key experiment is off in the bearer-matrix fixture",
+	{"chat.reaction.list.group", http.MethodGet, "/api/v1/conversations/{id}/messages/{messageId}/reactions"}:  "answers 404 while web.chat_reactions experiment is off in the bearer-matrix fixture",
+	{"chat.reaction.list.direct", http.MethodGet, "/api/v1/conversations/{id}/messages/{messageId}/reactions"}: "answers 404 while web.chat_reactions experiment is off in the bearer-matrix fixture",
+}
+
+// agentProjectReadPositiveAdmitted reports whether rec represents a valid
+// positive control for an agent carrying ScopeProjectRead: either 2xx, or the
+// exact post-auth 5xx documented in bearerMatrixPositiveServerErrors (for
+// example 501 on log routes when no dispatcher or log-query service is
+// configured in the test server), never carrying an authz error code.
+func agentProjectReadPositiveAdmitted(key liveInventoryKey, rec *httptest.ResponseRecorder) bool {
+	if rec.Code >= 200 && rec.Code < 300 {
+		return true
+	}
+	if want, ok := bearerMatrixPositiveServerErrors[key]; ok && rec.Code == want.Status {
+		return !bearerMatrixAuthzErrorCodes[bearerMatrixErrorCode(rec)]
+	}
+	return false
+}
+
+// agentProjectReadRefusedByScope reports whether rec is a specific refusal
+// attributable to missing ScopeProjectRead:
+//   - HTTP 403 with error.code == "forbidden" and a scope/permission denial
+//     message ("Missing required scope: project:read" from checkAgentReadScope,
+//     or "Insufficient permissions" from the authz kernel's project.read check), or
+//   - HTTP 404 on inbox.conversation.resolve or skill.read, which mask denied
+//     reads as not_found (paired with a 200 positive control).
+func agentProjectReadRefusedByScope(key liveInventoryKey, rec *httptest.ResponseRecorder) bool {
+	var resp ErrorResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		return false
+	}
+	if (key.OperationID == "inbox.conversation.resolve" || key.OperationID == "skill.read") &&
+		rec.Code == http.StatusNotFound && resp.Error.Code == ErrCodeNotFound {
+		return true
+	}
+	if rec.Code != http.StatusForbidden || resp.Error.Code != ErrCodeForbidden {
+		return false
+	}
+	return strings.Contains(resp.Error.Message, string(ScopeProjectRead)) ||
+		strings.Contains(resp.Error.Message, "Insufficient permissions")
+}
+
+// agentProjectReadRefusedByScopeCheck reports whether rec is specifically the
+// checkAgentReadScope refusal (HTTP 403 forbidden mentioning ScopeProjectRead).
+func agentProjectReadRefusedByScopeCheck(rec *httptest.ResponseRecorder) bool {
+	if rec.Code != http.StatusForbidden {
+		return false
+	}
+	var resp ErrorResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		return false
+	}
+	return resp.Error.Code == ErrCodeForbidden && strings.Contains(resp.Error.Message, string(ScopeProjectRead))
+}
+
+// TestAgentProjectReadScopeMatrix_CatalogEntryPoints drives real agent JWTs
+// through every catalogued GET entry point that admits PrincipalAgent with
+// CredentialAgentJWT (deny-by-default).
+//
+// The admitting token carries ScopesForRole(AgentRoleFull) (which includes
+// ScopeProjectRead); the refused token carries the exact same bundle minus
+// ScopeProjectRead. Every non-exempt, non-refused-all, non-fixture-pending
+// entry point must:
+//  1. Pass a positive control with ScopeProjectRead (2xx, or its documented
+//     post-auth 5xx in bearerMatrixPositiveServerErrors), and
+//  2. Be refused specifically by the scope/permission check without
+//     ScopeProjectRead.
+//
+// Routes that refuse every agent token (including checkAgentReadScope-guarded
+// routes that are also refused downstream for all agents) are pinned in
+// agentProjectReadRefusedForAllAgents and asserted for both token kinds.
+//
+// agentProjectReadScopeExemptions, agentProjectReadRefusedForAllAgents, and
+// agentProjectReadFixturePending are all checked for staleness against the
+// live catalog and live handler behavior.
+func TestAgentProjectReadScopeMatrix_CatalogEntryPoints(t *testing.T) {
+	m := newBearerMatrixFixture(t)
+	ctx := t.Context()
+	now := time.Now().UTC()
+
+	// Seed agent-owned schedule, scheduled event, webhook endpoint, trigger,
+	// and trigger event so row-owned read routes have real positive controls.
+	agentAttribution := store.InitiatorAttribution{
+		InitiatorPrincipalKind:  "agent",
+		InitiatorPrincipalID:    m.ids.agent,
+		InitiatorCredentialKind: store.InitiatorCredentialKindAgent,
+		AttributionVersion:      1,
+		AuthorizationRevision:   1,
+	}
+
+	agentSchedID := tid("aprm-sched")
+	require.NoError(t, m.store.CreateSchedule(ctx, &store.Schedule{
+		ID: agentSchedID, ProjectID: m.ids.project, Name: "aprm-schedule",
+		CronExpr: "0 0 * * *", EventType: "message",
+		Payload: `{"agentId":"` + m.ids.agent + `","message":"ping"}`,
+		Status:  store.ScheduleStatusActive, CreatedBy: m.ids.agent,
+		InitiatorAttribution: agentAttribution,
+		CreatedAt:            now, UpdatedAt: now,
+	}))
+	m.ids.schedule = agentSchedID
+
+	agentEvtID := tid("aprm-evt")
+	require.NoError(t, m.store.CreateScheduledEvent(ctx, &store.ScheduledEvent{
+		ID: agentEvtID, ProjectID: m.ids.project, EventType: "message",
+		FireAt: now.Add(time.Hour), Payload: `{"agentId":"` + m.ids.agent + `","message":"ping"}`,
+		Status: store.ScheduledEventPending, CreatedBy: m.ids.agent,
+		InitiatorAttribution: agentAttribution, CreatedAt: now,
+	}))
+	m.ids.scheduledEvent = agentEvtID
+
+	agentEpID := tid("aprm-wh")
+	require.NoError(t, m.store.CreateWebhookEndpoint(ctx, &store.WebhookEndpoint{
+		ID: agentEpID, ProjectID: m.ids.project, Name: "aprm-webhook-ep",
+		Status: store.WebhookEndpointStatusActive, SignatureMode: store.WebhookSignatureModeScionV1,
+		SecretVersion: 1, OwnerPrincipalKind: "agent", OwnerPrincipalID: m.ids.agent,
+		OwnerCredentialKind: store.InitiatorCredentialKindAgent,
+		CreatedBy:           m.ids.agent, CreatedAt: now, UpdatedAt: now,
+	}))
+	m.ids.webhookEndpoint = agentEpID
+
+	agentTrigID := tid("aprm-trig")
+	require.NoError(t, m.store.CreateTrigger(ctx, &store.Trigger{
+		ID: agentTrigID, ProjectID: m.ids.project, Name: "aprm-trigger",
+		Status: store.TriggerStatusActive, StatusReason: store.TriggerStatusReasonNone,
+		SourceKind: store.TriggerSourceKindWebhook, SourceID: agentEpID,
+		MatchTypes: []string{"webhook.received"}, MatchDialect: "cel",
+		ActionType: "message", ActionPayload: `{"agentId":"` + m.ids.agent + `","message":"hi"}`,
+		SubjectDialect: "cel", SubjectMode: store.TriggerSubjectModeNew,
+		CreatedBy:            m.ids.agent,
+		InitiatorAttribution: agentAttribution,
+		CreatedAt:            now, UpdatedAt: now,
+	}))
+	m.ids.trigger = agentTrigID
+
+	agentTrigEvtID := tid("aprm-trigevt")
+	require.NoError(t, m.store.CreateTriggerEvent(ctx, &store.TriggerEvent{
+		ID: agentTrigEvtID, ProjectID: m.ids.project,
+		SourceKind: store.TriggerSourceKindWebhook, SourceID: agentEpID,
+		Type: "webhook.received", Subject: "webhook:" + agentEpID,
+		DedupKey: "aprm-trigger-event-dedup", OccurredAt: now, ReceivedAt: now,
+		Attributes: map[string]string{"endpoint_name": "aprm-webhook-ep"},
+		Headers:    map[string]string{"Content-Type": "application/json"},
+		Payload:    `{"ok":true}`, PayloadBytes: 11,
+		Status: store.TriggerEventStatusProcessed, CreatedAt: now,
+	}))
+	m.ids.triggerEvent = agentTrigEvtID
+
+	// Seed project-scoped env var and GCP service account so env.read and
+	// nested gcp.identity.read routes have real positive controls.
+	const aprmProjectEnvKey = "APRM_PROJECT_ENV"
+	_, err := m.store.UpsertEnvVar(ctx, &store.EnvVar{
+		ID:      tid("aprm-env"),
+		Key:     aprmProjectEnvKey,
+		Value:   "aprm-val",
+		Scope:   store.ScopeProject,
+		ScopeID: m.ids.project,
+		Created: now,
+		Updated: now,
+	})
+	require.NoError(t, err)
+
+	aprmProjSAID := tid("aprm-proj-sa")
+	require.NoError(t, m.store.CreateGCPServiceAccount(ctx, &store.GCPServiceAccount{
+		ID:        aprmProjSAID,
+		Scope:     store.ScopeProject,
+		ScopeID:   m.ids.project,
+		Email:     "aprm-proj-sa@li-gcp-project.iam.gserviceaccount.com",
+		ProjectID: "li-gcp-project",
+		CreatedAt: now,
+	}))
+
+	// Seed a global harness config with a bare image name so
+	// GET /api/v1/harness-configs/{id}/image-status returns 200 without
+	// hitting a remote registry.
+	aprmImageHCID := tid("aprm-hc-img")
+	require.NoError(t, m.store.CreateHarnessConfig(ctx, &store.HarnessConfig{
+		ID:      aprmImageHCID,
+		Name:    "aprm-hc-img",
+		Slug:    "aprm-hc-img",
+		Harness: "claude",
+		Scope:   store.HarnessConfigScopeGlobal,
+		Status:  store.HarnessConfigStatusActive,
+		Config:  &store.HarnessConfigData{Image: "scion-test:latest"},
+		Created: now,
+		Updated: now,
+	}))
+
+	fullScopes := ScopesForRole(AgentRoleFull)
+	var withoutScopes []AgentTokenScope
+	for _, sc := range fullScopes {
+		if sc != ScopeProjectRead {
+			withoutScopes = append(withoutScopes, sc)
+		}
+	}
+	withoutScope := m.mintAgentTokenWithScopes(t, m.ids.agent, m.ids.project, withoutScopes)
+	withScope := m.mintAgentTokenWithScopes(t, m.ids.agent, m.ids.project, fullScopes)
+
+	// Per-route request helper supplying project scope query params and
+	// project-scoped IDs so project-scoped branches are exercised with
+	// positive controls.
+	send := func(e bearerMatrixEntry, token string) *httptest.ResponseRecorder {
+		key := e.key()
+		switch {
+		case key.OperationID == "gcp.identity.read" && key.Pattern == "/api/v1/gcp-service-accounts":
+			return doRequestWithAgentToken(t, m.srv, http.MethodGet,
+				"/api/v1/gcp-service-accounts?scope=project&scopeId="+m.ids.project, nil, token)
+		case key.OperationID == "gcp.identity.read" && key.Pattern == "/api/v1/projects/{id}/gcp-service-accounts/{saId}":
+			return doRequestWithAgentToken(t, m.srv, http.MethodGet,
+				"/api/v1/projects/"+m.ids.project+"/gcp-service-accounts/"+aprmProjSAID, nil, token)
+		case key.OperationID == "gcp.identity.read" && key.Pattern == "/api/v1/projects/{id}/gcp-service-accounts/{saId}/status":
+			return doRequestWithAgentToken(t, m.srv, http.MethodGet,
+				"/api/v1/projects/"+m.ids.project+"/gcp-service-accounts/"+aprmProjSAID+"/status", nil, token)
+		case key.OperationID == "env.read" && key.Pattern == "/api/v1/env":
+			return doRequestWithAgentToken(t, m.srv, http.MethodGet,
+				"/api/v1/env?scope=project&scopeId="+m.ids.project, nil, token)
+		case key.OperationID == "env.read" && key.Pattern == "/api/v1/env/{key}":
+			return doRequestWithAgentToken(t, m.srv, http.MethodGet,
+				"/api/v1/env/"+aprmProjectEnvKey+"?scope=project&scopeId="+m.ids.project, nil, token)
+		case key.OperationID == "harnessconfig.read" && key.Pattern == "/api/v1/harness-configs/{id}/image-status":
+			return doRequestWithAgentToken(t, m.srv, http.MethodGet,
+				"/api/v1/harness-configs/"+aprmImageHCID+"/image-status", nil, token)
+		}
+		return m.request(t, e, token)
+	}
+
+	seen := map[liveInventoryKey]bool{}
+	enforced := 0
+	refusedAll := 0
+	exempted := 0
+	fixturePending := 0
+
+	for _, e := range bearerMatrixEntries() {
+		ep := e.EntryPoint
+		if ep.Method != http.MethodGet || !specAdmitsAgentJWT(e.Spec) {
+			continue
+		}
+		key := e.key()
+		seen[key] = true
+		label := string(e.Spec.ID) + " " + ep.Method + " " + ep.Pattern
+
+		recWithout := send(e, withoutScope)
+		recWith := send(e, withScope)
+
+		if pin, ok := agentProjectReadRefusedForAllAgents[key]; ok {
+			if strings.TrimSpace(pin.Reason) == "" {
+				t.Errorf("refused-for-all-agents entry %v has an empty reason", key)
+			}
+			if _, dup := agentProjectReadScopeExemptions[key]; dup {
+				t.Errorf("key %v appears in both agentProjectReadRefusedForAllAgents and agentProjectReadScopeExemptions", key)
+			}
+			if _, dup := agentProjectReadFixturePending[key]; dup {
+				t.Errorf("key %v appears in both agentProjectReadRefusedForAllAgents and agentProjectReadFixturePending", key)
+			}
+			if pin.RequireScopeRefusal {
+				if !agentProjectReadRefusedByScopeCheck(recWithout) {
+					t.Errorf("%s: agent token without %s got %d (%s), want %s scope refusal: %s",
+						label, ScopeProjectRead, recWithout.Code, bearerMatrixErrorCode(recWithout), ScopeProjectRead, recWithout.Body.String())
+				}
+			} else if !bearerMatrixRefused(ep.Method, recWithout.Code) {
+				t.Errorf("%s: agent token without %s got %d, want %s: %s",
+					label, ScopeProjectRead, recWithout.Code, bearerMatrixRefusal(ep.Method), recWithout.Body.String())
+			}
+			if agentProjectReadPositiveAdmitted(key, recWith) {
+				t.Errorf("stale refused-for-all-agents entry %s: with-scope agent token was admitted (with=%d); promote to enforced",
+					label, recWith.Code)
+			} else if !bearerMatrixRefused(ep.Method, recWith.Code) {
+				t.Errorf("%s: agent token with %s got %d, want %s: %s",
+					label, ScopeProjectRead, recWith.Code, bearerMatrixRefusal(ep.Method), recWith.Body.String())
+			}
+			refusedAll++
+			continue
+		}
+
+		if reason, ok := agentProjectReadScopeExemptions[key]; ok {
+			if strings.TrimSpace(reason) == "" {
+				t.Errorf("exemption %v has an empty reason", key)
+			}
+			if _, dup := agentProjectReadFixturePending[key]; dup {
+				t.Errorf("key %v appears in both agentProjectReadScopeExemptions and agentProjectReadFixturePending", key)
+			}
+			if agentProjectReadRefusedByScope(key, recWithout) && agentProjectReadPositiveAdmitted(key, recWith) {
+				t.Errorf("stale exemption %s: route enforces %s (without=%d, with=%d); remove from agentProjectReadScopeExemptions",
+					label, ScopeProjectRead, recWithout.Code, recWith.Code)
+			}
+			exempted++
+			continue
+		}
+
+		if reason, ok := agentProjectReadFixturePending[key]; ok {
+			if strings.TrimSpace(reason) == "" {
+				t.Errorf("fixture-pending entry %v has an empty reason", key)
+			}
+			if agentProjectReadPositiveAdmitted(key, recWith) {
+				t.Errorf("stale fixture-pending %s: positive control succeeded (with=%d); promote out of agentProjectReadFixturePending",
+					label, recWith.Code)
+			}
+			fixturePending++
+			continue
+		}
+
+		// Enforced row: must pass BOTH positive control (with project:read) and
+		// specific scope refusal (without project:read).
+		if !agentProjectReadPositiveAdmitted(key, recWith) {
+			t.Errorf("%s: positive control with %s got %d, want 2xx or documented post-auth 5xx (add fixture/override or move to agentProjectReadFixturePending): %s",
+				label, ScopeProjectRead, recWith.Code, recWith.Body.String())
+		}
+		if !agentProjectReadRefusedByScope(key, recWithout) {
+			t.Errorf("%s: agent token without %s got %d (%s), want scope/permission refusal (or add a policy-justified entry to agentProjectReadScopeExemptions): %s",
+				label, ScopeProjectRead, recWithout.Code, bearerMatrixErrorCode(recWithout), recWithout.Body.String())
+		}
+		enforced++
+	}
+
+	for key := range agentProjectReadRefusedForAllAgents {
+		if !seen[key] {
+			t.Errorf("stale refused-for-all-agents entry %v: no live catalog GET entry point admits PrincipalAgent with CredentialAgentJWT", key)
+		}
+	}
+	for key := range agentProjectReadScopeExemptions {
+		if !seen[key] {
+			t.Errorf("stale exemption %v: no live catalog GET entry point admits PrincipalAgent with CredentialAgentJWT", key)
+		}
+	}
+	for key := range agentProjectReadFixturePending {
+		if !seen[key] {
+			t.Errorf("stale fixture-pending entry %v: no live catalog GET entry point admits PrincipalAgent with CredentialAgentJWT", key)
+		}
+	}
+
+	if enforced == 0 {
+		t.Fatal("matrix exercised no catalog entry points enforcing agent project:read")
+	}
+	t.Logf("agent project:read scope matrix: enforced=%d refused_all=%d exempted=%d fixture_pending=%d", enforced, refusedAll, exempted, fixturePending)
+}
+
+// TestProjectMetricsRoutes_AgentProjectReadScope verifies that the three
+// project metrics routes refuse same-project agent tokens lacking project:read,
+// continue admitting same-project agent tokens carrying project:read and
+// authorized user callers, and keep refusing cross-project agent tokens.
+func TestProjectMetricsRoutes_AgentProjectReadScope(t *testing.T) {
+	m := newBearerMatrixFixture(t)
+
+	withoutScope := m.mintAgentTokenWithScopes(t, m.ids.agent, m.ids.project, []AgentTokenScope{ScopeAgentStatusUpdate})
+	withScope := m.mintAgentTokenWithScopes(t, m.ids.agent, m.ids.project, []AgentTokenScope{ScopeAgentStatusUpdate, ScopeProjectRead})
+	otherProjectAgent := m.mintAgentTokenWithScopes(t, tid("other-proj-agent"), m.otherProject, []AgentTokenScope{ScopeAgentStatusUpdate, ScopeProjectRead})
+
+	paths := []string{
+		"/api/v1/projects/" + m.ids.project + "/metrics-summary",
+		"/api/v1/projects/" + m.ids.project + "/metrics/summary",
+		"/api/v1/projects/" + m.ids.project + "/metrics",
+	}
+
+	for _, path := range paths {
+		t.Run(path, func(t *testing.T) {
+			recNoScope := doRequestWithAgentToken(t, m.srv, http.MethodGet, path, nil, withoutScope)
+			require.Equal(t, http.StatusForbidden, recNoScope.Code,
+				"same-project agent without project:read must be refused: %s", recNoScope.Body.String())
+
+			recWithScope := doRequestWithAgentToken(t, m.srv, http.MethodGet, path, nil, withScope)
+			require.Equal(t, http.StatusOK, recWithScope.Code,
+				"same-project agent with project:read must succeed: %s", recWithScope.Body.String())
+
+			recOtherProj := doRequestWithAgentToken(t, m.srv, http.MethodGet, path, nil, otherProjectAgent)
+			require.Equal(t, http.StatusForbidden, recOtherProj.Code,
+				"cross-project agent with project:read must be refused: %s", recOtherProj.Body.String())
+
+			recUser := doRequest(t, m.srv, http.MethodGet, path, nil)
+			require.Equal(t, http.StatusOK, recUser.Code,
+				"authorized user caller must remain unaffected: %s", recUser.Body.String())
+		})
+	}
+}
+
+// TestProjectEnvAndGCPSARoutes_AgentProjectReadScope verifies that the
+// project-scoped env read routes and nested project GCP service account item
+// and status routes enforce project:read for same-project agents, continue
+// admitting same-project agents with project:read and authorized user callers,
+// and refuse cross-project agents.
+func TestProjectEnvAndGCPSARoutes_AgentProjectReadScope(t *testing.T) {
+	m := newBearerMatrixFixture(t)
+	ctx := t.Context()
+	now := time.Now().UTC()
+
+	const envKey = "SCOPE_TEST_PROJECT_ENV"
+	_, err := m.store.UpsertEnvVar(ctx, &store.EnvVar{
+		ID:      tid("scope-test-env"),
+		Key:     envKey,
+		Value:   "val",
+		Scope:   store.ScopeProject,
+		ScopeID: m.ids.project,
+		Created: now,
+		Updated: now,
+	})
+	require.NoError(t, err)
+
+	projSAID := tid("scope-test-proj-sa")
+	require.NoError(t, m.store.CreateGCPServiceAccount(ctx, &store.GCPServiceAccount{
+		ID:        projSAID,
+		Scope:     store.ScopeProject,
+		ScopeID:   m.ids.project,
+		Email:     "scope-test-proj-sa@li-gcp-project.iam.gserviceaccount.com",
+		ProjectID: "li-gcp-project",
+		CreatedAt: now,
+	}))
+
+	sessMetrics := &store.AgentSessionMetrics{
+		AgentID:      m.ids.agent,
+		ProjectID:    m.ids.project,
+		SessionID:    "scope-test-session",
+		StartedAt:    now.Add(-time.Minute),
+		Status:       "completed",
+		TurnCount:    1,
+		Model:        "test-model",
+		TokensInput:  100,
+		TokensOutput: 50,
+	}
+	require.NoError(t, m.store.CreateAgentSessionMetrics(ctx, sessMetrics))
+
+	withoutScope := m.mintAgentTokenWithScopes(t, m.ids.agent, m.ids.project, []AgentTokenScope{ScopeAgentStatusUpdate})
+	withScope := m.mintAgentTokenWithScopes(t, m.ids.agent, m.ids.project, []AgentTokenScope{ScopeAgentStatusUpdate, ScopeProjectRead})
+	otherProjectAgent := m.mintAgentTokenWithScopes(t, tid("other-proj-agent-env-sa"), m.otherProject, []AgentTokenScope{ScopeAgentStatusUpdate, ScopeProjectRead})
+
+	cases := []struct {
+		name              string
+		path              string
+		crossProjectCodes []int
+	}{
+		{
+			name:              "env list",
+			path:              "/api/v1/env?scope=project&scopeId=" + m.ids.project,
+			crossProjectCodes: []int{http.StatusForbidden},
+		},
+		{
+			name:              "env get",
+			path:              "/api/v1/env/" + envKey + "?scope=project&scopeId=" + m.ids.project,
+			crossProjectCodes: []int{http.StatusForbidden},
+		},
+		{
+			name:              "project gcp sa get",
+			path:              "/api/v1/projects/" + m.ids.project + "/gcp-service-accounts/" + projSAID,
+			crossProjectCodes: []int{http.StatusForbidden, http.StatusNotFound},
+		},
+		{
+			name:              "project gcp sa status",
+			path:              "/api/v1/projects/" + m.ids.project + "/gcp-service-accounts/" + projSAID + "/status",
+			crossProjectCodes: []int{http.StatusForbidden, http.StatusNotFound},
+		},
+		{
+			name:              "session metrics get",
+			path:              "/api/v1/metrics/session/" + sessMetrics.ID,
+			crossProjectCodes: []int{http.StatusForbidden},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			recNoScope := doRequestWithAgentToken(t, m.srv, http.MethodGet, tc.path, nil, withoutScope)
+			require.Equal(t, http.StatusForbidden, recNoScope.Code,
+				"same-project agent without project:read must be refused: %s", recNoScope.Body.String())
+
+			recWithScope := doRequestWithAgentToken(t, m.srv, http.MethodGet, tc.path, nil, withScope)
+			require.Equal(t, http.StatusOK, recWithScope.Code,
+				"same-project agent with project:read must succeed: %s", recWithScope.Body.String())
+
+			recOtherProj := doRequestWithAgentToken(t, m.srv, http.MethodGet, tc.path, nil, otherProjectAgent)
+			require.Contains(t, tc.crossProjectCodes, recOtherProj.Code,
+				"cross-project agent with project:read must be refused: %s", recOtherProj.Body.String())
+
+			recUser := doRequest(t, m.srv, http.MethodGet, tc.path, nil)
+			require.Equal(t, http.StatusOK, recUser.Code,
+				"authorized user caller must remain unaffected: %s", recUser.Body.String())
+		})
+	}
+}
+
+// nonAgentCatalogGETSharedPatternPins lists non-agent-declared catalog GET
+// entry points that share an exact URL pattern with an agent-admitting
+// operation, so a request without variant-specific parameters dispatches to
+// the sibling operation. Every key is staleness-checked against the live catalog.
+var nonAgentCatalogGETSharedPatternPins = map[liveInventoryKey]string{
+	{"skill.file.signedread", http.MethodGet, "/api/v1/skills/{id}/files/{path}"}: "shares its URL pattern with skill.read (which admits agent tokens with project:read); signed-URL reads are non-user",
+}
+
+// TestNonAgentCatalogGETRoutes_RefuseAgentTokens sends a full-role agent JWT
+// to every catalogued GET entry point that does NOT declare PrincipalAgent +
+// CredentialAgentJWT, asserting that every such route refuses the agent token
+// (401, 403, 404, or 410). This closes the blind spot where a route declared
+// user-only in the catalog could silently admit agent tokens outside
+// TestAgentProjectReadScopeMatrix_CatalogEntryPoints.
+func TestNonAgentCatalogGETRoutes_RefuseAgentTokens(t *testing.T) {
+	m := newBearerMatrixFixture(t)
+	tokFull := m.mintAgentTokenWithScopes(t, m.ids.agent, m.ids.project, ScopesForRole(AgentRoleFull))
+
+	seen := map[liveInventoryKey]bool{}
+	checked := 0
+	pinned := 0
+
+	for _, e := range bearerMatrixEntries() {
+		ep := e.EntryPoint
+		if ep.Method != http.MethodGet || specAdmitsAgentJWT(e.Spec) {
+			continue
+		}
+		key := e.key()
+		seen[key] = true
+
+		if reason, ok := nonAgentCatalogGETSharedPatternPins[key]; ok {
+			if strings.TrimSpace(reason) == "" {
+				t.Errorf("non-agent GET pin %v has an empty reason", key)
+			}
+			pinned++
+			continue
+		}
+
+		rec := m.request(t, e, tokFull)
+		switch rec.Code {
+		case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusGone:
+			checked++
+		default:
+			t.Errorf("%s %s %s: non-agent-declared GET route admitted full-role agent token with %d (%s); either refuse agent tokens in the handler or declare PrincipalAgent + CredentialAgentJWT in pkg/hub/authzop: %s",
+				e.Spec.ID, ep.Method, ep.Pattern, rec.Code, bearerMatrixErrorCode(rec), rec.Body.String())
+		}
+	}
+
+	for key := range nonAgentCatalogGETSharedPatternPins {
+		if !seen[key] {
+			t.Errorf("stale non-agent GET pin %v: no non-agent-declared catalog GET entry point", key)
+		}
+	}
+
+	if checked == 0 {
+		t.Fatal("non-agent GET matrix exercised no catalog entry points")
+	}
+	t.Logf("non-agent catalog GET matrix: refused=%d pinned_shared_pattern=%d", checked, pinned)
+}
+
+// TestHubReadRoutes_AgentAdmissionAndRefusals verifies:
+//  1. User-only hub-level read routes (users, groups, runtime-brokers list,
+//     and /api/v1/usage/me) refuse agent tokens with 403 while remaining
+//     unaffected for authorized user callers.
+//  2. Global template and harness-config sub-routes (download, files,
+//     files/{path}, and harness-config validate/image-status) enforce
+//     ScopeProjectRead for agent tokens while admitting agents with
+//     ScopeProjectRead and authorized user callers.
+//  3. Template storage validation (/api/v1/templates/{id}/validate) remains
+//     refused for all agent tokens.
+func TestHubReadRoutes_AgentAdmissionAndRefusals(t *testing.T) {
+	m := newBearerMatrixFixture(t)
+	ctx := t.Context()
+	now := time.Now().UTC()
+
+	imageHCID := tid("hub-read-hc-img")
+	require.NoError(t, m.store.CreateHarnessConfig(ctx, &store.HarnessConfig{
+		ID:      imageHCID,
+		Name:    "hub-read-hc-img",
+		Slug:    "hub-read-hc-img",
+		Harness: "claude",
+		Scope:   store.HarnessConfigScopeGlobal,
+		Status:  store.HarnessConfigStatusActive,
+		Config:  &store.HarnessConfigData{Image: "scion-test:latest"},
+		Created: now,
+		Updated: now,
+	}))
+
+	fullTok := m.mintAgentTokenWithScopes(t, m.ids.agent, m.ids.project, ScopesForRole(AgentRoleFull))
+	withoutScope := m.mintAgentTokenWithScopes(t, m.ids.agent, m.ids.project, []AgentTokenScope{ScopeAgentStatusUpdate})
+
+	refusedPaths := []struct {
+		name string
+		path string
+	}{
+		{"user list", "/api/v1/users"},
+		{"user get", "/api/v1/users/" + DevUserID},
+		{"group list", "/api/v1/groups"},
+		{"group get", "/api/v1/groups/" + m.ids.group},
+		{"broker list", "/api/v1/runtime-brokers"},
+		{"usage me", "/api/v1/usage/me"},
+	}
+
+	for _, tc := range refusedPaths {
+		t.Run("refused/"+tc.name, func(t *testing.T) {
+			recFull := doRequestWithAgentToken(t, m.srv, http.MethodGet, tc.path, nil, fullTok)
+			require.Equal(t, http.StatusForbidden, recFull.Code,
+				"full-role agent token must be refused: %s", recFull.Body.String())
+
+			recNoScope := doRequestWithAgentToken(t, m.srv, http.MethodGet, tc.path, nil, withoutScope)
+			require.Equal(t, http.StatusForbidden, recNoScope.Code,
+				"unscoped agent token must be refused: %s", recNoScope.Body.String())
+
+			recUser := doRequest(t, m.srv, http.MethodGet, tc.path, nil)
+			require.Equal(t, http.StatusOK, recUser.Code,
+				"authorized user caller must remain unaffected: %s", recUser.Body.String())
+		})
+	}
+
+	scopedPaths := []struct {
+		name string
+		path string
+	}{
+		{"template download", "/api/v1/templates/" + m.ids.templateFiles + "/download"},
+		{"template files list", "/api/v1/templates/" + m.ids.templateFiles + "/files"},
+		{"template file get", "/api/v1/templates/" + m.ids.templateFiles + "/files/README.md"},
+		{"harness-config download", "/api/v1/harness-configs/" + m.ids.harnessConfigFiles + "/download"},
+		{"harness-config validate", "/api/v1/harness-configs/" + m.ids.harnessConfigFiles + "/validate"},
+		{"harness-config image-status", "/api/v1/harness-configs/" + imageHCID + "/image-status"},
+		{"harness-config files list", "/api/v1/harness-configs/" + m.ids.harnessConfigFiles + "/files"},
+		{"harness-config file get", "/api/v1/harness-configs/" + m.ids.harnessConfigFiles + "/files/README.md"},
+	}
+
+	for _, tc := range scopedPaths {
+		t.Run("scoped/"+tc.name, func(t *testing.T) {
+			recNoScope := doRequestWithAgentToken(t, m.srv, http.MethodGet, tc.path, nil, withoutScope)
+			require.Equal(t, http.StatusForbidden, recNoScope.Code,
+				"agent without project:read must be refused: %s", recNoScope.Body.String())
+			require.True(t, agentProjectReadRefusedByScopeCheck(recNoScope),
+				"refusal must be the project:read scope check: %s", recNoScope.Body.String())
+
+			recFull := doRequestWithAgentToken(t, m.srv, http.MethodGet, tc.path, nil, fullTok)
+			require.Equal(t, http.StatusOK, recFull.Code,
+				"agent with project:read must succeed: %s", recFull.Body.String())
+
+			recUser := doRequest(t, m.srv, http.MethodGet, tc.path, nil)
+			require.Equal(t, http.StatusOK, recUser.Code,
+				"authorized user caller must remain unaffected: %s", recUser.Body.String())
+		})
+	}
+
+	t.Run("refused/template validate", func(t *testing.T) {
+		path := "/api/v1/templates/" + m.ids.template + "/validate"
+		recFull := doRequestWithAgentToken(t, m.srv, http.MethodGet, path, nil, fullTok)
+		require.Equal(t, http.StatusNotFound, recFull.Code,
+			"template validate must remain refused for agents: %s", recFull.Body.String())
+
+		recNoScope := doRequestWithAgentToken(t, m.srv, http.MethodGet, path, nil, withoutScope)
+		require.Equal(t, http.StatusNotFound, recNoScope.Code,
+			"template validate must remain refused for unscoped agents: %s", recNoScope.Body.String())
+
+		recUser := doRequest(t, m.srv, http.MethodGet, path, nil)
+		require.Equal(t, http.StatusOK, recUser.Code,
+			"authorized user caller must remain unaffected: %s", recUser.Body.String())
+	})
 }

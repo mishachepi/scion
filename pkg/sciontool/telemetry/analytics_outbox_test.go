@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -496,6 +497,156 @@ func TestOutboxConcurrentWritersAndDrainer(t *testing.T) {
 		if s != i+1 {
 			t.Fatalf("seq %d at position %d: seqs must be 1..%d without gaps or reuse", s, i, len(seqs))
 		}
+	}
+}
+
+// Concurrent writers using the default production lock wait (analyticsLockWait)
+// must configure the bounded deadline timer on every lock acquisition, complete
+// all appends without lock errors, and fail promptly with
+// ErrAnalyticsOutboxLocked when the bounded timer expires under a held lock.
+// Uses lockTimer instead of real wall-clock thresholds so the test stays
+// deterministic under -race and heavy CI CPU/disk contention.
+func TestOutboxConcurrentWritersBoundedLockWait(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "outbox")
+	base, err := OpenAnalyticsOutbox(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base.lockWait = contentionLockWait
+
+	const (
+		writers   = 4
+		perWriter = 10
+		total     = writers * perWriter
+	)
+
+	handles := make([]*AnalyticsOutbox, writers)
+	for w := range handles {
+		o, err := OpenAnalyticsOutbox(dir)
+		if err != nil {
+			t.Fatalf("open writer %d: %v", w, err)
+		}
+		// Leave o.lockWait == 0 so lock() exercises the production default
+		// (analyticsLockWait).
+		handles[w] = o
+	}
+
+	var (
+		timersCreated atomic.Int64
+		timersStopped atomic.Int64
+		acquired      atomic.Int64
+		ready         sync.WaitGroup
+		wg            sync.WaitGroup
+	)
+	startGate := make(chan struct{})
+	ready.Add(writers)
+
+	for w, o := range handles {
+		o.lockTimer = func(d time.Duration) (<-chan time.Time, func()) {
+			if d != analyticsLockWait {
+				t.Errorf("writer %d lock wait = %s, want %s", w, d, analyticsLockWait)
+			}
+			timersCreated.Add(1)
+			var once sync.Once
+			return make(chan time.Time), func() {
+				once.Do(func() { timersStopped.Add(1) })
+			}
+		}
+		o.lockAcquiredHook = func() {
+			acquired.Add(1)
+		}
+
+		wg.Add(1)
+		go func(w int, o *AnalyticsOutbox) {
+			defer wg.Done()
+			ready.Done()
+			<-startGate
+
+			for i := 0; i < perWriter; i++ {
+				ev := draftUsage(telemetrycontract.SourceIdentityComposite, fmt.Sprintf("cmp1:lock-%d-%d", w, i), 1)
+				got, err := o.AppendUsage(ev)
+				if err != nil {
+					t.Errorf("writer %d append %d: %v", w, i, err)
+					return
+				}
+				if got != AppendWritten {
+					t.Errorf("writer %d append %d: outcome = %d, want AppendWritten", w, i, got)
+					return
+				}
+			}
+		}(w, o)
+	}
+
+	ready.Wait()
+	close(startGate)
+	wg.Wait()
+
+	if got := acquired.Load(); got != total {
+		t.Fatalf("lockAcquiredHook calls = %d, want %d", got, total)
+	}
+	if got := timersCreated.Load(); got != total {
+		t.Fatalf("lockTimer created = %d, want %d", got, total)
+	}
+	if got := timersStopped.Load(); got != total {
+		t.Fatalf("lockTimer stopped = %d, want %d", got, total)
+	}
+	if l, err := base.LedgerSnapshot(); err != nil || l.AppendFailedTotal != 0 {
+		t.Fatalf("append_failed = %d (%v), want 0", l.AppendFailedTotal, err)
+	}
+	if seq, err := base.readInt("seq"); err != nil || seq != total {
+		t.Fatalf("seq = %d (%v), want %d", seq, err, total)
+	}
+
+	// Verify the bounded wait deterministically aborts with
+	// ErrAnalyticsOutboxLocked when the flock is held and the production
+	// deadline expires, then releases cleanly once the holder unlocks.
+	contended, err := OpenAnalyticsOutbox(dir)
+	if err != nil {
+		t.Fatalf("open contended writer: %v", err)
+	}
+	timerStarted := make(chan time.Duration, 1)
+	fireTimeout := make(chan time.Time, 1)
+	abandonedAcquired := make(chan struct{})
+	var timeoutTimerStopped atomic.Bool
+	contended.lockTimer = func(d time.Duration) (<-chan time.Time, func()) {
+		timerStarted <- d
+		return fireTimeout, func() { timeoutTimerStopped.Store(true) }
+	}
+	contended.lockAcquiredHook = func() {
+		close(abandonedAcquired)
+	}
+
+	release := holdOutboxLock(t, dir)
+	errc := make(chan error, 1)
+	go func() {
+		_, err := contended.AppendUsage(draftUsage(telemetrycontract.SourceIdentityComposite, "cmp1:lock-timeout", 1))
+		errc <- err
+	}()
+
+	if gotWait := <-timerStarted; gotWait != analyticsLockWait {
+		t.Fatalf("contended lock wait = %s, want %s", gotWait, analyticsLockWait)
+	}
+	fireTimeout <- time.Now()
+
+	if err := <-errc; !errors.Is(err, ErrAnalyticsOutboxLocked) {
+		t.Fatalf("contended AppendUsage err = %v, want ErrAnalyticsOutboxLocked", err)
+	}
+	if !timeoutTimerStopped.Load() {
+		t.Fatal("contended lockTimer was not stopped")
+	}
+
+	release()
+	<-abandonedAcquired
+
+	if l, err := base.LedgerSnapshot(); err != nil || l.AppendFailedTotal != 1 {
+		t.Fatalf("append_failed after timeout = %d (%v), want 1", l.AppendFailedTotal, err)
+	}
+
+	// A separate handle using the production lock wait must acquire cleanly
+	// once the held lock and abandoned waiter have released.
+	got, err := handles[0].AppendUsage(draftUsage(telemetrycontract.SourceIdentityComposite, "cmp1:lock-after-timeout", 1))
+	if err != nil || got != AppendWritten {
+		t.Fatalf("post-timeout AppendUsage = (%d, %v), want (AppendWritten, nil)", got, err)
 	}
 }
 

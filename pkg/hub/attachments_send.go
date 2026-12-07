@@ -181,7 +181,6 @@ func attachmentDeliveries(messageID string, refs []AttachmentRef) []messages.Att
 		out = append(out, messages.AttachmentDelivery{
 			ArtifactID: ref.ID, MessageID: messageID, Name: ref.Name,
 			MimeType: ref.MimeType, Size: ref.Size, SHA256: ref.sha256,
-			ProjectedPath: ref.projectedPath, ProjectedMount: ref.projectedMount,
 		})
 	}
 	return out
@@ -297,8 +296,8 @@ func (s *Server) validateAgentSendAttachments(ctx context.Context, caller Identi
 //  1. a message naming the reserved in-process channel is refused before
 //     anything is stored (the answer ErrReservedChannel produces);
 //  2. the conversation is resolved as deliverToUser would
-//     (resolveUserMessageConversation); a failure while write-deny is on
-//     is answered before anything is stored;
+//     (resolveUserMessageConversation); a resolution failure is answered
+//     before anything is stored;
 //  3. storeRow stores the row, binds the attachments, stamps the
 //     watermarks (the caller arms afterUserMessagePersisted for it) and
 //     publishes the SSE event;
@@ -324,7 +323,7 @@ func (s *Server) storeOutboundBeforeBroker(ctx context.Context, w http.ResponseW
 	}
 	structuredMsg.ConversationID = storeMsg.ConversationID
 	if err := storeRow(ctx); err != nil {
-		if writeDecisionStoreError(w, err) || s.writeSecretRequestStoreError(w, ctx, agent, err) {
+		if writeDecisionStoreError(w, err) || s.writeSecretRequestStoreError(w, ctx, agent, err) || s.writeCommandRequestStoreError(w, ctx, agent, err) {
 			return false, false
 		}
 		s.messageLog.Error("Failed to persist outbound message", "agent_id", agent.ID, "error", err)
@@ -366,7 +365,7 @@ func (s *Server) validateMessageAttachments(ctx context.Context, target *store.A
 	}
 	if token := chatToken(ctx); token != nil {
 		check := s.newSelfScopeCheck(ctx, token, permInboxWrite)
-		if target == nil || !check.allows(tokenBoundaryProject(token)) || !check.allows(target.ProjectID) {
+		if target == nil || !check.Allows(tokenBoundaryProject(token)) || !check.Allows(target.ProjectID) {
 			logReferenceRefused(ctx, route, "token may not send attachments to this agent's project", token)
 			return nil, "", false
 		}

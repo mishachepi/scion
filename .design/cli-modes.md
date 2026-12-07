@@ -85,17 +85,21 @@ There is intentionally **no** `--mode` CLI flag. The mode is an environmental pr
 When commands are removed by mode restrictions, they are **fully removed from the command tree** — not merely hidden. This means:
 
 - `scion --help` does not list restricted commands
-- `scion <restricted-command> --help` returns "unknown command"
+- `scion <restricted-command> --help` and `scion help <restricted-command>` report `command "<path>" is not available in agent mode` (ptone/scion#8365, ptone/scion#9449)
 - Shell completions do not suggest restricted commands
 - There is no indication in help text that other modes exist
 
+Because `scion --help` inside an agent container omits non-agent-allowed commands (for example `sync` and `cdw`), do not infer the full human-mode CLI surface from in-container `--help` output. Check `agentAllowed` in `cmd/cli_mode.go` and the command definitions under `cmd/` for the authoritative list.
+
 ### 4.2. No Mode Documentation in CLI
 
-The `--help` output, command descriptions, and error messages make no reference to CLI modes. The mode system is a platform-level concern documented in operator/admin documentation, not in agent-facing text.
+The `--help` output and command descriptions omit restricted commands rather than documenting other modes. Only invoking a restricted command (or requesting help for it) names it as unavailable in agent mode (ptone/scion#8365, ptone/scion#9449).
 
 ### 4.3. Error Messages
 
-When a command is blocked by mode restrictions, the error is a generic "unknown command" — identical to the error for a truly nonexistent command. There is no "this command is restricted in your mode" message that would reveal the mode system's existence.
+> **Update (2026-11-27):** Maintainer decision (`cli-agent-mode-message`) reversed the original stealth-only rule in this section.
+
+When a command is blocked by mode restrictions, the CLI exits non-zero (without printing a usage block) and reports `command "<path>" is not available in agent mode` so callers can distinguish a mode-gated command from a typo or nonexistent command (`unknown command`; ptone/scion#8365 and ptone/scion#9449). Truly unknown commands still report `unknown command`.
 
 ## 5. Implementation Approach
 
@@ -106,7 +110,7 @@ In `cmd/root.go`, during `init()` or early in `PersistentPreRunE`, read `SCION_C
 This approach is preferred over a runtime check because:
 - Removed commands disappear from help, completions, and the command tree entirely
 - No possibility of bypass through direct invocation
-- No leakage of command names in error messages
+- Removed command names and aliases are recorded on their surviving parent so invoking them reports "not available in agent mode" while unknown commands still report "unknown command" (ptone/scion#8365, ptone/scion#9449)
 - Simpler than maintaining per-command annotations
 
 ### 5.2. Allow-List vs Deny-List
@@ -150,7 +154,15 @@ The existing `TestCheckAgentContainerContext` tests should be extended to cover 
 
 | Command | `human` | `agent` |
 |---------|:-------:|:-------:|
+| `admin pricing export` | Y | - (hub-admin pricing configuration operation, ptone/scion#9266) |
+| `admin pricing import` | Y | - (hub-admin pricing configuration operation, ptone/scion#9266) |
+| `agent acknowledge-mounts` | Y | - (hub-admin operator acknowledgement for unverified bind-mount holds; Hub rejects agent identities, ptone/scion#7171) |
 | `attach` | Y | - |
+| `artifact list` | Y | Y (`--requested` is empty for agents; `--drafts` returns only the caller's own drafts, ptone/scion#9309) |
+| `artifact drafts` (`list`, `pull`, `rm`) | Y | Y (caller's own saved review drafts only; `pull` writes a private file via `privatefs`, no push, ptone/scion#8473) |
+| `artifact request-review` | Y | Y (owning-agent bounded requests, `--delegator` agent-only, and `--withdraw` for own requests, ptone/scion#5548) |
+| `artifact review-requests` | Y | Y (list review requests on an artifact; publishers see all, others see their own, ptone/scion#9307) |
+| `artifact dismiss-review` | Y | - (human-only: agents are never requested reviewers, ptone/scion#9306) |
 | `broker` (all) | Y | - |
 | `cdw` | Y | - |
 | `clean` | Y | - |
@@ -173,6 +185,21 @@ The existing `TestCheckAgentContainerContext` tests should be extended to cover 
 | `grove reconnect` | Y | - |
 | `grove service-accounts` (all except `show`) | Y | - |
 | `project service-accounts show` | Y | Y |
+| `project github status` | Y | Y |
+| `project github bind` | Y | - (hub-admin binding operation, ptone/scion#9327) |
+| `project github unbind` | Y | - (human/admin operation, ptone/scion#9327) |
+| `project github permissions` | Y | Y |
+| `project github permissions set` | Y | - (project update operation, ptone/scion#9328) |
+| `project github permissions reset` | Y | - (project update operation, ptone/scion#9328) |
+| `project github repos` | Y | Y |
+| `project github repos list` | Y | Y |
+| `project github repos add` | Y | - (mutating GitHub integration settings, ptone/scion#9336) |
+| `project github repos remove` | Y | - (mutating GitHub integration settings, ptone/scion#9336) |
+| `project jira` | Y | Y (read-only Jira status, ptone/scion#10054) |
+| `project jira status` | Y | Y (read-only Jira status, ptone/scion#10054) |
+| `project jira bind` | Y | - (mutating Jira binding, session-only, ptone/scion#10054) |
+| `project jira unbind` | Y | - (mutating Jira binding, session-only, ptone/scion#10054) |
+| `project jira verify` | Y | - (mutating Jira verification, session-only, ptone/scion#10054) |
 | `project leave` | Y | - (an agent must not drop its user's membership; the hub also refuses agent credentials, ptone/scion#7494) |
 | `harness-config` (all) | Y | - |
 | `hub status` | Y | Y (runtime: only with a target-hub profile for another hub, ptone/scion#4240) |
@@ -192,15 +219,24 @@ The existing `TestCheckAgentContainerContext` tests should be extended to cover 
 | `hub env` (all) | Y | - |
 | `hub notifications` | Y | - |
 | `init` | Y | - |
+| `label` | Y | Y (direct children only, non-reserved keys; Hub enforces creator check and refuses self-edit, ptone/scion#9867) |
 | `list` | Y | Y (also with a target-hub profile, as for `create`) |
+| `login` | Y | - |
 | `logs` | Y | Y (also with a target-hub profile, as for `create`) |
 | `look` | Y | Y (also with a target-hub profile, as for `create`) |
 | `message` | Y | Y (not with a target-hub profile) |
+| `message get` | Y | - |
+| `message status` | Y | Y |
 | `messages` | Y | - |
 | `messages read` | Y | - |
 | `notifications` (all) | Y | Y |
 | `restore` | Y | - |
 | `resume` | Y | Y |
+| `rule proposals list` | Y | Y (Hub enforces `hub.rule_proposals` and caller-scoped ownership, ptone/scion#10467) |
+| `rule proposals show` | Y | Y (own proposals only, ptone/scion#10467) |
+| `rule proposals withdraw` | Y | Y (proposing agent only, ptone/scion#10467) |
+| `rule proposals approve` | Y | - (human-only; Hub rejects agent identities, ptone/scion#10467) |
+| `rule proposals reject` | Y | - (human-only; Hub rejects agent identities, ptone/scion#10467) |
 | `schedule list` | Y | Y |
 | `schedule get` | Y | Y |
 | `schedule cancel` | Y | Y |
@@ -224,6 +260,9 @@ The existing `TestCheckAgentContainerContext` tests should be extended to cover 
 | `template` (`list`, `show`, `clone`, `delete`, `import`, `import-url`, `update`, `sync`, `push`, `pull`, `status`) | Y | Y (singular alias parity with `templates`) |
 | `tunnel` | Y | - |
 | `tunnel status` | Y | - |
+| `usage` | Y | Y (defaults to the agent's own project; `--user` and `--all` are human-mode only; Hub enforces project/agent scope) |
+| `usage budgets` | Y | Y (defaults to the agent's own project; `--user` and `--group` are human-mode only; Hub enforces project scope, ptone/scion#9240) |
+| `usage budgets override` | Y | - (project/hub admin operation; Hub rejects agent identities, ptone/scion#9240) |
 | `version` | Y | Y |
 | `vscode` | Y | - |
 | `help` | Y | Y |

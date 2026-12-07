@@ -172,10 +172,6 @@ func TestPathEscape_Agents(t *testing.T) {
 			}},
 		pathEscapeCase{"project/StopAll", "/api/v1/projects/{id}/agents/stop-all",
 			func(ctx context.Context, c Client, id string) { _, _ = c.ProjectAgents(id).StopAll(ctx) }},
-		pathEscapeCase{"project/BroadcastMessage", "/api/v1/projects/{id}/broadcast",
-			func(ctx context.Context, c Client, id string) {
-				_, _ = c.ProjectAgents(id).BroadcastMessage(ctx, msg, false)
-			}},
 	)
 	runPathEscapeCases(t, cases)
 }
@@ -335,6 +331,13 @@ func TestPathEscape_Projects(t *testing.T) {
 		{"UpdateGitHubTriggerSettings", "/api/v1/projects/{id}/trigger-sources/github",
 			func(ctx context.Context, c Client, id string) {
 				_, _ = p(c).UpdateGitHubTriggerSettings(ctx, id, &UpdateProjectGitHubTriggerSettingsRequest{})
+			}},
+		{"GetJiraTriggerSettings", "/api/v1/projects/{id}/trigger-sources/jira",
+			func(ctx context.Context, c Client, id string) { _, _ = p(c).GetJiraTriggerSettings(ctx, id) }},
+		{"UpdateJiraTriggerSettings", "/api/v1/projects/{id}/trigger-sources/jira",
+			func(ctx context.Context, c Client, id string) {
+				enabled := true
+				_, _ = p(c).UpdateJiraTriggerSettings(ctx, id, &UpdateProjectJiraTriggerSettingsRequest{TriggersEnabled: &enabled})
 			}},
 	})
 }

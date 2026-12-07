@@ -83,7 +83,7 @@ func (Agent) Fields() []ent.Field {
 		field.Bool("delegation_enabled").
 			Default(false),
 		field.Enum("message_mode").
-			Values("none", "lineage", "branch", "project", "hub").
+			Values("none", "owner", "direct", "tree", "project", "hub").
 			Default("project"),
 
 		// --- Metadata (stored as JSON) ---
@@ -120,6 +120,12 @@ func (Agent) Fields() []ent.Field {
 		field.String("suspend_reason").
 			Optional().
 			Nillable(),
+		// suspend_policy controls whether the agent is exempt from automatic
+		// suspension ("auto" or "never"). Written only at create (CreateAgent)
+		// and by dedicated policy setters; UpdateAgent never writes it.
+		field.Enum("suspend_policy").
+			Values("auto", "never").
+			Default("auto"),
 
 		// --- Limits tracking ---
 		field.Int("current_turns").
@@ -490,6 +496,14 @@ func (Agent) Fields() []ent.Field {
 		field.String("deletion_request").
 			Optional().
 			Default(""),
+		// deletion_retry_count and deletion_next_retry_at track per-agent
+		// exponential backoff (1m..1h) for a held delete awaiting trajectory
+		// capture harvest (Tokenomics P6.2, ptone/scion#9254). Strictly additive.
+		field.Int("deletion_retry_count").
+			Default(0),
+		field.Time("deletion_next_retry_at").
+			Optional().
+			Nillable(),
 
 		// --- Run intent ---
 		// run_intent records whether the user (or the system acting for the
@@ -598,15 +612,35 @@ func (Agent) Fields() []ent.Field {
 			Optional().
 			Nillable(),
 
+		// last_attached_at is the store-clock time of the most recent
+		// broker heartbeat reporting an attached terminal on a running/idle
+		// shell execution container (ptone/scion#8812, ptone/scion#10336).
+		// Stored separately from activity_since so idle-suspend measures
+		// IdleSuspendAfter from detach without refreshing activity_since and
+		// defeating per-period IDLE notification deduplication. Written only
+		// by UpdateAgentStatus, never by CreateAgent or UpdateAgent.
+		field.Time("last_attached_at").
+			Optional().
+			Nillable(),
+
 		// idle_suspend_claim_until is the store-clock lease expiry of an
-		// in-flight idle auto-suspend stop dispatch (ptone/scion#7947).
-		// Written atomically with run_intent=stopped by
-		// AgentStore.ClaimIdleSuspend before DispatchAgentStop and cleared
-		// once the suspension (and its credential/quota settlement) finishes
-		// or aborts. Delivery paths that observe an unexpired claim wait for
-		// the suspension to settle and then auto-wake, rather than
-		// dispatching into the dying container.
+		// in-flight hub auto-suspend stop dispatch (ptone/scion#7947,
+		// ptone/scion#9593). Written atomically with run_intent=stopped by
+		// AgentStore.ClaimIdleSuspend or AgentStore.ClaimStalledSuspend before
+		// DispatchAgentStop and cleared once the suspension (and its
+		// credential/quota settlement) finishes or aborts. Delivery paths that
+		// observe an unexpired claim wait for the suspension to settle and
+		// then auto-wake, rather than dispatching into the dying container.
 		field.Time("idle_suspend_claim_until").
+			Optional().
+			Nillable(),
+
+		// auto_suspend_claim_reason records the suspend reason ("idle" or
+		// "stalled") for the active claim stamped in idle_suspend_claim_until
+		// (ptone/scion#9593). NULL defaults to "idle" for backwards
+		// compatibility with rows claimed by older hub replicas during rolling
+		// upgrades. Cleared whenever idle_suspend_claim_until is cleared.
+		field.String("auto_suspend_claim_reason").
 			Optional().
 			Nillable(),
 	}
@@ -650,6 +684,9 @@ func (Agent) Indexes() []ent.Index {
 		// the delegation descendant query).
 		index.Fields("project_id", "owner_id"),
 		index.Fields("project_id", "created_by"),
+		// Cross-project lookup of an owner's active agents by phase and
+		// activity (backs the inbox summary waiting-for-input query).
+		index.Fields("owner_id", "phase", "activity"),
 		// Partial index backing the T1 launch reaper's deadline scan (design
 		// §3.3): a range scan on launch_deadline restricted to in-flight
 		// launches, so it stays cheap regardless of table size. Same shape as
@@ -690,6 +727,25 @@ func (Agent) Indexes() []ent.Index {
 			StorageKey("agent_harness_config_reconcile_pending").
 			Annotations(
 				entsql.IndexWhere("harness_config IS NULL AND applied_config IS NOT NULL"),
+			),
+		// Partial index backing CountStaleMetersByProject (scion.usage.meter_stale)
+		// and global GetUsageScopeCoverage's active-running branch. Contains only
+		// live running agents (shrinking as agents stop/delete), remains HOT-safe
+		// on activity/heartbeat updates, and covers (id, run_id) for index-only scans.
+		index.Fields("id", "run_id").
+			StorageKey("agent_running_active").
+			Annotations(
+				entsql.IndexWhere("deleted_at IS NULL AND phase = 'running'"),
+			),
+		// Partial index backing ListHeldDeletionAgents's per-minute retry scan
+		// (ptone/scion#10611). Contains only rows with a non-empty
+		// deletion_state (empty for almost all rows in the table), so the
+		// periodic scan stays O(held/active deletes) rather than scanning the
+		// entire agents table.
+		index.Fields("deletion_state", "deletion_next_retry_at", "id").
+			StorageKey("agent_deletion_state_retry").
+			Annotations(
+				entsql.IndexWhere("deletion_state <> ''"),
 			),
 	}
 }

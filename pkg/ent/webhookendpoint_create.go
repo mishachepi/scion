@@ -96,6 +96,90 @@ func (_c *WebhookEndpointCreate) SetOwnerCredentialKind(v string) *WebhookEndpoi
 	return _c
 }
 
+// SetAuthMode sets the "auth_mode" field.
+func (_c *WebhookEndpointCreate) SetAuthMode(v string) *WebhookEndpointCreate {
+	_c.mutation.SetAuthMode(v)
+	return _c
+}
+
+// SetNillableAuthMode sets the "auth_mode" field if the given value is not nil.
+func (_c *WebhookEndpointCreate) SetNillableAuthMode(v *string) *WebhookEndpointCreate {
+	if v != nil {
+		_c.SetAuthMode(*v)
+	}
+	return _c
+}
+
+// SetAllowProjectAgents sets the "allow_project_agents" field.
+func (_c *WebhookEndpointCreate) SetAllowProjectAgents(v bool) *WebhookEndpointCreate {
+	_c.mutation.SetAllowProjectAgents(v)
+	return _c
+}
+
+// SetNillableAllowProjectAgents sets the "allow_project_agents" field if the given value is not nil.
+func (_c *WebhookEndpointCreate) SetNillableAllowProjectAgents(v *bool) *WebhookEndpointCreate {
+	if v != nil {
+		_c.SetAllowProjectAgents(*v)
+	}
+	return _c
+}
+
+// SetMaxBodyBytes sets the "max_body_bytes" field.
+func (_c *WebhookEndpointCreate) SetMaxBodyBytes(v int) *WebhookEndpointCreate {
+	_c.mutation.SetMaxBodyBytes(v)
+	return _c
+}
+
+// SetNillableMaxBodyBytes sets the "max_body_bytes" field if the given value is not nil.
+func (_c *WebhookEndpointCreate) SetNillableMaxBodyBytes(v *int) *WebhookEndpointCreate {
+	if v != nil {
+		_c.SetMaxBodyBytes(*v)
+	}
+	return _c
+}
+
+// SetRatePerSecond sets the "rate_per_second" field.
+func (_c *WebhookEndpointCreate) SetRatePerSecond(v int) *WebhookEndpointCreate {
+	_c.mutation.SetRatePerSecond(v)
+	return _c
+}
+
+// SetNillableRatePerSecond sets the "rate_per_second" field if the given value is not nil.
+func (_c *WebhookEndpointCreate) SetNillableRatePerSecond(v *int) *WebhookEndpointCreate {
+	if v != nil {
+		_c.SetRatePerSecond(*v)
+	}
+	return _c
+}
+
+// SetRateBurst sets the "rate_burst" field.
+func (_c *WebhookEndpointCreate) SetRateBurst(v int) *WebhookEndpointCreate {
+	_c.mutation.SetRateBurst(v)
+	return _c
+}
+
+// SetNillableRateBurst sets the "rate_burst" field if the given value is not nil.
+func (_c *WebhookEndpointCreate) SetNillableRateBurst(v *int) *WebhookEndpointCreate {
+	if v != nil {
+		_c.SetRateBurst(*v)
+	}
+	return _c
+}
+
+// SetReplayWindowSeconds sets the "replay_window_seconds" field.
+func (_c *WebhookEndpointCreate) SetReplayWindowSeconds(v int) *WebhookEndpointCreate {
+	_c.mutation.SetReplayWindowSeconds(v)
+	return _c
+}
+
+// SetNillableReplayWindowSeconds sets the "replay_window_seconds" field if the given value is not nil.
+func (_c *WebhookEndpointCreate) SetNillableReplayWindowSeconds(v *int) *WebhookEndpointCreate {
+	if v != nil {
+		_c.SetReplayWindowSeconds(*v)
+	}
+	return _c
+}
+
 // SetSecretVersion sets the "secret_version" field.
 func (_c *WebhookEndpointCreate) SetSecretVersion(v int) *WebhookEndpointCreate {
 	_c.mutation.SetSecretVersion(v)
@@ -106,6 +190,34 @@ func (_c *WebhookEndpointCreate) SetSecretVersion(v int) *WebhookEndpointCreate 
 func (_c *WebhookEndpointCreate) SetNillableSecretVersion(v *int) *WebhookEndpointCreate {
 	if v != nil {
 		_c.SetSecretVersion(*v)
+	}
+	return _c
+}
+
+// SetSecretRotatedAt sets the "secret_rotated_at" field.
+func (_c *WebhookEndpointCreate) SetSecretRotatedAt(v time.Time) *WebhookEndpointCreate {
+	_c.mutation.SetSecretRotatedAt(v)
+	return _c
+}
+
+// SetNillableSecretRotatedAt sets the "secret_rotated_at" field if the given value is not nil.
+func (_c *WebhookEndpointCreate) SetNillableSecretRotatedAt(v *time.Time) *WebhookEndpointCreate {
+	if v != nil {
+		_c.SetSecretRotatedAt(*v)
+	}
+	return _c
+}
+
+// SetConfigVersion sets the "config_version" field.
+func (_c *WebhookEndpointCreate) SetConfigVersion(v int) *WebhookEndpointCreate {
+	_c.mutation.SetConfigVersion(v)
+	return _c
+}
+
+// SetNillableConfigVersion sets the "config_version" field if the given value is not nil.
+func (_c *WebhookEndpointCreate) SetNillableConfigVersion(v *int) *WebhookEndpointCreate {
+	if v != nil {
+		_c.SetConfigVersion(*v)
 	}
 	return _c
 }
@@ -124,6 +236,20 @@ func (_c *WebhookEndpointCreate) SetNillableSignatureMode(v *string) *WebhookEnd
 	return _c
 }
 
+// SetRoutingHints sets the "routing_hints" field.
+func (_c *WebhookEndpointCreate) SetRoutingHints(v string) *WebhookEndpointCreate {
+	_c.mutation.SetRoutingHints(v)
+	return _c
+}
+
+// SetNillableRoutingHints sets the "routing_hints" field if the given value is not nil.
+func (_c *WebhookEndpointCreate) SetNillableRoutingHints(v *string) *WebhookEndpointCreate {
+	if v != nil {
+		_c.SetRoutingHints(*v)
+	}
+	return _c
+}
+
 // SetStatus sets the "status" field.
 func (_c *WebhookEndpointCreate) SetStatus(v string) *WebhookEndpointCreate {
 	_c.mutation.SetStatus(v)
@@ -134,6 +260,34 @@ func (_c *WebhookEndpointCreate) SetStatus(v string) *WebhookEndpointCreate {
 func (_c *WebhookEndpointCreate) SetNillableStatus(v *string) *WebhookEndpointCreate {
 	if v != nil {
 		_c.SetStatus(*v)
+	}
+	return _c
+}
+
+// SetBoundAgentID sets the "bound_agent_id" field.
+func (_c *WebhookEndpointCreate) SetBoundAgentID(v uuid.UUID) *WebhookEndpointCreate {
+	_c.mutation.SetBoundAgentID(v)
+	return _c
+}
+
+// SetNillableBoundAgentID sets the "bound_agent_id" field if the given value is not nil.
+func (_c *WebhookEndpointCreate) SetNillableBoundAgentID(v *uuid.UUID) *WebhookEndpointCreate {
+	if v != nil {
+		_c.SetBoundAgentID(*v)
+	}
+	return _c
+}
+
+// SetBoundLifetime sets the "bound_lifetime" field.
+func (_c *WebhookEndpointCreate) SetBoundLifetime(v string) *WebhookEndpointCreate {
+	_c.mutation.SetBoundLifetime(v)
+	return _c
+}
+
+// SetNillableBoundLifetime sets the "bound_lifetime" field if the given value is not nil.
+func (_c *WebhookEndpointCreate) SetNillableBoundLifetime(v *string) *WebhookEndpointCreate {
+	if v != nil {
+		_c.SetBoundLifetime(*v)
 	}
 	return _c
 }
@@ -271,17 +425,53 @@ func (_c *WebhookEndpointCreate) ExecX(ctx context.Context) {
 
 // defaults sets the default values of the builder before save.
 func (_c *WebhookEndpointCreate) defaults() {
+	if _, ok := _c.mutation.AuthMode(); !ok {
+		v := webhookendpoint.DefaultAuthMode
+		_c.mutation.SetAuthMode(v)
+	}
+	if _, ok := _c.mutation.AllowProjectAgents(); !ok {
+		v := webhookendpoint.DefaultAllowProjectAgents
+		_c.mutation.SetAllowProjectAgents(v)
+	}
+	if _, ok := _c.mutation.MaxBodyBytes(); !ok {
+		v := webhookendpoint.DefaultMaxBodyBytes
+		_c.mutation.SetMaxBodyBytes(v)
+	}
+	if _, ok := _c.mutation.RatePerSecond(); !ok {
+		v := webhookendpoint.DefaultRatePerSecond
+		_c.mutation.SetRatePerSecond(v)
+	}
+	if _, ok := _c.mutation.RateBurst(); !ok {
+		v := webhookendpoint.DefaultRateBurst
+		_c.mutation.SetRateBurst(v)
+	}
+	if _, ok := _c.mutation.ReplayWindowSeconds(); !ok {
+		v := webhookendpoint.DefaultReplayWindowSeconds
+		_c.mutation.SetReplayWindowSeconds(v)
+	}
 	if _, ok := _c.mutation.SecretVersion(); !ok {
 		v := webhookendpoint.DefaultSecretVersion
 		_c.mutation.SetSecretVersion(v)
+	}
+	if _, ok := _c.mutation.ConfigVersion(); !ok {
+		v := webhookendpoint.DefaultConfigVersion
+		_c.mutation.SetConfigVersion(v)
 	}
 	if _, ok := _c.mutation.SignatureMode(); !ok {
 		v := webhookendpoint.DefaultSignatureMode
 		_c.mutation.SetSignatureMode(v)
 	}
+	if _, ok := _c.mutation.RoutingHints(); !ok {
+		v := webhookendpoint.DefaultRoutingHints
+		_c.mutation.SetRoutingHints(v)
+	}
 	if _, ok := _c.mutation.Status(); !ok {
 		v := webhookendpoint.DefaultStatus
 		_c.mutation.SetStatus(v)
+	}
+	if _, ok := _c.mutation.BoundLifetime(); !ok {
+		v := webhookendpoint.DefaultBoundLifetime
+		_c.mutation.SetBoundLifetime(v)
 	}
 	if _, ok := _c.mutation.ReceiveCount(); !ok {
 		v := webhookendpoint.DefaultReceiveCount
@@ -342,14 +532,41 @@ func (_c *WebhookEndpointCreate) check() error {
 			return &ValidationError{Name: "owner_credential_kind", err: fmt.Errorf(`ent: validator failed for field "WebhookEndpoint.owner_credential_kind": %w`, err)}
 		}
 	}
+	if _, ok := _c.mutation.AuthMode(); !ok {
+		return &ValidationError{Name: "auth_mode", err: errors.New(`ent: missing required field "WebhookEndpoint.auth_mode"`)}
+	}
+	if _, ok := _c.mutation.AllowProjectAgents(); !ok {
+		return &ValidationError{Name: "allow_project_agents", err: errors.New(`ent: missing required field "WebhookEndpoint.allow_project_agents"`)}
+	}
+	if _, ok := _c.mutation.MaxBodyBytes(); !ok {
+		return &ValidationError{Name: "max_body_bytes", err: errors.New(`ent: missing required field "WebhookEndpoint.max_body_bytes"`)}
+	}
+	if _, ok := _c.mutation.RatePerSecond(); !ok {
+		return &ValidationError{Name: "rate_per_second", err: errors.New(`ent: missing required field "WebhookEndpoint.rate_per_second"`)}
+	}
+	if _, ok := _c.mutation.RateBurst(); !ok {
+		return &ValidationError{Name: "rate_burst", err: errors.New(`ent: missing required field "WebhookEndpoint.rate_burst"`)}
+	}
+	if _, ok := _c.mutation.ReplayWindowSeconds(); !ok {
+		return &ValidationError{Name: "replay_window_seconds", err: errors.New(`ent: missing required field "WebhookEndpoint.replay_window_seconds"`)}
+	}
 	if _, ok := _c.mutation.SecretVersion(); !ok {
 		return &ValidationError{Name: "secret_version", err: errors.New(`ent: missing required field "WebhookEndpoint.secret_version"`)}
+	}
+	if _, ok := _c.mutation.ConfigVersion(); !ok {
+		return &ValidationError{Name: "config_version", err: errors.New(`ent: missing required field "WebhookEndpoint.config_version"`)}
 	}
 	if _, ok := _c.mutation.SignatureMode(); !ok {
 		return &ValidationError{Name: "signature_mode", err: errors.New(`ent: missing required field "WebhookEndpoint.signature_mode"`)}
 	}
+	if _, ok := _c.mutation.RoutingHints(); !ok {
+		return &ValidationError{Name: "routing_hints", err: errors.New(`ent: missing required field "WebhookEndpoint.routing_hints"`)}
+	}
 	if _, ok := _c.mutation.Status(); !ok {
 		return &ValidationError{Name: "status", err: errors.New(`ent: missing required field "WebhookEndpoint.status"`)}
+	}
+	if _, ok := _c.mutation.BoundLifetime(); !ok {
+		return &ValidationError{Name: "bound_lifetime", err: errors.New(`ent: missing required field "WebhookEndpoint.bound_lifetime"`)}
 	}
 	if _, ok := _c.mutation.ReceiveCount(); !ok {
 		return &ValidationError{Name: "receive_count", err: errors.New(`ent: missing required field "WebhookEndpoint.receive_count"`)}
@@ -431,17 +648,61 @@ func (_c *WebhookEndpointCreate) createSpec() (*WebhookEndpoint, *sqlgraph.Creat
 		_spec.SetField(webhookendpoint.FieldOwnerCredentialKind, field.TypeString, value)
 		_node.OwnerCredentialKind = value
 	}
+	if value, ok := _c.mutation.AuthMode(); ok {
+		_spec.SetField(webhookendpoint.FieldAuthMode, field.TypeString, value)
+		_node.AuthMode = value
+	}
+	if value, ok := _c.mutation.AllowProjectAgents(); ok {
+		_spec.SetField(webhookendpoint.FieldAllowProjectAgents, field.TypeBool, value)
+		_node.AllowProjectAgents = value
+	}
+	if value, ok := _c.mutation.MaxBodyBytes(); ok {
+		_spec.SetField(webhookendpoint.FieldMaxBodyBytes, field.TypeInt, value)
+		_node.MaxBodyBytes = value
+	}
+	if value, ok := _c.mutation.RatePerSecond(); ok {
+		_spec.SetField(webhookendpoint.FieldRatePerSecond, field.TypeInt, value)
+		_node.RatePerSecond = value
+	}
+	if value, ok := _c.mutation.RateBurst(); ok {
+		_spec.SetField(webhookendpoint.FieldRateBurst, field.TypeInt, value)
+		_node.RateBurst = value
+	}
+	if value, ok := _c.mutation.ReplayWindowSeconds(); ok {
+		_spec.SetField(webhookendpoint.FieldReplayWindowSeconds, field.TypeInt, value)
+		_node.ReplayWindowSeconds = value
+	}
 	if value, ok := _c.mutation.SecretVersion(); ok {
 		_spec.SetField(webhookendpoint.FieldSecretVersion, field.TypeInt, value)
 		_node.SecretVersion = value
+	}
+	if value, ok := _c.mutation.SecretRotatedAt(); ok {
+		_spec.SetField(webhookendpoint.FieldSecretRotatedAt, field.TypeTime, value)
+		_node.SecretRotatedAt = &value
+	}
+	if value, ok := _c.mutation.ConfigVersion(); ok {
+		_spec.SetField(webhookendpoint.FieldConfigVersion, field.TypeInt, value)
+		_node.ConfigVersion = value
 	}
 	if value, ok := _c.mutation.SignatureMode(); ok {
 		_spec.SetField(webhookendpoint.FieldSignatureMode, field.TypeString, value)
 		_node.SignatureMode = value
 	}
+	if value, ok := _c.mutation.RoutingHints(); ok {
+		_spec.SetField(webhookendpoint.FieldRoutingHints, field.TypeString, value)
+		_node.RoutingHints = value
+	}
 	if value, ok := _c.mutation.Status(); ok {
 		_spec.SetField(webhookendpoint.FieldStatus, field.TypeString, value)
 		_node.Status = value
+	}
+	if value, ok := _c.mutation.BoundAgentID(); ok {
+		_spec.SetField(webhookendpoint.FieldBoundAgentID, field.TypeUUID, value)
+		_node.BoundAgentID = &value
+	}
+	if value, ok := _c.mutation.BoundLifetime(); ok {
+		_spec.SetField(webhookendpoint.FieldBoundLifetime, field.TypeString, value)
+		_node.BoundLifetime = value
 	}
 	if value, ok := _c.mutation.CreatedBy(); ok {
 		_spec.SetField(webhookendpoint.FieldCreatedBy, field.TypeString, value)
@@ -561,6 +822,102 @@ func (u *WebhookEndpointUpsert) ClearDescription() *WebhookEndpointUpsert {
 	return u
 }
 
+// SetAuthMode sets the "auth_mode" field.
+func (u *WebhookEndpointUpsert) SetAuthMode(v string) *WebhookEndpointUpsert {
+	u.Set(webhookendpoint.FieldAuthMode, v)
+	return u
+}
+
+// UpdateAuthMode sets the "auth_mode" field to the value that was provided on create.
+func (u *WebhookEndpointUpsert) UpdateAuthMode() *WebhookEndpointUpsert {
+	u.SetExcluded(webhookendpoint.FieldAuthMode)
+	return u
+}
+
+// SetAllowProjectAgents sets the "allow_project_agents" field.
+func (u *WebhookEndpointUpsert) SetAllowProjectAgents(v bool) *WebhookEndpointUpsert {
+	u.Set(webhookendpoint.FieldAllowProjectAgents, v)
+	return u
+}
+
+// UpdateAllowProjectAgents sets the "allow_project_agents" field to the value that was provided on create.
+func (u *WebhookEndpointUpsert) UpdateAllowProjectAgents() *WebhookEndpointUpsert {
+	u.SetExcluded(webhookendpoint.FieldAllowProjectAgents)
+	return u
+}
+
+// SetMaxBodyBytes sets the "max_body_bytes" field.
+func (u *WebhookEndpointUpsert) SetMaxBodyBytes(v int) *WebhookEndpointUpsert {
+	u.Set(webhookendpoint.FieldMaxBodyBytes, v)
+	return u
+}
+
+// UpdateMaxBodyBytes sets the "max_body_bytes" field to the value that was provided on create.
+func (u *WebhookEndpointUpsert) UpdateMaxBodyBytes() *WebhookEndpointUpsert {
+	u.SetExcluded(webhookendpoint.FieldMaxBodyBytes)
+	return u
+}
+
+// AddMaxBodyBytes adds v to the "max_body_bytes" field.
+func (u *WebhookEndpointUpsert) AddMaxBodyBytes(v int) *WebhookEndpointUpsert {
+	u.Add(webhookendpoint.FieldMaxBodyBytes, v)
+	return u
+}
+
+// SetRatePerSecond sets the "rate_per_second" field.
+func (u *WebhookEndpointUpsert) SetRatePerSecond(v int) *WebhookEndpointUpsert {
+	u.Set(webhookendpoint.FieldRatePerSecond, v)
+	return u
+}
+
+// UpdateRatePerSecond sets the "rate_per_second" field to the value that was provided on create.
+func (u *WebhookEndpointUpsert) UpdateRatePerSecond() *WebhookEndpointUpsert {
+	u.SetExcluded(webhookendpoint.FieldRatePerSecond)
+	return u
+}
+
+// AddRatePerSecond adds v to the "rate_per_second" field.
+func (u *WebhookEndpointUpsert) AddRatePerSecond(v int) *WebhookEndpointUpsert {
+	u.Add(webhookendpoint.FieldRatePerSecond, v)
+	return u
+}
+
+// SetRateBurst sets the "rate_burst" field.
+func (u *WebhookEndpointUpsert) SetRateBurst(v int) *WebhookEndpointUpsert {
+	u.Set(webhookendpoint.FieldRateBurst, v)
+	return u
+}
+
+// UpdateRateBurst sets the "rate_burst" field to the value that was provided on create.
+func (u *WebhookEndpointUpsert) UpdateRateBurst() *WebhookEndpointUpsert {
+	u.SetExcluded(webhookendpoint.FieldRateBurst)
+	return u
+}
+
+// AddRateBurst adds v to the "rate_burst" field.
+func (u *WebhookEndpointUpsert) AddRateBurst(v int) *WebhookEndpointUpsert {
+	u.Add(webhookendpoint.FieldRateBurst, v)
+	return u
+}
+
+// SetReplayWindowSeconds sets the "replay_window_seconds" field.
+func (u *WebhookEndpointUpsert) SetReplayWindowSeconds(v int) *WebhookEndpointUpsert {
+	u.Set(webhookendpoint.FieldReplayWindowSeconds, v)
+	return u
+}
+
+// UpdateReplayWindowSeconds sets the "replay_window_seconds" field to the value that was provided on create.
+func (u *WebhookEndpointUpsert) UpdateReplayWindowSeconds() *WebhookEndpointUpsert {
+	u.SetExcluded(webhookendpoint.FieldReplayWindowSeconds)
+	return u
+}
+
+// AddReplayWindowSeconds adds v to the "replay_window_seconds" field.
+func (u *WebhookEndpointUpsert) AddReplayWindowSeconds(v int) *WebhookEndpointUpsert {
+	u.Add(webhookendpoint.FieldReplayWindowSeconds, v)
+	return u
+}
+
 // SetSecretVersion sets the "secret_version" field.
 func (u *WebhookEndpointUpsert) SetSecretVersion(v int) *WebhookEndpointUpsert {
 	u.Set(webhookendpoint.FieldSecretVersion, v)
@@ -579,6 +936,42 @@ func (u *WebhookEndpointUpsert) AddSecretVersion(v int) *WebhookEndpointUpsert {
 	return u
 }
 
+// SetSecretRotatedAt sets the "secret_rotated_at" field.
+func (u *WebhookEndpointUpsert) SetSecretRotatedAt(v time.Time) *WebhookEndpointUpsert {
+	u.Set(webhookendpoint.FieldSecretRotatedAt, v)
+	return u
+}
+
+// UpdateSecretRotatedAt sets the "secret_rotated_at" field to the value that was provided on create.
+func (u *WebhookEndpointUpsert) UpdateSecretRotatedAt() *WebhookEndpointUpsert {
+	u.SetExcluded(webhookendpoint.FieldSecretRotatedAt)
+	return u
+}
+
+// ClearSecretRotatedAt clears the value of the "secret_rotated_at" field.
+func (u *WebhookEndpointUpsert) ClearSecretRotatedAt() *WebhookEndpointUpsert {
+	u.SetNull(webhookendpoint.FieldSecretRotatedAt)
+	return u
+}
+
+// SetConfigVersion sets the "config_version" field.
+func (u *WebhookEndpointUpsert) SetConfigVersion(v int) *WebhookEndpointUpsert {
+	u.Set(webhookendpoint.FieldConfigVersion, v)
+	return u
+}
+
+// UpdateConfigVersion sets the "config_version" field to the value that was provided on create.
+func (u *WebhookEndpointUpsert) UpdateConfigVersion() *WebhookEndpointUpsert {
+	u.SetExcluded(webhookendpoint.FieldConfigVersion)
+	return u
+}
+
+// AddConfigVersion adds v to the "config_version" field.
+func (u *WebhookEndpointUpsert) AddConfigVersion(v int) *WebhookEndpointUpsert {
+	u.Add(webhookendpoint.FieldConfigVersion, v)
+	return u
+}
+
 // SetSignatureMode sets the "signature_mode" field.
 func (u *WebhookEndpointUpsert) SetSignatureMode(v string) *WebhookEndpointUpsert {
 	u.Set(webhookendpoint.FieldSignatureMode, v)
@@ -591,6 +984,18 @@ func (u *WebhookEndpointUpsert) UpdateSignatureMode() *WebhookEndpointUpsert {
 	return u
 }
 
+// SetRoutingHints sets the "routing_hints" field.
+func (u *WebhookEndpointUpsert) SetRoutingHints(v string) *WebhookEndpointUpsert {
+	u.Set(webhookendpoint.FieldRoutingHints, v)
+	return u
+}
+
+// UpdateRoutingHints sets the "routing_hints" field to the value that was provided on create.
+func (u *WebhookEndpointUpsert) UpdateRoutingHints() *WebhookEndpointUpsert {
+	u.SetExcluded(webhookendpoint.FieldRoutingHints)
+	return u
+}
+
 // SetStatus sets the "status" field.
 func (u *WebhookEndpointUpsert) SetStatus(v string) *WebhookEndpointUpsert {
 	u.Set(webhookendpoint.FieldStatus, v)
@@ -600,6 +1005,36 @@ func (u *WebhookEndpointUpsert) SetStatus(v string) *WebhookEndpointUpsert {
 // UpdateStatus sets the "status" field to the value that was provided on create.
 func (u *WebhookEndpointUpsert) UpdateStatus() *WebhookEndpointUpsert {
 	u.SetExcluded(webhookendpoint.FieldStatus)
+	return u
+}
+
+// SetBoundAgentID sets the "bound_agent_id" field.
+func (u *WebhookEndpointUpsert) SetBoundAgentID(v uuid.UUID) *WebhookEndpointUpsert {
+	u.Set(webhookendpoint.FieldBoundAgentID, v)
+	return u
+}
+
+// UpdateBoundAgentID sets the "bound_agent_id" field to the value that was provided on create.
+func (u *WebhookEndpointUpsert) UpdateBoundAgentID() *WebhookEndpointUpsert {
+	u.SetExcluded(webhookendpoint.FieldBoundAgentID)
+	return u
+}
+
+// ClearBoundAgentID clears the value of the "bound_agent_id" field.
+func (u *WebhookEndpointUpsert) ClearBoundAgentID() *WebhookEndpointUpsert {
+	u.SetNull(webhookendpoint.FieldBoundAgentID)
+	return u
+}
+
+// SetBoundLifetime sets the "bound_lifetime" field.
+func (u *WebhookEndpointUpsert) SetBoundLifetime(v string) *WebhookEndpointUpsert {
+	u.Set(webhookendpoint.FieldBoundLifetime, v)
+	return u
+}
+
+// UpdateBoundLifetime sets the "bound_lifetime" field to the value that was provided on create.
+func (u *WebhookEndpointUpsert) UpdateBoundLifetime() *WebhookEndpointUpsert {
+	u.SetExcluded(webhookendpoint.FieldBoundLifetime)
 	return u
 }
 
@@ -802,6 +1237,118 @@ func (u *WebhookEndpointUpsertOne) ClearDescription() *WebhookEndpointUpsertOne 
 	})
 }
 
+// SetAuthMode sets the "auth_mode" field.
+func (u *WebhookEndpointUpsertOne) SetAuthMode(v string) *WebhookEndpointUpsertOne {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.SetAuthMode(v)
+	})
+}
+
+// UpdateAuthMode sets the "auth_mode" field to the value that was provided on create.
+func (u *WebhookEndpointUpsertOne) UpdateAuthMode() *WebhookEndpointUpsertOne {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.UpdateAuthMode()
+	})
+}
+
+// SetAllowProjectAgents sets the "allow_project_agents" field.
+func (u *WebhookEndpointUpsertOne) SetAllowProjectAgents(v bool) *WebhookEndpointUpsertOne {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.SetAllowProjectAgents(v)
+	})
+}
+
+// UpdateAllowProjectAgents sets the "allow_project_agents" field to the value that was provided on create.
+func (u *WebhookEndpointUpsertOne) UpdateAllowProjectAgents() *WebhookEndpointUpsertOne {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.UpdateAllowProjectAgents()
+	})
+}
+
+// SetMaxBodyBytes sets the "max_body_bytes" field.
+func (u *WebhookEndpointUpsertOne) SetMaxBodyBytes(v int) *WebhookEndpointUpsertOne {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.SetMaxBodyBytes(v)
+	})
+}
+
+// AddMaxBodyBytes adds v to the "max_body_bytes" field.
+func (u *WebhookEndpointUpsertOne) AddMaxBodyBytes(v int) *WebhookEndpointUpsertOne {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.AddMaxBodyBytes(v)
+	})
+}
+
+// UpdateMaxBodyBytes sets the "max_body_bytes" field to the value that was provided on create.
+func (u *WebhookEndpointUpsertOne) UpdateMaxBodyBytes() *WebhookEndpointUpsertOne {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.UpdateMaxBodyBytes()
+	})
+}
+
+// SetRatePerSecond sets the "rate_per_second" field.
+func (u *WebhookEndpointUpsertOne) SetRatePerSecond(v int) *WebhookEndpointUpsertOne {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.SetRatePerSecond(v)
+	})
+}
+
+// AddRatePerSecond adds v to the "rate_per_second" field.
+func (u *WebhookEndpointUpsertOne) AddRatePerSecond(v int) *WebhookEndpointUpsertOne {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.AddRatePerSecond(v)
+	})
+}
+
+// UpdateRatePerSecond sets the "rate_per_second" field to the value that was provided on create.
+func (u *WebhookEndpointUpsertOne) UpdateRatePerSecond() *WebhookEndpointUpsertOne {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.UpdateRatePerSecond()
+	})
+}
+
+// SetRateBurst sets the "rate_burst" field.
+func (u *WebhookEndpointUpsertOne) SetRateBurst(v int) *WebhookEndpointUpsertOne {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.SetRateBurst(v)
+	})
+}
+
+// AddRateBurst adds v to the "rate_burst" field.
+func (u *WebhookEndpointUpsertOne) AddRateBurst(v int) *WebhookEndpointUpsertOne {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.AddRateBurst(v)
+	})
+}
+
+// UpdateRateBurst sets the "rate_burst" field to the value that was provided on create.
+func (u *WebhookEndpointUpsertOne) UpdateRateBurst() *WebhookEndpointUpsertOne {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.UpdateRateBurst()
+	})
+}
+
+// SetReplayWindowSeconds sets the "replay_window_seconds" field.
+func (u *WebhookEndpointUpsertOne) SetReplayWindowSeconds(v int) *WebhookEndpointUpsertOne {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.SetReplayWindowSeconds(v)
+	})
+}
+
+// AddReplayWindowSeconds adds v to the "replay_window_seconds" field.
+func (u *WebhookEndpointUpsertOne) AddReplayWindowSeconds(v int) *WebhookEndpointUpsertOne {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.AddReplayWindowSeconds(v)
+	})
+}
+
+// UpdateReplayWindowSeconds sets the "replay_window_seconds" field to the value that was provided on create.
+func (u *WebhookEndpointUpsertOne) UpdateReplayWindowSeconds() *WebhookEndpointUpsertOne {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.UpdateReplayWindowSeconds()
+	})
+}
+
 // SetSecretVersion sets the "secret_version" field.
 func (u *WebhookEndpointUpsertOne) SetSecretVersion(v int) *WebhookEndpointUpsertOne {
 	return u.Update(func(s *WebhookEndpointUpsert) {
@@ -823,6 +1370,48 @@ func (u *WebhookEndpointUpsertOne) UpdateSecretVersion() *WebhookEndpointUpsertO
 	})
 }
 
+// SetSecretRotatedAt sets the "secret_rotated_at" field.
+func (u *WebhookEndpointUpsertOne) SetSecretRotatedAt(v time.Time) *WebhookEndpointUpsertOne {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.SetSecretRotatedAt(v)
+	})
+}
+
+// UpdateSecretRotatedAt sets the "secret_rotated_at" field to the value that was provided on create.
+func (u *WebhookEndpointUpsertOne) UpdateSecretRotatedAt() *WebhookEndpointUpsertOne {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.UpdateSecretRotatedAt()
+	})
+}
+
+// ClearSecretRotatedAt clears the value of the "secret_rotated_at" field.
+func (u *WebhookEndpointUpsertOne) ClearSecretRotatedAt() *WebhookEndpointUpsertOne {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.ClearSecretRotatedAt()
+	})
+}
+
+// SetConfigVersion sets the "config_version" field.
+func (u *WebhookEndpointUpsertOne) SetConfigVersion(v int) *WebhookEndpointUpsertOne {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.SetConfigVersion(v)
+	})
+}
+
+// AddConfigVersion adds v to the "config_version" field.
+func (u *WebhookEndpointUpsertOne) AddConfigVersion(v int) *WebhookEndpointUpsertOne {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.AddConfigVersion(v)
+	})
+}
+
+// UpdateConfigVersion sets the "config_version" field to the value that was provided on create.
+func (u *WebhookEndpointUpsertOne) UpdateConfigVersion() *WebhookEndpointUpsertOne {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.UpdateConfigVersion()
+	})
+}
+
 // SetSignatureMode sets the "signature_mode" field.
 func (u *WebhookEndpointUpsertOne) SetSignatureMode(v string) *WebhookEndpointUpsertOne {
 	return u.Update(func(s *WebhookEndpointUpsert) {
@@ -837,6 +1426,20 @@ func (u *WebhookEndpointUpsertOne) UpdateSignatureMode() *WebhookEndpointUpsertO
 	})
 }
 
+// SetRoutingHints sets the "routing_hints" field.
+func (u *WebhookEndpointUpsertOne) SetRoutingHints(v string) *WebhookEndpointUpsertOne {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.SetRoutingHints(v)
+	})
+}
+
+// UpdateRoutingHints sets the "routing_hints" field to the value that was provided on create.
+func (u *WebhookEndpointUpsertOne) UpdateRoutingHints() *WebhookEndpointUpsertOne {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.UpdateRoutingHints()
+	})
+}
+
 // SetStatus sets the "status" field.
 func (u *WebhookEndpointUpsertOne) SetStatus(v string) *WebhookEndpointUpsertOne {
 	return u.Update(func(s *WebhookEndpointUpsert) {
@@ -848,6 +1451,41 @@ func (u *WebhookEndpointUpsertOne) SetStatus(v string) *WebhookEndpointUpsertOne
 func (u *WebhookEndpointUpsertOne) UpdateStatus() *WebhookEndpointUpsertOne {
 	return u.Update(func(s *WebhookEndpointUpsert) {
 		s.UpdateStatus()
+	})
+}
+
+// SetBoundAgentID sets the "bound_agent_id" field.
+func (u *WebhookEndpointUpsertOne) SetBoundAgentID(v uuid.UUID) *WebhookEndpointUpsertOne {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.SetBoundAgentID(v)
+	})
+}
+
+// UpdateBoundAgentID sets the "bound_agent_id" field to the value that was provided on create.
+func (u *WebhookEndpointUpsertOne) UpdateBoundAgentID() *WebhookEndpointUpsertOne {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.UpdateBoundAgentID()
+	})
+}
+
+// ClearBoundAgentID clears the value of the "bound_agent_id" field.
+func (u *WebhookEndpointUpsertOne) ClearBoundAgentID() *WebhookEndpointUpsertOne {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.ClearBoundAgentID()
+	})
+}
+
+// SetBoundLifetime sets the "bound_lifetime" field.
+func (u *WebhookEndpointUpsertOne) SetBoundLifetime(v string) *WebhookEndpointUpsertOne {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.SetBoundLifetime(v)
+	})
+}
+
+// UpdateBoundLifetime sets the "bound_lifetime" field to the value that was provided on create.
+func (u *WebhookEndpointUpsertOne) UpdateBoundLifetime() *WebhookEndpointUpsertOne {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.UpdateBoundLifetime()
 	})
 }
 
@@ -1231,6 +1869,118 @@ func (u *WebhookEndpointUpsertBulk) ClearDescription() *WebhookEndpointUpsertBul
 	})
 }
 
+// SetAuthMode sets the "auth_mode" field.
+func (u *WebhookEndpointUpsertBulk) SetAuthMode(v string) *WebhookEndpointUpsertBulk {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.SetAuthMode(v)
+	})
+}
+
+// UpdateAuthMode sets the "auth_mode" field to the value that was provided on create.
+func (u *WebhookEndpointUpsertBulk) UpdateAuthMode() *WebhookEndpointUpsertBulk {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.UpdateAuthMode()
+	})
+}
+
+// SetAllowProjectAgents sets the "allow_project_agents" field.
+func (u *WebhookEndpointUpsertBulk) SetAllowProjectAgents(v bool) *WebhookEndpointUpsertBulk {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.SetAllowProjectAgents(v)
+	})
+}
+
+// UpdateAllowProjectAgents sets the "allow_project_agents" field to the value that was provided on create.
+func (u *WebhookEndpointUpsertBulk) UpdateAllowProjectAgents() *WebhookEndpointUpsertBulk {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.UpdateAllowProjectAgents()
+	})
+}
+
+// SetMaxBodyBytes sets the "max_body_bytes" field.
+func (u *WebhookEndpointUpsertBulk) SetMaxBodyBytes(v int) *WebhookEndpointUpsertBulk {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.SetMaxBodyBytes(v)
+	})
+}
+
+// AddMaxBodyBytes adds v to the "max_body_bytes" field.
+func (u *WebhookEndpointUpsertBulk) AddMaxBodyBytes(v int) *WebhookEndpointUpsertBulk {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.AddMaxBodyBytes(v)
+	})
+}
+
+// UpdateMaxBodyBytes sets the "max_body_bytes" field to the value that was provided on create.
+func (u *WebhookEndpointUpsertBulk) UpdateMaxBodyBytes() *WebhookEndpointUpsertBulk {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.UpdateMaxBodyBytes()
+	})
+}
+
+// SetRatePerSecond sets the "rate_per_second" field.
+func (u *WebhookEndpointUpsertBulk) SetRatePerSecond(v int) *WebhookEndpointUpsertBulk {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.SetRatePerSecond(v)
+	})
+}
+
+// AddRatePerSecond adds v to the "rate_per_second" field.
+func (u *WebhookEndpointUpsertBulk) AddRatePerSecond(v int) *WebhookEndpointUpsertBulk {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.AddRatePerSecond(v)
+	})
+}
+
+// UpdateRatePerSecond sets the "rate_per_second" field to the value that was provided on create.
+func (u *WebhookEndpointUpsertBulk) UpdateRatePerSecond() *WebhookEndpointUpsertBulk {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.UpdateRatePerSecond()
+	})
+}
+
+// SetRateBurst sets the "rate_burst" field.
+func (u *WebhookEndpointUpsertBulk) SetRateBurst(v int) *WebhookEndpointUpsertBulk {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.SetRateBurst(v)
+	})
+}
+
+// AddRateBurst adds v to the "rate_burst" field.
+func (u *WebhookEndpointUpsertBulk) AddRateBurst(v int) *WebhookEndpointUpsertBulk {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.AddRateBurst(v)
+	})
+}
+
+// UpdateRateBurst sets the "rate_burst" field to the value that was provided on create.
+func (u *WebhookEndpointUpsertBulk) UpdateRateBurst() *WebhookEndpointUpsertBulk {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.UpdateRateBurst()
+	})
+}
+
+// SetReplayWindowSeconds sets the "replay_window_seconds" field.
+func (u *WebhookEndpointUpsertBulk) SetReplayWindowSeconds(v int) *WebhookEndpointUpsertBulk {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.SetReplayWindowSeconds(v)
+	})
+}
+
+// AddReplayWindowSeconds adds v to the "replay_window_seconds" field.
+func (u *WebhookEndpointUpsertBulk) AddReplayWindowSeconds(v int) *WebhookEndpointUpsertBulk {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.AddReplayWindowSeconds(v)
+	})
+}
+
+// UpdateReplayWindowSeconds sets the "replay_window_seconds" field to the value that was provided on create.
+func (u *WebhookEndpointUpsertBulk) UpdateReplayWindowSeconds() *WebhookEndpointUpsertBulk {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.UpdateReplayWindowSeconds()
+	})
+}
+
 // SetSecretVersion sets the "secret_version" field.
 func (u *WebhookEndpointUpsertBulk) SetSecretVersion(v int) *WebhookEndpointUpsertBulk {
 	return u.Update(func(s *WebhookEndpointUpsert) {
@@ -1252,6 +2002,48 @@ func (u *WebhookEndpointUpsertBulk) UpdateSecretVersion() *WebhookEndpointUpsert
 	})
 }
 
+// SetSecretRotatedAt sets the "secret_rotated_at" field.
+func (u *WebhookEndpointUpsertBulk) SetSecretRotatedAt(v time.Time) *WebhookEndpointUpsertBulk {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.SetSecretRotatedAt(v)
+	})
+}
+
+// UpdateSecretRotatedAt sets the "secret_rotated_at" field to the value that was provided on create.
+func (u *WebhookEndpointUpsertBulk) UpdateSecretRotatedAt() *WebhookEndpointUpsertBulk {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.UpdateSecretRotatedAt()
+	})
+}
+
+// ClearSecretRotatedAt clears the value of the "secret_rotated_at" field.
+func (u *WebhookEndpointUpsertBulk) ClearSecretRotatedAt() *WebhookEndpointUpsertBulk {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.ClearSecretRotatedAt()
+	})
+}
+
+// SetConfigVersion sets the "config_version" field.
+func (u *WebhookEndpointUpsertBulk) SetConfigVersion(v int) *WebhookEndpointUpsertBulk {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.SetConfigVersion(v)
+	})
+}
+
+// AddConfigVersion adds v to the "config_version" field.
+func (u *WebhookEndpointUpsertBulk) AddConfigVersion(v int) *WebhookEndpointUpsertBulk {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.AddConfigVersion(v)
+	})
+}
+
+// UpdateConfigVersion sets the "config_version" field to the value that was provided on create.
+func (u *WebhookEndpointUpsertBulk) UpdateConfigVersion() *WebhookEndpointUpsertBulk {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.UpdateConfigVersion()
+	})
+}
+
 // SetSignatureMode sets the "signature_mode" field.
 func (u *WebhookEndpointUpsertBulk) SetSignatureMode(v string) *WebhookEndpointUpsertBulk {
 	return u.Update(func(s *WebhookEndpointUpsert) {
@@ -1266,6 +2058,20 @@ func (u *WebhookEndpointUpsertBulk) UpdateSignatureMode() *WebhookEndpointUpsert
 	})
 }
 
+// SetRoutingHints sets the "routing_hints" field.
+func (u *WebhookEndpointUpsertBulk) SetRoutingHints(v string) *WebhookEndpointUpsertBulk {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.SetRoutingHints(v)
+	})
+}
+
+// UpdateRoutingHints sets the "routing_hints" field to the value that was provided on create.
+func (u *WebhookEndpointUpsertBulk) UpdateRoutingHints() *WebhookEndpointUpsertBulk {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.UpdateRoutingHints()
+	})
+}
+
 // SetStatus sets the "status" field.
 func (u *WebhookEndpointUpsertBulk) SetStatus(v string) *WebhookEndpointUpsertBulk {
 	return u.Update(func(s *WebhookEndpointUpsert) {
@@ -1277,6 +2083,41 @@ func (u *WebhookEndpointUpsertBulk) SetStatus(v string) *WebhookEndpointUpsertBu
 func (u *WebhookEndpointUpsertBulk) UpdateStatus() *WebhookEndpointUpsertBulk {
 	return u.Update(func(s *WebhookEndpointUpsert) {
 		s.UpdateStatus()
+	})
+}
+
+// SetBoundAgentID sets the "bound_agent_id" field.
+func (u *WebhookEndpointUpsertBulk) SetBoundAgentID(v uuid.UUID) *WebhookEndpointUpsertBulk {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.SetBoundAgentID(v)
+	})
+}
+
+// UpdateBoundAgentID sets the "bound_agent_id" field to the value that was provided on create.
+func (u *WebhookEndpointUpsertBulk) UpdateBoundAgentID() *WebhookEndpointUpsertBulk {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.UpdateBoundAgentID()
+	})
+}
+
+// ClearBoundAgentID clears the value of the "bound_agent_id" field.
+func (u *WebhookEndpointUpsertBulk) ClearBoundAgentID() *WebhookEndpointUpsertBulk {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.ClearBoundAgentID()
+	})
+}
+
+// SetBoundLifetime sets the "bound_lifetime" field.
+func (u *WebhookEndpointUpsertBulk) SetBoundLifetime(v string) *WebhookEndpointUpsertBulk {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.SetBoundLifetime(v)
+	})
+}
+
+// UpdateBoundLifetime sets the "bound_lifetime" field to the value that was provided on create.
+func (u *WebhookEndpointUpsertBulk) UpdateBoundLifetime() *WebhookEndpointUpsertBulk {
+	return u.Update(func(s *WebhookEndpointUpsert) {
+		s.UpdateBoundLifetime()
 	})
 }
 

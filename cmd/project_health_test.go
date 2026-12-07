@@ -124,10 +124,10 @@ func TestPrintProjectHealthReports(t *testing.T) {
 // and HintProxyError must still recognise it.
 func TestRunProjectHealth_EmptyProjectsListKeepsProxyHint(t *testing.T) {
 	origHome := os.Getenv("HOME")
-	origProjectPath, origAll, origJSON, origFormat := projectPath, projectHealthAll, projectHealthJSON, outputFormat
+	origProjectPath, origAll, origJSON, origFormat := projectPath, projectHealthAll, outputJSONFlag, outputFormat
 	defer func() {
 		_ = os.Setenv("HOME", origHome)
-		projectPath, projectHealthAll, projectHealthJSON, outputFormat = origProjectPath, origAll, origJSON, origFormat
+		projectPath, projectHealthAll, outputJSONFlag, outputFormat = origProjectPath, origAll, origJSON, origFormat
 	}()
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -144,7 +144,7 @@ func TestRunProjectHealth_EmptyProjectsListKeepsProxyHint(t *testing.T) {
 	_ = os.Setenv("HOME", tmpHome)
 	projectPath = setupConversationCreateProject(t, tmpHome, server.URL, "")
 	projectHealthAll = true
-	projectHealthJSON = false
+	outputJSONFlag = false
 
 	cmd := &cobra.Command{}
 	cmd.SetContext(context.Background())
@@ -181,6 +181,26 @@ func TestSummarizeAgents_CountsHarnessErrorWithErrors(t *testing.T) {
 		Agents: []hubclient.Agent{{Name: "a", Phase: "running", Activity: "harness_error"}},
 	}})
 	assert.Contains(t, buf.String(), "1 agent(s) have a harness error")
+}
+
+func TestSummarizeAgents_CountsQuotaExhausted(t *testing.T) {
+	sum := summarizeAgents([]hubclient.Agent{
+		{Name: "a", Phase: "running", Activity: "quota_exhausted"},
+		{Name: "b", Phase: "running", Activity: "working"},
+	})
+	assert.Equal(t, 2, sum.Total)
+	assert.Equal(t, 2, sum.Running)
+	assert.Equal(t, 1, sum.QuotaExhausted)
+	assert.Equal(t, 0, sum.HarnessError)
+	assert.Contains(t, formatActivitySummary(sum), "QuotaExhausted=1")
+
+	var buf bytes.Buffer
+	printProjectHealthReports(&buf, []ProjectHealthReport{{
+		ID: "p", Name: "p", Slug: "p", Summary: sum,
+		Agents: []hubclient.Agent{{Name: "a", Phase: "running", Activity: "quota_exhausted"}},
+	}})
+	assert.Contains(t, buf.String(), "1 agent(s) hit model quota/rate limits")
+	assert.Contains(t, buf.String(), "scion reincarnate")
 }
 
 // idle is counted on its own and shown in the activity line; it is a

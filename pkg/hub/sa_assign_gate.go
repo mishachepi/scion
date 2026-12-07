@@ -55,25 +55,6 @@ const (
 	// immediate agent creator. This surface produces DECISION records via
 	// authorizeSAAssignment, not the binding records it produced before P10.
 	SurfaceProjectDefault = "project-default"
-
-	// SurfaceHubDefault is an SA assigned from the hub-level agent_defaults
-	// operational setting, one rung below SurfaceProjectDefault in the GCP
-	// identity fallback ladder (explicit request -> project default -> hub
-	// default -> unset, the broker applies its runtime default). Same
-	// authorization gate as SurfaceProjectDefault.
-	SurfaceHubDefault = "hub-default"
-)
-
-// saAssignCheckMode values. The mode gates the GCP layer only; the Hub policy
-// layer is not switchable.
-const (
-	// SAAssignCheckOff skips the CanActAs call entirely. Assignment is then
-	// gated by Hub policy alone.
-	SAAssignCheckOff = "off"
-
-	// SAAssignCheckEnforce runs the CanActAs call and denies on anything other
-	// than a positive allow.
-	SAAssignCheckEnforce = "enforce"
 )
 
 var (
@@ -370,9 +351,6 @@ func (d *saAssignDenial) write(w http.ResponseWriter) {
 // byte-identical: it predates DenyCause and callers may already match on it.
 const saAssignGenericForbiddenMsg = "You don't have permission to assign this GCP service account"
 
-// saAssignHubModeRemedy names who lifts the hub-scoped check-mode refusal.
-const saAssignHubModeRemedy = "A hub admin must set gcpIamCheckMode to enforce in the hub settings."
-
 // saAssignHubModeDeniedMsg is the 403 body when a hub-scoped account is
 // assigned while gcpIamCheckMode is not enforce.
 const saAssignHubModeDeniedMsg = "Hub-scoped service account assignment requires gcpIamCheckMode=enforce. " +
@@ -484,28 +462,6 @@ func saAssignForbiddenMessage(cause DenyCause) string {
 	}
 }
 
-// saAssignPreconditionKind names the service-account rule
-// saAssignPolicyPreconditions refused.
-type saAssignPreconditionKind string
-
-const (
-	// saAssignPreconditionUnreachable: the account is not usable from the
-	// project (a project-scoped account of another project, or a
-	// user-scoped account).
-	saAssignPreconditionUnreachable saAssignPreconditionKind = "unreachable"
-	// saAssignPreconditionUnverified: the account is not verified.
-	saAssignPreconditionUnverified saAssignPreconditionKind = "unverified"
-	// saAssignPreconditionHubMode: a hub-scoped account while
-	// gcpIamCheckMode is not enforce.
-	saAssignPreconditionHubMode saAssignPreconditionKind = "hub_mode"
-	// saAssignPreconditionTranslationRecord: the account is the hub record of
-	// a broker's host service account that sandbox passthrough translation
-	// created. It is used only through translation, which applies the
-	// passthrough requirements; it is never an explicit or default
-	// reference.
-	saAssignPreconditionTranslationRecord saAssignPreconditionKind = "translation_record"
-)
-
 // saAssignTranslationRecordMsg is the refusal for naming a translation
 // record explicitly or as a default.
 const saAssignTranslationRecordMsg = "This service account is a broker host service account used for GCP identity " +
@@ -518,42 +474,6 @@ const saAssignTranslationRecordMsg = "This service account is a broker host serv
 func saReferencePreconditions(sa *store.GCPServiceAccount) *saAssignPrecondition {
 	if store.IsHostSATranslationRecord(sa) {
 		return &saAssignPrecondition{Kind: saAssignPreconditionTranslationRecord}
-	}
-	return nil
-}
-
-// saAssignPrecondition is a refusal from saAssignPolicyPreconditions.
-type saAssignPrecondition struct {
-	Kind saAssignPreconditionKind
-}
-
-// saAssignPolicyPreconditions applies the service-account rules that do not
-// depend on the caller or on GCP IAM, in this order:
-//   - the account is reachable from projectID (ReachableFromProject, which
-//     refuses another project's account and every user-scoped account);
-//   - the account is verified (gcpServiceAccountVerified);
-//   - a hub-scoped account requires iamCheckMode == SAAssignCheckEnforce.
-//
-// It returns nil when every rule passes. A nil account is unreachable. The
-// assignment gate (evaluateSAAssignment) and the service-account parent
-// ceiling evaluator both call it, so the two cannot apply different rules to
-// the same account.
-func saAssignPolicyPreconditions(sa *store.GCPServiceAccount, projectID, iamCheckMode string) *saAssignPrecondition {
-	if sa == nil || !sa.ReachableFromProject(projectID) {
-		return &saAssignPrecondition{Kind: saAssignPreconditionUnreachable}
-	}
-	if !gcpServiceAccountVerified(sa) {
-		return &saAssignPrecondition{Kind: saAssignPreconditionUnverified}
-	}
-	// Hub-scoped SA assignment requires gcpIamCheckMode=enforce.
-	//
-	// This is D4: assignment-time coupling, not registration-time. Registration
-	// checks are insufficient because the mode can be switched off later.
-	// gcpIamCheckMode=off remains a transitional escape hatch for project-scoped
-	// assignment only; hub-scoped SAs carry hub-wide blast radius and must not
-	// become assignable when the GCP permission check is disabled.
-	if sa.Scope == store.ScopeHub && iamCheckMode != SAAssignCheckEnforce {
-		return &saAssignPrecondition{Kind: saAssignPreconditionHubMode}
 	}
 	return nil
 }
@@ -586,7 +506,13 @@ func (s *Server) evaluateSAAssignment(ctx context.Context, r *http.Request, sa *
 		return &saAssignDenial{kind: saAssignDenyForbidden}
 	}
 
-	if code, msg, refused := s.gcpServiceAccountEmailRefusal(sa.Email); refused {
+	code, msg, refused, err := s.gcpServiceAccountRefusal(ctx, sa)
+	if err != nil {
+		slog.Error("service-account assignment denied: failed to check reserved identity",
+			"surface", surface, "sa_id", sa.ID, "targetSA", sa.Email, "error", err)
+		return &saAssignDenial{kind: saAssignDenyForbidden}
+	}
+	if refused {
 		slog.Warn("service-account assignment denied: reserved service account identity",
 			"surface", surface, "sa_id", sa.ID, "targetSA", sa.Email)
 		return &saAssignDenial{kind: saAssignDenyValidation, code: code, msg: msg}
@@ -648,7 +574,7 @@ func (s *Server) evaluateSAAssignment(ctx context.Context, r *http.Request, sa *
 		}
 		return &saAssignDenial{kind: saAssignDenyForbiddenStructured,
 			msg: msg, resourceType: resource.Type,
-			cause: decision.adoptionDetailsCause()}
+			cause: decision.AdoptionDetailsCause()}
 	}
 
 	// Layer 2: GCP actAs.

@@ -19,8 +19,10 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
@@ -65,11 +67,14 @@ const (
 // OTelMessagePolicyMetrics exports content-free message policy counters and
 // latency histograms (consumer design §5.8).
 type OTelMessagePolicyMetrics struct {
-	evaluations     metric.Int64Counter
-	durationMs      metric.Float64Histogram
-	shadowDrops     metric.Int64Counter
-	admissionErrors metric.Int64Counter
-	uncovered       metric.Int64Counter
+	evaluations           metric.Int64Counter
+	durationMs            metric.Float64Histogram
+	shadowDrops           metric.Int64Counter
+	admissionErrors       metric.Int64Counter
+	uncovered             metric.Int64Counter
+	selfExemptions        metric.Int64Counter
+	legacyRowsUnsupported metric.Int64Counter
+	startupCleanupErrors  metric.Int64Counter
 }
 
 // NewOTelMessagePolicyMetrics constructs OTel instruments for the message
@@ -99,12 +104,39 @@ func NewOTelMessagePolicyMetrics(mp metric.MeterProvider) (*OTelMessagePolicyMet
 	if err != nil {
 		return nil, err
 	}
+	selfExempt, err := meter.Int64Counter(
+		"scion.message_policy.self_delivery_exemptions",
+		metric.WithUnit("{message}"),
+		metric.WithDescription("Self-delivery units skipped at message-policy evaluation"),
+	)
+	if err != nil {
+		return nil, err
+	}
+	legacyUnsupported, err := meter.Int64Counter(
+		"scion.hub.message_policy.legacy_rows_unsupported",
+		metric.WithUnit("{policy}"),
+		metric.WithDescription("Old-format (chain IS NULL) message policies evaluated as failed/chain_unsupported by the runtime gate"),
+	)
+	if err != nil {
+		return nil, err
+	}
+	cleanupErrs, err := meter.Int64Counter(
+		"scion.hub.message_policy.startup_cleanup_errors",
+		metric.WithUnit("{error}"),
+		metric.WithDescription("Startup legacy cleanup or flag-fold activation audit errors"),
+	)
+	if err != nil {
+		return nil, err
+	}
 	return &OTelMessagePolicyMetrics{
-		evaluations:     evals,
-		durationMs:      dur,
-		shadowDrops:     drops,
-		admissionErrors: admErrs,
-		uncovered:       uncov,
+		evaluations:           evals,
+		durationMs:            dur,
+		shadowDrops:           drops,
+		admissionErrors:       admErrs,
+		uncovered:             uncov,
+		selfExemptions:        selfExempt,
+		legacyRowsUnsupported: legacyUnsupported,
+		startupCleanupErrors:  cleanupErrs,
 	}, nil
 }
 
@@ -112,6 +144,26 @@ func NewOTelMessagePolicyMetrics(mp metric.MeterProvider) (*OTelMessagePolicyMet
 // evaluation, latency, shadow drops, and admission errors.
 func (s *Server) SetMessagePolicyMetrics(m *OTelMessagePolicyMetrics) {
 	s.messagePolicyMetrics.Store(m)
+}
+
+func (s *Server) recordMessagePolicyLegacyRowUnsupported(pol *store.MessagePolicy) {
+	s.messagePolicyGate.legacyRowsUnsupportedCount.Add(1)
+	if m := s.messagePolicyMetrics.Load(); m != nil && m.legacyRowsUnsupported != nil {
+		m.legacyRowsUnsupported.Add(context.Background(), 1)
+	}
+	if pol != nil {
+		slog.Warn("message policy gate encountered legacy row with NULL chain; resolving as failed/chain_unsupported",
+			"policy_id", pol.ID,
+			"project_id", pol.ProjectID,
+			"name", pol.Name,
+		)
+	}
+}
+
+func (s *Server) recordMessagePolicyStartupCleanupError() {
+	if m := s.messagePolicyMetrics.Load(); m != nil && m.startupCleanupErrors != nil {
+		m.startupCleanupErrors.Add(context.Background(), 1)
+	}
 }
 
 func (s *Server) recordMessagePolicyEvalMetric(class, mode, surface string, elapsed time.Duration) {
@@ -199,33 +251,88 @@ func (s *Server) recordMessagePolicyUncovered(snap h2FactSnapshot) {
 	)
 }
 
+// recordMessagePolicySelfExemption increments the operator counter for
+// self-delivery units skipped at message-policy evaluation (including when a
+// send with mention copies is later rejected by a copy unit).
+func (s *Server) recordMessagePolicySelfExemption(surface, projectID, agentID string) {
+	s.messagePolicySelfExemptions.Add(1)
+	if m := s.messagePolicyMetrics.Load(); m != nil {
+		m.selfExemptions.Add(context.Background(), 1, metric.WithAttributes(
+			attribute.String("surface", surface),
+		))
+	}
+	log := s.messageLog
+	if log == nil {
+		log = slog.Default()
+	}
+	log.Debug("message policy gate: skipping self-delivery unit",
+		"surface", surface,
+		"project_id", projectID,
+		"agent_id", agentID,
+	)
+}
+
 // messagePolicyGateRuntime holds the shared Evaluator wrapper, bounded shadow
 // worker pool, and deterministic test seams for a Hub Server.
 type messagePolicyGateRuntime struct {
 	evaluator *messagepolicy.Evaluator
 
-	// Test seams (nil in production).
-	newSendBudget        func() *ruleengine.BudgetTracker
-	evalOverride         func(ctx context.Context, pol *store.MessagePolicy, act messagepolicy.Activation, tracker *ruleengine.BudgetTracker) (messagepolicy.Classification, bool)
-	testShadowBeforeEval func()
+	// Startup cleanup / activation audit state (R-C/R-F fail-closed gate).
+	startupReady               atomic.Bool
+	startupFailed              atomic.Bool
+	startupErr                 atomic.Pointer[string]
+	startupCleanupErrCount     atomic.Int64
+	legacyRowsUnsupportedCount atomic.Int64
 
-	mu         sync.Mutex
-	started    bool
-	stopped    bool
-	shadowCh   chan messagePolicyShadowJob
-	workerCtx  context.Context
-	workerStop context.CancelFunc
-	workersWG  sync.WaitGroup
+	// Test seams (nil/zero in production).
+	newSendBudget         func() *ruleengine.BudgetTracker
+	newSystemOneBudget    func() time.Duration
+	evalOverride          func(ctx context.Context, pol *store.MessagePolicy, act messagepolicy.Activation, tracker *ruleengine.BudgetTracker) (messagepolicy.Classification, bool)
+	testShadowBeforeEval  func()
+	startupRetryInitial   time.Duration
+	startupRetryMax       time.Duration
+	startupCleanupTimeout time.Duration
+
+	mu                 sync.Mutex
+	started            bool
+	stopped            bool
+	shadowCh           chan messagePolicyShadowJob
+	workerCtx          context.Context
+	workerStop         context.CancelFunc
+	workersWG          sync.WaitGroup
+	startupRetryCtx    context.Context
+	startupRetryCancel context.CancelFunc
+	startupRetryWG     sync.WaitGroup
 }
 
 type messagePolicyShadowJob struct {
-	policies         []store.MessagePolicy
-	snapshot         h2FactSnapshot
-	activation       messagepolicy.Activation
-	hasActivation    bool
-	factsUnavailable bool
-	droppedCount     int
-	messageID        string
+	policies               []store.MessagePolicy
+	snapshot               h2FactSnapshot
+	facts                  messagepolicy.Facts
+	hasFacts               bool
+	activation             messagepolicy.Activation
+	factsUnavailable       bool
+	unmentionedUnavailable bool
+	droppedCount           int
+	messageID              string
+	// Multi-unit shadow job fields (M3 Slice B).
+	multiUnits    []policyEvalUnit
+	shadowMatches []matchedPolicyUnits
+	projectID     string
+}
+
+func policyUsesUnmentionedAgentSlugs(pol *store.MessagePolicy) bool {
+	if pol == nil || !pol.HasChain() || pol.Chain == nil {
+		return false
+	}
+	for _, st := range pol.Chain.Steps {
+		if st.Role == store.MessagePolicyStepRoleJudgment && len(st.SystemOne) > 0 {
+			if messagepolicy.SystemOneRuleReferencesInput(string(st.SystemOne), messagepolicy.FieldConversationUnmentionedAgentSlug) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 type h2FactSnapshot struct {
@@ -238,6 +345,7 @@ type h2FactSnapshot struct {
 	recipientID     string
 	recipientSlug   string
 	msgType         string
+	introBody       string
 	msgBody         string
 	hasChoices      bool
 	urgent          bool
@@ -247,11 +355,16 @@ type h2FactSnapshot struct {
 }
 
 type h2PolicyInput struct {
+	sendID              string
 	agent               *store.Agent
+	senderIdent         Identity
 	req                 *OutboundMessageRequest
 	routing             *routingResult
 	hasChoices          bool
+	promptText          string
 	artifactAttachments int
+	copyTargets         []resolvedCopyTarget
+	copyBody            string
 }
 
 type h2PolicyOutcome struct {
@@ -259,6 +372,13 @@ type h2PolicyOutcome struct {
 	humanMembersLoaded bool
 	admittedDecisions  []*store.MessagePolicyDecision
 	shadowJob          *messagePolicyShadowJob
+	copyAdmission      *derivedAdmission
+}
+
+func (o *h2PolicyOutcome) releaseCopyAdmission() {
+	if o != nil && o.copyAdmission != nil {
+		o.copyAdmission.Close()
+	}
 }
 
 // initMessagePolicyGate binds the gate to the Server's shared ruleengine.Engine.
@@ -267,12 +387,13 @@ func (s *Server) initMessagePolicyGate() error {
 	if err != nil {
 		return err
 	}
+	ev.SetBatchReportObserver(s.recordRuleBatchReport)
 	s.messagePolicyGate.evaluator = ev
 	return nil
 }
 
 // MessagePolicyEvaluator returns the Hub's shared *messagepolicy.Evaluator
-// bound to s.RuleEngine(), for policy CRUD cache invalidation and dry-run test
+// bound to s.RuleEngine(), for policy CRUD cache invalidation and policy test
 // handlers.
 func (s *Server) MessagePolicyEvaluator() *messagepolicy.Evaluator {
 	if s == nil {
@@ -286,6 +407,18 @@ func (g *messagePolicyGateRuntime) makeSendBudget() *ruleengine.BudgetTracker {
 		return g.newSendBudget()
 	}
 	return messagepolicy.NewSendBudget()
+}
+
+func (g *messagePolicyGateRuntime) systemOneSendBudget() time.Duration {
+	if g.newSystemOneBudget != nil {
+		if d := g.newSystemOneBudget(); d > 0 {
+			if d > messagepolicy.MaxSystemOneSendBudget {
+				return messagepolicy.MaxSystemOneSendBudget
+			}
+			return d
+		}
+	}
+	return messagepolicy.DefaultSystemOneSendBudget
 }
 
 func (s *Server) enqueueMessagePolicyShadow(job messagePolicyShadowJob) {
@@ -330,81 +463,15 @@ func (s *Server) processMessagePolicyShadowJob(ctx context.Context, job messageP
 	if ctx.Err() != nil {
 		return
 	}
-	bodyTruncated := len(job.snapshot.msgBody) > messagepolicy.MaxBodyBytes
-	factsUnavailable := job.factsUnavailable
-	act := job.activation
-	if !bodyTruncated && !job.hasActivation && !factsUnavailable {
-		facts, _, _, factsErr := s.buildH2MessagePolicyFacts(ctx, job.snapshot, nil, false)
-		if ctx.Err() != nil {
-			return
-		}
-		if factsErr != nil {
-			factsUnavailable = true
-		} else {
-			act = messagepolicy.NewActivation(facts)
-		}
-	}
-	budget := s.messagePolicyGate.makeSendBudget()
-	tplData := messagepolicy.TemplateData{
-		Recipient: job.snapshot.recipientSlug,
-	}
-	for i := range job.policies {
-		if ctx.Err() != nil {
-			return
-		}
-		pol := &job.policies[i]
-		var classification messagepolicy.Classification
-		var elapsed time.Duration
-		switch {
-		case bodyTruncated:
-			classification = messagepolicy.Classification{
-				Class:  messagepolicy.ClassFailed,
-				Reason: messagepolicy.ReasonBodyTruncated,
-			}
-		case factsUnavailable:
-			classification = messagepolicy.Classification{
-				Class:  messagepolicy.ClassFailed,
-				Reason: messagepolicy.ReasonFactsUnavailable,
-			}
-		default:
-			start := time.Now()
-			classification = s.evalOneMessagePolicy(ctx, pol, act, budget)
-			elapsed = time.Since(start)
-		}
-		if ctx.Err() != nil {
-			return
-		}
-
-		s.recordMessagePolicyEvalMetric(classification.Class, store.MessagePolicyModeShadow, job.snapshot.surface, elapsed)
-		if classification.AdmissionError {
-			s.recordMessagePolicyAdmissionError(job.snapshot.projectID, pol.ID, pol.Name, classification.Reason)
-		}
-
-		tplData.Policy = pol.Name
-		outcome := messagepolicy.ResolveOutcome(
-			classification.Class,
-			classification.Reason,
-			pol.OnUncertain,
-			pol.OnFailed,
-			pol.OnFailedReasons,
-		)
-		dec := buildMessagePolicyDecisionRecord(
-			pol,
-			job.snapshot,
-			job.messageID,
-			classification,
-			store.MessagePolicyActionShadow,
-			outcome,
-			tplData,
-			elapsed,
-		)
-		s.persistMessagePolicyDecision(ctx, dec)
+	if len(job.shadowMatches) > 0 {
+		s.processMultiUnitShadowJob(ctx, job)
 	}
 }
 
-// stopMessagePolicyGate stops new shadow submissions and drains queued shadow
-// jobs up to min(ctx deadline, messagePolicyShadowDrainTimeout) before joining
-// all worker goroutines. Safe to call multiple times or when never started.
+// stopMessagePolicyGate stops new shadow submissions, stops any background
+// startup-cleanup retry loop, and drains queued shadow jobs up to
+// min(ctx deadline, messagePolicyShadowDrainTimeout) before joining all worker
+// goroutines. Safe to call multiple times or when never started.
 func (s *Server) stopMessagePolicyGate(ctx context.Context) {
 	rt := &s.messagePolicyGate
 	rt.mu.Lock()
@@ -413,13 +480,24 @@ func (s *Server) stopMessagePolicyGate(ctx context.Context) {
 		return
 	}
 	rt.stopped = true
-	if !rt.started {
-		rt.mu.Unlock()
+	retryCancel := rt.startupRetryCancel
+	rt.startupRetryCancel = nil
+	started := rt.started
+	var workerStop context.CancelFunc
+	if started {
+		close(rt.shadowCh)
+		workerStop = rt.workerStop
+	}
+	rt.mu.Unlock()
+
+	if retryCancel != nil {
+		retryCancel()
+	}
+	rt.startupRetryWG.Wait()
+
+	if !started {
 		return
 	}
-	close(rt.shadowCh)
-	workerStop := rt.workerStop
-	rt.mu.Unlock()
 
 	done := make(chan struct{})
 	go func() {
@@ -464,250 +542,25 @@ func (s *Server) evaluateH2MessagePolicies(ctx context.Context, w http.ResponseW
 	}
 
 	snap := deriveH2FactSnapshot(in)
-	if snap.uncoveredPath != "" {
-		s.recordMessagePolicyUncovered(snap)
-		return h2PolicyOutcome{}, true
+	copyBody := in.copyBody
+	if copyBody == "" {
+		copyBody = in.req.Msg
 	}
-	if snap.surface == "" {
-		return h2PolicyOutcome{}, true
-	}
-
-	enabledTrue := true
-	polList, err := s.store.ListMessagePolicies(ctx, store.MessagePolicyFilter{
-		ProjectID: in.agent.ProjectID,
-		Enabled:   &enabledTrue,
-	}, store.ListOptions{
-		Limit:          store.MaxMessagePoliciesPerProject,
-		SkipTotalCount: true,
+	out, rej := s.evaluateOriginMessagePolicies(ctx, originPolicyEvalInput{
+		sendID:              in.sendID,
+		sender:              in.agent,
+		senderIdent:         in.senderIdent,
+		originSnap:          snap,
+		copyTargets:         in.copyTargets,
+		copyBody:            copyBody,
+		copyAttachmentCount: in.artifactAttachments + len(in.req.Attachments),
+		copyUrgent:          false,
 	})
-	if err != nil {
-		s.messageLog.Error("message policy gate: failed to load project policies (fail-closed)",
-			"project_id", in.agent.ProjectID,
-			"agent_id", in.agent.ID,
-			"error", err,
-		)
-		writeErrorFromErr(w, err, "")
+	if rej != nil {
+		rej.writeHTTP(w)
 		return h2PolicyOutcome{}, false
 	}
-	if ctx.Err() != nil {
-		writeError(w, 499, "request_canceled", "request context done", nil)
-		return h2PolicyOutcome{}, false
-	}
-
-	var enforcePols []store.MessagePolicy
-	var shadowPols []store.MessagePolicy
-	droppedShadow := 0
-	for i := range polList.Items {
-		p := &polList.Items[i]
-		if !p.Matches(snap.surface, snap.senderID, snap.recipientKind, "") {
-			continue
-		}
-		if p.Mode == store.MessagePolicyModeEnforce {
-			enforcePols = append(enforcePols, *p)
-		} else if len(shadowPols) < store.MaxActiveMatchingMessagePolicies {
-			shadowPols = append(shadowPols, *p)
-		} else {
-			droppedShadow++
-		}
-	}
-
-	if len(enforcePols) == 0 && len(shadowPols) == 0 {
-		return h2PolicyOutcome{}, true
-	}
-
-	// Fast path: only shadow policies matched. Defer enqueueing until the
-	// message is persisted so shadow decision rows never reference an unstored
-	// message UUID, and avoid running participant/mention lookups on the hot path.
-	if len(enforcePols) == 0 {
-		return h2PolicyOutcome{
-			shadowJob: &messagePolicyShadowJob{
-				policies:     shadowPols,
-				snapshot:     snap,
-				droppedCount: droppedShadow,
-			},
-		}, true
-	}
-
-	bodyTruncated := len(snap.msgBody) > messagepolicy.MaxBodyBytes
-	var (
-		facts              messagepolicy.Facts
-		humanMembers       []chatMemberEntry
-		humanMembersLoaded bool
-		factsErr           error
-		act                messagepolicy.Activation
-	)
-	if !bodyTruncated {
-		facts, humanMembers, humanMembersLoaded, factsErr = s.buildH2MessagePolicyFacts(ctx, snap, nil, false)
-		if factsErr == nil {
-			act = messagepolicy.NewActivation(facts)
-		}
-	}
-	budget := s.messagePolicyGate.makeSendBudget()
-
-	type enforceEvalResult struct {
-		policy         *store.MessagePolicy
-		classification messagepolicy.Classification
-		outcome        string
-		elapsed        time.Duration
-	}
-
-	results := make([]enforceEvalResult, 0, len(enforcePols))
-	var firstReject *enforceEvalResult
-
-	for i := range enforcePols {
-		pol := &enforcePols[i]
-		var classification messagepolicy.Classification
-		var elapsed time.Duration
-		switch {
-		case i >= store.MaxActiveMatchingMessagePolicies:
-			classification = messagepolicy.Classification{
-				Class:  messagepolicy.ClassFailed,
-				Reason: messagepolicy.ReasonPolicyCapExceeded,
-			}
-		case bodyTruncated:
-			classification = messagepolicy.Classification{
-				Class:  messagepolicy.ClassFailed,
-				Reason: messagepolicy.ReasonBodyTruncated,
-			}
-		case factsErr != nil:
-			classification = messagepolicy.Classification{
-				Class:  messagepolicy.ClassFailed,
-				Reason: messagepolicy.ReasonFactsUnavailable,
-			}
-		default:
-			start := time.Now()
-			classification = s.evalOneMessagePolicy(ctx, pol, act, budget)
-			elapsed = time.Since(start)
-		}
-
-		s.recordMessagePolicyEvalMetric(classification.Class, store.MessagePolicyModeEnforce, snap.surface, elapsed)
-		if classification.AdmissionError {
-			s.recordMessagePolicyAdmissionError(snap.projectID, pol.ID, pol.Name, classification.Reason)
-		}
-
-		outcome := messagepolicy.ResolveOutcome(
-			classification.Class,
-			classification.Reason,
-			pol.OnUncertain,
-			pol.OnFailed,
-			pol.OnFailedReasons,
-		)
-		entry := enforceEvalResult{
-			policy:         pol,
-			classification: classification,
-			outcome:        outcome,
-			elapsed:        elapsed,
-		}
-		results = append(results, entry)
-		if outcome == messagepolicy.OutcomeReject && firstReject == nil {
-			firstReject = &results[len(results)-1]
-		}
-	}
-
-	if ctx.Err() != nil {
-		writeError(w, 499, "request_canceled", "request context done", nil)
-		return h2PolicyOutcome{}, false
-	}
-
-	tplData := messagepolicy.TemplateData{
-		Recipient: snap.recipientSlug,
-	}
-
-	if firstReject != nil {
-		for i := range results {
-			r := &results[i]
-			tplData.Policy = r.policy.Name
-			action := store.MessagePolicyActionAdmitted
-			if r.outcome == messagepolicy.OutcomeReject {
-				action = store.MessagePolicyActionRejected
-			}
-			dec := buildMessagePolicyDecisionRecord(
-				r.policy,
-				snap,
-				"",
-				r.classification,
-				action,
-				r.outcome,
-				tplData,
-				r.elapsed,
-			)
-			s.persistMessagePolicyDecision(ctx, dec)
-		}
-		if len(shadowPols) > 0 {
-			s.recordMessagePolicyShadowCapDrop(snap.projectID, droppedShadow)
-			s.enqueueMessagePolicyShadow(messagePolicyShadowJob{
-				policies:         shadowPols,
-				snapshot:         snap,
-				activation:       act,
-				hasActivation:    !bodyTruncated && factsErr == nil,
-				factsUnavailable: factsErr != nil,
-				messageID:        "",
-			})
-		}
-
-		pol := firstReject.policy
-		tplData.Policy = pol.Name
-		reason := renderPolicyRejectReason(pol, tplData)
-		remediation := messagepolicy.RenderTemplate(pol.RejectRemediation, tplData)
-
-		s.messageLog.Info("outbound message rejected by message policy",
-			"code", string(MessageDenialPolicyRejected),
-			"policy", pol.Name,
-			"policy_revision", pol.Revision,
-			"class", firstReject.classification.Class,
-			"surface", snap.surface,
-			"project_id", snap.projectID,
-			"sender_id", snap.senderID,
-			"recipient_kind", snap.recipientKind,
-			"recipient_id", snap.recipientID,
-		)
-
-		details := map[string]interface{}{
-			"policy":          pol.Name,
-			"policy_revision": pol.Revision,
-			"class":           firstReject.classification.Class,
-		}
-		if remediation != "" {
-			details["remediation"] = remediation
-		}
-		writeError(w, http.StatusUnprocessableEntity, string(MessageDenialPolicyRejected), reason, details)
-		return h2PolicyOutcome{}, false
-	}
-
-	admittedDecisions := make([]*store.MessagePolicyDecision, 0, len(results))
-	for i := range results {
-		r := &results[i]
-		tplData.Policy = r.policy.Name
-		admittedDecisions = append(admittedDecisions, buildMessagePolicyDecisionRecord(
-			r.policy,
-			snap,
-			"",
-			r.classification,
-			store.MessagePolicyActionAdmitted,
-			r.outcome,
-			tplData,
-			r.elapsed,
-		))
-	}
-
-	var shadowJob *messagePolicyShadowJob
-	if len(shadowPols) > 0 {
-		shadowJob = &messagePolicyShadowJob{
-			policies:         shadowPols,
-			snapshot:         snap,
-			activation:       act,
-			hasActivation:    !bodyTruncated && factsErr == nil,
-			factsUnavailable: factsErr != nil,
-			droppedCount:     droppedShadow,
-		}
-	}
-
-	return h2PolicyOutcome{
-		humanMembers:       humanMembers,
-		humanMembersLoaded: humanMembersLoaded,
-		admittedDecisions:  admittedDecisions,
-		shadowJob:          shadowJob,
-	}, true
+	return out, true
 }
 
 // recordAdmittedH2PolicyDecisions persists admitted enforce decisions and
@@ -720,6 +573,9 @@ func (s *Server) recordAdmittedH2PolicyDecisions(ctx context.Context, out *h2Pol
 	if out == nil {
 		return
 	}
+	if out.copyAdmission != nil {
+		out.copyAdmission.AttachMessageID(persistedMessageID)
+	}
 	for _, dec := range out.admittedDecisions {
 		dec.MessageID = persistedMessageID
 		s.persistMessagePolicyDecision(ctx, dec)
@@ -729,31 +585,20 @@ func (s *Server) recordAdmittedH2PolicyDecisions(ctx context.Context, out *h2Pol
 		job := *out.shadowJob
 		job.messageID = persistedMessageID
 		out.shadowJob = nil
-		s.recordMessagePolicyShadowCapDrop(job.snapshot.projectID, job.droppedCount)
+		projID := job.projectID
+		if projID == "" {
+			projID = job.snapshot.projectID
+		}
+		s.recordMessagePolicyShadowCapDrop(projID, job.droppedCount)
 		s.enqueueMessagePolicyShadow(job)
 	}
 }
 
-func (s *Server) evalOneMessagePolicy(
-	ctx context.Context,
-	pol *store.MessagePolicy,
-	act messagepolicy.Activation,
-	budget *ruleengine.BudgetTracker,
-) messagepolicy.Classification {
-	if fn := s.messagePolicyGate.evalOverride; fn != nil {
-		if c, handled := fn(ctx, pol, act, budget); handled {
-			return c
-		}
-	}
-	ev := s.messagePolicyGate.evaluator
-	if ev == nil {
-		return messagepolicy.ClassifyError(&ruleengine.UnsupportedDialectError{
-			Dialect:  ruleengine.DialectCEL,
-			Consumer: messagepolicy.ConsumerName,
-			Reason:   ruleengine.ReasonConsumerNotRegistered,
-		})
-	}
-	return ev.EvaluateViolation(ctx, pol.ID, pol.Revision, pol.ViolationRule, act, messagepolicy.WithBudget(budget))
+type policyEvalResult struct {
+	policy         *store.MessagePolicy
+	classification messagepolicy.Classification
+	outcome        string
+	elapsed        time.Duration
 }
 
 func deriveH2FactSnapshot(in *h2PolicyInput) h2FactSnapshot {
@@ -766,8 +611,16 @@ func deriveH2FactSnapshot(in *h2PolicyInput) h2FactSnapshot {
 		isGroup = res.ConvResult.Kind == "group"
 	} else {
 		isGroup = strings.HasPrefix(res.Recipient, "thread:") ||
-			strings.HasPrefix(res.Recipient, "conv:") ||
-			(req.ThreadID != "" && !strings.HasPrefix(req.ThreadID, "dm:") && !strings.HasPrefix(req.ThreadID, "agent:"))
+			strings.HasPrefix(res.Recipient, "conv:")
+	}
+
+	msgBody := req.Msg
+	if in.promptText != "" {
+		if msgBody == "" {
+			msgBody = in.promptText
+		} else {
+			msgBody = msgBody + "\n\n" + in.promptText
+		}
 	}
 
 	snap := h2FactSnapshot{
@@ -775,7 +628,8 @@ func deriveH2FactSnapshot(in *h2PolicyInput) h2FactSnapshot {
 		senderID:        agent.ID,
 		senderSlug:      agent.Slug,
 		msgType:         req.Type,
-		msgBody:         req.Msg,
+		introBody:       req.Msg,
+		msgBody:         msgBody,
 		hasChoices:      in.hasChoices,
 		urgent:          req.Urgent,
 		attachmentCount: len(req.Attachments) + in.artifactAttachments,
@@ -800,8 +654,6 @@ func deriveH2FactSnapshot(in *h2PolicyInput) h2FactSnapshot {
 			snap.recipientSlug = strings.TrimPrefix(res.Recipient, "thread:")
 		case strings.HasPrefix(res.Recipient, "conv:"):
 			snap.recipientSlug = strings.TrimPrefix(res.Recipient, "conv:")
-		case req.ThreadID != "":
-			snap.recipientSlug = req.ThreadID
 		default:
 			snap.recipientSlug = snap.recipientID
 		}
@@ -860,29 +712,39 @@ func (s *Server) buildH2MessagePolicyFacts(
 	snap h2FactSnapshot,
 	preloadedHumans []chatMemberEntry,
 	humansLoaded bool,
-) (messagepolicy.Facts, []chatMemberEntry, bool, error) {
+	needUnmentioned bool,
+) (messagepolicy.Facts, []chatMemberEntry, bool, error, error) {
 	var factsErr error
+	var unmentionedErr error
 
 	mentionOpts := s.mentionOptions()
-	var mentionedAgentIDs []string
-	if snap.projectID != "" && strings.Contains(snap.msgBody, "@") {
-		proseAgentMentions := dropSelfMentionName(messages.ExtractProseMentionsWithOptions(snap.msgBody, mentionOpts), snap.senderSlug)
+	var (
+		mentionedAgentIDs []string
+		projectAgents     []store.Agent
+		agentsLoaded      bool
+	)
+	if snap.projectID != "" && strings.Contains(snap.introBody, "@") {
+		proseAgentMentions := dropSelfMentionName(messages.ExtractProseMentionsWithOptions(snap.introBody, mentionOpts), snap.senderSlug)
 		if len(proseAgentMentions) > 0 {
 			agents, err := listAllProjectAgents(ctx, s.store, snap.projectID)
 			if err != nil {
 				factsErr = errors.Join(factsErr, err)
-			} else if len(agents) > 0 {
-				slugToID := make(map[string]string, len(agents))
-				for i := range agents {
-					if agents[i].Slug != "" {
-						slugToID[strings.ToLower(agents[i].Slug)] = agents[i].ID
+			} else {
+				projectAgents = agents
+				agentsLoaded = true
+				if len(agents) > 0 {
+					slugToID := make(map[string]string, len(agents))
+					for i := range agents {
+						if agents[i].Slug != "" {
+							slugToID[strings.ToLower(agents[i].Slug)] = agents[i].ID
+						}
 					}
-				}
-				seen := make(map[string]bool, len(proseAgentMentions))
-				for _, m := range proseAgentMentions {
-					if id, ok := slugToID[strings.ToLower(m)]; ok && !seen[id] {
-						seen[id] = true
-						mentionedAgentIDs = append(mentionedAgentIDs, id)
+					seen := make(map[string]bool, len(proseAgentMentions))
+					for _, m := range proseAgentMentions {
+						if id, ok := slugToID[strings.ToLower(m)]; ok && !seen[id] {
+							seen[id] = true
+							mentionedAgentIDs = append(mentionedAgentIDs, id)
+						}
 					}
 				}
 			}
@@ -891,8 +753,8 @@ func (s *Server) buildH2MessagePolicyFacts(
 
 	var mentionedUserIDs []string
 	humans := preloadedHumans
-	if snap.projectID != "" && strings.Contains(snap.msgBody, "@") {
-		if wrapped := messages.ExtractProseWrappedMentionsWithOptions(snap.msgBody, mentionOpts); len(wrapped) > 0 {
+	if snap.projectID != "" && strings.Contains(snap.introBody, "@") {
+		if wrapped := messages.ExtractProseWrappedMentionsWithOptions(snap.introBody, mentionOpts); len(wrapped) > 0 {
 			if !humansLoaded {
 				loadedHumans, err := s.projectHumanMembersStrict(ctx, snap.projectID)
 				if err != nil {
@@ -910,6 +772,7 @@ func (s *Server) buildH2MessagePolicyFacts(
 
 	var agentParticipantIDs []string
 	var userParticipantIDs []string
+	var unmentionedAgentSlugs []string
 	if snap.convKind == "group" && snap.convID != "" {
 		parts, err := s.store.ListParticipants(ctx, snap.convID)
 		if err != nil {
@@ -926,6 +789,34 @@ func (s *Server) buildH2MessagePolicyFacts(
 					userParticipantIDs = append(userParticipantIDs, p.PrincipalID)
 				}
 			}
+			if needUnmentioned && len(agentParticipantIDs) > 0 && snap.projectID != "" {
+				if !agentsLoaded {
+					agents, err := listAllProjectAgents(ctx, s.store, snap.projectID)
+					if err != nil {
+						unmentionedErr = err
+					} else {
+						projectAgents = agents
+						agentsLoaded = true
+					}
+				}
+				if agentsLoaded && len(projectAgents) > 0 {
+					idToSlug := make(map[string]string, len(projectAgents))
+					for i := range projectAgents {
+						if projectAgents[i].Slug != "" {
+							idToSlug[projectAgents[i].ID] = projectAgents[i].Slug
+						}
+					}
+					for _, pid := range agentParticipantIDs {
+						if pid == snap.senderID || slices.Contains(mentionedAgentIDs, pid) {
+							continue
+						}
+						if slug := idToSlug[pid]; slug != "" && !slices.Contains(unmentionedAgentSlugs, slug) {
+							unmentionedAgentSlugs = append(unmentionedAgentSlugs, slug)
+						}
+					}
+					slices.Sort(unmentionedAgentSlugs)
+				}
+			}
 		}
 	}
 
@@ -934,6 +825,14 @@ func (s *Server) buildH2MessagePolicyFacts(
 			"project_id", snap.projectID,
 			"surface", snap.surface,
 			"error", factsErr,
+		)
+	}
+
+	if unmentionedErr != nil && ctx.Err() == nil {
+		s.messageLog.Warn("message policy gate: unmentioned agent slug lookup failed",
+			"project_id", snap.projectID,
+			"surface", snap.surface,
+			"error", unmentionedErr,
 		)
 	}
 
@@ -960,26 +859,50 @@ func (s *Server) buildH2MessagePolicyFacts(
 		MentionedAgentIDs: mentionedAgentIDs,
 		MentionedUserIDs:  mentionedUserIDs,
 		Conversation: messagepolicy.ConversationFacts{
-			Kind:                snap.convKind,
-			AgentParticipantIDs: agentParticipantIDs,
-			UserParticipantIDs:  userParticipantIDs,
+			Kind:                  snap.convKind,
+			AgentParticipantIDs:   agentParticipantIDs,
+			UserParticipantIDs:    userParticipantIDs,
+			UnmentionedAgentSlugs: unmentionedAgentSlugs,
 		},
 	}
-	return facts, humans, humansLoaded, factsErr
+	return facts, humans, humansLoaded, factsErr, unmentionedErr
 }
 
 func renderPolicyRejectReason(pol *store.MessagePolicy, tplData messagepolicy.TemplateData) string {
 	if pol == nil {
 		return messagepolicy.DefaultRejectReason("")
 	}
-	if strings.TrimSpace(pol.RejectReason) == "" {
+	var raw string
+	if pol.HasChain() {
+		raw = pol.Chain.RejectReason
+	}
+	if strings.TrimSpace(raw) == "" {
 		return messagepolicy.DefaultRejectReason(pol.Name)
 	}
-	rendered := strings.TrimSpace(messagepolicy.RenderTemplate(pol.RejectReason, tplData))
+	rendered := strings.TrimSpace(messagepolicy.RenderTemplate(raw, tplData))
 	if rendered == "" {
 		return messagepolicy.DefaultRejectReason(pol.Name)
 	}
 	return rendered
+}
+
+func renderClassificationRejectReason(pol *store.MessagePolicy, cls messagepolicy.Classification, tplData messagepolicy.TemplateData) string {
+	if pol != nil && pol.HasChain() && strings.TrimSpace(cls.DecidingReason) != "" {
+		if rendered := strings.TrimSpace(messagepolicy.RenderTemplate(cls.DecidingReason, tplData)); rendered != "" {
+			return rendered
+		}
+	}
+	return renderPolicyRejectReason(pol, tplData)
+}
+
+func renderClassificationRejectRemediation(pol *store.MessagePolicy, cls messagepolicy.Classification, tplData messagepolicy.TemplateData) string {
+	if pol == nil || !pol.HasChain() {
+		return ""
+	}
+	if strings.TrimSpace(cls.DecidingRemediation) != "" {
+		return messagepolicy.RenderTemplate(cls.DecidingRemediation, tplData)
+	}
+	return messagepolicy.RenderTemplate(pol.Chain.RejectRemediation, tplData)
 }
 
 func buildMessagePolicyDecisionRecord(
@@ -997,7 +920,7 @@ func buildMessagePolicyDecisionRecord(
 	case classification.Class == messagepolicy.ClassPass:
 		reason = ""
 	case classification.Class == messagepolicy.ClassViolation || outcome == messagepolicy.OutcomeReject:
-		reason = renderPolicyRejectReason(pol, tplData)
+		reason = renderClassificationRejectReason(pol, classification, tplData)
 	default:
 		reason = classification.Reason
 	}
@@ -1028,6 +951,8 @@ func buildMessagePolicyDecisionRecord(
 		Action:         action,
 		Reason:         reason,
 		CELErrorReason: celErrReason,
+		Evaluation:     messagepolicy.MarshalEvaluationProjectionWithSource(classification.Evaluation, classification.SourceEvalID),
+		Chain:          messagepolicy.MarshalChainProvenance(classification.ChainProvenance),
 		ElapsedMs:      elapsedMs,
 	}
 }

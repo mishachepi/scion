@@ -163,6 +163,13 @@ func TestScopeReissue_UserDelegatorFailClosed(t *testing.T) {
 			u.Status = store.UserStatusSuspended
 			require.NoError(t, f.store.UpdateUser(context.Background(), u))
 		}, string(DenyCauseCeilingDelegatorLacksPermission)},
+		{"invited user", func(t *testing.T, f *reissueFixture, a *store.Agent) {
+			f.edge(t, store.DelegationPrincipalUser, f.userID, a.ID, store.EffectCeiling{Kind: store.EffectCeilingPrincipal}, sessionProv(f.userID))
+			u, err := f.store.GetUser(context.Background(), f.userID)
+			require.NoError(t, err)
+			u.Status = store.UserStatusInvited
+			require.NoError(t, f.store.UpdateUser(context.Background(), u))
+		}, string(DenyCauseCeilingDelegatorLacksPermission)},
 		{"inactive local development user", func(t *testing.T, f *reissueFixture, a *store.Agent) {
 			ctx := context.Background()
 			f.edge(t, store.DelegationPrincipalUser, DevUserID, a.ID, store.EffectCeiling{Kind: store.EffectCeilingPrincipal}, store.AuthorityProvenance{
@@ -189,7 +196,7 @@ func TestScopeReissue_UserDelegatorFailClosed(t *testing.T) {
 // while local development authority is enabled.
 func TestScopeReissue_DevLocalRooted(t *testing.T) {
 	f := newUserReissueFixture(t, "rsu-dev")
-	require.True(t, f.srv.authzService.devLocalAuthorityEnabled(), "test server enables dev auth")
+	require.True(t, f.srv.authzService.DevLocalAuthorityEnabled(), "test server enables dev auth")
 	a := f.agent(t, "rsu-dev-agent", AgentRoleFull, state.PhaseRunning)
 	f.edge(t, store.DelegationPrincipalUser, DevUserID, a.ID, store.EffectCeiling{Kind: store.EffectCeilingPrincipal}, store.AuthorityProvenance{
 		ProvenanceVersion: 1, SourcePrincipalKind: store.DelegationPrincipalUser,
@@ -199,7 +206,7 @@ func TestScopeReissue_DevLocalRooted(t *testing.T) {
 	assert.True(t, resp.Noop)
 	assert.Equal(t, string(store.SourceCredentialDevLocal), resp.CeilingSource.SourceCredentialKind)
 
-	f.srv.authzService.devLocalEnabled = false
+	f.srv.setDevLocalAuthorityEnabled(false)
 	_, err := f.srv.runScopeReissue(context.Background(), f.reload(t, a), f.operator, true, "")
 	require.Error(t, err)
 	assertIssueDeniedAudit(t, f.store, a.ID, mintSiteReissue, string(DenyCauseCeilingSourceNotAllowed))

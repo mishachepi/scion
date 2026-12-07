@@ -54,6 +54,7 @@ var expectedSelectorRegistry = map[string][]string{
 	"artifact:delete":                 {"artifact.delete"},
 	"artifact:manage":                 {"artifact.manage"},
 	"artifact:read":                   {"artifact.read"},
+	"artifact:request_review":         {"artifact.request_review"},
 	"artifact:steward":                {"artifact.steward"},
 	"artifact:update":                 {"artifact.update"},
 	"broker:create":                   {"broker.create"},
@@ -100,11 +101,15 @@ var expectedSelectorRegistry = map[string][]string{
 	"hub_metrics:read":                {"hub.metrics.read"},
 	"hub_github_app:read":             {"hub.github_app.read"},
 	"hub_github_app:update":           {"hub.github_app.update"},
+	"hub_jira:read":                   {"hub.jira.read"},
+	"hub_scim:read":                   {"hub.scim.read"},
 	"hub_allow_list:read":             {"hub.allow_list.read"},
 	"hub_allow_list:update":           {"hub.allow_list.update"},
 	"inbox:read":                      {"inbox.read"},
 	"inbox:write":                     {"inbox.write"},
 	"project:clone":                   {"project.clone"},
+	"project:export":                  {"project.export"},
+	"project:import":                  {"project.import"},
 	"project:manage":                  {"project.manage"},
 	"project:read":                    {"project.read"},
 	"project:update":                  {"project.update"},
@@ -146,6 +151,14 @@ var expectedSelectorRegistry = map[string][]string{
 	"project:manage_message_policies": {"project.manage_message_policies"},
 	"project:read_message_policies":   {"project.read_message_policies"},
 
+	// Project System One instance allowlist (owner/admin rule applies on top).
+	"project:manage_system_one_instances": {"project.manage_system_one_instances"},
+	// Standalone System One evaluation (ptone/scion#10138).
+	"system_one:evaluate": {"system_one.evaluate"},
+
+	// Project Track 2 trajectory read (owner/admin rule applies on top).
+	"project_trajectory:read": {"project.trajectory.read"},
+
 	// scheduled_event selectors (reads, cancellation, pause and authoring).
 	"scheduled_event:delete": {"scheduled_event.delete"},
 	"scheduled_event:list":   {"scheduled_event.list"},
@@ -166,7 +179,9 @@ var expectedSelectorRegistry = map[string][]string{
 	"webhook_endpoint:delete": {"webhook_endpoint.delete"},
 	"webhook_endpoint:list":   {"webhook_endpoint.list"},
 	"webhook_endpoint:read":   {"webhook_endpoint.read"},
+	"webhook_endpoint:update": {"webhook_endpoint.update"},
 	"webhook_endpoint:create": {"webhook_endpoint.create"},
+	"webhook_endpoint:send":   {"webhook_endpoint.send"},
 
 	// Identity governance reads and hub audit (hub boundary only).
 	"role:read":              {"role.read"},

@@ -27,9 +27,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
+	"github.com/GoogleCloudPlatform/scion/pkg/filterquery"
+	"github.com/GoogleCloudPlatform/scion/pkg/filterquery/schemas"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/google/uuid"
 )
@@ -64,7 +65,9 @@ type ProfilePendingDecisionsResponse struct {
 	Answerers         []ProjectDecisionActorView        `json:"answerers"`
 	Conversations     []ProjectDecisionConversationView `json:"conversations"`
 	Projects          []ProjectDecisionProjectRef       `json:"projects"`
+	FacetsTruncated   *ProjectDecisionFacetsTruncated   `json:"facetsTruncated,omitempty"`
 	TruncatedProjects bool                              `json:"truncatedProjects"`
+	Retention         map[string]DecisionRetentionInfo  `json:"retention,omitempty"`
 	NextCursor        string                            `json:"nextCursor,omitempty"`
 }
 
@@ -77,7 +80,9 @@ type ProfileMadeDecisionsResponse struct {
 	Answerers         []ProjectDecisionActorView        `json:"answerers"`
 	Conversations     []ProjectDecisionConversationView `json:"conversations"`
 	Projects          []ProjectDecisionProjectRef       `json:"projects"`
+	FacetsTruncated   *ProjectDecisionFacetsTruncated   `json:"facetsTruncated,omitempty"`
 	TruncatedProjects bool                              `json:"truncatedProjects"`
+	Retention         map[string]DecisionRetentionInfo  `json:"retention,omitempty"`
 	NextCursor        string                            `json:"nextCursor,omitempty"`
 }
 
@@ -90,7 +95,9 @@ type ProfileMadeByProjectDecisionsResponse struct {
 	Answerers         []ProjectDecisionActorView        `json:"answerers"`
 	Conversations     []ProjectDecisionConversationView `json:"conversations"`
 	Projects          []ProjectDecisionProjectRef       `json:"projects"`
+	FacetsTruncated   *ProjectDecisionFacetsTruncated   `json:"facetsTruncated,omitempty"`
 	TruncatedProjects bool                              `json:"truncatedProjects"`
+	Retention         map[string]DecisionRetentionInfo  `json:"retention,omitempty"`
 }
 
 // profileDecisionCursor binds a profile decisions cursor to the caller, tab,
@@ -112,12 +119,16 @@ func (q projectDecisionsQuery) profileCursorBind() string {
 	if q.madeFilter.To != nil {
 		toStr = q.madeFilter.To.UTC().Format(time.RFC3339Nano)
 	}
+	queryBind := "t:" + q.q
+	if q.parsedQuery != nil {
+		queryBind = "fq:" + filterquery.Canonical(*q.parsedQuery)
+	}
 	h := sha256.New()
 	for _, part := range []string{
 		q.viewerID,
 		q.tab,
 		q.sort,
-		q.q,
+		queryBind,
 		q.conversation,
 		q.agentID,
 		q.projectID,
@@ -284,14 +295,12 @@ func parseProfileDecisionsQuery(w http.ResponseWriter, r *http.Request, viewerID
 		}
 	}
 
-	if search := strings.TrimSpace(q.Get("q")); search != "" {
-		if n := utf8.RuneCountInString(search); n < minProjectDecisionsQueryRunes || n > maxProjectDecisionsQueryRunes {
-			ValidationError(w, fmt.Sprintf("q must be %d to %d characters", minProjectDecisionsQueryRunes, maxProjectDecisionsQueryRunes),
-				map[string]interface{}{"field": "q"})
-			return projectDecisionsQuery{}, false
-		}
-		out.q = search
+	textQ, parsedQ, ok := parseDecisionsFilterQ(w, q.Get("q"), schemas.ProfileDecisions)
+	if !ok {
+		return projectDecisionsQuery{}, false
 	}
+	out.q = textQ
+	out.parsedQuery = parsedQ
 	out.conversation = strings.TrimSpace(q.Get("conversation"))
 	if len(out.conversation) > maxProjectDecisionsConversationBytes {
 		ValidationError(w, fmt.Sprintf("conversation must be at most %d bytes", maxProjectDecisionsConversationBytes),
@@ -399,20 +408,27 @@ func (s *Server) listUserMeDecisions(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	searchCtx := withAuthzInputMemo(rawSearchCtx)
 
-	selected, truncated, err := s.selectProfileDecisionProjects(searchCtx, user, token, pq.projectID)
+	bellGen := s.decisionBellUserGen(user.ID())
+
+	var (
+		selected  []*store.Project
+		truncated bool
+		err       error
+	)
+	if pq.limit == 0 {
+		// A limit=0 probe returns only open-prompt counts and truncation state
+		// (no facets or answer lists), so projects without unsettled decisions
+		// contribute nothing and can skip per-project scope resolution (and
+		// when candidate count <= profileDecisionProjectLimit(), truncation is
+		// guaranteed false so unsettled filtering runs before project-summary
+		// and per-project ActionRead capability checks).
+		selected, truncated, err = s.selectProfileDecisionProjects(searchCtx, user, token, pq.projectID, true)
+	} else {
+		selected, truncated, err = s.selectProfileDecisionProjects(searchCtx, user, token, pq.projectID, false)
+	}
 	if err != nil {
 		writeDecisionsError(w, r, searchCtx, err)
 		return
-	}
-	if pq.limit == 0 && len(selected) > 0 {
-		// A limit=0 probe returns only open-prompt counts and truncation state
-		// (no facets or answer lists), so projects without unsettled decisions
-		// contribute nothing and can skip per-project scope resolution.
-		selected, err = s.filterProjectsWithUnsettledDecisions(searchCtx, selected)
-		if err != nil {
-			writeDecisionsError(w, r, searchCtx, err)
-			return
-		}
 	}
 	scopes, err := s.resolveProfileDecisionScopes(searchCtx, selected, user, token, wcs)
 	if err != nil {
@@ -420,6 +436,20 @@ func (s *Server) listUserMeDecisions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pq.truncatedProjects = truncated
+
+	var (
+		hasBellCounts bool
+		bellTotal     int
+		bellProjects  int
+	)
+	_, viewAsMember := viewAsMemberUserFromContext(r.Context())
+	if pq.tab == ProjectDecisionsTabPending && token == nil && !viewAsMember && !pq.filtered() {
+		pq.onUnfilteredBellCounts = func(total, projects int) {
+			bellTotal = total
+			bellProjects = projects
+			hasBellCounts = true
+		}
+	}
 
 	resp, err := s.decisionsCore(searchCtx, user, token, wcs, scopes, pq)
 	if err == nil && errors.Is(searchCtx.Err(), context.DeadlineExceeded) {
@@ -429,6 +459,11 @@ func (s *Server) listUserMeDecisions(w http.ResponseWriter, r *http.Request) {
 		writeDecisionsError(w, r, searchCtx, err)
 		return
 	}
+	if hasBellCounts {
+		if rec := findDecisionBellStatusRecorder(w); rec != nil {
+			rec.setBellCounts(bellTotal, bellProjects, bellGen)
+		}
+	}
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -437,7 +472,7 @@ func (s *Server) listUserMeDecisions(w http.ResponseWriter, r *http.Request) {
 // Non-member projects (even for hub admins) and visitor-only bindings are
 // excluded by chatMemberProjectIDs; member projects with no decisions are
 // skipped via ProjectsWithDecisions; and the scope count is capped at
-// maxProfileDecisionProjects (200), returning truncated == true beyond the cap.
+// profileDecisionProjectLimit() (default 200), returning truncated == true beyond the cap.
 func (s *Server) profileDecisionScopes(
 	ctx context.Context,
 	user UserIdentity,
@@ -445,7 +480,7 @@ func (s *Server) profileDecisionScopes(
 	wcs WebChatStore,
 	ensureProjectID string,
 ) ([]*projectReadableScope, bool, error) {
-	selected, truncated, err := s.selectProfileDecisionProjects(ctx, user, token, ensureProjectID)
+	selected, truncated, err := s.selectProfileDecisionProjects(ctx, user, token, ensureProjectID, false)
 	if err != nil || len(selected) == 0 {
 		return nil, truncated, err
 	}
@@ -456,15 +491,23 @@ func (s *Server) profileDecisionScopes(
 	return scopes, truncated, nil
 }
 
-// selectProfileDecisionProjects selects up to maxProfileDecisionProjects
+// selectProfileDecisionProjects selects up to profileDecisionProjectLimit()
 // readable member projects that have decisions, ordered by newest decision
 // (design R2, R3, 5.2). Shared by profileDecisionScopes and waitingOnYouTotal
 // so both use identical project selection.
+//
+// When unsettledOnly is true (limit=0 probe and waitingOnYouTotal), only
+// projects holding at least one settled=false decision are returned. When
+// len(candidateIDs) <= profileDecisionProjectLimit(), truncated is guaranteed
+// false and every readable candidate fits in the cap, so unsettled filtering
+// runs before ListProjectSummaries and per-project ActionRead checks without
+// changing selection or authorization semantics.
 func (s *Server) selectProfileDecisionProjects(
 	ctx context.Context,
 	user UserIdentity,
 	token *ScopedUserIdentity,
 	ensureProjectID string,
+	unsettledOnly bool,
 ) ([]*store.Project, bool, error) {
 	memberMap, err := s.chatMemberProjectIDs(ctx, user.ID())
 	if err != nil {
@@ -486,6 +529,26 @@ func (s *Server) selectProfileDecisionProjects(
 	}
 	if len(candidateIDs) == 0 {
 		return nil, false, nil
+	}
+
+	limit := s.profileDecisionProjectLimit()
+	preFilteredUnsettled := false
+	if unsettledOnly && len(candidateIDs) <= limit {
+		unsettled, err := s.store.ProjectsWithUnsettledDecisions(ctx, candidateIDs)
+		if err != nil {
+			return nil, false, err
+		}
+		if len(unsettled) == 0 {
+			return nil, false, nil
+		}
+		filtered := make([]string, 0, len(unsettled))
+		for _, pid := range candidateIDs {
+			if unsettled[pid] {
+				filtered = append(filtered, pid)
+			}
+		}
+		candidateIDs = filtered
+		preFilteredUnsettled = true
 	}
 
 	byID := make(map[string]*store.Project, len(candidateIDs))
@@ -542,14 +605,14 @@ func (s *Server) selectProfileDecisionProjects(
 		return nil, false, nil
 	}
 
-	truncated := len(readable) > maxProfileDecisionProjects
+	truncated := len(readable) > limit
 	selected := readable
 	if truncated {
-		selected = make([]*store.Project, maxProfileDecisionProjects)
-		copy(selected, readable[:maxProfileDecisionProjects])
+		selected = make([]*store.Project, limit)
+		copy(selected, readable[:limit])
 		// When the caller explicitly picks a readable member project beyond
-		// the 200 cap ("pick a project to see others", design R3), swap it
-		// into the last slot so total scope resolutions stay <= 200.
+		// the cap ("pick a project to see others", design R3), swap it
+		// into the last slot so total scope resolutions stay <= limit.
 		if ensureProjectID != "" {
 			inTop := false
 			for _, p := range selected {
@@ -559,7 +622,7 @@ func (s *Server) selectProfileDecisionProjects(
 				}
 			}
 			if !inTop {
-				for _, p := range readable[maxProfileDecisionProjects:] {
+				for _, p := range readable[limit:] {
 					if p.ID == ensureProjectID {
 						selected[len(selected)-1] = p
 						break
@@ -569,7 +632,21 @@ func (s *Server) selectProfileDecisionProjects(
 		}
 	}
 
+	if unsettledOnly && !preFilteredUnsettled && len(selected) > 0 {
+		selected, err = s.filterProjectsWithUnsettledDecisions(ctx, selected)
+		if err != nil {
+			return nil, false, err
+		}
+	}
+
 	return selected, truncated, nil
+}
+
+func (s *Server) profileDecisionProjectLimit() int {
+	if s.maxProfileDecisionProjectsForTest > 0 {
+		return s.maxProfileDecisionProjectsForTest
+	}
+	return maxProfileDecisionProjects
 }
 
 // filterProjectsWithUnsettledDecisions narrows projects to the subset holding
@@ -605,13 +682,79 @@ func (s *Server) resolveProfileDecisionScopes(
 	token *ScopedUserIdentity,
 	wcs WebChatStore,
 ) ([]*projectReadableScope, error) {
-	scopes := make([]*projectReadableScope, 0, len(selected))
-	for _, p := range selected {
-		sc, err := s.resolveProjectReadableScope(ctx, p, user, token, wcs)
-		if err != nil {
-			return nil, err
+	if len(selected) == 0 {
+		return nil, nil
+	}
+
+	// Compute chat access per project (memoized principal inputs: 0 extra store
+	// queries after the first project) and collect readable-topic project IDs.
+	accessByIdx := make([]ChatAccess, len(selected))
+	allProjectIDs := make([]string, len(selected))
+	topicProjectIDs := make([]string, 0, len(selected))
+	for i, p := range selected {
+		allProjectIDs[i] = p.ID
+		acc := s.chatUserAccess(ctx, user, p,
+			[]string{ChatActionRead}, chatThreadWriteActions, nil, false, false)
+		accessByIdx[i] = acc
+		if acc.Can(ChatActionRead) {
+			topicProjectIDs = append(topicProjectIDs, p.ID)
 		}
-		scopes = append(scopes, sc)
+	}
+
+	// One batched topics lookup across all chat-readable projects (chunked at 500).
+	var topicsByProject map[string][]WebChatTopic
+	if wcs != nil && len(topicProjectIDs) > 0 {
+		var err error
+		topicsByProject, err = wcs.ListTopicsIncludingDeletedForProjects(ctx, topicProjectIDs)
+		if err != nil {
+			return nil, fmt.Errorf("list topics: %w", err)
+		}
+	}
+
+	// One batched asking-agent lookup across all selected projects.
+	decAgentsByProject, err := s.store.ListProjectDecisionAgentsForProjects(ctx, allProjectIDs)
+	if err != nil {
+		return nil, fmt.Errorf("list project decision agents: %w", err)
+	}
+
+	// One batched agent-row lookup over the union of asking agent IDs.
+	seenAgentIDs := make(map[string]bool)
+	var unionAgentIDs []string
+	for _, p := range selected {
+		for _, da := range decAgentsByProject[p.ID] {
+			if !seenAgentIDs[da.ID] {
+				seenAgentIDs[da.ID] = true
+				unionAgentIDs = append(unionAgentIDs, da.ID)
+			}
+		}
+	}
+	var agentsByID map[string]*store.Agent
+	if len(unionAgentIDs) > 0 {
+		agentsByID, err = s.store.GetAgentsByIDsIncludingDeleted(ctx, unionAgentIDs)
+		if err != nil {
+			return nil, fmt.Errorf("batch get decision agents: %w", err)
+		}
+	}
+
+	viewerID := user.ID()
+	var dmTokenCheck *selfScopeCheck
+	if token != nil {
+		dmTokenCheck = s.newSelfScopeCheck(ctx, token, permInboxRead)
+	}
+
+	scopes := make([]*projectReadableScope, len(selected))
+	for i, p := range selected {
+		scopes[i] = s.buildProjectReadableScope(
+			ctx,
+			p,
+			viewerID,
+			token,
+			dmTokenCheck,
+			accessByIdx[i],
+			topicsByProject[p.ID],
+			decAgentsByProject[p.ID],
+			agentsByID,
+		)
 	}
 	return scopes, nil
 }
@@ -654,6 +797,7 @@ func (s *Server) finishProfilePendingDecisions(
 	ctx context.Context,
 	set *decisionScopeSet,
 	pq projectDecisionsQuery,
+	targetProjectIDs []string,
 	counts ProjectDecisionCounts,
 	filteredCounts *ProjectDecisionCounts,
 	classified []classifiedOpenPrompt,
@@ -661,6 +805,7 @@ func (s *Server) finishProfilePendingDecisions(
 	answerersFacet []ProjectDecisionActorView,
 	conversationsFacet []ProjectDecisionConversationView,
 	projectsFacet []ProjectDecisionProjectRef,
+	facetsTruncated *ProjectDecisionFacetsTruncated,
 ) (ProfilePendingDecisionsResponse, error) {
 	var (
 		pagePrompts []classifiedOpenPrompt
@@ -701,7 +846,9 @@ func (s *Server) finishProfilePendingDecisions(
 		Answerers:         answerersFacet,
 		Conversations:     conversationsFacet,
 		Projects:          projectsFacet,
+		FacetsTruncated:   facetsTruncated,
 		TruncatedProjects: pq.truncatedProjects,
+		Retention:         s.profileDecisionRetentionInfo(targetProjectIDs),
 		NextCursor:        nextCursor,
 	}, nil
 }
@@ -856,7 +1003,9 @@ func (s *Server) finishProfileMadeDecisions(
 	answerersFacet []ProjectDecisionActorView,
 	conversationsFacet []ProjectDecisionConversationView,
 	projectsFacet []ProjectDecisionProjectRef,
+	facetsTruncated *ProjectDecisionFacetsTruncated,
 ) (any, error) {
+	retention := s.profileDecisionRetentionInfo(targetProjectIDs)
 	if pq.sort == DecisionsSortProject {
 		groups, err := s.profileMadeByProjectGroups(ctx, wcs, set, targetProjectIDs, listKeys, filter, pq.limit)
 		if err != nil {
@@ -869,11 +1018,19 @@ func (s *Server) finishProfileMadeDecisions(
 			Answerers:         answerersFacet,
 			Conversations:     conversationsFacet,
 			Projects:          projectsFacet,
+			FacetsTruncated:   facetsTruncated,
 			TruncatedProjects: pq.truncatedProjects,
+			Retention:         retention,
 		}, nil
 	}
 
-	rawEntries, rawNext, err := s.store.ListDecisionAnswers(ctx, targetProjectIDs, listKeys, filter, pq.cursor, pq.limit)
+	keysByProject := make(map[string][]string, len(targetProjectIDs))
+	for _, k := range listKeys {
+		if pid := set.keyProject[k]; pid != "" {
+			keysByProject[pid] = append(keysByProject[pid], k)
+		}
+	}
+	rawEntries, rawNext, err := s.store.ListDecisionAnswersForProjects(ctx, targetProjectIDs, keysByProject, filter, pq.cursor, pq.limit)
 	if err != nil {
 		return nil, err
 	}
@@ -891,7 +1048,9 @@ func (s *Server) finishProfileMadeDecisions(
 		Answerers:         answerersFacet,
 		Conversations:     conversationsFacet,
 		Projects:          projectsFacet,
+		FacetsTruncated:   facetsTruncated,
 		TruncatedProjects: pq.truncatedProjects,
+		Retention:         retention,
 		NextCursor:        nextCursor,
 	}, nil
 }
@@ -991,6 +1150,7 @@ func (s *Server) profileMadeByProjectGroups(
 // waiting-on-you classified prompts.
 type waitingOnYouDecisionSummary struct {
 	total             int
+	agents            int
 	projects          int
 	truncatedProjects bool
 	scopeSet          *decisionScopeSet
@@ -1011,11 +1171,7 @@ func (s *Server) waitingOnYouSummary(
 	wcs := s.webChatStore
 	s.mu.RUnlock()
 
-	selected, truncated, err := s.selectProfileDecisionProjects(ctx, user, token, "")
-	if err != nil || len(selected) == 0 {
-		return waitingOnYouDecisionSummary{truncatedProjects: truncated}, err
-	}
-	openSelected, err := s.filterProjectsWithUnsettledDecisions(ctx, selected)
+	openSelected, truncated, err := s.selectProfileDecisionProjects(ctx, user, token, "", true)
 	if err != nil || len(openSelected) == 0 {
 		return waitingOnYouDecisionSummary{truncatedProjects: truncated}, err
 	}
@@ -1040,11 +1196,17 @@ func (s *Server) waitingOnYouSummary(
 		return waitingOnYouDecisionSummary{}, err
 	}
 
+	agentsWithWaiting := make(map[string]bool)
 	projectsWithWaiting := make(map[string]bool)
 	var waiting []classifiedOpenPrompt
 	for _, p := range classified {
 		if p.onYou > 0 {
-			projectsWithWaiting[p.raw.ProjectID] = true
+			if p.raw.AskerAgentID != "" {
+				agentsWithWaiting[p.raw.AskerAgentID] = true
+			}
+			if p.raw.ProjectID != "" {
+				projectsWithWaiting[p.raw.ProjectID] = true
+			}
 			if maxPrompts > 0 {
 				waiting = append(waiting, p)
 			}
@@ -1065,6 +1227,7 @@ func (s *Server) waitingOnYouSummary(
 
 	return waitingOnYouDecisionSummary{
 		total:             counts.WaitingOnYou,
+		agents:            len(agentsWithWaiting),
 		projects:          len(projectsWithWaiting),
 		truncatedProjects: truncated,
 		scopeSet:          set,
@@ -1074,7 +1237,7 @@ func (s *Server) waitingOnYouSummary(
 
 // waitingOnYouTotal returns the total count of open decisions currently
 // waiting on userID across userID's readable member projects (capped at
-// maxProfileDecisionProjects), and the count of distinct projects that hold at
+// profileDecisionProjectLimit()), and the count of distinct projects that hold at
 // least one of those decisions (design 5.2, for P6's bell reconciler).
 //
 // Contract: roll-up evaluation across up to 200 member projects honors the D9

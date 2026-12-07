@@ -2,30 +2,30 @@
 
 *Generated from Go-native OperationSpec definitions. Do not edit manually.*
 
-**Operations:** 435
-
 ## Table of Contents
 
 - [agent.lifecycle.create](#agentlifecyclecreate) — Create an agent in a project
-- [agent.lifecycle.delete](#agentlifecycledelete) — Delete an agent
-- [agent.lifecycle.control](#agentlifecyclecontrol) — Start, stop, suspend or restart an agent
+- [agent.lifecycle.delete](#agentlifecycledelete) — Delete an agent; force=true while trajectory capture custody hold applies (or on a held agent) additionally requires project.trajectory.force_delete on the project (403 capture_force_delete_forbidden) and records audit + capture-gap harvest rows
+- [agent.lifecycle.control](#agentlifecyclecontrol) — Start, stop, suspend or restart an agent; suspending a never-suspend agent requires force=true from a human principal (agent principals are refused with 403 force_suspend_forbidden)
 - [agent.lifecycle.restore](#agentlifecyclerestore) — Restore a soft-deleted agent
 - [agent.lifecycle.exec](#agentlifecycleexec) — Run a command in an agent's container
 - [agent.screen.read](#agentscreenread) — Read the terminal screen saved before an agent's most recent suspend
 - [agent.lifecycle.env](#agentlifecycleenv) — Submit environment values to an agent
 - [agent.lifecycle.resetauth](#agentlifecycleresetauth) — Reset an agent's harness authentication
 - [agent.hold.lift](#agentholdlift) — Lift the holds of a suspended agent whose owners are admitted to its project again (hub admin)
-- [agent.lifecycle.reincarnate](#agentlifecyclereincarnate) — Reincarnate an agent
+- [agent.mounts.acknowledge](#agentmountsacknowledge) — Run a live bind-mount check and acknowledge a missing host bind source hold on a running legacy container (hub admin)
+- [agent.lifecycle.reincarnate](#agentlifecyclereincarnate) — Reincarnate an agent. Patch flags also require agent.update for user callers, and --image or --harness requires agent.attach for all callers
 - [agent.read](#agentread) — Read a single agent's metadata by ID
 - [agent.list](#agentlist) — List agents within the caller's authorized project scope. A user access token needs agent:list on either boundary: a project token lists only its boundary project's agents. The project form lists one project's agents and decides agent.list on that project. An agent delegated credential is admitted on the hub and project forms: its scope is the authorizing user's list scope within the grant boundary (on the project form, within that one project), and each item is also decided for agent.read
-- [agent.update](#agentupdate) — Update agent configuration or metadata
+- [agent.update](#agentupdate) — Update agent configuration or metadata. Changing config.env or config.image also requires agent.attach; agent principals are refused label edits; writes agent.suspend_policy.set when suspendPolicy changes and agent.labels.update when labels change
+- [agent.labels.update](#agentlabelsupdate) — Merge-update an agent's labels (add, change, or remove individual keys without replacing unrelated labels). Admits human callers with agent.update and local agents editing non-reserved keys on their direct children in the same project (never self, orphans, or reserved scion.*/system keys); audits every label change atomically
 - [agent.update.pendingconfig.delete](#agentupdatependingconfigdelete) — Discard an agent's pending config edits (behind hub.agent_edit_held; 404 while it is off)
 - [agent.status.update](#agentstatusupdate) — Report an agent's status: the agent itself, or a user who may update the agent
 - [agent.workspace.read](#agentworkspaceread) — Read an agent's workspace sync status
 - [agent.workspace.sync](#agentworkspacesync) — Sync an agent's workspace from or to the agent
 - [agent.logs.read](#agentlogsread) — Read an agent's runtime logs and Cloud Logging entries, and stream its Cloud Logging entries. A stream opened by a token ends once the token stops validating or loses agent.read
 - [agent.messages.read](#agentmessagesread) — Read and stream an agent's message history and message logs. agent.attach gives the full history; agent.read alone gives the messages the caller sent or received. A stream opened by a token ends once the token stops validating or loses the permission that admitted it
-- [agent.metrics.read](#agentmetricsread) — Read an agent's aggregate session metrics
+- [agent.metrics.read](#agentmetricsread) — Read an agent's aggregate or individual session metrics
 - [agent.lifecycle.keys](#agentlifecyclekeys) — Send keystrokes to an agent's session
 - [agent.action.message](#agentactionmessage) — Send a message to an agent through its message action. A user's post into a thread by thread key also needs the post action of chat-thread-access on the agent's project (project:read, then project.chat_post; 403 chat_post_denied with reason read_only), decided before any wake or row
 - [agent.attach](#agentattach) — Attach to an agent session via WebSocket. A session opened by a token closes with 4401 once the token stops validating or loses agent.attach
@@ -37,6 +37,19 @@
 - [agent.token.refresh](#agenttokenrefresh) — Refresh the calling agent's own hub token
 - [agent.outbound.message](#agentoutboundmessage) — Deliver an outbound message from the calling agent
 - [agent.metrics.report](#agentmetricsreport) — Report runtime metrics for the calling agent
+- [agent.usage.read](#agentusageread) — Read an agent's Track 1 token usage summary and meter health (behind tokenomics.usage_ledger)
+- [agent.usage.ingest](#agentusageingest) — Ingest canonical Track 1 usage events and meter health heartbeats for the calling agent (behind tokenomics.usage_ledger)
+- [agent.usage.capabilities](#agentusagecapabilities) — Probe Hub Track 1 usage ingest capabilities for the calling agent (behind tokenomics.usage_ledger)
+- [agent.trajectory.segments.prepare](#agenttrajectorysegmentsprepare) — Prepare a Track 2 raw trajectory segment upload and issue a short-lived no-overwrite upload URL for the calling agent (behind tokenomics.trajectory_capture)
+- [agent.trajectory.segments.commit](#agenttrajectorysegmentscommit) — Verify and commit a prepared Track 2 raw trajectory segment and write its Hub-authored manifest for the calling agent (behind tokenomics.trajectory_capture)
+- [agent.trajectory.segments.content](#agenttrajectorysegmentscontent) — Upload raw trajectory segment bytes via Hub-proxied no-overwrite PUT with HMAC capability URL and agent JWT (behind tokenomics.trajectory_capture)
+- [project.trajectory.segments.list](#projecttrajectorysegmentslist) — List committed Track 2 raw trajectory segment metadata for an agent (behind tokenomics.trajectory_capture; requires project.trajectory.read on the agent's project; session or UAT with project_trajectory:read; agent tokens barred)
+- [project.trajectory.segments.download](#projecttrajectorysegmentsdownload) — Issue a short-lived signed GET URL for a committed Track 2 raw trajectory segment (and optional manifest) after synchronously writing a mandatory read-audit row (behind tokenomics.trajectory_capture; requires project.trajectory.read on the agent's project; session or UAT with project_trajectory:read; agent tokens barred)
+- [agent.trajectory.segments.content.read](#agenttrajectorysegmentscontentread) — Download committed Track 2 raw trajectory segment or manifest bytes via a Hub-issued short-lived HMAC capability URL issued by the audit-logged download endpoint (behind tokenomics.trajectory_capture)
+- [project.trajectory.runs.list](#projecttrajectoryrunslist) — List Track 2 trajectory runs and conversion status for an agent (behind tokenomics.trajectory_capture; requires project.trajectory.read on the agent's project; session or UAT with project_trajectory:read; agent tokens barred)
+- [project.trajectory.sessions.list](#projecttrajectorysessionslist) — List converted ATIF sessions from the latest complete session index for a run (behind tokenomics.trajectory_capture; requires project.trajectory.read on the agent's project; session or UAT with project_trajectory:read; agent tokens barred)
+- [project.trajectory.sessions.download](#projecttrajectorysessionsdownload) — Issue a short-lived signed GET URL (or same-origin Hub-proxied HMAC content URL with ?mode=view) for one converted ATIF session object after synchronously writing a mandatory read-audit row (behind tokenomics.trajectory_capture; requires project.trajectory.read on the agent's project; session or UAT with project_trajectory:read; agent tokens barred)
+- [agent.trajectory.sessions.content.read](#agenttrajectorysessionscontentread) — Download converted Track 2 ATIF session bytes via a Hub-issued short-lived HMAC capability URL issued by the audit-logged download endpoint (behind tokenomics.trajectory_capture)
 - [agent.secrets.access](#agentsecretsaccess) — List, read, write and delete the secrets available to the calling agent: its own agent-scoped secrets, its project's and its creating user's. A user-scope write is held as a pending secret for the owner's approval (secret.user.pending.*)
 - [agent.stopall](#agentstopall) — Stop all running agents on the hub
 - [agent.stopall.project](#agentstopallproject) — Stop all running agents in a project
@@ -50,8 +63,9 @@
 - [project.membership.principal.remove](#projectmembershipprincipalremove) — Remove every project role a principal holds
 - [project.membership.rolebinding.create](#projectmembershiprolebindingcreate) — Create a project-scoped binding of a built-in project role through the role-binding API
 - [project.membership.rolebinding.delete](#projectmembershiprolebindingdelete) — Delete a project-scoped role binding through the role-binding API
+- [project.membership.rolebinding.replace](#projectmembershiprolebindingreplace) — Atomically replace a project-scoped binding of a built-in project role with another built-in project role through the role-binding API
 - [project.visitors.list](#projectvisitorslist) — List a project's visitor grants (federated accounts holding the project-visitor role)
-- [project.visitors.add](#projectvisitorsadd) — Grant a user of a trusted issuer visitor access to a project by email; creates the federated account in status pending when none exists
+- [project.visitors.add](#projectvisitorsadd) — Grant a user or registered workload of a trusted issuer visitor access to a project by email or {issuer, subject}; the email form creates the federated account in status pending when none exists, while the subject form requires an existing active workload account and never creates an account
 - [project.visitors.update](#projectvisitorsupdate) — Replace the window (not before, expires at) of a project visitor grant
 - [project.visitors.remove](#projectvisitorsremove) — Revoke a project visitor grant; the visitor's next request is refused. Revoking a binding a visitor rule created also excludes the visitor from that rule, so the rule does not bind them again
 - [project.visitors.rules.list](#projectvisitorsruleslist) — List a project's visitor rules (visitor access by issuer and email domain)
@@ -64,30 +78,51 @@
 - [project.list](#projectlist) — List projects within the caller's authorized scope. A user access token needs project:list on either boundary: a project token lists only its boundary project
 - [project.update](#projectupdate) — Update project settings and metadata
 - [project.register](#projectregister) — Register a project from an external source. Register checks project.create as a collection-level create at the hub scope; a token needs project:create on a hub boundary. An existing project named by id or matched by slug needs project.update on it. The embedded-broker form (a broker in the request body) is session-only (CREDENTIAL_MANAGEMENT): a token or any other non-session credential is refused before any lookup or write
-- [project.clone](#projectclone) — Clone a project into a new project owned by the caller. The caller needs project.read on the source and project.create as a collection-level create at the hub scope; a token also needs the project:clone selector
+- [project.clone](#projectclone) — Clone a project into a new project owned by the caller. The caller needs project.update on the source and project.create as a collection-level create at the hub scope; a token also needs the project:clone selector
+- [project.export](#projectexport) — Inspect export inventory or export a project as a portable .scion-project.tgz template bundle (or manifest YAML). Requires project.update on the source project; a scoped token also needs the project:export selector; user identities only (404 while project.template_bundles is off)
+- [project.workspacemigrate](#projectworkspacemigrate) — Preview (dryRun), start, or inspect an in-place project workspace mode migration (shared-plain to clone-per-agent). Requires project.update on the project; user identities only (404 while hub.workspace_migration is off)
+- [hub.workspacemigrate.resolve](#hubworkspacemigrateresolve) — Resolve a workspace migration stuck in needs_attention by retrying rollback or abandoning the claim. Admin only (hub.maintenance.execute); interactive user sessions only (404 while hub.workspace_migration is off)
+- [project.import](#projectimport) — Preview (dryRun) or import a portable .scion-project.tgz template bundle into a new project owned by the caller. Requires hub project.create and project-owner grant coverage; a scoped token also needs the project:import selector; asTemplate additionally requires hub project.clone; importing a pre-start hook additionally requires an interactive session credential and hub project.manage_pre_start_hooks (scoped tokens are refused); user identities only (404 while project.template_bundles is off)
+- [project.import.checklist](#projectimportchecklist) — Re-derive the post-import setup checklist (missing required secrets, sensitive env declarations, and unmet Hub requirements) for an imported project (404 while project.template_bundles is off)
+- [project.app.get](#projectappget) — Read the Scion Application binding and snapshot metadata for a project (human-only; 404 while project.applications or project.template_bundles is off)
+- [project.app.upgrade](#projectappupgrade) — Plan or apply a Scion Application upgrade on a bound project (human-only; 404 while project.applications or project.template_bundles is off)
+- [project.app.rollback](#projectapprollback) — Plan or apply a Scion Application rollback from retained binding history (human-only; 404 while project.applications or project.template_bundles is off)
+- [project.app.detach](#projectappdetach) — Detach a Scion Application binding from a project, clearing managed_by on all app rows in one transaction (human-only; 404 while project.applications or project.template_bundles is off)
+- [project.app.sync](#projectappsync) — Plan or apply a workstation-local Scion Application re-snapshot from disk (human-only; workstation-only; 404 while project.applications or project.template_bundles is off)
 - [schedule.event.list](#scheduleeventlist) — List scheduled events or recurring schedules in a project
 - [schedule.event.read](#scheduleeventread) — Read a scheduled event, a recurring schedule or a schedule's run history
 - [schedule.event.create](#scheduleeventcreate) — Create a scheduled event or recurring schedule of any event type. A user access token needs scheduled_event:create and passes the event type's target checks
 - [schedule.event.update](#scheduleeventupdate) — Update or resume a recurring schedule of any event type. A user access token needs scheduled_event:update and passes the event type's target checks
 - [schedule.event.pause](#scheduleeventpause) — Pause a recurring schedule. Pausing only stops future runs, so a token with scheduled_event:update is admitted
+- [schedule.event.run](#scheduleeventrun) — Trigger an immediate manual run of a recurring schedule of any event type. Inserts a manual scheduled event carrying the caller's live attribution and ceiling without changing the schedule row's cron timing, status, or stored attribution, and fires it (delivering a message, starting an exec run, or dispatching an agent). A user access token needs scheduled_event:update and passes the event type's target checks
 - [schedule.event.delete](#scheduleeventdelete) — Cancel a scheduled event or delete a recurring schedule
 - [schedule.event.fire](#scheduleeventfire) — Fire a scheduled message, dispatch_agent or exec event, one-shot or materialized from a recurring schedule, under the authority its revision recorded. An exec fire (ptone/scion#7883) re-checks agent.attach on the target under the revision's ceiling before its one exec-start; exec-start and exec-status are reached only from the scheduler's exec fire, run tracker and sweeper, never from a request
 - [webhookendpoint.list](#webhookendpointlist) — List webhook endpoints in a project. Agent callers see only webhook endpoints they own (scope=caller)
 - [webhookendpoint.read](#webhookendpointread) — Read a webhook endpoint in a project (never returns the signing secret). An agent caller reading another principal's endpoint receives the same 404 as not-found
 - [webhookendpoint.create](#webhookendpointcreate) — Create a webhook endpoint in a project, minting its one-time HMAC signing secret into a hub-scoped internal secret row. When defaultTrigger is supplied, also creates a default message trigger in the same transaction under trigger.create, webhook_endpoint.read, and message-target authoring checks
+- [webhookendpoint.update](#webhookendpointupdate) — Update a webhook endpoint's description, status (active/disabled), agent binding, auth mode, signature mode, allowProjectAgents, rate limits, body limit, or replay window. Agent callers may update only endpoints they own (and cannot modify agent binding via PATCH); bound non-owner agents receive 403 and unrelated agents receive 404. Refuses with 409 if the change would drop replay protection while active replay-protected triggers depend on the endpoint
+- [webhookendpoint.rotatesecret](#webhookendpointrotatesecret) — Rotate a webhook endpoint's HMAC signing secret, writing version n+1 before bumping secret_version and keeping version n valid for a 24h grace window. Returns the new secret once. Agent callers may rotate only endpoints they own
+- [webhookendpoint.send](#webhookendpointsend) — Send an authenticated webhook event to a hub_token-mode endpoint on POST /api/v1/hooks/{id}. Handler-internal entry point: the route itself stays exempt for the anonymous HMAC posture via isWebhookIngressRequest, while requests carrying a credential are validated by UnifiedAuthMiddleware and authorized here via webhookEndpointAccessDecision(send)
 - [webhookendpoint.delete](#webhookendpointdelete) — Delete a webhook endpoint, removing its hub-scoped internal signing secret rows and pausing dependent triggers with status_reason=source_deleted. An agent caller targeting another principal's endpoint receives the same 404 as not-found
-- [trigger.list](#triggerlist) — List triggers or trigger events in a project. Agent callers see only triggers they hold and events received on endpoints they own or fired by triggers they hold (scope=caller)
-- [trigger.read](#triggerread) — Read a trigger definition, a trigger's fire history, or a trigger event in a project. An agent caller reading an event it neither received on its own endpoint nor fired through a trigger it holds receives the same 404 as not-found
+- [trigger.list](#triggerlist) — List triggers, trigger events, or trigger fires in a project. Agent callers see only triggers they hold, fires of triggers they hold, and events received on endpoints they own or fired by triggers they hold (scope=caller)
+- [trigger.read](#triggerread) — Read a trigger definition, a trigger's fire history, a trigger event, or the project's admitted trigger match-rule dialects. An agent caller reading an event it neither received on its own endpoint nor fired through a trigger it holds receives the same 404 as not-found
 - [trigger.render](#triggerrender) — Dry-run compile and render a trigger's template slots against a stored trigger event without firing or exercising recorded authority. Requires trigger.read on the trigger and read visibility on the event (agents without visibility on the event receive 404)
-- [trigger.create](#triggercreate) — Create an event trigger in a project. Webhook triggers resolve source.id through webhookEndpointAccessDecision(read); GitHub triggers (source.kind=github, source.id="") require hub.github_triggers and an authorized GitHub App association on the project; a github.comment action or a dispatch_agent action with ackComment requires github_trigger.comment (users only in Stage 3; agents cannot author github.comment triggers or ackComment because github_trigger.comment has no agent scope); all actions pass their target checks
-- [trigger.update](#triggerupdate) — Update or resume a trigger in a project. Agents cannot PATCH triggers; resume and dispatch-affecting updates re-validate the source (webhook endpoint read access or authorized GitHub App association) and action target (a github.comment action or a dispatch_agent action with ackComment requires github_trigger.comment, users only in Stage 3) and record the caller's attribution and frozen ceiling
-- [trigger.pause](#triggerpause) — Pause an event trigger. Pausing only stops future fires, so a user access token with trigger:update is admitted
-- [trigger.delete](#triggerdelete) — Delete an event trigger in a project
+- [trigger.simulate](#triggersimulate) — Dry-run evaluate a project's triggers against a stored trigger event without firing, claiming, or enqueuing. Requires trigger.read on the project and read visibility on the event (agents without visibility on the event receive 404); includeValues defaults to true for users and false for agents
+- [trigger.create](#triggercreate) — Create an event trigger in a project. Webhook triggers resolve source.id through webhookEndpointAccessDecision(read); GitHub triggers (source.kind=github, source.id="") require hub.github_triggers and an authorized GitHub App association on the project; a github.comment action or a dispatch_agent action with ackComment requires github_trigger.comment (users only in Stage 3; agents cannot author github.comment triggers or ackComment because github_trigger.comment has no agent scope); all actions pass their target checks. When hub.rule_proposals is enabled, agent creates outside the keep_direct carve-out return 202 Accepted with a pending rule proposal
+- [trigger.update](#triggerupdate) — Update or resume a trigger in a project. Agents cannot directly PATCH triggers; resume and dispatch-affecting updates re-validate the source (webhook endpoint read access or authorized GitHub App association) and action target (a github.comment action or a dispatch_agent action with ackComment requires github_trigger.comment, users only in Stage 3) and record the caller's attribution and frozen ceiling. When hub.rule_proposals is enabled, agent PATCHes (and agent resumes outside keep_direct) on readable targets return 202 Accepted with a pending rule proposal
+- [trigger.pause](#triggerpause) — Pause an event trigger. Pausing only stops future fires, so a user access token with trigger:update is admitted. When hub.rule_proposals is enabled, agent pauses outside keep_direct on readable targets return 202 Accepted with a pending rule proposal
+- [trigger.delete](#triggerdelete) — Delete an event trigger in a project. When hub.rule_proposals is enabled, agent deletes outside keep_direct on readable targets return 202 Accepted with a pending rule proposal
+- [trigger.proposals.read](#triggerproposalsread) — List or inspect rule proposals in a project (gated by hub.rule_proposals). Users need trigger.create (readers without trigger.create cannot view proposed content); proposing agents see only their own proposals. Exec action argv is redacted unless the caller holds live agent.attach on the target
+- [trigger.proposals.approve](#triggerproposalsapprove) — Approve a pending rule proposal in a project (gated by hub.rule_proposals). Users only, holding trigger.create (plus verb permission); atomically verifies digest, base revision and projection digest, re-validates and re-attributes via the shared trigger authoring cores (keeping prior principal on metadata-only edits), applies the stored bytes, and transitions pending to approved. A supplied digest mismatch marks the proposal stale (equivalent to rejecting)
+- [trigger.proposals.reject](#triggerproposalsreject) — Reject a pending rule proposal in a project without mutating any trigger (gated by hub.rule_proposals). Users only, holding trigger.create
+- [trigger.proposals.withdraw](#triggerproposalswithdraw) — Withdraw a pending rule proposal submitted by the calling agent (gated by hub.rule_proposals)
 - [trigger.fire](#triggerfire) — Fire a matched event trigger's message, dispatch_agent, or github.comment action through the shared fire core under the authority recorded by the trigger's current revision; a dispatch_agent fire re-checks agent.create, CanDelegate, the frozen ceiling and standing, and creates the agent under the recorded principal
 - [artifact.read](#artifactread) — Read an artifact's metadata or file bytes, one by one or as a zip of a version (owner, home-project readers via the scope grant, or principal grants); unreadable artifacts answer 404
 - [artifact.list](#artifactlist) — List the artifacts the caller owns, holds a grant on, or that are shared to a project it is a member of (?mine=1); each row passes the artifact.read check, so an artifact the caller cannot read is omitted, never denied
 - [artifact.create](#artifactcreate) — Create an artifact homed in a project (the caller's own, or ?scope=): a single file published at once (?name=), or a manifest that starts a pending first version (JSON body), whose files are then uploaded and finalized through the artifact.version.upload and artifact.version.finalize routes
 - [artifact.update](#artifactupdate) — Set or clear an artifact's expiry, or move it to another home project (PATCH); a move also requires artifact.create in the target project and cross-project sharing on; it removes the old home project's grant, so that project's members lose read unless another grant covers them, and gives the target project a read grant unless it already holds a scope grant (an admin one is refused with 409 home_admin_grant); a steward may change the expiry but a move from it is refused with 403 steward_action_not_allowed
+- [artifact.transfer](#artifacttransfer) — Transfer ownership of an agent-owned artifact to another agent controlled by the caller in the same project (POST /{id}/transfer; ptone/scion#9337); 404 while hub.artifacts_transfer is off or caller cannot read; requires a user principal with an interactive session or dev credential holding a steward clause (project-owner via artifact.steward, or delegator); live owners require caller control; target must be live, same project, controlled by caller, in good standing, and have a resolvable provenance root
+- [artifact.transfer.targets](#artifacttransfertargets) — List eligible target agents for ownership transfer of an agent-owned artifact (GET /{id}/transfer-targets; ptone/scion#9337); 404 while hub.artifacts_transfer is off or caller cannot read; same session-only steward and live-owner gates as POST /{id}/transfer
 - [artifact.grant.list](#artifactgrantlist) — List an artifact's principal and scope grants, home grant first, with whether cross-project sharing is on
 - [artifact.grant.put](#artifactgrantput) — Give a user, agent or project read, write or admin on an artifact, or a user review, or change an existing grant's permission (POST); a steward (on an artifact owned by an agent: an owner of its home project, or the agent's delegating user who reads in the home project) gives read, review or write, and an admin grant from it is refused with 403 steward_action_not_allowed; every other caller that can read the artifact is refused with the same 403 before its body is read, and an accepted request can still answer 409 too_many_grants, or 404 when the artifact went away meanwhile; with notify, may write one hub notification (artifact.grant.notify)
 - [artifact.grant.notify](#artifactgrantnotify) — Ask for review: with notify on an artifact grant to a user (POST, body notify true), write one hub notification to that user after the grant commits, naming the granter and the level, never the artifact's title or any request text; only an artifact manager or steward on an interactive, unscoped user session (the scheduled-send gate) sends it, only to an active user the caller may read, only when the grant raises the user's level; at most 30 per hour per requester (burst 10) and 600 per hour in all (burst 60); a refusal never blocks the grant and answers notifySkipped (self, not_permitted, unavailable, not_raised, rate_limited)
@@ -98,8 +133,13 @@
 - [artifact.delete](#artifactdelete) — Delete an artifact with its grants and share links (its files are removed after the hub's grace period); allowed for its managers (the owner or an admin grantee), on an artifact owned by an agent for its stewards (an owner of its home project, or the agent's delegating user who reads there), and, as custodian, for an admin of its home project (project.manage there), each a user whose credential permits artifact.manage in the home project
 - [artifact.version.create](#artifactversioncreate) — Start a pending version of an artifact from a manifest; a review grantee may start review versions only
 - [artifact.review.session.write](#artifactreviewsessionwrite) — Record or end the caller's own review session of an artifact (the heartbeat of a review tab, ptone/scion#6849); 404 while the hub.artifacts_open_review_check experiment is off; any caller who may start a review version passes (the write check of artifact.version.create); rate limited per principal after authorization; the row is always the caller's own; a DELETE that deletes the caller's session row writes a review_session_ended decision-log entry; the Hub keeps the row until the reaper deletes it, at least an hour after its last beat, so this includes a session that no longer counts as open; a DELETE when no such row exists writes none (both answer 204)
+- [artifact.review.draft.list](#artifactreviewdraftlist) — List metadata only for the caller's own saved review drafts across artifacts they can still read and review (ptone/scion#8473); 404 while the hub.artifacts_review_drafts experiment is off; draft bodies, notes and carried text are never returned, and any artifact the caller cannot read or review is omitted so no titles or metadata leak
 - [artifact.review.draft.read](#artifactreviewdraftread) — Read the caller's own saved draft review of an artifact (200 with draft null when none exists, plus currentSeq; ptone/scion#7116, ptone/scion#8470); 404 while the hub.artifacts_review_drafts experiment is off; requires review access (the readableArtifact and canWriteErr checks of artifact.version.create); the row is always keyed by the caller's own principal with no administrator, steward, owner or publisher override
 - [artifact.review.draft.write](#artifactreviewdraftwrite) — Create, replace or delete the caller's own saved draft review of an artifact with optimistic rev concurrency (ptone/scion#7116, ptone/scion#8470); 404 while the hub.artifacts_review_drafts experiment is off; requires review access (the readableArtifact and canWriteErr checks of artifact.version.create); rate limited per principal (LimitDraftWrite) after authorization and before reading the request body; the row is always keyed by the caller's own principal with no override; a DELETE that deletes the caller's draft row writes a review_draft_deleted decision-log entry without content, while a DELETE when no draft exists writes none (both answer 204); draft saves never trigger review notifications
+- [artifact.review.request.list](#artifactreviewrequestlist) — List review requests on an artifact (ptone/scion#9296, ptone/scion#9307); 404 while the hub.artifacts_review_requests experiment is off or when the caller cannot read the artifact; publishers receive every open request and up to 50 most recent closed ones (with reviewerCanReview and inDraft for open requests when drafts are enabled); other readable callers receive only requests addressed to themselves
+- [artifact.review.request.create](#artifactreviewrequestcreate) — Request or remind a review of an artifact from one or more users (ptone/scion#9296, ptone/scion#9306, ptone/scion#9307, ptone/scion#5548); 404 while the hub.artifacts_review_requests experiment is off; requires readableArtifact, publish access (canPublish), credential permission artifact.request_review in the artifact's home scope, and either an interactive user session (403 interactive_session_required for non-interactive user credentials before charging the limiter) or an owning agent in its own home project (403 for non-owning agents or after a move); reviewers who already can review get access=existing, user requesters who may administer raise the reviewer's grant to review (access=raised), and owning agents write a role-gated bounded review grant for reviewers reading via a home-project role (access=bounded, at most 10 bounded grants per artifact); rate limited per requester (30/h users via LimitReviewRequest, 10/h agents via LimitReviewRequestAgent)
+- [artifact.review.request.withdraw](#artifactreviewrequestwithdraw) — Withdraw an open review request on an artifact (ptone/scion#9296, ptone/scion#9307); 404 while the hub.artifacts_review_requests experiment is off, when the caller cannot read the artifact, or when the request does not exist; allowed for the request's requester when their credential permits artifact.request_review in the artifact's home scope (agents may withdraw only requests they made, subject to the same check), or for the artifact owner, admin grantee, or steward via adminAuthorityWith (which requires artifact.manage in the home scope); 409 request_closed if the request is no longer open; raised grants are left in place
+- [artifact.review.request.dismiss](#artifactreviewrequestdismiss) — Dismiss the caller's own open review request on an artifact with an optional note (ptone/scion#9296, ptone/scion#9306); 404 while the hub.artifacts_review_requests experiment is off, when the caller's credential does not permit artifact.read in the artifact's home scope, or when no open request exists for the caller; session callers who lost read access via role or grant removal can still dismiss and receive only the request row; rate limited per user (LimitReviewRequestDismiss)
 - [artifact.version.upload](#artifactversionupload) — Upload one manifest file of a pending version; only the principal that started the version may upload to it
 - [artifact.version.finalize](#artifactversionfinalize) — Finalize a pending version once every file has arrived, making it ready (and current unless a later one is); only the principal that started it may finalize it, and a review is checked against its base
 - [artifact.version.view](#artifactversionview) — Get a view URL for a ready version whose entry is HTML: a capability, valid for a limited time, that serves only that version's files under /api/v1/artifacts/view/ in the sandboxed viewer (see the view exemption); the caller needs only the read check
@@ -115,34 +155,52 @@
 - [project.injectedskills.write](#projectinjectedskillswrite) — Add, replace or remove skills injected into a project's agents
 - [project.gcpsa.create](#projectgcpsacreate) — Register a project-scoped GCP service account. Project-route service account writes use project.manage
 - [project.messagelogs.read](#projectmessagelogsread) — Read and stream a project's message log. A stream opened by a token ends once the token stops validating or loses project.read
-- [project.broadcast](#projectbroadcast) — Broadcast a message to a project's agents. Each recipient is then filtered by agent.message
 - [project.metrics.read](#projectmetricsread) — Read a project's metrics summary, session metrics summary and metrics dashboard
+- [project.usage.read](#projectusageread) — Read a project's Track 1 token usage summary and aggregate meter health (behind tokenomics.usage_ledger)
+- [project.usage.budgets.read](#projectusagebudgetsread) — Read a project's raw-token budgets and current window state (behind tokenomics.usage_ledger and tokenomics.token_budgets)
+- [project.usage.budgets.override](#projectusagebudgetsoverride) — Set or clear an admin override on a raw-token budget state row belonging to this project (either project scope or user_project scope for this project; behind tokenomics.usage_ledger and tokenomics.token_budgets)
 - [project.prestarthooks.read](#projectprestarthooksread) — List or read a project's pre-start hooks
 - [project.prestarthooks.write](#projectprestarthookswrite) — Create, update, delete or activate a project pre-start hook
 - [project.settings.read](#projectsettingsread) — Read a project's settings and its resolved settings
 - [project.settings.update](#projectsettingsupdate) — Replace a project's settings
 - [project.messagingpolicy.read](#projectmessagingpolicyread) — Read a project's cross-project inbound messaging policy
 - [project.messagingpolicy.update](#projectmessagingpolicyupdate) — Set a project's cross-project inbound messaging policy. The caller also must be an active direct project owner or a local unscoped hub admin
+- [project.systemoneinstances.read](#projectsystemoneinstancesread) — Read a project's System One hub instance allowlist (ptone/scion#8045 D1; 404 while hub.system_one is off)
+- [project.systemoneinstances.manage](#projectsystemoneinstancesmanage) — Set, add, or remove entries in a project's System One hub instance allowlist. Caller must hold project.manage_system_one_instances and be an active project owner, project admin, or local unscoped hub admin (ptone/scion#8045 D1; 404 while hub.system_one is off)
+- [project.systemoneinstances.available](#projectsystemoneinstancesavailable) — Read-only discovery summary of Hub System One provider instances (name, adapter, model, enabled, question types, distribution completeness, native metrics, abstains; no secrets or endpoints) for callers who already pass project System One binding authorization (404 unless both hub.system_one and hub.message_policies are on)
+- [project.systemone.evaluate](#projectsystemoneevaluate) — Run a standalone System One rule evaluation against an opted-in project's hub-credentialed provider instance (ptone/scion#10138; 404 unless both hub.system_one and hub.system_one_evaluate are on; project opt-in and caller-kind policy enforced on top of system_one.evaluate)
+- [project.systemone.evaluationinstances.list](#projectsystemoneevaluationinstanceslist) — List credential-free capability summaries of System One provider instances enabled for standalone evaluation in an opted-in project (ptone/scion#10139; 404 unless both hub.system_one and hub.system_one_evaluate are on; same permission and opt-in/caller-kind policy as evaluate; zero provider calls and zero secret reads)
 - [project.messagepolicy.read](#projectmessagepolicyread) — List or read a project's configured message policies and surface coverage declaration (ptone/scion#8047; 404 while hub.message_policies is off)
 - [project.messagepolicy.create](#projectmessagepolicycreate) — Create a message policy on covered outbound surfaces in a project. The caller must also be an active project owner, project admin, or local unscoped hub admin (ptone/scion#8047; 404 while hub.message_policies is off)
 - [project.messagepolicy.update](#projectmessagepolicyupdate) — Update a project message policy, bump its revision, and invalidate its compiled rule cache entry. The caller must also be an active project owner, project admin, or local unscoped hub admin (ptone/scion#8047; 404 while hub.message_policies is off)
 - [project.messagepolicy.delete](#projectmessagepolicydelete) — Delete a project message policy and invalidate its compiled rule cache entry. The caller must also be an active project owner, project admin, or local unscoped hub admin (ptone/scion#8047; 404 while hub.message_policies is off)
-- [project.messagepolicy.test](#projectmessagepolicytest) — Dry-run an inline or stored project message policy against synthetic sample send facts without persisting or echoing message content. The caller must also be an active project owner, project admin, or local unscoped hub admin (ptone/scion#8047; 404 while hub.message_policies is off)
+- [project.messagepolicy.test](#projectmessagepolicytest) — Evaluate an inline or stored project message policy against sample send facts without persisting decisions or echoing message content. When any step uses the system_one dialect and no synthetic judgments are supplied, performs a live System One provider call (sending selected fields, potentially incurring provider cost, with no automatic replay or retry; requires project.secret_read for project-scoped secrets; rate-limited to 30/min per caller per project per replica, returning 429 rate_limited with Retry-After). CEL-only and synthetic-judgment tests are not rate-limited. The caller must also be an active project owner, project admin, or local unscoped hub admin (ptone/scion#8047, ptone/scion#8048; 404 while hub.message_policies is off)
 - [project.messagepolicy.decisions](#projectmessagepolicydecisions) — List content-free message policy evaluation decisions for a project or a single policy. The caller must also be an active project owner, project admin, or local unscoped hub admin (ptone/scion#8047; 404 while hub.message_policies is off)
 - [project.template.set](#projecttemplateset) — Mark or unmark a project as a template. The caller needs project.update and project.clone on the project
 - [template.project.import](#templateprojectimport) — Discover or import templates into a project
 - [harnessconfig.project.import](#harnessconfigprojectimport) — Discover or import harness configs into a project
 - [project.workspace.read](#projectworkspaceread) — Read a project's workspace: archive and file reads
 - [project.workspace.write](#projectworkspacewrite) — Change a project's workspace: file upload, write and delete, and git pull
-- [project.github.read](#projectgithubread) — Read a project's GitHub status, GitHub permissions and git identity
+- [project.github.read](#projectgithubread) — Read a project's GitHub integration overview, status, permissions and git identity
+- [trigger.github.options.read](#triggergithuboptionsread) — Read GitHub preset field options (labels, branches, or commands_in_use) for a project behind requireGitHubTriggers
 - [project.github.installation.bind](#projectgithubinstallationbind) — Bind a GitHub App installation to a project (admin only: also requires hub.github_app.update)
 - [project.github.write](#projectgithubwrite) — Change a project's GitHub installation, status check, GitHub permissions and git identity
+- [project.jira.read](#projectjiraread) — Read a project's unified Jira Cloud link, bindings, sharing summary, and capability flags (agents may read; 404 when hub.jira_integration is off)
+- [project.jira.bindings.write](#projectjirabindingswrite) — Bind or unbind a Jira Cloud project on a Scion project with access proof (project.update or hub.jira.update, interactive session only; 404 when hub.jira_integration is off)
+- [project.jira.verify](#projectjiraverify) — Re-prove a Scion project's Jira project bindings with its assigned Atlassian service account (project.update or hub.jira.update, interactive session only; 404 when hub.jira_integration is off)
 - [project.members.assignableroles](#projectmembersassignableroles) — List the roles the caller may assign in a project
 - [project.triggersources.github.read](#projecttriggersourcesgithubread) — Read a project's GitHub trigger source settings, readiness, and repository routing status
 - [project.triggersources.github.update](#projecttriggersourcesgithubupdate) — Update a project's GitHub trigger source unmatched-command reply settings
+- [project.triggersources.jira.read](#projecttriggersourcesjiraread) — Read a project's Jira trigger source settings (triggers_enabled and link presence); requires hub.jira_triggers, hub.jira_integration, and hub.triggers; refuses agent identities
+- [project.triggersources.jira.update](#projecttriggersourcesjiraupdate) — Toggle triggers_enabled on a project's Jira link; requires hub.jira_triggers, hub.jira_integration, and hub.triggers; refuses agent identities
+- [trigger.chat.bindings.read](#triggerchatbindingsread) — List conversation bindings for the chat trigger source in a project (gated by hub.triggers and hub.chat_triggers)
+- [trigger.chat.bindings.create](#triggerchatbindingscreate) — Bind a group/topic conversation as a chat trigger source in its project (gated by hub.triggers and hub.chat_triggers; user participants holding trigger.create only; direct conversations refused 409)
+- [trigger.chat.bindings.delete](#triggerchatbindingsdelete) — Unbind a group/topic conversation from the chat trigger source in a project (gated by hub.triggers and hub.chat_triggers; user participant with trigger.create OR project trigger.delete)
 - [agent.message.send](#agentmessagesend) — Send a message to an agent
-- [inbox.summary.read](#inboxsummaryread) — Read the caller's aggregated inbox summary across categories (approvals, waiting agents, artifact reviews, chat, decisions). Interactive web sessions and dev credentials receive the full view; user access tokens with inbox:read receive the token view (approvals marked unavailable, excluded from total). Agents, visitors, federated users, and UATs without inbox:read get 403; unsupported methods get 405; 404 while web.inbox_dashboard is off
+- [inbox.summary.read](#inboxsummaryread) — Read the caller's aggregated inbox summary across categories (pending_secrets, waiting agents, artifact reviews, chat, decisions). Interactive web sessions and dev credentials receive the full view; user access tokens with inbox:read receive the token view (pending_secrets marked unavailable, excluded from total). Agents, visitors, federated users, and UATs without inbox:read get 403; unsupported methods get 405; 404 while web.inbox_dashboard is off
+- [inbox.messages.stream](#inboxmessagesstream) — Stream best-effort inbox messages for the authenticated user across conversations over SSE (user.<id>.chat.message, user.<id>.chat.dm, user.<id>.message), carrying each message's per-conversation eventfeed cursor. Admits interactive sessions, dev credentials, user access tokens with inbox:read (each delivered message is additionally checked against the token's REST conversation read rules — agent:read for agent DMs, project:read for project topics, hub boundary for user-to-user DMs and projectless groups, project-boundary containment — every token strips session-only metadata, and streams terminate on token revocation or lost project membership), and project visitors while both federation.project_visitors and hub.mcp_server are enabled (delivering only messages in the visitor's own DMs with agents in projects where the visitor holds an active grant, and terminating on grant revocation or user suspension). Refuses agents, non-visitor federated users, and UATs without inbox:read with 403; unsupported methods get 405; 404 while hub.mcp_server is off
 - [inbox.message.read](#inboxmessageread) — List and read the caller's own inbox messages. A project token lists only messages of its boundary project
+- [inbox.message.delivery.read](#inboxmessagedeliveryread) — Read the body-free delivery status projection for a message by bare ID (sender, recipient, or conversation reader; experiment hub.message_delivery_status; returns 404 otherwise)
 - [inbox.message.write](#inboxmessagewrite) — Mark the caller's own inbox messages read. Mark-all by a project token touches only messages of its boundary project
 - [inbox.channels.list](#inboxchannelslist) — List the registered message channels: static capability metadata with no records
 - [inbox.capabilities.read](#inboxcapabilitiesread) — Read the hub messaging capabilities: static capability metadata with no records
@@ -150,9 +208,13 @@
 - [inbox.conversation.create](#inboxconversationcreate) — Create a group conversation in a project. Order: project:read on the project, then (for a token) inbox:write for it, then for a user the create_group action of chat-space-access (project.chat_post on the account; 403 chat_post_denied with details.chat_action create_group and reason read_only without it), all before anything is minted. Agents are not decided by chat-space-access; their message-mode join check follows
 - [project.conversation.read](#projectconversationread) — Read a group conversation, its messages and one message. Needs project:read on the conversation's project; a group with no project needs participation, and a token needs inbox:read on a hub boundary for it
 - [inbox.conversation.direct.read](#inboxconversationdirectread) — Read a direct conversation, its messages and one message. A token needs inbox:read for the peer agent's project and agent:read on the peer agent; a direct conversation between users needs a hub boundary
+- [inbox.conversation.message.attachment.download](#inboxconversationmessageattachmentdownload) — Download an artifact-backed attachment of a conversation message. Authorizes the message read identically to conversation message get (DM canonical key + cross-project read gate, or group project membership, plus scoped-UAT inbox:read boundary), then checks MayReadAttachments without requiring project:artifact:read; missing or refused attachments answer 404
 - [inbox.conversation.defaultagent.set](#inboxconversationdefaultagentset) — Set the default agent of a group conversation. Needs project:read on the conversation's project; a token also needs inbox:write for it. A user on a project conversation then needs the set_default_agent action of chat-thread-access (project.chat_post on the account; 403 chat_post_denied with details.chat_action set_default_agent and reason read_only without it), decided before the body is read; agents and groups with no project are not decided by it
 - [inbox.conversation.participant.add](#inboxconversationparticipantadd) — Add a participant to a group conversation. Every caller needs project:read on the conversation's project; an added agent must be in that project and an added user must be a member of it; a token also needs inbox:write for it. A caller who is not a participant or cannot read the group gets the unknown-conversation answer, and an agent of another project the unknown-agent answer. A user on a project conversation then needs the add_participant action of chat-thread-access (project.chat_post on the account; 403 chat_post_denied with details.chat_action add_participant and reason read_only without it), decided before the body is read; agents and groups with no project are not decided by it
 - [inbox.conversation.leave](#inboxconversationleave) — Leave a conversation the caller takes part in. A token needs inbox:write for the conversation
+- [inbox.conversation.delete](#inboxconversationdelete) — Soft-delete a native DM (both participants) or project group thread (delegating to DeleteTopic with last-active-thread protection) behind hub.conversation_lifecycle. Human callers only (session or scoped UAT with inbox:write, plus agent:read on the DM peer or project.chat_post on a group); agents are refused with 403 and invisible conversations get 404
+- [inbox.conversation.archive](#inboxconversationarchive) — Archive or unarchive a native DM or project group thread behind hub.conversation_lifecycle (idempotent; enforces last-active-thread protection on group archive). Human callers only (session or scoped UAT with inbox:write, plus agent:read on the DM peer or project.chat_post on a group); agents are refused with 403 and invisible conversations get 404
+- [inbox.conversation.bulk](#inboxconversationbulk) — Preview (default dryRun=true) or execute bulk archive or soft-delete of inactive native DMs or project group threads behind hub.conversation_lifecycle. Human callers only (session or scoped UAT with inbox:write; group kinds also require project:read, project-scoped inbox:write, and project.chat_post). Never acts outside the caller's DMs or the named project, re-checks inactivity inside each item's transaction, and enforces last-active-thread protection per group item
 - [inbox.conversation.resolve](#inboxconversationresolve) — Resolve a conversation reference. A group reference needs project:read on its project and an agent reference needs agent:read on the agent, for every user caller; a token also needs inbox:read for the result
 - [project.threadgroup.list](#projectthreadgrouplist) — List a project's chat thread groups. Needs project:read on the project; an agent must belong to it
 - [project.threadgroup.read](#projectthreadgroupread) — Read a chat thread group. Needs project:read on the group's project; an agent must belong to it
@@ -181,7 +243,7 @@
 - [chat.space.emoji.update](#chatspaceemojiupdate) — Set or clear the emoji of a chat space. Needs project:update on the space's project
 - [chat.topic.read](#chattopicread) — Read a chat thread. Needs project:read on the thread's project
 - [chat.topic.update](#chattopicupdate) — Rename a chat thread or set its default agent. Needs project:read on the thread's project; a token also needs inbox:write for it. Then chat-thread-access decides, before the body is validated: a name needs the rename action and a default agent the set_default_agent action (project.chat_post on the account); a reader without them gets 403 chat_post_denied with details.chat_action and reason read_only, and nothing changes
-- [chat.topic.delete](#chattopicdelete) — Delete a chat thread (soft delete; the last thread of a space stays). Needs project:read on the thread's project; a token also needs inbox:write for it. Then the delete action of chat-thread-access (project.chat_post on the account); a reader without it gets 403 chat_post_denied with details.chat_action delete and reason read_only, and the thread stays
+- [chat.topic.delete](#chattopicdelete) — Delete a chat thread via the shared conversationLifecycle service (soft delete; the last active thread of a space stays). Ungated by hub.conversation_lifecycle (archived-aware last-thread rule applies when enabled). Needs project:read on the thread's project; a token also needs inbox:write for it. Then the delete action of chat-thread-access (project.chat_post on the account); a reader without it gets 403 chat_post_denied with details.chat_action delete and reason read_only, and the thread stays
 - [chat.conversation.history.topic](#chatconversationhistorytopic) — Read the messages of a chat thread. Decided by chat-thread-access: needs project:read on the thread's project (a caller without it gets the missing-thread answer). _capabilities lists what the caller may do in the thread (post needs project.chat_post on the account, and for a token inbox:write for the project), with reason read_only or token_scope when post is missing; canPost is its post action
 - [chat.conversation.history.dm](#chatconversationhistorydm) — Read the messages of one of the caller's DMs. A token needs inbox:read: a DM with an agent needs the agent's project inside its boundary and agent:read on the agent; a DM between users needs a hub boundary
 - [chat.conversation.send.topic](#chatconversationsendtopic) — Post a message to a chat thread. Decided by chat-thread-access: needs project:read and project.chat_post on the thread's project; a caller without project:read gets the missing-thread answer, and one that reads the thread but may not post gets 403 chat_post_denied with details.reason read_only (no project.chat_post) or token_scope (a token without inbox:write for the project). project.chat_post is checked on a token holder's account, and the project:chat_post selector is not needed (it only lets a token delegate roles that include project.chat_post). Agent recipients need agent:message
@@ -210,15 +272,19 @@
 - [chat.search.project](#chatsearchproject) — Search the messages of one project's chat. Needs project:read on the project; a token keeps a DM row only when the DM rule lets it read the DM under inbox:read
 - [chat.search.unscoped](#chatsearchunscoped) — Search the messages of every project the caller can read. A project token searches only its boundary project; a token keeps a DM row only when the DM rule lets it read the DM under inbox:read
 - [chat.search.dm](#chatsearchdm) — Search the messages of one of the caller's DMs. A token needs inbox:read under the DM rule
-- [chat.star.add](#chatstaradd) — Star a message for the caller (private). The message must be a live message of the conversation named in the body. A thread needs project:read on its project; a DM needs the caller in a user slot of its key. A token also needs inbox:write: a thread's project, or an agent DM's peer agent project with agent:read on the agent, inside its boundary; a DM between users needs a hub boundary. 404 while web.chat_starred_messages is off
-- [chat.star.read](#chatstarread) — Read the current detail of one of the caller's stars. Needs read access to the star's conversation now (project:read for a thread; the caller in a user slot of a DM key); a token also needs inbox:read under the same rule (a thread's or agent DM's project inside its boundary, agent:read on a DM's agent; a hub boundary for a DM between users). 404 while web.chat_starred_messages is off
-- [chat.star.state](#chatstarstate) — Report which of up to 200 messages the caller starred, keeping only live messages in conversations the caller can read now (threads by project:read, DMs by participation); a token keeps only conversations it may read under inbox:read (a thread's or agent DM's project inside its boundary; a hub boundary for a DM between users). 404 while web.chat_starred_messages is off
-- [chat.star.list](#chatstarlist) — List the caller's stars in one conversation (a thread or a DM), newest first, with a sealed cursor. Needs read access to it (project:read for a thread; the caller in a user slot of a DM key); a token also needs inbox:read under the same rule (a thread's or agent DM's project inside its boundary, agent:read on a DM's agent; a hub boundary for a DM between users). 404 while web.chat_starred_messages is off
-- [chat.star.conversations](#chatstarconversations) — List the conversations in which the caller has at least one live star (the Starred rail): one row per conversation with its current name, activity and project, no excerpt or count, sorted by activity or name, with a sealed cursor. Each conversation is kept only while the caller can read it now (project:read for a thread; the caller in a user slot of a DM key); a token keeps only conversations it may read under inbox:read (a thread's or agent DM's project inside its boundary, agent:read on a DM's agent; a hub boundary for a DM between users). An optional projectId must be a project the caller can read. 404 while web.chat_starred_messages is off
-- [chat.conversation.history.starred](#chatconversationhistorystarred) — Read only the caller's starred messages of one conversation (?starred=true), in history order with a sealed cursor bound to the conversation, the caller and the filter. Needs the conversation's normal read access (project:read on a thread's project, participation in a DM) and inbox:read: a token needs inbox:read for the thread's or peer agent's project, or a hub boundary for a DM between users. An around target must itself be starred. 404 while web.chat_starred_messages is off, never unfiltered history
-- [chat.star.remove](#chatstarremove) — Remove the caller's own star of a message; always 204. No message or conversation lookup; a project token removes only a star whose stored project is inside its boundary. 404 while web.chat_starred_messages is off
-- [chat.attachment.upload.project](#chatattachmentuploadproject) — Upload chat attachments to a space. Needs project:read on the space's project, a token also inbox:write for it, and then the post action of chat-thread-access (project.chat_post on the account; 403 chat_post_denied without it)
-- [chat.attachment.upload.noproject](#chatattachmentuploadnoproject) — Upload project-less chat attachments, reachable only through the messages that reference them. A federated caller is refused. A token needs inbox:write on a hub boundary
+- [chat.star.add](#chatstaradd) — Star a message for the caller (private). The message must be a live message of the conversation named in the body. A thread needs project:read on its project; a DM needs the caller in a user slot of its key. A token also needs inbox:write: a thread's project, or an agent DM's peer agent project with agent:read on the agent, inside its boundary; a DM between users needs a hub boundary
+- [chat.star.read](#chatstarread) — Read the current detail of one of the caller's stars. Needs read access to the star's conversation now (project:read for a thread; the caller in a user slot of a DM key); a token also needs inbox:read under the same rule (a thread's or agent DM's project inside its boundary, agent:read on a DM's agent; a hub boundary for a DM between users)
+- [chat.star.state](#chatstarstate) — Report which of up to 200 messages the caller starred, keeping only live messages in conversations the caller can read now (threads by project:read, DMs by participation); a token keeps only conversations it may read under inbox:read (a thread's or agent DM's project inside its boundary; a hub boundary for a DM between users)
+- [chat.star.list](#chatstarlist) — List the caller's stars in one conversation (a thread or a DM), newest first, with a sealed cursor. Needs read access to it (project:read for a thread; the caller in a user slot of a DM key); a token also needs inbox:read under the same rule (a thread's or agent DM's project inside its boundary, agent:read on a DM's agent; a hub boundary for a DM between users)
+- [chat.star.conversations](#chatstarconversations) — List the conversations in which the caller has at least one live star (the Starred rail): one row per conversation with its current name, activity and project, no excerpt or count, sorted by activity or name, with a sealed cursor. Each conversation is kept only while the caller can read it now (project:read for a thread; the caller in a user slot of a DM key); a token keeps only conversations it may read under inbox:read (a thread's or agent DM's project inside its boundary, agent:read on a DM's agent; a hub boundary for a DM between users). An optional projectId must be a project the caller can read
+- [chat.conversation.history.starred](#chatconversationhistorystarred) — Read only the caller's starred messages of one conversation (?starred=true), in history order with a sealed cursor bound to the conversation, the caller and the filter. Needs the conversation's normal read access (project:read on a thread's project, participation in a DM) and inbox:read: a token needs inbox:read for the thread's or peer agent's project, or a hub boundary for a DM between users. An around target must itself be starred
+- [chat.star.remove](#chatstarremove) — Remove the caller's own star of a message; always 204. No message or conversation lookup; a project token removes only a star whose stored project is inside its boundary
+- [chat.reaction.add](#chatreactionadd) — Add a curated emoji reaction to a live message in a native conversation (behind web.chat_reactions). Users need read access (project:read on a thread's project, canonical DM key participation plus DM peer standing check on a DM) and ChatActionReact (project.chat_post on a thread), plus inbox:write for a scoped UAT; agents are authorized by agentThreadPostPolicy on threads and canonical DM participation plus DM peer standing check and cross-project read gate on DMs
+- [chat.reaction.remove](#chatreactionremove) — Remove the caller's own emoji reaction from a live message in a native conversation (behind web.chat_reactions). Users need read access (project:read on a thread's project, canonical DM key participation plus DM peer standing check on a DM) and ChatActionReact (project.chat_post on a thread), plus inbox:write for a scoped UAT; agents are authorized by agentThreadPostPolicy on threads and canonical DM participation plus DM peer standing check and cross-project read gate on DMs
+- [chat.reaction.list.group](#chatreactionlistgroup) — List all emoji reactions and every reacting actor (with reactedAt) on a message in a group or thread conversation (behind web.chat_reactions). Authorized identically to reading the target message via authorizeConversationMessageRead: needs project:read on the conversation's project (a projectless group needs participation, and a token needs inbox:read on a hub boundary)
+- [chat.reaction.list.direct](#chatreactionlistdirect) — List all emoji reactions and every reacting actor (with reactedAt) on a message in a direct conversation (behind web.chat_reactions). Authorized identically to reading the target message via authorizeConversationMessageRead: needs participation; a token needs inbox:read for the peer agent's project and agent:read on the peer agent (a direct conversation between users needs inbox:read on a hub boundary)
+- [chat.attachment.upload.project](#chatattachmentuploadproject) — Upload chat attachments to a space (single-request multipart or resumable chunked session behind hub.large_uploads). Needs project:read on the space's project, a token also inbox:write for it, and then the post action of chat-thread-access (project.chat_post on the account; 403 chat_post_denied without it)
+- [chat.attachment.upload.noproject](#chatattachmentuploadnoproject) — Upload project-less chat attachments (single-request multipart or resumable chunked session behind hub.large_uploads), reachable only through the messages that reference them. A federated caller is refused. A token needs inbox:write on a hub boundary
 - [chat.attachment.upload.agent](#chatattachmentuploadagent) — Upload attachments as the calling agent, stored as artifacts in the agent's own upload scope (ptone/scion#4596). The agent must be in good standing (agentMaySend); the upload is readable only by the agent until a send binds it
 - [chat.attachment.probe](#chatattachmentprobe) — Answer where the caller's attachment uploads go (artifact or legacy) and the delivery budget (ptone/scion#4596). Reads and writes nothing
 - [chat.attachment.download.project](#chatattachmentdownloadproject) — Download a chat attachment of a project. Needs project:read on the project; a session also reads its own uploads and files attached to messages it can read
@@ -227,16 +293,33 @@
 - [chat.decision.answer](#chatdecisionanswer) — Answer a decision prompt decision by choice id (the label is copied from the stored row) with optional surface (native, decisions_page or inbox). Needs the right to send in the prompt's conversation (stored chat_key, falling back to messages.thread_id: project:read and project.chat_post for a thread; for a DM, only the user in its key), surviving chat retention purge of the prompt message. Agents, visitors and tokens get 403, and so does a user other than the one an agent-interpreted answer records, or a user the asking agent takes no messages from (MESSAGE_DENIED, the chat send's check; a confirm is not delivered, so it is not checked). A replaced version or an answered one is 409, as is an idempotency key reused for another answer; the first answer wins. Records the answer and a decision-response message, delivers it to the asking agent and publishes decision.updated. 404 while web.decisions is off
 - [chat.decisionprompt.answer](#chatdecisionpromptanswer) — Answer every actionable decision of a decision prompt with two or more decisions as one set, by choice id (labels are copied from the stored rows) with optional surface (native, decisions_page or inbox). Needs the right to send in the prompt's conversation (stored chat_key, falling back to messages.thread_id: project:read and project.chat_post for a thread; for a DM, only the user in its key), surviving chat retention purge of the prompt message. Agents and visitors get 403, tokens and other non-session credentials the session-only 403, and a user the asking agent takes no messages from 403 MESSAGE_DENIED (an all-confirm set is not delivered, so it is not checked). A missing or unreadable prompt is 404; a malformed set is 400; a set that does not equal the actionable set is 409 answer_set_changed with fresh views and a reason per row, and stores nothing; an idempotency key reused for other answers is 422. Records one answer per row with a shared batch id and one decision-response message in one transaction, delivers it to the asking agent and publishes decision.updated per row. 404 while web.decisions is off
 - [chat.secretrequest.read](#chatsecretrequestread) — Read a secret-request card (metadata and per-key status, never secret values) plus canRespond and reason. Requires a signed-in user session, recipient membership on the prompt's conversation, and agent.read on the requesting agent. 404 while hub.agent_secrets is off
+- [chat.usersecretrequests.list](#chatusersecretrequestslist) — List open or resolved secret-request cards across the caller's member projects and DMs, with unfiltered open/answerable counts, filtered counts, agent/project facets, sort=recent|project, and cursor pagination. Requires an interactive human session (agents, visitors and UATs get 403); each row requires recipient membership and agent.read on the requesting agent; answerable counts additionally require answering recipient membership and agent.attach. Unsupported methods get 405; 404 while hub.agent_secrets is off
+- [chat.usercommandrequests.list](#chatusercommandrequestslist) — List open or resolved command-request cards where the caller is the named approver (excluding self-run markdown_block rows), with unfiltered open/answerable counts, filtered counts, agent/project facets, sort=recent|project, and cursor pagination. Requires an interactive human session (agents, visitors, federated callers and UATs get 403); each row requires command-request recipient eligibility matching GET /api/v1/command-requests/{id}. Unsupported methods get 405; 404 while hub.command_requests is off
+- [chat.commandrequest.read](#chatcommandrequestread) — Read a command-request row and its run view (never output), plus the approver's resolved execution container state for the named approver only. Requires an interactive human session and card recipient membership. 404 while hub.command_requests is off
+- [chat.commandrequest.approve](#chatcommandrequestapprove) — Approve a pending command request matching command_sha256, atomically transitioning pending -> approved and inserting a single queued command_runs row for the approver's execution container. Requires an interactive human session, same-origin CSRF check on cookie sessions, recipient membership, named approver match, and an eligible non-stopped execution container. 404 while hub.command_requests is off
+- [chat.commandrequest.output](#chatcommandrequestoutput) — Read the captured output tail of an approved command run. Requires an interactive human session, caller == run.approver_user_id, and live agent.attach on exec_agent_id (fails closed if deleted). Sets Cache-Control: no-store and bypasses response compression. 404 while hub.command_requests is off
+- [chat.commandrequest.frommessage](#chatcommandrequestfrommessage) — Create and approve a version-1 command request from a verbatim fenced shell block in an agent-authored chat message, inserting both the approved command_requests row (surface=markdown_block) and the single queued command_runs row in one insert-only transaction. Requires an interactive human session, same-origin CSRF check on cookie sessions, single-addressed-human recipient match, message age < 24 h, verbatim-fence and canonical-hash match, and an eligible non-stopped execution container. 404 while hub.command_requests is off
+- [chat.commandrequest.dismiss](#chatcommandrequestdismiss) — Dismiss a pending command request with an optional reason (<=500 runes), atomically transitioning pending -> dismissed, notifying the requesting agent via a command-response message, and emitting a dismissed audit event. Requires an interactive human session, same-origin CSRF check on cookie sessions, recipient membership, and named approver match. 404 while hub.command_requests is off
 - [chat.secretrequest.fulfill](#chatsecretrequestfulfill) — Fulfill all pending keys of a secret-request card, storing each value at agent scope in the secret backend, notifying the requesting agent via a secret-response message, and emitting fulfilled audit events (never values). Requires a signed-in user session, same-origin browser check, recipient membership, and agent.attach on the requesting agent. 404 while hub.agent_secrets is off
 - [chat.secretrequest.dismiss](#chatsecretrequestdismiss) — Dismiss all or a subset of pending keys on a secret-request card with an optional reason, notifying the requesting agent via a secret-response message and emitting dismissed audit events. Requires a signed-in user session, same-origin browser check, recipient membership, and agent.attach on the requesting agent. 404 while hub.agent_secrets is off
 - [chat.decisionprompt.dismiss](#chatdecisionpromptdismiss) — Dismiss open decisions of a decision prompt without answering, once the version is at least 5 minutes old, with an optional plain-text reason (up to 500 characters) and surface (native, decisions_page or inbox). Needs the right to send in the prompt's conversation (stored chat_key, falling back to messages.thread_id: project:read and project.chat_post for a thread; for a DM, only the user in its key; a UAT also needs inbox:write and the prompt's project inside its boundary), surviving chat retention purge of the prompt message. Agents get 403 users_only, visitors and non-session/non-UAT credentials get 403, and a user a live asking agent takes no messages from gets 403 MESSAGE_DENIED. A missing or unreadable prompt is 404; a too-recent version is 409 too_recent with details.availableAt; an already-settled prompt is 409 dismiss_changed (with details.availableAt when a listed row is too recent). Records one outcome=dismiss ($dismissed) answer row per dismissed decision with a shared batch id and one decision-response message in one transaction, delivers it to a live asking agent, and reports deliveryStatus: delivered, held (for the agent's next session), gone (stored without failure, not sent), unreachable (a suspended or stopped asker: stored failed, not sent), failed, or none when nothing new was dismissed; and publishes decision.updated per row. 404 while web.decisions is off
 - [chat.projectdecisions.list](#chatprojectdecisionslist) — List pending decision prompts or the append-only recorded answer log for a project, with live waitingOnYou and waitingOnOthers counts and filter facets. Needs project:read on the project, then scopes every prompt, log entry, count, and facet to conversations the caller can read (project topics plus the caller's own canonical DMs with project agents; a UAT token includes DMs only with inbox:read). Agents, visitors and non-session/non-UAT credentials get 403; unsupported methods get 405; 404 while web.decisions is off
+- [chat.projectdecisions.suggestions](#chatprojectdecisionssuggestions) — Search uncapped decision filter value suggestions (agent, conversation, or by) for a project. Needs project:read on the project, then scopes every candidate to conversations the caller can read (project topics plus the caller's own canonical DMs with project agents; a UAT token includes DMs only with inbox:read). Agents, visitors and non-session/non-UAT credentials get 403; unsupported methods get 405; 404 while web.decisions is off
 - [chat.userdecisions.list](#chatuserdecisionslist) — List pending decision prompts or recorded decision answers across every project the caller is a member of and can read, with live waitingOnYou and waitingOnOthers counts, sort=project|recent, optional project narrowing, and filter facets (capped at 200 readable member projects with truncatedProjects). Filters candidate member projects by project:read (a project-bounded UAT sees only its boundary project; a UAT without project:read gets 200 with empty results), then scopes every prompt, log entry, group, count, and facet to conversations the caller can read (project topics plus the caller's own canonical DMs with project agents; a UAT includes DMs only with inbox:read). Non-member projects and project-visitor bindings are excluded even for hub admins. Agents, visitors and non-session/non-UAT credentials get 403; unsupported methods get 405; 404 while web.decisions is off
+- [chat.userdecisions.suggestions](#chatuserdecisionssuggestions) — Search uncapped decision filter value suggestions (agent, conversation, or by) across every project the caller is a member of and can read (capped at 200 readable member projects). Filters candidate member projects by project:read (a project-bounded UAT sees only its boundary project; a UAT without project:read gets 200 with empty values), then scopes every candidate to conversations the caller can read (project topics plus the caller's own canonical DMs with project agents; a UAT includes DMs only with inbox:read). Agents, visitors and non-session/non-UAT credentials get 403; unsupported methods get 405; 404 while web.decisions is off
+- [chat.conversation.decisions.topic](#chatconversationdecisionstopic) — List open decision prompts in one chat thread with per-viewer prompt counts (oldest first, capped at 100). Needs project:read on the thread's project (a caller without it gets the missing-thread 404); a token also needs inbox:read for the project. Agents and visitors get 403; unsupported methods get 405; unknown query parameters get 400; 404 while web.decisions is off
+- [chat.conversation.decisions.dm](#chatconversationdecisionsdm) — List open decision prompts in one of the caller's DMs with per-viewer prompt counts (oldest first, capped at 100; user-to-user DMs return an empty list). Needs DM participation; a token also needs inbox:read and agent:read on the peer agent under the DM rule. Agents and visitors get 403; unsupported methods get 405; unknown query parameters get 400; 404 while web.decisions is off
+- [chat.scheduled.list](#chatscheduledlist) — List the caller's own pending, sending and failed scheduled messages in a chat topic or DM. Requires an interactive, unscoped user session (scheduledSendCaller refuses tokens, federated identities, broker-delegated users and agents with 403), plus read access to the topic or DM participation
+- [chat.scheduled.create](#chatscheduledcreate) — Schedule a chat message to be sent later as the caller in a topic or DM. Requires an interactive, unscoped user session (scheduledSendCaller refuses tokens, federated identities, broker-delegated users and agents with 403), the same conversation send access as a live send (authorizeChatSend), and counts against the sender's chat send allowance and active scheduled-message cap
+- [chat.scheduled.cancel](#chatscheduledcancel) — Cancel one of the caller's own pending scheduled chat messages in a conversation. Requires an interactive, unscoped user session (scheduledSendCaller); only the sender's own pending row can be cancelled (409 if already claimed or sent)
+- [chat.scheduled.sendnow](#chatscheduledsendnow) — Requeue one of the caller's own missed, interrupted or wake-failed scheduled chat messages for immediate delivery. Requires an interactive, unscoped user session (scheduledSendCaller), conversation send access (authorizeChatSend), and the sender's chat send allowance
+- [chat.scheduled.dismiss](#chatscheduleddismiss) — Dismiss one of the caller's own failed scheduled chat messages from the conversation. Requires an interactive, unscoped user session (scheduledSendCaller); only the sender's own row can be dismissed
 - [role.definition.create](#roledefinitioncreate) — Create a custom role definition (create, import, duplicate). A token needs role:create and role:read on a hub boundary and the holder's live role.create authority; the holder must hold every permission of the role within the token's selectors. A project-scoped definition can be bound in every project, so it is judged on the holder's system-scope authority; a system-scoped definition is refused to every token
 - [role.definition.update](#roledefinitionupdate) — Update a custom role definition. A token needs role:update and role:read on a hub boundary and the holder's live role.update authority; the holder must hold every permission of the updated role within the token's selectors, judged as for create
 - [role.definition.delete](#roledefinitiondelete) — Delete a custom role definition. A token needs role:delete and role:read on a hub boundary and the holder's live role.delete authority; system roles and roles that are still bound are kept
 - [role.binding.create](#rolebindingcreate) — Create a role binding (grant authority to a principal) for a custom project role or at system scope. A token needs role_binding:create on a hub boundary and the holder's live role_binding.create authority. A system-scoped binding is refused to every token. For a custom project role the holder must also have current project.manage access to the binding's project and hold every permission of the role in that project within the token's selectors
 - [role.binding.delete](#rolebindingdelete) — Delete a system-scoped role binding (revoke authority from a principal). A token needs role_binding:delete on a hub boundary and the holder's live role_binding.delete authority; the constraint-admin lockout guard applies. Deleting a super-admin binding is refused to every token (session only)
+- [role.binding.replace](#rolebindingreplace) — Atomically replace a system-scoped or custom project-scoped role binding in one transaction. Requires role_binding.delete and role_binding.create at hub scope plus CanDelegate on the new role. System-scoped replacements are refused to every token (session only), super-admin replacements enforce session-only credential, CanDelegate on super-admin, self-lockout, and serialized last-admin checks, and constraint-admin downgrades enforce the admin lockout guard.
 - [group.member.add](#groupmemberadd) — Add a member to a group. A user access token needs group:addMember on a hub boundary, and the group's closure may carry no authority beyond the token's own
 - [group.member.remove](#groupmemberremove) — Remove a member from a group. A user access token needs group:removeMember on a hub boundary. Removing a member from a group that is the subject of an access constraint is session only
 - [group.delete](#groupdelete) — Delete a group. A user access token needs group:delete on a hub boundary. Deleting a group that is the subject of an access constraint is session only
@@ -256,6 +339,7 @@
 - [user.admin.deleteblockers](#useradmindeleteblockers) — List what blocks deleting a user (agents and active delegations), without deleting. A token needs user:delete on a hub boundary, checked on the hub-level user record
 - [user.admin.deletion](#useradmindeletion) — Read the forced deletion of a user: its state and the outcome of each of the user's agents. A token needs user:delete on a hub boundary, checked on the hub-level user record
 - [group.read](#groupread) — Read group details
+- [quota.group.budgets.read](#quotagroupbudgetsread) — Read pooled raw-token budgets for a user group (behind tokenomics.usage_ledger and tokenomics.token_budgets). Hub admins (quota.read) and group owners/admins see per-member breakdown; regular effective members see pool totals only
 - [group.list](#grouplist) — List groups. Each row is shown only when the caller may read it (group.read); a user access token needs group:read on a hub boundary, and a group with no project resolves to the hub
 - [group.create](#groupcreate) — Create a new group. A user access token needs group:create on a hub boundary; the target is the hub's group collection. Creating under a parent group runs the member-add delegation check on the parent
 - [group.update](#groupupdate) — Update group metadata. A user access token that changes the owner needs group:update and live update access on the group, and for the new owner it must pass the delegation check of a member add on the group's role bindings; group:addMember and the group role hierarchy do not apply. A refused owner change returns one fixed 403, including for a group that does not exist
@@ -263,6 +347,11 @@
 - [user.list](#userlist) — List users. A session sees the users it may read. A token needs user:list at the hub collection on a hub boundary, and then sees only the users it may read, each checked as a hub-level user record, so it also needs user:read
 - [user.update](#userupdate) — Update another user's profile (display name and preferences). The same PATCH dispatches user.admin.suspend for a status field and user.admin.promote for a role field, and every field's check passes before any write. A token needs user:update on a hub boundary, checked on the hub-level user record; a token PATCH that names no status field is checked as a profile update
 - [user.self.update](#userselfupdate) — Update the caller's own profile (display name and preferences) through PATCH /api/v1/users/{id} naming the caller's own record. A status field on the caller's own record is refused by the self-status guard
+- [hub.user.usage.read](#hubuserusageread) — Read another user's Track 1 token usage summary by billing_user_id (behind tokenomics.usage_ledger). Requires hub.metrics.read on the hub
+- [user.usage.self.read](#userusageselfread) — Read the caller's own Track 1 token usage summary through GET /api/v1/users/{id}/usage naming the caller's own user ID (behind tokenomics.usage_ledger). A project-boundary user access token is restricted to its boundary project
+- [hub.user.usage.budgets.read](#hubuserusagebudgetsread) — Read another user's raw-token budgets and current window state (behind tokenomics.usage_ledger and tokenomics.token_budgets). Requires hub.metrics.read on the hub
+- [user.usage.budgets.self.read](#userusagebudgetsselfread) — Read the caller's own raw-token budgets through GET /api/v1/users/{id}/usage/budgets naming the caller's own user ID (behind tokenomics.usage_ledger and tokenomics.token_budgets). A project-boundary user access token restricts user_project rows to its boundary project
+- [quota.user.usage.budgets.override](#quotauserusagebudgetsoverride) — Set or clear an admin override on a user's raw-token budget state row (behind tokenomics.usage_ledger and tokenomics.token_budgets). Requires quota.update on the hub
 - [role.read](#roleread) — Read role definitions and the permission registry. A token needs role:read on a hub boundary; the write methods on the same routes also need their own selector
 - [role.binding.read](#rolebindingread) — Read role binding assignments
 - [role.binding.effectivepermissions](#rolebindingeffectivepermissions) — Resolve a user principal's effective permissions and grant provenance. A token needs role_binding:read on a hub boundary; HEAD answers whether the caller may read it
@@ -290,11 +379,14 @@
 - [hub.authreset](#hubauthreset) — Reset all agent authentication credentials (emergency action)
 - [hub.authreset.reissue](#hubauthresetreissue) — Re-issue an agent's role scopes from its delegator's current authority (dispatched from POST .../agents/{id}/reset-auth when reissue_scopes is set; hub super-admin only)
 - [hub.authreset.reissueall](#hubauthresetreissueall) — Re-issue every agent's role scopes from its delegator's current authority (dispatched from POST /api/v1/admin/agents/reset-auth-all when reissue_scopes is set; dry run by default; hub super-admin only)
-- [hub.config.read](#hubconfigread) — Read server configuration and schema
+- [hub.config.read](#hubconfigread) — Read server configuration, schema, and pricing catalog/overrides/aliases
 - [hub.config.update](#hubconfigupdate) — Update server configuration sections. The route guard checks hub.config.read, so a token needs hub_config:read and hub_config:update, and writes configuration keys only
+- [hub.federatedworkloads.list](#hubfederatedworkloadslist) — List registered federated workloads or read one by ID. Gated by federation.project_visitors. Requires hub.config.read on system scope with an interactive session, dev credential, or hub-bounded UAT carrying hub_config:read
+- [hub.federatedworkloads.register](#hubfederatedworkloadsregister) — Register a federated workload (trusted issuer, subject) as an active local federated workload account (no grants; project owners grant access separately). Gated by federation.project_visitors. The route guard checks hub.config.read and POST elevates to hub.config.update on system scope, so an interactive session, dev credential, or hub-bounded UAT carrying hub_config:read and hub_config:update is required
 - [hub.messaging.update](#hubmessagingupdate) — Read and update messaging configuration switches
 - [hub.profiling.update](#hubprofilingupdate) — Read and update the profiling switches (session only)
 - [hub.chatretention.update](#hubchatretentionupdate) — Read and update the chat message retention settings (session only)
+- [hub.decisionretention.update](#hubdecisionretentionupdate) — Read and update the settled-decision retention settings (session only)
 - [hub.experiments.update](#hubexperimentsupdate) — Read and update hub-wide experiment overrides
 - [hub.conduitgrantkeys.rotate](#hubconduitgrantkeysrotate) — Rotate the conduit grant signing key (kids and timestamps only in the response)
 - [hub.conduitgrantkeys.revoke](#hubconduitgrantkeysrevoke) — Revoke a conduit grant key at once (the kid only in the response)
@@ -319,21 +411,51 @@
 - [hub.integrations.install](#hubintegrationsinstall) — Install an integration and start an integration update; both build and install code on the hub host, so an interactive session only
 - [hub.teamsmanifest.read](#hubteamsmanifestread) — Read Teams integration manifest
 - [hub.metrics.read](#hubmetricsread) — Read metrics dashboard data
+- [hub.usage.read](#hubusageread) — Read hub-wide Track 1 token usage summary and aggregate meter health across all projects (behind tokenomics.usage_ledger). Distinct from /api/v1/usage/me (quota usage)
 - [hub.githubapp.read](#hubgithubappread) — Read GitHub App configuration and installations
 - [hub.githubapp.update](#hubgithubappupdate) — Create, update and delete GitHub App installations, discover installations and sync permissions
 - [hub.githubapp.config.update](#hubgithubappconfigupdate) — Update the GitHub App configuration, which sets the hub's app credentials; an interactive session only
+- [hub.jira.read](#hubjiraread) — Read Jira Cloud site configuration and readiness (404 when hub.jira_integration is off)
+- [hub.jira.update](#hubjiraupdate) — Update Jira Cloud site configuration (interactive session only; 404 when hub.jira_integration is off)
+- [hub.jira.delete](#hubjiradelete) — Disconnect the Jira Cloud site configuration (409 while links exist unless ?force=true; interactive session only; 404 when hub.jira_integration is off)
+- [hub.jira.project.assign](#hubjiraprojectassign) — Assign, reassign, or unassign a Hub-pool Atlassian service account on a Scion project (hub.jira.update, interactive session only; 404 when hub.jira_integration is off)
+- [hub.jira.links.list](#hubjiralinkslist) — List all Jira-linked Scion projects with their assigned Atlassian service account, access level, bindings, and status (404 when hub.jira_integration is off)
+- [hub.jira.webhook.rotate](#hubjirawebhookrotate) — Rotate the Jira Cloud webhook signing secret (returns the new secret once; interactive session only; 404 when hub.jira_integration is off)
+- [hub.jira.asa.list](#hubjiraasalist) — List Hub-pool Jira Atlassian service accounts without returning secrets (404 when hub.jira_integration is off)
+- [hub.jira.asa.create](#hubjiraasacreate) — Register a Hub-pool Jira Atlassian service account after verifying OAuth credentials (interactive session only; 404 when hub.jira_integration is off)
+- [hub.jira.asa.update](#hubjiraasaupdate) — Update a Hub-pool Jira Atlassian service account name or rotate credentials (interactive session only; 404 when hub.jira_integration is off)
+- [hub.jira.asa.delete](#hubjiraasadelete) — Delete a Hub-pool Jira Atlassian service account and its hub-scoped secrets (interactive session only; 404 when hub.jira_integration is off)
+- [hub.jira.asa.verify](#hubjiraasaverify) — Re-verify a Hub-pool Jira Atlassian service account against Atlassian OAuth, Jira myself, and Rovo MCP (interactive session only; 404 when hub.jira_integration is off)
+- [hub.scim.config.read](#hubscimconfigread) — Read effective SCIM 2.0 provisioning configuration (super-admin only; 404 when hub.scim_provisioning is off)
+- [hub.scim.config.update](#hubscimconfigupdate) — Update SCIM 2.0 provisioning configuration (super-admin, interactive session only; 404 when hub.scim_provisioning is off)
+- [hub.scim.tokens.list](#hubscimtokenslist) — List SCIM 2.0 bearer token metadata without secrets (super-admin only; 404 when hub.scim_provisioning is off)
+- [hub.scim.tokens.create](#hubscimtokenscreate) — Mint a new SCIM 2.0 bearer token returning the plaintext token once (super-admin, interactive session only; 404 when hub.scim_provisioning is off)
+- [hub.scim.tokens.revoke](#hubscimtokensrevoke) — Revoke a SCIM 2.0 bearer token (super-admin, interactive session only; 404 when hub.scim_provisioning is off)
+- [hub.scim.tokens.delete](#hubscimtokensdelete) — Permanently delete a SCIM 2.0 bearer token (super-admin, interactive session only; 404 when hub.scim_provisioning is off)
+- [hub.scim.discovery.read](#hubscimdiscoveryread) — Read SCIM 2.0 ServiceProviderConfig, ResourceTypes, and Schemas discovery metadata (SCIM bearer token only; 404 when disabled)
+- [hub.scim.users.read](#hubscimusersread) — List, filter, or read human users via SCIM 2.0 (excludes test identities, federated accounts, and DevUserID; SCIM bearer token only)
+- [hub.scim.users.create](#hubscimuserscreate) — Provision a new non-privileged human user via SCIM 2.0 (refuses admin_emails, PlatformAuthSA, ProxyDriverPrincipals, and reserved test/federated emails)
+- [hub.scim.users.update](#hubscimusersupdate) — Update, rename, reactivate (non-privileged only), or harden-deactivate a human user via SCIM 2.0 PUT/PATCH (enforces last-super-admin and constraint-admin lockout guards, increments session generation, revokes PATs, and invalidates ProxyUserCache across replicas)
+- [hub.scim.users.delete](#hubscimusersdelete) — Deactivate or safe-delete a human user via SCIM 2.0 DELETE (refuses privileged/system-binding users in safe_delete mode; fail-safe suspends and revokes sessions/PATs when blocked by active agents or sole project ownership)
+- [hub.scim.groups.read](#hubscimgroupsread) — List, filter, or read SCIM-eligible explicit groups (excludes project_agents, project:*:members, and hub-members; honors excludedAttributes=members)
+- [hub.scim.groups.create](#hubscimgroupscreate) — Create a SCIM-managed explicit group with optional validated human members (owner_id NULL, quota-checked)
+- [hub.scim.groups.update](#hubscimgroupsupdate) — Replace or patch an eligible group and its human user memberships via SCIM 2.0 (enforces ancestor-aware non-amplification closure and access-constraint TOCTOU guard, preserves agent/child-group rows and retained member roles, protects last owner)
+- [hub.scim.groups.delete](#hubscimgroupsdelete) — Delete a SCIM-eligible explicit group (enforces ancestor-aware non-amplification closure and access-constraint TOCTOU guard, fires group-change loss and cache invalidations)
 - [quota.read](#quotaread) — Read limit definitions, entitlements, and usage. The route guard checks quota.read on the hub-scoped quota target
 - [quota.create](#quotacreate) — Create limit definitions and entitlement bindings. The route guard checks quota.read, so a token needs quota:read and quota:create
 - [quota.update](#quotaupdate) — Update limit definitions and entitlement bindings. The route guard checks quota.read, so a token needs quota:read and quota:update
 - [quota.brokersettings.update](#quotabrokersettingsupdate) — Replace a runtime broker's settings document. Requires broker.read on the broker and quota.update on the hub-scoped quota target for every write, including one that changes no key, and each changed key's declared permission (maxAgents declares quota.update)
 - [quota.delete](#quotadelete) — Delete limit definitions and entitlement bindings. The route guard checks quota.read, so a token needs quota:read and quota:delete
-- [quota.usage.self.read](#quotausageselfread) — Read the caller's own quota usage: each limit's effective value and active count for the caller only
-- [hub.experiments.read](#hubexperimentsread) — Read the resolved experiment flags. Any signed-in identity (user, agent or broker) reads them, and any user access token reads them
+- [quota.usage.self.read](#quotausageselfread) — Read the caller's own quota usage: each limit's effective value and active count for the caller only (distinct from GET /api/v1/me/usage, which returns Track 1 token usage)
+- [hub.usage.self.read](#hubusageselfread) — Read the caller's own Track 1 token usage summary by billing_user_id (behind tokenomics.usage_ledger; distinct from GET /api/v1/usage/me, which returns quota usage). A project-boundary user access token is restricted to its boundary project
+- [hub.usage.budgets.self.read](#hubusagebudgetsselfread) — Read the caller's own raw-token budgets and current window state (behind tokenomics.usage_ledger and tokenomics.token_budgets). A project-boundary user access token restricts user_project rows to its boundary project
+- [hub.experiments.read](#hubexperimentsread) — Read the resolved experiment flags. Any signed-in user, agent or broker reads the web-layer map (and any user access token reads it). Project visitors are admitted only for allowlisted named flag probes (?name=hub.mcp_server) and refused on the bare map
 - [hub.profiling.read](#hubprofilingread) — Read the client profiling switch. Any signed-in identity (user, agent or broker) reads it, and any user access token reads it
+- [hub.scmproviders.read](#hubscmprovidersread) — List built-in SaaS SCM provider host definitions. Any signed-in identity (user, agent or broker) reads it, and any user access token reads it; 404 while the scm.multi_provider experiment is off
 - [hub.injectedskills.read](#hubinjectedskillsread) — Read the hub injected skill references. Any signed-in identity reads them, and any token reads them
 - [hub.conduitgrantkeys.read](#hubconduitgrantkeysread) — Read the conduit grant verification keys (public halves only). Any signed-in identity reads them, and any token reads them; 404 while the hub.conduit experiment is off
-- [hub.triggerpresets.read](#hubtriggerpresetsread) — List static trigger rule preset field schemas. Any signed-in user or agent identity reads them, and any token reads them; 404 while the hub.github_triggers experiment is off
-- [hub.triggerpresets.compile](#hubtriggerpresetscompile) — Compile a trigger rule preset form into match types, ordered CEL rules, subject policy, and suggested action without persisting anything. Any signed-in user or agent identity calls it, and any token calls it; 404 while the hub.github_triggers experiment is off
+- [hub.triggerpresets.read](#hubtriggerpresetsread) — List static trigger rule preset field schemas. Any signed-in user or agent identity reads them, and any token reads them; 404 while no preset-providing trigger source is enabled
+- [hub.triggerpresets.compile](#hubtriggerpresetscompile) — Compile a trigger rule preset form into match types, ordered CEL rules, subject policy, and suggested action without persisting anything. Any signed-in user or agent identity calls it, and any token calls it; 404 while no preset-providing trigger source is enabled. With an optional project_id it reads the project and requires project read access (an agent only for its own project and with the project read scope); an unreadable project answers 404 like a nonexistent one
 - [hub.prestarthooks.read](#hubprestarthooksread) — Read hub pre-start hooks. Any signed-in user reads them; the script body is returned only to a holder of hub.lifecycle_hooks.read on an interactive session or dev credential; every other credential, a user access token included, gets it redacted
 - [hub.policies.removed](#hubpoliciesremoved) — Removed policy API; every method and sub-path answers 410 Gone and points callers to role bindings
 - [systemone.instance.read](#systemoneinstanceread) — List and read hub-scoped System One provider instances (redacted; stored API keys are never returned); interactive session only
@@ -395,8 +517,16 @@
 - [broker.agent.launchreport](#brokeragentlaunchreport) — Record a broker's launch report for an agent it runs
 - [broker.agent.deliver](#brokeragentdeliver) — Relay one deliver-message flush from a broker to an agent it runs, over the agent's conduit session (design v2.22 deliver-message)
 - [broker.agent.workspacedownload](#brokeragentworkspacedownload) — Issue signed download URLs for the uploaded workspace files of an agent the broker runs
+- [broker.agent.movebundle.uploadurl](#brokeragentmovebundleuploadurl) — Issue a signed PUT URL for one compressed part of an agent's move bundle
+- [broker.agent.movebundle.downloadurls](#brokeragentmovebundledownloadurls) — Issue signed GET URLs for the manifest parts of an agent's move bundle
 - [broker.messagefailures.report](#brokermessagefailuresreport) — Record buffered message delivery failures reported by a broker
+- [broker.agent.usage.ingest](#brokeragentusageingest) — Ingest harvested Track 1 usage events and meter health updates for an agent owned by the calling broker (behind tokenomics.usage_ledger)
+- [broker.agent.trajectory.segments.prepare](#brokeragenttrajectorysegmentsprepare) — Prepare a Track 2 raw trajectory segment upload during broker harvest and issue a short-lived no-overwrite upload URL (behind tokenomics.trajectory_capture)
+- [broker.agent.trajectory.segments.commit](#brokeragenttrajectorysegmentscommit) — Verify and commit a prepared Track 2 raw trajectory segment uploaded during broker harvest and write its Hub-authored manifest (behind tokenomics.trajectory_capture)
+- [broker.agent.trajectory.segments.content](#brokeragenttrajectorysegmentscontent) — Upload raw trajectory segment bytes during broker harvest via Hub-proxied no-overwrite PUT with HMAC capability URL and broker HMAC auth (behind tokenomics.trajectory_capture)
+- [broker.agent.trajectory.harvests.create](#brokeragenttrajectoryharvestscreate) — Record a broker post-exit / pre-delete / pre-reset harvest outcome report for an agent owned by the calling broker (behind tokenomics.trajectory_capture)
 - [broker.attachment.redeem](#brokerattachmentredeem) — Redeem an attachment delivery capability (ptone/scion#4596): the broker the hub issued it to downloads one attachment, once, before it expires, to write it into the recipient agent's home
+- [broker.app.snapshot.manifest](#brokerappsnapshotmanifest) — Fetch an immutable Scion Application snapshot manifest and paginated blob download URLs for broker hydration (404 while project.applications or project.template_bundles is off)
 - [broker.controlchannel.call](#brokercontrolchannelcall) — Carry a call between the hub and a connected broker over the control channel; each call runs under the operation that initiated it
 - [gcp.identity.create](#gcpidentitycreate) — Create a GCP service account binding
 - [gcp.identity.delete](#gcpidentitydelete) — Delete a GCP service account binding
@@ -409,7 +539,7 @@
 - [gcp.identity.read](#gcpidentityread) — Read GCP service account details or list accounts. A project's list requires project.read on it (members, and agents of that project only); the hub-scoped list requires gcp_service_account.list at hub scope (hub members)
 - [gcp.identity.verify](#gcpidentityverify) — Verify a GCP service account's IAM configuration
 - [env.read](#envread) — Read project or broker environment variables (scope=project or runtime_broker). User and hub scope are the session-only operations env.user.read, env.hub.read and env.hub.list
-- [env.hub.list](#envhublist) — List hub-level environment variables (scope=hub). Session only: an unscoped admin lists every entry, and a session holder of hub.env_vars.read lists them without secret entries; every user access token is refused
+- [env.hub.list](#envhublist) — List hub-level environment variables (scope=hub). Agents may read; for users this is session only (an unscoped admin lists every entry, and a session holder of hub.env_vars.read lists them without secret entries; every user access token is refused)
 - [env.user.read](#envuserread) — Read the caller's own user-level environment variables (scope=user, the default). A federated caller reads its own (retained prior behaviour)
 - [env.user.write](#envuserwrite) — Create, update or delete the caller's own user-level environment variables (scope=user, the default). A federated caller is refused (requireProfileWriter)
 - [secret.user.read](#secretuserread) — Read the caller's own user-level secrets (scope=user, the default). A federated caller reads its own (retained prior behaviour)
@@ -496,7 +626,7 @@
 
 **Domain:** agent
 
-**Description:** Delete an agent
+**Description:** Delete an agent; force=true while trajectory capture custody hold applies (or on a held agent) additionally requires project.trajectory.force_delete on the project (403 capture_force_delete_forbidden) and records audit + capture-gap harvest rows
 
 ### Entry Points
 
@@ -536,7 +666,7 @@
 
 **Domain:** agent
 
-**Description:** Start, stop, suspend or restart an agent
+**Description:** Start, stop, suspend or restart an agent; suspending a never-suspend agent requires force=true from a human principal (agent principals are refused with 403 force_suspend_forbidden)
 
 ### Entry Points
 
@@ -563,7 +693,16 @@
 
 **Effects:** `update-resource`
 
-**Denial Codes:** `forbidden`
+### Audit
+
+- **Event Type:** `agent.suspend.forced`
+- **Context Fields:** actor_id, agent_id
+- **Before Fields:** phase, activity, suspend_policy
+- **After Fields:** phase, suspend_reason
+- **Atomic:** No
+- **Non-Atomic Justification:** Forced suspend dispatches the container stop to the runtime broker before recording phase=suspended; the agent.suspend.forced audit record is emitted via emitMutationAudit immediately after the status write commits
+
+**Denial Codes:** `forbidden`, `conflict`
 
 ### Tests
 
@@ -769,11 +908,44 @@
 
 ---
 
+## agent.mounts.acknowledge
+
+**Domain:** agent
+
+**Description:** Run a live bind-mount check and acknowledge a missing host bind source hold on a running legacy container (hub admin)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/agents/{id}/acknowledge-mounts` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`
+
+**Bearer:** `session_only` (reason `GOV_PENDING`)
+
+**Base Permission:** `agent.update`
+
+**Resource Resolver:** agent-from-url
+
+**Effects:** `update-resource`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestAgentSubRoute_CatalogDrift`
+- `pkg/hub:TestAgentAcknowledgeMounts`
+
+---
+
 ## agent.lifecycle.reincarnate
 
 **Domain:** agent
 
-**Description:** Reincarnate an agent
+**Description:** Reincarnate an agent. Patch flags also require agent.update for user callers, and --image or --harness requires agent.attach for all callers
 
 ### Entry Points
 
@@ -799,6 +971,8 @@
 ### Tests
 
 - `pkg/hub:TestAgentSubRoute_CatalogDrift`
+- `pkg/hub:TestReincarnateAgent_ImageEditRequiresAttach`
+- `pkg/hub:TestReincarnateAgent_HarnessSwitchRequiresAttach`
 
 ---
 
@@ -901,7 +1075,7 @@
 
 **Domain:** agent
 
-**Description:** Update agent configuration or metadata
+**Description:** Update agent configuration or metadata. Changing config.env or config.image also requires agent.attach; agent principals are refused label edits; writes agent.suspend_policy.set when suspendPolicy changes and agent.labels.update when labels change
 
 ### Entry Points
 
@@ -922,6 +1096,14 @@
 
 **Effects:** `update-resource`
 
+### Audit
+
+- **Event Type:** `agent.suspend_policy.set`
+- **Context Fields:** actor_id
+- **Before Fields:** suspend_policy
+- **After Fields:** suspend_policy
+- **Atomic:** Yes
+
 **Denial Codes:** `forbidden`, `conflict`
 
 ### Tests
@@ -929,6 +1111,54 @@
 - `pkg/hub/authzop:TestCatalogValidation`
 - `pkg/hub:TestAgentUpdateToken_PassthroughGateStillApplies`
 - `pkg/hub:TestAgentUpdateToken_ServiceAccountAssignRequiresAssignSelector`
+- `pkg/hub:TestPatchAgent_ImageEditRequiresAttach`
+- `pkg/hub:TestPendingReauth_ImageEditRequiresAttach`
+- `pkg/hub:TestPatchAgentLabels_PatchMultiFieldAuditAndRollback`
+
+---
+
+## agent.labels.update
+
+**Domain:** agent
+
+**Description:** Merge-update an agent's labels (add, change, or remove individual keys without replacing unrelated labels). Admits human callers with agent.update and local agents editing non-reserved keys on their direct children in the same project (never self, orphans, or reserved scion.*/system keys); audits every label change atomically
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | PATCH | `/api/v1/agents/{id}/labels` |
+| http_route | PATCH | `/api/v1/projects/{projectId}/agents/{id}/labels` |
+
+**Principals:** `user`, `agent`
+
+**Credentials:** `session_jwt`, `scoped_uat`, `agent_jwt`
+
+**Bearer:** `admit` (target `agent_record`; boundaries `project`, `hub`)
+
+**Base Permission:** `agent.update`
+
+**Resource Resolver:** agent-from-url
+
+**Effects:** `update-resource`
+
+### Audit
+
+- **Event Type:** `agent.labels.update`
+- **Context Fields:** actor_id
+- **Before Fields:** labels
+- **After Fields:** labels
+- **Atomic:** Yes
+
+**Denial Codes:** `forbidden`, `conflict`
+
+### Tests
+
+- `pkg/hub:TestAgentSubRoute_CatalogDrift`
+- `pkg/hub:TestPatchAgentLabels_Authorization`
+- `pkg/hub:TestPatchAgentLabels_CreatorAgentMatrix`
+- `pkg/hub:TestPatchAgentLabels_ReservedKeysAndUnauthenticated`
+- `pkg/hub:TestPatchAgentLabels_ConcurrentMerge`
 
 ---
 
@@ -1142,13 +1372,14 @@
 
 **Domain:** agent
 
-**Description:** Read an agent's aggregate session metrics
+**Description:** Read an agent's aggregate or individual session metrics
 
 ### Entry Points
 
 | Kind | Method | Pattern |
 |------|--------|---------|
 | http_route | GET | `/api/v1/agents/{id}/metrics/summary` |
+| http_route | GET | `/api/v1/metrics/session/{id}` |
 
 **Principals:** `user`, `agent`
 
@@ -1467,6 +1698,7 @@
 |------|--------|---------|
 | http_route | POST | `/api/v1/agents/{id}/token/refresh` |
 | http_route | POST | `/api/v1/agents/{id}/refresh-token` |
+| http_route | POST | `/api/v1/agents/{id}/jira-token` |
 
 **Principals:** `agent`
 
@@ -1556,6 +1788,424 @@
 ### Exemptions
 
 - **internal_only:** The agent authenticates with its own agent JWT for its own record; no user permission applies (scope: agent self access) — waives: `base_permission`
+
+---
+
+## agent.usage.read
+
+**Domain:** agent
+
+**Description:** Read an agent's Track 1 token usage summary and meter health (behind tokenomics.usage_ledger)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/agents/{id}/usage` |
+
+**Principals:** `user`, `agent`
+
+**Credentials:** `session_jwt`, `scoped_uat`, `agent_jwt`
+
+**Bearer:** `admit` (target `agent_record`; boundaries `project`, `hub`)
+
+**Base Permission:** `agent.read`
+
+**Resource Resolver:** agent-from-url
+
+**Effects:** `read-one`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestBearerDispositionMatrix_CatalogEntryPoints`
+
+---
+
+## agent.usage.ingest
+
+**Domain:** agent
+
+**Description:** Ingest canonical Track 1 usage events and meter health heartbeats for the calling agent (behind tokenomics.usage_ledger)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/agents/{id}/usage/events` |
+
+**Principals:** `agent`
+
+**Credentials:** `agent_jwt`
+
+**Bearer:** `non_user`
+
+**Resource Resolver:** agent-self
+
+**Effects:** `update-resource`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestBearerDisposition_EveryRoutePatternCovered`
+
+### Exemptions
+
+- **internal_only:** The agent authenticates with its own agent JWT for its own usage ledger; no user permission applies (scope: agent self access) — waives: `base_permission`
+
+---
+
+## agent.usage.capabilities
+
+**Domain:** agent
+
+**Description:** Probe Hub Track 1 usage ingest capabilities for the calling agent (behind tokenomics.usage_ledger)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/agents/{id}/usage/capabilities` |
+
+**Principals:** `agent`
+
+**Credentials:** `agent_jwt`
+
+**Bearer:** `non_user`
+
+**Resource Resolver:** agent-self
+
+**Effects:** `read-one`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestBearerDisposition_EveryRoutePatternCovered`
+
+### Exemptions
+
+- **internal_only:** The agent authenticates with its own agent JWT for its own usage capability probe; no user permission applies (scope: agent self access) — waives: `base_permission`
+
+---
+
+## agent.trajectory.segments.prepare
+
+**Domain:** agent
+
+**Description:** Prepare a Track 2 raw trajectory segment upload and issue a short-lived no-overwrite upload URL for the calling agent (behind tokenomics.trajectory_capture)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/agents/{id}/trajectory/segments:prepare` |
+
+**Principals:** `agent`
+
+**Credentials:** `agent_jwt`
+
+**Bearer:** `non_user`
+
+**Resource Resolver:** agent-self
+
+**Effects:** `update-resource`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestBearerDisposition_EveryRoutePatternCovered`
+
+### Exemptions
+
+- **internal_only:** The agent authenticates with its own agent JWT for its own trajectory segment prepare; no user permission applies (scope: agent self access) — waives: `base_permission`
+
+---
+
+## agent.trajectory.segments.commit
+
+**Domain:** agent
+
+**Description:** Verify and commit a prepared Track 2 raw trajectory segment and write its Hub-authored manifest for the calling agent (behind tokenomics.trajectory_capture)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/agents/{id}/trajectory/segments:commit` |
+
+**Principals:** `agent`
+
+**Credentials:** `agent_jwt`
+
+**Bearer:** `non_user`
+
+**Resource Resolver:** agent-self
+
+**Effects:** `update-resource`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestBearerDisposition_EveryRoutePatternCovered`
+
+### Exemptions
+
+- **internal_only:** The agent authenticates with its own agent JWT for its own trajectory segment commit; no user permission applies (scope: agent self access) — waives: `base_permission`
+
+---
+
+## agent.trajectory.segments.content
+
+**Domain:** agent
+
+**Description:** Upload raw trajectory segment bytes via Hub-proxied no-overwrite PUT with HMAC capability URL and agent JWT (behind tokenomics.trajectory_capture)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | PUT | `/api/v1/agents/{id}/trajectory/segments/{segmentId}/content` |
+
+**Principals:** `agent`
+
+**Credentials:** `agent_jwt`
+
+**Bearer:** `non_user`
+
+**Resource Resolver:** agent-self
+
+**Effects:** `update-resource`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestBearerDisposition_EveryRoutePatternCovered`
+
+### Exemptions
+
+- **internal_only:** The agent authenticates with its own agent JWT and a Hub-issued HMAC capability URL for its own trajectory segment upload; no user permission applies (scope: agent self access) — waives: `base_permission`
+
+---
+
+## project.trajectory.segments.list
+
+**Domain:** project
+
+**Description:** List committed Track 2 raw trajectory segment metadata for an agent (behind tokenomics.trajectory_capture; requires project.trajectory.read on the agent's project; session or UAT with project_trajectory:read; agent tokens barred)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/agents/{id}/trajectory/segments` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `agent_record`; boundaries `project`, `hub`)
+
+**Base Permission:** `project.trajectory.read`
+
+**Resource Resolver:** agent-from-url
+
+**Effects:** `read-one`
+
+**Denial Codes:** `forbidden`, `credential_insufficient`
+
+### Tests
+
+- `pkg/hub:TestBearerDispositionMatrix_CatalogEntryPoints`
+
+---
+
+## project.trajectory.segments.download
+
+**Domain:** project
+
+**Description:** Issue a short-lived signed GET URL for a committed Track 2 raw trajectory segment (and optional manifest) after synchronously writing a mandatory read-audit row (behind tokenomics.trajectory_capture; requires project.trajectory.read on the agent's project; session or UAT with project_trajectory:read; agent tokens barred)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/agents/{id}/trajectory/segments/{segmentId}/download` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `agent_record`; boundaries `project`, `hub`)
+
+**Base Permission:** `project.trajectory.read`
+
+**Resource Resolver:** agent-from-url
+
+**Effects:** `read-one`
+
+**Denial Codes:** `forbidden`, `credential_insufficient`
+
+### Tests
+
+- `pkg/hub:TestBearerDispositionMatrix_CatalogEntryPoints`
+
+---
+
+## agent.trajectory.segments.content.read
+
+**Domain:** agent
+
+**Description:** Download committed Track 2 raw trajectory segment or manifest bytes via a Hub-issued short-lived HMAC capability URL issued by the audit-logged download endpoint (behind tokenomics.trajectory_capture)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/agents/{id}/trajectory/segments/{segmentId}/content` |
+
+**Bearer:** `non_user`
+
+**Resource Resolver:** agent-from-url
+
+**Effects:** `read-one`
+
+### Tests
+
+- `pkg/hub:TestTrajectoryRead_LocalHMACDownloadEndToEnd`
+
+### Exemptions
+
+- **public_endpoint:** Capability URL: the short-lived HMAC signature issued by the audit-logged trajectory segment download endpoint authorizes reading one segment or manifest object, with no principal (scope: signed trajectory segment content download) — waives: `principals`, `credentials`, `base_permission`, `denial_codes`
+
+---
+
+## project.trajectory.runs.list
+
+**Domain:** project
+
+**Description:** List Track 2 trajectory runs and conversion status for an agent (behind tokenomics.trajectory_capture; requires project.trajectory.read on the agent's project; session or UAT with project_trajectory:read; agent tokens barred)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/agents/{id}/trajectory/runs` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `agent_record`; boundaries `project`, `hub`)
+
+**Base Permission:** `project.trajectory.read`
+
+**Resource Resolver:** agent-from-url
+
+**Effects:** `read-one`
+
+**Denial Codes:** `forbidden`, `credential_insufficient`
+
+### Tests
+
+- `pkg/hub:TestBearerDispositionMatrix_CatalogEntryPoints`
+
+---
+
+## project.trajectory.sessions.list
+
+**Domain:** project
+
+**Description:** List converted ATIF sessions from the latest complete session index for a run (behind tokenomics.trajectory_capture; requires project.trajectory.read on the agent's project; session or UAT with project_trajectory:read; agent tokens barred)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/agents/{id}/trajectory/runs/{runId}/sessions` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `agent_record`; boundaries `project`, `hub`)
+
+**Base Permission:** `project.trajectory.read`
+
+**Resource Resolver:** agent-from-url
+
+**Effects:** `read-one`
+
+**Denial Codes:** `forbidden`, `credential_insufficient`
+
+### Tests
+
+- `pkg/hub:TestBearerDispositionMatrix_CatalogEntryPoints`
+
+---
+
+## project.trajectory.sessions.download
+
+**Domain:** project
+
+**Description:** Issue a short-lived signed GET URL (or same-origin Hub-proxied HMAC content URL with ?mode=view) for one converted ATIF session object after synchronously writing a mandatory read-audit row (behind tokenomics.trajectory_capture; requires project.trajectory.read on the agent's project; session or UAT with project_trajectory:read; agent tokens barred)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/agents/{id}/trajectory/runs/{runId}/sessions/{sessionId}/download` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `agent_record`; boundaries `project`, `hub`)
+
+**Base Permission:** `project.trajectory.read`
+
+**Resource Resolver:** agent-from-url
+
+**Effects:** `read-one`
+
+**Denial Codes:** `forbidden`, `credential_insufficient`
+
+### Tests
+
+- `pkg/hub:TestBearerDispositionMatrix_CatalogEntryPoints`
+
+---
+
+## agent.trajectory.sessions.content.read
+
+**Domain:** agent
+
+**Description:** Download converted Track 2 ATIF session bytes via a Hub-issued short-lived HMAC capability URL issued by the audit-logged download endpoint (behind tokenomics.trajectory_capture)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/agents/{id}/trajectory/runs/{runId}/sessions/{sessionId}/content` |
+
+**Bearer:** `non_user`
+
+**Resource Resolver:** agent-from-url
+
+**Effects:** `read-one`
+
+### Tests
+
+- `pkg/hub:TestTrajectoryATIF_LocalHMACDownloadEndToEnd`
+
+### Exemptions
+
+- **public_endpoint:** Capability URL: the short-lived HMAC signature issued by the audit-logged trajectory ATIF download endpoint authorizes reading one ATIF session object, with no principal (scope: signed trajectory ATIF content download) — waives: `principals`, `credentials`, `base_permission`, `denial_codes`
 
 ---
 
@@ -1901,9 +2551,9 @@
 |------|--------|---------|
 | http_route | GET | `/api/v1/projects/{id}/members` |
 
-**Principals:** `user`
+**Principals:** `user`, `agent`
 
-**Credentials:** `session_jwt`, `scoped_uat`
+**Credentials:** `session_jwt`, `scoped_uat`, `agent_jwt`
 
 **Bearer:** `admit` (target `project_path`; boundaries `project`, `hub`)
 
@@ -1918,6 +2568,7 @@
 ### Tests
 
 - `pkg/hub/authzop:TestCatalogValidation`
+- `pkg/hub:TestAgentProjectReadScopeMatrix_CatalogEntryPoints`
 
 ---
 
@@ -2201,6 +2852,66 @@
 
 ---
 
+## project.membership.rolebinding.replace
+
+**Domain:** project.membership
+
+**Description:** Atomically replace a project-scoped binding of a built-in project role with another built-in project role through the role-binding API
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/admin/role-bindings/replace` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `role_binding_record`; boundaries `project`, `hub`; pinned by `TestAdminRoleBindingReplace_ProjectBuiltIn`)
+
+**Base Permission:** `project.manage`
+
+**Resource Resolver:** project-from-binding
+
+**Effects:** `grant-authority`, `revoke-authority`
+
+### Delegation
+
+- **Kind:** `conditional_on_increase`
+- Actor must hold all permissions in the new role when authority increases (CanDelegate)
+
+**Authority Evaluation:** `proposed_post_state`
+
+### Governance
+
+- **Kind:** peer_superior
+- Routed to ProjectMembershipService.UpdateMemberRole: the governance matrix, direct-owner rule, last-owner guard, and D4 delete-before-create ordering apply.
+
+### Invariants
+
+| ID | Kind | Description | Fail-Closed |
+|----|------|-------------|-------------|
+| direct-user-only-owner | security | project-owner role is direct-user-only | Yes |
+| last-owner-guard | security | Cannot demote the last active direct owner | Yes |
+| single-binding-per-principal | business | CT1 D4: one direct binding per principal per project | No |
+
+### Audit
+
+- **Event Type:** `project_member_role_change`
+- **Context Fields:** actor_id, project_id
+- **Before Fields:** target_principal_id, target_role
+- **After Fields:** target_principal_id, target_role
+- **Atomic:** Yes
+
+**Denial Codes:** `forbidden`, `role_assignment_forbidden`, `target_role_protected`, `last_owner`, `principal_ineligible`, `conflict`
+
+### Tests
+
+- `pkg/hub:TestAdminRoleBindingReplace_ProjectBuiltIn`
+
+---
+
 ## project.visitors.list
 
 **Domain:** project.visitors
@@ -2237,7 +2948,7 @@
 
 **Domain:** project.visitors
 
-**Description:** Grant a user of a trusted issuer visitor access to a project by email; creates the federated account in status pending when none exists
+**Description:** Grant a user or registered workload of a trusted issuer visitor access to a project by email or {issuer, subject}; the email form creates the federated account in status pending when none exists, while the subject form requires an existing active workload account and never creates an account
 
 ### Entry Points
 
@@ -2265,7 +2976,7 @@
 ### Governance
 
 - **Kind:** peer_superior
-- Holders of project.manage_visitors (project owners and admins, and hub admins) grant visitor access; granting also needs every permission of the project-visitor role on the project. A visitor holds no management authority. The issuer must be trusted with allow_visitor_grants and the email must pass its allowed_emails and allowed_domains.
+- Holders of project.manage_visitors (project owners and admins, and hub admins) grant visitor access; granting also needs every permission of the project-visitor role on the project. A visitor holds no management authority. Both forms are gated by federation.project_visitors. For the email form, the issuer must be trusted with allow_visitor_grants and the email must pass its allowed_emails and allowed_domains. For the subject form, (issuer, subject) must already be registered as an active workload account via hub.federatedworkloads.register.
 
 ### Invariants
 
@@ -2277,16 +2988,17 @@
 
 - **Event Type:** `project_visitor_grant`
 - **Context Fields:** actor_id, project_id
-- **After Fields:** visitor_id, issuer, email, not_before, expires_at
+- **After Fields:** visitor_id, principal, issuer, email (person form only), subject, not_before, expires_at
 - **Atomic:** Yes
 
-**Denial Codes:** `forbidden`, `credential_insufficient`, `principal_ineligible`, `conflict`
+**Denial Codes:** `forbidden`, `credential_insufficient`, `principal_ineligible`, `not_found`, `conflict`, `validation_error`
 
 ### Tests
 
 - `pkg/hub:TestProjectVisitors_AddListRemove`
 - `pkg/hub:TestProjectVisitors_GrantNeedsEveryVisitorPermission`
 - `pkg/hub:TestProjectVisitors_AuditFailureLeavesNoChange`
+- `pkg/hub:TestProjectVisitorGrant_SubjectFormAndMarkerSuppression`
 
 ---
 
@@ -2864,7 +3576,7 @@
 
 **Domain:** project
 
-**Description:** Clone a project into a new project owned by the caller. The caller needs project.read on the source and project.create as a collection-level create at the hub scope; a token also needs the project:clone selector
+**Description:** Clone a project into a new project owned by the caller. The caller needs project.update on the source and project.create as a collection-level create at the hub scope; a token also needs the project:clone selector
 
 ### Entry Points
 
@@ -2903,6 +3615,388 @@
 - `pkg/hub/authzop:TestCatalogValidation`
 - `pkg/hub:TestOwnerBindingRequiresCanDelegate`
 - `pkg/hub:TestProjectCloneToken_RequiresSourceReadCloneAndCreate`
+
+---
+
+## project.export
+
+**Domain:** project
+
+**Description:** Inspect export inventory or export a project as a portable .scion-project.tgz template bundle (or manifest YAML). Requires project.update on the source project; a scoped token also needs the project:export selector; user identities only (404 while project.template_bundles is off)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/projects/{id}/export-inventory` |
+| http_route | POST | `/api/v1/projects/{id}/export` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `project_path`; boundaries `project`, `hub`; pinned by `TestProjectBundle_ScopedTokenAuthz`)
+
+**Base Permission:** `project.update`
+
+**Resource Resolver:** project-from-url
+
+**Effects:** `read-one`
+
+**Denial Codes:** `forbidden`, `not_found`
+
+### Tests
+
+- `pkg/hub/authzop:TestCatalogValidation`
+- `pkg/hub:TestProjectBundle_AuthzAndExperimentGate`
+- `pkg/hub:TestProjectBundle_ScopedTokenAuthz`
+
+---
+
+## project.workspacemigrate
+
+**Domain:** project
+
+**Description:** Preview (dryRun), start, or inspect an in-place project workspace mode migration (shared-plain to clone-per-agent). Requires project.update on the project; user identities only (404 while hub.workspace_migration is off)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/projects/{id}/workspace-migrations` |
+| http_route | GET | `/api/v1/projects/{id}/workspace-migrations/latest` |
+| http_route | POST | `/api/v1/projects/{id}/workspace-migrations/{mid}/reincarnate` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `project_path`; boundaries `project`, `hub`; pinned by `TestProjectWorkspaceMigration_FullFlowAndGuards`)
+
+**Base Permission:** `project.update`
+
+**Resource Resolver:** project-from-url
+
+**Effects:** `update-resource`
+
+**Denial Codes:** `forbidden`, `not_found`
+
+### Tests
+
+- `pkg/hub/authzop:TestCatalogValidation`
+- `pkg/hub:TestProjectWorkspaceMigration_FullFlowAndGuards`
+
+---
+
+## hub.workspacemigrate.resolve
+
+**Domain:** hub
+
+**Description:** Resolve a workspace migration stuck in needs_attention by retrying rollback or abandoning the claim. Admin only (hub.maintenance.execute); interactive user sessions only (404 while hub.workspace_migration is off)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/projects/{id}/workspace-migrations/{mid}/resolve` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`
+
+**Bearer:** `session_only` (reason `HOST_OPERATIONS`)
+
+**Base Permission:** `hub.maintenance.execute`
+
+**Resource Resolver:** hub-scoped
+
+**Effects:** `update-resource`
+
+**Denial Codes:** `forbidden`, `not_found`
+
+### Tests
+
+- `pkg/hub/authzop:TestCatalogValidation`
+- `pkg/hub:TestProjectWorkspaceMigration_ResolveAndReconciler`
+
+---
+
+## project.import
+
+**Domain:** project
+
+**Description:** Preview (dryRun) or import a portable .scion-project.tgz template bundle into a new project owned by the caller. Requires hub project.create and project-owner grant coverage; a scoped token also needs the project:import selector; asTemplate additionally requires hub project.clone; importing a pre-start hook additionally requires an interactive session credential and hub project.manage_pre_start_hooks (scoped tokens are refused); user identities only (404 while project.template_bundles is off)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/projects/import` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `hub_collection`; boundaries `hub`; pinned by `TestProjectBundle_ScopedTokenAuthz`)
+
+**Base Permission:** `project.create`
+
+**Resource Resolver:** hub
+
+**Effects:** `create-resource`, `grant-authority`
+
+### Delegation
+
+- **Kind:** `non_amplification`
+- The caller is bound to the project-owner role on the imported project. A credential with a permission ceiling must cover every permission of that role before any write (authorizeProjectOwnerGrant); for other callers project.create gates the grant
+
+### Audit
+
+- **Event Type:** `project_member_add`
+- **Context Fields:** actor_id, project_id
+- **After Fields:** user_id, role
+- **Atomic:** Yes
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub/authzop:TestCatalogValidation`
+- `pkg/hub:TestProjectBundle_AuthzAndExperimentGate`
+- `pkg/hub:TestProjectBundle_ScopedTokenAuthz`
+
+---
+
+## project.import.checklist
+
+**Domain:** project
+
+**Description:** Re-derive the post-import setup checklist (missing required secrets, sensitive env declarations, and unmet Hub requirements) for an imported project (404 while project.template_bundles is off)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/projects/{id}/import-checklist` |
+
+**Principals:** `user`, `agent`
+
+**Credentials:** `session_jwt`, `scoped_uat`, `agent_jwt`
+
+**Bearer:** `admit` (target `project_path`; boundaries `project`, `hub`; pinned by `TestProjectBundle_ImportChecklist_ACF9`)
+
+**Base Permission:** `project.read`
+
+**Resource Resolver:** project-from-url
+
+**Effects:** `read-one`
+
+**Denial Codes:** `forbidden`, `not_found`
+
+### Tests
+
+- `pkg/hub/authzop:TestCatalogValidation`
+- `pkg/hub:TestProjectBundle_ImportChecklist_ACF9`
+
+---
+
+## project.app.get
+
+**Domain:** project
+
+**Description:** Read the Scion Application binding and snapshot metadata for a project (human-only; 404 while project.applications or project.template_bundles is off)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/projects/{id}/app` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `project_path`; boundaries `project`, `hub`; pinned by `TestProjectApp_InstallAndGuards_P81`)
+
+**Base Permission:** `project.read`
+
+**Resource Resolver:** project-from-url
+
+**Effects:** `read-one`
+
+**Denial Codes:** `forbidden`, `not_found`
+
+### Tests
+
+- `pkg/hub/authzop:TestCatalogValidation`
+- `pkg/hub:TestProjectApp_InstallAndGuards_P81`
+
+---
+
+## project.app.upgrade
+
+**Domain:** project
+
+**Description:** Plan or apply a Scion Application upgrade on a bound project (human-only; 404 while project.applications or project.template_bundles is off)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/projects/{id}/app/upgrade` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `project_path`; boundaries `project`, `hub`; pinned by `TestProjectApp_UpgradeAndRollback_AC3_AC4`)
+
+**Base Permission:** `project.update`
+
+**Resource Resolver:** project-from-url
+
+**Effects:** `update-resource`
+
+### Audit
+
+- **Event Type:** `project.app.upgrade`
+- **Context Fields:** actor_id, project_id
+- **Before Fields:** from_commit, from_digest
+- **After Fields:** to_commit, to_digest, hook_changed, bin_changed
+- **Atomic:** No
+- **Non-Atomic Justification:** Structured slog audit event emitted immediately after CAS binding commit (matching project.import and project.app.install).
+
+**Denial Codes:** `forbidden`, `not_found`
+
+### Tests
+
+- `pkg/hub/authzop:TestCatalogValidation`
+- `pkg/hub:TestProjectApp_UpgradeAndRollback_AC3_AC4`
+
+---
+
+## project.app.rollback
+
+**Domain:** project
+
+**Description:** Plan or apply a Scion Application rollback from retained binding history (human-only; 404 while project.applications or project.template_bundles is off)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/projects/{id}/app/rollback` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `project_path`; boundaries `project`, `hub`; pinned by `TestProjectApp_UpgradeAndRollback_AC3_AC4`)
+
+**Base Permission:** `project.update`
+
+**Resource Resolver:** project-from-url
+
+**Effects:** `update-resource`
+
+### Audit
+
+- **Event Type:** `project.app.rollback`
+- **Context Fields:** actor_id, project_id
+- **Before Fields:** from_commit, from_digest
+- **After Fields:** to_commit, to_digest, hook_changed, bin_changed
+- **Atomic:** No
+- **Non-Atomic Justification:** Structured slog audit event emitted immediately after CAS binding commit (matching project.import and project.app.install).
+
+**Denial Codes:** `forbidden`, `not_found`
+
+### Tests
+
+- `pkg/hub/authzop:TestCatalogValidation`
+- `pkg/hub:TestProjectApp_UpgradeAndRollback_AC3_AC4`
+
+---
+
+## project.app.detach
+
+**Domain:** project
+
+**Description:** Detach a Scion Application binding from a project, clearing managed_by on all app rows in one transaction (human-only; 404 while project.applications or project.template_bundles is off)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/projects/{id}/app/detach` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `project_path`; boundaries `project`, `hub`; pinned by `TestProjectApp_AllKindsGuardsAndDetach_AC8`)
+
+**Base Permission:** `project.update`
+
+**Resource Resolver:** project-from-url
+
+**Effects:** `delete-resource`
+
+### Audit
+
+- **Event Type:** `project.app.detach`
+- **Context Fields:** actor_id, project_id
+- **Before Fields:** from_commit, from_digest
+- **Atomic:** No
+- **Non-Atomic Justification:** Structured slog audit event emitted immediately after transactional DetachProjectApp commit (matching project.import and project.app.install).
+
+**Denial Codes:** `forbidden`, `not_found`
+
+### Tests
+
+- `pkg/hub/authzop:TestCatalogValidation`
+- `pkg/hub:TestProjectApp_AllKindsGuardsAndDetach_AC8`
+
+---
+
+## project.app.sync
+
+**Domain:** project
+
+**Description:** Plan or apply a workstation-local Scion Application re-snapshot from disk (human-only; workstation-only; 404 while project.applications or project.template_bundles is off)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/projects/{id}/app/sync` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `project_path`; boundaries `project`, `hub`; pinned by `TestProjectApp_LocalSyncAndHostedRefusal_P85`)
+
+**Base Permission:** `project.update`
+
+**Resource Resolver:** project-from-url
+
+**Effects:** `update-resource`
+
+### Audit
+
+- **Event Type:** `project.app.sync`
+- **Context Fields:** actor_id, project_id
+- **Before Fields:** from_commit, from_digest
+- **After Fields:** to_commit, to_digest, hook_changed, bin_changed
+- **Atomic:** No
+- **Non-Atomic Justification:** Structured slog audit event emitted immediately after CAS binding commit (matching project.import and project.app.upgrade).
+
+**Denial Codes:** `forbidden`, `not_found`
+
+### Tests
+
+- `pkg/hub/authzop:TestCatalogValidation`
+- `pkg/hub:TestProjectApp_LocalSyncAndHostedRefusal_P85`
 
 ---
 
@@ -3095,6 +4189,64 @@
 ### Tests
 
 - `pkg/hub:TestSchedulePause_AdmitsTokenWithUpdateSelector`
+
+---
+
+## schedule.event.run
+
+**Domain:** schedule
+
+**Description:** Trigger an immediate manual run of a recurring schedule of any event type. Inserts a manual scheduled event carrying the caller's live attribution and ceiling without changing the schedule row's cron timing, status, or stored attribution, and fires it (delivering a message, starting an exec run, or dispatching an agent). A user access token needs scheduled_event:update and passes the event type's target checks
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/projects/{projectId}/schedules/{id}/run` |
+
+**Principals:** `user`, `agent`
+
+**Credentials:** `session_jwt`, `scoped_uat`, `agent_jwt`
+
+**Bearer:** `admit` (target `project_path`; boundaries `project`, `hub`)
+
+**Base Permission:** `scheduled_event.update`
+
+**Resource Resolver:** project-from-url
+
+**Effects:** `create-resource`, `grant-authority`, `emit-external-effect`
+
+### Delegation
+
+- **Kind:** `non_amplification`
+- Only the dispatch_agent event type grants authority. Triggering a manual run of any event type records the caller's live initiator attribution and frozen effect ceiling (revisionAuthorityCeiling) on the inserted manual scheduled event row, leaving the schedule row's stored attribution and authorization revision untouched. A dispatch_agent manual run immediately creates an agent with a delegation edge from the caller's recorded principal, after CanDelegate for that principal. A message or exec manual run grants no authority. Effects are listed per operation, not per event type, so grant-authority is listed for the whole operation
+
+### Audit
+
+- **Event Type:** `agent_delegation`
+- **Context Fields:** actor_id
+- **After Fields:** agent_id, can_delegate_result
+- **Atomic:** No
+- **Non-Atomic Justification:** The manual event insert records no mutation audit record: it stores the caller's initiator attribution and frozen effect ceiling on the manual event row (leaving the schedule row untouched). When a dispatch_agent manual run fires, the agent_delegation record is written in the agent-create transaction with the agent row and its delegation edge; message and exec manual runs record their outcome on the manual scheduled event row and write no agent_delegation audit record
+
+### External Effect Policy
+
+- **Delivery:** `fire_and_forget`
+- **Failure Mode:** `log_and_continue`
+- **Idempotency:** manual scheduled event ID; per-replica manualScheduleRuns mutex rejects concurrent manual runs on the same schedule with 409 conflict, and exec runs additionally acquire a DB overlap lease
+- **Retry:** no automatic retry — each manual run fires once (synchronously with context.WithoutCancel, or in a tracked detached goroutine for wake/exec) and records fired/failed status on the manual event row
+- **Auth Before Emit:** Yes
+
+**Denial Codes:** `forbidden`, `conflict`
+
+### Tests
+
+- `pkg/hub:TestScheduleRunNow_UsesRunnerAttributionAndCeilingNotAuthor`
+- `pkg/hub:TestScheduleRunNow_AuthoringCredentialGateRefused`
+- `pkg/hub:TestScheduleRunNow_AuthzAndCrossProjectIsolation`
+- `pkg/hub:TestScheduleRunNow_ExecCaptureOutputAndAuthz`
+- `pkg/hub:TestScheduleRunNow_DispatchAgentAuthzDenied`
+- `pkg/hub:TestScheduleRunNow_MessageAuthzDenied`
 
 ---
 
@@ -3295,6 +4447,121 @@
 
 ---
 
+## webhookendpoint.update
+
+**Domain:** webhookendpoint
+
+**Description:** Update a webhook endpoint's description, status (active/disabled), agent binding, auth mode, signature mode, allowProjectAgents, rate limits, body limit, or replay window. Agent callers may update only endpoints they own (and cannot modify agent binding via PATCH); bound non-owner agents receive 403 and unrelated agents receive 404. Refuses with 409 if the change would drop replay protection while active replay-protected triggers depend on the endpoint
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | PATCH | `/api/v1/projects/{projectId}/webhook-endpoints/{id}` |
+
+**Principals:** `user`, `agent`
+
+**Credentials:** `session_jwt`, `scoped_uat`, `agent_jwt`
+
+**Bearer:** `admit` (target `project_path`; boundaries `project`, `hub`)
+
+**Base Permission:** `webhook_endpoint.update`
+
+**Resource Resolver:** project-from-url
+
+**Effects:** `update-resource`
+
+### Audit
+
+- **Event Type:** `webhook_endpoint_update`
+- **Context Fields:** actor_id, project_id
+- **After Fields:** endpoint_id
+- **Atomic:** Yes
+
+**Denial Codes:** `forbidden`, `not_found`
+
+### Tests
+
+- `pkg/hub:TestWebhookEndpointUpdateAndDisable`
+- `pkg/hub:TestWebhookEndpointBoundAgentAccess`
+- `pkg/hub:TestWebhookEndpointPatch_ReplayProtectionAndLimits`
+- `pkg/hub:TestBearerDispositionMatrix_CatalogEntryPoints`
+
+---
+
+## webhookendpoint.rotatesecret
+
+**Domain:** webhookendpoint
+
+**Description:** Rotate a webhook endpoint's HMAC signing secret, writing version n+1 before bumping secret_version and keeping version n valid for a 24h grace window. Returns the new secret once. Agent callers may rotate only endpoints they own
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/projects/{projectId}/webhook-endpoints/{id}/rotate-secret` |
+
+**Principals:** `user`, `agent`
+
+**Credentials:** `session_jwt`, `scoped_uat`, `agent_jwt`
+
+**Bearer:** `admit` (target `project_path`; boundaries `project`, `hub`)
+
+**Base Permission:** `webhook_endpoint.update`
+
+**Resource Resolver:** project-from-url
+
+**Effects:** `update-resource`
+
+### Audit
+
+- **Event Type:** `webhook_endpoint_rotate_secret`
+- **Context Fields:** actor_id, project_id
+- **After Fields:** endpoint_id
+- **Atomic:** Yes
+
+**Denial Codes:** `forbidden`, `not_found`
+
+### Tests
+
+- `pkg/hub:TestWebhookEndpointSecretRotation_GraceWindowAndMaintenance`
+- `pkg/hub:TestWebhookEndpointBoundAgentAccess`
+- `pkg/hub:TestBearerDispositionMatrix_CatalogEntryPoints`
+
+---
+
+## webhookendpoint.send
+
+**Domain:** webhookendpoint
+
+**Description:** Send an authenticated webhook event to a hub_token-mode endpoint on POST /api/v1/hooks/{id}. Handler-internal entry point: the route itself stays exempt for the anonymous HMAC posture via isWebhookIngressRequest, while requests carrying a credential are validated by UnifiedAuthMiddleware and authorized here via webhookEndpointAccessDecision(send)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| internal_dispatch | — | `authorizeWebhookIngressHubToken:hub_token` |
+
+**Principals:** `user`, `agent`
+
+**Credentials:** `session_jwt`, `scoped_uat`, `agent_jwt`
+
+**Bearer:** `admit` (target `project_path`; boundaries `project`, `hub`)
+
+**Base Permission:** `webhook_endpoint.send`
+
+**Resource Resolver:** project-from-endpoint
+
+**Effects:** `create-resource`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestWebhookIngress_HubTokenAuthMatrix`
+
+---
+
 ## webhookendpoint.delete
 
 **Domain:** webhookendpoint
@@ -3340,7 +4607,7 @@
 
 **Domain:** trigger
 
-**Description:** List triggers or trigger events in a project. Agent callers see only triggers they hold and events received on endpoints they own or fired by triggers they hold (scope=caller)
+**Description:** List triggers, trigger events, or trigger fires in a project. Agent callers see only triggers they hold, fires of triggers they hold, and events received on endpoints they own or fired by triggers they hold (scope=caller)
 
 ### Entry Points
 
@@ -3348,6 +4615,7 @@
 |------|--------|---------|
 | http_route | GET | `/api/v1/projects/{projectId}/triggers` |
 | http_route | GET | `/api/v1/projects/{projectId}/trigger-events` |
+| http_route | GET | `/api/v1/projects/{projectId}/trigger-fires` |
 
 **Principals:** `user`, `agent`
 
@@ -3375,12 +4643,13 @@
 
 **Domain:** trigger
 
-**Description:** Read a trigger definition, a trigger's fire history, or a trigger event in a project. An agent caller reading an event it neither received on its own endpoint nor fired through a trigger it holds receives the same 404 as not-found
+**Description:** Read a trigger definition, a trigger's fire history, a trigger event, or the project's admitted trigger match-rule dialects. An agent caller reading an event it neither received on its own endpoint nor fired through a trigger it holds receives the same 404 as not-found
 
 ### Entry Points
 
 | Kind | Method | Pattern |
 |------|--------|---------|
+| http_route | GET | `/api/v1/projects/{projectId}/triggers/dialects` |
 | http_route | GET | `/api/v1/projects/{projectId}/triggers/{id}` |
 | http_route | GET | `/api/v1/projects/{projectId}/triggers/{id}/history` |
 | http_route | GET | `/api/v1/projects/{projectId}/trigger-events/{id}` |
@@ -3440,11 +4709,44 @@
 
 ---
 
+## trigger.simulate
+
+**Domain:** trigger
+
+**Description:** Dry-run evaluate a project's triggers against a stored trigger event without firing, claiming, or enqueuing. Requires trigger.read on the project and read visibility on the event (agents without visibility on the event receive 404); includeValues defaults to true for users and false for agents
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/projects/{projectId}/triggers/simulate` |
+
+**Principals:** `user`, `agent`
+
+**Credentials:** `session_jwt`, `scoped_uat`, `agent_jwt`
+
+**Bearer:** `admit` (target `project_path`; boundaries `project`, `hub`)
+
+**Base Permission:** `trigger.read`
+
+**Resource Resolver:** project-from-url
+
+**Effects:** `read-one`
+
+**Denial Codes:** `forbidden`, `not_found`
+
+### Tests
+
+- `pkg/hub:TestTriggerSimulate`
+- `pkg/hub:TestBearerDispositionMatrix_CatalogEntryPoints`
+
+---
+
 ## trigger.create
 
 **Domain:** trigger
 
-**Description:** Create an event trigger in a project. Webhook triggers resolve source.id through webhookEndpointAccessDecision(read); GitHub triggers (source.kind=github, source.id="") require hub.github_triggers and an authorized GitHub App association on the project; a github.comment action or a dispatch_agent action with ackComment requires github_trigger.comment (users only in Stage 3; agents cannot author github.comment triggers or ackComment because github_trigger.comment has no agent scope); all actions pass their target checks
+**Description:** Create an event trigger in a project. Webhook triggers resolve source.id through webhookEndpointAccessDecision(read); GitHub triggers (source.kind=github, source.id="") require hub.github_triggers and an authorized GitHub App association on the project; a github.comment action or a dispatch_agent action with ackComment requires github_trigger.comment (users only in Stage 3; agents cannot author github.comment triggers or ackComment because github_trigger.comment has no agent scope); all actions pass their target checks. When hub.rule_proposals is enabled, agent creates outside the keep_direct carve-out return 202 Accepted with a pending rule proposal
 
 ### Entry Points
 
@@ -3467,7 +4769,7 @@
 ### Delegation
 
 - **Kind:** `non_amplification`
-- Authoring a trigger records the author's initiator attribution and frozen effect ceiling (triggerRevisionAuthorityCeiling) on the trigger row. A message trigger grants no authority; a dispatch_agent trigger requires agent.create and CanDelegate within the caller's role ceiling and creates agents bounded by the recorded principal's current authority and frozen ceiling; a github.comment action or a dispatch_agent action with ackComment requires github_trigger.comment (users only in Stage 3; agents are refused because github_trigger.comment has no agent scope)
+- Authoring a trigger records the author's initiator attribution and frozen effect ceiling (triggerRevisionAuthorityCeiling) on the trigger row. A message trigger grants no authority; a dispatch_agent trigger requires agent.create and CanDelegate within the caller's role ceiling and creates agents bounded by the recorded principal's current authority and frozen ceiling (when agentRole is omitted and resolved githubToken is installation, the role resolves via the installation default ladder — project setting defaultInstallationAgentRole (projectSettingDefaultInstallationAgentRole), then hub agent_defaults.default_installation_agent_role, then baseline — capped by existing ceilings and stored with agentRoleSource); a github.comment action or a dispatch_agent action with ackComment requires github_trigger.comment (users only in Stage 3; agents are refused because github_trigger.comment has no agent scope)
 
 **Denial Codes:** `forbidden`, `not_found`
 
@@ -3482,7 +4784,7 @@
 
 **Domain:** trigger
 
-**Description:** Update or resume a trigger in a project. Agents cannot PATCH triggers; resume and dispatch-affecting updates re-validate the source (webhook endpoint read access or authorized GitHub App association) and action target (a github.comment action or a dispatch_agent action with ackComment requires github_trigger.comment, users only in Stage 3) and record the caller's attribution and frozen ceiling
+**Description:** Update or resume a trigger in a project. Agents cannot directly PATCH triggers; resume and dispatch-affecting updates re-validate the source (webhook endpoint read access or authorized GitHub App association) and action target (a github.comment action or a dispatch_agent action with ackComment requires github_trigger.comment, users only in Stage 3) and record the caller's attribution and frozen ceiling. When hub.rule_proposals is enabled, agent PATCHes (and agent resumes outside keep_direct) on readable targets return 202 Accepted with a pending rule proposal
 
 ### Entry Points
 
@@ -3521,7 +4823,7 @@
 
 **Domain:** trigger
 
-**Description:** Pause an event trigger. Pausing only stops future fires, so a user access token with trigger:update is admitted
+**Description:** Pause an event trigger. Pausing only stops future fires, so a user access token with trigger:update is admitted. When hub.rule_proposals is enabled, agent pauses outside keep_direct on readable targets return 202 Accepted with a pending rule proposal
 
 ### Entry Points
 
@@ -3561,7 +4863,7 @@
 
 **Domain:** trigger
 
-**Description:** Delete an event trigger in a project
+**Description:** Delete an event trigger in a project. When hub.rule_proposals is enabled, agent deletes outside keep_direct on readable targets return 202 Accepted with a pending rule proposal
 
 ### Entry Points
 
@@ -3597,6 +4899,160 @@
 
 ---
 
+## trigger.proposals.read
+
+**Domain:** trigger
+
+**Description:** List or inspect rule proposals in a project (gated by hub.rule_proposals). Users need trigger.create (readers without trigger.create cannot view proposed content); proposing agents see only their own proposals. Exec action argv is redacted unless the caller holds live agent.attach on the target
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/projects/{projectId}/rule-proposals` |
+| http_route | GET | `/api/v1/projects/{projectId}/rule-proposals/{id}` |
+
+**Principals:** `user`, `agent`
+
+**Credentials:** `session_jwt`, `scoped_uat`, `agent_jwt`
+
+**Bearer:** `admit` (target `project_path`; boundaries `project`, `hub`)
+
+**Base Permission:** `trigger.create`
+
+**Resource Resolver:** project-from-url
+
+**Effects:** `list-scoped`, `read-one`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestRuleProposals_ReadAndLifecycle`
+- `pkg/hub:TestBearerDispositionMatrix_CatalogEntryPoints`
+
+---
+
+## trigger.proposals.approve
+
+**Domain:** trigger
+
+**Description:** Approve a pending rule proposal in a project (gated by hub.rule_proposals). Users only, holding trigger.create (plus verb permission); atomically verifies digest, base revision and projection digest, re-validates and re-attributes via the shared trigger authoring cores (keeping prior principal on metadata-only edits), applies the stored bytes, and transitions pending to approved. A supplied digest mismatch marks the proposal stale (equivalent to rejecting)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/projects/{projectId}/rule-proposals/{id}/approve` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `project_path`; boundaries `project`, `hub`)
+
+**Base Permission:** `trigger.create`
+
+**Resource Resolver:** project-from-url
+
+**Effects:** `create-resource`, `update-resource`
+
+### Audit
+
+- **Event Type:** `rule_proposal_approve`
+- **Context Fields:** actor_id, project_id
+- **After Fields:** proposal_id, proposer_id, approver_id, decision, content_digest
+- **Atomic:** Yes
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestRuleProposalOracle_ConcurrentApprovalsSingleWinner`
+- `pkg/hub:TestBearerDispositionMatrix_CatalogEntryPoints`
+
+---
+
+## trigger.proposals.reject
+
+**Domain:** trigger
+
+**Description:** Reject a pending rule proposal in a project without mutating any trigger (gated by hub.rule_proposals). Users only, holding trigger.create
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/projects/{projectId}/rule-proposals/{id}/reject` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `project_path`; boundaries `project`, `hub`)
+
+**Base Permission:** `trigger.create`
+
+**Resource Resolver:** project-from-url
+
+**Effects:** `update-resource`
+
+### Audit
+
+- **Event Type:** `rule_proposal_reject`
+- **Context Fields:** actor_id, project_id
+- **After Fields:** proposal_id, proposer_id, approver_id, decision, content_digest
+- **Atomic:** Yes
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestRuleProposals_ReadAndLifecycle`
+- `pkg/hub:TestBearerDispositionMatrix_CatalogEntryPoints`
+
+---
+
+## trigger.proposals.withdraw
+
+**Domain:** trigger
+
+**Description:** Withdraw a pending rule proposal submitted by the calling agent (gated by hub.rule_proposals)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/projects/{projectId}/rule-proposals/{id}/withdraw` |
+
+**Principals:** `agent`
+
+**Credentials:** `agent_jwt`
+
+**Bearer:** `non_user`
+
+**Base Permission:** `trigger.read`
+
+**Resource Resolver:** project-from-url
+
+**Effects:** `update-resource`
+
+### Audit
+
+- **Event Type:** `rule_proposal_withdraw`
+- **Context Fields:** actor_id, project_id
+- **After Fields:** proposal_id, proposer_id, decision, content_digest
+- **Atomic:** Yes
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestRuleProposals_ReadAndLifecycle`
+- `pkg/hub:TestBearerDispositionMatrix_CatalogEntryPoints`
+
+---
+
 ## trigger.fire
 
 **Domain:** trigger
@@ -3608,6 +5064,8 @@
 | Kind | Method | Pattern |
 |------|--------|---------|
 | scheduler_job | — | `triggerDrainer:message` |
+| scheduler_job | — | `triggerRetryDrainer:message` |
+| scheduler_job | — | `sendAgentFireNotification:message` |
 | scheduler_job | — | `triggerDrainer:dispatch_agent` |
 | scheduler_job | — | `triggerDrainer:exec` |
 | scheduler_job | — | `triggerDrainer:github.comment` |
@@ -3778,6 +5236,87 @@
 - `pkg/artifacts:TestPatchRehome`
 - `pkg/artifacts:TestStewardBoundedTable`
 - `pkg/artifacts:TestStewardRaceAnswersNotFound`
+
+---
+
+## artifact.transfer
+
+**Domain:** artifact
+
+**Description:** Transfer ownership of an agent-owned artifact to another agent controlled by the caller in the same project (POST /{id}/transfer; ptone/scion#9337); 404 while hub.artifacts_transfer is off or caller cannot read; requires a user principal with an interactive session or dev credential holding a steward clause (project-owner via artifact.steward, or delegator); live owners require caller control; target must be live, same project, controlled by caller, in good standing, and have a resolvable provenance root
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/artifacts/{id}/transfer` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`
+
+**Bearer:** `session_only` (reason `GOV_PENDING`)
+
+**Base Permission:** `artifact.manage`
+
+**Resource Resolver:** artifact-home-project
+
+**Effects:** `update-resource`, `change-authority`
+
+### Delegation
+
+- **Kind:** `conditional_on_increase`
+- Steward transfers agent-owned artifact to another agent the caller controls in the same project; target agent gains owner write authority and its provenance root becomes the recorded sponsor
+
+**Authority Evaluation:** `before_and_after`
+
+### Audit
+
+- **Event Type:** `artifact_event (owner_transferred)`
+- **Context Fields:** artifact_id, actor_kind, actor_ref, authority
+- **Before Fields:** from, formerSponsor
+- **After Fields:** to, sponsor, keyCleared
+- **Atomic:** Yes
+
+**Denial Codes:** `not_found`, `forbidden`, `transfer_not_allowed`, `owner_live`, `target_ineligible`, `owner_changed`, `key_conflict`
+
+### Tests
+
+- `pkg/artifacts:TestTransferAuthorizationMatrix`
+- `pkg/hub:TestArtifactTransferRoutes`
+
+---
+
+## artifact.transfer.targets
+
+**Domain:** artifact
+
+**Description:** List eligible target agents for ownership transfer of an agent-owned artifact (GET /{id}/transfer-targets; ptone/scion#9337); 404 while hub.artifacts_transfer is off or caller cannot read; same session-only steward and live-owner gates as POST /{id}/transfer
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/artifacts/{id}/transfer-targets` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`
+
+**Bearer:** `session_only` (reason `GOV_PENDING`)
+
+**Base Permission:** `artifact.manage`
+
+**Resource Resolver:** artifact-home-project
+
+**Effects:** `list-scoped`
+
+**Denial Codes:** `not_found`, `forbidden`, `transfer_not_allowed`, `owner_live`
+
+### Tests
+
+- `pkg/artifacts:TestTransferTargetsRoute`
+- `pkg/hub:TestArtifactTransferRoutes`
 
 ---
 
@@ -4195,6 +5734,39 @@
 
 ---
 
+## artifact.review.draft.list
+
+**Domain:** artifact
+
+**Description:** List metadata only for the caller's own saved review drafts across artifacts they can still read and review (ptone/scion#8473); 404 while the hub.artifacts_review_drafts experiment is off; draft bodies, notes and carried text are never returned, and any artifact the caller cannot read or review is omitted so no titles or metadata leak
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/artifacts/review-drafts` |
+
+**Principals:** `user`, `agent`
+
+**Credentials:** `session_jwt`, `scoped_uat`, `agent_jwt`
+
+**Bearer:** `admit` (target `artifact_record`; boundaries `project`, `hub`; pinned by `TestArtifactsReviewDraftsListRoute`)
+
+**Base Permission:** `artifact.create`
+
+**Resource Resolver:** artifact-home-project
+
+**Effects:** `list-scoped`
+
+**Denial Codes:** `not_found`
+
+### Tests
+
+- `pkg/hub:TestArtifactsReviewDraftsListRoute`
+- `pkg/artifacts:TestListReviewDraftsMetadataAndAccess`
+
+---
+
 ## artifact.review.draft.read
 
 **Domain:** artifact
@@ -4270,6 +5842,138 @@
 - `pkg/hub:TestArtifactsReviewDraftsAgentCreatorAndScopedTokenIsolation`
 - `pkg/artifacts:TestReviewDraftAuthorizationOrder`
 - `pkg/artifacts:TestReviewDraftNoContentInLogsOrErrors`
+
+---
+
+## artifact.review.request.list
+
+**Domain:** artifact
+
+**Description:** List review requests on an artifact (ptone/scion#9296, ptone/scion#9307); 404 while the hub.artifacts_review_requests experiment is off or when the caller cannot read the artifact; publishers receive every open request and up to 50 most recent closed ones (with reviewerCanReview and inDraft for open requests when drafts are enabled); other readable callers receive only requests addressed to themselves
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/artifacts/{id}/review-requests` |
+
+**Principals:** `user`, `agent`
+
+**Credentials:** `session_jwt`, `scoped_uat`, `agent_jwt`
+
+**Bearer:** `admit` (target `artifact_record`; boundaries `project`, `hub`; pinned by `TestArtifactsManageAndVersionRoutesUserAccessTokensAreBounded`)
+
+**Base Permission:** `artifact.read`
+
+**Resource Resolver:** artifact-home-project
+
+**Effects:** `list-scoped`
+
+**Denial Codes:** `not_found`
+
+### Tests
+
+- `pkg/hub:TestArtifactsReviewRequestsOnRoutes`
+- `pkg/artifacts:TestListReviewRequestsPublisherAndSelfView`
+
+---
+
+## artifact.review.request.create
+
+**Domain:** artifact
+
+**Description:** Request or remind a review of an artifact from one or more users (ptone/scion#9296, ptone/scion#9306, ptone/scion#9307, ptone/scion#5548); 404 while the hub.artifacts_review_requests experiment is off; requires readableArtifact, publish access (canPublish), credential permission artifact.request_review in the artifact's home scope, and either an interactive user session (403 interactive_session_required for non-interactive user credentials before charging the limiter) or an owning agent in its own home project (403 for non-owning agents or after a move); reviewers who already can review get access=existing, user requesters who may administer raise the reviewer's grant to review (access=raised), and owning agents write a role-gated bounded review grant for reviewers reading via a home-project role (access=bounded, at most 10 bounded grants per artifact); rate limited per requester (30/h users via LimitReviewRequest, 10/h agents via LimitReviewRequestAgent)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/artifacts/{id}/review-requests` |
+
+**Principals:** `user`, `agent`
+
+**Credentials:** `session_jwt`, `agent_jwt`
+
+**Bearer:** `session_only` (reason `INTERACTIVE_STATE`)
+
+**Base Permission:** `artifact.request_review`
+
+**Resource Resolver:** artifact-home-project
+
+**Effects:** `create-resource`, `update-resource`
+
+**Denial Codes:** `not_found`, `forbidden`, `interactive_session_required`, `rate_limited`, `nothing_to_review`
+
+### Tests
+
+- `pkg/hub:TestArtifactsReviewRequestsOnRoutes`
+- `pkg/artifacts:TestReviewRequestsAuthorization`
+
+---
+
+## artifact.review.request.withdraw
+
+**Domain:** artifact
+
+**Description:** Withdraw an open review request on an artifact (ptone/scion#9296, ptone/scion#9307); 404 while the hub.artifacts_review_requests experiment is off, when the caller cannot read the artifact, or when the request does not exist; allowed for the request's requester when their credential permits artifact.request_review in the artifact's home scope (agents may withdraw only requests they made, subject to the same check), or for the artifact owner, admin grantee, or steward via adminAuthorityWith (which requires artifact.manage in the home scope); 409 request_closed if the request is no longer open; raised grants are left in place
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/artifacts/{id}/review-requests/{rid}/withdraw` |
+
+**Principals:** `user`, `agent`
+
+**Credentials:** `session_jwt`, `scoped_uat`, `agent_jwt`
+
+**Bearer:** `admit` (target `artifact_record`; boundaries `project`, `hub`; pinned by `TestArtifactsManageAndVersionRoutesUserAccessTokensAreBounded`)
+
+**Base Permission:** `artifact.request_review`
+
+**Resource Resolver:** artifact-home-project
+
+**Effects:** `update-resource`
+
+**Denial Codes:** `not_found`, `forbidden`, `request_closed`
+
+### Tests
+
+- `pkg/hub:TestArtifactsReviewRequestsOnRoutes`
+- `pkg/artifacts:TestWithdrawReviewRequestPermissionsAndLifecycle`
+
+---
+
+## artifact.review.request.dismiss
+
+**Domain:** artifact
+
+**Description:** Dismiss the caller's own open review request on an artifact with an optional note (ptone/scion#9296, ptone/scion#9306); 404 while the hub.artifacts_review_requests experiment is off, when the caller's credential does not permit artifact.read in the artifact's home scope, or when no open request exists for the caller; session callers who lost read access via role or grant removal can still dismiss and receive only the request row; rate limited per user (LimitReviewRequestDismiss)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/artifacts/{id}/review-request/dismiss` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `self_record`; boundaries `project`, `hub`; pinned by `TestArtifactsReviewRequestsOnRoutes`)
+
+**Base Permission:** `artifact.read`
+
+**Resource Resolver:** artifact-home-project
+
+**Effects:** `update-resource`
+
+**Denial Codes:** `not_found`, `request_closed`, `rate_limited`
+
+### Tests
+
+- `pkg/hub:TestArtifactsReviewRequestsOnRoutes`
+- `pkg/artifacts:TestReviewRequestDismissAndLostReadAndFilters`
 
 ---
 
@@ -4600,6 +6304,7 @@
 | http_route | GET | `/api/v1/projects/{id}/shared-dirs/{name}/archive` |
 | http_route | GET | `/api/v1/projects/{id}/shared-dirs/{name}/files` |
 | http_route | GET | `/api/v1/projects/{id}/shared-dirs/{name}/files/{path}` |
+| http_route | GET | `/api/v1/projects/{id}/shared-dirs/{name}/uploads/{sid}` |
 
 **Principals:** `user`, `agent`
 
@@ -4636,6 +6341,10 @@
 | http_route | PUT | `/api/v1/projects/{id}/shared-dirs/{name}/files/{path}` |
 | http_route | DELETE | `/api/v1/projects/{id}/shared-dirs/{name}/files/{path}` |
 | http_route | DELETE | `/api/v1/projects/{id}/shared-dirs/{name}` |
+| http_route | POST | `/api/v1/projects/{id}/shared-dirs/{name}/uploads` |
+| http_route | PUT | `/api/v1/projects/{id}/shared-dirs/{name}/uploads/{sid}` |
+| http_route | POST | `/api/v1/projects/{id}/shared-dirs/{name}/uploads/{sid}/complete` |
+| http_route | DELETE | `/api/v1/projects/{id}/shared-dirs/{name}/uploads/{sid}` |
 
 **Principals:** `user`, `agent`
 
@@ -4802,38 +6511,6 @@
 
 ---
 
-## project.broadcast
-
-**Domain:** project
-
-**Description:** Broadcast a message to a project's agents. Each recipient is then filtered by agent.message
-
-### Entry Points
-
-| Kind | Method | Pattern |
-|------|--------|---------|
-| http_route | POST | `/api/v1/projects/{id}/broadcast` |
-
-**Principals:** `user`, `agent`
-
-**Credentials:** `session_jwt`, `scoped_uat`, `agent_jwt`
-
-**Bearer:** `admit` (target `project_path`; boundaries `project`, `hub`)
-
-**Base Permission:** `project.read`
-
-**Resource Resolver:** project-from-url
-
-**Effects:** `create-resource`
-
-**Denial Codes:** `forbidden`
-
-### Tests
-
-- `pkg/hub:TestBearerDispositionMatrix_CatalogEntryPoints`
-
----
-
 ## project.metrics.read
 
 **Domain:** project
@@ -4859,6 +6536,102 @@
 **Resource Resolver:** project-from-url
 
 **Effects:** `read-one`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestBearerDispositionMatrix_CatalogEntryPoints`
+
+---
+
+## project.usage.read
+
+**Domain:** project
+
+**Description:** Read a project's Track 1 token usage summary and aggregate meter health (behind tokenomics.usage_ledger)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/projects/{id}/usage` |
+
+**Principals:** `user`, `agent`
+
+**Credentials:** `session_jwt`, `scoped_uat`, `agent_jwt`
+
+**Bearer:** `admit` (target `project_path`; boundaries `project`, `hub`)
+
+**Base Permission:** `project.read`
+
+**Resource Resolver:** project-from-url
+
+**Effects:** `read-one`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestBearerDispositionMatrix_CatalogEntryPoints`
+
+---
+
+## project.usage.budgets.read
+
+**Domain:** project
+
+**Description:** Read a project's raw-token budgets and current window state (behind tokenomics.usage_ledger and tokenomics.token_budgets)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/projects/{id}/usage/budgets` |
+
+**Principals:** `user`, `agent`
+
+**Credentials:** `session_jwt`, `scoped_uat`, `agent_jwt`
+
+**Bearer:** `admit` (target `project_path`; boundaries `project`, `hub`)
+
+**Base Permission:** `project.read`
+
+**Resource Resolver:** project-from-url
+
+**Effects:** `read-one`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestBearerDispositionMatrix_CatalogEntryPoints`
+
+---
+
+## project.usage.budgets.override
+
+**Domain:** project
+
+**Description:** Set or clear an admin override on a raw-token budget state row belonging to this project (either project scope or user_project scope for this project; behind tokenomics.usage_ledger and tokenomics.token_budgets)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/projects/{id}/usage/budgets/{budgetId}:override` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `project_path`; boundaries `project`, `hub`)
+
+**Base Permission:** `project.manage`
+
+**Resource Resolver:** project-from-url
+
+**Effects:** `update-resource`
 
 **Denial Codes:** `forbidden`
 
@@ -4918,11 +6691,11 @@
 
 **Principals:** `user`
 
-**Credentials:** `session_jwt`, `scoped_uat`
+**Credentials:** `session_jwt`
 
-**Bearer:** `admit` (target `project_path`; boundaries `project`, `hub`)
+**Bearer:** `session_only` (reason `GOV_PENDING`)
 
-**Base Permission:** `project.update`
+**Base Permission:** `project.manage_pre_start_hooks`
 
 **Resource Resolver:** project-from-url
 
@@ -4940,6 +6713,7 @@
 ### Tests
 
 - `pkg/hub:TestBearerDispositionMatrix_CatalogEntryPoints`
+- `pkg/hub:TestProjectPreStartHookWrite_ProjectOwnerDenied`
 
 ---
 
@@ -5020,9 +6794,9 @@
 |------|--------|---------|
 | http_route | GET | `/api/v1/projects/{id}/messaging-policy` |
 
-**Principals:** `user`
+**Principals:** `user`, `agent`
 
-**Credentials:** `session_jwt`, `scoped_uat`
+**Credentials:** `session_jwt`, `scoped_uat`, `agent_jwt`
 
 **Bearer:** `admit` (target `project_path`; boundaries `project`, `hub`)
 
@@ -5037,6 +6811,7 @@
 ### Tests
 
 - `pkg/hub:TestBearerDispositionMatrix_CatalogEntryPoints`
+- `pkg/hub:TestAgentProjectReadScopeMatrix_CatalogEntryPoints`
 
 ---
 
@@ -5069,6 +6844,184 @@
 ### Tests
 
 - `pkg/hub:TestProjectMessagingPolicyPut_RequiresSetMessagingPolicySelector`
+
+---
+
+## project.systemoneinstances.read
+
+**Domain:** project
+
+**Description:** Read a project's System One hub instance allowlist (ptone/scion#8045 D1; 404 while hub.system_one is off)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/projects/{id}/system-one/instances` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `project_path`; boundaries `project`, `hub`)
+
+**Base Permission:** `project.read`
+
+**Resource Resolver:** project-from-url
+
+**Effects:** `read-one`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestProjectSystemOneInstances_AuthzMatrixAndExperimentGate`
+
+---
+
+## project.systemoneinstances.manage
+
+**Domain:** project
+
+**Description:** Set, add, or remove entries in a project's System One hub instance allowlist. Caller must hold project.manage_system_one_instances and be an active project owner, project admin, or local unscoped hub admin (ptone/scion#8045 D1; 404 while hub.system_one is off)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | PUT | `/api/v1/projects/{id}/system-one/instances` |
+| http_route | PUT | `/api/v1/projects/{id}/system-one/instances/{name}` |
+| http_route | DELETE | `/api/v1/projects/{id}/system-one/instances/{name}` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `project_path`; boundaries `project`, `hub`; pinned by `TestProjectSystemOneInstances_AuthzMatrixAndExperimentGate`)
+
+**Base Permission:** `project.manage_system_one_instances`
+
+**Resource Resolver:** project-from-url
+
+**Effects:** `update-resource`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestProjectSystemOneInstances_AuthzMatrixAndExperimentGate`
+
+---
+
+## project.systemoneinstances.available
+
+**Domain:** project
+
+**Description:** Read-only discovery summary of Hub System One provider instances (name, adapter, model, enabled, question types, distribution completeness, native metrics, abstains; no secrets or endpoints) for callers who already pass project System One binding authorization (404 unless both hub.system_one and hub.message_policies are on)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/projects/{id}/system-one/available-instances` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `project_path`; boundaries `project`, `hub`; pinned by `TestProjectSystemOneAvailableInstances_AuthzAndNoSecretLeakage`)
+
+**Base Permission:** `project.manage_system_one_instances`
+
+**Resource Resolver:** project-from-url
+
+**Effects:** `list-scoped`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestProjectSystemOneAvailableInstances_AuthzAndNoSecretLeakage`
+
+---
+
+## project.systemone.evaluate
+
+**Domain:** project
+
+**Description:** Run a standalone System One rule evaluation against an opted-in project's hub-credentialed provider instance (ptone/scion#10138; 404 unless both hub.system_one and hub.system_one_evaluate are on; project opt-in and caller-kind policy enforced on top of system_one.evaluate)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/projects/{id}/system-one/evaluations` |
+
+**Principals:** `user`, `agent`
+
+**Credentials:** `session_jwt`, `scoped_uat`, `agent_jwt`
+
+**Bearer:** `admit` (target `project_path`; boundaries `project`, `hub`; pinned by `TestProjectSystemOneEvaluate_StubAuthzAndExperimentGate`)
+
+**Base Permission:** `system_one.evaluate`
+
+**Resource Resolver:** project-from-url
+
+**Effects:** `emit-external-effect`
+
+### Audit
+
+- **Event Type:** `system_one.evaluate`
+- **Context Fields:** project_id, caller_id, caller_kind
+- **After Fields:** eval_id, instance_name, result_class, usage
+- **Atomic:** No
+- **Non-Atomic Justification:** Stateless outbound provider evaluation mutates no hub database state; content-free structured audit event (event_type=system_one_evaluation, audit_action=system_one.evaluate) and usage metrics are emitted after evaluation
+
+### External Effect Policy
+
+- **Delivery:** `at_least_once`
+- **Failure Mode:** `fail_operation`
+- **Idempotency:** ephemeral standalone evaluation invocation (stateless; no automatic retries)
+- **Retry:** single bounded evaluation within server.hub.system_one.max_eval_time
+- **Auth Before Emit:** Yes
+
+**Denial Codes:** `forbidden`, `rate_limited`, `not_found`
+
+### Tests
+
+- `pkg/hub:TestProjectSystemOneEvaluate_StubAuthzAndExperimentGate`
+
+---
+
+## project.systemone.evaluationinstances.list
+
+**Domain:** project
+
+**Description:** List credential-free capability summaries of System One provider instances enabled for standalone evaluation in an opted-in project (ptone/scion#10139; 404 unless both hub.system_one and hub.system_one_evaluate are on; same permission and opt-in/caller-kind policy as evaluate; zero provider calls and zero secret reads)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/projects/{id}/system-one/evaluation-instances` |
+
+**Principals:** `user`, `agent`
+
+**Credentials:** `session_jwt`, `scoped_uat`, `agent_jwt`
+
+**Bearer:** `admit` (target `project_path`; boundaries `project`, `hub`; pinned by `TestProjectSystemOneEvaluationInstances_RefusalMatrixZeroIO`)
+
+**Base Permission:** `system_one.evaluate`
+
+**Resource Resolver:** project-from-url
+
+**Effects:** `list-scoped`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestProjectSystemOneEvaluationInstances_RefusalMatrixZeroIO`
 
 ---
 
@@ -5213,7 +7166,7 @@
 
 **Domain:** project
 
-**Description:** Dry-run an inline or stored project message policy against synthetic sample send facts without persisting or echoing message content. The caller must also be an active project owner, project admin, or local unscoped hub admin (ptone/scion#8047; 404 while hub.message_policies is off)
+**Description:** Evaluate an inline or stored project message policy against sample send facts without persisting decisions or echoing message content. When any step uses the system_one dialect and no synthetic judgments are supplied, performs a live System One provider call (sending selected fields, potentially incurring provider cost, with no automatic replay or retry; requires project.secret_read for project-scoped secrets; rate-limited to 30/min per caller per project per replica, returning 429 rate_limited with Retry-After). CEL-only and synthetic-judgment tests are not rate-limited. The caller must also be an active project owner, project admin, or local unscoped hub admin (ptone/scion#8047, ptone/scion#8048; 404 while hub.message_policies is off)
 
 ### Entry Points
 
@@ -5234,7 +7187,7 @@
 
 **Effects:** `read-one`
 
-**Denial Codes:** `forbidden`
+**Denial Codes:** `forbidden`, `rate_limited`
 
 ### Tests
 
@@ -5386,6 +7339,7 @@
 | http_route | GET | `/api/v1/projects/{id}/workspace/archive` |
 | http_route | GET | `/api/v1/projects/{id}/workspace/files` |
 | http_route | GET | `/api/v1/projects/{id}/workspace/files/{path}` |
+| http_route | GET | `/api/v1/projects/{id}/workspace/uploads/{sid}` |
 
 **Principals:** `user`, `agent`
 
@@ -5421,6 +7375,10 @@
 | http_route | PUT | `/api/v1/projects/{id}/workspace/files/{path}` |
 | http_route | DELETE | `/api/v1/projects/{id}/workspace/files/{path}` |
 | http_route | POST | `/api/v1/projects/{id}/workspace/pull` |
+| http_route | POST | `/api/v1/projects/{id}/workspace/uploads` |
+| http_route | PUT | `/api/v1/projects/{id}/workspace/uploads/{sid}` |
+| http_route | POST | `/api/v1/projects/{id}/workspace/uploads/{sid}/complete` |
+| http_route | DELETE | `/api/v1/projects/{id}/workspace/uploads/{sid}` |
 
 **Principals:** `user`, `agent`
 
@@ -5453,19 +7411,22 @@
 
 **Domain:** project
 
-**Description:** Read a project's GitHub status, GitHub permissions and git identity
+**Description:** Read a project's GitHub integration overview, status, permissions and git identity
 
 ### Entry Points
 
 | Kind | Method | Pattern |
 |------|--------|---------|
+| http_route | GET | `/api/v1/projects/{id}/github` |
 | http_route | GET | `/api/v1/projects/{id}/github-status` |
 | http_route | GET | `/api/v1/projects/{id}/github-permissions` |
 | http_route | GET | `/api/v1/projects/{id}/git-identity` |
+| http_route | GET | `/api/v1/projects/{id}/git/ssh-key` |
+| http_route | GET | `/api/v1/projects/{id}/git/ssh-known-hosts` |
 
-**Principals:** `user`
+**Principals:** `user`, `agent`
 
-**Credentials:** `session_jwt`, `scoped_uat`
+**Credentials:** `session_jwt`, `scoped_uat`, `agent_jwt`
 
 **Bearer:** `admit` (target `project_path`; boundaries `project`, `hub`)
 
@@ -5480,6 +7441,40 @@
 ### Tests
 
 - `pkg/hub:TestBearerDispositionMatrix_CatalogEntryPoints`
+- `pkg/hub:TestAgentProjectReadScopeMatrix_CatalogEntryPoints`
+
+---
+
+## trigger.github.options.read
+
+**Domain:** trigger
+
+**Description:** Read GitHub preset field options (labels, branches, or commands_in_use) for a project behind requireGitHubTriggers
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/projects/{id}/github/options` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `project_path`; boundaries `project`, `hub`)
+
+**Base Permission:** `trigger.create`
+
+**Resource Resolver:** project-from-url
+
+**Effects:** `read-one`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestProjectGitHubOptions_AuthzGatingAndKinds`
+- `pkg/hub:TestProjectGitHubOptions_ScopedTokens`
 
 ---
 
@@ -5538,8 +7533,14 @@
 | http_route | POST | `/api/v1/projects/{id}/github-status` |
 | http_route | PUT | `/api/v1/projects/{id}/github-permissions` |
 | http_route | DELETE | `/api/v1/projects/{id}/github-permissions` |
+| http_route | PUT | `/api/v1/projects/{id}/github-extra-repos` |
+| http_route | DELETE | `/api/v1/projects/{id}/github-extra-repos` |
 | http_route | PUT | `/api/v1/projects/{id}/git-identity` |
 | http_route | DELETE | `/api/v1/projects/{id}/git-identity` |
+| http_route | PUT | `/api/v1/projects/{id}/git/ssh-key` |
+| http_route | DELETE | `/api/v1/projects/{id}/git/ssh-key` |
+| http_route | PUT | `/api/v1/projects/{id}/git/ssh-known-hosts` |
+| http_route | POST | `/api/v1/projects/{id}/git/ssh-known-hosts/scan` |
 
 **Principals:** `user`
 
@@ -5565,6 +7566,122 @@
 ### Tests
 
 - `pkg/hub:TestBearerDispositionMatrix_CatalogEntryPoints`
+
+---
+
+## project.jira.read
+
+**Domain:** project
+
+**Description:** Read a project's unified Jira Cloud link, bindings, sharing summary, and capability flags (agents may read; 404 when hub.jira_integration is off)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/projects/{id}/jira` |
+
+**Principals:** `user`, `agent`
+
+**Credentials:** `session_jwt`, `scoped_uat`, `agent_jwt`
+
+**Bearer:** `admit` (target `project_path`; boundaries `project`, `hub`)
+
+**Base Permission:** `project.read`
+
+**Resource Resolver:** project-from-url
+
+**Effects:** `read-one`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestBearerDispositionMatrix_CatalogEntryPoints`
+- `pkg/hub:TestAgentProjectReadScopeMatrix_CatalogEntryPoints`
+- `pkg/hub:TestJiraLinksAPI_ProjectReadModelAndSharedWith`
+
+---
+
+## project.jira.bindings.write
+
+**Domain:** project
+
+**Description:** Bind or unbind a Jira Cloud project on a Scion project with access proof (project.update or hub.jira.update, interactive session only; 404 when hub.jira_integration is off)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/projects/{id}/jira/bindings` |
+| http_route | DELETE | `/api/v1/projects/{id}/jira/bindings/{jira_project_id}` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`
+
+**Bearer:** `session_only` (reason `CREDENTIAL_MANAGEMENT`)
+
+**Base Permission:** `project.update`
+
+**Resource Resolver:** project-from-url
+
+**Effects:** `create-resource`, `delete-resource`
+
+### Audit
+
+- **Event Type:** `project.jira.binding.write`
+- **Context Fields:** actor_id, project_id
+- **Before Fields:** jira_project_id
+- **Atomic:** No
+- **Non-Atomic Justification:** Binding runs external Atlassian access proof before persisting row and recomputing link status; structured log is emitted on completion
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestBearerDispositionMatrix_CatalogEntryPoints`
+- `pkg/hub:TestJiraLinksAPI_MutatingRoutesSessionOnly`
+
+---
+
+## project.jira.verify
+
+**Domain:** project
+
+**Description:** Re-prove a Scion project's Jira project bindings with its assigned Atlassian service account (project.update or hub.jira.update, interactive session only; 404 when hub.jira_integration is off)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/projects/{id}/jira/verify` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`
+
+**Bearer:** `session_only` (reason `CREDENTIAL_MANAGEMENT`)
+
+**Base Permission:** `project.update`
+
+**Resource Resolver:** project-from-url
+
+**Effects:** `update-resource`
+
+### Audit
+
+- **Event Type:** `project.jira.binding.verify`
+- **Context Fields:** actor_id, project_id
+- **Atomic:** No
+- **Non-Atomic Justification:** Verify runs external Atlassian access proofs and commits per-row binding proof stamps via MutateJiraProjectLink before emitting the mutation audit record
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestBearerDispositionMatrix_CatalogEntryPoints`
+- `pkg/hub:TestJiraLinksAPI_MutatingRoutesSessionOnly`
 
 ---
 
@@ -5672,6 +7789,190 @@
 
 ---
 
+## project.triggersources.jira.read
+
+**Domain:** project
+
+**Description:** Read a project's Jira trigger source settings (triggers_enabled and link presence); requires hub.jira_triggers, hub.jira_integration, and hub.triggers; refuses agent identities
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/projects/{id}/trigger-sources/jira` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `project_path`; boundaries `project`, `hub`)
+
+**Base Permission:** `project.read`
+
+**Resource Resolver:** project-from-url
+
+**Effects:** `read-one`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestProjectJiraTriggerSettings_ScopedTokensAndRBAC`
+
+---
+
+## project.triggersources.jira.update
+
+**Domain:** project
+
+**Description:** Toggle triggers_enabled on a project's Jira link; requires hub.jira_triggers, hub.jira_integration, and hub.triggers; refuses agent identities
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | PUT | `/api/v1/projects/{id}/trigger-sources/jira` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `project_path`; boundaries `project`, `hub`)
+
+**Base Permission:** `project.update`
+
+**Resource Resolver:** project-from-url
+
+**Effects:** `update-resource`
+
+### Audit
+
+- **Event Type:** `project.jira_trigger_settings.update`
+- **Context Fields:** actor_id, project_id
+- **Before Fields:** triggers_enabled
+- **After Fields:** triggers_enabled
+- **Atomic:** Yes
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestProjectJiraTriggerSettings_ScopedTokensAndRBAC`
+
+---
+
+## trigger.chat.bindings.read
+
+**Domain:** trigger
+
+**Description:** List conversation bindings for the chat trigger source in a project (gated by hub.triggers and hub.chat_triggers)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/projects/{id}/trigger-sources/chat/bindings` |
+
+**Principals:** `user`, `agent`
+
+**Credentials:** `session_jwt`, `scoped_uat`, `agent_jwt`
+
+**Bearer:** `admit` (target `project_path`; boundaries `project`, `hub`)
+
+**Base Permission:** `trigger.read`
+
+**Resource Resolver:** project-from-url
+
+**Effects:** `list-scoped`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestChatTriggerBinding_AuthzMatrix`
+
+---
+
+## trigger.chat.bindings.create
+
+**Domain:** trigger
+
+**Description:** Bind a group/topic conversation as a chat trigger source in its project (gated by hub.triggers and hub.chat_triggers; user participants holding trigger.create only; direct conversations refused 409)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/projects/{id}/trigger-sources/chat/bindings` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `project_path`; boundaries `project`, `hub`)
+
+**Base Permission:** `trigger.create`
+
+**Resource Resolver:** project-from-url
+
+**Effects:** `create-resource`
+
+### Audit
+
+- **Event Type:** `trigger.chat.binding.created`
+- **Context Fields:** project_id, conversation_id, binding_id, bound_by
+- **After Fields:** binding_id, conversation_id, bound_by
+- **Atomic:** No
+- **Non-Atomic Justification:** Structured slog audit emitted immediately after binding row commit; binding row itself durably records bound_by and created_at.
+
+**Denial Codes:** `forbidden`, `conflict`
+
+### Tests
+
+- `pkg/hub:TestChatTriggerBinding_AuthzMatrix`
+
+---
+
+## trigger.chat.bindings.delete
+
+**Domain:** trigger
+
+**Description:** Unbind a group/topic conversation from the chat trigger source in a project (gated by hub.triggers and hub.chat_triggers; user participant with trigger.create OR project trigger.delete)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | DELETE | `/api/v1/projects/{id}/trigger-sources/chat/bindings/{bindingId}` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `project_path`; boundaries `project`, `hub`)
+
+**Base Permission:** `trigger.delete`
+
+**Resource Resolver:** project-from-url
+
+**Effects:** `delete-resource`
+
+### Audit
+
+- **Event Type:** `trigger.chat.binding.deleted`
+- **Context Fields:** project_id, conversation_id, binding_id, bound_by
+- **Before Fields:** binding_id, conversation_id
+- **Atomic:** No
+- **Non-Atomic Justification:** Structured slog audit emitted immediately after binding row deletion succeeds.
+
+**Denial Codes:** `forbidden`, `not_found`
+
+### Tests
+
+- `pkg/hub:TestChatTriggerBinding_AuthzMatrix`
+
+---
+
 ## agent.message.send
 
 **Domain:** agent.message
@@ -5724,7 +8025,7 @@
 
 **Domain:** inbox
 
-**Description:** Read the caller's aggregated inbox summary across categories (approvals, waiting agents, artifact reviews, chat, decisions). Interactive web sessions and dev credentials receive the full view; user access tokens with inbox:read receive the token view (approvals marked unavailable, excluded from total). Agents, visitors, federated users, and UATs without inbox:read get 403; unsupported methods get 405; 404 while web.inbox_dashboard is off
+**Description:** Read the caller's aggregated inbox summary across categories (pending_secrets, waiting agents, artifact reviews, chat, decisions). Interactive web sessions and dev credentials receive the full view; user access tokens with inbox:read receive the token view (pending_secrets marked unavailable, excluded from total). Agents, visitors, federated users, and UATs without inbox:read get 403; unsupported methods get 405; 404 while web.inbox_dashboard is off
 
 ### Entry Points
 
@@ -5749,6 +8050,38 @@
 ### Tests
 
 - `pkg/hub:TestUserMeInboxSummary_AuthAndValidation`
+
+---
+
+## inbox.messages.stream
+
+**Domain:** inbox
+
+**Description:** Stream best-effort inbox messages for the authenticated user across conversations over SSE (user.<id>.chat.message, user.<id>.chat.dm, user.<id>.message), carrying each message's per-conversation eventfeed cursor. Admits interactive sessions, dev credentials, user access tokens with inbox:read (each delivered message is additionally checked against the token's REST conversation read rules — agent:read for agent DMs, project:read for project topics, hub boundary for user-to-user DMs and projectless groups, project-boundary containment — every token strips session-only metadata, and streams terminate on token revocation or lost project membership), and project visitors while both federation.project_visitors and hub.mcp_server are enabled (delivering only messages in the visitor's own DMs with agents in projects where the visitor holds an active grant, and terminating on grant revocation or user suspension). Refuses agents, non-visitor federated users, and UATs without inbox:read with 403; unsupported methods get 405; 404 while hub.mcp_server is off
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| sse | GET | `/api/v1/users/me/messages/stream` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `self_record`; boundaries `project`, `hub`; pinned by `TestUserMeMessagesStream_AuthAndExperiment`)
+
+**Base Permission:** `inbox.read`
+
+**Resource Resolver:** self-principal
+
+**Effects:** `list-scoped`
+
+**Denial Codes:** `forbidden`, `not_found`
+
+### Tests
+
+- `pkg/hub:TestUserMeMessagesStream_AuthAndExperiment`
 
 ---
 
@@ -5783,6 +8116,38 @@
 
 - `pkg/hub:TestInboxToken_ProjectBoundaryFiltersMessages`
 - `pkg/hub:TestInboxToken_ProjectMembershipRecheckedOnEveryRequest`
+
+---
+
+## inbox.message.delivery.read
+
+**Domain:** inbox
+
+**Description:** Read the body-free delivery status projection for a message by bare ID (sender, recipient, or conversation reader; experiment hub.message_delivery_status; returns 404 otherwise)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/messages/{id}/delivery` |
+
+**Principals:** `user`, `agent`
+
+**Credentials:** `session_jwt`, `scoped_uat`, `agent_jwt`
+
+**Bearer:** `admit` (target `self_record`; boundaries `project`, `hub`; pinned by `TestMessageDeliveryStatus_AuthzAndExperiment`)
+
+**Base Permission:** `inbox.read`
+
+**Resource Resolver:** message-participant-or-conversation-reader
+
+**Effects:** `read-one`
+
+**Denial Codes:** `not_found`, `forbidden`
+
+### Tests
+
+- `pkg/hub:TestMessageDeliveryStatus_AuthzAndExperiment`
 
 ---
 
@@ -5832,9 +8197,9 @@
 |------|--------|---------|
 | http_route | GET | `/api/v1/message-channels` |
 
-**Principals:** `user`
+**Principals:** `user`, `agent`
 
-**Credentials:** `session_jwt`, `scoped_uat`
+**Credentials:** `session_jwt`, `scoped_uat`, `agent_jwt`
 
 **Bearer:** `admit_self` (self filter `none`; pinned by `TestMessagingStaticMetadata_AnyTokenReads`)
 
@@ -6028,6 +8393,38 @@
 
 ---
 
+## inbox.conversation.message.attachment.download
+
+**Domain:** inbox
+
+**Description:** Download an artifact-backed attachment of a conversation message. Authorizes the message read identically to conversation message get (DM canonical key + cross-project read gate, or group project membership, plus scoped-UAT inbox:read boundary), then checks MayReadAttachments without requiring project:artifact:read; missing or refused attachments answer 404
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/conversations/{id}/messages/{messageId}/attachments/{attachmentId}` |
+
+**Principals:** `user`, `agent`
+
+**Credentials:** `session_jwt`, `scoped_uat`, `agent_jwt`
+
+**Bearer:** `admit` (target `conversation_record`; boundaries `project`, `hub`)
+
+**Base Permission:** `inbox.read`
+
+**Resource Resolver:** conversation-project
+
+**Effects:** `read-one`
+
+**Denial Codes:** `forbidden`, `not_found`
+
+### Tests
+
+- `pkg/hub:TestConversationMessageAttachment_DownloadAuthz`
+
+---
+
 ## inbox.conversation.defaultagent.set
 
 **Domain:** inbox
@@ -6125,6 +8522,121 @@
 ### Tests
 
 - `pkg/hub:TestConversationLeaveToken_RequiresInboxWrite`
+
+---
+
+## inbox.conversation.delete
+
+**Domain:** inbox
+
+**Description:** Soft-delete a native DM (both participants) or project group thread (delegating to DeleteTopic with last-active-thread protection) behind hub.conversation_lifecycle. Human callers only (session or scoped UAT with inbox:write, plus agent:read on the DM peer or project.chat_post on a group); agents are refused with 403 and invisible conversations get 404
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | DELETE | `/api/v1/conversations/{id}` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `self_record`; boundaries `project`, `hub`)
+
+**Base Permission:** `inbox.write`
+
+**Resource Resolver:** self-principal
+
+**Effects:** `delete-resource`
+
+### Audit
+
+- **Event Type:** `inbox.conversation.delete`
+- **Context Fields:** actor_id
+- **Before Fields:** conversation_id
+- **Atomic:** No
+- **Non-Atomic Justification:** Soft-delete records conversations.deleted_at in one transaction; messages remain until chat retention Phase B and lifecycle events publish post-commit
+
+**Denial Codes:** `forbidden`, `not_found`
+
+### Tests
+
+- `pkg/hub:TestConversationLifecycle_DeleteDM_AuthzMatrix`
+- `pkg/hub:TestConversationLifecycle_GroupDelete_AuthzAndLastThread`
+
+---
+
+## inbox.conversation.archive
+
+**Domain:** inbox
+
+**Description:** Archive or unarchive a native DM or project group thread behind hub.conversation_lifecycle (idempotent; enforces last-active-thread protection on group archive). Human callers only (session or scoped UAT with inbox:write, plus agent:read on the DM peer or project.chat_post on a group); agents are refused with 403 and invisible conversations get 404
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/conversations/{id}/archive` |
+| http_route | POST | `/api/v1/conversations/{id}/unarchive` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `self_record`; boundaries `project`, `hub`)
+
+**Base Permission:** `inbox.write`
+
+**Resource Resolver:** self-principal
+
+**Effects:** `update-resource`
+
+**Denial Codes:** `forbidden`, `not_found`
+
+### Tests
+
+- `pkg/hub:TestConversationLifecycle_ArchiveUnarchive_AuthzMatrix`
+
+---
+
+## inbox.conversation.bulk
+
+**Domain:** inbox
+
+**Description:** Preview (default dryRun=true) or execute bulk archive or soft-delete of inactive native DMs or project group threads behind hub.conversation_lifecycle. Human callers only (session or scoped UAT with inbox:write; group kinds also require project:read, project-scoped inbox:write, and project.chat_post). Never acts outside the caller's DMs or the named project, re-checks inactivity inside each item's transaction, and enforces last-active-thread protection per group item
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/conversations/bulk` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `self_record`; boundaries `project`, `hub`)
+
+**Base Permission:** `inbox.write`
+
+**Resource Resolver:** self-principal
+
+**Effects:** `delete-resource`, `update-resource`
+
+### Audit
+
+- **Event Type:** `inbox.conversation.bulk`
+- **Context Fields:** actor_id
+- **Before Fields:** action, inactive_before
+- **Atomic:** No
+- **Non-Atomic Justification:** Bulk runs per-item transactions through the single-item lifecycle service so last-thread or became-active skips do not abort other items; lifecycle events publish per mutated item post-commit
+
+**Denial Codes:** `forbidden`, `not_found`
+
+### Tests
+
+- `pkg/hub:TestConversationLifecycle_Bulk_AuthzMatrix`
+- `pkg/hub:TestConversationLifecycle_Bulk_DirectDryRunExecuteAndScoping`
 
 ---
 
@@ -7069,7 +9581,7 @@
 
 **Domain:** chat
 
-**Description:** Delete a chat thread (soft delete; the last thread of a space stays). Needs project:read on the thread's project; a token also needs inbox:write for it. Then the delete action of chat-thread-access (project.chat_post on the account); a reader without it gets 403 chat_post_denied with details.chat_action delete and reason read_only, and the thread stays
+**Description:** Delete a chat thread via the shared conversationLifecycle service (soft delete; the last active thread of a space stays). Ungated by hub.conversation_lifecycle (archived-aware last-thread rule applies when enabled). Needs project:read on the thread's project; a token also needs inbox:write for it. Then the delete action of chat-thread-access (project.chat_post on the account); a reader without it gets 403 chat_post_denied with details.chat_action delete and reason read_only, and the thread stays
 
 ### Entry Points
 
@@ -8038,7 +10550,7 @@
 
 **Domain:** chat
 
-**Description:** Star a message for the caller (private). The message must be a live message of the conversation named in the body. A thread needs project:read on its project; a DM needs the caller in a user slot of its key. A token also needs inbox:write: a thread's project, or an agent DM's peer agent project with agent:read on the agent, inside its boundary; a DM between users needs a hub boundary. 404 while web.chat_starred_messages is off
+**Description:** Star a message for the caller (private). The message must be a live message of the conversation named in the body. A thread needs project:read on its project; a DM needs the caller in a user slot of its key. A token also needs inbox:write: a thread's project, or an agent DM's peer agent project with agent:read on the agent, inside its boundary; a DM between users needs a hub boundary
 
 ### Entry Points
 
@@ -8072,7 +10584,7 @@
 
 **Domain:** chat
 
-**Description:** Read the current detail of one of the caller's stars. Needs read access to the star's conversation now (project:read for a thread; the caller in a user slot of a DM key); a token also needs inbox:read under the same rule (a thread's or agent DM's project inside its boundary, agent:read on a DM's agent; a hub boundary for a DM between users). 404 while web.chat_starred_messages is off
+**Description:** Read the current detail of one of the caller's stars. Needs read access to the star's conversation now (project:read for a thread; the caller in a user slot of a DM key); a token also needs inbox:read under the same rule (a thread's or agent DM's project inside its boundary, agent:read on a DM's agent; a hub boundary for a DM between users)
 
 ### Entry Points
 
@@ -8106,7 +10618,7 @@
 
 **Domain:** chat
 
-**Description:** Report which of up to 200 messages the caller starred, keeping only live messages in conversations the caller can read now (threads by project:read, DMs by participation); a token keeps only conversations it may read under inbox:read (a thread's or agent DM's project inside its boundary; a hub boundary for a DM between users). 404 while web.chat_starred_messages is off
+**Description:** Report which of up to 200 messages the caller starred, keeping only live messages in conversations the caller can read now (threads by project:read, DMs by participation); a token keeps only conversations it may read under inbox:read (a thread's or agent DM's project inside its boundary; a hub boundary for a DM between users)
 
 ### Entry Points
 
@@ -8140,7 +10652,7 @@
 
 **Domain:** chat
 
-**Description:** List the caller's stars in one conversation (a thread or a DM), newest first, with a sealed cursor. Needs read access to it (project:read for a thread; the caller in a user slot of a DM key); a token also needs inbox:read under the same rule (a thread's or agent DM's project inside its boundary, agent:read on a DM's agent; a hub boundary for a DM between users). 404 while web.chat_starred_messages is off
+**Description:** List the caller's stars in one conversation (a thread or a DM), newest first, with a sealed cursor. Needs read access to it (project:read for a thread; the caller in a user slot of a DM key); a token also needs inbox:read under the same rule (a thread's or agent DM's project inside its boundary, agent:read on a DM's agent; a hub boundary for a DM between users)
 
 ### Entry Points
 
@@ -8174,7 +10686,7 @@
 
 **Domain:** chat
 
-**Description:** List the conversations in which the caller has at least one live star (the Starred rail): one row per conversation with its current name, activity and project, no excerpt or count, sorted by activity or name, with a sealed cursor. Each conversation is kept only while the caller can read it now (project:read for a thread; the caller in a user slot of a DM key); a token keeps only conversations it may read under inbox:read (a thread's or agent DM's project inside its boundary, agent:read on a DM's agent; a hub boundary for a DM between users). An optional projectId must be a project the caller can read. 404 while web.chat_starred_messages is off
+**Description:** List the conversations in which the caller has at least one live star (the Starred rail): one row per conversation with its current name, activity and project, no excerpt or count, sorted by activity or name, with a sealed cursor. Each conversation is kept only while the caller can read it now (project:read for a thread; the caller in a user slot of a DM key); a token keeps only conversations it may read under inbox:read (a thread's or agent DM's project inside its boundary, agent:read on a DM's agent; a hub boundary for a DM between users). An optional projectId must be a project the caller can read
 
 ### Entry Points
 
@@ -8207,7 +10719,7 @@
 
 **Domain:** chat
 
-**Description:** Read only the caller's starred messages of one conversation (?starred=true), in history order with a sealed cursor bound to the conversation, the caller and the filter. Needs the conversation's normal read access (project:read on a thread's project, participation in a DM) and inbox:read: a token needs inbox:read for the thread's or peer agent's project, or a hub boundary for a DM between users. An around target must itself be starred. 404 while web.chat_starred_messages is off, never unfiltered history
+**Description:** Read only the caller's starred messages of one conversation (?starred=true), in history order with a sealed cursor bound to the conversation, the caller and the filter. Needs the conversation's normal read access (project:read on a thread's project, participation in a DM) and inbox:read: a token needs inbox:read for the thread's or peer agent's project, or a hub boundary for a DM between users. An around target must itself be starred
 
 ### Entry Points
 
@@ -8240,7 +10752,7 @@
 
 **Domain:** chat
 
-**Description:** Remove the caller's own star of a message; always 204. No message or conversation lookup; a project token removes only a star whose stored project is inside its boundary. 404 while web.chat_starred_messages is off
+**Description:** Remove the caller's own star of a message; always 204. No message or conversation lookup; a project token removes only a star whose stored project is inside its boundary
 
 ### Entry Points
 
@@ -8269,17 +10781,154 @@
 
 ---
 
+## chat.reaction.add
+
+**Domain:** chat
+
+**Description:** Add a curated emoji reaction to a live message in a native conversation (behind web.chat_reactions). Users need read access (project:read on a thread's project, canonical DM key participation plus DM peer standing check on a DM) and ChatActionReact (project.chat_post on a thread), plus inbox:write for a scoped UAT; agents are authorized by agentThreadPostPolicy on threads and canonical DM participation plus DM peer standing check and cross-project read gate on DMs
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | PUT | `/api/v1/conversations/{id}/messages/{messageId}/reactions/{emoji}` |
+
+**Principals:** `user`, `agent`
+
+**Credentials:** `session_jwt`, `scoped_uat`, `agent_jwt`
+
+**Bearer:** `admit` (target `conversation_record`; boundaries `project`, `hub`)
+
+**Base Permission:** `inbox.write`
+
+**Resource Resolver:** conversation-project
+
+**Effects:** `create-resource`
+
+**Denial Codes:** `forbidden`, `not_found`
+
+### Tests
+
+- `pkg/hub:TestChatReactions_AddRemoveIdempotentAndEnrichment`
+- `pkg/hub:TestChatReactions_AuthzAndErrors`
+- `pkg/hub:TestChatReactions_AgentReactors`
+
+---
+
+## chat.reaction.remove
+
+**Domain:** chat
+
+**Description:** Remove the caller's own emoji reaction from a live message in a native conversation (behind web.chat_reactions). Users need read access (project:read on a thread's project, canonical DM key participation plus DM peer standing check on a DM) and ChatActionReact (project.chat_post on a thread), plus inbox:write for a scoped UAT; agents are authorized by agentThreadPostPolicy on threads and canonical DM participation plus DM peer standing check and cross-project read gate on DMs
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | DELETE | `/api/v1/conversations/{id}/messages/{messageId}/reactions/{emoji}` |
+
+**Principals:** `user`, `agent`
+
+**Credentials:** `session_jwt`, `scoped_uat`, `agent_jwt`
+
+**Bearer:** `admit` (target `conversation_record`; boundaries `project`, `hub`)
+
+**Base Permission:** `inbox.write`
+
+**Resource Resolver:** conversation-project
+
+**Effects:** `update-resource`
+
+**Denial Codes:** `forbidden`, `not_found`
+
+### Tests
+
+- `pkg/hub:TestChatReactions_AddRemoveIdempotentAndEnrichment`
+- `pkg/hub:TestChatReactions_AuthzAndErrors`
+- `pkg/hub:TestChatReactions_AgentReactors`
+
+---
+
+## chat.reaction.list.group
+
+**Domain:** chat
+
+**Description:** List all emoji reactions and every reacting actor (with reactedAt) on a message in a group or thread conversation (behind web.chat_reactions). Authorized identically to reading the target message via authorizeConversationMessageRead: needs project:read on the conversation's project (a projectless group needs participation, and a token needs inbox:read on a hub boundary)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/conversations/{id}/messages/{messageId}/reactions` |
+
+**Principals:** `user`, `agent`
+
+**Credentials:** `session_jwt`, `scoped_uat`, `agent_jwt`
+
+**Bearer:** `admit` (target `conversation_record`; boundaries `project`, `hub`)
+
+**Base Permission:** `project.read`
+
+**Resource Resolver:** conversation-project
+
+**Effects:** `read-one`
+
+**Denial Codes:** `forbidden`, `not_found`
+
+### Tests
+
+- `pkg/hub:TestChatReactions_GetDetailRoute`
+
+---
+
+## chat.reaction.list.direct
+
+**Domain:** chat
+
+**Description:** List all emoji reactions and every reacting actor (with reactedAt) on a message in a direct conversation (behind web.chat_reactions). Authorized identically to reading the target message via authorizeConversationMessageRead: needs participation; a token needs inbox:read for the peer agent's project and agent:read on the peer agent (a direct conversation between users needs inbox:read on a hub boundary)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/conversations/{id}/messages/{messageId}/reactions` |
+
+**Principals:** `user`, `agent`
+
+**Credentials:** `session_jwt`, `scoped_uat`, `agent_jwt`
+
+**Bearer:** `admit` (target `self_record`; boundaries `project`, `hub`)
+
+**Base Permission:** `inbox.read`
+
+**Resource Resolver:** self-principal
+
+**Effects:** `read-one`
+
+**Denial Codes:** `forbidden`, `not_found`
+
+### Tests
+
+- `pkg/hub:TestChatReactions_GetDetailRoute`
+
+---
+
 ## chat.attachment.upload.project
 
 **Domain:** chat
 
-**Description:** Upload chat attachments to a space. Needs project:read on the space's project, a token also inbox:write for it, and then the post action of chat-thread-access (project.chat_post on the account; 403 chat_post_denied without it)
+**Description:** Upload chat attachments to a space (single-request multipart or resumable chunked session behind hub.large_uploads). Needs project:read on the space's project, a token also inbox:write for it, and then the post action of chat-thread-access (project.chat_post on the account; 403 chat_post_denied without it)
 
 ### Entry Points
 
 | Kind | Method | Pattern |
 |------|--------|---------|
 | http_route | POST | `/api/v1/chat/attachments` |
+| http_route | POST | `/api/v1/chat/attachments/uploads` |
+| http_route | PUT | `/api/v1/chat/attachments/uploads/{sid}` |
+| http_route | GET | `/api/v1/chat/attachments/uploads/{sid}` |
+| http_route | POST | `/api/v1/chat/attachments/uploads/{sid}/complete` |
+| http_route | DELETE | `/api/v1/chat/attachments/uploads/{sid}` |
 
 **Principals:** `user`
 
@@ -8298,6 +10947,7 @@
 ### Tests
 
 - `pkg/hub:TestChatProjectUpload_RequiresInboxWriteAndProjectRead`
+- `pkg/hub:TestChatUploads_OwnerScopeBindingAndAuthz`
 
 ---
 
@@ -8305,13 +10955,18 @@
 
 **Domain:** chat
 
-**Description:** Upload project-less chat attachments, reachable only through the messages that reference them. A federated caller is refused. A token needs inbox:write on a hub boundary
+**Description:** Upload project-less chat attachments (single-request multipart or resumable chunked session behind hub.large_uploads), reachable only through the messages that reference them. A federated caller is refused. A token needs inbox:write on a hub boundary
 
 ### Entry Points
 
 | Kind | Method | Pattern |
 |------|--------|---------|
 | http_route | POST | `/api/v1/chat/attachments` |
+| http_route | POST | `/api/v1/chat/attachments/uploads` |
+| http_route | PUT | `/api/v1/chat/attachments/uploads/{sid}` |
+| http_route | GET | `/api/v1/chat/attachments/uploads/{sid}` |
+| http_route | POST | `/api/v1/chat/attachments/uploads/{sid}/complete` |
+| http_route | DELETE | `/api/v1/chat/attachments/uploads/{sid}` |
 
 **Principals:** `user`
 
@@ -8331,6 +10986,7 @@
 
 - `pkg/hub:TestChatProjectlessUpload_RequiresHubBoundary`
 - `pkg/hub:TestChatProfileWrites_FederatedUserRefused`
+- `pkg/hub:TestChatUploads_OwnerScopeBindingAndAuthz`
 
 ---
 
@@ -8632,6 +11288,287 @@
 
 ---
 
+## chat.usersecretrequests.list
+
+**Domain:** chat
+
+**Description:** List open or resolved secret-request cards across the caller's member projects and DMs, with unfiltered open/answerable counts, filtered counts, agent/project facets, sort=recent|project, and cursor pagination. Requires an interactive human session (agents, visitors and UATs get 403); each row requires recipient membership and agent.read on the requesting agent; answerable counts additionally require answering recipient membership and agent.attach. Unsupported methods get 405; 404 while hub.agent_secrets is off
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/users/me/secret-requests` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`
+
+**Bearer:** `session_only` (reason `INTERACTIVE_STATE`)
+
+**Base Permission:** `agent.read`
+
+**Resource Resolver:** project-collection
+
+**Effects:** `list-scoped`
+
+**Denial Codes:** `forbidden`, `not_found`
+
+### Tests
+
+- `pkg/hub:TestUserMeSecretRequests_AuthorizationAndScope`
+
+---
+
+## chat.usercommandrequests.list
+
+**Domain:** chat
+
+**Description:** List open or resolved command-request cards where the caller is the named approver (excluding self-run markdown_block rows), with unfiltered open/answerable counts, filtered counts, agent/project facets, sort=recent|project, and cursor pagination. Requires an interactive human session (agents, visitors, federated callers and UATs get 403); each row requires command-request recipient eligibility matching GET /api/v1/command-requests/{id}. Unsupported methods get 405; 404 while hub.command_requests is off
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/users/me/command-requests` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`
+
+**Bearer:** `session_only` (reason `INTERACTIVE_STATE`)
+
+**Resource Resolver:** self-principal
+
+**Effects:** `list-scoped`
+
+**Denial Codes:** `forbidden`, `not_found`
+
+### Tests
+
+- `pkg/hub:TestUserMeCommandRequests_AuthorizationAndScope`
+
+### Exemptions
+
+- **authentication_only:** The path lists only command requests where approver_user_id equals the authenticated session caller and passes recipient eligibility (matching GET /api/v1/command-requests/{id}); no agent.read permission applies (scope: caller's own approver-scoped command requests) — waives: `base_permission`
+
+---
+
+## chat.commandrequest.read
+
+**Domain:** chat
+
+**Description:** Read a command-request row and its run view (never output), plus the approver's resolved execution container state for the named approver only. Requires an interactive human session and card recipient membership. 404 while hub.command_requests is off
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/command-requests/{id}` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`
+
+**Bearer:** `session_only` (reason `INTERACTIVE_STATE`)
+
+**Base Permission:** `agent.read`
+
+**Resource Resolver:** agent
+
+**Effects:** `read-one`
+
+**Denial Codes:** `forbidden`, `not_found`
+
+### Tests
+
+- `pkg/hub:TestCommandRequests_EndToEnd`
+
+---
+
+## chat.commandrequest.approve
+
+**Domain:** chat
+
+**Description:** Approve a pending command request matching command_sha256, atomically transitioning pending -> approved and inserting a single queued command_runs row for the approver's execution container. Requires an interactive human session, same-origin CSRF check on cookie sessions, recipient membership, named approver match, and an eligible non-stopped execution container. 404 while hub.command_requests is off
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/command-requests/{id}/approve` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`
+
+**Bearer:** `session_only` (reason `INTERACTIVE_STATE`)
+
+**Base Permission:** `agent.attach`
+
+**Resource Resolver:** agent
+
+**Effects:** `create-resource`, `update-resource`, `emit-external-effect`
+
+### Audit
+
+- **Event Type:** `chat.commandrequest.approve`
+- **Context Fields:** actor_id, row_id, agent_id, key, command_sha256
+- **After Fields:** run_id, exec_agent_id
+- **Atomic:** No
+- **Non-Atomic Justification:** Approve CAS and command_runs insert share one transaction; SSE publish, audit event, and async executor launch run post-commit
+
+### External Effect Policy
+
+- **Delivery:** `fire_and_forget`
+- **Failure Mode:** `log_and_continue`
+- **Idempotency:** idempotency_key (optional)
+- **Retry:** repeating the call with the same idempotency_key from the same approver replays the approved run without re-launching
+- **Auth Before Emit:** Yes
+
+**Denial Codes:** `forbidden`, `not_found`, `conflict`
+
+### Tests
+
+- `pkg/hub:TestCommandRequests_EndToEnd`
+
+---
+
+## chat.commandrequest.output
+
+**Domain:** chat
+
+**Description:** Read the captured output tail of an approved command run. Requires an interactive human session, caller == run.approver_user_id, and live agent.attach on exec_agent_id (fails closed if deleted). Sets Cache-Control: no-store and bypasses response compression. 404 while hub.command_requests is off
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/command-requests/{id}/output` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`
+
+**Bearer:** `session_only` (reason `INTERACTIVE_STATE`)
+
+**Base Permission:** `agent.attach`
+
+**Resource Resolver:** agent
+
+**Effects:** `read-one`
+
+### Audit
+
+- **Event Type:** `chat.commandrequest.output`
+- **Context Fields:** actor_id, row_id, run_id, exec_agent_id, command_sha256
+- **Atomic:** No
+- **Non-Atomic Justification:** Read-only output fetch emits output_viewed audit event with metadata only (never output bytes) before writing the response
+
+**Denial Codes:** `forbidden`, `not_found`
+
+### Tests
+
+- `pkg/hub:TestCommandRequestOutput_AuthzAndSharing`
+
+---
+
+## chat.commandrequest.frommessage
+
+**Domain:** chat
+
+**Description:** Create and approve a version-1 command request from a verbatim fenced shell block in an agent-authored chat message, inserting both the approved command_requests row (surface=markdown_block) and the single queued command_runs row in one insert-only transaction. Requires an interactive human session, same-origin CSRF check on cookie sessions, single-addressed-human recipient match, message age < 24 h, verbatim-fence and canonical-hash match, and an eligible non-stopped execution container. 404 while hub.command_requests is off
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/command-requests/from-message` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`
+
+**Bearer:** `session_only` (reason `INTERACTIVE_STATE`)
+
+**Base Permission:** `agent.attach`
+
+**Resource Resolver:** agent
+
+**Effects:** `create-resource`, `emit-external-effect`
+
+### Audit
+
+- **Event Type:** `chat.commandrequest.frommessage`
+- **Context Fields:** actor_id, message_id, agent_id, key, command_sha256
+- **After Fields:** row_id, run_id, exec_agent_id
+- **Atomic:** No
+- **Non-Atomic Justification:** Create-and-approve insert and command_runs insert share one transaction; SSE publish, audit event, and async executor launch run post-commit
+
+### External Effect Policy
+
+- **Delivery:** `fire_and_forget`
+- **Failure Mode:** `log_and_continue`
+- **Idempotency:** idempotency_key (optional)
+- **Retry:** insert-only on version 1; repeating with the same idempotency_key from the same caller replays the approved run, otherwise returns 409 already_resolved with the existing run
+- **Auth Before Emit:** Yes
+
+**Denial Codes:** `forbidden`, `not_found`, `conflict`
+
+### Tests
+
+- `pkg/hub:TestCommandRequests_FromMessage_EndToEnd`
+
+---
+
+## chat.commandrequest.dismiss
+
+**Domain:** chat
+
+**Description:** Dismiss a pending command request with an optional reason (<=500 runes), atomically transitioning pending -> dismissed, notifying the requesting agent via a command-response message, and emitting a dismissed audit event. Requires an interactive human session, same-origin CSRF check on cookie sessions, recipient membership, and named approver match. 404 while hub.command_requests is off
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/command-requests/{id}/dismiss` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`
+
+**Bearer:** `session_only` (reason `INTERACTIVE_STATE`)
+
+**Base Permission:** `agent.attach`
+
+**Resource Resolver:** agent
+
+**Effects:** `update-resource`, `emit-external-effect`
+
+### Audit
+
+- **Event Type:** `chat.commandrequest.dismiss`
+- **Context Fields:** actor_id, row_id, agent_id, key, command_sha256
+- **After Fields:** status
+- **Atomic:** No
+- **Non-Atomic Justification:** Dismiss CAS runs in one transaction; SSE publish, audit event, and best-effort agent notification run post-commit
+
+### External Effect Policy
+
+- **Delivery:** `fire_and_forget`
+- **Failure Mode:** `log_and_continue`
+- **Idempotency:** idempotency_key (optional)
+- **Retry:** repeating dismiss on an already-dismissed request is idempotent and returns the dismissed view without re-notifying
+- **Auth Before Emit:** Yes
+
+**Denial Codes:** `forbidden`, `not_found`, `conflict`
+
+### Tests
+
+- `pkg/hub:TestCommandRequests_DismissAndWithdraw`
+
+---
+
 ## chat.secretrequest.fulfill
 
 **Domain:** chat
@@ -8811,6 +11748,38 @@
 
 ---
 
+## chat.projectdecisions.suggestions
+
+**Domain:** chat
+
+**Description:** Search uncapped decision filter value suggestions (agent, conversation, or by) for a project. Needs project:read on the project, then scopes every candidate to conversations the caller can read (project topics plus the caller's own canonical DMs with project agents; a UAT token includes DMs only with inbox:read). Agents, visitors and non-session/non-UAT credentials get 403; unsupported methods get 405; 404 while web.decisions is off
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/projects/{id}/decisions/suggestions` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `project_path`; boundaries `project`, `hub`; pinned by `TestProjectDecisionSuggestions_AuthzScopeAndExperiments`)
+
+**Base Permission:** `project.read`
+
+**Resource Resolver:** project-from-url
+
+**Effects:** `list-scoped`
+
+**Denial Codes:** `forbidden`, `not_found`
+
+### Tests
+
+- `pkg/hub:TestProjectDecisionSuggestions_AuthzScopeAndExperiments`
+
+---
+
 ## chat.userdecisions.list
 
 **Domain:** chat
@@ -8841,6 +11810,276 @@
 
 - `pkg/hub:TestUserMeDecisions_TokenAndCallerAuthz`
 - `pkg/hub:TestUserMeDecisions_DMPrivacyAndMembershipScope`
+
+---
+
+## chat.userdecisions.suggestions
+
+**Domain:** chat
+
+**Description:** Search uncapped decision filter value suggestions (agent, conversation, or by) across every project the caller is a member of and can read (capped at 200 readable member projects). Filters candidate member projects by project:read (a project-bounded UAT sees only its boundary project; a UAT without project:read gets 200 with empty values), then scopes every candidate to conversations the caller can read (project topics plus the caller's own canonical DMs with project agents; a UAT includes DMs only with inbox:read). Agents, visitors and non-session/non-UAT credentials get 403; unsupported methods get 405; 404 while web.decisions is off
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/users/me/decisions/suggestions` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `project_collection`; boundaries `project`, `hub`; pinned by `TestUserMeDecisionSuggestions_AuthzScopeAndValidation`)
+
+**Base Permission:** `project.read`
+
+**Resource Resolver:** project-collection
+
+**Effects:** `list-scoped`
+
+**Denial Codes:** `forbidden`, `not_found`
+
+### Tests
+
+- `pkg/hub:TestUserMeDecisionSuggestions_AuthzScopeAndValidation`
+
+---
+
+## chat.conversation.decisions.topic
+
+**Domain:** chat
+
+**Description:** List open decision prompts in one chat thread with per-viewer prompt counts (oldest first, capped at 100). Needs project:read on the thread's project (a caller without it gets the missing-thread 404); a token also needs inbox:read for the project. Agents and visitors get 403; unsupported methods get 405; unknown query parameters get 400; 404 while web.decisions is off
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/chat/conversations/{id}/decisions` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `conversation_record`; boundaries `project`, `hub`; pinned by `TestConversationDecisions_Authz`)
+
+**Base Permission:** `inbox.read`
+
+**Resource Resolver:** chat-thread-access
+
+**Effects:** `list-scoped`
+
+**Denial Codes:** `forbidden`, `not_found`
+
+### Tests
+
+- `pkg/hub:TestConversationDecisions_Authz`
+
+---
+
+## chat.conversation.decisions.dm
+
+**Domain:** chat
+
+**Description:** List open decision prompts in one of the caller's DMs with per-viewer prompt counts (oldest first, capped at 100; user-to-user DMs return an empty list). Needs DM participation; a token also needs inbox:read and agent:read on the peer agent under the DM rule. Agents and visitors get 403; unsupported methods get 405; unknown query parameters get 400; 404 while web.decisions is off
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/chat/conversations/{id}/decisions` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `self_record`; boundaries `project`, `hub`; pinned by `TestConversationDecisions_Authz`)
+
+**Base Permission:** `inbox.read`
+
+**Resource Resolver:** self-principal
+
+**Effects:** `list-scoped`
+
+**Denial Codes:** `forbidden`, `not_found`
+
+### Tests
+
+- `pkg/hub:TestConversationDecisions_Authz`
+
+---
+
+## chat.scheduled.list
+
+**Domain:** chat
+
+**Description:** List the caller's own pending, sending and failed scheduled messages in a chat topic or DM. Requires an interactive, unscoped user session (scheduledSendCaller refuses tokens, federated identities, broker-delegated users and agents with 403), plus read access to the topic or DM participation
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/chat/conversations/{id}/scheduled` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`
+
+**Bearer:** `session_only` (reason `INTERACTIVE_STATE`)
+
+**Base Permission:** `inbox.read`
+
+**Resource Resolver:** chat-thread-access
+
+**Effects:** `list-scoped`
+
+**Denial Codes:** `forbidden`, `not_found`
+
+### Tests
+
+- `pkg/hub:TestScheduledSend_PendingVisibleOnlyToSender`
+- `pkg/hub:TestScheduledSend_OutsiderRefused`
+- `pkg/hub:TestScheduledSend_ScopedTokenRefused`
+
+---
+
+## chat.scheduled.create
+
+**Domain:** chat
+
+**Description:** Schedule a chat message to be sent later as the caller in a topic or DM. Requires an interactive, unscoped user session (scheduledSendCaller refuses tokens, federated identities, broker-delegated users and agents with 403), the same conversation send access as a live send (authorizeChatSend), and counts against the sender's chat send allowance and active scheduled-message cap
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/chat/conversations/{id}/scheduled` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`
+
+**Bearer:** `session_only` (reason `INTERACTIVE_STATE`)
+
+**Base Permission:** `inbox.write`
+
+**Resource Resolver:** chat-thread-access
+
+**Effects:** `create-resource`
+
+**Denial Codes:** `forbidden`, `not_found`, `conflict`
+
+### Tests
+
+- `pkg/hub:TestScheduledSend_OutsiderRefused`
+- `pkg/hub:TestScheduledSend_ScopedTokenRefused`
+
+---
+
+## chat.scheduled.cancel
+
+**Domain:** chat
+
+**Description:** Cancel one of the caller's own pending scheduled chat messages in a conversation. Requires an interactive, unscoped user session (scheduledSendCaller); only the sender's own pending row can be cancelled (409 if already claimed or sent)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | DELETE | `/api/v1/chat/conversations/{id}/scheduled/{scheduledId}` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`
+
+**Bearer:** `session_only` (reason `INTERACTIVE_STATE`)
+
+**Base Permission:** `inbox.write`
+
+**Resource Resolver:** self-principal
+
+**Effects:** `delete-resource`
+
+### Audit
+
+- **Event Type:** `chat.scheduled.cancel`
+- **Context Fields:** principal_id, scheduled_message_id, conversation_key, status
+- **Before Fields:** scheduled_message_id, status
+- **Atomic:** No
+- **Non-Atomic Justification:** CancelScheduledMessage commits the status transition before auditScheduledMessage emits the structured audit event
+
+**Denial Codes:** `forbidden`, `not_found`, `conflict`
+
+### Tests
+
+- `pkg/hub:TestScheduledSend_CancelBeforeFire_NeverSent`
+- `pkg/hub:TestScheduledSend_ScopedTokenRefused`
+
+---
+
+## chat.scheduled.sendnow
+
+**Domain:** chat
+
+**Description:** Requeue one of the caller's own missed, interrupted or wake-failed scheduled chat messages for immediate delivery. Requires an interactive, unscoped user session (scheduledSendCaller), conversation send access (authorizeChatSend), and the sender's chat send allowance
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/chat/conversations/{id}/scheduled/{scheduledId}/send-now` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`
+
+**Bearer:** `session_only` (reason `INTERACTIVE_STATE`)
+
+**Base Permission:** `inbox.write`
+
+**Resource Resolver:** chat-thread-access
+
+**Effects:** `update-resource`
+
+**Denial Codes:** `forbidden`, `not_found`, `conflict`
+
+### Tests
+
+- `pkg/hub:TestScheduledSend_SendNowChecks`
+- `pkg/hub:TestScheduledSend_ScopedTokenRefused`
+
+---
+
+## chat.scheduled.dismiss
+
+**Domain:** chat
+
+**Description:** Dismiss one of the caller's own failed scheduled chat messages from the conversation. Requires an interactive, unscoped user session (scheduledSendCaller); only the sender's own row can be dismissed
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/chat/conversations/{id}/scheduled/{scheduledId}/dismiss` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`
+
+**Bearer:** `session_only` (reason `INTERACTIVE_STATE`)
+
+**Base Permission:** `inbox.write`
+
+**Resource Resolver:** self-principal
+
+**Effects:** `update-resource`
+
+**Denial Codes:** `forbidden`, `not_found`, `conflict`
+
+### Tests
+
+- `pkg/hub:TestScheduledSend_Dismiss`
+- `pkg/hub:TestScheduledSend_ScopedTokenRefused`
 
 ---
 
@@ -9055,6 +12294,59 @@
 - `pkg/hub/authzop:TestCatalogValidation`
 - `pkg/hub:TestRoleBindingDeleteToken_SuperAdminBindingDenied`
 - `pkg/hub:TestRoleBindingDeleteToken_SystemBindingNeedsDeleteSelector`
+
+---
+
+## role.binding.replace
+
+**Domain:** role.binding
+
+**Description:** Atomically replace a system-scoped or custom project-scoped role binding in one transaction. Requires role_binding.delete and role_binding.create at hub scope plus CanDelegate on the new role. System-scoped replacements are refused to every token (session only), super-admin replacements enforce session-only credential, CanDelegate on super-admin, self-lockout, and serialized last-admin checks, and constraint-admin downgrades enforce the admin lockout guard.
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/admin/role-bindings/replace` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `hub_instance`; boundaries `hub`)
+
+**Base Permission:** `role_binding.create`
+
+**Resource Resolver:** hub-scoped
+
+**Effects:** `grant-authority`, `revoke-authority`
+
+### Delegation
+
+- **Kind:** `non_amplification`
+- Actor must hold all permissions in the replacement role (CanDelegate), and super-admin delegation authority when replacing a super-admin binding
+
+**Authority Evaluation:** `proposed_post_state`
+
+### Governance
+
+- **Kind:** peer_superior
+- Replacing a constraint-admin or super-admin binding enforces admin lockout and last-admin guards
+
+### Audit
+
+- **Event Type:** `role_binding_replace`
+- **Context Fields:** actor_id
+- **Before Fields:** principal_id, role_name, scope
+- **After Fields:** principal_id, role_name, scope
+- **Atomic:** Yes
+
+**Denial Codes:** `forbidden`, `role_assignment_forbidden`, `conflict`
+
+### Tests
+
+- `pkg/hub/authzop:TestCatalogValidation`
+- `pkg/hub:TestAdminRoleBindingReplace_SystemScopeAndInvariants`
 
 ---
 
@@ -9906,6 +13198,39 @@
 
 ---
 
+## quota.group.budgets.read
+
+**Domain:** quota
+
+**Description:** Read pooled raw-token budgets for a user group (behind tokenomics.usage_ledger and tokenomics.token_budgets). Hub admins (quota.read) and group owners/admins see per-member breakdown; regular effective members see pool totals only
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/groups/{id}/usage/budgets` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `group_record`; boundaries `hub`)
+
+**Base Permission:** `quota.read`
+
+**Resource Resolver:** group-from-url
+
+**Effects:** `read-one`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub/authzop:TestCatalogValidation`
+- `pkg/hub:TestGroupUsageBudgets_ReadAndAuthz`
+
+---
+
 ## group.list
 
 **Domain:** group
@@ -10134,6 +13459,170 @@
 ### Exemptions
 
 - **authentication_only:** The path names the caller's own record, so no resource permission applies to the caller's own profile (scope: caller's own profile fields) — waives: `base_permission`
+
+---
+
+## hub.user.usage.read
+
+**Domain:** hub
+
+**Description:** Read another user's Track 1 token usage summary by billing_user_id (behind tokenomics.usage_ledger). Requires hub.metrics.read on the hub
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/users/{id}/usage` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `hub_instance`; boundaries `hub`)
+
+**Base Permission:** `hub.metrics.read`
+
+**Resource Resolver:** hub-scoped
+
+**Effects:** `read-one`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestBearerDispositionMatrix_CatalogEntryPoints`
+
+---
+
+## user.usage.self.read
+
+**Domain:** user
+
+**Description:** Read the caller's own Track 1 token usage summary through GET /api/v1/users/{id}/usage naming the caller's own user ID (behind tokenomics.usage_ledger). A project-boundary user access token is restricted to its boundary project
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/users/{id}/usage` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit_self` (self filter `boundary_project`; pinned by `TestUserUsageRead_SelfTokenReadsOwn`)
+
+**Resource Resolver:** self-principal
+
+**Effects:** `read-one`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestUserUsageRead_SelfTokenReadsOwn`
+
+### Exemptions
+
+- **authentication_only:** Returns only the caller's own Track 1 token usage; carries no other user's records (scope: caller's own Track 1 token usage only) — waives: `base_permission`
+
+---
+
+## hub.user.usage.budgets.read
+
+**Domain:** hub
+
+**Description:** Read another user's raw-token budgets and current window state (behind tokenomics.usage_ledger and tokenomics.token_budgets). Requires hub.metrics.read on the hub
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/users/{id}/usage/budgets` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `hub_instance`; boundaries `hub`)
+
+**Base Permission:** `hub.metrics.read`
+
+**Resource Resolver:** hub-scoped
+
+**Effects:** `read-one`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestBearerDispositionMatrix_CatalogEntryPoints`
+
+---
+
+## user.usage.budgets.self.read
+
+**Domain:** user
+
+**Description:** Read the caller's own raw-token budgets through GET /api/v1/users/{id}/usage/budgets naming the caller's own user ID (behind tokenomics.usage_ledger and tokenomics.token_budgets). A project-boundary user access token restricts user_project rows to its boundary project
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/users/{id}/usage/budgets` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit_self` (self filter `boundary_project`; pinned by `TestUserUsageBudgetsRead_SelfTokenReadsOwn`)
+
+**Resource Resolver:** self-principal
+
+**Effects:** `read-one`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestUserUsageBudgetsRead_SelfTokenReadsOwn`
+
+### Exemptions
+
+- **authentication_only:** Returns only the caller's own raw-token budgets; carries no other user's records (scope: caller's own raw-token budgets only) — waives: `base_permission`
+
+---
+
+## quota.user.usage.budgets.override
+
+**Domain:** quota
+
+**Description:** Set or clear an admin override on a user's raw-token budget state row (behind tokenomics.usage_ledger and tokenomics.token_budgets). Requires quota.update on the hub
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/users/{id}/usage/budgets/{budgetId}:override` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `hub_instance`; boundaries `hub`)
+
+**Base Permission:** `quota.update`
+
+**Resource Resolver:** hub-scoped
+
+**Effects:** `update-resource`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestBearerDispositionMatrix_CatalogEntryPoints`
 
 ---
 
@@ -10974,6 +14463,7 @@
 | http_route | POST | `/api/v1/telegram/link/verify` |
 | http_route | POST | `/api/v1/discord/link/verify` |
 | http_route | POST | `/api/v1/teams/link/verify` |
+| http_route | POST | `/api/v1/slack/link/verify` |
 
 **Principals:** `user`
 
@@ -11159,7 +14649,7 @@
 
 **Domain:** hub
 
-**Description:** Read server configuration and schema
+**Description:** Read server configuration, schema, and pricing catalog/overrides/aliases
 
 ### Entry Points
 
@@ -11167,6 +14657,13 @@
 |------|--------|---------|
 | http_route | GET | `/api/v1/admin/server-config` |
 | http_route | GET | `/api/v1/admin/server-config/schema` |
+| http_route | GET | `/api/v1/admin/pricing/overrides` |
+| http_route | GET | `/api/v1/admin/pricing/overrides/{id}` |
+| http_route | GET | `/api/v1/admin/pricing/aliases` |
+| http_route | GET | `/api/v1/admin/pricing/aliases/{id}` |
+| http_route | GET | `/api/v1/admin/pricing/catalog` |
+| http_route | POST | `/api/v1/admin/pricing/quote` |
+| http_route | GET | `/api/v1/admin/pricing/export` |
 
 **Principals:** `user`
 
@@ -11202,6 +14699,13 @@
 | http_route | PATCH | `/api/v1/admin/server-config` |
 | http_route | POST | `/api/v1/admin/server-config` |
 | http_route | DELETE | `/api/v1/admin/server-config/sections/{id}` |
+| http_route | POST | `/api/v1/admin/pricing/overrides` |
+| http_route | PUT | `/api/v1/admin/pricing/overrides/{id}` |
+| http_route | DELETE | `/api/v1/admin/pricing/overrides/{id}` |
+| http_route | POST | `/api/v1/admin/pricing/aliases` |
+| http_route | PUT | `/api/v1/admin/pricing/aliases/{id}` |
+| http_route | DELETE | `/api/v1/admin/pricing/aliases/{id}` |
+| http_route | POST | `/api/v1/admin/pricing/import` |
 
 **Principals:** `user`
 
@@ -11220,6 +14724,83 @@
 ### Tests
 
 - `pkg/hub:TestServerConfigUpdate_AuthorityKeysRefuseTokens`
+
+---
+
+## hub.federatedworkloads.list
+
+**Domain:** hub
+
+**Description:** List registered federated workloads or read one by ID. Gated by federation.project_visitors. Requires hub.config.read on system scope with an interactive session, dev credential, or hub-bounded UAT carrying hub_config:read
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/admin/federated-workloads` |
+| http_route | GET | `/api/v1/admin/federated-workloads/{id}` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `hub_instance`; boundaries `hub`)
+
+**Base Permission:** `hub.config.read`
+
+**Resource Resolver:** hub-scoped
+
+**Effects:** `list-scoped`, `read-one`
+
+**Denial Codes:** `forbidden`, `not_found`
+
+### Tests
+
+- `pkg/hub/authzop:TestCatalogValidation`
+- `pkg/hub:TestListAndGetFederatedWorkloads_AuthzAndResponses`
+- `pkg/hub:TestBearerDispositionMatrix_CatalogEntryPoints`
+
+---
+
+## hub.federatedworkloads.register
+
+**Domain:** hub
+
+**Description:** Register a federated workload (trusted issuer, subject) as an active local federated workload account (no grants; project owners grant access separately). Gated by federation.project_visitors. The route guard checks hub.config.read and POST elevates to hub.config.update on system scope, so an interactive session, dev credential, or hub-bounded UAT carrying hub_config:read and hub_config:update is required
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/admin/federated-workloads` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `hub_instance`; boundaries `hub`)
+
+**Base Permission:** `hub.config.update`
+
+**Resource Resolver:** hub-scoped
+
+**Effects:** `create-resource`, `change-principal-status`
+
+### Audit
+
+- **Event Type:** `federated_workload_registered`
+- **Context Fields:** actor_id
+- **Before Fields:** link_state
+- **After Fields:** user_id, issuer, subject, display_name, class
+- **Atomic:** Yes
+
+**Denial Codes:** `forbidden`, `not_found`, `conflict`, `validation_error`
+
+### Tests
+
+- `pkg/hub/authzop:TestCatalogValidation`
+- `pkg/hub:TestRegisterFederatedWorkload_ValidationAndAuthz`
+- `pkg/hub:TestBearerDispositionMatrix_CatalogEntryPoints`
 
 ---
 
@@ -11319,6 +14900,39 @@
 ### Tests
 
 - `pkg/hub:TestAdminChatRetention_TokenRefused`
+
+---
+
+## hub.decisionretention.update
+
+**Domain:** hub
+
+**Description:** Read and update the settled-decision retention settings (session only)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/admin/decision-retention` |
+| http_route | PUT | `/api/v1/admin/decision-retention` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`
+
+**Bearer:** `session_only` (reason `IRREVERSIBLE_CASCADE`)
+
+**Base Permission:** `hub.config.update`
+
+**Resource Resolver:** hub-scoped
+
+**Effects:** `update-resource`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestAdminDecisionRetention_TokenRefused`
 
 ---
 
@@ -11436,6 +15050,7 @@
 | http_route | POST | `/api/v1/admin/maintenance/restart` |
 | http_route | POST | `/api/v1/admin/maintenance/check-updates` |
 | http_route | POST | `/api/v1/admin/maintenance/migrations/{id}/run` |
+| http_route | POST | `/api/v1/admin/attachments/backfill` |
 | http_route | GET | `/api/v1/admin/maintenance/update-available` |
 | http_route | DELETE | `/api/v1/admin/maintenance/update-available` |
 | http_route | GET | `/api/v1/admin/maintenance/update-status` |
@@ -12124,6 +15739,38 @@
 
 ---
 
+## hub.usage.read
+
+**Domain:** hub
+
+**Description:** Read hub-wide Track 1 token usage summary and aggregate meter health across all projects (behind tokenomics.usage_ledger). Distinct from /api/v1/usage/me (quota usage)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/usage` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `hub_instance`; boundaries `hub`)
+
+**Base Permission:** `hub.metrics.read`
+
+**Resource Resolver:** hub-scoped
+
+**Effects:** `read-one`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestBearerDispositionMatrix_CatalogEntryPoints`
+
+---
+
 ## hub.githubapp.read
 
 **Domain:** hub
@@ -12226,6 +15873,987 @@
 ### Tests
 
 - `pkg/hub:TestGitHubAppConfigUpdate_SessionOnlyForTokens`
+
+---
+
+## hub.jira.read
+
+**Domain:** hub
+
+**Description:** Read Jira Cloud site configuration and readiness (404 when hub.jira_integration is off)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/jira` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `hub_instance`; boundaries `hub`)
+
+**Base Permission:** `hub.jira.read`
+
+**Resource Resolver:** hub-scoped
+
+**Effects:** `read-one`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestBearerDispositionMatrix_CatalogEntryPoints`
+
+---
+
+## hub.jira.update
+
+**Domain:** hub
+
+**Description:** Update Jira Cloud site configuration (interactive session only; 404 when hub.jira_integration is off)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | PUT | `/api/v1/jira` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`
+
+**Bearer:** `session_only` (reason `CREDENTIAL_MANAGEMENT`)
+
+**Base Permission:** `hub.jira.update`
+
+**Resource Resolver:** hub-scoped
+
+**Effects:** `update-resource`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestJiraAPI_MutatingRoutesSessionOnly`
+
+---
+
+## hub.jira.delete
+
+**Domain:** hub
+
+**Description:** Disconnect the Jira Cloud site configuration (409 while links exist unless ?force=true; interactive session only; 404 when hub.jira_integration is off)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | DELETE | `/api/v1/jira` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`
+
+**Bearer:** `session_only` (reason `CREDENTIAL_MANAGEMENT`)
+
+**Base Permission:** `hub.jira.update`
+
+**Resource Resolver:** hub-scoped
+
+**Effects:** `delete-resource`
+
+### Audit
+
+- **Event Type:** `jira.site.disconnect`
+- **Context Fields:** actor_id
+- **Before Fields:** site_url, cloud_id
+- **Atomic:** No
+- **Non-Atomic Justification:** Site config persistence (opsettings DB or settings.yaml) writes no link or binding state (site_mismatch is derived at read time); structured audit record is emitted on completion
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestJiraLinksAPI_MutatingRoutesSessionOnly`
+- `pkg/hub:TestJiraSiteAPI_DeleteSite409Force`
+
+---
+
+## hub.jira.project.assign
+
+**Domain:** hub
+
+**Description:** Assign, reassign, or unassign a Hub-pool Atlassian service account on a Scion project (hub.jira.update, interactive session only; 404 when hub.jira_integration is off)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | PUT | `/api/v1/projects/{id}/jira` |
+| http_route | DELETE | `/api/v1/projects/{id}/jira` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`
+
+**Bearer:** `session_only` (reason `CREDENTIAL_MANAGEMENT`)
+
+**Base Permission:** `hub.jira.update`
+
+**Resource Resolver:** project-from-url
+
+**Effects:** `create-resource`, `update-resource`, `delete-resource`
+
+### Audit
+
+- **Event Type:** `jira.project_link.assign`
+- **Context Fields:** actor_id, project_id
+- **Before Fields:** service_account_id, access_level
+- **Atomic:** No
+- **Non-Atomic Justification:** Assignment may re-prove existing Jira project bindings against Atlassian before persisting status; structured log is emitted on completion
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestBearerDispositionMatrix_CatalogEntryPoints`
+- `pkg/hub:TestJiraLinksAPI_MutatingRoutesSessionOnly`
+
+---
+
+## hub.jira.links.list
+
+**Domain:** hub
+
+**Description:** List all Jira-linked Scion projects with their assigned Atlassian service account, access level, bindings, and status (404 when hub.jira_integration is off)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/jira/links` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `hub_instance`; boundaries `hub`)
+
+**Base Permission:** `hub.jira.read`
+
+**Resource Resolver:** hub-scoped
+
+**Effects:** `list-scoped`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestBearerDispositionMatrix_CatalogEntryPoints`
+- `pkg/hub:TestJiraLinksAPI_AdminOverview`
+
+---
+
+## hub.jira.webhook.rotate
+
+**Domain:** hub
+
+**Description:** Rotate the Jira Cloud webhook signing secret (returns the new secret once; interactive session only; 404 when hub.jira_integration is off)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/jira/webhook-secret/rotate` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`
+
+**Bearer:** `session_only` (reason `CREDENTIAL_MANAGEMENT`)
+
+**Base Permission:** `hub.jira.update`
+
+**Resource Resolver:** hub-scoped
+
+**Effects:** `update-resource`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestJiraAPI_MutatingRoutesSessionOnly`
+- `pkg/hub:TestJiraAPI_RotateWebhookSecret`
+
+---
+
+## hub.jira.asa.list
+
+**Domain:** hub
+
+**Description:** List Hub-pool Jira Atlassian service accounts without returning secrets (404 when hub.jira_integration is off)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/jira/service-accounts` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `hub_instance`; boundaries `hub`)
+
+**Base Permission:** `hub.jira.read`
+
+**Resource Resolver:** hub-scoped
+
+**Effects:** `list-scoped`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestBearerDispositionMatrix_CatalogEntryPoints`
+- `pkg/hub:TestJiraASAAPI_CRUDAndVerify`
+
+---
+
+## hub.jira.asa.create
+
+**Domain:** hub
+
+**Description:** Register a Hub-pool Jira Atlassian service account after verifying OAuth credentials (interactive session only; 404 when hub.jira_integration is off)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/jira/service-accounts` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`
+
+**Bearer:** `session_only` (reason `CREDENTIAL_MANAGEMENT`)
+
+**Base Permission:** `hub.jira.update`
+
+**Resource Resolver:** hub-scoped
+
+**Effects:** `create-resource`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestJiraASAAPI_MutatingRoutesSessionOnly`
+- `pkg/hub:TestJiraASAAPI_CRUDAndVerify`
+
+---
+
+## hub.jira.asa.update
+
+**Domain:** hub
+
+**Description:** Update a Hub-pool Jira Atlassian service account name or rotate credentials (interactive session only; 404 when hub.jira_integration is off)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | PUT | `/api/v1/jira/service-accounts/{id}` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`
+
+**Bearer:** `session_only` (reason `CREDENTIAL_MANAGEMENT`)
+
+**Base Permission:** `hub.jira.update`
+
+**Resource Resolver:** hub-scoped
+
+**Effects:** `update-resource`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestJiraASAAPI_MutatingRoutesSessionOnly`
+- `pkg/hub:TestJiraASAAPI_CRUDAndVerify`
+
+---
+
+## hub.jira.asa.delete
+
+**Domain:** hub
+
+**Description:** Delete a Hub-pool Jira Atlassian service account and its hub-scoped secrets (interactive session only; 404 when hub.jira_integration is off)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | DELETE | `/api/v1/jira/service-accounts/{id}` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`
+
+**Bearer:** `session_only` (reason `CREDENTIAL_MANAGEMENT`)
+
+**Base Permission:** `hub.jira.update`
+
+**Resource Resolver:** hub-scoped
+
+**Effects:** `delete-resource`
+
+### Audit
+
+- **Event Type:** `jira.service_account.delete`
+- **Context Fields:** actor_id
+- **Before Fields:** asa_id, asa_name
+- **Atomic:** No
+- **Non-Atomic Justification:** ASA row deletion in the store and hub-scoped internal secret removal in the secret backend span two stores; structured audit log is emitted on completion
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestJiraASAAPI_MutatingRoutesSessionOnly`
+- `pkg/hub:TestJiraASAAPI_CRUDAndVerify`
+
+---
+
+## hub.jira.asa.verify
+
+**Domain:** hub
+
+**Description:** Re-verify a Hub-pool Jira Atlassian service account against Atlassian OAuth, Jira myself, and Rovo MCP (interactive session only; 404 when hub.jira_integration is off)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/jira/service-accounts/{id}/verify` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`
+
+**Bearer:** `session_only` (reason `CREDENTIAL_MANAGEMENT`)
+
+**Base Permission:** `hub.jira.update`
+
+**Resource Resolver:** hub-scoped
+
+**Effects:** `update-resource`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestJiraASAAPI_MutatingRoutesSessionOnly`
+- `pkg/hub:TestJiraASAAPI_CRUDAndVerify`
+
+---
+
+## hub.scim.config.read
+
+**Domain:** hub
+
+**Description:** Read effective SCIM 2.0 provisioning configuration (super-admin only; 404 when hub.scim_provisioning is off)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/admin/scim/config` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `hub_instance`; boundaries `hub`)
+
+**Base Permission:** `hub.scim.read`
+
+**Resource Resolver:** hub-scoped
+
+**Effects:** `read-one`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestSCIMAdminAPI_ConfigAndRBAC`
+
+---
+
+## hub.scim.config.update
+
+**Domain:** hub
+
+**Description:** Update SCIM 2.0 provisioning configuration (super-admin, interactive session only; 404 when hub.scim_provisioning is off)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | PUT | `/api/v1/admin/scim/config` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`
+
+**Bearer:** `session_only` (reason `CREDENTIAL_MANAGEMENT`)
+
+**Base Permission:** `hub.scim.update`
+
+**Resource Resolver:** hub-scoped
+
+**Effects:** `update-resource`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestSCIMAdminAPI_ConfigAndRBAC`
+
+---
+
+## hub.scim.tokens.list
+
+**Domain:** hub
+
+**Description:** List SCIM 2.0 bearer token metadata without secrets (super-admin only; 404 when hub.scim_provisioning is off)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/admin/scim/tokens` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit` (target `hub_instance`; boundaries `hub`)
+
+**Base Permission:** `hub.scim.read`
+
+**Resource Resolver:** hub-scoped
+
+**Effects:** `list-scoped`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestSCIMAdminAPI_TokenLifecycleAndIsolation`
+
+---
+
+## hub.scim.tokens.create
+
+**Domain:** hub
+
+**Description:** Mint a new SCIM 2.0 bearer token returning the plaintext token once (super-admin, interactive session only; 404 when hub.scim_provisioning is off)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/admin/scim/tokens` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`
+
+**Bearer:** `session_only` (reason `CREDENTIAL_MANAGEMENT`)
+
+**Base Permission:** `hub.scim.update`
+
+**Resource Resolver:** hub-scoped
+
+**Effects:** `mint-credential`
+
+### Governance
+
+- **Kind:** peer_superior
+- Only a hub super-admin with an interactive session may mint SCIM 2.0 bearer tokens; active cap and maximum expiry are enforced atomically in WithTx
+
+### Audit
+
+- **Event Type:** `scim_token_create`
+- **Context Fields:** actor_id
+- **After Fields:** id, prefix, expires_at
+- **Atomic:** Yes
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestSCIMAdminAPI_TokenLifecycleAndIsolation`
+
+---
+
+## hub.scim.tokens.revoke
+
+**Domain:** hub
+
+**Description:** Revoke a SCIM 2.0 bearer token (super-admin, interactive session only; 404 when hub.scim_provisioning is off)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/admin/scim/tokens/{id}/revoke` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`
+
+**Bearer:** `session_only` (reason `CREDENTIAL_MANAGEMENT`)
+
+**Base Permission:** `hub.scim.update`
+
+**Resource Resolver:** hub-scoped
+
+**Effects:** `revoke-authority`
+
+### Governance
+
+- **Kind:** peer_superior
+- Only a hub super-admin with an interactive session may revoke SCIM 2.0 bearer tokens
+
+### Audit
+
+- **Event Type:** `scim_token_revoke`
+- **Context Fields:** actor_id
+- **Before Fields:** id, prefix, revoked
+- **After Fields:** id, prefix, revoked
+- **Atomic:** Yes
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestSCIMAdminAPI_TokenLifecycleAndIsolation`
+
+---
+
+## hub.scim.tokens.delete
+
+**Domain:** hub
+
+**Description:** Permanently delete a SCIM 2.0 bearer token (super-admin, interactive session only; 404 when hub.scim_provisioning is off)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | DELETE | `/api/v1/admin/scim/tokens/{id}` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`
+
+**Bearer:** `session_only` (reason `CREDENTIAL_MANAGEMENT`)
+
+**Base Permission:** `hub.scim.update`
+
+**Resource Resolver:** hub-scoped
+
+**Effects:** `revoke-authority`
+
+### Governance
+
+- **Kind:** peer_superior
+- Only a hub super-admin with an interactive session may permanently delete SCIM 2.0 bearer tokens
+
+### Audit
+
+- **Event Type:** `scim_token_delete`
+- **Context Fields:** actor_id
+- **Before Fields:** id, prefix, revoked
+- **Atomic:** Yes
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestSCIMAdminAPI_TokenLifecycleAndIsolation`
+
+---
+
+## hub.scim.discovery.read
+
+**Domain:** hub
+
+**Description:** Read SCIM 2.0 ServiceProviderConfig, ResourceTypes, and Schemas discovery metadata (SCIM bearer token only; 404 when disabled)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/scim/v2/ServiceProviderConfig` |
+| http_route | GET | `/scim/v2/ResourceTypes` |
+| http_route | GET | `/scim/v2/ResourceTypes/{id}` |
+| http_route | GET | `/scim/v2/Schemas` |
+| http_route | GET | `/scim/v2/Schemas/{id}` |
+
+**Principals:** `system`
+
+**Credentials:** `scim_token`
+
+**Bearer:** `non_user`
+
+**Resource Resolver:** scim-discovery
+
+**Effects:** `read-one`
+
+**Denial Codes:** `credential_insufficient`, `not_found`, `rate_limited`
+
+### Tests
+
+- `pkg/hub:TestSCIMEndpoints_DiscoveryAndAuth`
+
+### Exemptions
+
+- **route_guarded:** SCIM 2.0 endpoints are authenticated exclusively by UnifiedAuthMiddleware Step 0 scion_scim_* bearer tokens and RouteSCIM; no user RBAC permission applies (scope: /scim/v2/* discovery) — waives: `base_permission`
+
+---
+
+## hub.scim.users.read
+
+**Domain:** hub
+
+**Description:** List, filter, or read human users via SCIM 2.0 (excludes test identities, federated accounts, and DevUserID; SCIM bearer token only)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/scim/v2/Users` |
+| http_route | GET | `/scim/v2/Users/{id}` |
+
+**Principals:** `system`
+
+**Credentials:** `scim_token`
+
+**Bearer:** `non_user`
+
+**Resource Resolver:** scim-human-user
+
+**Effects:** `list-scoped`, `read-one`
+
+**Denial Codes:** `credential_insufficient`, `not_found`, `rate_limited`
+
+### Tests
+
+- `pkg/hub:TestSCIMEndpoints_UsersLifecycleAndOffboarding`
+
+### Exemptions
+
+- **route_guarded:** SCIM 2.0 endpoints are authenticated exclusively by UnifiedAuthMiddleware Step 0 scion_scim_* bearer tokens and RouteSCIM; human-only visibility is enforced in scimserver (scope: /scim/v2/Users read) — waives: `base_permission`
+
+---
+
+## hub.scim.users.create
+
+**Domain:** hub
+
+**Description:** Provision a new non-privileged human user via SCIM 2.0 (refuses admin_emails, PlatformAuthSA, ProxyDriverPrincipals, and reserved test/federated emails)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/scim/v2/Users` |
+
+**Principals:** `system`
+
+**Credentials:** `scim_token`
+
+**Bearer:** `non_user`
+
+**Resource Resolver:** scim-human-user
+
+**Effects:** `create-resource`
+
+### Audit
+
+- **Event Type:** `scim_user_provision`
+- **Context Fields:** actor_id
+- **After Fields:** role, status, scim_managed
+- **Atomic:** Yes
+
+**Denial Codes:** `credential_insufficient`, `forbidden`, `conflict`, `rate_limited`
+
+### Tests
+
+- `pkg/hub:TestSCIMEndpoints_UsersLifecycleAndOffboarding`
+
+### Exemptions
+
+- **route_guarded:** SCIM 2.0 provisioning uses scion_scim_* bearer auth and enforces non-amplification (member/viewer only, reserved email blocks) in scimserver (scope: /scim/v2/Users create) — waives: `base_permission`
+
+---
+
+## hub.scim.users.update
+
+**Domain:** hub
+
+**Description:** Update, rename, reactivate (non-privileged only), or harden-deactivate a human user via SCIM 2.0 PUT/PATCH (enforces last-super-admin and constraint-admin lockout guards, increments session generation, revokes PATs, and invalidates ProxyUserCache across replicas)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | PUT | `/scim/v2/Users/{id}` |
+| http_route | PATCH | `/scim/v2/Users/{id}` |
+
+**Principals:** `system`
+
+**Credentials:** `scim_token`
+
+**Bearer:** `non_user`
+
+**Resource Resolver:** scim-human-user
+
+**Effects:** `update-resource`, `change-principal-status`
+
+**Authority Evaluation:** `proposed_post_state`
+
+### Audit
+
+- **Event Type:** `scim_user_update`
+- **Context Fields:** actor_id
+- **Before Fields:** status
+- **After Fields:** status
+- **Atomic:** Yes
+
+**Denial Codes:** `credential_insufficient`, `forbidden`, `not_found`, `conflict`, `rate_limited`
+
+### Tests
+
+- `pkg/hub:TestSCIMEndpoints_UsersLifecycleAndOffboarding`
+
+### Exemptions
+
+- **route_guarded:** SCIM 2.0 updates use scion_scim_* bearer auth and enforce break-glass deactivation, no admin email/reactivation mutation, and last-admin lockout guards in scimserver (scope: /scim/v2/Users update/deactivate) — waives: `base_permission`
+
+---
+
+## hub.scim.users.delete
+
+**Domain:** hub
+
+**Description:** Deactivate or safe-delete a human user via SCIM 2.0 DELETE (refuses privileged/system-binding users in safe_delete mode; fail-safe suspends and revokes sessions/PATs when blocked by active agents or sole project ownership)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | DELETE | `/scim/v2/Users/{id}` |
+
+**Principals:** `system`
+
+**Credentials:** `scim_token`
+
+**Bearer:** `non_user`
+
+**Resource Resolver:** scim-human-user
+
+**Effects:** `delete-resource`, `change-principal-status`
+
+**Authority Evaluation:** `proposed_post_state`
+
+### Audit
+
+- **Event Type:** `scim_user_delete`
+- **Context Fields:** actor_id
+- **Before Fields:** role, status
+- **After Fields:** status, deleted
+- **Atomic:** Yes
+
+**Denial Codes:** `credential_insufficient`, `forbidden`, `not_found`, `conflict`, `rate_limited`
+
+### Tests
+
+- `pkg/hub:TestSCIMEndpoints_UsersLifecycleAndOffboarding`
+
+### Exemptions
+
+- **route_guarded:** SCIM 2.0 delete uses scion_scim_* bearer auth and reuses deleteUserRowCascadeModeTx with tokenDeleteBindingsCheck plus fail-safe offboarding (scope: /scim/v2/Users delete) — waives: `base_permission`
+
+---
+
+## hub.scim.groups.read
+
+**Domain:** hub
+
+**Description:** List, filter, or read SCIM-eligible explicit groups (excludes project_agents, project:*:members, and hub-members; honors excludedAttributes=members)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/scim/v2/Groups` |
+| http_route | GET | `/scim/v2/Groups/{id}` |
+
+**Principals:** `system`
+
+**Credentials:** `scim_token`
+
+**Bearer:** `non_user`
+
+**Resource Resolver:** scim-explicit-group
+
+**Effects:** `list-scoped`, `read-one`
+
+**Denial Codes:** `credential_insufficient`, `not_found`, `rate_limited`
+
+### Tests
+
+- `pkg/hub:TestSCIMEndpoints_GroupsGovernanceAndSync`
+
+### Exemptions
+
+- **route_guarded:** SCIM 2.0 group reads use scion_scim_* bearer auth and expose only SCIM-eligible explicit groups (scope: /scim/v2/Groups read) — waives: `base_permission`
+
+---
+
+## hub.scim.groups.create
+
+**Domain:** hub
+
+**Description:** Create a SCIM-managed explicit group with optional validated human members (owner_id NULL, quota-checked)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/scim/v2/Groups` |
+
+**Principals:** `system`
+
+**Credentials:** `scim_token`
+
+**Bearer:** `non_user`
+
+**Resource Resolver:** scim-explicit-group
+
+**Effects:** `create-resource`
+
+### Audit
+
+- **Event Type:** `scim_group_create`
+- **Context Fields:** actor_id
+- **After Fields:** slug, member_count, scim_managed
+- **Atomic:** Yes
+
+**Denial Codes:** `credential_insufficient`, `conflict`, `rate_limited`
+
+### Tests
+
+- `pkg/hub:TestSCIMEndpoints_GroupsGovernanceAndSync`
+
+### Exemptions
+
+- **route_guarded:** SCIM 2.0 group creation uses scion_scim_* bearer auth and enforces flat human members and group member quotas (scope: /scim/v2/Groups create) — waives: `base_permission`
+
+---
+
+## hub.scim.groups.update
+
+**Domain:** hub
+
+**Description:** Replace or patch an eligible group and its human user memberships via SCIM 2.0 (enforces ancestor-aware non-amplification closure and access-constraint TOCTOU guard, preserves agent/child-group rows and retained member roles, protects last owner)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | PUT | `/scim/v2/Groups/{id}` |
+| http_route | PATCH | `/scim/v2/Groups/{id}` |
+
+**Principals:** `system`
+
+**Credentials:** `scim_token`
+
+**Bearer:** `non_user`
+
+**Resource Resolver:** scim-explicit-group
+
+**Effects:** `update-resource`
+
+**Authority Evaluation:** `proposed_post_state`
+
+### Audit
+
+- **Event Type:** `scim_group_update`
+- **Context Fields:** actor_id
+- **After Fields:** added_count, removed_count
+- **Atomic:** Yes
+
+**Denial Codes:** `credential_insufficient`, `forbidden`, `not_found`, `conflict`, `rate_limited`
+
+### Tests
+
+- `pkg/hub:TestSCIMEndpoints_GroupsGovernanceAndSync`
+
+### Exemptions
+
+- **route_guarded:** SCIM 2.0 group sync uses scion_scim_* bearer auth and enforces ancestor-aware system-binding/access-constraint refusal and TOCTOU recheckGroupClosureTx (scope: /scim/v2/Groups update/patch) — waives: `base_permission`
+
+---
+
+## hub.scim.groups.delete
+
+**Domain:** hub
+
+**Description:** Delete a SCIM-eligible explicit group (enforces ancestor-aware non-amplification closure and access-constraint TOCTOU guard, fires group-change loss and cache invalidations)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | DELETE | `/scim/v2/Groups/{id}` |
+
+**Principals:** `system`
+
+**Credentials:** `scim_token`
+
+**Bearer:** `non_user`
+
+**Resource Resolver:** scim-explicit-group
+
+**Effects:** `delete-resource`
+
+**Authority Evaluation:** `proposed_post_state`
+
+### Audit
+
+- **Event Type:** `scim_group_delete`
+- **Context Fields:** actor_id
+- **Before Fields:** slug, member_count
+- **Atomic:** Yes
+
+**Denial Codes:** `credential_insufficient`, `forbidden`, `not_found`, `conflict`, `rate_limited`
+
+### Tests
+
+- `pkg/hub:TestSCIMEndpoints_GroupsGovernanceAndSync`
+
+### Exemptions
+
+- **route_guarded:** SCIM 2.0 group delete uses scion_scim_* bearer auth and enforces ancestor-aware system-binding/access-constraint refusal and TOCTOU recheckGroupClosureTx (scope: /scim/v2/Groups delete) — waives: `base_permission`
 
 ---
 
@@ -12409,7 +17037,7 @@
 
 **Domain:** quota
 
-**Description:** Read the caller's own quota usage: each limit's effective value and active count for the caller only
+**Description:** Read the caller's own quota usage: each limit's effective value and active count for the caller only (distinct from GET /api/v1/me/usage, which returns Track 1 token usage)
 
 ### Entry Points
 
@@ -12439,11 +17067,79 @@
 
 ---
 
+## hub.usage.self.read
+
+**Domain:** hub
+
+**Description:** Read the caller's own Track 1 token usage summary by billing_user_id (behind tokenomics.usage_ledger; distinct from GET /api/v1/usage/me, which returns quota usage). A project-boundary user access token is restricted to its boundary project
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/me/usage` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit_self` (self filter `boundary_project`; pinned by `TestMeUsageRead_SelfTokenReadsOwn`)
+
+**Resource Resolver:** self-principal
+
+**Effects:** `read-one`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestMeUsageRead_SelfTokenReadsOwn`
+
+### Exemptions
+
+- **authentication_only:** Returns only the caller's own Track 1 token usage; carries no other user's records (scope: caller's own Track 1 token usage only) — waives: `base_permission`
+
+---
+
+## hub.usage.budgets.self.read
+
+**Domain:** hub
+
+**Description:** Read the caller's own raw-token budgets and current window state (behind tokenomics.usage_ledger and tokenomics.token_budgets). A project-boundary user access token restricts user_project rows to its boundary project
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/me/usage/budgets` |
+
+**Principals:** `user`
+
+**Credentials:** `session_jwt`, `scoped_uat`
+
+**Bearer:** `admit_self` (self filter `boundary_project`; pinned by `TestMeUsageBudgetsRead_SelfTokenReadsOwn`)
+
+**Resource Resolver:** self-principal
+
+**Effects:** `read-one`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestMeUsageBudgetsRead_SelfTokenReadsOwn`
+
+### Exemptions
+
+- **authentication_only:** Returns only the caller's own raw-token budgets; carries no other user's records (scope: caller's own raw-token budgets only) — waives: `base_permission`
+
+---
+
 ## hub.experiments.read
 
 **Domain:** hub
 
-**Description:** Read the resolved experiment flags. Any signed-in identity (user, agent or broker) reads them, and any user access token reads them
+**Description:** Read the resolved experiment flags. Any signed-in user, agent or broker reads the web-layer map (and any user access token reads it). Project visitors are admitted only for allowlisted named flag probes (?name=hub.mcp_server) and refused on the bare map
 
 ### Entry Points
 
@@ -12453,7 +17149,7 @@
 
 **Principals:** `user`, `agent`, `broker`
 
-**Credentials:** `session_jwt`, `scoped_uat`, `agent_jwt`, `broker_token`
+**Credentials:** `session_jwt`, `scoped_uat`, `agent_jwt`, `broker_token`, `federated_user`
 
 **Bearer:** `admit_self` (self filter `none`; pinned by `TestExperimentsRead_AnyTokenReads`)
 
@@ -12468,6 +17164,7 @@
 - `pkg/hub:TestExperimentsRead_AnyTokenReads`
 - `pkg/hub:TestAuthenticatedReads_AgentTokenReads`
 - `pkg/hub:TestAuthenticatedReads_BrokerReads`
+- `pkg/hub:TestHandleExperiments_NamedProbe_VisitorUserAgent`
 
 ### Exemptions
 
@@ -12508,6 +17205,41 @@
 ### Exemptions
 
 - **authentication_only:** One client profiling boolean; carries no authority and no other user's records (scope: client profiling switch) — waives: `base_permission`
+
+---
+
+## hub.scmproviders.read
+
+**Domain:** hub
+
+**Description:** List built-in SaaS SCM provider host definitions. Any signed-in identity (user, agent or broker) reads it, and any user access token reads it; 404 while the scm.multi_provider experiment is off
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/scm/providers` |
+
+**Principals:** `user`, `agent`, `broker`
+
+**Credentials:** `session_jwt`, `scoped_uat`, `agent_jwt`, `broker_token`
+
+**Bearer:** `admit_self` (self filter `none`; pinned by `TestSCMProviders_AnyTokenReads`)
+
+**Resource Resolver:** none
+
+**Effects:** `read-one`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestSCMProviders_Routes`
+- `pkg/hub:TestSCMProviders_AnyTokenReads`
+
+### Exemptions
+
+- **authentication_only:** Static built-in SaaS SCM host table; reads no tenant records, mutates no state, and carries no authority (scope: built-in SaaS SCM host table) — waives: `base_permission`
 
 ---
 
@@ -12584,7 +17316,7 @@
 
 **Domain:** hub
 
-**Description:** List static trigger rule preset field schemas. Any signed-in user or agent identity reads them, and any token reads them; 404 while the hub.github_triggers experiment is off
+**Description:** List static trigger rule preset field schemas. Any signed-in user or agent identity reads them, and any token reads them; 404 while no preset-providing trigger source is enabled
 
 ### Entry Points
 
@@ -12619,7 +17351,7 @@
 
 **Domain:** hub
 
-**Description:** Compile a trigger rule preset form into match types, ordered CEL rules, subject policy, and suggested action without persisting anything. Any signed-in user or agent identity calls it, and any token calls it; 404 while the hub.github_triggers experiment is off
+**Description:** Compile a trigger rule preset form into match types, ordered CEL rules, subject policy, and suggested action without persisting anything. Any signed-in user or agent identity calls it, and any token calls it; 404 while no preset-providing trigger source is enabled. With an optional project_id it reads the project and requires project read access (an agent only for its own project and with the project read scope); an unreadable project answers 404 like a nonexistent one
 
 ### Entry Points
 
@@ -12646,7 +17378,7 @@
 
 ### Exemptions
 
-- **authentication_only:** Pure stateless preset-to-CEL compiler; reads no tenant records, mutates no state, and exercises no authority (scope: stateless trigger preset compiler) — waives: `base_permission`
+- **authentication_only:** Preset-to-CEL compiler that mutates no state; without project_id it reads no tenant records, and with project_id the handler itself authorizes project read (CheckAccess, agent same-project and project:read scope) before any provider hook (scope: trigger preset compiler) — waives: `base_permission`
 
 ---
 
@@ -12732,6 +17464,7 @@
 | http_route | GET | `/api/v1/admin/system-one/adapters` |
 | http_route | GET | `/api/v1/admin/system-one/instances` |
 | http_route | GET | `/api/v1/admin/system-one/instances/{name}` |
+| http_route | GET | `/api/v1/admin/system-one/instances/{name}/projects` |
 
 **Principals:** `user`
 
@@ -12889,9 +17622,9 @@
 |------|--------|---------|
 | http_route | GET | `/api/v1/skills` |
 
-**Principals:** `user`, `agent_delegated`
+**Principals:** `user`, `agent`, `agent_delegated`
 
-**Credentials:** `session_jwt`, `scoped_uat`, `delegated_agent`
+**Credentials:** `session_jwt`, `scoped_uat`, `agent_jwt`, `delegated_agent`
 
 **Bearer:** `admit` (target `list_scope`; boundaries `project`, `hub`)
 
@@ -12930,9 +17663,9 @@
 | http_route | GET | `/api/v1/skills/{id}/resolve` |
 | http_route | GET | `/api/v1/skills/{id}/files/{path}` |
 
-**Principals:** `user`
+**Principals:** `user`, `agent`
 
-**Credentials:** `session_jwt`, `scoped_uat`
+**Credentials:** `session_jwt`, `scoped_uat`, `agent_jwt`
 
 **Bearer:** `admit` (target `catalog_record`; boundaries `project`, `hub`)
 
@@ -13121,9 +17854,9 @@
 |------|--------|---------|
 | http_route | GET | `/api/v1/templates` |
 
-**Principals:** `user`, `agent_delegated`
+**Principals:** `user`, `agent`, `agent_delegated`
 
-**Credentials:** `session_jwt`, `scoped_uat`, `delegated_agent`
+**Credentials:** `session_jwt`, `scoped_uat`, `agent_jwt`, `delegated_agent`
 
 **Bearer:** `admit` (target `hub_collection`; boundaries `hub`)
 
@@ -13161,9 +17894,9 @@
 | http_route | GET | `/api/v1/templates/{id}/files` |
 | http_route | GET | `/api/v1/templates/{id}/files/{path}` |
 
-**Principals:** `user`
+**Principals:** `user`, `agent`
 
-**Credentials:** `session_jwt`, `scoped_uat`
+**Credentials:** `session_jwt`, `scoped_uat`, `agent_jwt`
 
 **Bearer:** `admit` (target `catalog_record`; boundaries `project`, `hub`)
 
@@ -13305,9 +18038,9 @@
 |------|--------|---------|
 | http_route | GET | `/api/v1/harness-configs` |
 
-**Principals:** `user`
+**Principals:** `user`, `agent`
 
-**Credentials:** `session_jwt`, `scoped_uat`
+**Credentials:** `session_jwt`, `scoped_uat`, `agent_jwt`
 
 **Bearer:** `admit` (target `hub_collection`; boundaries `hub`)
 
@@ -13343,9 +18076,9 @@
 | http_route | GET | `/api/v1/harness-configs/{id}/files` |
 | http_route | GET | `/api/v1/harness-configs/{id}/files/{path}` |
 
-**Principals:** `user`
+**Principals:** `user`, `agent`
 
-**Credentials:** `session_jwt`, `scoped_uat`
+**Credentials:** `session_jwt`, `scoped_uat`, `agent_jwt`
 
 **Bearer:** `admit` (target `catalog_record`; boundaries `project`, `hub`)
 
@@ -14804,6 +19537,76 @@
 
 ---
 
+## broker.agent.movebundle.uploadurl
+
+**Domain:** broker
+
+**Description:** Issue a signed PUT URL for one compressed part of an agent's move bundle
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/runtime-brokers/{id}/agents/{agentId}/move-bundle/{rid}/upload-url` |
+
+**Principals:** `broker`
+
+**Credentials:** `broker_token`
+
+**Bearer:** `non_user`
+
+**Resource Resolver:** broker-self
+
+**Effects:** `update-resource`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestBearerDisposition_EveryRoutePatternCovered`
+- `pkg/hub:TestMoveBundleUploadURL_AuthzMatrix`
+
+### Exemptions
+
+- **internal_only:** The source broker authenticates with its own HMAC credential for a bundle move in stopping state where it is the recorded source broker; no user permission applies (scope: broker self access) — waives: `base_permission`
+
+---
+
+## broker.agent.movebundle.downloadurls
+
+**Domain:** broker
+
+**Description:** Issue signed GET URLs for the manifest parts of an agent's move bundle
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/runtime-brokers/{id}/agents/{agentId}/move-bundle/{rid}/download-urls` |
+
+**Principals:** `broker`
+
+**Credentials:** `broker_token`
+
+**Bearer:** `non_user`
+
+**Resource Resolver:** broker-self
+
+**Effects:** `read-one`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestBearerDisposition_EveryRoutePatternCovered`
+- `pkg/hub:TestMoveBundleDownloadURLs_AuthzMatrix`
+
+### Exemptions
+
+- **internal_only:** The target broker authenticates with its own HMAC credential for a bundle move in provisioning state where it is the recorded target broker and the agent is assigned to it; no user permission applies (scope: broker self access) — waives: `base_permission`
+
+---
+
 ## broker.messagefailures.report
 
 **Domain:** broker
@@ -14835,6 +19638,181 @@
 ### Exemptions
 
 - **internal_only:** The broker authenticates with its own HMAC credential for its own record; no user permission applies (scope: broker self access) — waives: `base_permission`
+
+---
+
+## broker.agent.usage.ingest
+
+**Domain:** broker
+
+**Description:** Ingest harvested Track 1 usage events and meter health updates for an agent owned by the calling broker (behind tokenomics.usage_ledger)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/brokers/{id}/agents/{agentId}/usage/events` |
+
+**Principals:** `broker`
+
+**Credentials:** `broker_token`
+
+**Bearer:** `non_user`
+
+**Resource Resolver:** broker-self
+
+**Effects:** `update-resource`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestBearerDisposition_EveryRoutePatternCovered`
+- `pkg/hub:TestUsageIngest_BrokerHarvestRoute`
+
+### Exemptions
+
+- **internal_only:** The broker authenticates with its own HMAC credential and must own the target agent; no user permission applies (scope: broker self access) — waives: `base_permission`
+
+---
+
+## broker.agent.trajectory.segments.prepare
+
+**Domain:** broker
+
+**Description:** Prepare a Track 2 raw trajectory segment upload during broker harvest and issue a short-lived no-overwrite upload URL (behind tokenomics.trajectory_capture)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/brokers/{id}/agents/{agentId}/trajectory/segments:prepare` |
+
+**Principals:** `broker`
+
+**Credentials:** `broker_token`
+
+**Bearer:** `non_user`
+
+**Resource Resolver:** broker-self
+
+**Effects:** `update-resource`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestBearerDisposition_EveryRoutePatternCovered`
+- `pkg/hub:TestBrokerTrajectorySegments_HappyPathAndAuthz`
+
+### Exemptions
+
+- **internal_only:** The broker authenticates with its own HMAC credential and must own the target agent; no user permission applies (scope: broker self access) — waives: `base_permission`
+
+---
+
+## broker.agent.trajectory.segments.commit
+
+**Domain:** broker
+
+**Description:** Verify and commit a prepared Track 2 raw trajectory segment uploaded during broker harvest and write its Hub-authored manifest (behind tokenomics.trajectory_capture)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/brokers/{id}/agents/{agentId}/trajectory/segments:commit` |
+
+**Principals:** `broker`
+
+**Credentials:** `broker_token`
+
+**Bearer:** `non_user`
+
+**Resource Resolver:** broker-self
+
+**Effects:** `update-resource`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestBearerDisposition_EveryRoutePatternCovered`
+- `pkg/hub:TestBrokerTrajectorySegments_HappyPathAndAuthz`
+
+### Exemptions
+
+- **internal_only:** The broker authenticates with its own HMAC credential and must own the target agent; no user permission applies (scope: broker self access) — waives: `base_permission`
+
+---
+
+## broker.agent.trajectory.segments.content
+
+**Domain:** broker
+
+**Description:** Upload raw trajectory segment bytes during broker harvest via Hub-proxied no-overwrite PUT with HMAC capability URL and broker HMAC auth (behind tokenomics.trajectory_capture)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | PUT | `/api/v1/brokers/{id}/agents/{agentId}/trajectory/segments/{segmentId}/content` |
+
+**Principals:** `broker`
+
+**Credentials:** `broker_token`
+
+**Bearer:** `non_user`
+
+**Resource Resolver:** broker-self
+
+**Effects:** `update-resource`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestBearerDisposition_EveryRoutePatternCovered`
+- `pkg/hub:TestBrokerTrajectorySegments_HappyPathAndAuthz`
+
+### Exemptions
+
+- **internal_only:** The broker authenticates with its own HMAC credential and a Hub-issued HMAC capability URL and must own the target agent; no user permission applies (scope: broker self access) — waives: `base_permission`
+
+---
+
+## broker.agent.trajectory.harvests.create
+
+**Domain:** broker
+
+**Description:** Record a broker post-exit / pre-delete / pre-reset harvest outcome report for an agent owned by the calling broker (behind tokenomics.trajectory_capture)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | POST | `/api/v1/brokers/{id}/agents/{agentId}/trajectory/harvests` |
+
+**Principals:** `broker`
+
+**Credentials:** `broker_token`
+
+**Bearer:** `non_user`
+
+**Resource Resolver:** broker-self
+
+**Effects:** `update-resource`
+
+**Denial Codes:** `forbidden`
+
+### Tests
+
+- `pkg/hub:TestBearerDisposition_EveryRoutePatternCovered`
+- `pkg/hub:TestBrokerTrajectoryHarvests_ReportReplayAndValidation`
+
+### Exemptions
+
+- **internal_only:** The broker authenticates with its own HMAC credential and must own the target agent; no user permission applies (scope: broker self access) — waives: `base_permission`
 
 ---
 
@@ -14870,6 +19848,41 @@
 ### Exemptions
 
 - **internal_only:** The broker authenticates with its own HMAC credential and presents a capability the hub signed for that broker and recipient under the attachment read decision; no user permission applies (scope: broker capability redemption) — waives: `base_permission`
+
+---
+
+## broker.app.snapshot.manifest
+
+**Domain:** broker
+
+**Description:** Fetch an immutable Scion Application snapshot manifest and paginated blob download URLs for broker hydration (404 while project.applications or project.template_bundles is off)
+
+### Entry Points
+
+| Kind | Method | Pattern |
+|------|--------|---------|
+| http_route | GET | `/api/v1/apps/snapshots/{digest}` |
+
+**Principals:** `broker`
+
+**Credentials:** `broker_token`
+
+**Bearer:** `non_user`
+
+**Resource Resolver:** broker-self
+
+**Effects:** `read-one`
+
+**Denial Codes:** `not_found`
+
+### Tests
+
+- `pkg/hub/authzop:TestCatalogValidation`
+- `pkg/hub:TestProjectApp_InstallAndGuards_P81`
+
+### Exemptions
+
+- **internal_only:** The runtime broker authenticates with its own HMAC credential to hydrate an immutable content-addressed application snapshot assigned by the hub; no user permission applies (scope: broker snapshot hydration) — waives: `base_permission`
 
 ---
 
@@ -15251,6 +20264,8 @@
 | http_route | GET | `/api/v1/gcp-service-accounts` |
 | http_route | GET | `/api/v1/gcp-service-accounts/{id}` |
 | http_route | GET | `/api/v1/projects/{id}/gcp-service-accounts` |
+| http_route | GET | `/api/v1/projects/{id}/gcp-service-accounts/{saId}` |
+| http_route | GET | `/api/v1/projects/{id}/gcp-service-accounts/{saId}/status` |
 
 **Principals:** `user`, `agent`
 
@@ -15325,9 +20340,9 @@
 | http_route | GET | `/api/v1/env` |
 | http_route | GET | `/api/v1/env/{key}` |
 
-**Principals:** `user`
+**Principals:** `user`, `agent`
 
-**Credentials:** `session_jwt`, `scoped_uat`
+**Credentials:** `session_jwt`, `scoped_uat`, `agent_jwt`
 
 **Base Permission:** `project.read`
 
@@ -15347,7 +20362,7 @@
 
 **Domain:** env
 
-**Description:** List hub-level environment variables (scope=hub). Session only: an unscoped admin lists every entry, and a session holder of hub.env_vars.read lists them without secret entries; every user access token is refused
+**Description:** List hub-level environment variables (scope=hub). Agents may read; for users this is session only (an unscoped admin lists every entry, and a session holder of hub.env_vars.read lists them without secret entries; every user access token is refused)
 
 ### Entry Points
 
@@ -15355,9 +20370,9 @@
 |------|--------|---------|
 | http_route | GET | `/api/v1/env` |
 
-**Principals:** `user`
+**Principals:** `user`, `agent`
 
-**Credentials:** `session_jwt`
+**Credentials:** `session_jwt`, `agent_jwt`
 
 **Bearer:** `session_only` (reason `CREDENTIAL_MANAGEMENT`)
 

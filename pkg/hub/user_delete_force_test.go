@@ -250,10 +250,11 @@ func runForceCascade(t *testing.T, f *forceDelFixture) (userDeletionView, []*sto
 	require.NoError(t, json.Unmarshal([]byte(completion[0].AfterSummary), &after))
 	assert.Equal(t, 3, after.Stopped)
 	assert.Equal(t, 0, after.Removed)
-	sec, ev := userScopedCounts(t, f.s, f.dave.ID)
-	assert.Zero(t, sec, "afterUserDeleted removed the user-scope secrets")
-	assert.Zero(t, ev, "afterUserDeleted removed the user-scope env vars")
 	// afterUserDeleted runs after the completion commits.
+	require.Eventually(t, func() bool {
+		sec, ev := userScopedCounts(t, f.s, f.dave.ID)
+		return sec == 0 && ev == 0
+	}, 15*time.Second, 20*time.Millisecond, "afterUserDeleted removed the user-scope secrets and env vars")
 	require.Eventually(t, func() bool {
 		g, err := f.s.GetAgentDelegationGrant(ctx, grant.grant.ID)
 		return err == nil && g.RevokedAt != nil
@@ -377,7 +378,8 @@ func TestForceDeleteUser_StoppingRefusals(t *testing.T) {
 	}{{http.MethodDelete, nil}, {http.MethodPatch, map[string]interface{}{"status": "active"}}, {http.MethodPatch, map[string]interface{}{"displayName": "D"}}} {
 		rec := doRequest(t, f.srv, tc.method, "/api/v1/users/"+f.dave.ID, tc.body)
 		require.Equal(t, http.StatusConflict, rec.Code, "%s: %s", tc.method, rec.Body.String())
-		code, details := errorBody(t, rec)
+		apiErr := decodeAPIError(t, rec.Body.Bytes()).Error
+		code, details := apiErr.Code, apiErr.Details
 		assert.Equal(t, ErrCodeUserDeletionInProgress, code)
 		assert.Equal(t, v.DeletionID, details["deletionId"])
 	}
@@ -408,7 +410,8 @@ func TestForceDeleteUser_ForbiddenWritesNothing(t *testing.T) {
 
 	rec := doRequestAsUser(t, srv, actor, http.MethodDelete, "/api/v1/users/"+target.ID+"?force=true", nil)
 	require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
-	code, details := errorBody(t, rec)
+	apiErr := decodeAPIError(t, rec.Body.Bytes()).Error
+	code, details := apiErr.Code, apiErr.Details
 	assert.Equal(t, ErrCodeUserDeleteForceForbidden, code)
 	agents, _ := details["agents"].([]interface{})
 	require.Len(t, agents, 1)
@@ -428,6 +431,7 @@ func TestForceDeleteUser_ForbiddenWritesNothing(t *testing.T) {
 // While the experiment is off, force is ignored: the plain refusal.
 func TestForceDeleteUser_ExperimentOffIgnoresForce(t *testing.T) {
 	srv, s, _, _, project := setupDemoPolicyTest(t)
+	setUserDeleteForce(t, srv, false)
 	dave := newActiveMember(t, s, "user-dave", "dave@test.com")
 	a := createOwnedAgent(t, s, "dave-agent", project.ID, dave.ID)
 	rec := doRequest(t, srv, http.MethodDelete, "/api/v1/users/"+dave.ID+"?force=true", nil)
@@ -477,7 +481,7 @@ func TestForceDeleteUser_BlockersChangedRoute409(t *testing.T) {
 
 	rec := f.forceDelete(t)
 	require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
-	code, _ := errorBody(t, rec)
+	code := decodeAPIError(t, rec.Body.Bytes()).Error.Code
 	assert.Equal(t, ErrCodeUserDeleteBlockersChanged, code)
 	u, err := f.s.GetUser(ctx, f.dave.ID)
 	require.NoError(t, err)
@@ -502,7 +506,7 @@ func TestForceDeleteUser_LastOwnerStillRefused(t *testing.T) {
 
 	rec := doRequest(t, srv, http.MethodDelete, "/api/v1/users/"+daveID+"?force=true", nil)
 	require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
-	code, _ := errorBody(t, rec)
+	code := decodeAPIError(t, rec.Body.Bytes()).Error.Code
 	assert.Equal(t, ErrCodeLastOwner, code)
 	u, err := s.GetUser(ctx, daveID)
 	require.NoError(t, err)
@@ -753,7 +757,8 @@ func TestForceDeleteUser_OneForbiddenAgentRefusesAll(t *testing.T) {
 
 	rec := doRequestAsUser(t, srv, actor, http.MethodDelete, "/api/v1/users/"+target.ID+"?force=true", nil)
 	require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
-	code, details := errorBody(t, rec)
+	apiErr := decodeAPIError(t, rec.Body.Bytes()).Error
+	code, details := apiErr.Code, apiErr.Details
 	assert.Equal(t, ErrCodeUserDeleteForceForbidden, code)
 	agents, _ := details["agents"].([]interface{})
 	require.Len(t, agents, 1, "only the agent the caller may not delete is named: %v", agents)

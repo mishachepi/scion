@@ -208,7 +208,7 @@ func (s *Server) hostedBootstrapChanges(ctx context.Context, ops *OperationalSet
 	}
 	var leaves []classified
 	for _, l := range presentBodyLeaves(top, reflect.TypeOf(ServerConfigUpdateDBRequest{}), nil, nil) {
-		if l.path[0] == "expected_revisions" {
+		if l.path[0] == "expected_revisions" || l.path[0] == opsettings.AgentLimitsSectionName || l.path[0] == "artifacts" {
 			continue
 		}
 		// Error-code precedence follows the registry classification, not
@@ -341,7 +341,7 @@ func pathHasPrefixPath(p, prefix []string) bool {
 // on a workstation hub: Layer-0, unclassified or file-only. Layer-1 leaves
 // go to the DB; the unwritten Layer-1 keys are rejected elsewhere.
 func isWorkstationFileLeaf(path []string) bool {
-	if len(path) == 0 || path[0] == "expected_revisions" {
+	if len(path) == 0 || path[0] == "expected_revisions" || path[0] == opsettings.AgentLimitsSectionName || path[0] == "artifacts" {
 		return false
 	}
 	for _, p := range dbUnwrittenLayer1Paths {
@@ -673,6 +673,16 @@ func validateServerConfigFileKeys(req *ServerConfigUpdateRequest, fileKeys []str
 		}
 		req.Server.Broker.InitFirewall.AllowDomains = policy.AllowDomains
 	}
+	if under("server.hub.init_firewall") && req.Server != nil && req.Server.Hub != nil && req.Server.Hub.InitFirewall != nil {
+		// LoadGlobalConfig refuses an invalid server.hub.init_firewall at
+		// startup; validate and canonicalize before writing to settings.yaml.
+		policy, err := firewallpolicy.Normalize(req.Server.Hub.InitFirewall.AllowDomains, req.Server.Hub.InitFirewall.AllowSSH)
+		if err != nil {
+			return &serverConfigFileValidationError{msg: err.Error(),
+				entries: []settingsFieldError{{Field: "server.hub.init_firewall.allow_domains", Message: err.Error()}}}
+		}
+		req.Server.Hub.InitFirewall.AllowDomains = policy.AllowDomains
+	}
 	if req.Server != nil && (under("server.project_storage") || under("server.workspace_storage") ||
 		under("server.shared_dir_storage") || under("server.home_storage")) {
 		// Same check as the file-mode handler: the storage blocks must
@@ -720,6 +730,10 @@ var startupCheckedFileBlocks = []struct {
 	}},
 	{[]string{"server", "hub", "chat"}, func(gc *config.GlobalConfig) error { return gc.Hub.Chat.Search.Validate() }},
 	{[]string{"server", "relay"}, func(gc *config.GlobalConfig) error { return gc.Relay.Validate() }},
+	{[]string{"server", "broker", "conduit_deliver_runtimes"}, func(gc *config.GlobalConfig) error {
+		_, err := config.NormalizeConduitDeliverRuntimes(gc.RuntimeBroker.ConduitDeliverRuntimes)
+		return err
+	}},
 }
 
 // filterStartupFileBlockKeys returns the subset of keys (preserving order)

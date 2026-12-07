@@ -275,6 +275,26 @@ func (_u *MessageUpdate) ClearDispatchedAt() *MessageUpdate {
 	return _u
 }
 
+// SetDeliveredAt sets the "delivered_at" field.
+func (_u *MessageUpdate) SetDeliveredAt(v time.Time) *MessageUpdate {
+	_u.mutation.SetDeliveredAt(v)
+	return _u
+}
+
+// SetNillableDeliveredAt sets the "delivered_at" field if the given value is not nil.
+func (_u *MessageUpdate) SetNillableDeliveredAt(v *time.Time) *MessageUpdate {
+	if v != nil {
+		_u.SetDeliveredAt(*v)
+	}
+	return _u
+}
+
+// ClearDeliveredAt clears the value of the "delivered_at" field.
+func (_u *MessageUpdate) ClearDeliveredAt() *MessageUpdate {
+	_u.mutation.ClearDeliveredAt()
+	return _u
+}
+
 // SetDeliveryID sets the "delivery_id" field.
 func (_u *MessageUpdate) SetDeliveryID(v string) *MessageUpdate {
 	_u.mutation.SetDeliveryID(v)
@@ -375,6 +395,26 @@ func (_u *MessageUpdate) ClearHoldLaunchID() *MessageUpdate {
 	return _u
 }
 
+// SetHoldKind sets the "hold_kind" field.
+func (_u *MessageUpdate) SetHoldKind(v string) *MessageUpdate {
+	_u.mutation.SetHoldKind(v)
+	return _u
+}
+
+// SetNillableHoldKind sets the "hold_kind" field if the given value is not nil.
+func (_u *MessageUpdate) SetNillableHoldKind(v *string) *MessageUpdate {
+	if v != nil {
+		_u.SetHoldKind(*v)
+	}
+	return _u
+}
+
+// ClearHoldKind clears the value of the "hold_kind" field.
+func (_u *MessageUpdate) ClearHoldKind() *MessageUpdate {
+	_u.mutation.ClearHoldKind()
+	return _u
+}
+
 // SetNotReached sets the "not_reached" field.
 func (_u *MessageUpdate) SetNotReached(v string) *MessageUpdate {
 	_u.mutation.SetNotReached(v)
@@ -415,6 +455,54 @@ func (_u *MessageUpdate) ClearNotReachedAt() *MessageUpdate {
 	return _u
 }
 
+// SetChatV2Origin sets the "chat_v2_origin" field.
+func (_u *MessageUpdate) SetChatV2Origin(v bool) *MessageUpdate {
+	_u.mutation.SetChatV2Origin(v)
+	return _u
+}
+
+// SetNillableChatV2Origin sets the "chat_v2_origin" field if the given value is not nil.
+func (_u *MessageUpdate) SetNillableChatV2Origin(v *bool) *MessageUpdate {
+	if v != nil {
+		_u.SetChatV2Origin(*v)
+	}
+	return _u
+}
+
+// SetFanoutCopy sets the "fanout_copy" field.
+func (_u *MessageUpdate) SetFanoutCopy(v bool) *MessageUpdate {
+	_u.mutation.SetFanoutCopy(v)
+	return _u
+}
+
+// SetNillableFanoutCopy sets the "fanout_copy" field if the given value is not nil.
+func (_u *MessageUpdate) SetNillableFanoutCopy(v *bool) *MessageUpdate {
+	if v != nil {
+		_u.SetFanoutCopy(*v)
+	}
+	return _u
+}
+
+// SetFanoutPrimaryID sets the "fanout_primary_id" field.
+func (_u *MessageUpdate) SetFanoutPrimaryID(v uuid.UUID) *MessageUpdate {
+	_u.mutation.SetFanoutPrimaryID(v)
+	return _u
+}
+
+// SetNillableFanoutPrimaryID sets the "fanout_primary_id" field if the given value is not nil.
+func (_u *MessageUpdate) SetNillableFanoutPrimaryID(v *uuid.UUID) *MessageUpdate {
+	if v != nil {
+		_u.SetFanoutPrimaryID(*v)
+	}
+	return _u
+}
+
+// ClearFanoutPrimaryID clears the value of the "fanout_primary_id" field.
+func (_u *MessageUpdate) ClearFanoutPrimaryID() *MessageUpdate {
+	_u.mutation.ClearFanoutPrimaryID()
+	return _u
+}
+
 // SetChannel sets the "channel" field.
 func (_u *MessageUpdate) SetChannel(v string) *MessageUpdate {
 	_u.mutation.SetChannel(v)
@@ -432,26 +520,6 @@ func (_u *MessageUpdate) SetNillableChannel(v *string) *MessageUpdate {
 // ClearChannel clears the value of the "channel" field.
 func (_u *MessageUpdate) ClearChannel() *MessageUpdate {
 	_u.mutation.ClearChannel()
-	return _u
-}
-
-// SetThreadID sets the "thread_id" field.
-func (_u *MessageUpdate) SetThreadID(v string) *MessageUpdate {
-	_u.mutation.SetThreadID(v)
-	return _u
-}
-
-// SetNillableThreadID sets the "thread_id" field if the given value is not nil.
-func (_u *MessageUpdate) SetNillableThreadID(v *string) *MessageUpdate {
-	if v != nil {
-		_u.SetThreadID(*v)
-	}
-	return _u
-}
-
-// ClearThreadID clears the value of the "thread_id" field.
-func (_u *MessageUpdate) ClearThreadID() *MessageUpdate {
-	_u.mutation.ClearThreadID()
 	return _u
 }
 
@@ -561,6 +629,11 @@ func (_u *MessageUpdate) check() error {
 			return &ValidationError{Name: "hold_launch_id", err: fmt.Errorf(`ent: validator failed for field "Message.hold_launch_id": %w`, err)}
 		}
 	}
+	if v, ok := _u.mutation.HoldKind(); ok {
+		if err := message.HoldKindValidator(v); err != nil {
+			return &ValidationError{Name: "hold_kind", err: fmt.Errorf(`ent: validator failed for field "Message.hold_kind": %w`, err)}
+		}
+	}
 	if v, ok := _u.mutation.NotReached(); ok {
 		if err := message.NotReachedValidator(v); err != nil {
 			return &ValidationError{Name: "not_reached", err: fmt.Errorf(`ent: validator failed for field "Message.not_reached": %w`, err)}
@@ -569,11 +642,6 @@ func (_u *MessageUpdate) check() error {
 	if v, ok := _u.mutation.Channel(); ok {
 		if err := message.ChannelValidator(v); err != nil {
 			return &ValidationError{Name: "channel", err: fmt.Errorf(`ent: validator failed for field "Message.channel": %w`, err)}
-		}
-	}
-	if v, ok := _u.mutation.ThreadID(); ok {
-		if err := message.ThreadIDValidator(v); err != nil {
-			return &ValidationError{Name: "thread_id", err: fmt.Errorf(`ent: validator failed for field "Message.thread_id": %w`, err)}
 		}
 	}
 	return nil
@@ -654,6 +722,12 @@ func (_u *MessageUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	if _u.mutation.DispatchedAtCleared() {
 		_spec.ClearField(message.FieldDispatchedAt, field.TypeTime)
 	}
+	if value, ok := _u.mutation.DeliveredAt(); ok {
+		_spec.SetField(message.FieldDeliveredAt, field.TypeTime, value)
+	}
+	if _u.mutation.DeliveredAtCleared() {
+		_spec.ClearField(message.FieldDeliveredAt, field.TypeTime)
+	}
 	if value, ok := _u.mutation.DeliveryID(); ok {
 		_spec.SetField(message.FieldDeliveryID, field.TypeString, value)
 	}
@@ -684,6 +758,12 @@ func (_u *MessageUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	if _u.mutation.HoldLaunchIDCleared() {
 		_spec.ClearField(message.FieldHoldLaunchID, field.TypeString)
 	}
+	if value, ok := _u.mutation.HoldKind(); ok {
+		_spec.SetField(message.FieldHoldKind, field.TypeString, value)
+	}
+	if _u.mutation.HoldKindCleared() {
+		_spec.ClearField(message.FieldHoldKind, field.TypeString)
+	}
 	if value, ok := _u.mutation.NotReached(); ok {
 		_spec.SetField(message.FieldNotReached, field.TypeString, value)
 	}
@@ -696,17 +776,23 @@ func (_u *MessageUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	if _u.mutation.NotReachedAtCleared() {
 		_spec.ClearField(message.FieldNotReachedAt, field.TypeTime)
 	}
+	if value, ok := _u.mutation.ChatV2Origin(); ok {
+		_spec.SetField(message.FieldChatV2Origin, field.TypeBool, value)
+	}
+	if value, ok := _u.mutation.FanoutCopy(); ok {
+		_spec.SetField(message.FieldFanoutCopy, field.TypeBool, value)
+	}
+	if value, ok := _u.mutation.FanoutPrimaryID(); ok {
+		_spec.SetField(message.FieldFanoutPrimaryID, field.TypeUUID, value)
+	}
+	if _u.mutation.FanoutPrimaryIDCleared() {
+		_spec.ClearField(message.FieldFanoutPrimaryID, field.TypeUUID)
+	}
 	if value, ok := _u.mutation.Channel(); ok {
 		_spec.SetField(message.FieldChannel, field.TypeString, value)
 	}
 	if _u.mutation.ChannelCleared() {
 		_spec.ClearField(message.FieldChannel, field.TypeString)
-	}
-	if value, ok := _u.mutation.ThreadID(); ok {
-		_spec.SetField(message.FieldThreadID, field.TypeString, value)
-	}
-	if _u.mutation.ThreadIDCleared() {
-		_spec.ClearField(message.FieldThreadID, field.TypeString)
 	}
 	if value, ok := _u.mutation.ConversationID(); ok {
 		_spec.SetField(message.FieldConversationID, field.TypeUUID, value)
@@ -737,6 +823,9 @@ func (_u *MessageUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if _u.mutation.ScheduledEventIDCleared() {
 		_spec.ClearField(message.FieldScheduledEventID, field.TypeString)
+	}
+	if _u.mutation.TriggerFireIDCleared() {
+		_spec.ClearField(message.FieldTriggerFireID, field.TypeString)
 	}
 	if _node, err = sqlgraph.UpdateNodes(ctx, _u.driver, _spec); err != nil {
 		if _, ok := err.(*sqlgraph.NotFoundError); ok {
@@ -1004,6 +1093,26 @@ func (_u *MessageUpdateOne) ClearDispatchedAt() *MessageUpdateOne {
 	return _u
 }
 
+// SetDeliveredAt sets the "delivered_at" field.
+func (_u *MessageUpdateOne) SetDeliveredAt(v time.Time) *MessageUpdateOne {
+	_u.mutation.SetDeliveredAt(v)
+	return _u
+}
+
+// SetNillableDeliveredAt sets the "delivered_at" field if the given value is not nil.
+func (_u *MessageUpdateOne) SetNillableDeliveredAt(v *time.Time) *MessageUpdateOne {
+	if v != nil {
+		_u.SetDeliveredAt(*v)
+	}
+	return _u
+}
+
+// ClearDeliveredAt clears the value of the "delivered_at" field.
+func (_u *MessageUpdateOne) ClearDeliveredAt() *MessageUpdateOne {
+	_u.mutation.ClearDeliveredAt()
+	return _u
+}
+
 // SetDeliveryID sets the "delivery_id" field.
 func (_u *MessageUpdateOne) SetDeliveryID(v string) *MessageUpdateOne {
 	_u.mutation.SetDeliveryID(v)
@@ -1104,6 +1213,26 @@ func (_u *MessageUpdateOne) ClearHoldLaunchID() *MessageUpdateOne {
 	return _u
 }
 
+// SetHoldKind sets the "hold_kind" field.
+func (_u *MessageUpdateOne) SetHoldKind(v string) *MessageUpdateOne {
+	_u.mutation.SetHoldKind(v)
+	return _u
+}
+
+// SetNillableHoldKind sets the "hold_kind" field if the given value is not nil.
+func (_u *MessageUpdateOne) SetNillableHoldKind(v *string) *MessageUpdateOne {
+	if v != nil {
+		_u.SetHoldKind(*v)
+	}
+	return _u
+}
+
+// ClearHoldKind clears the value of the "hold_kind" field.
+func (_u *MessageUpdateOne) ClearHoldKind() *MessageUpdateOne {
+	_u.mutation.ClearHoldKind()
+	return _u
+}
+
 // SetNotReached sets the "not_reached" field.
 func (_u *MessageUpdateOne) SetNotReached(v string) *MessageUpdateOne {
 	_u.mutation.SetNotReached(v)
@@ -1144,6 +1273,54 @@ func (_u *MessageUpdateOne) ClearNotReachedAt() *MessageUpdateOne {
 	return _u
 }
 
+// SetChatV2Origin sets the "chat_v2_origin" field.
+func (_u *MessageUpdateOne) SetChatV2Origin(v bool) *MessageUpdateOne {
+	_u.mutation.SetChatV2Origin(v)
+	return _u
+}
+
+// SetNillableChatV2Origin sets the "chat_v2_origin" field if the given value is not nil.
+func (_u *MessageUpdateOne) SetNillableChatV2Origin(v *bool) *MessageUpdateOne {
+	if v != nil {
+		_u.SetChatV2Origin(*v)
+	}
+	return _u
+}
+
+// SetFanoutCopy sets the "fanout_copy" field.
+func (_u *MessageUpdateOne) SetFanoutCopy(v bool) *MessageUpdateOne {
+	_u.mutation.SetFanoutCopy(v)
+	return _u
+}
+
+// SetNillableFanoutCopy sets the "fanout_copy" field if the given value is not nil.
+func (_u *MessageUpdateOne) SetNillableFanoutCopy(v *bool) *MessageUpdateOne {
+	if v != nil {
+		_u.SetFanoutCopy(*v)
+	}
+	return _u
+}
+
+// SetFanoutPrimaryID sets the "fanout_primary_id" field.
+func (_u *MessageUpdateOne) SetFanoutPrimaryID(v uuid.UUID) *MessageUpdateOne {
+	_u.mutation.SetFanoutPrimaryID(v)
+	return _u
+}
+
+// SetNillableFanoutPrimaryID sets the "fanout_primary_id" field if the given value is not nil.
+func (_u *MessageUpdateOne) SetNillableFanoutPrimaryID(v *uuid.UUID) *MessageUpdateOne {
+	if v != nil {
+		_u.SetFanoutPrimaryID(*v)
+	}
+	return _u
+}
+
+// ClearFanoutPrimaryID clears the value of the "fanout_primary_id" field.
+func (_u *MessageUpdateOne) ClearFanoutPrimaryID() *MessageUpdateOne {
+	_u.mutation.ClearFanoutPrimaryID()
+	return _u
+}
+
 // SetChannel sets the "channel" field.
 func (_u *MessageUpdateOne) SetChannel(v string) *MessageUpdateOne {
 	_u.mutation.SetChannel(v)
@@ -1161,26 +1338,6 @@ func (_u *MessageUpdateOne) SetNillableChannel(v *string) *MessageUpdateOne {
 // ClearChannel clears the value of the "channel" field.
 func (_u *MessageUpdateOne) ClearChannel() *MessageUpdateOne {
 	_u.mutation.ClearChannel()
-	return _u
-}
-
-// SetThreadID sets the "thread_id" field.
-func (_u *MessageUpdateOne) SetThreadID(v string) *MessageUpdateOne {
-	_u.mutation.SetThreadID(v)
-	return _u
-}
-
-// SetNillableThreadID sets the "thread_id" field if the given value is not nil.
-func (_u *MessageUpdateOne) SetNillableThreadID(v *string) *MessageUpdateOne {
-	if v != nil {
-		_u.SetThreadID(*v)
-	}
-	return _u
-}
-
-// ClearThreadID clears the value of the "thread_id" field.
-func (_u *MessageUpdateOne) ClearThreadID() *MessageUpdateOne {
-	_u.mutation.ClearThreadID()
 	return _u
 }
 
@@ -1303,6 +1460,11 @@ func (_u *MessageUpdateOne) check() error {
 			return &ValidationError{Name: "hold_launch_id", err: fmt.Errorf(`ent: validator failed for field "Message.hold_launch_id": %w`, err)}
 		}
 	}
+	if v, ok := _u.mutation.HoldKind(); ok {
+		if err := message.HoldKindValidator(v); err != nil {
+			return &ValidationError{Name: "hold_kind", err: fmt.Errorf(`ent: validator failed for field "Message.hold_kind": %w`, err)}
+		}
+	}
 	if v, ok := _u.mutation.NotReached(); ok {
 		if err := message.NotReachedValidator(v); err != nil {
 			return &ValidationError{Name: "not_reached", err: fmt.Errorf(`ent: validator failed for field "Message.not_reached": %w`, err)}
@@ -1311,11 +1473,6 @@ func (_u *MessageUpdateOne) check() error {
 	if v, ok := _u.mutation.Channel(); ok {
 		if err := message.ChannelValidator(v); err != nil {
 			return &ValidationError{Name: "channel", err: fmt.Errorf(`ent: validator failed for field "Message.channel": %w`, err)}
-		}
-	}
-	if v, ok := _u.mutation.ThreadID(); ok {
-		if err := message.ThreadIDValidator(v); err != nil {
-			return &ValidationError{Name: "thread_id", err: fmt.Errorf(`ent: validator failed for field "Message.thread_id": %w`, err)}
 		}
 	}
 	return nil
@@ -1413,6 +1570,12 @@ func (_u *MessageUpdateOne) sqlSave(ctx context.Context) (_node *Message, err er
 	if _u.mutation.DispatchedAtCleared() {
 		_spec.ClearField(message.FieldDispatchedAt, field.TypeTime)
 	}
+	if value, ok := _u.mutation.DeliveredAt(); ok {
+		_spec.SetField(message.FieldDeliveredAt, field.TypeTime, value)
+	}
+	if _u.mutation.DeliveredAtCleared() {
+		_spec.ClearField(message.FieldDeliveredAt, field.TypeTime)
+	}
 	if value, ok := _u.mutation.DeliveryID(); ok {
 		_spec.SetField(message.FieldDeliveryID, field.TypeString, value)
 	}
@@ -1443,6 +1606,12 @@ func (_u *MessageUpdateOne) sqlSave(ctx context.Context) (_node *Message, err er
 	if _u.mutation.HoldLaunchIDCleared() {
 		_spec.ClearField(message.FieldHoldLaunchID, field.TypeString)
 	}
+	if value, ok := _u.mutation.HoldKind(); ok {
+		_spec.SetField(message.FieldHoldKind, field.TypeString, value)
+	}
+	if _u.mutation.HoldKindCleared() {
+		_spec.ClearField(message.FieldHoldKind, field.TypeString)
+	}
 	if value, ok := _u.mutation.NotReached(); ok {
 		_spec.SetField(message.FieldNotReached, field.TypeString, value)
 	}
@@ -1455,17 +1624,23 @@ func (_u *MessageUpdateOne) sqlSave(ctx context.Context) (_node *Message, err er
 	if _u.mutation.NotReachedAtCleared() {
 		_spec.ClearField(message.FieldNotReachedAt, field.TypeTime)
 	}
+	if value, ok := _u.mutation.ChatV2Origin(); ok {
+		_spec.SetField(message.FieldChatV2Origin, field.TypeBool, value)
+	}
+	if value, ok := _u.mutation.FanoutCopy(); ok {
+		_spec.SetField(message.FieldFanoutCopy, field.TypeBool, value)
+	}
+	if value, ok := _u.mutation.FanoutPrimaryID(); ok {
+		_spec.SetField(message.FieldFanoutPrimaryID, field.TypeUUID, value)
+	}
+	if _u.mutation.FanoutPrimaryIDCleared() {
+		_spec.ClearField(message.FieldFanoutPrimaryID, field.TypeUUID)
+	}
 	if value, ok := _u.mutation.Channel(); ok {
 		_spec.SetField(message.FieldChannel, field.TypeString, value)
 	}
 	if _u.mutation.ChannelCleared() {
 		_spec.ClearField(message.FieldChannel, field.TypeString)
-	}
-	if value, ok := _u.mutation.ThreadID(); ok {
-		_spec.SetField(message.FieldThreadID, field.TypeString, value)
-	}
-	if _u.mutation.ThreadIDCleared() {
-		_spec.ClearField(message.FieldThreadID, field.TypeString)
 	}
 	if value, ok := _u.mutation.ConversationID(); ok {
 		_spec.SetField(message.FieldConversationID, field.TypeUUID, value)
@@ -1496,6 +1671,9 @@ func (_u *MessageUpdateOne) sqlSave(ctx context.Context) (_node *Message, err er
 	}
 	if _u.mutation.ScheduledEventIDCleared() {
 		_spec.ClearField(message.FieldScheduledEventID, field.TypeString)
+	}
+	if _u.mutation.TriggerFireIDCleared() {
+		_spec.ClearField(message.FieldTriggerFireID, field.TypeString)
 	}
 	_node = &Message{config: _u.config}
 	_spec.Assign = _node.assignValues

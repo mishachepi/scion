@@ -46,7 +46,7 @@ import (
 // access token for it. Each kind answers 404 unless the hub started with
 // its level: --test-mode=admin (or above) for hub-admin,
 // --test-mode=super-admin for super-admin. What either kind may do is
-// limited by the test-admin policy (test_admin_policy.go).
+// limited by the test-admin policy (authz_test_admin_policy.go, test_admin_policy.go).
 // POST /api/v1/test-identities/admin/revoke-all deletes every admin-kind
 // identity, for a human super-admin session.
 //
@@ -110,9 +110,9 @@ const (
 )
 
 // Capabilities that admit admin-kind issuance. Both are in no built-in role
-// other than super-admin (allPermissionIDs).
+// other than super-admin (allPermissionIDs). permissionTestIdentityIssueAdmin
+// lives in authz_offline_delegation.go.
 const (
-	permissionTestIdentityIssueAdmin      = "test_identity.issue_admin"
 	permissionTestIdentityIssueSuperAdmin = "test_identity.issue_super_admin"
 )
 
@@ -225,7 +225,7 @@ func (s *Server) kindForPrincipal(ctx context.Context, userID string) (principal
 	if s.store == nil {
 		return principalKind{}, errors.New("kind lookup: no store")
 	}
-	return kindForPrincipalVia(ctx, s.store, s.authzService.kindCache(), userID)
+	return kindForPrincipalVia(ctx, s.store, s.authzService.KindCache(), userID)
 }
 
 // testAdminRowRejection is the admin-kind half of the JWT row block, run
@@ -250,7 +250,7 @@ func testAdminRowRejection(ctx context.Context, kindFn func(context.Context, str
 	if err != nil {
 		return principalKind{}, "", err
 	}
-	if !k.isTestAdmin() {
+	if !k.IsTestAdmin() {
 		return k, "", nil
 	}
 	switch {
@@ -483,11 +483,11 @@ func newTestAdminEmail(kind testAdminKind) (string, error) {
 // or the delegation ID) and the workload delegation state (nil unless the
 // request is a workload delegation). It writes the response and returns
 // false on refusal.
-func (s *Server) testAdminIssuer(w http.ResponseWriter, r *http.Request, spec testAdminKindSpec) (UserIdentity, string, *workloadDelegationState, bool) {
+func (s *Server) testAdminIssuer(w http.ResponseWriter, r *http.Request, spec testAdminKindSpec) (UserIdentity, string, *WorkloadDelegationState, bool) {
 	ctx := r.Context()
 	resource := Resource{Type: permissions.ResourceTestIdentity}
 	action := Action(permissionAction(spec.permission))
-	deny := func(user UserIdentity, reason, detailReason string) (UserIdentity, string, *workloadDelegationState, bool) {
+	deny := func(user UserIdentity, reason, detailReason string) (UserIdentity, string, *WorkloadDelegationState, bool) {
 		if user != nil {
 			logAuthzDenial(r, user, resource, action, reason)
 		}
@@ -508,7 +508,7 @@ func (s *Server) testAdminIssuer(w http.ResponseWriter, r *http.Request, spec te
 		return deny(nil, "", "")
 	}
 	cred := GetCredentialContextFromContext(ctx)
-	var workload *workloadDelegationState
+	var workload *WorkloadDelegationState
 	// offlineAdmin is true only for an offline hub-admin delegation whose
 	// gate passed for this request (test_identity_offline_admin_delegation.go).
 	offlineAdmin := false
@@ -517,10 +517,10 @@ func (s *Server) testAdminIssuer(w http.ResponseWriter, r *http.Request, spec te
 	case CredentialKindWorkloadDelegation:
 		st := workloadDelegationCaller(ctx)
 		scoped, isScoped := user.(*ScopedUserIdentity)
-		if st == nil || !isScoped || scoped.ID() != st.delegation.GrantorID || scoped.CredentialID() != st.delegation.ID {
+		if st == nil || !isScoped || scoped.ID() != st.Delegation().GrantorID || scoped.CredentialID() != st.Delegation().ID {
 			return deny(user, "workload delegation state missing or inconsistent", "")
 		}
-		if testIdentityDelegationScopes[st.delegation.Scope].adminKind != spec.kind {
+		if testIdentityDelegationScopes[st.Delegation().Scope].adminKind != spec.kind {
 			return deny(user, "workload delegation scope does not cover this admin kind", "")
 		}
 		// Admin-tier delegations need a live human grantor (X4). The one
@@ -528,18 +528,18 @@ func (s *Server) testAdminIssuer(w http.ResponseWriter, r *http.Request, spec te
 		// only, with the offline admin delegation setting on and the
 		// offline gate passed for this request at the hub-admin scope. Any
 		// other grantor kind never issues an admin kind.
-		switch st.delegation.EffectiveGrantorKind() {
+		switch st.Delegation().EffectiveGrantorKind() {
 		case store.DelegationGrantorHuman:
-			if st.offlineGatePassed || st.offline != nil {
+			if st.OfflineGatePassed() || st.Offline() != nil {
 				return deny(user, "admin-tier workload delegations require a human grantor", "")
 			}
 		case store.DelegationGrantorTestInfraOffline:
 			switch {
 			case !offlineAdminPermissionAdmitted(spec.permission):
 				return deny(user, "offline delegations never issue this admin kind", testAdminReasonOfflineDelegation)
-			case !st.offlineGatePassed || st.offline == nil || !st.offline.adminScope:
+			case !st.OfflineGatePassed() || st.Offline() == nil || !st.Offline().AdminScope():
 				return deny(user, "offline hub-admin delegation without a passed offline gate", testAdminReasonOfflineDelegation)
-			case !offlineAdminScopeAdmitted(st.delegation.Scope):
+			case !offlineAdminScopeAdmitted(st.Delegation().Scope):
 				return deny(user, "offline delegation scope is not the hub-admin scope", testAdminReasonOfflineDelegation)
 			case !s.offlineAdminDelegationsOn():
 				return deny(user, "offline hub-admin delegations are off on this hub", testAdminReasonOfflineDelegation)
@@ -563,7 +563,7 @@ func (s *Server) testAdminIssuer(w http.ResponseWriter, r *http.Request, spec te
 		if err != nil || k.Found {
 			return deny(user, "offline delegation grantor id names a user", testAdminReasonCallerNotHuman)
 		}
-	case err != nil || !k.isHuman():
+	case err != nil || !k.IsHuman():
 		return deny(user, "caller is not a human user", testAdminReasonCallerNotHuman)
 	}
 	decision := s.authzService.Decide(ctx, AuthzRequest{
@@ -591,7 +591,7 @@ func (s *Server) testAdminIssuer(w http.ResponseWriter, r *http.Request, spec te
 	case workload != nil:
 		// The auth arm checked the delegation (C2, C3); the issuance
 		// transaction checks it again, with C1, under the issuance lock.
-		credentialID = workload.delegation.ID
+		credentialID = workload.Delegation().ID
 	case cred.Kind == CredentialKindUAT:
 		credentialID = cred.ID
 		if scoped, ok := identity.(*ScopedUserIdentity); ok && scoped != nil && scoped.CredentialID() != "" {
@@ -630,16 +630,16 @@ func (s *Server) canIssueTestAdmin(ctx context.Context, userID, permission strin
 		return fmt.Errorf("%w: %v", errTestAdminIssuerNotLive, err)
 	}
 	k, err := classifyUserKind(u)
-	if err != nil || !k.isHuman() {
+	if err != nil || !k.IsHuman() {
 		return fmt.Errorf("%w: not a human user", errTestAdminIssuerNotLive)
 	}
-	if u.Status != store.UserStatusActive || u.Role != store.UserRoleAdmin {
+	if !userAccountActive(u) || u.Role != store.UserRoleAdmin {
 		return fmt.Errorf("%w: user is not an active admin", errTestAdminIssuerNotLive)
 	}
 	if !s.authzService.IsSystemAdmin(ctx, userID) {
 		return fmt.Errorf("%w: no active super-admin binding", errTestAdminIssuerNotLive)
 	}
-	perms, err := s.authzService.getEffectivePermissions(ctx, store.RoleBindingPrincipalUser, userID, "", "")
+	perms, err := s.authzService.GetEffectivePermissions(ctx, store.RoleBindingPrincipalUser, userID, "", "")
 	if err != nil {
 		return fmt.Errorf("%w: %v", errTestAdminIssuerNotLive, err)
 	}
@@ -677,11 +677,11 @@ func (s *Server) recheckTestAdminDelegationGrantor(ctx context.Context, tx store
 	}
 	// Reads through tx only (no request memo from the outer store).
 	ctx = maskAuthzInputs(ctx)
-	k, err := az.kindForPrincipal(ctx, grantorID)
+	k, err := az.KindForPrincipal(ctx, grantorID)
 	if err != nil {
 		return fmt.Errorf("%w: %v", errTestAdminIssuerNotLive, err)
 	}
-	if !k.isHuman() {
+	if !k.IsHuman() {
 		return fmt.Errorf("%w: not a human user", errTestAdminIssuerNotLive)
 	}
 	u, err := tx.GetUser(ctx, grantorID)
@@ -691,13 +691,13 @@ func (s *Server) recheckTestAdminDelegationGrantor(ctx context.Context, tx store
 	if err != nil {
 		return err
 	}
-	if u.Status != store.UserStatusActive || u.Role != store.UserRoleAdmin || isReservedTestIdentityEmail(u.Email) {
+	if !userAccountActive(u) || u.Role != store.UserRoleAdmin || isReservedTestIdentityEmail(u.Email) {
 		return fmt.Errorf("%w: grantor is not an active admin", errTestAdminIssuerNotLive)
 	}
 	if !az.IsSystemAdmin(ctx, grantorID) {
 		return fmt.Errorf("%w: no active super-admin binding", errTestAdminIssuerNotLive)
 	}
-	perms, err := az.getEffectivePermissions(ctx, store.RoleBindingPrincipalUser, grantorID, "", "")
+	perms, err := az.GetEffectivePermissions(ctx, store.RoleBindingPrincipalUser, grantorID, "", "")
 	if err != nil {
 		return fmt.Errorf("%w: %v", errTestAdminIssuerNotLive, err)
 	}
@@ -869,10 +869,10 @@ func (s *Server) handleIssueTestAdminIdentity(w http.ResponseWriter, r *http.Req
 	workloadAudit := testIdentityWorkloadAuditOf(ctx)
 	var delegationID string
 	if workload != nil {
-		delegationID = workload.delegation.ID
+		delegationID = workload.Delegation().ID
 		u.IssuerDelegationID = &delegationID
-		perCredentialCap, capErr, rateKey = workload.delegation.MemberCap, errTestAdminDelegationCap, "delegation:"+delegationID
-		if maxCap := testIdentityDelegationScopes[workload.delegation.Scope].maxCap; perCredentialCap > maxCap {
+		perCredentialCap, capErr, rateKey = workload.Delegation().MemberCap, errTestAdminDelegationCap, "delegation:"+delegationID
+		if maxCap := testIdentityDelegationScopes[workload.Delegation().Scope].maxCap; perCredentialCap > maxCap {
 			perCredentialCap = maxCap
 		}
 	}
@@ -898,11 +898,11 @@ func (s *Server) handleIssueTestAdminIdentity(w http.ResponseWriter, r *http.Req
 			if err := s.recheckWorkloadDelegation(ctx, tx, workload, now); err != nil {
 				return err
 			}
-			if workload.delegation.EffectiveGrantorKind() == store.DelegationGrantorTestInfraOffline {
+			if workload.Delegation().EffectiveGrantorKind() == store.DelegationGrantorTestInfraOffline {
 				if err := s.recheckOfflineAdminDelegationGrantor(ctx, tx, workload, spec.permission); err != nil {
 					return err
 				}
-			} else if err := s.recheckTestAdminDelegationGrantor(ctx, tx, workload.delegation.EffectiveGrantorKind(), issuerID, spec.permission); err != nil {
+			} else if err := s.recheckTestAdminDelegationGrantor(ctx, tx, workload.Delegation().EffectiveGrantorKind(), issuerID, spec.permission); err != nil {
 				return err
 			}
 			n, err = tx.CountLiveTestAdminUsersByDelegation(ctx, delegationID, now)
@@ -988,10 +988,10 @@ func (s *Server) handleIssueTestAdminIdentity(w http.ResponseWriter, r *http.Req
 		}
 		if workload != nil {
 			line["issuer_delegation_id"] = delegationID
-			line["workload_sub"] = workload.sub
-			if workload.offline != nil {
+			line["workload_sub"] = workload.Sub()
+			if workload.Offline() != nil {
 				line["grantor_kind"] = store.DelegationGrantorTestInfraOffline
-				line["scope"] = workload.delegation.Scope
+				line["scope"] = workload.Delegation().Scope
 				line["delegation_cap"] = perCredentialCap
 			}
 		}
@@ -1077,7 +1077,7 @@ func (s *Server) handleRevokeAllTestAdminIdentities(w http.ResponseWriter, r *ht
 		return
 	}
 	k, err := s.kindForPrincipal(ctx, actor.ID())
-	if err != nil || !k.isHuman() {
+	if err != nil || !k.IsHuman() {
 		logAuthzDenial(r, actor, Resource{Type: permissions.ResourceTestIdentity}, Action("revoke"), "caller is not a human user")
 		writeError(w, http.StatusForbidden, ErrCodeForbidden, "revoke-all requires a human super-admin session",
 			map[string]interface{}{"reason": testAdminReasonCallerNotHuman})

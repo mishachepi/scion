@@ -57,11 +57,17 @@ var ProjectTargetApplicability = map[string]bool{
 	// a collection list.
 	"project.create": false, "project.read": true, "project.update": true,
 	"project.delete": true, "project.manage": true, "project.register": false,
-	"project.set_messaging_policy": true, "project.clone": false, "project.list": false,
+	"project.set_messaging_policy": true, "project.clone": false, "project.export": false, "project.import": false, "project.list": false,
 	"project.manage_message_policies": true, "project.read_message_policies": true,
-	"project.manage_visitors": true,
+	"project.manage_system_one_instances": true,
+	"system_one.evaluate":                 true,
+	"project.manage_visitors":             true, "project.manage_pre_start_hooks": true,
 	// project.chat_post targets an existing project's chat threads.
 	"project.chat_post": true,
+	// project.trajectory.read targets an existing project's raw trajectory segments.
+	"project.trajectory.read": true,
+	// project.trajectory.force_delete overrides custody hold on an existing project's agent delete.
+	"project.trajectory.force_delete": true,
 
 	// skill.* — create/read/update/delete/list can target a project-scoped
 	// skill; *_global and register are explicitly hub-catalog actions.
@@ -86,7 +92,7 @@ var ProjectTargetApplicability = map[string]bool{
 	// Resource (createGroup uses Resource{Type:"group"} with no ParentID;
 	// project_agents groups are auto-created internally with no Decide call
 	// at all) and are reviewed false. read/update/delete/addMember/
-	// removeMember are reviewed true: groupResource (capabilities.go) sets
+	// removeMember are reviewed true: groupResource (authz_capabilities.go) sets
 	// ParentType="project" for project_agents groups, and BOTH real
 	// enforcement (updateGroup/deleteGroup/addGroupMember/removeGroupMember
 	// each call s.authorize against that exact resource) AND capability
@@ -116,10 +122,10 @@ var ProjectTargetApplicability = map[string]bool{
 	// CapabilityScope action) is never evaluated per-instance — all three
 	// stay reviewed false. read/delete/verify/assign are CapabilityResource:
 	// each authorizes against the EXISTING service account
-	// (gcpServiceAccountResource, capabilities.go), whose own
+	// (gcpServiceAccountResource, authz_capabilities.go), whose own
 	// ParentType/ParentID is a project scope whenever sa.Scope ==
 	// store.ScopeProject. ComputeCapabilities/ComputeCapabilitiesBatch
-	// (capabilities.go) evaluate every ResourceActions["gcp_service_account"]
+	// (authz_capabilities.go) evaluate every ResourceActions["gcp_service_account"]
 	// entry — read, delete, verify, assign — against that exact
 	// project-parented resource today (getGCPServiceAccount,
 	// listGCPServiceAccounts, handlers_gcp_identity_scoped.go), so all four
@@ -152,6 +158,8 @@ var ProjectTargetApplicability = map[string]bool{
 	"hub.federation.read": false, "hub.federation.update": false,
 	"hub.teams_manifest.read": false, "hub.teams_manifest.update": false,
 	"hub.validate.execute": false, "hub.github_app.read": false, "hub.github_app.update": false,
+	"hub.jira.read": false, "hub.jira.update": false,
+	"hub.scim.read": false, "hub.scim.update": false,
 	"hub.metrics.read": false, "hub.audit.read": false,
 	"hub.env_vars.read": false,
 
@@ -189,6 +197,7 @@ var ProjectTargetApplicability = map[string]bool{
 	// (Resource{Type: artifact, ParentType: project}).
 	"artifact.read": true, "artifact.create": true, "artifact.update": true,
 	"artifact.delete": true, "artifact.manage": true, "artifact.steward": true,
+	"artifact.request_review": true,
 
 	// scheduled_event.* — always scoped to a project.
 	"scheduled_event.read": true, "scheduled_event.list": true, "scheduled_event.create": true,
@@ -201,7 +210,11 @@ var ProjectTargetApplicability = map[string]bool{
 	"trigger.read": true, "trigger.list": true, "trigger.create": true,
 	"trigger.delete": true, "trigger.update": true,
 	"webhook_endpoint.read": true, "webhook_endpoint.list": true,
-	"webhook_endpoint.create": true, "webhook_endpoint.delete": true,
+	"webhook_endpoint.create": true, "webhook_endpoint.update": true,
+	"webhook_endpoint.send": true, "webhook_endpoint.delete": true,
+
+	// rule.author_direct — project-scoped direct rule authoring for agents (ptone/scion#10464).
+	"rule.author_direct": true,
 
 	"project.secret_read": true,
 
@@ -249,11 +262,15 @@ var PermissionAllowedBoundaries = map[string][]BoundaryKind{
 	"agent.port_access": {BoundaryKindProject, BoundaryKindHub}, "agent.message": {BoundaryKindProject, BoundaryKindHub},
 	"agent.update": {BoundaryKindProject, BoundaryKindHub}, "agent.stop_all": {BoundaryKindProject, BoundaryKindHub}, "agent.set_message_mode": {BoundaryKindProject, BoundaryKindHub},
 	"project.read": {BoundaryKindProject, BoundaryKindHub}, "project.update": {BoundaryKindProject, BoundaryKindHub},
-	"project.manage": {BoundaryKindProject, BoundaryKindHub}, "project.clone": {BoundaryKindProject, BoundaryKindHub}, "project.set_messaging_policy": {BoundaryKindProject, BoundaryKindHub},
+	"project.manage": {BoundaryKindProject, BoundaryKindHub}, "project.clone": {BoundaryKindProject, BoundaryKindHub}, "project.export": {BoundaryKindProject, BoundaryKindHub}, "project.import": {BoundaryKindHub}, "project.set_messaging_policy": {BoundaryKindProject, BoundaryKindHub},
 	"project.manage_message_policies": {BoundaryKindProject, BoundaryKindHub}, "project.read_message_policies": {BoundaryKindProject, BoundaryKindHub},
+	"project.manage_system_one_instances": {BoundaryKindProject, BoundaryKindHub},
+	"system_one.evaluate":                 {BoundaryKindProject, BoundaryKindHub},
 	// project.chat_post's selector targets an existing project, like
 	// project.set_messaging_policy.
 	"project.chat_post": {BoundaryKindProject, BoundaryKindHub},
+	// project.trajectory.read targets an existing project's trajectories.
+	"project.trajectory.read": {BoundaryKindProject, BoundaryKindHub},
 	// project.list's selector lists projects on either boundary; a project
 	// token lists only its boundary project.
 	"project.list": {BoundaryKindProject, BoundaryKindHub},
@@ -268,7 +285,8 @@ var PermissionAllowedBoundaries = map[string][]BoundaryKind{
 	"artifact.read": {BoundaryKindProject, BoundaryKindHub}, "artifact.create": {BoundaryKindProject, BoundaryKindHub},
 	"artifact.update": {BoundaryKindProject, BoundaryKindHub}, "artifact.delete": {BoundaryKindProject, BoundaryKindHub},
 	"artifact.manage": {BoundaryKindProject, BoundaryKindHub}, "artifact.steward": {BoundaryKindProject, BoundaryKindHub},
-	"template.create": {BoundaryKindProject, BoundaryKindHub}, "template.read": {BoundaryKindProject, BoundaryKindHub},
+	"artifact.request_review": {BoundaryKindProject, BoundaryKindHub},
+	"template.create":         {BoundaryKindProject, BoundaryKindHub}, "template.read": {BoundaryKindProject, BoundaryKindHub},
 	"template.update": {BoundaryKindProject, BoundaryKindHub}, "template.delete": {BoundaryKindProject, BoundaryKindHub},
 	"template.list":          {BoundaryKindProject, BoundaryKindHub},
 	"template.create_global": {BoundaryKindHub}, "template.update_global": {BoundaryKindHub}, "template.delete_global": {BoundaryKindHub},
@@ -338,7 +356,8 @@ var PermissionAllowedBoundaries = map[string][]BoundaryKind{
 	"trigger.update": {BoundaryKindProject, BoundaryKindHub}, "trigger.delete": {BoundaryKindProject, BoundaryKindHub},
 	"trigger.create":        {BoundaryKindProject, BoundaryKindHub},
 	"webhook_endpoint.read": {BoundaryKindProject, BoundaryKindHub}, "webhook_endpoint.list": {BoundaryKindProject, BoundaryKindHub},
-	"webhook_endpoint.create": {BoundaryKindProject, BoundaryKindHub}, "webhook_endpoint.delete": {BoundaryKindProject, BoundaryKindHub},
+	"webhook_endpoint.create": {BoundaryKindProject, BoundaryKindHub}, "webhook_endpoint.update": {BoundaryKindProject, BoundaryKindHub},
+	"webhook_endpoint.send": {BoundaryKindProject, BoundaryKindHub}, "webhook_endpoint.delete": {BoundaryKindProject, BoundaryKindHub},
 
 	// hub.* integration and observability permissions act on the hub
 	// itself, so their selectors are hub-only.
@@ -349,6 +368,8 @@ var PermissionAllowedBoundaries = map[string][]BoundaryKind{
 	"hub.integrations.read": {BoundaryKindHub}, "hub.integrations.update": {BoundaryKindHub},
 	"hub.teams_manifest.read": {BoundaryKindHub}, "hub.diagnostics.read": {BoundaryKindHub},
 	"hub.github_app.read": {BoundaryKindHub}, "hub.github_app.update": {BoundaryKindHub},
+	"hub.jira.read":  {BoundaryKindHub},
+	"hub.scim.read":  {BoundaryKindHub},
 	"hub.audit.read": {BoundaryKindHub},
 
 	// quota.* administer hub-wide limits, entitlements and usage, so their
@@ -445,10 +466,14 @@ var SupportedTargetClasses = map[string][]TargetClassKind{
 	// project; clone is a hub-level collection action (false in
 	// ProjectTargetApplicability) even though it is mintable.
 	"project.read": {TargetClassKindProjectScoped}, "project.update": {TargetClassKindProjectScoped},
-	"project.manage": {TargetClassKindProjectScoped}, "project.clone": {TargetClassKindHubResource}, "project.set_messaging_policy": {TargetClassKindProjectScoped},
+	"project.manage": {TargetClassKindProjectScoped}, "project.clone": {TargetClassKindHubResource}, "project.export": {TargetClassKindHubResource}, "project.import": {TargetClassKindHubResource}, "project.set_messaging_policy": {TargetClassKindProjectScoped},
 	"project.manage_message_policies": {TargetClassKindProjectScoped}, "project.read_message_policies": {TargetClassKindProjectScoped},
+	"project.manage_system_one_instances": {TargetClassKindProjectScoped},
+	"system_one.evaluate":                 {TargetClassKindProjectScoped},
 	// project.chat_post targets an existing project's chat threads.
 	"project.chat_post": {TargetClassKindProjectScoped},
+	// project.trajectory.read targets an existing project's trajectories.
+	"project.trajectory.read": {TargetClassKindProjectScoped},
 	// project.list is a hub-level collection action (false in
 	// ProjectTargetApplicability), so hub-boundary mint needs a system grant.
 	"project.list": {TargetClassKindHubResource},
@@ -460,6 +485,7 @@ var SupportedTargetClasses = map[string][]TargetClassKind{
 	"artifact.read": {TargetClassKindProjectScoped}, "artifact.create": {TargetClassKindProjectScoped},
 	"artifact.update": {TargetClassKindProjectScoped}, "artifact.delete": {TargetClassKindProjectScoped},
 	"artifact.manage": {TargetClassKindProjectScoped}, "artifact.steward": {TargetClassKindProjectScoped},
+	"artifact.request_review": {TargetClassKindProjectScoped},
 
 	// skill.* — read/list support both project and global catalog classes;
 	// create/update/delete are project-scoped only; register is a hub-level
@@ -571,7 +597,8 @@ var SupportedTargetClasses = map[string][]TargetClassKind{
 	"trigger.update": {TargetClassKindProjectScoped}, "trigger.delete": {TargetClassKindProjectScoped},
 	"trigger.create":        {TargetClassKindProjectScoped},
 	"webhook_endpoint.read": {TargetClassKindProjectScoped}, "webhook_endpoint.list": {TargetClassKindProjectScoped},
-	"webhook_endpoint.create": {TargetClassKindProjectScoped}, "webhook_endpoint.delete": {TargetClassKindProjectScoped},
+	"webhook_endpoint.create": {TargetClassKindProjectScoped}, "webhook_endpoint.update": {TargetClassKindProjectScoped},
+	"webhook_endpoint.send": {TargetClassKindProjectScoped}, "webhook_endpoint.delete": {TargetClassKindProjectScoped},
 
 	// hub.* integration and observability permissions target the hub
 	// instance.
@@ -582,6 +609,8 @@ var SupportedTargetClasses = map[string][]TargetClassKind{
 	"hub.integrations.read": {TargetClassKindHubResource}, "hub.integrations.update": {TargetClassKindHubResource},
 	"hub.teams_manifest.read": {TargetClassKindHubResource}, "hub.diagnostics.read": {TargetClassKindHubResource},
 	"hub.github_app.read": {TargetClassKindHubResource}, "hub.github_app.update": {TargetClassKindHubResource},
+	"hub.jira.read":  {TargetClassKindHubResource},
+	"hub.scim.read":  {TargetClassKindHubResource},
 	"hub.audit.read": {TargetClassKindHubResource},
 
 	// quota.* target the hub-wide quota records.

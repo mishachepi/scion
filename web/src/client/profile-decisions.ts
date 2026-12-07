@@ -25,14 +25,18 @@ import {
   DecisionsApiError,
   MAX_DECISIONS_CONVERSATION_BYTES,
   isValidDecisionCalendarDate,
-  normalizeDecisionsSearchQuery,
+  normalizeDecisionsFilterQuery,
   parseDecisionsUrlState,
+  parseDecisionRetentionInfo,
+  type DecisionRetentionInfo,
+  type DecisionSuggestionsResponse,
   type DecisionsUrlState,
   type MadeDecisionsFilter,
   type MadeDecisionsProvenanceFilter,
   type ProjectDecisionActorView,
   type ProjectDecisionConversationView,
   type ProjectDecisionCounts,
+  type ProjectDecisionFacetsTruncated,
   type ProjectDecisionLogEntryView,
   type ProjectDecisionProjectRef,
   type ProjectDecisionPromptView,
@@ -96,7 +100,9 @@ export interface ProfilePendingDecisionsResponse {
   answerers: ProjectDecisionActorView[];
   conversations?: ProjectDecisionConversationView[];
   projects: ProjectDecisionProjectRef[];
+  facetsTruncated?: ProjectDecisionFacetsTruncated;
   truncatedProjects: boolean;
+  retention?: Record<string, DecisionRetentionInfo> | undefined;
   nextCursor?: string;
 }
 
@@ -109,7 +115,9 @@ export interface ProfileMadeRecentDecisionsResponse {
   answerers: ProjectDecisionActorView[];
   conversations?: ProjectDecisionConversationView[];
   projects: ProjectDecisionProjectRef[];
+  facetsTruncated?: ProjectDecisionFacetsTruncated;
   truncatedProjects: boolean;
+  retention?: Record<string, DecisionRetentionInfo> | undefined;
   nextCursor?: string;
 }
 
@@ -122,7 +130,9 @@ export interface ProfileMadeByProjectDecisionsResponse {
   answerers: ProjectDecisionActorView[];
   conversations?: ProjectDecisionConversationView[];
   projects: ProjectDecisionProjectRef[];
+  facetsTruncated?: ProjectDecisionFacetsTruncated;
   truncatedProjects: boolean;
+  retention?: Record<string, DecisionRetentionInfo> | undefined;
 }
 
 export type ProfileMadeDecisionsResponse =
@@ -145,6 +155,7 @@ export interface ProfileDecisionsQueryOptions {
   cursor?: string | undefined;
   limit?: number | undefined;
   filter?: ProfileMadeDecisionsFilter | undefined;
+  validateQuery?: ((q: string) => boolean) | undefined;
 }
 
 /** Validated URL filter/tab/sort state for `/profile/decisions` (D10, R6). */
@@ -246,10 +257,11 @@ function cleanSortValue(
  * dropping invalid values and filling per-tab default `sort` (D10, R6).
  */
 export function parseProfileDecisionsUrlState(
-  search: string | URLSearchParams
+  search: string | URLSearchParams,
+  opts?: { validateQuery?: (q: string) => boolean }
 ): ProfileDecisionsUrlState {
   const params = typeof search === 'string' ? new URLSearchParams(search) : search;
-  const base = parseDecisionsUrlState(params);
+  const base = parseDecisionsUrlState(params, opts);
   const sort = cleanSortValue(params.get('sort'), base.tab);
   const project = cleanProfileProjectValue(params.get('project'));
 
@@ -265,7 +277,10 @@ export function parseProfileDecisionsUrlState(
  * string (without leading `?`) suitable for `replaceSearch()` (D10, R6).
  * Both `tab` and `sort` (including defaults) are always included in the URL.
  */
-export function buildProfileDecisionsUrlSearch(state: Partial<ProfileDecisionsUrlState>): string {
+export function buildProfileDecisionsUrlSearch(
+  state: Partial<ProfileDecisionsUrlState>,
+  opts?: { validateQuery?: (q: string) => boolean }
+): string {
   const params = new URLSearchParams();
   const tab: 'pending' | 'made' = state.tab === 'made' ? 'made' : 'pending';
   const sort = cleanSortValue(state.sort, tab);
@@ -276,7 +291,7 @@ export function buildProfileDecisionsUrlSearch(state: Partial<ProfileDecisionsUr
   const project = cleanProfileProjectValue(state.project);
   if (project) params.set('project', project);
 
-  const q = normalizeDecisionsSearchQuery(state.q);
+  const q = normalizeDecisionsFilterQuery(state.q, opts?.validateQuery);
   if (q) params.set('q', q);
 
   const conversation = cleanConversationValue(state.conversation);
@@ -322,7 +337,7 @@ export function buildProfileDecisionsQuery(options: ProfileDecisionsQueryOptions
   }
 
   if (options.filter) {
-    const q = normalizeDecisionsSearchQuery(options.filter.q);
+    const q = normalizeDecisionsFilterQuery(options.filter.q, options.validateQuery);
     if (q) params.set('q', q);
 
     const conversation = cleanConversationValue(options.filter.conversation);
@@ -453,6 +468,18 @@ function recordPageFetchForProbe<T extends { counts: ProjectDecisionCounts }>(
   );
 }
 
+function parseProfileRetentionMap(raw: unknown): Record<string, DecisionRetentionInfo> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  let out: Record<string, DecisionRetentionInfo> | undefined;
+  for (const [projectId, value] of Object.entries(raw as Record<string, unknown>)) {
+    const info = parseDecisionRetentionInfo(value);
+    if (!info) continue;
+    if (!out) out = {};
+    out[projectId] = info;
+  }
+  return out;
+}
+
 /** Fetches `GET /api/v1/users/me/decisions?tab=pending&sort=...`. */
 export async function fetchProfilePendingDecisions(
   options: {
@@ -461,6 +488,7 @@ export async function fetchProfilePendingDecisions(
     limit?: number | undefined;
     filter?: ProfileSharedDecisionsFilter | undefined;
     signal?: AbortSignal | undefined;
+    validateQuery?: ((q: string) => boolean) | undefined;
   } = {}
 ): Promise<ProfilePendingDecisionsResponse> {
   return recordPageFetchForProbe(async () => {
@@ -470,6 +498,7 @@ export async function fetchProfilePendingDecisions(
       cursor: options.cursor,
       limit: options.limit,
       filter: options.filter,
+      validateQuery: options.validateQuery,
     });
     const res = await apiFetch(url, options.signal ? { signal: options.signal } : undefined);
     if (!res.ok) {
@@ -494,7 +523,11 @@ export async function fetchProfilePendingDecisions(
       answerers: Array.isArray(data?.answerers) ? data.answerers : [],
       ...(Array.isArray(data?.conversations) ? { conversations: data.conversations } : {}),
       projects: Array.isArray(data?.projects) ? data.projects : [],
+      ...(data?.facetsTruncated ? { facetsTruncated: data.facetsTruncated } : {}),
       truncatedProjects: Boolean(data?.truncatedProjects),
+      ...(parseProfileRetentionMap(data?.retention)
+        ? { retention: parseProfileRetentionMap(data?.retention) }
+        : {}),
       ...(data?.nextCursor ? { nextCursor: data.nextCursor } : {}),
     };
   });
@@ -508,6 +541,7 @@ export async function fetchProfileMadeDecisions(
     cursor?: string | undefined;
     limit?: number | undefined;
     signal?: AbortSignal | undefined;
+    validateQuery?: ((q: string) => boolean) | undefined;
   } = {}
 ): Promise<ProfileMadeDecisionsResponse> {
   return recordPageFetchForProbe(async () => {
@@ -518,6 +552,7 @@ export async function fetchProfileMadeDecisions(
       cursor: options.cursor,
       limit: options.limit,
       filter,
+      validateQuery: options.validateQuery,
     });
     const res = await apiFetch(url, options.signal ? { signal: options.signal } : undefined);
     if (!res.ok) {
@@ -541,7 +576,11 @@ export async function fetchProfileMadeDecisions(
         answerers: Array.isArray(data?.answerers) ? data.answerers : [],
         ...(Array.isArray(data?.conversations) ? { conversations: data.conversations } : {}),
         projects: Array.isArray(data?.projects) ? data.projects : [],
+        ...(data?.facetsTruncated ? { facetsTruncated: data.facetsTruncated } : {}),
         truncatedProjects: Boolean(data?.truncatedProjects),
+        ...(parseProfileRetentionMap(data?.retention)
+          ? { retention: parseProfileRetentionMap(data?.retention) }
+          : {}),
       };
     }
 
@@ -557,10 +596,47 @@ export async function fetchProfileMadeDecisions(
       answerers: Array.isArray(data?.answerers) ? data.answerers : [],
       ...(Array.isArray(data?.conversations) ? { conversations: data.conversations } : {}),
       projects: Array.isArray(data?.projects) ? data.projects : [],
+      ...(data?.facetsTruncated ? { facetsTruncated: data.facetsTruncated } : {}),
       truncatedProjects: Boolean(data?.truncatedProjects),
+      ...(parseProfileRetentionMap(data?.retention)
+        ? { retention: parseProfileRetentionMap(data?.retention) }
+        : {}),
       ...(data?.nextCursor ? { nextCursor: data.nextCursor } : {}),
     };
   });
+}
+
+/** Fetches `GET /api/v1/users/me/decisions/suggestions`. */
+export async function fetchProfileDecisionSuggestions(options: {
+  key: string;
+  prefix?: string | undefined;
+  limit?: number | undefined;
+  cursor?: string | undefined;
+  signal?: AbortSignal | undefined;
+}): Promise<DecisionSuggestionsResponse> {
+  const params = new URLSearchParams();
+  params.set('key', options.key);
+  if (options.prefix !== undefined && options.prefix !== '') {
+    params.set('prefix', options.prefix);
+  }
+  if (options.limit !== undefined) {
+    params.set('limit', String(options.limit));
+  }
+  if (options.cursor) {
+    params.set('cursor', options.cursor);
+  }
+  const url = `/api/v1/users/me/decisions/suggestions?${params.toString()}`;
+  const res = await apiFetch(url, options.signal ? { signal: options.signal } : undefined);
+  if (!res.ok) {
+    return throwDecisionsApiError(res);
+  }
+  const data = (await res.json()) as Partial<DecisionSuggestionsResponse> | null;
+  return {
+    key: data?.key ?? options.key,
+    values: Array.isArray(data?.values) ? data.values : [],
+    total: typeof data?.total === 'number' ? data.total : 0,
+    ...(data?.nextCursor ? { nextCursor: data.nextCursor } : {}),
+  };
 }
 
 /**

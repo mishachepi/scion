@@ -310,13 +310,19 @@ func isConfirmedStartNotActedOnError(err error) bool {
 		return false
 	}
 	if errors.Is(err, errStartBrokerNotConnected) || errors.Is(err, errStartRequestNotSent) ||
-		errors.Is(err, ErrBrokerLacksHomeFiles) || errors.Is(err, ErrHomeFilesEnvGatherDeferred) ||
+		errors.Is(err, ErrBrokerLacksHomeFiles) || errors.Is(err, ErrBrokerLacksGitHubTokenInstallationOnly) ||
+		errors.Is(err, ErrHomeFilesEnvGatherDeferred) ||
 		errors.Is(err, ErrHomeFilesCreateNotDeferrable) {
 		return true
 	}
 	// A secret resolution error stops the dispatch in buildStartEnv, before
 	// any token is minted and before anything is sent to the broker.
 	if isSecretResolutionError(err) {
+		return true
+	}
+	// A broker-record read failure stops the dispatch before any token is
+	// minted or anything is sent to the broker (ptone/scion#6131).
+	if errors.Is(err, errBrokerRecordUnreadable) {
 		return true
 	}
 	// A flat Runtime Broker refusal is raised before anything is sent.

@@ -34,6 +34,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/store/entadapter"
+	"github.com/GoogleCloudPlatform/scion/pkg/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -1929,7 +1930,7 @@ func TestCreateAgent_ScionConfigInlineConfigPreserved(t *testing.T) {
 	// Verify extracted fields
 	assert.Equal(t, "custom:latest", resp.Agent.AppliedConfig.Image)
 	assert.Equal(t, "claude-opus-4-6", resp.Agent.AppliedConfig.Model)
-	assert.Equal(t, map[string]string{"FOO": "bar"}, resp.Agent.AppliedConfig.Env)
+	testutil.AssertEnvMapEqual(t, map[string]string{"FOO": "bar"}, resp.Agent.AppliedConfig.Env)
 	assert.Equal(t, "claude-default", resp.Agent.AppliedConfig.HarnessConfig)
 	assert.Equal(t, "api-key", resp.Agent.AppliedConfig.HarnessAuth)
 	assert.Equal(t, "review code", resp.Agent.AppliedConfig.Task)
@@ -2887,9 +2888,10 @@ func TestBrokerHeartbeat_PublishesActivitySSE(t *testing.T) {
 			ProjectID:  project.ID,
 			AgentCount: 1,
 			Agents: []brokerAgentHeartbeat{{
-				Slug:     agent.Slug,
-				Phase:    string(state.PhaseRunning),
-				Activity: "thinking",
+				Slug:      agent.Slug,
+				Phase:     string(state.PhaseRunning),
+				Activity:  "thinking",
+				InitRunID: "init-run-1",
 			}},
 		}},
 	}
@@ -3022,9 +3024,10 @@ func TestBrokerHeartbeat_RepeatedActivityDoesNotRefreshLastActivityEvent(t *test
 			ProjectID:  project.ID,
 			AgentCount: 1,
 			Agents: []brokerAgentHeartbeat{{
-				Slug:     agent.Slug,
-				Phase:    string(state.PhaseRunning),
-				Activity: "thinking",
+				Slug:      agent.Slug,
+				Phase:     string(state.PhaseRunning),
+				Activity:  "thinking",
+				InitRunID: "init-run-1",
 			}},
 		}},
 	}
@@ -3050,9 +3053,10 @@ func TestBrokerHeartbeat_RepeatedActivityDoesNotRefreshLastActivityEvent(t *test
 			ProjectID:  project.ID,
 			AgentCount: 1,
 			Agents: []brokerAgentHeartbeat{{
-				Slug:     agent.Slug,
-				Phase:    string(state.PhaseRunning),
-				Activity: "thinking",
+				Slug:      agent.Slug,
+				Phase:     string(state.PhaseRunning),
+				Activity:  "thinking",
+				InitRunID: "init-run-1",
 			}},
 		}},
 	}
@@ -3132,9 +3136,10 @@ func TestBrokerHeartbeat_StalledAgentNotOverwrittenBySameActivity(t *testing.T) 
 			ProjectID:  project.ID,
 			AgentCount: 1,
 			Agents: []brokerAgentHeartbeat{{
-				Slug:     agent.Slug,
-				Phase:    string(state.PhaseRunning),
-				Activity: "thinking",
+				Slug:      agent.Slug,
+				Phase:     string(state.PhaseRunning),
+				Activity:  "thinking",
+				InitRunID: "init-run-1",
 			}},
 		}},
 	}
@@ -3639,8 +3644,7 @@ func TestHandleAgentMessage_StructuredMessagePopulatesSender(t *testing.T) {
 	// Send a structured_message without sender (simulates web UI)
 	rec := doRequest(t, srv, http.MethodPost, "/api/v1/agents/"+agent.ID+"/message", map[string]interface{}{
 		"structured_message": map[string]interface{}{
-			"msg":   "hello from web UI",
-			"plain": true,
+			"msg": "hello from web UI",
 		},
 		"interrupt": false,
 	})
@@ -4755,6 +4759,7 @@ func TestHandleAgentExec_BrokerAgentNotFound_ConcurrentChange(t *testing.T) {
 				require.NoError(t, err)
 				a.Message = "touched"
 				require.NoError(t, s.UpdateAgent(context.Background(), a))
+				require.NoError(t, s.UpdateAgentStatus(context.Background(), a.ID, store.AgentStatusUpdate{Message: "touched"}))
 			},
 		},
 		{
@@ -5356,8 +5361,7 @@ func TestAgentStatusUpdate_DeleteGuard_MessageOnlyPostNotApplied(t *testing.T) {
 			seedAgentDeletion(t, s, agent.ID, seedLiveDeleting)
 		}},
 		{"soft deleted", func(t *testing.T, s store.Store, agent *store.Agent) {
-			agent.DeletedAt = time.Now()
-			require.NoError(t, s.UpdateAgent(context.Background(), agent))
+			markAgentSoftDeletedAt(t, context.Background(), s, agent.ID, time.Now())
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

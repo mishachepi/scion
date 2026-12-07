@@ -88,7 +88,7 @@ func TestBindMessageDelivery_Rules(t *testing.T) {
 		assert.Equal(t, store.MessageDispatchFailed, f.state(t, b))
 	})
 	t.Run("unbindable states", func(t *testing.T) {
-		for _, st := range []string{store.MessageDispatchFailed, store.MessageDispatchDeferred, store.MessageDispatchNoRecipient} {
+		for _, st := range []string{store.MessageDispatchFailed, store.MessageDispatchDeferred, store.MessageDispatchNoRecipient, store.MessageDispatchNotApplicable} {
 			f := newDeliveryFixture(t)
 			a := f.msg(t, st)
 			res, err := f.ds.BindMessageDelivery(ctx, f.agent, "d1", []string{a}, now)
@@ -221,13 +221,32 @@ func TestFailureVersusFinish(t *testing.T) {
 		assert.Equal(t, store.DeliveryReplay, res.Result)
 	})
 	t.Run("states FailUndeliveredMessage leaves alone", func(t *testing.T) {
-		for _, st := range []string{store.MessageDispatchDeferred, store.MessageDispatchNoRecipient, store.MessageDispatchFailed} {
+		for _, st := range []string{store.MessageDispatchDeferred, store.MessageDispatchNoRecipient, store.MessageDispatchNotApplicable, store.MessageDispatchFailed} {
 			f := newDeliveryFixture(t)
 			a := f.msg(t, st)
 			won, err := f.ds.FailUndeliveredMessage(ctx, a, "x")
 			require.NoError(t, err)
 			assert.False(t, won, st)
 			assert.Equal(t, st, f.state(t, a))
+		}
+	})
+	t.Run("MarkMessageFailed leaves terminal non-delivery states alone", func(t *testing.T) {
+		for _, tc := range []struct {
+			state      string
+			wantStatus string
+		}{
+			{store.MessageDispatchNotApplicable, store.DeliveryStatusNotApplicable},
+			{store.MessageDispatchDeferred, store.DeliveryStatusDeferred},
+			{store.MessageDispatchNoRecipient, store.DeliveryStatusFailed},
+		} {
+			f := newDeliveryFixture(t)
+			a := f.msg(t, tc.state)
+			require.NoError(t, f.ds.MarkMessageFailed(ctx, a, "late failure"))
+			got, err := f.ms.GetMessage(ctx, a)
+			require.NoError(t, err)
+			assert.Equal(t, tc.state, got.DispatchState, tc.state)
+			assert.Equal(t, tc.wantStatus, got.DeliveryStatus, tc.state)
+			assert.Nil(t, got.DispatchFailureReason, tc.state)
 		}
 	})
 }
@@ -439,17 +458,27 @@ func TestBindMessageDelivery_ReplayAggregatesRows(t *testing.T) {
 func TestMarkMessageDelivered_CAS(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("transitions dispatched and pending to delivered", func(t *testing.T) {
+	t.Run("transitions dispatched and pending to delivered with delivered_at and outcome", func(t *testing.T) {
 		f := newDeliveryFixture(t)
+		outcome := `{"outcome":"delivered","stage":"confirm","verified":true,"verify":"hook:prompt-submit","attempts":1}`
 		for _, start := range []string{store.MessageDispatchPending, store.MessageDispatchDispatched} {
 			id := f.msg(t, start)
-			won, err := f.ds.MarkMessageDelivered(ctx, id)
+			won, err := f.ds.MarkMessageDelivered(ctx, id, outcome)
 			require.NoError(t, err)
 			assert.True(t, won, "from %s", start)
 			assert.Equal(t, store.MessageDispatchDelivered, f.state(t, id))
 
+			got, err := f.ms.GetMessage(ctx, id)
+			require.NoError(t, err)
+			require.NotNil(t, got.DeliveredAt, "delivered_at must be set in the same UPDATE")
+			require.NotNil(t, got.DeliveryOutcome)
+			assert.Equal(t, "delivered", got.DeliveryOutcome.Outcome)
+			require.NotNil(t, got.DeliveryOutcome.Verified)
+			assert.True(t, *got.DeliveryOutcome.Verified)
+			assert.Equal(t, store.DeliveryStatusDelivered, got.DeliveryStatus)
+
 			// Second call is idempotent and reports won=false.
-			won, err = f.ds.MarkMessageDelivered(ctx, id)
+			won, err = f.ds.MarkMessageDelivered(ctx, id, outcome)
 			require.NoError(t, err)
 			assert.False(t, won, "repeat from %s", start)
 
@@ -468,23 +497,188 @@ func TestMarkMessageDelivered_CAS(t *testing.T) {
 			store.MessageDispatchDelivered,
 			store.MessageDispatchDeferred,
 			store.MessageDispatchNoRecipient,
+			store.MessageDispatchNotApplicable,
 			store.MessageDispatchDelivering,
 			store.MessageDispatchPartial,
 			store.MessageDispatchAwaitingSession,
 		}
 		for _, start := range nonDeliverable {
 			id := f.msg(t, start)
-			won, err := f.ds.MarkMessageDelivered(ctx, id)
+			won, err := f.ds.MarkMessageDelivered(ctx, id, "")
 			require.NoError(t, err)
 			assert.False(t, won, "must not overwrite %s", start)
 			assert.Equal(t, start, f.state(t, id))
 		}
 	})
 
+	t.Run("empty outcome clears stale not_ready delivery_outcome", func(t *testing.T) {
+		f := newDeliveryFixture(t)
+		id := f.msg(t, store.MessageDispatchDispatched)
+		uid := uuid.MustParse(id)
+		require.NoError(t, f.ds.client.Message.UpdateOneID(uid).SetDeliveryOutcome(`{"outcome":"not_ready","stage":"ready"}`).Exec(ctx))
+
+		won, err := f.ds.MarkMessageDelivered(ctx, id, "")
+		require.NoError(t, err)
+		assert.True(t, won)
+		assert.Equal(t, store.MessageDispatchDelivered, f.state(t, id))
+
+		got, err := f.ms.GetMessage(ctx, id)
+		require.NoError(t, err)
+		assert.NotNil(t, got.DeliveredAt)
+		assert.Nil(t, got.DeliveryOutcome, "empty outcome must clear stale not_ready outcome")
+	})
+
 	t.Run("invalid UUID returns error", func(t *testing.T) {
 		f := newDeliveryFixture(t)
-		won, err := f.ds.MarkMessageDelivered(ctx, "not-a-uuid")
+		won, err := f.ds.MarkMessageDelivered(ctx, "not-a-uuid", "")
 		assert.Error(t, err)
 		assert.False(t, won)
 	})
+}
+
+func TestMarkMessageUnconfirmed_CAS(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("transitions pending and dispatched to partial with outcome", func(t *testing.T) {
+		f := newDeliveryFixture(t)
+		outcome := `{"outcome":"unconfirmed","stage":"confirm","attempts":2}`
+		for _, start := range []string{store.MessageDispatchPending, store.MessageDispatchDispatched} {
+			id := f.msg(t, start)
+			won, err := f.ds.MarkMessageUnconfirmed(ctx, id, outcome)
+			require.NoError(t, err)
+			assert.True(t, won, "from %s", start)
+			assert.Equal(t, store.MessageDispatchPartial, f.state(t, id))
+
+			got, err := f.ms.GetMessage(ctx, id)
+			require.NoError(t, err)
+			assert.Nil(t, got.DeliveredAt, "unconfirmed must not set delivered_at")
+			require.NotNil(t, got.DeliveryOutcome)
+			assert.Equal(t, "unconfirmed", got.DeliveryOutcome.Outcome)
+			assert.Equal(t, 2, got.DeliveryOutcome.Attempts)
+			assert.Equal(t, store.DeliveryStatusUnconfirmed, got.DeliveryStatus)
+
+			// Repeat call loses CAS.
+			won, err = f.ds.MarkMessageUnconfirmed(ctx, id, outcome)
+			require.NoError(t, err)
+			assert.False(t, won)
+		}
+	})
+
+	t.Run("never overwrites terminal states", func(t *testing.T) {
+		f := newDeliveryFixture(t)
+		for _, start := range []string{store.MessageDispatchDelivered, store.MessageDispatchFailed, store.MessageDispatchPartial} {
+			id := f.msg(t, start)
+			won, err := f.ds.MarkMessageUnconfirmed(ctx, id, `{"outcome":"unconfirmed"}`)
+			require.NoError(t, err)
+			assert.False(t, won, "must not overwrite %s", start)
+			assert.Equal(t, start, f.state(t, id))
+		}
+	})
+}
+
+func TestFinishMessageDelivery_DeliveredAtCAS(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("delivered sets delivered_at and verified/attempts outcome", func(t *testing.T) {
+		f := newDeliveryFixture(t)
+		id := f.msg(t, store.MessageDispatchDispatched)
+		bind, err := f.ds.BindMessageDelivery(ctx, f.agent, "d-fin-1", []string{id}, time.Now())
+		require.NoError(t, err)
+		require.Equal(t, store.DeliveryBound, bind.Result)
+
+		outcome := `{"outcome":"delivered","stage":"confirm","verified":true,"verify":"hook:model-start","attempts":2}`
+		n, err := f.ds.FinishMessageDelivery(ctx, "d-fin-1", []string{id}, store.MessageDispatchDelivered, outcome)
+		require.NoError(t, err)
+		assert.Equal(t, 1, n)
+
+		got, err := f.ms.GetMessage(ctx, id)
+		require.NoError(t, err)
+		assert.Equal(t, store.MessageDispatchDelivered, got.DispatchState)
+		require.NotNil(t, got.DeliveredAt, "FinishMessageDelivery(delivered) must set delivered_at")
+		require.NotNil(t, got.DeliveryOutcome)
+		assert.Equal(t, "delivered", got.DeliveryOutcome.Outcome)
+		require.NotNil(t, got.DeliveryOutcome.Verified)
+		assert.True(t, *got.DeliveryOutcome.Verified)
+		assert.Equal(t, "hook:model-start", got.DeliveryOutcome.Verify)
+		assert.Equal(t, 2, got.DeliveryOutcome.Attempts)
+
+		// Repeat finish or wrong delivery_id loses CAS and leaves delivered_at intact.
+		firstDeliveredAt := *got.DeliveredAt
+		n, err = f.ds.FinishMessageDelivery(ctx, "d-fin-1", []string{id}, store.MessageDispatchPartial, `{"outcome":"partial"}`)
+		require.NoError(t, err)
+		assert.Equal(t, 0, n)
+		got2, err := f.ms.GetMessage(ctx, id)
+		require.NoError(t, err)
+		assert.Equal(t, store.MessageDispatchDelivered, got2.DispatchState)
+		require.NotNil(t, got2.DeliveredAt)
+		assert.Equal(t, firstDeliveredAt, *got2.DeliveredAt)
+	})
+
+	t.Run("partial does not set delivered_at", func(t *testing.T) {
+		f := newDeliveryFixture(t)
+		id := f.msg(t, store.MessageDispatchDispatched)
+		bind, err := f.ds.BindMessageDelivery(ctx, f.agent, "d-fin-2", []string{id}, time.Now())
+		require.NoError(t, err)
+		require.Equal(t, store.DeliveryBound, bind.Result)
+
+		outcome := `{"outcome":"unconfirmed","stage":"confirm","attempts":2}`
+		n, err := f.ds.FinishMessageDelivery(ctx, "d-fin-2", []string{id}, store.MessageDispatchPartial, outcome)
+		require.NoError(t, err)
+		assert.Equal(t, 1, n)
+
+		got, err := f.ms.GetMessage(ctx, id)
+		require.NoError(t, err)
+		assert.Equal(t, store.MessageDispatchPartial, got.DispatchState)
+		assert.Nil(t, got.DeliveredAt, "partial must not set delivered_at")
+		require.NotNil(t, got.DeliveryOutcome)
+		assert.Equal(t, "unconfirmed", got.DeliveryOutcome.Outcome)
+		assert.Equal(t, 2, got.DeliveryOutcome.Attempts)
+		assert.Equal(t, store.DeliveryStatusUnconfirmed, got.DeliveryStatus)
+	})
+}
+
+func TestNotApplicableIsTerminal(t *testing.T) {
+	ctx := context.Background()
+	f := newDeliveryFixture(t)
+	id := f.msg(t, store.MessageDispatchNotApplicable)
+
+	// MarkMessageFailed is a no-op.
+	require.NoError(t, f.ds.MarkMessageFailed(ctx, id, "should not fail"))
+	assert.Equal(t, store.MessageDispatchNotApplicable, f.state(t, id))
+
+	// FailUndeliveredMessage is a no-op.
+	won, err := f.ds.FailUndeliveredMessage(ctx, id, "should not fail")
+	require.NoError(t, err)
+	assert.False(t, won)
+	assert.Equal(t, store.MessageDispatchNotApplicable, f.state(t, id))
+
+	// BindMessageDelivery refuses it.
+	res, err := f.ds.BindMessageDelivery(ctx, f.agent, "d1", []string{id}, time.Now())
+	require.NoError(t, err)
+	assert.Equal(t, store.DeliveryConflict, res.Result)
+	assert.Equal(t, store.MessageDispatchNotApplicable, f.state(t, id))
+
+	// MarkMessageDelivered is a no-op.
+	won, err = f.ds.MarkMessageDelivered(ctx, id, `{"outcome":"delivered"}`)
+	require.NoError(t, err)
+	assert.False(t, won)
+	assert.Equal(t, store.MessageDispatchNotApplicable, f.state(t, id))
+
+	// MarkMessageUnconfirmed is a no-op.
+	won, err = f.ds.MarkMessageUnconfirmed(ctx, id, `{"outcome":"unconfirmed"}`)
+	require.NoError(t, err)
+	assert.False(t, won)
+	assert.Equal(t, store.MessageDispatchNotApplicable, f.state(t, id))
+
+	// ResetFailedMessageForRetry is a no-op.
+	won, err = f.ds.ResetFailedMessageForRetry(ctx, id)
+	require.NoError(t, err)
+	assert.False(t, won)
+	assert.Equal(t, store.MessageDispatchNotApplicable, f.state(t, id))
+
+	// SweepStaleDeliveries never touches it.
+	n, err := f.ds.SweepStaleDeliveries(ctx, time.Now().Add(time.Hour), store.DeliveryOutcomeUnknownPartial)
+	require.NoError(t, err)
+	assert.Zero(t, n)
+	assert.Equal(t, store.MessageDispatchNotApplicable, f.state(t, id))
 }

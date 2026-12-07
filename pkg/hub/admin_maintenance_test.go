@@ -29,9 +29,14 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/config"
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/hubstorefakes"
+	"github.com/GoogleCloudPlatform/scion/pkg/secret"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/store/entadapter"
 )
@@ -83,22 +88,37 @@ func TestExecuteMigration_NotFound(t *testing.T) {
 }
 
 func TestExecuteMigration_AlreadyCompleted(t *testing.T) {
-	srv, s := newTestServerWithStore(t)
+	srv, _ := newTestServerWithStore(t)
 
-	// Mark a migration that is not re-runnable as completed.
-	op, err := s.GetMaintenanceOperation(context.Background(), "applied-config-env-cleanup")
-	if err != nil {
-		t.Fatalf("failed to get operation: %v", err)
+	// Insert a synthetic non-rerunnable completed migration row so the
+	// !rerunnableMigrations[key] 409 path remains covered now that all seeded
+	// built-in migrations are rerunnable.
+	const key = "synthetic-non-rerunnable-migration"
+	db, _ := srv.storeDB()
+	if db == nil {
+		t.Fatal("expected non-nil sql.DB from test store")
 	}
-	now := time.Now()
-	op.Status = store.MaintenanceStatusCompleted
-	op.CompletedAt = &now
-	if err := s.UpdateMaintenanceOperation(context.Background(), op); err != nil {
-		t.Fatalf("failed to update operation: %v", err)
+	now := time.Now().UTC()
+	if _, err := db.Exec(
+		`INSERT INTO maintenance_operations (id, key, title, description, category, status, started_by, claimed_by_instance, result, metadata, created, completed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		"00000000-0000-0000-0000-000000000101",
+		key,
+		"Synthetic Non-Rerunnable Migration",
+		"Synthetic fixture for 409 already-completed test",
+		store.MaintenanceCategoryMigration,
+		store.MaintenanceStatusCompleted,
+		"admin@example.com",
+		"",
+		"",
+		"{}",
+		now,
+		now,
+	); err != nil {
+		t.Fatalf("failed to insert synthetic migration: %v", err)
 	}
 
 	admin := NewAuthenticatedUser("u1", "admin@example.com", "Admin", "admin", "cli")
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/maintenance/migrations/applied-config-env-cleanup/run", nil)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/maintenance/migrations/"+key+"/run", nil)
 	req = req.WithContext(contextWithIdentity(req.Context(), admin))
 	rr := httptest.NewRecorder()
 	srv.handleAdminMaintenanceMigrations(rr, req)
@@ -608,30 +628,13 @@ func TestParseMigrationRunRequest(t *testing.T) {
 
 // TestExecuteMigration_TopLevelDryRunIsHonored is the end-to-end form of the
 // ptone/scion#1976 bug: POSTing {"dryRun": true} to the migration run
-// endpoint used to start a REAL applied-config-env-cleanup run and strip the
-// key. It must now be a dry run (record left pending, row untouched), and an
-// unreadable dryRun must be rejected with 400 without starting anything.
+// endpoint used to start a REAL migration run. It must now be a dry run
+// (record left pending with dryRun recorded), and an unreadable dryRun must
+// be rejected with 400 without starting anything.
 func TestExecuteMigration_TopLevelDryRunIsHonored(t *testing.T) {
 	srv, s := newTestServerWithStore(t)
 	ctx := context.Background()
-	const key = "applied-config-env-cleanup"
-
-	project := &store.Project{ID: tid("project-mig-dryrun"), Name: "Mig DryRun Project", Slug: "mig-dryrun-project"}
-	if err := s.CreateProject(ctx, project); err != nil {
-		t.Fatalf("failed to create project: %v", err)
-	}
-	agent := &store.Agent{
-		ID:        tid("agent-mig-dryrun"),
-		Slug:      "agent-mig-dryrun",
-		Name:      "Mig DryRun Agent",
-		ProjectID: project.ID,
-		AppliedConfig: &store.AgentAppliedConfig{
-			Env: map[string]string{"GITHUB_TOKEN": "gh-token-value"},
-		},
-	}
-	if err := s.CreateAgent(ctx, agent); err != nil {
-		t.Fatalf("failed to create agent: %v", err)
-	}
+	const key = entadapter.ProjectStorageMigrateKey
 
 	admin := NewAuthenticatedUser("u1", "admin@example.com", "Admin", "admin", "cli")
 	post := func(body string) *httptest.ResponseRecorder {
@@ -675,13 +678,6 @@ func TestExecuteMigration_TopLevelDryRunIsHonored(t *testing.T) {
 	}
 	if !strings.Contains(op.Result, `"dryRun":true`) {
 		t.Errorf("result must record the dry run, got %s", op.Result)
-	}
-	reloaded, err := s.GetAgent(ctx, agent.ID)
-	if err != nil {
-		t.Fatalf("failed to reload agent: %v", err)
-	}
-	if _, ok := reloaded.AppliedConfig.Env["GITHUB_TOKEN"]; !ok {
-		t.Error("a dry run must not modify the stored row, but GITHUB_TOKEN was removed")
 	}
 }
 
@@ -1070,5 +1066,633 @@ func TestExecuteOperation_InvalidBranchRejected(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestExecuteMigration_ConcurrentAdmissionRejectsDuplicate(t *testing.T) {
+	ctx := context.Background()
+	const migKey = entadapter.ProjectStorageMigrateKey
+
+	const barrierTimeout = 10 * time.Second
+	var barrierMu sync.Mutex
+	arrived := 0
+	release := make(chan struct{})
+	releaseFinish := make(chan struct{})
+	var releaseFinishOnce sync.Once
+	unblockFinish := func() {
+		releaseFinishOnce.Do(func() { close(releaseFinish) })
+	}
+
+	srv, baseStore, _, fault := testServerWithStoreFault(t, func(inner store.Store, f *storeFaultSwitch) *hubstorefakes.HookStore {
+		return &hubstorefakes.HookStore{
+			Store: inner,
+			Fault: f,
+			OnGetMaintenanceOperation: func(callCtx context.Context, key string) (*store.MaintenanceOperation, error) {
+				op, err := inner.GetMaintenanceOperation(callCtx, key)
+				if err == nil && key == migKey {
+					barrierMu.Lock()
+					arrived++
+					if arrived == 2 {
+						close(release)
+					}
+					barrierMu.Unlock()
+					timer := time.NewTimer(barrierTimeout)
+					select {
+					case <-release:
+						timer.Stop()
+					case <-timer.C:
+						t.Errorf("timed out after %s waiting for concurrent requests at OnGetMaintenanceOperation barrier", barrierTimeout)
+					}
+				}
+				return op, err
+			},
+			OnFinishMaintenanceOperation: func(callCtx context.Context, op *store.MaintenanceOperation, ownerInstanceID string) error {
+				// Hold the winning dry-run goroutine in flight until both
+				// concurrent HTTP requests have completed their admission
+				// attempts; otherwise a fast dry-run on an empty SQLite DB
+				// can reset status to pending before the second request claims.
+				if op != nil && op.Key == migKey {
+					timer := time.NewTimer(barrierTimeout)
+					select {
+					case <-releaseFinish:
+						timer.Stop()
+					case <-timer.C:
+						t.Errorf("timed out after %s waiting for releaseFinish in OnFinishMaintenanceOperation", barrierTimeout)
+					}
+				}
+				return inner.FinishMaintenanceOperation(callCtx, op, ownerInstanceID)
+			},
+		}
+	})
+	t.Cleanup(unblockFinish)
+
+	seededOp, err := baseStore.GetMaintenanceOperation(ctx, migKey)
+	if err != nil {
+		t.Fatalf("expected seeded migration %q: %v", migKey, err)
+	}
+	if seededOp.Category != store.MaintenanceCategoryMigration {
+		t.Fatalf("expected migration category, got %q", seededOp.Category)
+	}
+
+	fault.Arm()
+
+	admin := NewAuthenticatedUser("admin-1", "admin@example.com", "Admin", "admin", "web")
+	var wg sync.WaitGroup
+	codes := make([]int, 2)
+	bodies := make([]string, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/maintenance/migrations/"+migKey+"/run", bytes.NewReader([]byte(`{"params":{"dryRun":true}}`)))
+			req = req.WithContext(contextWithIdentity(ctx, admin))
+			rec := httptest.NewRecorder()
+			srv.executeMigration(rec, req, migKey, admin)
+			codes[idx] = rec.Code
+			bodies[idx] = rec.Body.String()
+		}(i)
+	}
+	wg.Wait()
+	unblockFinish()
+
+	var okCount, conflictCount int
+	for i, code := range codes {
+		switch code {
+		case http.StatusOK:
+			okCount++
+		case http.StatusConflict:
+			conflictCount++
+		default:
+			t.Errorf("request %d returned unexpected status %d: %s", i, code, bodies[i])
+		}
+	}
+	if okCount != 1 || conflictCount != 1 {
+		t.Fatalf("expected exactly one 200 OK and one 409 Conflict, got codes=%v bodies=%v", codes, bodies)
+	}
+
+	// Wait for the winning dry-run goroutine to finish and reset status.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		op, gerr := baseStore.GetMaintenanceOperation(ctx, migKey)
+		if gerr == nil && op.Status != store.MaintenanceStatusRunning {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for winning migration goroutine to complete")
+}
+
+func TestListMaintenanceOperations_Applicability(t *testing.T) {
+	// Ensure PATH has no container runtime so pull-images defaults to false
+	// unless RuntimeBin is explicitly set.
+	t.Setenv("PATH", t.TempDir())
+
+	srv, _ := newTestServerWithStore(t)
+	admin := NewAuthenticatedUser("u1", "admin@example.com", "Admin", "admin", "cli")
+
+	fetchApplicable := func(t *testing.T) map[string]bool {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/maintenance/operations", nil)
+		req = req.WithContext(contextWithIdentity(req.Context(), admin))
+		rr := httptest.NewRecorder()
+		srv.handleAdminMaintenanceOps(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+		}
+		var body struct {
+			Migrations []struct {
+				Key        string `json:"key"`
+				Applicable bool   `json:"applicable"`
+			} `json:"migrations"`
+			Operations []struct {
+				Key        string `json:"key"`
+				Applicable bool   `json:"applicable"`
+			} `json:"operations"`
+		}
+		if err := json.Unmarshal(rr.Body.Bytes(), &body); err != nil {
+			t.Fatalf("invalid JSON: %v", err)
+		}
+		got := make(map[string]bool, len(body.Migrations)+len(body.Operations))
+		for _, m := range body.Migrations {
+			got[m.Key] = m.Applicable
+		}
+		for _, op := range body.Operations {
+			got[op.Key] = op.Applicable
+		}
+		return got
+	}
+
+	// Default server: local secret backend, local workspace backend, non-enforce
+	// IAM check mode, and no registry/runtime configured.
+	srv.SetSecretBackend(nil)
+	srv.config.ProjectStorageConfig = nil
+	srv.mu.Lock()
+	srv.saAssignCheckMode = SAAssignCheckOff
+	srv.config.MaintenanceConfig.ImageRegistryOverride = ""
+	srv.config.MaintenanceConfig.RuntimeBin = ""
+	srv.mu.Unlock()
+
+	got := fetchApplicable(t)
+	for _, key := range []string{
+		entadapter.SecretHubIDMigrationKey,
+		entadapter.ProjectStorageMigrateKey,
+		entadapter.PassthroughTranslationReviewKey,
+		"pull-images",
+	} {
+		val, ok := got[key]
+		if !ok {
+			t.Fatalf("expected %q in operations response", key)
+		}
+		if val {
+			t.Errorf("expected %q applicable=false on default server, got true", key)
+		}
+	}
+	if !got[entadapter.TemplateBlobGCKey] {
+		t.Errorf("expected %s applicable=true", entadapter.TemplateBlobGCKey)
+	}
+
+	// 1. GCP secret backend enables secret-hub-id-migration.
+	srv.SetSecretBackend(&secret.GCPBackend{})
+	got = fetchApplicable(t)
+	if !got[entadapter.SecretHubIDMigrationKey] {
+		t.Error("expected secret-hub-id-migration applicable=true with GCPBackend")
+	}
+	// Single-item GET endpoint also reports applicable=true.
+	singleReq := httptest.NewRequest(http.MethodGet, "/api/v1/admin/maintenance/operations/"+entadapter.SecretHubIDMigrationKey, nil)
+	singleReq = singleReq.WithContext(contextWithIdentity(singleReq.Context(), admin))
+	singleRR := httptest.NewRecorder()
+	srv.handleAdminMaintenanceOps(singleRR, singleReq)
+	if singleRR.Code != http.StatusOK {
+		t.Fatalf("single GET expected 200, got %d: %s", singleRR.Code, singleRR.Body.String())
+	}
+	var singleBody struct {
+		Applicable bool `json:"applicable"`
+	}
+	if err := json.Unmarshal(singleRR.Body.Bytes(), &singleBody); err != nil {
+		t.Fatalf("invalid single GET JSON: %v", err)
+	}
+	if !singleBody.Applicable {
+		t.Error("expected single GET secret-hub-id-migration applicable=true with GCPBackend")
+	}
+
+	// 2. Shared project storage enables project-storage-migrate.
+	srv.config.ProjectStorageConfig = &config.V1ProjectStorageConfig{
+		Backend: config.WorkspaceStorageBackendNFS,
+	}
+	got = fetchApplicable(t)
+	if !got[entadapter.ProjectStorageMigrateKey] {
+		t.Error("expected project-storage-migrate applicable=true with NFS backend")
+	}
+
+	// 3. gcpIamCheckMode=enforce enables passthrough-translation-review.
+	srv.mu.Lock()
+	srv.saAssignCheckMode = SAAssignCheckEnforce
+	srv.mu.Unlock()
+	got = fetchApplicable(t)
+	if !got[entadapter.PassthroughTranslationReviewKey] {
+		t.Error("expected passthrough-translation-review applicable=true when gcpIamCheckMode=enforce")
+	}
+
+	// 4. pull-images requires BOTH registry and container runtime.
+	srv.mu.Lock()
+	srv.config.MaintenanceConfig.ImageRegistryOverride = "ghcr.io/example"
+	srv.mu.Unlock()
+	got = fetchApplicable(t)
+	if got["pull-images"] {
+		t.Error("expected pull-images applicable=false when registry is set but no container runtime is available")
+	}
+
+	srv.mu.Lock()
+	srv.config.MaintenanceConfig.ImageRegistryOverride = ""
+	srv.config.MaintenanceConfig.RuntimeBin = "docker"
+	srv.mu.Unlock()
+	got = fetchApplicable(t)
+	if got["pull-images"] {
+		t.Error("expected pull-images applicable=false when runtime is set but no image registry is configured")
+	}
+
+	srv.mu.Lock()
+	srv.config.MaintenanceConfig.ImageRegistryOverride = "ghcr.io/example"
+	srv.config.MaintenanceConfig.RuntimeBin = "docker"
+	srv.mu.Unlock()
+	got = fetchApplicable(t)
+	if !got["pull-images"] {
+		t.Error("expected pull-images applicable=true when both registry and container runtime are configured")
+	}
+}
+
+func TestMaintenanceOperationApplicable_PullImagesConcurrentConfigAccess(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	srv, _ := newTestServerWithStore(t)
+
+	srv.mu.Lock()
+	srv.config.MaintenanceConfig.ImageRegistryOverride = "ghcr.io/example"
+	srv.config.MaintenanceConfig.RuntimeBin = "docker"
+	srv.mu.Unlock()
+
+	const iterations = 100
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iterations; i++ {
+			srv.mu.Lock()
+			if i%2 == 0 {
+				srv.config.MaintenanceConfig.RuntimeBin = "docker"
+			} else {
+				srv.config.MaintenanceConfig.RuntimeBin = ""
+			}
+			srv.mu.Unlock()
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iterations; i++ {
+			_ = srv.maintenanceOperationApplicable("pull-images")
+		}
+	}()
+
+	wg.Wait()
+}
+
+// TestListMaintenanceOperations_UpgradedHubShowsCurrentCatalogText verifies
+// that after an upgraded Hub runs SeedMaintenanceOperations on startup, the
+// Maintenance API returns the current catalog title and description rather
+// than stale persisted text, while preserving status and run history
+// (ptone/scion#11157).
+func TestListMaintenanceOperations_UpgradedHubShowsCurrentCatalogText(t *testing.T) {
+	srv, s := newTestServerWithStore(t)
+	ctx := context.Background()
+
+	// Capture the current catalog text for a kept migration and a kept operation.
+	freshMig, err := s.GetMaintenanceOperation(ctx, entadapter.SecretHubIDMigrationKey)
+	if err != nil {
+		t.Fatalf("get fresh migration: %v", err)
+	}
+	freshOp, err := s.GetMaintenanceOperation(ctx, "pull-images")
+	if err != nil {
+		t.Fatalf("get fresh operation: %v", err)
+	}
+
+	// Simulate an upgraded Hub whose DB rows still carry older title/description
+	// text along with existing status and run history.
+	now := time.Now().UTC().Truncate(time.Second)
+	freshMig.Status = store.MaintenanceStatusCompleted
+	freshMig.StartedAt = &now
+	freshMig.CompletedAt = &now
+	freshMig.StartedBy = "admin@example.com"
+	if err := s.UpdateMaintenanceOperation(ctx, freshMig); err != nil {
+		t.Fatalf("mark migration completed: %v", err)
+	}
+	run := &store.MaintenanceOperationRun{
+		OperationKey: "pull-images",
+		Status:       store.MaintenanceStatusCompleted,
+		StartedAt:    now,
+		CompletedAt:  &now,
+		StartedBy:    "admin@example.com",
+		Log:          "Pull complete: 2/2 succeeded\n",
+	}
+	if err := s.CreateMaintenanceRun(ctx, run); err != nil {
+		t.Fatalf("create run: %v", err)
+	}
+
+	db, _ := srv.storeDB()
+	if db == nil {
+		t.Fatal("expected SQLite *sql.DB from test store")
+	}
+	if _, err := db.ExecContext(ctx,
+		`UPDATE maintenance_operations SET title = ?, description = ? WHERE key = ?`,
+		"Old Secret Title", "Old secret description", entadapter.SecretHubIDMigrationKey,
+	); err != nil {
+		t.Fatalf("inject stale migration text: %v", err)
+	}
+	if _, err := db.ExecContext(ctx,
+		`UPDATE maintenance_operations SET title = ?, description = ? WHERE key = ?`,
+		"Old Pull Title", "Old pull description", "pull-images",
+	); err != nil {
+		t.Fatalf("inject stale operation text: %v", err)
+	}
+
+	// Simulate Hub startup migration/seeding on the upgraded Hub.
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate on upgrade: %v", err)
+	}
+
+	admin := NewAuthenticatedUser("u1", "admin@example.com", "Admin", "admin", "web")
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/maintenance/operations", nil)
+	req = req.WithContext(contextWithIdentity(req.Context(), admin))
+	rr := httptest.NewRecorder()
+	srv.handleAdminMaintenanceOps(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	var listResp struct {
+		Migrations []maintenanceOperationResponse            `json:"migrations"`
+		Operations []maintenanceOperationWithLastRunResponse `json:"operations"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("unmarshal list response: %v", err)
+	}
+
+	var gotMig *maintenanceOperationResponse
+	for i := range listResp.Migrations {
+		if listResp.Migrations[i].Key == entadapter.SecretHubIDMigrationKey {
+			gotMig = &listResp.Migrations[i]
+			break
+		}
+	}
+	if gotMig == nil {
+		t.Fatalf("migration %q missing from list response", entadapter.SecretHubIDMigrationKey)
+	}
+	if gotMig.Title != freshMig.Title {
+		t.Errorf("migration title = %q, want %q", gotMig.Title, freshMig.Title)
+	}
+	if gotMig.Description != freshMig.Description {
+		t.Errorf("migration description = %q, want %q", gotMig.Description, freshMig.Description)
+	}
+	if gotMig.Status != store.MaintenanceStatusCompleted {
+		t.Errorf("migration status = %q, want %q (must preserve completed state)", gotMig.Status, store.MaintenanceStatusCompleted)
+	}
+
+	var gotOp *maintenanceOperationWithLastRunResponse
+	for i := range listResp.Operations {
+		if listResp.Operations[i].Key == "pull-images" {
+			gotOp = &listResp.Operations[i]
+			break
+		}
+	}
+	if gotOp == nil {
+		t.Fatal("operation pull-images missing from list response")
+	}
+	if gotOp.Title != freshOp.Title {
+		t.Errorf("operation title = %q, want %q", gotOp.Title, freshOp.Title)
+	}
+	if gotOp.Description != freshOp.Description {
+		t.Errorf("operation description = %q, want %q", gotOp.Description, freshOp.Description)
+	}
+	if gotOp.LastRun == nil || gotOp.LastRun.ID != run.ID {
+		t.Errorf("operation lastRun = %+v, want preserved run ID %q", gotOp.LastRun, run.ID)
+	}
+}
+
+func TestListMaintenanceOperations_UpgradedHubPrunesRetiredMigrations(t *testing.T) {
+	srv, s := newTestServerWithStore(t)
+	ctx := context.Background()
+
+	// Simulate an upgraded Hub whose database still contains rows seeded by an
+	// older release for the three retired maintenance migrations.
+	db, _ := srv.storeDB()
+	if db == nil {
+		t.Fatal("expected SQL handle from test store")
+	}
+	retiredKeys := []struct {
+		id     string
+		key    string
+		status string
+	}{
+		{"11111111-1111-1111-1111-111111111111", "applied-config-tz-cleanup", store.MaintenanceStatusPending},
+		{"22222222-2222-2222-2222-222222222222", "auto-expose-env-normalize", store.MaintenanceStatusCompleted},
+		{"33333333-3333-3333-3333-333333333333", "group-participant-mode-cleanup", store.MaintenanceStatusFailed},
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, rk := range retiredKeys {
+		if _, err := db.ExecContext(ctx,
+			`INSERT INTO maintenance_operations (id, key, title, description, category, status, claimed_by_instance, metadata, created) VALUES (?, ?, ?, ?, ?, ?, '', '{}', ?)`,
+			rk.id, rk.key, "Legacy "+rk.key, "Pre-upgrade description", store.MaintenanceCategoryMigration, rk.status, now,
+		); err != nil {
+			t.Fatalf("insert retired row %q: %v", rk.key, err)
+		}
+	}
+
+	// Simulate Hub startup migration / seeding on the upgraded binary.
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate failed: %v", err)
+	}
+
+	admin := NewAuthenticatedUser("u1", "admin@example.com", "Admin", "admin", "cli")
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/maintenance/operations", nil)
+	req = req.WithContext(contextWithIdentity(req.Context(), admin))
+	rr := httptest.NewRecorder()
+	srv.handleAdminMaintenanceOps(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	var body struct {
+		Migrations []struct {
+			Key string `json:"key"`
+		} `json:"migrations"`
+		Operations []struct {
+			Key string `json:"key"`
+		} `json:"operations"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &body); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+
+	seen := make(map[string]bool)
+	for _, m := range body.Migrations {
+		seen[m.Key] = true
+	}
+	for _, op := range body.Operations {
+		seen[op.Key] = true
+	}
+	for _, rk := range retiredKeys {
+		if seen[rk.key] {
+			t.Errorf("retired migration %q should not be listed after upgrade", rk.key)
+		}
+		runReq := httptest.NewRequest(http.MethodPost, "/api/v1/admin/maintenance/migrations/"+rk.key+"/run", nil)
+		runReq = runReq.WithContext(contextWithIdentity(runReq.Context(), admin))
+		runRR := httptest.NewRecorder()
+		srv.handleAdminMaintenanceMigrations(runRR, runReq)
+		if runRR.Code != http.StatusNotFound {
+			t.Errorf("expected 404 for retired migration %q, got %d: %s", rk.key, runRR.Code, runRR.Body.String())
+		}
+	}
+}
+
+func TestListMaintenanceOperations_UpgradedHubPrunesChatStarReconcile(t *testing.T) {
+	srv, s := newTestServerWithStore(t)
+	ctx := context.Background()
+
+	// Simulate an upgraded Hub whose database still contains the retired
+	// chat-star-reconcile operation row seeded by an older release.
+	db, _ := srv.storeDB()
+	if db == nil {
+		t.Fatal("expected SQL handle from test store")
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := db.ExecContext(ctx,
+		`INSERT INTO maintenance_operations (id, key, title, description, category, status, claimed_by_instance, metadata, created) VALUES (?, ?, ?, ?, ?, ?, '', '{}', ?)`,
+		"44444444-4444-4444-4444-444444444444", "chat-star-reconcile", "Starred Messages Reconciliation", "Legacy description", store.MaintenanceCategoryOperation, store.MaintenanceStatusPending, now,
+	); err != nil {
+		t.Fatalf("insert retired chat-star-reconcile row: %v", err)
+	}
+
+	// Simulate Hub startup migration / seeding on the upgraded binary.
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate failed: %v", err)
+	}
+
+	admin := NewAuthenticatedUser("u1", "admin@example.com", "Admin", "admin", "cli")
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/maintenance/operations", nil)
+	req = req.WithContext(contextWithIdentity(req.Context(), admin))
+	rr := httptest.NewRecorder()
+	srv.handleAdminMaintenanceOps(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	var body struct {
+		Operations []struct {
+			Key string `json:"key"`
+		} `json:"operations"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &body); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+	for _, op := range body.Operations {
+		if op.Key == "chat-star-reconcile" {
+			t.Fatal("retired operation chat-star-reconcile should not be listed after upgrade")
+		}
+	}
+
+	// Direct GET and POST /run must return 404.
+	getReq := httptest.NewRequest(http.MethodGet, "/api/v1/admin/maintenance/operations/chat-star-reconcile", nil)
+	getReq = getReq.WithContext(contextWithIdentity(getReq.Context(), admin))
+	getRR := httptest.NewRecorder()
+	srv.handleAdminMaintenanceOps(getRR, getReq)
+	if getRR.Code != http.StatusNotFound {
+		t.Errorf("GET retired chat-star-reconcile: expected 404, got %d: %s", getRR.Code, getRR.Body.String())
+	}
+
+	runReq := httptest.NewRequest(http.MethodPost, "/api/v1/admin/maintenance/operations/chat-star-reconcile/run", nil)
+	runReq = runReq.WithContext(contextWithIdentity(runReq.Context(), admin))
+	runRR := httptest.NewRecorder()
+	srv.handleAdminMaintenanceOps(runRR, runReq)
+	if runRR.Code != http.StatusNotFound {
+		t.Errorf("POST retired chat-star-reconcile/run: expected 404, got %d: %s", runRR.Code, runRR.Body.String())
+	}
+}
+
+func TestMaintenanceOperations_HiddenAutomatedTriggersWorkForAuthorizedCallers(t *testing.T) {
+	srv, s := testServer(t)
+	ctx := context.Background()
+
+	// Enable runtime_orphan_reconcile so nfs-orphan-scan is available.
+	setExperimentOverrides(t, srv, map[string]bool{experiments.RuntimeOrphanReconcile: true})
+
+	guarded := srv.guarded("/api/v1/admin/maintenance/operations/", srv.handleAdminMaintenanceOps)
+	adminID := tid("maint-hidden-admin")
+	memberID := tid("maint-hidden-member")
+	createTestUserWithRole(t, s, adminID, "admin@example.com", store.UserRoleAdmin, store.SystemRoleSuperAdmin)
+	createTestUserWithRole(t, s, memberID, "member@example.com", store.UserRoleMember, store.SystemRoleHubMember)
+	admin := NewAuthenticatedUser(adminID, "admin@example.com", "Admin", store.UserRoleAdmin, "web")
+	member := NewAuthenticatedUser(memberID, "member@example.com", "Member", store.UserRoleMember, "web")
+
+	waitRunTerminal := func(t *testing.T, runID string) *store.MaintenanceOperationRun {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			run, err := s.GetMaintenanceRun(ctx, runID)
+			if err == nil && (run.Status == store.MaintenanceStatusCompleted || run.Status == store.MaintenanceStatusFailed) {
+				return run
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("run %s did not reach a terminal status before deadline", runID)
+		return nil
+	}
+
+	for _, key := range []string{entadapter.TemplateBlobGCKey, entadapter.NFSOrphanScanKey} {
+		t.Run(key, func(t *testing.T) {
+			runPath := "/api/v1/admin/maintenance/operations/" + key + "/run"
+
+			// Unauthenticated caller is rejected (401).
+			unauthReq := httptest.NewRequest(http.MethodPost, runPath, nil)
+			unauthRR := httptest.NewRecorder()
+			guarded(unauthRR, unauthReq)
+			if unauthRR.Code != http.StatusUnauthorized {
+				t.Fatalf("unauthenticated POST %s: got %d, want 401", runPath, unauthRR.Code)
+			}
+
+			// Non-admin caller is forbidden (403).
+			memberReq := httptest.NewRequest(http.MethodPost, runPath, nil)
+			memberReq = memberReq.WithContext(contextWithIdentity(memberReq.Context(), member))
+			memberRR := httptest.NewRecorder()
+			guarded(memberRR, memberReq)
+			if memberRR.Code != http.StatusForbidden {
+				t.Fatalf("non-admin POST %s: got %d, want 403", runPath, memberRR.Code)
+			}
+
+			// Authorized admin caller can trigger the hidden operation on demand.
+			adminReq := httptest.NewRequest(http.MethodPost, runPath, nil)
+			adminReq = adminReq.WithContext(contextWithIdentity(adminReq.Context(), admin))
+			adminRR := httptest.NewRecorder()
+			guarded(adminRR, adminReq)
+			if adminRR.Code != http.StatusOK {
+				t.Fatalf("admin POST %s: got %d (%s), want 200", runPath, adminRR.Code, adminRR.Body.String())
+			}
+
+			var resp struct {
+				RunID  string `json:"runId"`
+				Status string `json:"status"`
+			}
+			if err := json.Unmarshal(adminRR.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("unmarshal run response: %v", err)
+			}
+			if resp.RunID == "" {
+				t.Fatalf("expected non-empty runId for %s, got %s", key, adminRR.Body.String())
+			}
+
+			run := waitRunTerminal(t, resp.RunID)
+			if run.Status != store.MaintenanceStatusCompleted {
+				t.Errorf("run %s (%s) status = %q, want %q (log=%q, result=%q)", run.ID, key, run.Status, store.MaintenanceStatusCompleted, run.Log, run.Result)
+			}
+		})
 	}
 }

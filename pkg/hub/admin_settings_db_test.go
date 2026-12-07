@@ -21,9 +21,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/config/opsettings"
@@ -118,11 +120,11 @@ func TestGetServerConfigDB_EnvOverridesPresent(t *testing.T) {
 	for _, k := range resp.EnvOverrides {
 		overrideSet[k] = true
 	}
-	if !overrideSet["server.hub.admin_emails"] {
-		t.Error("expected server.hub.admin_emails in env_overrides")
+	if overrideSet["server.hub.admin_emails"] {
+		t.Error("did not expect Layer-1 server.hub.admin_emails in env_overrides")
 	}
-	if !overrideSet["telemetry.enabled"] {
-		t.Error("expected telemetry.enabled in env_overrides")
+	if overrideSet["telemetry.enabled"] {
+		t.Error("did not expect Layer-1 telemetry.enabled in env_overrides")
 	}
 }
 
@@ -888,11 +890,11 @@ func TestFileMode_EnvOverrides(t *testing.T) {
 		found[v.(string)] = true
 	}
 
-	if !found["server.hub.admin_emails"] {
-		t.Error("expected server.hub.admin_emails in env_overrides")
+	if found["server.hub.admin_emails"] {
+		t.Error("did not expect Layer-1 server.hub.admin_emails in env_overrides")
 	}
 	if !found["server.database.driver"] {
-		t.Error("expected server.database.driver in env_overrides (all env keys reported)")
+		t.Error("expected Layer-0 server.database.driver in env_overrides")
 	}
 }
 
@@ -1856,14 +1858,14 @@ server:
 		t.Fatal(err)
 	}
 
-	bootK := config.LoadBootstrapKoanf()
+	bootK := config.LoadServerSeedBootstrapKoanf("", nil)
 	if got := bootK.Strings("server.hub.admin_emails"); len(got) != 1 || got[0] != "file@example.com" {
 		t.Fatalf("bootstrap admin_emails = %v, want the settings.yaml value over the seed value", got)
 	}
 
 	fakeStore := newFakeHubSettingStore()
 	ops := NewOperationalSettings(fakeStore, bootK, emptyKoanf())
-	ops.SetUnseededBootstrap(config.LoadUnseededBootstrapKoanfWithConfigPath(""))
+	ops.SetUnseededBootstrap(config.LoadFileBootstrapKoanf(""))
 	fakeStore.seedWithOrigin("access", json.RawMessage(`{"admin_emails":["db@example.com"],"default_user_role":"member","authorized_domains":["db.example.com"],"user_access_mode":"open"}`), "managed")
 	fakeStore.seedWithOrigin("endpoints", json.RawMessage(`{"monitoring_dashboard_url":"https://db-dash.example.com","public_url":"https://saved.example.com"}`), "managed")
 	if _, err := ops.Refresh(context.Background()); err != nil {
@@ -1917,13 +1919,13 @@ func TestGetServerConfigDB_SupersededSeedOnlyKeyOverDefault(t *testing.T) {
 	t.Setenv("SCION_SEED_SERVER_AUTH_USERACCESSMODE", "invite")
 	t.Setenv("SCION_SERVER_AUTH_USERACCESSMODE", "closed")
 
-	unseededK := config.LoadUnseededBootstrapKoanfWithConfigPath("")
+	unseededK := config.LoadFileBootstrapKoanf("")
 	if !unseededK.Exists("server.hub.admin_emails") {
 		t.Fatal("precondition: the merge without the seed layer should carry the coded admin_emails default")
 	}
 
 	fakeStore := newFakeHubSettingStore()
-	ops := NewOperationalSettings(fakeStore, config.LoadBootstrapKoanf(), emptyKoanf())
+	ops := NewOperationalSettings(fakeStore, config.LoadServerSeedBootstrapKoanf("", nil), emptyKoanf())
 	ops.SetUnseededBootstrap(unseededK)
 	fakeStore.seedWithOrigin("access", json.RawMessage(`{"admin_emails":["db@example.com"],"user_access_mode":"open"}`), "managed")
 	if _, err := ops.Refresh(context.Background()); err != nil {
@@ -1943,8 +1945,8 @@ func TestGetServerConfigDB_SupersededSeedOnlyKeyOverDefault(t *testing.T) {
 	if got["server.hub.admin_emails"] != "seed_env" {
 		t.Errorf("superseded server.hub.admin_emails source = %q, want seed_env (all: %v)", got["server.hub.admin_emails"], got)
 	}
-	if got["server.auth.user_access_mode"] != "server_env" {
-		t.Errorf("superseded server.auth.user_access_mode source = %q, want server_env (all: %v)", got["server.auth.user_access_mode"], got)
+	if got["server.auth.user_access_mode"] != "seed_env" {
+		t.Errorf("superseded server.auth.user_access_mode source = %q, want seed_env (Layer-1 SCION_SERVER_* ignored) (all: %v)", got["server.auth.user_access_mode"], got)
 	}
 }
 
@@ -1965,7 +1967,7 @@ func TestGetServerConfigDB_SupersededKeyDefaultSource(t *testing.T) {
 	} {
 		t.Setenv(name, "")
 	}
-	defaultsK := config.LoadUnseededBootstrapKoanfWithConfigPath("")
+	defaultsK := config.LoadFileBootstrapKoanf("")
 	defaultTemplate := defaultsK.String("default_template")
 	defaultHarnessConfig := defaultsK.String("default_harness_config")
 	if defaultTemplate == "" || defaultHarnessConfig == "" {
@@ -2021,7 +2023,7 @@ func TestGetServerConfigDB_SupersededServerEnvEqualToDefault(t *testing.T) {
 	} {
 		t.Setenv(name, "")
 	}
-	defaultTemplate := config.LoadUnseededBootstrapKoanfWithConfigPath("").String("default_template")
+	defaultTemplate := config.LoadFileBootstrapKoanf("").String("default_template")
 	if defaultTemplate == "" {
 		t.Fatal("precondition: the coded defaults should set default_template")
 	}
@@ -2029,8 +2031,8 @@ func TestGetServerConfigDB_SupersededServerEnvEqualToDefault(t *testing.T) {
 	t.Setenv("SCION_SEED_DEFAULTTEMPLATE", defaultTemplate)
 
 	got := supersededSourcesWithAboveSeed(t)
-	if got["default_template"] != "server_env" {
-		t.Errorf("superseded default_template source = %q, want server_env (all: %v)", got["default_template"], got)
+	if got["default_template"] != "seed_env" {
+		t.Errorf("superseded default_template source = %q, want seed_env (Layer-1 SCION_SERVER_* ignored) (all: %v)", got["default_template"], got)
 	}
 }
 
@@ -2067,9 +2069,9 @@ func TestDetectKeySource_UnmappedSectionKey(t *testing.T) {
 func supersededSourcesWithAboveSeed(t *testing.T) map[string]string {
 	t.Helper()
 	fakeStore := newFakeHubSettingStore()
-	ops := NewOperationalSettings(fakeStore, config.LoadBootstrapKoanf(), emptyKoanf())
-	ops.SetUnseededBootstrap(config.LoadUnseededBootstrapKoanfWithConfigPath(""))
-	ops.SetAboveSeedBootstrap(config.LoadAboveSeedBootstrapKoanfWithConfigPath(""))
+	ops := NewOperationalSettings(fakeStore, config.LoadServerSeedBootstrapKoanf("", nil), emptyKoanf())
+	ops.SetUnseededBootstrap(config.LoadFileBootstrapKoanf(""))
+	ops.SetAboveSeedBootstrap(config.LoadFileOnlyKoanf(""))
 	fakeStore.seedWithOrigin("agent_defaults", json.RawMessage(`{"default_template":"db-template","default_harness_config":"db-harness"}`), "managed")
 	fakeStore.seedWithOrigin("access", json.RawMessage(`{"admin_emails":["db@example.com"]}`), "managed")
 	fakeStore.seedWithOrigin("endpoints", json.RawMessage(`{"public_url":"https://saved.example.com"}`), "managed")
@@ -2092,13 +2094,19 @@ func supersededSourcesWithAboveSeed(t *testing.T) map[string]string {
 	return got
 }
 
-func TestGetServerConfigDB_DeprecatedEnvKeys(t *testing.T) {
+// TestGetServerConfigDB_OmitsDeprecatedEnvKeys verifies that DB-tier GET
+// omits deprecated_env_keys and never includes Layer-1 keys in env_overrides
+// or env_values, while preserving Layer-0 keys.
+func TestGetServerConfigDB_OmitsDeprecatedEnvKeysAndLayer1Env(t *testing.T) {
 	fakeStore := newFakeHubSettingStore()
 	bootstrapK := emptyKoanf()
 
-	// envKoanf with a SCION_SERVER_* var targeting a Layer-1 key.
+	// Even if a test passes a koanf containing both Layer-0 and Layer-1 keys,
+	// OperationalSettings and GET only surface Layer-0 keys and never emit
+	// deprecated_env_keys.
 	envK := newEnvKoanf(t, map[string]interface{}{
 		"server.hub.admin_emails": []interface{}{"env@example.com"},
+		"server.hub.port":         9999,
 	})
 	ops := NewOperationalSettings(fakeStore, bootstrapK, envK)
 	_, _ = ops.Refresh(context.Background())
@@ -2116,49 +2124,34 @@ func TestGetServerConfigDB_DeprecatedEnvKeys(t *testing.T) {
 		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
 	}
 
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(rr.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("unmarshal raw: %v", err)
+	}
+	if _, exists := raw["deprecated_env_keys"]; exists {
+		t.Errorf("deprecated_env_keys must not be present in response, got %s", string(raw["deprecated_env_keys"]))
+	}
+
 	var resp ServerConfigDBResponse
 	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
 
-	if len(resp.DeprecatedEnvKeys) == 0 {
-		t.Fatal("expected non-empty deprecated_env_keys")
-	}
-
-	found := false
-	for _, d := range resp.DeprecatedEnvKeys {
-		if d.KoanfKey == "server.hub.admin_emails" {
-			found = true
-			if d.SeedEquivalent == "" {
-				t.Error("expected non-empty seed_equivalent")
-			}
-			if d.EnvVar == "" {
-				t.Error("expected non-empty env_var")
-			}
+	for _, k := range resp.EnvOverrides {
+		if opsettings.IsLayer1Key(k) {
+			t.Errorf("Layer-1 key %q must not appear in env_overrides: %v", k, resp.EnvOverrides)
 		}
 	}
-	if !found {
-		t.Errorf("expected server.hub.admin_emails in deprecated_env_keys, got %+v", resp.DeprecatedEnvKeys)
+	for k := range resp.EnvValues {
+		if opsettings.IsLayer1Key(k) {
+			t.Errorf("Layer-1 key %q must not appear in env_values: %v", k, resp.EnvValues)
+		}
 	}
-}
-
-func TestGetServerConfigDB_DeprecatedEnvKeys_EmptyWhenNoServerEnvVars(t *testing.T) {
-	srv, _, ops := newTestDBServer(t)
-
-	rr := httptest.NewRecorder()
-	srv.handleGetServerConfigDB(rr, adminRequest(http.MethodGet, "/api/v1/admin/server-config", ""), ops)
-
-	if rr.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+	if !slices.Contains(resp.EnvOverrides, "server.hub.port") {
+		t.Errorf("expected Layer-0 key server.hub.port in env_overrides, got %v", resp.EnvOverrides)
 	}
-
-	var resp ServerConfigDBResponse
-	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("unmarshal: %v", err)
-	}
-
-	if len(resp.DeprecatedEnvKeys) != 0 {
-		t.Errorf("expected no deprecated_env_keys, got %+v", resp.DeprecatedEnvKeys)
+	if _, ok := resp.EnvValues["server.hub.port"]; !ok {
+		t.Errorf("expected Layer-0 key server.hub.port in env_values, got %v", resp.EnvValues)
 	}
 }
 
@@ -2491,7 +2484,7 @@ func TestPutServerConfigDB_ExplicitEmptyNotificationChannels_ClearsField(t *test
 
 func TestPutServerConfigDB_ExplicitEmptyPublicURL_ClearsField(t *testing.T) {
 	// N6: Explicitly sending public_url as "" should clear it.
-	srv, fakeStore, ops := newTestDBServerWithStore(t, &settingsAuditStore{})
+	srv, fakeStore, ops := newTestDBServerWithStore(t, newSettingsAuditStore().asStore())
 
 	fakeStore.seed("endpoints", json.RawMessage(`{"public_url":"https://old.url","image_registry":"registry.test"}`))
 	_, _ = ops.Refresh(context.Background())
@@ -2846,8 +2839,10 @@ func TestPutServerConfigDB_CAS_MultiSection_PartialApply(t *testing.T) {
 func TestApplySnapshotToResponse_NilTelemetry(t *testing.T) {
 	enabled := true
 	resp := ServerConfigResponse{
-		Telemetry: &config.V1TelemetryConfig{
-			Enabled: &enabled,
+		Telemetry: &opsettings.TelemetrySettings{
+			V1TelemetryConfig: config.V1TelemetryConfig{
+				Enabled: &enabled,
+			},
 		},
 	}
 
@@ -3831,17 +3826,13 @@ func TestPutServerConfigDB_NoAccessRow_CarriesBootstrapValues(t *testing.T) {
 	}
 }
 
-// A node-local env override is not baked into the shared access row when
-// the row is first created from the effective snapshot.
+// A Layer-1 SCION_SERVER_* env var never enters the seed bootstrap or env
+// overrides, so it is never baked into a newly created access row.
 func TestPutServerConfigDB_NoAccessRow_EnvOverrideNotBakedIn(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("SCION_SERVER_AUTH_DEFAULTUSERROLE", "viewer")
 	fakeStore := newFakeHubSettingStore()
-	envK := newEnvKoanf(t, map[string]interface{}{
-		"server.auth.default_user_role": "viewer",
-	})
-	bootstrapK := newFileKoanf(t, map[string]interface{}{
-		"server.auth.default_user_role": "viewer", // bootstrap merge includes SERVER env
-	})
-	ops := NewOperationalSettings(fakeStore, bootstrapK, envK)
+	ops := NewOperationalSettings(fakeStore, config.LoadServerSeedBootstrapKoanf("", nil), config.LoadEnvKoanf())
 	srv := &Server{dbDriver: "postgres", maintenance: NewMaintenanceState(false, "")}
 	srv.SetOperationalSettings(ops)
 
@@ -3851,7 +3842,7 @@ func TestPutServerConfigDB_NoAccessRow_EnvOverrideNotBakedIn(t *testing.T) {
 	}
 	access, _ := readAccessRow(t, fakeStore)
 	if access.DefaultUserRole != "" {
-		t.Errorf("env-overridden default_user_role must not be written to the shared row, got %q", access.DefaultUserRole)
+		t.Errorf("Layer-1 SCION_SERVER_* default_user_role must not be written to the shared row, got %q", access.DefaultUserRole)
 	}
 }
 
@@ -3981,15 +3972,15 @@ func newEnvDBServer(t *testing.T, env map[string]interface{}) (*Server, *fakeHub
 	return srv, fakeStore, ops
 }
 
-// du-rev-3a finding 1: a seeded access row carries node-local SCION_SERVER_*
-// values (bootstrap puts env on top). A PUT that omits such a field must not
-// pin the env value into the shared row as managed.
+// A seeded access row only contains seed/file values (never SCION_SERVER_*),
+// and Layer-1 keys are never env-overridden, so omitted seeded fields carry
+// forward when another field in the section is updated.
 func TestPutServerConfigDB_SeededRow_EnvOverriddenFieldNotCarried(t *testing.T) {
 	srv, fakeStore, ops := newEnvDBServer(t, map[string]interface{}{
 		"server.hub.admin_emails": []interface{}{"env-only@x.com"},
 	})
 	fakeStore.seedWithOrigin("access",
-		json.RawMessage(`{"admin_emails":["env-only@x.com"],"user_access_mode":"open"}`), "seeded")
+		json.RawMessage(`{"admin_emails":["seeded@x.com"],"user_access_mode":"open"}`), "seeded")
 	_, _ = ops.Refresh(context.Background())
 
 	rr := putServerConfigDB(t, srv, ops, `{"server":{"auth":{"default_user_role":"viewer"}}}`)
@@ -3997,8 +3988,8 @@ func TestPutServerConfigDB_SeededRow_EnvOverriddenFieldNotCarried(t *testing.T) 
 		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
 	}
 	access, _ := readAccessRow(t, fakeStore)
-	if len(access.AdminEmails) != 0 {
-		t.Errorf("env-derived admin_emails must not be carried into the shared row, got %v", access.AdminEmails)
+	if len(access.AdminEmails) != 1 || access.AdminEmails[0] != "seeded@x.com" {
+		t.Errorf("seeded admin_emails must carry forward, got %v", access.AdminEmails)
 	}
 	if access.UserAccessMode != "open" {
 		t.Errorf("non-env field user_access_mode must still be carried, got %q", access.UserAccessMode)
@@ -4049,27 +4040,6 @@ func TestPutServerConfigDB_ManagedRow_EnvOverriddenFieldCarried(t *testing.T) {
 	access, _ := readAccessRow(t, fakeStore)
 	if len(access.AdminEmails) != 1 || access.AdminEmails[0] != "admin-set@x.com" {
 		t.Errorf("managed admin_emails must be carried forward, got %v", access.AdminEmails)
-	}
-}
-
-func TestDropEnvOverriddenSectionKeys_Access(t *testing.T) {
-	base := map[string]json.RawMessage{
-		"admin_emails":       json.RawMessage(`["a@x.com"]`),
-		"user_access_mode":   json.RawMessage(`"open"`),
-		"default_user_role":  json.RawMessage(`"viewer"`),
-		"authorized_domains": json.RawMessage(`["x.com"]`),
-	}
-	dropEnvOverriddenSectionKeys(base, "access", []string{
-		"server.auth.default_user_role", "server.auth.authorized_domains", "telemetry.enabled",
-	})
-	if _, ok := base["default_user_role"]; ok {
-		t.Errorf("env-overridden default_user_role should be dropped, got %v", base)
-	}
-	if _, ok := base["authorized_domains"]; ok {
-		t.Errorf("env-overridden authorized_domains should be dropped, got %v", base)
-	}
-	if len(base) != 2 {
-		t.Errorf("other fields must be untouched, got %v", base)
 	}
 }
 
@@ -4145,5 +4115,142 @@ func TestPutServerConfigDB_HomeStorage_Invalid(t *testing.T) {
 		if rr.Code < 400 {
 			t.Fatalf("%s: expected a 4xx, got %d: %s", body, rr.Code, rr.Body.String())
 		}
+	}
+}
+
+// TestPutAndGetServerConfigDB_UploadsChunkAndQuotaSettings verifies R1: all six
+// chunked-upload settings under server.hub.uploads.* can be written via
+// PUT /api/v1/admin/server-config, read back via GET, preserved when omitted,
+// cleared with null, warned when max_pending_bytes_per_user is below the
+// per-file limit, and rejected when invalid.
+func TestPutAndGetServerConfigDB_UploadsChunkAndQuotaSettings(t *testing.T) {
+	srv, _, ops := newTestDBServer(t)
+
+	// 1. PUT all six chunk/quota keys.
+	rr := putServerConfigDB(t, srv, ops, `{
+		"server": {
+			"hub": {
+				"uploads": {
+					"chunk_bytes": 4194304,
+					"session_idle_ttl": "30m",
+					"session_max_lifetime": "12h",
+					"max_sessions_per_user": 8,
+					"max_pending_bytes_per_user": 1073741824,
+					"max_pending_bytes_hub": 8589934592
+				}
+			}
+		}
+	}`)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("PUT uploads: expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	got := ops.Uploads()
+	if got.ChunkBytes != 4194304 {
+		t.Errorf("ChunkBytes = %d, want 4194304", got.ChunkBytes)
+	}
+	if got.SessionIdleTTL != 30*time.Minute {
+		t.Errorf("SessionIdleTTL = %v, want 30m", got.SessionIdleTTL)
+	}
+	if got.SessionMaxLifetime != 12*time.Hour {
+		t.Errorf("SessionMaxLifetime = %v, want 12h", got.SessionMaxLifetime)
+	}
+	if got.MaxSessionsPerUser != 8 {
+		t.Errorf("MaxSessionsPerUser = %d, want 8", got.MaxSessionsPerUser)
+	}
+	if got.MaxPendingBytesPerUser != 1073741824 {
+		t.Errorf("MaxPendingBytesPerUser = %d, want 1073741824", got.MaxPendingBytesPerUser)
+	}
+	if got.MaxPendingBytesHub != 8589934592 {
+		t.Errorf("MaxPendingBytesHub = %d, want 8589934592", got.MaxPendingBytesHub)
+	}
+
+	// 2. GET /api/v1/admin/server-config returns all six stored values.
+	getRR := httptest.NewRecorder()
+	srv.handleGetServerConfigDB(getRR, adminRequest(http.MethodGet, "/api/v1/admin/server-config", ""), ops)
+	if getRR.Code != http.StatusOK {
+		t.Fatalf("GET server-config: expected 200, got %d: %s", getRR.Code, getRR.Body.String())
+	}
+	var resp ServerConfigDBResponse
+	if err := json.Unmarshal(getRR.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal GET response: %v", err)
+	}
+	if resp.Server == nil || resp.Server.Hub == nil || resp.Server.Hub.Uploads == nil {
+		t.Fatalf("expected server.hub.uploads in GET response, got: %s", getRR.Body.String())
+	}
+	u := resp.Server.Hub.Uploads
+	if u.ChunkBytes == nil || *u.ChunkBytes != 4194304 {
+		t.Errorf("GET chunk_bytes = %v, want 4194304", u.ChunkBytes)
+	}
+	if u.SessionIdleTTL != "30m" {
+		t.Errorf("GET session_idle_ttl = %q, want 30m", u.SessionIdleTTL)
+	}
+	if u.SessionMaxLifetime != "12h" {
+		t.Errorf("GET session_max_lifetime = %q, want 12h", u.SessionMaxLifetime)
+	}
+	if u.MaxSessionsPerUser == nil || *u.MaxSessionsPerUser != 8 {
+		t.Errorf("GET max_sessions_per_user = %v, want 8", u.MaxSessionsPerUser)
+	}
+	if u.MaxPendingBytesPerUser == nil || *u.MaxPendingBytesPerUser != 1073741824 {
+		t.Errorf("GET max_pending_bytes_per_user = %v, want 1073741824", u.MaxPendingBytesPerUser)
+	}
+	if u.MaxPendingBytesHub == nil || *u.MaxPendingBytesHub != 8589934592 {
+		t.Errorf("GET max_pending_bytes_hub = %v, want 8589934592", u.MaxPendingBytesHub)
+	}
+
+	// 3. Second PUT omitting chunk_bytes preserves chunk_bytes.
+	rr2 := putServerConfigDB(t, srv, ops, `{"server":{"hub":{"uploads":{"max_sessions_per_user":10}}}}`)
+	if rr2.Code != http.StatusOK {
+		t.Fatalf("second PUT: expected 200, got %d: %s", rr2.Code, rr2.Body.String())
+	}
+	got2 := ops.Uploads()
+	if got2.ChunkBytes != 4194304 {
+		t.Errorf("omitted chunk_bytes was not preserved: got %d, want 4194304", got2.ChunkBytes)
+	}
+	if got2.MaxSessionsPerUser != 10 {
+		t.Errorf("max_sessions_per_user = %d, want 10", got2.MaxSessionsPerUser)
+	}
+
+	// 4. PUT with "chunk_bytes": null clears it back to compiled default.
+	rr3 := putServerConfigDB(t, srv, ops, `{"server":{"hub":{"uploads":{"chunk_bytes":null}}}}`)
+	if rr3.Code != http.StatusOK {
+		t.Fatalf("null PUT: expected 200, got %d: %s", rr3.Code, rr3.Body.String())
+	}
+	if got3 := ops.Uploads(); got3.ChunkBytes != opsettings.UploadsDefaultChunkBytes {
+		t.Errorf("chunk_bytes after null clear = %d, want default %d", got3.ChunkBytes, opsettings.UploadsDefaultChunkBytes)
+	}
+
+	// 5. Setting max_pending_bytes_per_user below the per-file limit emits a warning.
+	rrWarn := putServerConfigDB(t, srv, ops, `{"server":{"hub":{"uploads":{"max_pending_bytes_per_user":1048576}}}}`)
+	if rrWarn.Code != http.StatusOK {
+		t.Fatalf("warning PUT: expected 200, got %d: %s", rrWarn.Code, rrWarn.Body.String())
+	}
+	if !strings.Contains(rrWarn.Body.String(), "max_pending_bytes_per_user") {
+		t.Errorf("expected PendingBytesWarning in response body, got: %s", rrWarn.Body.String())
+	}
+
+	// 6. Invalid chunk_bytes (below 1 MiB minimum) is rejected with 4xx.
+	rrBad := putServerConfigDB(t, srv, ops, `{"server":{"hub":{"uploads":{"chunk_bytes":100}}}}`)
+	if rrBad.Code < 400 || rrBad.Code >= 500 {
+		t.Fatalf("invalid chunk_bytes: expected 4xx, got %d: %s", rrBad.Code, rrBad.Body.String())
+	}
+
+	// 7. LIMIT-A: max_workspace_file_size accepts 1 GiB (1073741824) and rejects 1 GiB + 1,
+	// while max_attachment_size remains capped at 100 MiB.
+	rr1GiB := putServerConfigDB(t, srv, ops, `{"server":{"hub":{"uploads":{"max_workspace_file_size":1073741824}}}}`)
+	if rr1GiB.Code != http.StatusOK {
+		t.Fatalf("1 GiB max_workspace_file_size: expected 200, got %d: %s", rr1GiB.Code, rr1GiB.Body.String())
+	}
+	ApplySnapshot(srv, ops.Snapshot())
+	if got := srv.WorkspaceUploadMaxFileBytes(context.Background()); got != config.MaxLargeUploadFileSize {
+		t.Errorf("WorkspaceUploadMaxFileBytes = %d, want %d", got, config.MaxLargeUploadFileSize)
+	}
+	rrOver1GiB := putServerConfigDB(t, srv, ops, `{"server":{"hub":{"uploads":{"max_workspace_file_size":1073741825}}}}`)
+	if rrOver1GiB.Code < 400 || rrOver1GiB.Code >= 500 {
+		t.Fatalf("1 GiB + 1 max_workspace_file_size: expected 4xx, got %d: %s", rrOver1GiB.Code, rrOver1GiB.Body.String())
+	}
+	rrOverAtt := putServerConfigDB(t, srv, ops, `{"server":{"hub":{"uploads":{"max_attachment_size":104857601}}}}`)
+	if rrOverAtt.Code < 400 || rrOverAtt.Code >= 500 {
+		t.Fatalf("100 MiB + 1 max_attachment_size: expected 4xx, got %d: %s", rrOverAtt.Code, rrOverAtt.Body.String())
 	}
 }

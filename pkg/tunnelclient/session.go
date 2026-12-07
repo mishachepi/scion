@@ -45,6 +45,7 @@ const (
 	codeRateLimited              = "rate_limited"
 	codeRuntimeBrokerUnavailable = "runtime_broker_unavailable"
 	codeAgentSessionUnavailable  = "agent_session_unavailable"
+	codeUpstreamUnreachable      = "upstream_unreachable"
 	codeUnavailable              = "unavailable"
 	codeInternalError            = "internal_error"
 	codeForbidden                = "forbidden"
@@ -114,6 +115,15 @@ func (c *client) dial(ctx context.Context, cred Credential) (*session, error) {
 	box := newStreamBox(c.cfg.streamWait())
 	scfg := c.cfg.Session
 	scfg.RPCHandler = nil
+	scfg.OnStreamRenewal = func(ctx context.Context, streamID uint32, credential []byte) {
+		deadline, ok := conduit.DecodeStreamDeadline(credential)
+		if !ok {
+			return
+		}
+		if ls := conduit.LocalSessionFromContext(ctx); ls != nil {
+			c.updateTunnelDeadline(ls.Info().SessionID, streamID, deadline)
+		}
+	}
 	scfg.StreamHandler = conduit.StreamHandlerFunc(func(ctx context.Context, _ *conduitv1.StreamOpen, ps conduit.PendingStream) error {
 		if ps.ID()%2 != 0 {
 			return conduit.Reject(conduit.CloseProtocolError, "bad_frame")
@@ -268,6 +278,8 @@ func classify(resp *conduitv1.RpcResponse) (outcome, *tunnelResponse, string, er
 			return fail(ExitTargetUnavailable, "the agent's runtime broker is not connected (%s)", code)
 		case codeAgentSessionUnavailable:
 			return fail(ExitTargetUnavailable, "the agent's session is not connected (%s)", code)
+		case codeUpstreamUnreachable:
+			return fail(ExitTargetUnavailable, "the target port is not reachable yet (%s)", code)
 		case codeUnavailable:
 			return outTransient, nil, reasonOr(reason, codeUnavailable), nil
 		}
@@ -391,7 +403,7 @@ func (c *client) tryOpen(ctx context.Context, s *session, body []byte) (conduit.
 		return nil, nil, outFail, "", Errorf(ExitError, "the hub did not open the tunnel stream: %v", err)
 	}
 	keep = true
-	return ps.st, &tunnelEntry{sess: s, ended: ps.ended, openedAt: c.cfg.now(), deadline: tr.AuthzDeadline}, outOK, "", nil
+	return ps.st, &tunnelEntry{sess: s, streamID: tr.StreamID, ended: ps.ended, openedAt: c.cfg.now(), deadline: tr.AuthzDeadline}, outOK, "", nil
 }
 
 // reresolve resolves the credential once more, without prompting, before
@@ -410,7 +422,8 @@ func (c *client) reresolve(ctx context.Context) (Credential, error) {
 		}
 		return Credential{}, c.restError(ctx, err, "checking the credential")
 	}
-	if cred.Kind != c.id.Kind || user.ID != c.id.Subject {
+	next := c.identityFor(cred, user)
+	if next.Kind != c.id.Kind || next.Subject != c.id.Subject {
 		return Credential{}, Errorf(ExitCredential, "the credential for %s now belongs to a different identity; refusing to mix identities in one process (run the command again)", ep)
 	}
 	return cred, nil

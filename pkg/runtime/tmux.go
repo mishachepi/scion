@@ -930,9 +930,6 @@ func (r *TmuxRuntime) PullImage(_ context.Context, _ string) error           { r
 // local images to identify or remove.
 func (r *TmuxRuntime) ImageID(_ context.Context, _ string) (string, error) { return "", nil }
 func (r *TmuxRuntime) RemoveImage(_ context.Context, _ string) error       { return nil }
-func (r *TmuxRuntime) Sync(_ context.Context, _ string, _ SyncDirection) error {
-	return nil
-}
 
 // Exec dispatches on cmd[0]: a tmux subcommand is forwarded to host tmux with
 // -t rewritten to id; any other binary runs host-side with the agent's

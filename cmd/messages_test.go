@@ -62,15 +62,19 @@ func TestMessagesArgsValidators(t *testing.T) {
 func TestMessagesBareAndUnknownSubcommand(t *testing.T) {
 	restoreAllSilenceUsage(t)
 	origProjectPath := projectPath
-	origJSON := messagesJSON
-	origShowAll := messagesShowAll
+	origJSON := outputJSONFlag
+	origIncludeRead := messagesIncludeRead
+	origLimit := messagesLimit
+	origAll := messagesAll
 	origReadAll := messagesReadAll
 	origAgent := messagesAgent
 	origOutputFormat := outputFormat
 	defer func() {
 		projectPath = origProjectPath
-		messagesJSON = origJSON
-		messagesShowAll = origShowAll
+		outputJSONFlag = origJSON
+		messagesIncludeRead = origIncludeRead
+		messagesLimit = origLimit
+		messagesAll = origAll
 		messagesReadAll = origReadAll
 		messagesAgent = origAgent
 		outputFormat = origOutputFormat
@@ -104,8 +108,10 @@ func TestMessagesBareAndUnknownSubcommand(t *testing.T) {
 	projectDir := filepath.Join(tmpHome, "agent-project", ".scion")
 	require.NoError(t, os.MkdirAll(projectDir, 0755))
 	projectPath = projectDir
-	messagesJSON = false
-	messagesShowAll = false
+	outputJSONFlag = false
+	messagesIncludeRead = false
+	messagesLimit = 50
+	messagesAll = false
 	messagesReadAll = false
 	messagesAgent = ""
 	outputFormat = ""
@@ -115,8 +121,10 @@ func TestMessagesBareAndUnknownSubcommand(t *testing.T) {
 		t.Cleanup(func() {
 			resetCommandFlags(t, messagesCmd)
 			resetCommandFlags(t, messagesReadCmd)
-			messagesJSON = false
-			messagesShowAll = false
+			outputJSONFlag = false
+			messagesIncludeRead = false
+			messagesLimit = 50
+			messagesAll = false
 			messagesReadAll = false
 			messagesAgent = ""
 			outputFormat = ""

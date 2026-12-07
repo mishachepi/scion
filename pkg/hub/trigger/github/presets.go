@@ -84,7 +84,8 @@ const (
 )
 
 var (
-	onTargetEnumValues = []string{OnPullRequest, OnIssue, OnAny}
+	onTargetEnumValues    = []string{OnPullRequest, OnIssue, OnAny}
+	subjectModeEnumValues = []string{SubjectModeNew, SubjectModeSkip, SubjectModeReuse}
 
 	// authorAssociationEnumValues lists GitHub's documented author_association
 	// values (§5.2).
@@ -132,14 +133,21 @@ type Preset struct {
 	ActionKinds []string      `json:"action_kinds"`
 }
 
+// FieldOptions points a preset field at a provider-backed option source.
+// Source is an opaque "<provider>.<kind>" identifier (e.g. "github.labels").
+type FieldOptions struct {
+	Source string `json:"source"`
+}
+
 // PresetField describes one configurable field in a Preset's form schema (§9.2).
 type PresetField struct {
-	Name     string   `json:"name"`
-	Type     string   `json:"type"`
-	Enum     []string `json:"enum,omitempty"`
-	Default  any      `json:"default,omitempty"`
-	Required bool     `json:"required"`
-	Help     string   `json:"help"`
+	Name     string        `json:"name"`
+	Type     string        `json:"type"`
+	Enum     []string      `json:"enum,omitempty"`
+	Default  any           `json:"default,omitempty"`
+	Required bool          `json:"required"`
+	Help     string        `json:"help"`
+	Options  *FieldOptions `json:"options,omitempty"`
 }
 
 // CompilePresetRequest is the input to CompilePreset and
@@ -149,12 +157,16 @@ type CompilePresetRequest struct {
 	Fields map[string]any `json:"fields,omitempty"`
 }
 
-// CompiledPreset is the compiled output of CompilePreset (§9.2 rev 1.4).
+// CompiledPreset is the compiled output of CompilePreset (§9.2 rev 1.4,
+// action-arrays §2). Presets keep emitting one action; SuggestedActions carries
+// it as a one-element list for shape consistency while SuggestedAction stays
+// mirrored for compatibility.
 type CompiledPreset struct {
-	Match           CompiledMatch    `json:"match"`
-	Subject         CompiledSubject  `json:"subject"`
-	Form            CompiledForm     `json:"form"`
-	SuggestedAction *SuggestedAction `json:"suggested_action,omitempty"`
+	Match            CompiledMatch     `json:"match"`
+	Subject          CompiledSubject   `json:"subject"`
+	Form             CompiledForm      `json:"form"`
+	SuggestedAction  *SuggestedAction  `json:"suggested_action,omitempty"`
+	SuggestedActions []SuggestedAction `json:"suggested_actions,omitempty"`
 }
 
 // CompiledMatch holds the event-type prefilter and ordered match rules (§9.2 rev 1.4).
@@ -237,6 +249,17 @@ func (e *PresetCompileError) Error() string {
 
 const presetTemplatePlaceholderNote = " Emits suggested_action with template=\"default\" as a placeholder for the caller to override."
 
+func subjectModePresetField(defaultMode string) PresetField {
+	return PresetField{
+		Name:     "subject_mode",
+		Type:     FieldTypeEnum,
+		Enum:     subjectModeEnumValues,
+		Default:  defaultMode,
+		Required: false,
+		Help:     "How concurrent fires on the same pull request or issue are handled: new (start a new agent), skip (ignore while an agent is active), or reuse (message the active agent).",
+	}
+}
+
 var presetRegistry = []Preset{
 	{
 		ID:          PresetCommand,
@@ -250,6 +273,7 @@ var presetRegistry = []Preset{
 				Type:     FieldTypeString,
 				Required: true,
 				Help:     "Command word without leading slash (lowercase letters, digits, '_' or '-', e.g. review).",
+				Options:  &FieldOptions{Source: "github.commands_in_use"},
 			},
 			{
 				Name:     "on",
@@ -295,6 +319,7 @@ var presetRegistry = []Preset{
 				Required: false,
 				Help:     "Include the comment or opening description body in the suggested agent task.",
 			},
+			subjectModePresetField(SubjectModeNew),
 		},
 		ActionKinds: defaultActionKinds,
 	},
@@ -311,6 +336,7 @@ var presetRegistry = []Preset{
 				Default:  []string{DefaultBaseBranchSentinel},
 				Required: false,
 				Help:     "Target base branches to match ('default' matches the repository's default branch, not a branch literally named default; empty matches any base branch).",
+				Options:  &FieldOptions{Source: "github.branches"},
 			},
 			{
 				Name:     "include_drafts",
@@ -341,6 +367,7 @@ var presetRegistry = []Preset{
 				Required: false,
 				Help:     "Allow third-party Bot senders (for example dependabot or renovate).",
 			},
+			subjectModePresetField(SubjectModeNew),
 		},
 		ActionKinds: defaultActionKinds,
 	},
@@ -357,6 +384,7 @@ var presetRegistry = []Preset{
 				Default:  []string{DefaultBaseBranchSentinel},
 				Required: false,
 				Help:     "Target base branches to match ('default' matches the repository's default branch, not a branch literally named default; empty matches any base branch).",
+				Options:  &FieldOptions{Source: "github.branches"},
 			},
 			{
 				Name:     "include_drafts",
@@ -394,6 +422,7 @@ var presetRegistry = []Preset{
 				Required: false,
 				Help:     "Whole-second coalescing window across rapid pushes on the same pull request (0s disables, max 10m).",
 			},
+			subjectModePresetField(SubjectModeReuse),
 		},
 		ActionKinds: defaultActionKinds,
 	},
@@ -410,6 +439,7 @@ var presetRegistry = []Preset{
 				Default:  []string{},
 				Required: false,
 				Help:     "Optional list of issue labels; when non-empty, at least one label must be present on the issue.",
+				Options:  &FieldOptions{Source: "github.labels"},
 			},
 			{
 				Name:     "allowed_associations",
@@ -426,6 +456,7 @@ var presetRegistry = []Preset{
 				Required: false,
 				Help:     "Allow third-party Bot senders.",
 			},
+			subjectModePresetField(SubjectModeNew),
 		},
 		ActionKinds: defaultActionKinds,
 	},
@@ -441,6 +472,7 @@ var presetRegistry = []Preset{
 				Type:     FieldTypeString,
 				Required: true,
 				Help:     "Exact GitHub label name that triggers this rule when added.",
+				Options:  &FieldOptions{Source: "github.labels"},
 			},
 			{
 				Name:     "on",
@@ -464,6 +496,7 @@ var presetRegistry = []Preset{
 				Required: false,
 				Help:     "Allow third-party Bot senders applying the label.",
 			},
+			subjectModePresetField(SubjectModeNew),
 		},
 		ActionKinds: defaultActionKinds,
 	},
@@ -504,6 +537,7 @@ var presetRegistry = []Preset{
 				Required: false,
 				Help:     "Allow third-party Bot reviewers.",
 			},
+			subjectModePresetField(SubjectModeNew),
 		},
 		ActionKinds: defaultActionKinds,
 	},
@@ -544,6 +578,10 @@ func clonePreset(p Preset) Preset {
 			}
 			if defSlice, ok := f.Default.([]string); ok && defSlice != nil {
 				cf.Default = append([]string(nil), defSlice...)
+			}
+			if f.Options != nil {
+				opt := *f.Options
+				cf.Options = &opt
 			}
 			cp.Fields[i] = cf
 		}
@@ -646,6 +684,9 @@ func CompilePreset(req CompilePresetRequest) (*CompiledPreset, error) {
 			Fields:  fieldErrs,
 		}
 	}
+	if compiled != nil && compiled.SuggestedAction != nil && len(compiled.SuggestedActions) == 0 {
+		compiled.SuggestedActions = []SuggestedAction{*compiled.SuggestedAction}
+	}
 	return compiled, nil
 }
 
@@ -657,6 +698,7 @@ func compileCommandPreset(r *presetFieldReader) *CompiledPreset {
 	includeReview := r.readBool("include_review_comments")
 	includeForks := r.readBool("include_forks")
 	includeBody := r.readBool("include_body")
+	subjectMode := r.readEnum("subject_mode")
 	if r.hasErrors() {
 		return nil
 	}
@@ -757,7 +799,7 @@ func compileCommandPreset(r *presetFieldReader) *CompiledPreset {
 			}},
 		},
 		Subject: CompiledSubject{
-			Mode: SubjectModeNew,
+			Mode: subjectMode,
 		},
 		Form: CompiledForm{
 			Preset:  PresetCommand,
@@ -770,6 +812,7 @@ func compileCommandPreset(r *presetFieldReader) *CompiledPreset {
 				"include_review_comments": includeReview,
 				"include_forks":           includeForks,
 				"include_body":            includeBody,
+				"subject_mode":            subjectMode,
 			},
 		},
 		SuggestedAction: sa,
@@ -782,6 +825,7 @@ func compilePROpenedPreset(r *presetFieldReader) *CompiledPreset {
 	includeForks := r.readBool("include_forks")
 	assocs := r.readEnumList("allowed_associations", true)
 	allowBots := r.readBool("allow_bots")
+	subjectMode := r.readEnum("subject_mode")
 	if r.hasErrors() {
 		return nil
 	}
@@ -830,7 +874,7 @@ func compilePROpenedPreset(r *presetFieldReader) *CompiledPreset {
 			}},
 		},
 		Subject: CompiledSubject{
-			Mode: SubjectModeNew,
+			Mode: subjectMode,
 		},
 		Form: CompiledForm{
 			Preset:  PresetPROpened,
@@ -841,6 +885,7 @@ func compilePROpenedPreset(r *presetFieldReader) *CompiledPreset {
 				"include_forks":        includeForks,
 				"allowed_associations": assocs,
 				"allow_bots":           allowBots,
+				"subject_mode":         subjectMode,
 			},
 		},
 		SuggestedAction: sa,
@@ -854,6 +899,7 @@ func compilePRUpdatedPreset(r *presetFieldReader) *CompiledPreset {
 	assocs := r.readEnumList("allowed_associations", true)
 	allowBots := r.readBool("allow_bots")
 	windowStr, windowDur := r.readCoalesceWindow("coalesce_window")
+	subjectMode := r.readEnum("subject_mode")
 	if r.hasErrors() {
 		return nil
 	}
@@ -892,7 +938,7 @@ func compilePRUpdatedPreset(r *presetFieldReader) *CompiledPreset {
 	})
 
 	subj := CompiledSubject{
-		Mode: SubjectModeReuse,
+		Mode: subjectMode,
 	}
 	if windowDur > 0 {
 		subj.CoalesceWindow = windowStr
@@ -917,6 +963,7 @@ func compilePRUpdatedPreset(r *presetFieldReader) *CompiledPreset {
 				"allowed_associations": assocs,
 				"allow_bots":           allowBots,
 				"coalesce_window":      windowStr,
+				"subject_mode":         subjectMode,
 			},
 		},
 		SuggestedAction: sa,
@@ -927,6 +974,7 @@ func compileIssueOpenedPreset(r *presetFieldReader) *CompiledPreset {
 	labelsAny := r.readLabelsList("labels_any")
 	assocs := r.readEnumList("allowed_associations", true)
 	allowBots := r.readBool("allow_bots")
+	subjectMode := r.readEnum("subject_mode")
 	if r.hasErrors() {
 		return nil
 	}
@@ -975,7 +1023,7 @@ func compileIssueOpenedPreset(r *presetFieldReader) *CompiledPreset {
 			}},
 		},
 		Subject: CompiledSubject{
-			Mode: SubjectModeNew,
+			Mode: subjectMode,
 		},
 		Form: CompiledForm{
 			Preset:  PresetIssueOpened,
@@ -984,6 +1032,7 @@ func compileIssueOpenedPreset(r *presetFieldReader) *CompiledPreset {
 				"labels_any":           labelsAny,
 				"allowed_associations": assocs,
 				"allow_bots":           allowBots,
+				"subject_mode":         subjectMode,
 			},
 		},
 		SuggestedAction: sa,
@@ -995,6 +1044,7 @@ func compileLabelAddedPreset(r *presetFieldReader) *CompiledPreset {
 	on := r.readEnum("on")
 	includeForks := r.readBool("include_forks")
 	allowBots := r.readBool("allow_bots")
+	subjectMode := r.readEnum("subject_mode")
 	if r.hasErrors() {
 		return nil
 	}
@@ -1075,7 +1125,7 @@ func compileLabelAddedPreset(r *presetFieldReader) *CompiledPreset {
 			}},
 		},
 		Subject: CompiledSubject{
-			Mode: SubjectModeNew,
+			Mode: subjectMode,
 		},
 		Form: CompiledForm{
 			Preset:  PresetLabelAdded,
@@ -1085,6 +1135,7 @@ func compileLabelAddedPreset(r *presetFieldReader) *CompiledPreset {
 				"on":            on,
 				"include_forks": includeForks,
 				"allow_bots":    allowBots,
+				"subject_mode":  subjectMode,
 			},
 		},
 		SuggestedAction: sa,
@@ -1096,6 +1147,7 @@ func compileReviewSubmittedPreset(r *presetFieldReader) *CompiledPreset {
 	assocs := r.readEnumList("allowed_associations", true)
 	includeForks := r.readBool("include_forks")
 	allowBots := r.readBool("allow_bots")
+	subjectMode := r.readEnum("subject_mode")
 	if r.hasErrors() {
 		return nil
 	}
@@ -1154,7 +1206,7 @@ func compileReviewSubmittedPreset(r *presetFieldReader) *CompiledPreset {
 			}},
 		},
 		Subject: CompiledSubject{
-			Mode: SubjectModeNew,
+			Mode: subjectMode,
 		},
 		Form: CompiledForm{
 			Preset:  PresetReviewSubmitted,
@@ -1164,6 +1216,7 @@ func compileReviewSubmittedPreset(r *presetFieldReader) *CompiledPreset {
 				"allowed_associations": assocs,
 				"include_forks":        includeForks,
 				"allow_bots":           allowBots,
+				"subject_mode":         subjectMode,
 			},
 		},
 		SuggestedAction: sa,

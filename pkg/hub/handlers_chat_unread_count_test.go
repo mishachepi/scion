@@ -188,13 +188,6 @@ type latestMessagesFaultStore struct {
 
 var errLatestMessagesFault = errors.New("injected latest-messages fault")
 
-func (s *latestMessagesFaultStore) LatestMessagesByThreadIDs(ctx context.Context, ids []string, opts store.LatestMessageOptions) (map[string]*store.Message, error) {
-	if s.fault.Active() {
-		return nil, errLatestMessagesFault
-	}
-	return s.Store.LatestMessagesByThreadIDs(ctx, ids, opts)
-}
-
 func (s *latestMessagesFaultStore) LatestMessagesByConversationIDs(ctx context.Context, ids []string, opts store.LatestMessageOptions) (map[string]*store.Message, error) {
 	if s.fault.Active() {
 		return nil, errLatestMessagesFault
@@ -382,8 +375,7 @@ func softDeleteChatPeerAgent(t *testing.T, s store.Store, agentID string) {
 	ctx := context.Background()
 	a, err := s.GetAgent(ctx, agentID)
 	require.NoError(t, err)
-	a.DeletedAt = time.Now().UTC()
-	require.NoError(t, s.UpdateAgent(ctx, a))
+	markAgentSoftDeletedAt(t, ctx, s, a.ID, time.Now().UTC())
 }
 
 // A DM with an agent that has since been deleted (hard or soft) is kept and
@@ -511,7 +503,7 @@ func TestChatUnreadCount_ExplicitMemberProjectsOnly(t *testing.T) {
 	mentionMsg := &store.Message{
 		ID: api.NewUUID(), ProjectID: foreign.ID, Sender: "user:someone", SenderID: api.NewUUID(),
 		Recipient: "user:me", RecipientID: me,
-		Msg: "hi @me", Type: messages.TypeInstruction, Channel: "web", ThreadID: mentioned,
+		Msg: "hi @me", Type: messages.TypeInstruction, Channel: "web",
 		ConversationID: topicConversationID(t, wcs, mentioned), CreatedAt: time.Now().UTC(),
 	}
 	require.NoError(t, s.CreateMessage(ctx, mentionMsg))
@@ -567,6 +559,11 @@ type topicProjectsRecorder struct {
 func (r *topicProjectsRecorder) ListTopicsByProjects(ctx context.Context, ids []string) ([]WebChatTopic, error) {
 	r.projectIDs = append(r.projectIDs, ids...)
 	return r.WebChatStore.ListTopicsByProjects(ctx, ids)
+}
+
+func (r *topicProjectsRecorder) ListTopicsByProjectsWithFilter(ctx context.Context, ids []string, archived store.ArchivedFilter) ([]WebChatTopic, error) {
+	r.projectIDs = append(r.projectIDs, ids...)
+	return r.WebChatStore.ListTopicsByProjectsWithFilter(ctx, ids, archived)
 }
 
 // The count reads topics only for the spaces the caller is a member of; a

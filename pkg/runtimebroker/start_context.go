@@ -18,21 +18,26 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agent"
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/appcache"
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
+	"github.com/GoogleCloudPlatform/scion/pkg/hubclient"
 	"github.com/GoogleCloudPlatform/scion/pkg/projectfs"
 	"github.com/GoogleCloudPlatform/scion/pkg/provision"
 	"github.com/GoogleCloudPlatform/scion/pkg/runtime"
+	"github.com/GoogleCloudPlatform/scion/pkg/scionfs"
 	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/firewallpolicy"
 	"github.com/GoogleCloudPlatform/scion/pkg/secret"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
@@ -41,7 +46,6 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/util/urlredact"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
-	"gopkg.in/yaml.v3"
 
 	"github.com/google/uuid"
 )
@@ -157,6 +161,10 @@ type startContextInputs struct {
 	// Config from CreateAgentConfig (nil for startAgent/restartAgent)
 	Config *CreateAgentConfig
 
+	// AppSnapshot carries the bound Scion Application snapshot to mount
+	// read-only into the agent container (ptone/scion#11027).
+	AppSnapshot *api.AppSnapshotMount
+
 	// Persistence is the hub's stamped persistence for this dispatch
 	// (StartOptions.Persistence); see ephemeralPersistenceRefusal.
 	Persistence api.Persistence
@@ -165,6 +173,12 @@ type startContextInputs struct {
 	// start or restart body (create carries it as Config.TelemetryPolicy).
 	// See resolveTelemetryOverride.
 	TelemetryPolicy *bool
+
+	// InitFirewall is the hub's operator-authoritative egress firewall policy
+	// parsed and normalized from the top-level initFirewall wire field (never
+	// from Config, InlineConfig, or env). buildStartContext unions it with
+	// s.config.InitFirewall before placing it on StartOptions.InitFirewall.
+	InitFirewall firewallpolicy.Policy
 
 	// InlineConfig for provisioning
 	InlineConfig *api.ScionConfig
@@ -251,6 +265,16 @@ type startContextInputs struct {
 	// HomeFiles are create-only files written under .scion/ in the agent home
 	// directory during fresh provisioning.
 	HomeFiles []api.HomeFile
+
+	// GitHubTokenInstallationOnly instructs the broker and agent env builder to
+	// refuse host-env passthrough and non-Hub config/bundle injection for
+	// blocked GitHub token keys (Stage 2 §5.1a, ptone/scion#8058).
+	GitHubTokenInstallationOnly bool
+
+	// GitSSH carries the project's verified SSH private key and pinned
+	// known_hosts lines for an SSH project remote (design §3.9.3, P7b).
+	// Held in memory only.
+	GitSSH *api.ProvisionGitSSH
 }
 
 // prehydratedBundle records hub hydration already performed for a dispatch.
@@ -276,7 +300,13 @@ type prehydratedBundle struct {
 //
 // The caller may further customize the returned startContext before calling
 // mgr.Start or mgr.Provision.
-func (s *Server) buildStartContext(ctx context.Context, in startContextInputs) (*startContext, error) {
+func (s *Server) buildStartContext(ctx context.Context, in startContextInputs) (_ *startContext, retErr error) {
+	var appLeaseOwner string
+	defer func() {
+		if retErr != nil && appLeaseOwner != "" {
+			s.releaseAppSnapshotLease(appLeaseOwner)
+		}
+	}()
 	// The caller must name its operation explicitly: resolveEffectiveHubEndpoint's
 	// ranking depends on it, and there is no safe default to infer from
 	// request shape. Checked first, before any directory or file side effect.
@@ -305,6 +335,21 @@ func (s *Server) buildStartContext(ctx context.Context, in startContextInputs) (
 	// An ephemeral start is refused, before any side effect, unless the hub
 	// sent its experiment with this dispatch.
 	if sce := ephemeralPersistenceRefusal(ctx, in); sce != nil {
+		return nil, sce
+	}
+	// Re-check broker on-disk layout (private-state permissions and retired
+	// project markers) before any directory or file side effect; when
+	// repairable findings exist and the dispatch carries broker.layout_repair,
+	// repair once under lock before resolving the project path.
+	var hubDefaults *api.HubAgentDefaults
+	if in.Config != nil {
+		hubDefaults = in.Config.HubAgentDefaults
+	}
+	layoutAgentName := in.Slug
+	if layoutAgentName == "" {
+		layoutAgentName = api.Slugify(in.Name)
+	}
+	if sce := s.checkAndRepairBrokerLayout(ctx, layoutProjectSlug(in.ProjectSlug, in.ProjectPath), layoutAgentName, hubDefaults); sce != nil {
 		return nil, sce
 	}
 
@@ -761,11 +806,17 @@ func (s *Server) buildStartContext(ctx context.Context, in startContextInputs) (
 	}
 
 	// 2. Config.Env (takes precedence). The native Cloud Run marker is never
-	// taken from it: only the hub sets that key (cloudRunNativeMarked).
+	// taken from it: only the hub sets that key (cloudRunNativeMarked). When
+	// GitHubTokenInstallationOnly is set, blocked GitHub token keys are also
+	// ignored here so only the Hub-minted token in ResolvedEnv can supply
+	// GITHUB_TOKEN.
 	if in.Config != nil {
 		for _, e := range in.Config.Env {
 			parts := strings.SplitN(e, "=", 2)
 			if len(parts) == 2 && parts[0] == cloudRunNativeMarkerEnv {
+				continue
+			}
+			if len(parts) == 2 && in.GitHubTokenInstallationOnly && api.IsBlockedInstallationGitHubEnvKey(parts[0]) {
 				continue
 			}
 			if len(parts) == 2 {
@@ -1075,6 +1126,15 @@ func (s *Server) buildStartContext(ctx context.Context, in startContextInputs) (
 		}
 	}
 
+	effectiveInitFirewall, fwErr := firewallpolicy.Union(in.InitFirewall, s.config.InitFirewall)
+	if fwErr != nil {
+		return nil, &startContextError{
+			Status:  http.StatusBadRequest,
+			Code:    ErrCodeValidationError,
+			Message: "invalid initFirewall: " + fwErr.Error(),
+		}
+	}
+
 	// --- Build StartOptions ---
 	opts := api.StartOptions{
 		Name:               in.Name,
@@ -1084,13 +1144,15 @@ func (s *Server) buildStartContext(ctx context.Context, in startContextInputs) (
 		ProjectPath:        in.ProjectPath,
 		NoAuth:             in.NoAuth,
 		TrustedHubEndpoint: trustedHubEndpoint,
-		InitFirewall:       s.config.InitFirewall,
+		InitFirewall:       effectiveInitFirewall,
 		HubIssuedToken:     hubIssuedToken,
 		// FreshProvision is true only for a create dispatch: GetAgent wipes
 		// and re-clones an existing populated workspace only in that case,
 		// never on start or restart (GoogleCloudPlatform/scion#1931).
-		FreshProvision: in.Operation == opCreate,
-		RunID:          in.RunID,
+		FreshProvision:              in.Operation == opCreate,
+		RunID:                       in.RunID,
+		GitHubTokenInstallationOnly: in.GitHubTokenInstallationOnly,
+		GitSSH:                      in.GitSSH,
 	}
 	if in.Operation == opCreate && len(in.HomeFiles) > 0 {
 		opts.HomeFiles = api.CloneHomeFiles(in.HomeFiles)
@@ -1123,7 +1185,23 @@ func (s *Server) buildStartContext(ctx context.Context, in startContextInputs) (
 	}
 
 	if in.InlineConfig != nil {
-		opts.InlineConfig = in.InlineConfig
+		if in.GitHubTokenInstallationOnly && len(in.InlineConfig.Env) > 0 {
+			copied := *in.InlineConfig
+			filtered := make(map[string]string, len(in.InlineConfig.Env))
+			for k, v := range in.InlineConfig.Env {
+				if api.IsBlockedInstallationGitHubEnvKey(k) {
+					continue
+				}
+				filtered[k] = v
+			}
+			if len(filtered) == 0 {
+				filtered = nil
+			}
+			copied.Env = filtered
+			opts.InlineConfig = &copied
+		} else {
+			opts.InlineConfig = in.InlineConfig
+		}
 	}
 
 	// ResolvedKubernetesServiceAccountName (not InlineConfig) is how the
@@ -1149,6 +1227,46 @@ func (s *Server) buildStartContext(ctx context.Context, in startContextInputs) (
 	if len(in.SharedDirs) > 0 {
 		opts.SharedDirs = in.SharedDirs
 	}
+	if in.AppSnapshot != nil {
+		if isKubernetesRuntimeName(dispatchRuntimeType) || isCloudRunRuntimeName(dispatchRuntimeType) {
+			// Mode M2 (Hub-materialized shared-backend mount) or unsupported:
+			// k8s and Cloud Run mount the Hub's shared-root snapshot tree directly
+			// (or refuse with app_mount_unsupported) rather than hydrating into
+			// broker-local appcache.
+			opts.AppSnapshot = in.AppSnapshot
+		} else {
+			leaseOwner := in.AgentID
+			if leaseOwner == "" {
+				leaseOwner = in.Slug
+			}
+			if leaseOwner == "" {
+				leaseOwner = in.Name
+			}
+			snapHostDir, err := s.hydrateAppSnapshot(ctx, in.AppSnapshot, leaseOwner, hubConn)
+			if err != nil {
+				if errors.Is(err, appcache.ErrCacheFull) {
+					return nil, &startContextError{
+						Status:  http.StatusInsufficientStorage,
+						Code:    api.LaunchCodeAppCacheFull,
+						Message: launchFailureText[api.LaunchCodeAppCacheFull],
+						OriginalErr: &runtime.LaunchFailure{
+							Code: api.LaunchCodeAppCacheFull,
+							Step: api.LaunchStepLaunching,
+							Err:  err,
+						},
+					}
+				}
+				return nil, &startContextError{
+					Status:  http.StatusInternalServerError,
+					Code:    ErrCodeRuntimeError,
+					Message: err.Error(),
+				}
+			}
+			opts.AppSnapshot = in.AppSnapshot
+			opts.AppSnapshotHostDir = snapHostDir
+			appLeaseOwner = leaseOwner
+		}
+	}
 
 	if len(extraHosts) > 0 {
 		opts.ExtraHosts = extraHosts
@@ -1166,7 +1284,7 @@ func (s *Server) buildStartContext(ctx context.Context, in startContextInputs) (
 			opts.Template = in.Prehydrated.TemplatePath
 		}
 	} else if hubConn != nil && in.Config != nil {
-		templatePath, err := s.hydrateTemplate(ctx, in.Config, hubConn)
+		templatePath, err := s.hydrateTemplate(hubclient.WithTemplateAgentID(ctx, in.AgentID), in.Config, hubConn)
 		if err != nil {
 			span.SetStatus(codes.Error, err.Error())
 			return nil, &startContextError{
@@ -2072,10 +2190,8 @@ func cleanupPartialWorktree(ctx context.Context, projectRoot, worktreePath, agen
 	// A path that is not there has nothing on disk to check or remove;
 	// only git's entry for it is cleaned up below. Any other Lstat result
 	// (a permission or not-a-directory error) goes through the guard.
-	checkedPath := worktreePath
 	if _, statErr := os.Lstat(worktreePath); !errors.Is(statErr, os.ErrNotExist) {
-		var guardErr error
-		if checkedPath, guardErr = agent.CheckAgentWorktreeRemoval(agentID, projectRoot, worktreePath); guardErr != nil {
+		if _, guardErr := agent.CheckAgentWorktreeRemoval(agentID, projectRoot, worktreePath); guardErr != nil {
 			slog.Warn("worktree-per-agent: refusing to clean up the partial worktree",
 				"agent_id", agentID, "path", worktreePath, "error", guardErr)
 			return
@@ -2097,7 +2213,7 @@ func cleanupPartialWorktree(ctx context.Context, projectRoot, worktreePath, agen
 	slog.Warn("worktree-per-agent: git worktree remove failed, removing the directory and its git entry",
 		"agent_id", agentID, "path", worktreePath,
 		"error", rmErr, "output", strings.TrimSpace(string(out)))
-	if cleanErr := os.RemoveAll(checkedPath); cleanErr != nil {
+	if cleanErr := agent.RemoveAgentWorktreeDir(agentID, projectRoot, worktreePath); cleanErr != nil {
 		// The directory is (partly) still there, so its entry is not
 		// stale and is left in place; nothing else is touched.
 		slog.Warn("worktree-per-agent: failed to remove the partial worktree's directory; its git entry is left in place",
@@ -2335,6 +2451,12 @@ func (s *Server) tryProvisionWorktree(ctx context.Context, in startContextInputs
 		return false, "", fmt.Errorf("worktree-per-agent: the existing worktree for agent %q is missing its provisioning marker or the shared base's .git; refusing to provision to avoid replacing it", in.AgentID)
 	}
 
+	if result.ProvisionInput.Resolved.Backend == "local" && in.ProjectPath != "" {
+		if handled, err := config.EnsurePrivateStateDir(in.ProjectPath, 0o755); handled && err != nil {
+			return false, "", fmt.Errorf("worktree-per-agent: failed to prepare project directory: %w", err)
+		}
+	}
+
 	if err := provisionSharedWorktree(result.ProvisionInput); err != nil {
 		// A clone URL that provisioning refuses fails the dispatch, with
 		// the refusal as its error. It never falls back to the in-container
@@ -2402,14 +2524,6 @@ func (s *Server) tryProvisionWorktree(ctx context.Context, in startContextInputs
 		slog.Error("worktree-per-agent: resolved workspace failed validation; refusing to mount it",
 			"agent_id", in.AgentID, "path", actualWorkspace, "error", err)
 		return false, "", fmt.Errorf("worktree-per-agent: the resolved workspace for agent %q failed validation", in.AgentID)
-	}
-
-	// Write .scion workspace marker so the in-container CLI discovers project context.
-	if in.ProjectID != "" && in.ProjectSlug != "" {
-		if err := config.WriteWorkspaceMarker(actualWorkspace, in.ProjectID, in.ProjectSlug, in.ProjectSlug); err != nil {
-			slog.Warn("worktree-per-agent: failed to write workspace marker (non-fatal)",
-				"path", actualWorkspace, "error", err)
-		}
 	}
 
 	opts.Workspace = actualWorkspace
@@ -2632,16 +2746,13 @@ func refusedCloneURL(agentID, mode, cloneURL string) *startContextError {
 	}
 }
 
-// globalProjectSlug is the hub slug of the global project.
-const globalProjectSlug = "global"
-
 // splitHubGlobalSlug separates the hub's global-project mark from the slug.
 // The hub sends the global slug together with a project path only for its
 // global project; the path still resolves the project, so the slug is
 // dropped (returned empty) and reported as the mark instead. Any other
 // slug is returned unchanged.
 func splitHubGlobalSlug(projectPath, projectSlug string) (slug string, hubGlobal bool) {
-	if projectPath != "" && projectSlug == globalProjectSlug {
+	if projectPath != "" && config.IsGlobalProjectSlug(projectSlug) {
 		return "", true
 	}
 	return projectSlug, false
@@ -2661,7 +2772,7 @@ func globalDirProjectConflict(projectPath, projectID string, hubGlobal bool) str
 	if !config.IsGlobalProjectDir(projectPath) && !config.IsGlobalProjectDir(filepath.Join(projectPath, config.DotScion)) {
 		return ""
 	}
-	if hubGlobal || projectID == "" || projectID == "global" || isGlobalDirProjectID(globalDir, projectID) {
+	if hubGlobal || projectID == "" || config.IsGlobalProjectSlug(projectID) || isGlobalDirProjectID(globalDir, projectID) {
 		return ""
 	}
 	return fmt.Sprintf("project path %q is this broker's global scion directory, which cannot hold project %s. "+
@@ -2669,61 +2780,41 @@ func globalDirProjectConflict(projectPath, projectID string, hubGlobal bool) str
 		"or with the project's own directory (--path)", projectPath, projectID)
 }
 
-// canRewriteProjectMarker reports whether the stale-marker branch may rewrite
-// the .scion marker under projectPath for projectID. Any project directory
-// other than the global directory may be rewritten. The global marker may
-// only be rewritten for the global project: the one the hub marks as global,
-// or the id the global settings record.
-func canRewriteProjectMarker(projectPath, projectID string, hubGlobal bool) bool {
-	if !config.IsGlobalProjectDir(projectPath) {
-		return true
-	}
-	if hubGlobal {
-		return true
-	}
-	globalDir, err := config.GetGlobalDir()
-	if err != nil {
-		return false
-	}
-	id := globalSettingsProjectID(globalDir)
-	return id != "" && id == projectID
-}
+// globalProjectIDFile is the broker-private file inside ~/.scion that records
+// the global project's hub ID when global settings do not record one.
+const globalProjectIDFile = "global-project-id"
 
 // isGlobalDirProjectID reports whether projectID is the hub id this broker
 // has recorded for its global project. The global settings decide when they
-// record an id; a global .scion marker that disagrees with them is ignored.
-// Without a settings id, the marker's project-id is used.
+// record an id; a global-project-id record that disagrees with them is ignored.
+// Without a settings id, the global-project-id record is used.
 func isGlobalDirProjectID(globalDir, projectID string) bool {
 	if id := globalSettingsProjectID(globalDir); id != "" {
 		return id == projectID
 	}
-	// The global marker may carry an empty slug (see
-	// writeGlobalDirIDRecord), which ReadProjectMarker rejects, so only its
-	// project-id is read here.
-	markerPath := filepath.Join(globalDir, config.DotScion)
-	if !config.IsProjectMarkerFile(markerPath) {
-		return false
-	}
-	data, err := os.ReadFile(markerPath)
+	dir, err := scionfs.Open(globalDir, scionfs.Options{Policy: scionfs.PolicyPrivateState})
 	if err != nil {
 		return false
 	}
-	var marker config.ProjectMarker
-	return yaml.Unmarshal(data, &marker) == nil && marker.ProjectID != "" && marker.ProjectID == projectID
+	defer func() { _ = dir.Close() }()
+	data, err := dir.ReadFile(globalProjectIDFile)
+	if err != nil {
+		return false
+	}
+	id := strings.TrimSpace(string(data))
+	return id != "" && id == projectID
 }
 
 // writeGlobalDirIDRecord records projectID, the global project's hub id, in
-// the global directory's .scion file at markerPath. The record is
-// deliberately written without a project slug: the global project's dispatch
-// carries none, and config.WriteProjectMarker refuses an empty slug. Such a
-// record is not a readable project marker (config.ReadProjectMarker rejects
-// it); only isGlobalDirProjectID reads it, for its project-id.
-func writeGlobalDirIDRecord(markerPath, projectID string) error {
-	data, err := yaml.Marshal(&config.ProjectMarker{ProjectID: projectID})
+// the broker-private global-project-id file at recordPath (inside ~/.scion).
+func writeGlobalDirIDRecord(recordPath, projectID string) error {
+	clean := filepath.Clean(recordPath)
+	dir, err := scionfs.Open(filepath.Dir(clean), scionfs.Options{Policy: scionfs.PolicyPrivateState})
 	if err != nil {
-		return fmt.Errorf("failed to marshal the global project id record: %w", err)
+		return err
 	}
-	return os.WriteFile(markerPath, data, 0644)
+	defer func() { _ = dir.Close() }()
+	return dir.WriteFileAtomic(filepath.Base(clean), []byte(projectID+"\n"), 0o644)
 }
 
 // globalSettingsProjectID returns the hub project id recorded in the global
@@ -2747,8 +2838,55 @@ func isStaleExternalDir(extDir string) bool {
 	if extDir == "" {
 		return true
 	}
-	_, statErr := os.Stat(extDir)
-	return os.IsNotExist(statErr)
+	dir, err := scionfs.Open(extDir, scionfs.Options{Policy: scionfs.PolicyProjectReadOnly})
+	if err != nil {
+		return errors.Is(err, fs.ErrNotExist)
+	}
+	_ = dir.Close()
+	return false
+}
+
+// mkdirUnderGlobalDir creates targetDir (which must live under ~/.scion) using
+// scionfs.OpenCreate so no symlink below ~/.scion is ever followed.
+func mkdirUnderGlobalDir(targetDir string) error {
+	globalDir, err := config.GetGlobalDir()
+	if err != nil || globalDir == "" {
+		return err
+	}
+	cleanGlobal := filepath.Clean(globalDir)
+	cleanTarget := filepath.Clean(targetDir)
+	prefix := cleanGlobal + string(filepath.Separator)
+	if !strings.HasPrefix(cleanTarget, prefix) {
+		return fmt.Errorf("path %q is outside global scion directory", targetDir)
+	}
+	rel := strings.TrimPrefix(cleanTarget, prefix)
+	dir, err := scionfs.OpenCreate(
+		filepath.Dir(cleanGlobal),
+		path.Join(filepath.Base(cleanGlobal), filepath.ToSlash(rel)),
+		0o755,
+		scionfs.Options{Policy: scionfs.PolicyPrivateState},
+	)
+	if err != nil {
+		return err
+	}
+	return dir.Close()
+}
+
+// logMkdirUnderGlobalDirErr logs scionfs.ErrOwnership policy refusals from
+// mkdirUnderGlobalDir at ERROR with actionable remediation so permission or
+// ownership violations on private-state roots are never silently swallowed.
+func logMkdirUnderGlobalDirErr(logger *slog.Logger, targetDir string, err error) {
+	if err == nil {
+		return
+	}
+	if !errors.Is(err, scionfs.ErrOwnership) {
+		return
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	logger.Error("private-state directory failed ownership or permission policy check; run \"scion doctor\" on this host for remediation",
+		"path", targetDir, "error", err)
 }
 
 // withHubAgentDefaults attaches the hub's operational agent_defaults from a
@@ -2858,7 +2996,7 @@ func (s *Server) recordHubProjectFiles(ctx context.Context, in startContextInput
 	if isSharedHubProjectRoot(in.ProjectPath) {
 		scionDir := filepath.Join(in.ProjectPath, config.DotScion)
 		if root, err := config.AgentsRootForProject(scionDir, false, in.ProjectID); err == nil {
-			_ = os.MkdirAll(root, 0755)
+			logMkdirUnderGlobalDirErr(s.agentLifecycleLog, root, mkdirUnderGlobalDir(root))
 		}
 		return
 	}
@@ -2884,45 +3022,10 @@ func (s *Server) recordHubProjectFiles(ctx context.Context, in startContextInput
 
 	scionPath := filepath.Join(in.ProjectPath, config.DotScion)
 
-	if config.IsProjectMarkerFile(scionPath) {
-		// .scion is a marker file — project-id is already recorded.
-		if marker, err := config.ReadProjectMarker(scionPath); err == nil && marker.ProjectID != "" {
-			// Detect stale marker: hub's project ID differs and the old
-			// external config dir was cleaned up (project was deleted and
-			// recreated with the same name — miller79/scion#28).
-			// The global marker is only rewritten for the global project
-			// itself (see globalDirProjectConflict above).
-			if in.ProjectID != "" && marker.ProjectID != in.ProjectID && canRewriteProjectMarker(in.ProjectPath, in.ProjectID, in.HubGlobalProject) {
-				extPath, _ := marker.ExternalProjectPath()
-				if isStaleExternalDir(extPath) {
-					slug := marker.ProjectSlug
-					if in.ProjectSlug != "" {
-						slug = in.ProjectSlug
-					}
-					updated := &config.ProjectMarker{
-						ProjectID:   in.ProjectID,
-						ProjectName: slug,
-						ProjectSlug: slug,
-					}
-					if wErr := config.WriteProjectMarker(scionPath, updated); wErr != nil {
-						s.agentLifecycleLog.Warn("Failed to update stale .scion marker",
-							"agent_id", in.AgentID, "old_id", marker.ProjectID, "new_id", in.ProjectID, "error", wErr)
-					} else {
-						s.agentLifecycleLog.Info("Updated stale .scion marker with current project ID",
-							"agent_id", in.AgentID, "old_id", marker.ProjectID, "new_id", in.ProjectID, "path", scionPath)
-						marker = updated
-					}
-				}
-			}
-			// Ensure external split storage directories exist.
-			ensureMarkerExternalDirs(marker)
-			if s.config.Debug {
-				s.agentLifecycleLog.Debug("Hub-managed project has marker with split storage",
-					"agent_id", in.AgentID, "slug", in.ProjectSlug, "project_id", marker.ProjectID, "path", scionPath)
-			}
-		}
-	} else if info, statErr := os.Stat(scionPath); statErr == nil && info.IsDir() {
-		// .scion is a directory (git project) — use file-based project-id
+	scionDirHandle, scionOpenErr := scionfs.OpenBelow(in.ProjectPath, config.DotScion, scionfs.Options{Policy: scionfs.PolicyProjectReadOnly})
+	if scionOpenErr == nil {
+		_ = scionDirHandle.Close()
+		// .scion is a directory — use file-based project-id
 		if in.ProjectID != "" {
 			existingID, readErr := config.ReadProjectID(scionPath)
 			shouldWrite := readErr != nil || existingID == ""
@@ -2945,10 +3048,10 @@ func (s *Server) recordHubProjectFiles(ctx context.Context, in startContextInput
 							"agent_id", in.AgentID, "old_id", oldID, "new_id", in.ProjectID, "path", scionPath)
 					}
 					if extAgents, err := config.GetGitProjectExternalAgentsDir(scionPath); err == nil && extAgents != "" {
-						_ = os.MkdirAll(extAgents, 0755)
+						logMkdirUnderGlobalDirErr(s.agentLifecycleLog, extAgents, mkdirUnderGlobalDir(extAgents))
 					}
 					if extConfig, err := config.GetGitProjectExternalConfigDir(scionPath); err == nil && extConfig != "" {
-						_ = os.MkdirAll(extConfig, 0755)
+						logMkdirUnderGlobalDirErr(s.agentLifecycleLog, extConfig, mkdirUnderGlobalDir(extConfig))
 					}
 					if s.config.Debug {
 						s.agentLifecycleLog.Debug("Initialized git project with split storage",
@@ -2957,66 +3060,89 @@ func (s *Server) recordHubProjectFiles(ctx context.Context, in startContextInput
 				}
 			}
 		}
-	} else if in.ProjectID != "" {
-		// .scion doesn't exist — create project dir and write a marker file.
-		// A marker needs a slug: ReadProjectMarker rejects one without, and
-		// its external dir would be named "__<id>". Without a slug nothing
-		// is written, except for the global directory, whose marker records
-		// the global project's id with an empty slug (see
-		// isGlobalDirProjectID); it still gets no external dir.
+	} else if in.ProjectID != "" && errors.Is(scionOpenErr, fs.ErrNotExist) {
+		// .scion directory does not exist. Never write a .scion regular-file
+		// marker into the workspace. For the global directory, record the hub
+		// project ID in ~/.scion/global-project-id. For a hub-managed project
+		// with a slug, record it in broker-private ~/.scion/broker-workspaces/<slug>
+		// and ensure ~/.scion/project-configs/<slug>__<id8>/.scion[/agents] exist.
 		if in.ProjectSlug == "" && !config.IsGlobalProjectDir(in.ProjectPath) {
-			s.agentLifecycleLog.Info("Hub-managed project dispatch has no project slug; not writing a .scion marker",
+			s.agentLifecycleLog.Info("Hub-managed project dispatch has no project slug; not initializing split storage",
 				"agent_id", in.AgentID, "project_id", in.ProjectID, "path", in.ProjectPath)
 			return
 		}
-		if err := os.MkdirAll(in.ProjectPath, 0755); err != nil {
+		var mkProjectErr error
+		if handled, err := config.EnsurePrivateStateDir(in.ProjectPath, 0o755); handled {
+			mkProjectErr = err
+		} else {
+			mkProjectErr = os.MkdirAll(in.ProjectPath, 0o755)
+		}
+		if mkProjectErr != nil {
 			s.agentLifecycleLog.Warn("Failed to create project dir for hub-managed project",
-				"agent_id", in.AgentID, "slug", in.ProjectSlug, "path", in.ProjectPath, "error", err)
+				"agent_id", in.AgentID, "slug", in.ProjectSlug, "path", in.ProjectPath, "error", mkProjectErr)
 		} else if in.ProjectSlug == "" && config.IsGlobalProjectDir(in.ProjectPath) {
 			// The global project's dispatch carries no slug (see
 			// splitHubGlobalSlug); globalDirProjectConflict has already
-			// refused any other project at this path. Only the id is
-			// recorded, for isGlobalDirProjectID.
-			if wErr := writeGlobalDirIDRecord(scionPath, in.ProjectID); wErr != nil {
-				s.agentLifecycleLog.Warn("Failed to record the global project id",
-					"agent_id", in.AgentID, "project_id", in.ProjectID, "error", wErr)
+			// refused any other project at this path. Only write the
+			// broker-private global-project-id record when no record exists yet
+			// or the dispatch is explicitly authorized for the global project
+			// (never overwrite with the sentinel "global").
+			recordPath := filepath.Join(in.ProjectPath, globalProjectIDFile)
+			shouldWrite := false
+			if gDir, gErr := scionfs.Open(in.ProjectPath, scionfs.Options{Policy: scionfs.PolicyPrivateState}); gErr == nil {
+				exists, eErr := gDir.Exists(globalProjectIDFile)
+				_ = gDir.Close()
+				shouldWrite = eErr == nil && !exists
 			}
-		} else if in.ProjectSlug == "" {
-			// A marker needs a slug (config.WriteProjectMarker refuses an
-			// empty one), so none is written for a dispatch that names
-			// only the project ID.
-			s.agentLifecycleLog.Warn("Not writing .scion marker for hub-managed project: the dispatch names no project slug",
-				"agent_id", in.AgentID, "project_id", in.ProjectID, "path", in.ProjectPath)
-		} else {
-			marker := &config.ProjectMarker{
-				ProjectID:   in.ProjectID,
-				ProjectName: in.ProjectSlug,
-				ProjectSlug: in.ProjectSlug,
-			}
-			if wErr := config.WriteProjectMarker(scionPath, marker); wErr != nil {
-				s.agentLifecycleLog.Warn("Failed to write .scion marker for hub-managed project",
-					"agent_id", in.AgentID, "project_id", in.ProjectID, "error", wErr)
-			} else {
-				ensureMarkerExternalDirs(marker)
-				if s.config.Debug {
-					s.agentLifecycleLog.Debug("Initialized hub-managed project with split storage",
-						"agent_id", in.AgentID, "slug", in.ProjectSlug, "project_id", in.ProjectID, "path", scionPath)
+			if !shouldWrite && !config.IsGlobalProjectSlug(in.ProjectID) {
+				if in.HubGlobalProject || globalSettingsProjectID(in.ProjectPath) == in.ProjectID {
+					shouldWrite = true
 				}
+			}
+			if shouldWrite && !config.IsGlobalProjectSlug(in.ProjectID) {
+				if wErr := writeGlobalDirIDRecord(recordPath, in.ProjectID); wErr != nil {
+					s.agentLifecycleLog.Warn("Failed to record the global project id",
+						"agent_id", in.AgentID, "project_id", in.ProjectID, "error", wErr)
+				}
+			}
+		} else if in.ProjectSlug != "" {
+			if isHubManagedProjectPath(in.ProjectPath) && in.WorkspaceStoragePath == "" {
+				if recordPath, rErr := config.BrokerWorkspaceRecordPath(in.ProjectSlug); rErr == nil {
+					existingID, readErr := config.ReadWorkspaceRecord(recordPath)
+					existingID = strings.TrimSpace(existingID)
+					shouldWrite := readErr != nil || existingID == ""
+					if !shouldWrite && existingID != in.ProjectID {
+						oldExt, _ := (config.ProjectMarker{ProjectID: existingID, ProjectSlug: in.ProjectSlug}).ExternalProjectPath()
+						shouldWrite = isStaleExternalDir(oldExt)
+					}
+					if shouldWrite {
+						if wErr := config.WriteWorkspaceRecord(recordPath, in.ProjectID); wErr != nil {
+							s.agentLifecycleLog.Warn("Failed to write broker workspace record for hub-managed project",
+								append([]any{"agent_id", in.AgentID, "project_id", in.ProjectID}, identityErrorAttrs(wErr)...)...)
+						}
+					}
+				}
+			}
+			ensureProjectExternalDirs(s.agentLifecycleLog, in.ProjectSlug, in.ProjectID)
+			if s.config.Debug {
+				s.agentLifecycleLog.Debug("Initialized hub-managed project with broker-private split storage",
+					"agent_id", in.AgentID, "slug", in.ProjectSlug, "project_id", in.ProjectID, "path", in.ProjectPath)
 			}
 		}
 	}
 }
 
-// ensureMarkerExternalDirs creates the external split storage directories
-// (<project-configs>/<slug>__<id>/.scion and its agents dir) of a marker. A
-// marker without a slug gets none: "__<id>" names no project.
-func ensureMarkerExternalDirs(marker *config.ProjectMarker) {
-	if marker.ProjectSlug == "" {
+// ensureProjectExternalDirs creates the external split storage directories
+// (<project-configs>/<slug>__<id>/.scion and its agents dir). A project
+// without a slug gets none: "__<id>" names no project.
+func ensureProjectExternalDirs(logger *slog.Logger, slug, projectID string) {
+	if slug == "" || projectID == "" {
 		return
 	}
+	marker := config.ProjectMarker{ProjectID: projectID, ProjectSlug: slug}
 	if extPath, err := marker.ExternalProjectPath(); err == nil && extPath != "" {
-		_ = os.MkdirAll(extPath, 0755)
-		_ = os.MkdirAll(filepath.Join(extPath, "agents"), 0755)
+		agentsDir := filepath.Join(extPath, "agents")
+		logMkdirUnderGlobalDirErr(logger, agentsDir, mkdirUnderGlobalDir(agentsDir))
 	}
 }
 
@@ -3029,10 +3155,11 @@ func isOwnProjectConfigDir(projectPath string) bool {
 	if filepath.Base(filepath.Clean(projectPath)) != config.DotScion {
 		return false
 	}
-	info, err := os.Stat(projectPath)
-	if err != nil || !info.IsDir() {
+	dir, err := scionfs.Open(projectPath, scionfs.Options{Policy: scionfs.PolicyProjectReadOnly})
+	if err != nil {
 		return false
 	}
+	_ = dir.Close()
 	return !config.IsGlobalProjectDir(projectPath)
 }
 
@@ -3178,7 +3305,7 @@ func (s *Server) applyStartTemplateEnvSource(ctx context.Context, in startContex
 	if hubConn == nil {
 		return
 	}
-	templatePath, err := s.hydrateTemplate(ctx, &CreateAgentConfig{
+	templatePath, err := s.hydrateTemplate(hubclient.WithTemplateAgentID(ctx, in.AgentID), &CreateAgentConfig{
 		Template:     templateSlug,
 		TemplateID:   in.TemplateID,
 		TemplateHash: in.TemplateHash,
@@ -3222,7 +3349,7 @@ func (s *Server) applyStartTemplateIdentity(ctx context.Context, in startContext
 	if !needsProvision || hubConn == nil {
 		return nil
 	}
-	templatePath, err := s.hydrateTemplate(ctx, &CreateAgentConfig{
+	templatePath, err := s.hydrateTemplate(hubclient.WithTemplateAgentID(ctx, in.AgentID), &CreateAgentConfig{
 		Template:     templateSlug,
 		TemplateID:   in.TemplateID,
 		TemplateHash: in.TemplateHash,

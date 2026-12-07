@@ -25,9 +25,12 @@ import type { TemplateResult } from 'lit';
 import { customElement, query, state } from 'lit/decorators.js';
 
 import type { NoteRequest } from './editor/controller.js';
+import { DialogKeyboardController, keyboardSafeDialogStyles } from '../shared/dialog-keyboard.js';
 
 @customElement('scion-review-note-dialog')
 export class ScionReviewNoteDialog extends LitElement {
+  private readonly dialogKeyboard = new DialogKeyboardController(this);
+
   @state() private req: NoteRequest | null = null;
   @state() private open = false;
   @state() private value = '';
@@ -36,81 +39,84 @@ export class ScionReviewNoteDialog extends LitElement {
 
   private resolve: ((note: string | null) => void) | null = null;
 
-  static override styles = css`
-    sl-dialog::part(panel) {
-      width: min(32rem, calc(100vw - 1.5rem));
-    }
-    .quote {
-      border-left: 3px solid var(--scion-review-hl-line, #ca8a04);
-      background: var(--scion-review-hl-bg, #fef08a);
-      color: var(--scion-review-hl-text, #0f172a);
-      padding: 0.3rem 0.55rem;
-      border-radius: 0 var(--scion-radius-sm) var(--scion-radius-sm) 0;
-      margin-bottom: 0.6rem;
-      font-size: 0.8125rem;
-      overflow-wrap: anywhere;
-    }
-    .context {
-      color: var(--scion-text-muted, #64748b);
-      font-size: 0.8125rem;
-      margin-bottom: 0.6rem;
-    }
-    textarea {
-      box-sizing: border-box;
-      width: 100%;
-      min-height: 5.5rem;
-      font: inherit;
-      font-size: 0.875rem;
-      padding: 0.45rem 0.6rem;
-      border: 1px solid var(--sl-input-border-color, #cbd5e1);
-      border-radius: var(--sl-input-border-radius-medium, 0.3rem);
-      background: var(--sl-input-background-color, #fff);
-      color: var(--sl-input-color, #0f172a);
-      resize: vertical;
-    }
-    /* 16px or more on a touch screen: iOS Safari zooms in on a field
+  static override styles = [
+    keyboardSafeDialogStyles,
+    css`
+      sl-dialog::part(panel) {
+        width: min(32rem, calc(100vw - 1.5rem));
+      }
+      .quote {
+        border-left: 3px solid var(--scion-review-hl-line, #ca8a04);
+        background: var(--scion-review-hl-bg, #fef08a);
+        color: var(--scion-review-hl-text, #0f172a);
+        padding: 0.3rem 0.55rem;
+        border-radius: 0 var(--scion-radius-sm) var(--scion-radius-sm) 0;
+        margin-bottom: 0.6rem;
+        font-size: 0.8125rem;
+        overflow-wrap: anywhere;
+      }
+      .context {
+        color: var(--scion-text-muted, #64748b);
+        font-size: 0.8125rem;
+        margin-bottom: 0.6rem;
+      }
+      textarea {
+        box-sizing: border-box;
+        width: 100%;
+        min-height: 5.5rem;
+        font: inherit;
+        font-size: 0.875rem;
+        padding: 0.45rem 0.6rem;
+        border: 1px solid var(--sl-input-border-color, #cbd5e1);
+        border-radius: var(--sl-input-border-radius-medium, 0.3rem);
+        background: var(--sl-input-background-color, #fff);
+        color: var(--sl-input-color, #0f172a);
+        resize: vertical;
+      }
+      /* 16px or more on a touch screen: iOS Safari zooms in on a field
        under 16px when it takes focus and keeps the zoom after the keyboard
        closes, leaving the pinned review toolbar above the visible area
        (viewport.ts stands down while the page is zoomed). */
-    @media (pointer: coarse) {
-      textarea {
-        font-size: max(16px, 0.875rem);
+      @media (pointer: coarse) {
+        textarea {
+          font-size: max(16px, 0.875rem);
+        }
       }
-    }
-    textarea:focus {
-      outline: none;
-      border-color: var(--sl-color-primary-600, #0284c7);
-      box-shadow: 0 0 0 3px var(--sl-focus-ring-color, rgba(2, 132, 199, 0.25));
-    }
-    .help {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 0.75rem;
-      margin-top: 0.4rem;
-      font-size: 0.75rem;
-      color: var(--scion-text-muted, #64748b);
-    }
-    kbd {
-      font-family: var(--scion-font-mono, ui-monospace, monospace);
-      font-size: 0.6875rem;
-      border: 1px solid var(--scion-border, #cbd5e1);
-      border-bottom-width: 2px;
-      border-radius: var(--scion-radius-sm);
-      padding: 0 0.3rem;
-    }
-    .footer {
-      display: flex;
-      gap: 0.5rem;
-      align-items: center;
-      width: 100%;
-    }
-    .footer .delete {
-      margin-right: auto;
-    }
-    .footer .delete::part(base) {
-      color: var(--sl-color-danger-600, #dc2626);
-    }
-  `;
+      textarea:focus {
+        outline: none;
+        border-color: var(--sl-color-primary-600, #0284c7);
+        box-shadow: 0 0 0 3px var(--sl-focus-ring-color, rgba(2, 132, 199, 0.25));
+      }
+      .help {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.75rem;
+        margin-top: 0.4rem;
+        font-size: 0.75rem;
+        color: var(--scion-text-muted, #64748b);
+      }
+      kbd {
+        font-family: var(--scion-font-mono, ui-monospace, monospace);
+        font-size: 0.6875rem;
+        border: 1px solid var(--scion-border, #cbd5e1);
+        border-bottom-width: 2px;
+        border-radius: var(--scion-radius-sm);
+        padding: 0 0.3rem;
+      }
+      .footer {
+        display: flex;
+        gap: 0.5rem;
+        align-items: center;
+        width: 100%;
+      }
+      .footer .delete {
+        margin-right: auto;
+      }
+      .footer .delete::part(base) {
+        color: var(--sl-color-danger-600, #dc2626);
+      }
+    `,
+  ];
 
   /** Opens the dialog for req; resolves with the note, or null when cancelled. */
   ask(req: NoteRequest): Promise<string | null> {
@@ -127,6 +133,7 @@ export class ScionReviewNoteDialog extends LitElement {
     const r = this.resolve;
     this.resolve = null;
     this.open = false;
+    this.dialogKeyboard.stop();
     r?.(note);
   }
 
@@ -134,15 +141,40 @@ export class ScionReviewNoteDialog extends LitElement {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
       this.finish(this.value);
+    } else if (e.key === 'Escape' && !e.isComposing) {
+      // Handle Escape directly rather than relying solely on sl-dialog's
+      // CloseWatcher, which WebKit mobile emulation does not fire on Escape
+      // from a focused textarea.
+      e.preventDefault();
+      e.stopPropagation();
+      this.finish(null);
     }
   }
 
-  private onShow = (e: Event): void => {
+  private onTextareaFocus = (): void => {
+    if (!this.open) return;
+    this.dialogKeyboard.sync();
+    this.dialogKeyboard.scrollFocusedFieldIntoView(this.textarea);
+  };
+
+  private focusTextarea(): void {
+    if (!this.open || !this.textarea) return;
+    if (this.shadowRoot?.activeElement !== this.textarea) {
+      this.textarea.focus({ preventScroll: true });
+      this.textarea.select();
+    }
+  }
+
+  private onInitialFocus = (e: Event): void => {
     if (e.target !== e.currentTarget) return;
-    requestAnimationFrame(() => {
-      this.textarea?.focus();
-      this.textarea?.select();
-    });
+    e.preventDefault();
+    this.focusTextarea();
+  };
+
+  private onAfterShow = (e: Event): void => {
+    if (e.target !== e.currentTarget || !this.open) return;
+    this.dialogKeyboard.sync();
+    this.focusTextarea();
   };
 
   override render(): TemplateResult {
@@ -152,7 +184,8 @@ export class ScionReviewNoteDialog extends LitElement {
     return html`<sl-dialog
       label=${label}
       ?open=${this.open}
-      @sl-after-show=${this.onShow}
+      @sl-initial-focus=${this.onInitialFocus}
+      @sl-after-show=${this.onAfterShow}
       @sl-request-close=${(): void => this.finish(null)}
     >
       ${req?.quote
@@ -163,6 +196,7 @@ export class ScionReviewNoteDialog extends LitElement {
       <textarea
         aria-label="Note"
         .value=${this.value}
+        @focus=${this.onTextareaFocus}
         @input=${(e: Event): void => {
           this.value = (e.target as HTMLTextAreaElement).value;
         }}

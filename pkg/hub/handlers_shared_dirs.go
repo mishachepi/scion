@@ -89,6 +89,10 @@ func (s *Server) handleProjectSharedDirRoutes(w http.ResponseWriter, r *http.Req
 		filePath := strings.TrimPrefix(rest, "files")
 		filePath = strings.TrimPrefix(filePath, "/")
 		s.handleSharedDirFiles(w, r, project, name, filePath)
+	case rest == "uploads" || strings.HasPrefix(rest, "uploads/"):
+		uploadSubPath := strings.TrimPrefix(rest, "uploads")
+		uploadSubPath = strings.TrimPrefix(uploadSubPath, "/")
+		s.handleProjectSharedDirUploads(w, r, project, name, uploadSubPath)
 	case rest == "":
 		s.handleProjectSharedDirByName(w, r, project, name)
 	default:
@@ -176,6 +180,16 @@ func (s *Server) handleProjectSharedDirs(w http.ResponseWriter, r *http.Request,
 		for _, d := range project.SharedDirs {
 			if d.Name == newDir.Name {
 				BadRequest(w, "Shared directory "+newDir.Name+" already exists")
+				return
+			}
+		}
+
+		// Refuse colliding with a bound Scion Application's mountName (design §4.5, AC-9).
+		if s.applicationsEnabled() {
+			if binding, bindErr := s.store.GetProjectAppBinding(ctx, project.ID); bindErr == nil && binding != nil && binding.MountName == newDir.Name {
+				writeError(w, http.StatusConflict, ErrCodeAppMountNameConflict,
+					"Shared directory name \""+newDir.Name+"\" collides with bound application mountName",
+					map[string]interface{}{"mountName": binding.MountName})
 				return
 			}
 		}

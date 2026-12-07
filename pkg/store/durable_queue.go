@@ -26,6 +26,11 @@ const (
 	MaxDurableQueueDedupKeyLen    = 256
 	MaxDurableQueueLastErrorBytes = 256
 	MaxDurableQueueNudgeKeys      = 1000
+
+	// DurableQueueKindAnalyticsLifecycleExport is the durable_queue_items kind
+	// carrying serialized telemetrycontract.LifecycleEvent payloads for the Hub
+	// analytics export lifecycle_events stream (Tokenomics P8.1).
+	DurableQueueKindAnalyticsLifecycleExport = "analytics.lifecycle_export"
 )
 
 // ErrDuplicate is returned by EnqueueDurableItem (and durablequeue.Queue.Enqueue)
@@ -145,9 +150,10 @@ type DurableQueueStore interface {
 	EnqueueDurableItem(ctx context.Context, tx Tx, row DurableQueueRow) (int64, error)
 	// ClaimDurableItems leases up to limit due rows of kind
 	// (next_attempt_at <= now && (lease_until IS NULL || lease_until < now))
-	// to owner until leaseUntil, ordered by (next_attempt_at, seq). On
-	// PostgreSQL the selection uses FOR UPDATE SKIP LOCKED.
-	ClaimDurableItems(ctx context.Context, kind, owner string, now, leaseUntil time.Time, limit int) ([]DurableQueueRow, error)
+	// to owner until leaseUntil, ordered by (next_attempt_at, seq). When
+	// maxPermanent > 0, poisoned rows (permanent_failures >= maxPermanent) are
+	// excluded. On PostgreSQL the selection uses FOR UPDATE SKIP LOCKED.
+	ClaimDurableItems(ctx context.Context, kind, owner string, now, leaseUntil time.Time, limit, maxPermanent int) ([]DurableQueueRow, error)
 	// RenewDurableLease extends owner's lease on seq; returns false when owner
 	// no longer holds the row.
 	RenewDurableLease(ctx context.Context, seq int64, owner string, leaseUntil time.Time) (bool, error)
@@ -171,13 +177,15 @@ type DurableQueueStore interface {
 	// NudgeDurableItems sets next_attempt_at = now for unleased items
 	// (lease_until IS NULL || lease_until < now) of kind matching dedupKeys
 	// whose current next_attempt_at is strictly after now, returning the
-	// number of rows updated. Items already due at or before now keep their
-	// earlier next_attempt_at so (next_attempt_at, seq) claim ordering never
-	// delays them; leased items and other kinds/keys are untouched; unknown
-	// keys are ignored; and an empty dedupKeys slice is a no-op. Zero now
-	// defaults to time.Now().UTC(). Returns ErrInvalidInput when kind is
-	// invalid or len(dedupKeys) > MaxDurableQueueNudgeKeys.
-	NudgeDurableItems(ctx context.Context, kind string, dedupKeys []string, now time.Time) (int, error)
+	// number of rows updated. When maxPermanent > 0, poisoned rows
+	// (permanent_failures >= maxPermanent) are excluded so nudging never
+	// re-enables a poisoned item for claiming. Items already due at or before
+	// now keep their earlier next_attempt_at so (next_attempt_at, seq) claim
+	// ordering never delays them; leased items and other kinds/keys are
+	// untouched; unknown keys are ignored; and an empty dedupKeys slice is a
+	// no-op. Zero now defaults to time.Now().UTC(). Returns ErrInvalidInput
+	// when kind is invalid or len(dedupKeys) > MaxDurableQueueNudgeKeys.
+	NudgeDurableItems(ctx context.Context, kind string, dedupKeys []string, now time.Time, maxPermanent int) (int, error)
 }
 
 // DurableQueuePendingCounter counts incomplete durable_queue_items for kind
@@ -212,7 +220,18 @@ type DurableQueueFairClaimResult struct {
 // afterProjectID (wrapping around through <= afterProjectID within a bounded
 // per-claim probe budget), preserving (next_attempt_at, seq) order within each
 // project and returning claimed rows interleaved round-robin across projects.
+// When maxPermanent > 0, poisoned rows (permanent_failures >= maxPermanent) are
+// excluded from discovery, due checks, and claiming.
 // Implemented by entadapter.CompositeStore and entadapter.DurableQueueStore.
 type DurableQueueFairClaimer interface {
-	ClaimDurableItemsFair(ctx context.Context, kind, owner, afterProjectID string, now, leaseUntil time.Time, limit int) (DurableQueueFairClaimResult, error)
+	ClaimDurableItemsFair(ctx context.Context, kind, owner, afterProjectID string, now, leaseUntil time.Time, limit, maxPermanent int) (DurableQueueFairClaimResult, error)
+}
+
+// DurableQueueBatchCompleter completes or fails multiple leased items in
+// bounded batched statements so large export batches finalize well within
+// detached ack/release timeouts. Implemented by entadapter.CompositeStore and
+// entadapter.DurableQueueStore.
+type DurableQueueBatchCompleter interface {
+	CompleteDurableItemsBatch(ctx context.Context, seqs []int64, owner string) (int, error)
+	FailDurableItemsBatch(ctx context.Context, seqs []int64, owner string, f DurableQueueFailure) (int, error)
 }

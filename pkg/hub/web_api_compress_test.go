@@ -39,6 +39,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/authzop"
+	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
@@ -271,6 +272,7 @@ func TestWebAPI_AgentItemNotCompressed(t *testing.T) {
 	agent.Phase = string(state.PhaseStopped)
 	agent.Annotations = map[string]string{"note": strings.Repeat("a", 1500)}
 	require.NoError(t, env.store.UpdateAgent(ctx, agent))
+	require.NoError(t, env.store.UpdateAgentStatus(ctx, agent.ID, store.AgentStatusUpdate{Phase: string(state.PhaseStopped)}))
 
 	for _, p := range []string{
 		"/api/v1/agents/" + agent.ID,
@@ -593,10 +595,10 @@ func TestWebAPI_LogStreamNotCompressed(t *testing.T) {
 
 func TestWebAPI_MessageStreamNotCompressed(t *testing.T) {
 	env := newCompressHubEnv(t, nil)
-	// Without operational settings the stream applies no conversation
-	// filter, so a published message reaches the dev user directly.
-	env.srv.operationalSettings.Store(nil)
 	agent := createTestAgent(t, env.store)
+	dmKey, err := messages.DMConversationKey("agent", agent.ID, "user", DevUserID)
+	require.NoError(t, err)
+	dmConvID := seedConversation(t, env.store, "native", dmKey, "direct")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -608,7 +610,8 @@ func TestWebAPI_MessageStreamNotCompressed(t *testing.T) {
 	// message is re-published until the first one arrives.
 	requireStreamLine(t, resp.Body, "event: message", func() {
 		env.events.PublishRaw("agent."+agent.ID+".message", UserMessageEvent{
-			ID: "m1", AgentID: agent.ID, ProjectID: agent.ProjectID, Msg: strings.Repeat("hello ", 300), Type: "instruction",
+			ID: "m1", AgentID: agent.ID, ProjectID: agent.ProjectID, ConversationID: dmConvID,
+			Msg: strings.Repeat("hello ", 300), Type: "instruction",
 			SenderID: DevUserID, RecipientID: agent.ID,
 		})
 	})
@@ -867,6 +870,7 @@ func TestCompressBypass_ExcludedEndpoints(t *testing.T) {
 		"/api/v1/agent/secrets",
 		"/api/v1/agents/a1/token/refresh",
 		"/api/v1/agents/a1/refresh-token",
+		"/api/v1/agents/a1/jira-token",
 		"/api/v1/agents/a1/delegations/g1/exchange",
 		"/api/v1/agents/a1/secrets",
 		"/api/v1/agents/a1/secrets/KEY",
@@ -910,6 +914,9 @@ func TestCompressBypass_ExcludedEndpoints(t *testing.T) {
 		// Agent item responses.
 		"/api/v1/agents/a1",
 		"/api/v1/agents/a1/",
+		"/api/v1/agents/a1/trajectory/segments:prepare",
+		"/api/v1/agents/a1/trajectory/segments/s1/download",
+		"/api/v1/agents/a1/trajectory/runs/r1/sessions/s1/download",
 		"/api/v1/projects/p1/agents/a1",
 		"/api/v1/projects/p1/env/KEY",
 		"/api/v1/secrets",
@@ -924,6 +931,14 @@ func TestCompressBypass_ExcludedEndpoints(t *testing.T) {
 		"/api/v1/agents/a1/messages",
 		"/api/v1/agents/a1/message-logs",
 		"/api/v1/agents/a1/logs",
+		"/api/v1/agents/a1/usage/events",
+		"/api/v1/agents/a1/trajectory/segments:commit",
+		"/api/v1/agents/a1/trajectory/segments",
+		"/api/v1/agents/a1/trajectory/segments/s1/content",
+		"/api/v1/agents/a1/trajectory/runs",
+		"/api/v1/agents/a1/trajectory/runs/r1/sessions",
+		"/api/v1/agents/a1/trajectory/runs/r1/sessions/s1/content",
+		"/api/v1/brokers/b1/agents/a1/usage/events",
 		"/api/v1/projects",
 		"/api/v1/projects/p1",
 		"/api/v1/projects/p1/agents",

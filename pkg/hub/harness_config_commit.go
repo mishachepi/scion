@@ -66,21 +66,25 @@ type harnessConfigIndex struct {
 }
 
 // deriveHarnessConfigIndex derives a harness-config's index from the bytes
-// of its config.yaml (with no agent-plugins.yaml sidecar).
+// of its config.yaml (with no sidecars).
 func deriveHarnessConfigIndex(configYAML []byte, present bool, name string) harnessConfigIndex {
-	return deriveHarnessConfigIndexWithSidecar(configYAML, present, nil, false, name)
+	return deriveHarnessConfigIndexWithSidecars(configYAML, present, nil, false, nil, false, nil, false, name)
 }
 
-// deriveHarnessConfigIndexWithSidecar derives a harness-config's index from
-// its config.yaml and optional agent-plugins.yaml sidecar.
+// deriveHarnessConfigIndexWithSidecars derives a harness-config's index from
+// its config.yaml, optional agent-plugins.yaml sidecar, optional usage.yaml
+// sidecar, and optional model-alias-thinking-levels.yaml sidecar.
 //
 // Every HarnessConfigData field comes from config.yaml (plus agent-plugins.yaml
-// for capabilities.agent_plugins), and a key absent from those files clears
-// its field: there is no merge with what the row held. A config.yaml that does
-// not parse is derived like a missing one and logged; an invalid or oversize
-// agent-plugins.yaml degrades capabilities.agent_plugins to support "no" with
-// the error as the reason.
-func deriveHarnessConfigIndexWithSidecar(configYAML []byte, present bool, sidecarYAML []byte, sidecarPresent bool, name string) harnessConfigIndex {
+// for capabilities.agent_plugins, usage.yaml for usage, and
+// model-alias-thinking-levels.yaml for modelAliasThinkingLevels), and a key
+// absent from those files clears its field: there is no merge with what the
+// row held. A config.yaml that does not parse is derived like a missing one
+// and logged; an invalid or oversize agent-plugins.yaml degrades
+// capabilities.agent_plugins to support "no" with the error as the reason; an
+// invalid or oversize usage.yaml or model-alias-thinking-levels.yaml warns and
+// leaves its field nil.
+func deriveHarnessConfigIndexWithSidecars(configYAML []byte, present bool, sidecarYAML []byte, sidecarPresent bool, usageYAML []byte, usagePresent bool, aliasLevelsYAML []byte, aliasLevelsPresent bool, name string) harnessConfigIndex {
 	var idx harnessConfigIndex
 	var entry config.HarnessConfigEntry
 	hasEntry := false
@@ -104,6 +108,28 @@ func deriveHarnessConfigIndexWithSidecar(configYAML []byte, present bool, sideca
 		}
 		hasEntry = true
 	}
+	if usagePresent {
+		where := name + "/" + config.UsageSidecarFile
+		if usageYAML == nil {
+			config.ApplyUsageSidecarError(&entry, errTemplateObjectTooLarge, where)
+		} else {
+			config.ApplyUsageSidecarBytes(&entry, usageYAML, where)
+		}
+		if entry.UsageSidecar != nil {
+			hasEntry = true
+		}
+	}
+	if aliasLevelsPresent {
+		where := name + "/" + config.ModelAliasThinkingLevelsSidecarFile
+		if aliasLevelsYAML == nil {
+			config.ApplyModelAliasThinkingLevelsSidecarError(&entry, errTemplateObjectTooLarge, where)
+		} else {
+			config.ApplyModelAliasThinkingLevelsSidecarBytes(&entry, aliasLevelsYAML, where)
+		}
+		if len(entry.ModelAliasThinkingLevels) > 0 {
+			hasEntry = true
+		}
+	}
 	if idx.Harness == "" {
 		idx.Harness = inferHarnessFromName(name)
 	}
@@ -113,7 +139,7 @@ func deriveHarnessConfigIndexWithSidecar(configYAML []byte, present bool, sideca
 	return idx
 }
 
-// harnessConfigDataFromEntry maps a parsed config.yaml (and sidecar) onto the
+// harnessConfigDataFromEntry maps a parsed config.yaml (and sidecars) onto the
 // stored HarnessConfigData. It returns nil when no field is set.
 func harnessConfigDataFromEntry(entry config.HarnessConfigEntry, resolvedHarness string) *store.HarnessConfigData {
 	caps := entry.DeclaredCapabilities()
@@ -121,16 +147,18 @@ func harnessConfigDataFromEntry(entry config.HarnessConfigEntry, resolvedHarness
 		caps.Harness = resolvedHarness
 	}
 	cfg := &store.HarnessConfigData{
-		Harness:          entry.Harness,
-		Image:            entry.Image,
-		User:             entry.User,
-		Model:            entry.Model,
-		Args:             entry.Args,
-		Env:              entry.Env,
-		AuthSelectedType: entry.AuthSelectedType,
-		Secrets:          entry.Secrets,
-		ModelAliases:     entry.ModelAliases,
-		Capabilities:     caps,
+		Harness:                  entry.Harness,
+		Image:                    entry.Image,
+		User:                     entry.User,
+		Model:                    entry.Model,
+		Args:                     entry.Args,
+		Env:                      entry.Env,
+		AuthSelectedType:         entry.AuthSelectedType,
+		Secrets:                  entry.Secrets,
+		ModelAliases:             entry.ModelAliases,
+		ModelAliasThinkingLevels: entry.ModelAliasThinkingLevels,
+		Capabilities:             caps,
+		Usage:                    entry.UsageSidecar,
 	}
 	if entry.NoAuthConfig != nil {
 		cfg.NoAuthBehavior = entry.NoAuthConfig.Behavior
@@ -146,8 +174,9 @@ func harnessConfigDataFromEntry(entry config.HarnessConfigEntry, resolvedHarness
 }
 
 // deriveHarnessConfigIndexFromCollected is the collected-directory variant
-// of deriveHarnessConfigIndexWithSidecar (bootstrap, import): config.yaml and
-// agent-plugins.yaml are read through the collected directory's root.
+// of deriveHarnessConfigIndexWithSidecars (bootstrap, import): config.yaml,
+// agent-plugins.yaml, and usage.yaml are read through the collected
+// directory's root.
 func deriveHarnessConfigIndexFromCollected(cd *collectedDir, name string) harnessConfigIndex {
 	data, present, err := cd.harnessConfigYAML()
 	if err != nil {
@@ -161,7 +190,19 @@ func deriveHarnessConfigIndexFromCollected(cd *collectedDir, name string) harnes
 			"harness_config", name, "dir", cd.dir, "error", sidecarErr)
 		sidecar, sidecarPresent = nil, false
 	}
-	return deriveHarnessConfigIndexWithSidecar(data, present, sidecar, sidecarPresent, name)
+	usageSidecar, usagePresent, usageErr := cd.harnessConfigFile(config.UsageSidecarFile)
+	if usageErr != nil {
+		slog.Warn("harness-config commit: cannot read usage.yaml; ignoring sidecar",
+			"harness_config", name, "dir", cd.dir, "error", usageErr)
+		usageSidecar, usagePresent = nil, false
+	}
+	aliasLevelsSidecar, aliasLevelsPresent, aliasLevelsErr := cd.harnessConfigFile(config.ModelAliasThinkingLevelsSidecarFile)
+	if aliasLevelsErr != nil {
+		slog.Warn("harness-config commit: cannot read model-alias-thinking-levels.yaml; ignoring sidecar",
+			"harness_config", name, "dir", cd.dir, "error", aliasLevelsErr)
+		aliasLevelsSidecar, aliasLevelsPresent = nil, false
+	}
+	return deriveHarnessConfigIndexWithSidecars(data, present, sidecar, sidecarPresent, usageSidecar, usagePresent, aliasLevelsSidecar, aliasLevelsPresent, name)
 }
 
 // harnessConfigIndexMatches reports whether hc's stored derived fields equal
@@ -214,6 +255,10 @@ type harnessConfigCommitOpts struct {
 	// commit (the file APIs and the bootstrap upload), so they are not
 	// checked again.
 	written map[string]bool
+	// sourceCommit is the commit SHA attested by an import or refresh caller
+	// (only applied when setSourceCommit is true).
+	sourceCommit    string
+	setSourceCommit bool
 }
 
 // blobOpts is the part of o the shared blob resolver reads.
@@ -332,10 +377,18 @@ func (s *Server) commitHarnessConfigFiles(ctx context.Context, hc *store.Harness
 	if err != nil {
 		return fmt.Errorf("harness-config commit: %w", err)
 	}
+	usageYAML, usagePresent, err := s.readHarnessConfigManifestFile(ctx, stor, base, next, config.UsageSidecarFile, opts)
+	if err != nil {
+		return fmt.Errorf("harness-config commit: %w", err)
+	}
+	aliasLevelsYAML, aliasLevelsPresent, err := s.readHarnessConfigManifestFile(ctx, stor, base, next, config.ModelAliasThinkingLevelsSidecarFile, opts)
+	if err != nil {
+		return fmt.Errorf("harness-config commit: %w", err)
+	}
 
 	// 3. Content hash. 4. Derived fields.
 	contentHash := s.computeContentHash(next)
-	idx := deriveHarnessConfigIndexWithSidecar(configYAML, present, sidecarYAML, sidecarPresent, hc.Name)
+	idx := deriveHarnessConfigIndexWithSidecars(configYAML, present, sidecarYAML, sidecarPresent, usageYAML, usagePresent, aliasLevelsYAML, aliasLevelsPresent, hc.Name)
 
 	// 5. One row write, in the blob layout.
 	prevState := *hc
@@ -366,6 +419,14 @@ func (s *Server) commitHarnessConfigFiles(ctx context.Context, hc *store.Harness
 			"harness_config", hc.Name, "id", hc.ID, "harness", hc.Harness)
 	}
 	hc.Layout = store.HarnessConfigLayoutBlobs
+	switch {
+	case opts.setSourceCommit:
+		hc.SourceCommit = validateSourceCommit(opts.sourceCommit)
+	case opts.copyFrom != nil:
+		hc.SourceCommit = ""
+	case !sameManifest(prevState.Files, next):
+		hc.SourceCommit = ""
+	}
 	if hc.StoragePath != base {
 		hc.StoragePath = base
 		bucket := hc.StorageBucket

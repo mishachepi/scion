@@ -63,11 +63,6 @@ var effectCallSiteClassifications = []effectCallSiteEntry{
 	{file: "handlers_agent_messaging.go", function: "handleGroupMessage", symbol: "dispatchWithBrokerRetry",
 		class: "guarded", reason: "authorizeAgentMessage at handlers_agent_messaging.go:1286"},
 
-	// handlers_agent_messaging.go: broadcastDirect — guarded per-recipient
-	// at handlers_agent_messaging.go:1644.
-	{file: "handlers_agent_messaging.go", function: "broadcastDirect", symbol: "dispatchWithBrokerRetry",
-		class: "guarded", reason: "authorizeAgentMessage per-recipient at handlers_agent_messaging.go:1644"},
-
 	// message_action_dispatch.go: dispatchActionResponse — shared delivery
 	// helper for message-action responses (decisions single/set answer and
 	// dismiss, and future kinds). Every caller calls authorizeAgentMessage on
@@ -81,11 +76,6 @@ var effectCallSiteClassifications = []effectCallSiteEntry{
 	// caller's authorizeAgentMessage admitted delivery (ptone/scion#8517).
 	{file: "message_action_dispatch.go", function: "actionResponseAutoWakeItem", symbol: "dispatchWithBrokerRetry",
 		class: "guarded", reason: "built only inside dispatchActionResponse after authorizeAgentMessage admitted delivery (ptone/scion#8517)"},
-
-	// handlers_agent_messaging.go: publishBroadcastDeliveryFailed — derivative
-	// notice back to the original sender agent.
-	{file: "handlers_agent_messaging.go", function: "publishBroadcastDeliveryFailed", symbol: "dispatchMarkedAgentMessage",
-		class: "exempt", reason: "derivative: delivery-failure notice to original sender, not attacker-chosen target"},
 
 	// handlers_agent_messaging.go: processMentions — guarded at :1852.
 	{file: "handlers_agent_messaging.go", function: "processMentions", symbol: "dispatchWithBrokerRetry",
@@ -113,6 +103,12 @@ var effectCallSiteClassifications = []effectCallSiteEntry{
 	{file: "messagebroker.go", function: "publishDeliveryFailed", symbol: "dispatchMarkedAgentMessage",
 		class: "exempt", reason: "derivative: delivery-failure notice to original sender"},
 
+	// token_budget_breach.go: sendSuspendNotices — hub-authored budget
+	// exhaustion grace-period notice to running agents in scope of a
+	// suspend_and_pause crossing (Tokenomics P3.2 B2); no user/external text.
+	{file: "token_budget_breach.go", function: "sendSuspendNotices", symbol: "dispatchWithBrokerRetry",
+		class: "exempt", reason: "hub-authored token budget exhaustion grace-period notice before suspend_and_pause; no user-controlled text or target"},
+
 	// messagebroker.go: publishDeliveryDeferred — derivative notice (design
 	// agent-reincarnate §3.7, O2 p2a-r1 review). Same shape as
 	// publishDeliveryFailed above: tells the original sender their message
@@ -127,13 +123,27 @@ var effectCallSiteClassifications = []effectCallSiteEntry{
 	{file: "messagebroker.go", function: "publishDeliveryUnconfirmed", symbol: "dispatchMarkedAgentMessage",
 		class: "exempt", reason: "derivative: delivery-unconfirmed notice to original sender"},
 
-	// artifacts_review.go: deliverArtifactReview — derivative notice
+	// artifacts_review.go: deliverArtifactReviewNotice — derivative notice
 	// (ptone/scion#3229). Sent after the artifact service finalized a review
 	// version for a request-authenticated reviewer who could write the
 	// artifact; it goes to the artifact's owning agent, as "system", with
 	// a body built from the reference alone.
-	{file: "artifacts_review.go", function: "deliverArtifactReview", symbol: "dispatchWithBrokerRetry",
+	{file: "artifacts_review.go", function: "deliverArtifactReviewNotice", symbol: "dispatchWithBrokerRetry",
 		class: "exempt", reason: "derivative: review notice to the artifact's owning agent after an authorized finalize"},
+
+	// artifacts_review.go: dispatchReviewRequestDismissNotice — derivative notice
+	// (ptone/scion#5548). Sent after the artifact service dismissed an open
+	// review request for the request-authenticated reviewer; it goes to the
+	// artifact's agent owner/requester, as "system", with a hub-built body.
+	{file: "artifacts_review.go", function: "dispatchReviewRequestDismissNotice", symbol: "dispatchWithBrokerRetry",
+		class: "exempt", reason: "derivative: review-request dismiss notice to the artifact's agent owner/requester after an authorized dismiss"},
+
+	// artifacts_transfer.go: dispatchTransferNotice — derivative notice
+	// (ptone/scion#9337). Sent after an authorized steward committed an
+	// ownership transfer; goes to the new owner (and live former owner) as
+	// "system" with sanitized steward display name and artifact reference.
+	{file: "artifacts_transfer.go", function: "dispatchTransferNotice", symbol: "dispatchWithBrokerRetry",
+		class: "exempt", reason: "derivative: ownership transfer notice to new/former owning agent after an authorized transfer"},
 
 	// notifications.go: dispatchToAgent — UNGUARDED notification fan-out.
 	// Subscription-only authorization; revocation not re-evaluated.
@@ -175,6 +185,11 @@ var effectCallSiteClassifications = []effectCallSiteEntry{
 	// durable-intent replay.
 	{file: "reconcile.go", function: "execDispatchCreate", symbol: "DispatchAgentCreateWithGather",
 		class: "exempt", reason: "durable-intent replay of previously authorized dispatch"},
+
+	// reconcile.go: execDispatchMessage (via dispatchMarkedAgentMessage) —
+	// durable-intent replay of a cross-node message dispatch (op "message").
+	{file: "reconcile.go", function: "execDispatchMessage", symbol: "dispatchMarkedAgentMessage",
+		class: "exempt", reason: "durable-intent replay of previously authorized message dispatch (ptone/scion#9944)"},
 
 	// start_claim.go: startAgentCore — the shared start path that runs a
 	// start under its start claim. Its callers authorize before calling it:

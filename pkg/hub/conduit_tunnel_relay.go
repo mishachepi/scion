@@ -201,12 +201,17 @@ func (ts *conduitTunnelSession) mintRelayTunnel(ctx context.Context, log *slog.L
 		}
 	}
 	log.Info("Conduit tunnel authorized for a relay-held session", "target_session_id", res.Record.SessionID, "owner_relay", res.Record.RelayInstanceID)
-	return &conduitTunnelResponse{
+	resp := &conduitTunnelResponse{
 		SessionID: sessionID,
 		AgentID:   agent.ID,
 		ProjectID: agent.ProjectID,
 		Kind:      kind,
-	}, open, nil
+	}
+	if claims != nil && !claims.AuthzUntil.IsZero() {
+		d := claims.AuthzUntil
+		resp.AuthzDeadline = &d
+	}
+	return resp, open, nil
 }
 
 // conduitRelayTunnelsMessage refuses POST /v1/tunnels forwarded by a relay
@@ -242,7 +247,8 @@ func (s *Server) relayTunnelRPC(ctx context.Context, rt *conduitExternalRuntime,
 // relayTunnelTargetRefusals are the answers a relay gives when the target
 // refuses the tunnel's stream, by close code, from the one mapping a tunnel
 // on a hub-held session uses too (conduitTunnelTargetCloses): target not
-// found is 404 agent_not_found and forbidden is 403 forbidden.
+// found is 404 agent_not_found, forbidden is 403 forbidden, and target
+// upstream unreachable (4504) is 503 upstream_unreachable.
 func relayTunnelTargetRefusals() (map[uint32][]byte, error) {
 	out := make(map[uint32][]byte, len(conduitTunnelTargetCloses))
 	for code := range conduitTunnelTargetCloses {

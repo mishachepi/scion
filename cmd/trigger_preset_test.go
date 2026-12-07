@@ -61,7 +61,7 @@ func withMockTriggerPresetHub(t *testing.T, handler http.HandlerFunc, credKind h
 func resetTriggerPresetFlags(t *testing.T) {
 	t.Helper()
 	origFormat := outputFormat
-	origJSON := triggerOutputJSON
+	origJSON := outputJSONFlag
 	origListSource := triggerPresetListSource
 	origName := triggerPresetApplyName
 	origDesc := triggerPresetApplyDescription
@@ -75,10 +75,12 @@ func resetTriggerPresetFlags(t *testing.T) {
 	origDispatch := triggerPresetApplyDispatch
 	origDispatchFlags := triggerPresetApplyDispatchFlags
 	origComment := triggerPresetApplyComment
+	origReplyInThread := triggerPresetApplyReplyInThread
 	origDryRun := triggerPresetApplyDryRun
+	origStrict := triggerPresetApplyStrict
 	t.Cleanup(func() {
 		outputFormat = origFormat
-		triggerOutputJSON = origJSON
+		outputJSONFlag = origJSON
 		triggerPresetListSource = origListSource
 		triggerPresetApplyName = origName
 		triggerPresetApplyDescription = origDesc
@@ -92,10 +94,12 @@ func resetTriggerPresetFlags(t *testing.T) {
 		triggerPresetApplyDispatch = origDispatch
 		triggerPresetApplyDispatchFlags = origDispatchFlags
 		triggerPresetApplyComment = origComment
+		triggerPresetApplyReplyInThread = origReplyInThread
 		triggerPresetApplyDryRun = origDryRun
+		triggerPresetApplyStrict = origStrict
 	})
 	outputFormat = ""
-	triggerOutputJSON = false
+	outputJSONFlag = false
 	triggerPresetListSource = ""
 	triggerPresetApplyName = ""
 	triggerPresetApplyDescription = ""
@@ -109,7 +113,9 @@ func resetTriggerPresetFlags(t *testing.T) {
 	triggerPresetApplyDispatch = false
 	triggerPresetApplyDispatchFlags = dispatchAgentFlagValues{}
 	triggerPresetApplyComment = ""
+	triggerPresetApplyReplyInThread = false
 	triggerPresetApplyDryRun = false
+	triggerPresetApplyStrict = false
 }
 
 func TestTriggerPresetCLI_ListShowAndSanitization(t *testing.T) {
@@ -152,7 +158,7 @@ func TestTriggerPresetCLI_ListShowAndSanitization(t *testing.T) {
 	assert.NotContains(t, listOut, "\x1b[31m", "ANSI escape sequences must be sanitized")
 
 	// 2. list --json
-	triggerOutputJSON = true
+	outputJSONFlag = true
 	listJSON := captureStdout(t, func() {
 		require.NoError(t, runTriggerPresetList(triggerPresetListCmd, nil))
 	})
@@ -163,7 +169,7 @@ func TestTriggerPresetCLI_ListShowAndSanitization(t *testing.T) {
 	require.Len(t, decodedList, 1)
 
 	// 3. show text
-	triggerOutputJSON = false
+	outputJSONFlag = false
 	showOut := captureStdout(t, func() {
 		require.NoError(t, runTriggerPresetShow(triggerPresetShowCmd, []string{"github.command"}))
 	})
@@ -252,22 +258,28 @@ func TestTriggerPresetCLI_ApplyDryRunFieldCoercionAndActionValidation(t *testing
 	assert.Contains(t, dryOut, "Compiled preset: github.command (v1)")
 	assert.Contains(t, dryOut, `1/1 [cel] "event.attributes.command == 'review'"`)
 
-	// 2. Reject unavailable github.comment action clearly, and validate dispatch-agent required flags.
+	// 2. Validate github.comment and dispatch-agent required flags and invalid combinations.
 	triggerPresetApplyDryRun = false
-	triggerPresetApplyComment = "hello"
+	triggerPresetApplyAction = "github.comment"
+	triggerPresetApplyName = "gh-comment-missing-body"
 	err := runTriggerPresetApply(triggerPresetApplyCmd, []string{"github.command"})
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "github.comment")
-	assert.Contains(t, err.Error(), "not yet available")
-
-	triggerPresetApplyComment = ""
-	triggerPresetApplyAction = "github.comment"
-	err = runTriggerPresetApply(triggerPresetApplyCmd, []string{"github.command"})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "not yet available")
+	assert.Contains(t, err.Error(), "--comment is required")
 
 	triggerPresetApplyAction = "message"
+	triggerPresetApplyReplyInThread = true
+	err = runTriggerPresetApply(triggerPresetApplyCmd, []string{"github.command"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--reply-in-thread requires --comment")
+	triggerPresetApplyReplyInThread = false
+
 	triggerPresetApplyDispatch = true
+	triggerPresetApplyComment = "hello"
+	err = runTriggerPresetApply(triggerPresetApplyCmd, []string{"github.command"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--dispatch and --comment cannot be used together")
+	triggerPresetApplyComment = ""
+
 	triggerPresetApplyName = "pr-dispatch"
 	err = runTriggerPresetApply(triggerPresetApplyCmd, []string{"github.command"})
 	require.Error(t, err)
@@ -367,4 +379,405 @@ func TestTriggerPresetCLI_ApplyCarriesReuseAndCoalesceWindow(t *testing.T) {
 	assert.Equal(t, "30s", seenCreate.Subject.CoalesceWindow)
 	assert.Contains(t, applyOut, "Trigger created: tr-1")
 	assert.Contains(t, applyOut, "Coalesce: 30s")
+}
+
+func TestTriggerPresetCLI_ApplyWideningWarningAndStrict(t *testing.T) {
+	schema := hubclient.TriggerPreset{
+		ID:      "github.command",
+		Source:  "github",
+		Version: 1,
+		Title:   "Slash command",
+		Fields: []hubclient.TriggerPresetField{
+			{Name: "command", Type: "string", Required: true},
+			{Name: "allowed_associations", Type: "list"},
+			{Name: "include_forks", Type: "bool"},
+			{Name: "allow_bots", Type: "bool"},
+		},
+	}
+
+	type testCase struct {
+		name        string
+		formFields  map[string]any
+		dispatch    bool
+		dryRun      bool
+		strict      bool
+		wantWarn    bool
+		wantWarnSub string
+		wantErr     bool
+		wantCreate  bool
+	}
+
+	cases := []testCase{
+		{
+			name: "default_trusted_dispatch_no_warning",
+			formFields: map[string]any{
+				"command":              "review",
+				"allowed_associations": []string{"OWNER", "MEMBER", "COLLABORATOR"},
+				"include_forks":        false,
+				"allow_bots":           false,
+			},
+			dispatch:   true,
+			strict:     true,
+			wantWarn:   false,
+			wantErr:    false,
+			wantCreate: true,
+		},
+		{
+			name: "forks_and_bots_with_message_action_no_warning",
+			formFields: map[string]any{
+				"command":              "review",
+				"allowed_associations": []string{"OWNER", "MEMBER"},
+				"include_forks":        true,
+				"allow_bots":           true,
+			},
+			dispatch:   false,
+			strict:     true,
+			wantWarn:   false,
+			wantErr:    false,
+			wantCreate: true,
+		},
+		{
+			name: "untrusted_association_warns_without_strict",
+			formFields: map[string]any{
+				"command":              "review",
+				"allowed_associations": []string{"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR"},
+				"include_forks":        false,
+				"allow_bots":           false,
+			},
+			dispatch:    false,
+			strict:      false,
+			wantWarn:    true,
+			wantWarnSub: "CONTRIBUTOR",
+			wantErr:     false,
+			wantCreate:  true,
+		},
+		{
+			name: "untrusted_association_fails_with_strict",
+			formFields: map[string]any{
+				"command":              "review",
+				"allowed_associations": []string{"OWNER", "NONE"},
+				"include_forks":        false,
+				"allow_bots":           false,
+			},
+			dispatch:    false,
+			strict:      true,
+			wantWarn:    true,
+			wantWarnSub: "NONE",
+			wantErr:     true,
+			wantCreate:  false,
+		},
+		{
+			name: "include_forks_with_dispatch_warns_without_strict",
+			formFields: map[string]any{
+				"command":              "review",
+				"allowed_associations": []string{"OWNER", "MEMBER", "COLLABORATOR"},
+				"include_forks":        true,
+				"allow_bots":           false,
+			},
+			dispatch:    true,
+			strict:      false,
+			wantWarn:    true,
+			wantWarnSub: "include_forks",
+			wantErr:     false,
+			wantCreate:  true,
+		},
+		{
+			name: "include_forks_with_dispatch_fails_with_strict",
+			formFields: map[string]any{
+				"command":              "review",
+				"allowed_associations": []string{"OWNER", "MEMBER", "COLLABORATOR"},
+				"include_forks":        true,
+				"allow_bots":           false,
+			},
+			dispatch:    true,
+			strict:      true,
+			wantWarn:    true,
+			wantWarnSub: "include_forks",
+			wantErr:     true,
+			wantCreate:  false,
+		},
+		{
+			name: "allow_bots_with_dispatch_warns_and_fails_with_strict",
+			formFields: map[string]any{
+				"command":              "review",
+				"allowed_associations": []string{"OWNER", "MEMBER", "COLLABORATOR"},
+				"include_forks":        false,
+				"allow_bots":           true,
+			},
+			dispatch:    true,
+			strict:      true,
+			wantWarn:    true,
+			wantWarnSub: "allow_bots",
+			wantErr:     true,
+			wantCreate:  false,
+		},
+		{
+			name: "dry_run_with_dispatch_forks_warns_and_fails_with_strict",
+			formFields: map[string]any{
+				"command":              "review",
+				"allowed_associations": []string{"OWNER"},
+				"include_forks":        true,
+				"allow_bots":           false,
+			},
+			dispatch:    true,
+			dryRun:      true,
+			strict:      true,
+			wantWarn:    true,
+			wantWarnSub: "include_forks",
+			wantErr:     true,
+			wantCreate:  false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resetTriggerPresetFlags(t)
+
+			var createCalled bool
+			compiledResp := hubclient.CompiledTriggerPreset{
+				Match: hubclient.CompiledTriggerMatch{
+					Types: []string{"github.issue_comment.created"},
+					Rules: []hubclient.CompiledTriggerRule{
+						{Dialect: "cel", Expr: "event.attributes.command == 'review'"},
+					},
+				},
+				Subject: hubclient.CompiledTriggerSubject{Mode: "new"},
+				Form: hubclient.CompiledTriggerForm{
+					Preset:  "github.command",
+					Version: 1,
+					Fields:  tc.formFields,
+				},
+			}
+
+			withMockTriggerPresetHub(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/api/v1/trigger-presets":
+					_ = json.NewEncoder(w).Encode([]hubclient.TriggerPreset{schema})
+				case r.Method == http.MethodPost && r.URL.Path == "/api/v1/trigger-presets/compile":
+					_ = json.NewEncoder(w).Encode(compiledResp)
+				case r.Method == http.MethodPost && r.URL.Path == "/api/v1/projects/proj-1/triggers":
+					createCalled = true
+					var req hubclient.CreateTriggerRequest
+					require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+					w.WriteHeader(http.StatusCreated)
+					_ = json.NewEncoder(w).Encode(hubclient.Trigger{
+						ID:     "tr-widen",
+						Name:   req.Name,
+						Source: req.Source,
+						Match:  *req.Match,
+						Action: req.Action,
+						Status: "active",
+					})
+				default:
+					http.NotFound(w, r)
+				}
+			}, hubsync.CredentialKindOAuth)
+
+			triggerPresetApplyName = "gh-review"
+			triggerPresetApplyDryRun = tc.dryRun
+			triggerPresetApplyStrict = tc.strict
+			if tc.dispatch {
+				triggerPresetApplyDispatch = true
+				triggerPresetApplyDispatchFlags = dispatchAgentFlagValues{
+					template:    "default",
+					task:        "Review PR",
+					githubToken: "installation",
+				}
+			} else {
+				triggerPresetApplyAction = "message"
+				triggerPresetApplyAgent = "lead"
+				triggerPresetApplyMessage = "Handle /review"
+			}
+
+			var runErr error
+			stderr := captureStderr(t, func() {
+				_ = captureStdout(t, func() {
+					runErr = runTriggerPresetApply(triggerPresetApplyCmd, []string{"github.command"})
+				})
+			})
+
+			if tc.wantWarn {
+				assert.Contains(t, stderr, "Warning: trigger preset widens eligibility:")
+				if tc.wantWarnSub != "" {
+					assert.Contains(t, stderr, tc.wantWarnSub)
+				}
+			} else {
+				assert.Empty(t, stderr, "expected no widening warning on stderr")
+			}
+			if tc.wantErr {
+				require.Error(t, runErr)
+				assert.EqualError(t, runErr, "preset apply refused by --strict")
+			} else {
+				require.NoError(t, runErr)
+			}
+			assert.Equal(t, tc.wantCreate, createCalled)
+		})
+	}
+}
+
+func TestTriggerPreset_JiraListShowAndApply(t *testing.T) {
+	resetTriggerPresetFlags(t)
+
+	jiraPresets := []hubclient.TriggerPreset{
+		{
+			ID:          "jira.asa_mentioned",
+			Source:      "jira",
+			Version:     1,
+			Title:       "ASA @mentioned in a comment",
+			Description: "Fires when a Jira comment @mentions the assigned ASA.",
+			ActionKinds: []string{"dispatch_agent", "message"},
+			Fields: []hubclient.TriggerPresetField{
+				{Name: "account_id", Type: "string", Required: true, Help: "Atlassian service account ID"},
+				{Name: "project_key", Type: "string", Required: false, Help: "Optional Jira project key"},
+				{Name: "action_kind", Type: "enum", Enum: []string{"dispatch_agent", "message"}, Default: "dispatch_agent"},
+				{Name: "subject_mode", Type: "enum", Enum: []string{"new", "skip", "reuse"}, Default: "new"},
+			},
+		},
+	}
+
+	var gotCompileReq hubclient.CompileTriggerPresetRequest
+	var gotCreateReq hubclient.CreateTriggerRequest
+
+	withMockTriggerPresetHub(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/trigger-presets":
+			_ = json.NewEncoder(w).Encode(jiraPresets)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/trigger-presets/compile":
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&gotCompileReq))
+			_ = json.NewEncoder(w).Encode(hubclient.CompiledTriggerPreset{
+				Match: hubclient.CompiledTriggerMatch{
+					Types: []string{"jira.comment.created"},
+					Rules: []hubclient.CompiledTriggerRule{{
+						Dialect: "cel",
+						Expr:    `has(event.lists.mentions) && '712020:asa-1' in event.lists.mentions`,
+					}},
+				},
+				Subject: hubclient.CompiledTriggerSubject{Mode: "new"},
+				Form: hubclient.CompiledTriggerForm{
+					Preset:  "jira.asa_mentioned",
+					Version: 1,
+					Fields: map[string]any{
+						"account_id":   "712020:asa-1",
+						"action_kind":  "dispatch_agent",
+						"subject_mode": "new",
+					},
+				},
+				SuggestedAction: &hubclient.SuggestedTriggerAction{
+					Type:          "dispatch_agent",
+					AgentName:     "jira-${event.attributes.issue_id}",
+					Template:      "default",
+					Task:          "Respond to Jira mention",
+					UntrustedVars: []string{"event.attributes.summary"},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/projects/proj-1/triggers":
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&gotCreateReq))
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(hubclient.Trigger{
+				ID:     "tr-jira-1",
+				Name:   gotCreateReq.Name,
+				Source: gotCreateReq.Source,
+				Match:  *gotCreateReq.Match,
+				Status: "active",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}, hubsync.CredentialKindOAuth)
+
+	// 1. list --source jira
+	triggerPresetListSource = "jira"
+	var runErr error
+	stdout := captureStdout(t, func() {
+		runErr = runTriggerPresetList(triggerPresetListCmd, nil)
+	})
+	require.NoError(t, runErr)
+	assert.Contains(t, stdout, "jira.asa_mentioned")
+
+	// 2. show jira.asa_mentioned
+	stdout = captureStdout(t, func() {
+		runErr = runTriggerPresetShow(triggerPresetShowCmd, []string{"jira.asa_mentioned"})
+	})
+	require.NoError(t, runErr)
+	assert.Contains(t, stdout, "Preset: jira.asa_mentioned")
+	assert.Contains(t, stdout, "dispatch_agent, message")
+
+	// 3. apply jira.asa_mentioned --dry-run --json must not leak githubToken
+	triggerPresetApplyDryRun = true
+	outputJSONFlag = true
+	stdout = captureStdout(t, func() {
+		runErr = runTriggerPresetApply(triggerPresetApplyCmd, []string{"jira.asa_mentioned"})
+	})
+	require.NoError(t, runErr)
+	assert.NotContains(t, stdout, "githubToken")
+
+	// 4. apply jira.asa_mentioned (message action) passes project_id in CompileTriggerPresetRequest
+	triggerPresetApplyDryRun = false
+	outputJSONFlag = false
+	triggerPresetApplyName = "jira-mention-msg"
+	triggerPresetApplyAction = "message"
+	triggerPresetApplyAgent = "lead"
+	triggerPresetApplyMessage = "Jira mention received"
+	stdout = captureStdout(t, func() {
+		runErr = runTriggerPresetApply(triggerPresetApplyCmd, []string{"jira.asa_mentioned"})
+	})
+	require.NoError(t, runErr)
+	assert.Equal(t, "proj-1", gotCompileReq.ProjectID, "apply must pass project_id to compile for ASA resolution")
+	assert.Equal(t, "jira", gotCreateReq.Source.Kind)
+	assert.Equal(t, "message", gotCreateReq.Action.Type)
+	assert.Contains(t, stdout, "Trigger created: tr-jira-1")
+
+	// 5. apply jira.asa_mentioned (dispatch_agent action) succeeds without githubToken
+	triggerPresetApplyName = "jira-mention-dispatch"
+	triggerPresetApplyAction = ""
+	triggerPresetApplyDispatch = true
+	triggerPresetApplyAgent = ""
+	triggerPresetApplyMessage = ""
+	triggerPresetApplyDispatchFlags = dispatchAgentFlagValues{
+		template: "default",
+		task:     "Handle Jira mention",
+	}
+	stdout = captureStdout(t, func() {
+		runErr = runTriggerPresetApply(triggerPresetApplyCmd, []string{"jira.asa_mentioned"})
+	})
+	require.NoError(t, runErr)
+	assert.Equal(t, "proj-1", gotCompileReq.ProjectID)
+	assert.Equal(t, "jira", gotCreateReq.Source.Kind)
+	assert.Equal(t, "dispatch_agent", gotCreateReq.Action.Type)
+	assert.Empty(t, gotCreateReq.Action.GithubToken)
+	assert.Contains(t, stdout, "Trigger created: tr-jira-1")
+}
+
+func TestTriggerPresetApplyDryRun_SendsLinkedProjectID(t *testing.T) {
+	resetTriggerPresetFlags(t)
+	var seen hubclient.CompileTriggerPresetRequest
+	withMockTriggerPresetHub(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/trigger-presets":
+			_ = json.NewEncoder(w).Encode([]hubclient.TriggerPreset{})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/trigger-presets/compile":
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&seen))
+			_ = json.NewEncoder(w).Encode(hubclient.CompiledTriggerPreset{})
+		default:
+			http.NotFound(w, r)
+		}
+	}, hubsync.CredentialKindOAuth)
+
+	// Linked project: the resolved project ID is sent on --dry-run.
+	base := triggerPresetHubContextFn
+	triggerPresetHubContextFn = func() (*HubContext, context.Context, context.CancelFunc, error) {
+		hubCtx, ctx, cancel, err := base()
+		if err == nil {
+			hubCtx.ProjectID = "proj-1"
+		}
+		return hubCtx, ctx, cancel, err
+	}
+	triggerPresetApplyDryRun = true
+	captureStdout(t, func() {
+		require.NoError(t, runTriggerPresetApply(triggerPresetApplyCmd, []string{"jira.asa_mentioned"}))
+	})
+	assert.Equal(t, "proj-1", seen.ProjectID)
 }

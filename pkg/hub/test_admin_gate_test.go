@@ -37,6 +37,7 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/config/opsettings"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/authz"
 	"github.com/GoogleCloudPlatform/scion/pkg/keyring"
 	"github.com/GoogleCloudPlatform/scion/pkg/secret"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
@@ -142,9 +143,9 @@ func TestTestAdminGate_NewAdmitsSuperAdminWithCompletePolicy(t *testing.T) {
 	assert.Contains(t, buf.String(), `"test_super_admin"`)
 
 	// An incomplete classification refuses the super-admin kind.
-	prev := testAdminPermissionPolicy["hub.config.update"]
-	delete(testAdminPermissionPolicy, "hub.config.update")
-	t.Cleanup(func() { testAdminPermissionPolicy["hub.config.update"] = prev })
+	prev := authz.TestAdminPermissionPolicy["hub.config.update"]
+	delete(authz.TestAdminPermissionPolicy, "hub.config.update")
+	t.Cleanup(func() { authz.TestAdminPermissionPolicy["hub.config.update"] = prev })
 	srv, _, err = tiaNewServer(t, cfg)
 	require.Error(t, err)
 	assert.Nil(t, srv)
@@ -853,6 +854,7 @@ var tiaSecretKeyClasses = map[string]string{
 	"SecretKeyAttachmentDeliveryKey": "attachment_delivery",
 	"SecretKeyPortViewKey":           "port_view_url",
 	"SecretKeyListCursorKey":         "list_cursor",
+	"SecretKeyGitHubScopeKey":        "exempt: keys GitHub cooldown/cache scope identifiers; signs no credential",
 	"SecretKeyOIDCSigningKey":        "oidc",
 	"SecretKeyOIDCKeyset":            "oidc", // the same manager's persisted keyset
 }
@@ -914,24 +916,31 @@ var tiaKeyMaterialSites = map[string]string{
 	"internal/portview/capability.go:mac:crypto/hmac.New":                                           "port_view_url",
 	"internal/portview/capability.go:macKeyed:crypto/hmac.New":                                      "port_view_url",
 	"download_signing.go:computeSkillFileHMACv2:crypto/hmac.New":                                    "download_url",
+	"handlers_trajectory_segments.go:computeTrajectoryUploadHMAC:crypto/hmac.New":                   "download_url",
+	"handlers_trajectory_segments.go:computeTrajectoryUploadHMACv2:crypto/hmac.New":                 "download_url",
+	"handlers_trajectory_read.go:computeTrajectoryDownloadHMAC:crypto/hmac.New":                     "download_url",
+	"handlers_trajectory_read.go:computeTrajectoryDownloadHMACv2:crypto/hmac.New":                   "download_url",
 	"attachment_delivery.go:deliveryMACv2:crypto/hmac.New":                                          "attachment_delivery",
 	"attachment_delivery.go:deliveryMAC:crypto/hmac.New":                                            "attachment_delivery",
-	"authorized_list.go:listCursorAEAD:crypto/aes.NewCipher":                                        "list_cursor",
-	"authorized_list.go:listCursorAEAD:crypto/cipher.NewGCM":                                        "list_cursor",
+	"list_cursor_sealer.go:listCursorAEAD:crypto/aes.NewCipher":                                     "list_cursor",
+	"list_cursor_sealer.go:listCursorAEAD:crypto/cipher.NewGCM":                                     "list_cursor",
 	"conduit_grants.go:bootstrap:github.com/GoogleCloudPlatform/scion/pkg/conduit/grant.NewRingKey": "conduit_grant",
 	"conduit_grants.go:rotate:github.com/GoogleCloudPlatform/scion/pkg/conduit/grant.NewRingKey":    "conduit_grant",
 	"web.go:NewWebServer:github.com/GoogleCloudPlatform/scion/pkg/keyring.CookieCodecs":             "web_session",
 	"handlers_test_identity_web.go:newTestIdentityWebState:github.com/gorilla/securecookie.New":     "exempt: test identity web session marker key, hub-local by construction (generated at test-infra mark, stored with the DB marker, never derived from any shared secret; DEC-8)",
 	"brokerauth.go:computeHMAC:crypto/hmac.New":                                                     "exempt: per-broker HMAC secret, generated per broker; authenticates a broker to this hub, never a user",
-	"access_constraint_preview.go:issueToken:crypto/hmac.New":                                       "exempt: preview token key, random per process and memory-only",
-	"access_constraint_preview.go:ValidateToken:crypto/hmac.New":                                    "exempt: preview token key, random per process and memory-only",
+	"authz/accessconstraint/access_constraint_preview.go:issueToken:crypto/hmac.New":                "exempt: preview token key, random per process and memory-only",
+	"authz/accessconstraint/access_constraint_preview.go:ValidateToken:crypto/hmac.New":             "exempt: preview token key, random per process and memory-only",
 	"conduit_admission.go:newConduitAdmissionAEAD:crypto/aes.NewCipher":                             "exempt: admission token key, derived only from the shared signing secret or the keyring signing ring (source keyring), both of which the test admin tier refuses (G7), so it is never live there; it seals relay admission tokens, never a credential a test identity could carry",
 	"conduit_admission.go:newConduitAdmissionAEAD:crypto/cipher.NewGCM":                             "exempt: admission token key, derived only from the shared signing secret or the keyring signing ring (source keyring), both of which the test admin tier refuses (G7), so it is never live there; it seals relay admission tokens, never a credential a test identity could carry",
 	"githubapp/githubapp.go:GenerateJWT:github.com/go-jose/go-jose/v4.NewSigner":                    "exempt: GitHub App key; signs requests to GitHub, never a hub credential",
+	"github_credential.go:secretCredentialScope:crypto/hmac.New":                                    "exempt: keys GitHub cooldown/cache scope identifiers; signs no credential",
 	"githubapp/githubapp.go:ParsePrivateKey:crypto/x509.ParsePKCS1PrivateKey":                       "exempt: GitHub App key; signs requests to GitHub, never a hub credential",
 	"githubapp/githubapp.go:ParsePrivateKey:crypto/x509.ParsePKCS8PrivateKey":                       "exempt: GitHub App key; signs requests to GitHub, never a hub credential",
-	"trigger/github/seams.go:VerifyWebhookSignature:crypto/hmac.New":                                "exempt: canonical GitHub webhook HMAC-SHA256 verifier (shared with githubapp.VerifyWebhookSignature); signs no hub credential",
+	"trigger/source/hmac.go:VerifyHMACSHA256Hex:crypto/hmac.New":                                    "exempt: canonical prefixed HMAC-SHA256 verifier (shared by githubapp.VerifyWebhookSignature, trigger/github, and trigger github_v1); signs no hub credential",
+	"git_ssh_key.go:generateProjectSSHKey:crypto/ed25519.GenerateKey":                               "exempt: generates a project-scoped Git SSH keypair stored in the project secret backend; signs no hub credential",
 	"trigger/signature.go:computeScionV1MAC:crypto/hmac.New":                                        "exempt: computes/verifies inbound webhook scion_v1 HMAC-SHA256 with per-endpoint secret; signs no hub credential",
+	"trigger/verifier_stripe_v1.go:computeStripeV1MAC:crypto/hmac.New":                              "exempt: computes/verifies inbound webhook stripe_v1 HMAC-SHA256 with per-endpoint secret; signs no hub credential",
 }
 
 // Every signing-key source in pkg/hub (all subpackages) is classified:

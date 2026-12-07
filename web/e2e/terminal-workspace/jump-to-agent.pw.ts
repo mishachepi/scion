@@ -208,6 +208,10 @@ function pathname(page: Page): string {
 }
 
 async function pick(page: Page, name: string): Promise<void> {
+  // On a narrow viewport with a terminal shown, Jump to agent is in the
+  // drawer the pane's menu button opens.
+  const menu = page.locator('scion-terminal-pane:not([hidden]) .menu-btn');
+  if (await menu.isVisible()) await menu.click();
   await paletteButton(page).click();
   await paletteOption(page, name).click();
   await expect(paletteDialog(page)).toBeHidden();
@@ -869,7 +873,7 @@ test.describe('leaving /terminals with the palette open', () => {
   test('with Back', async ({ page }) => {
     await setup(page, { [agentA]: fixture(agentA, 'Alice-bot') });
     await page.goto('/projects');
-    await expect(page.getByRole('link', { name: 'Dashboard' })).toBeVisible();
+    await expect(page.getByRole('link', { name: 'Home' })).toBeVisible();
     await navClick(page, `/terminals/${agentA}`);
     await openPaletteOnTerminal(page);
 

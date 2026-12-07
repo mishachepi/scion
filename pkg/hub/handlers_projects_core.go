@@ -32,6 +32,9 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
+	"github.com/GoogleCloudPlatform/scion/pkg/filterquery"
+	"github.com/GoogleCloudPlatform/scion/pkg/filterquery/schemas"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/auditevent"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/authzop"
 	"github.com/GoogleCloudPlatform/scion/pkg/hubclient"
@@ -41,9 +44,13 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/projectfs/provisioner"
 	"github.com/GoogleCloudPlatform/scion/pkg/projectkeys"
 	"github.com/GoogleCloudPlatform/scion/pkg/provision"
+	"github.com/GoogleCloudPlatform/scion/pkg/scionfs"
+	"github.com/GoogleCloudPlatform/scion/pkg/scm"
+	"github.com/GoogleCloudPlatform/scion/pkg/scmauth"
 	"github.com/GoogleCloudPlatform/scion/pkg/secret"
 	"github.com/GoogleCloudPlatform/scion/pkg/shareddirs"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/telemetrycontract"
 	"github.com/GoogleCloudPlatform/scion/pkg/util"
 	"github.com/google/uuid"
 )
@@ -292,6 +299,64 @@ func (s *Server) listProjects(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// applyNewProjectDefaults stamps Hub-level default shared directories and
+// default agent authorization role annotations onto a newly created project
+// when not already set. Shared by blank project create and project bundle
+// import so both enforce the same create-time defaults.
+func (s *Server) applyNewProjectDefaults(project *store.Project) {
+	if len(project.SharedDirs) == 0 {
+		project.SharedDirs = s.defaultProjectSharedDirs()
+	}
+	if defaults := s.hubAgentDefaults(); defaults.DefaultMaxAgentRole != "" || defaults.DefaultAgentRole != "" || defaults.DefaultInstallationAgentRole != "" {
+		if project.Annotations == nil {
+			project.Annotations = make(map[string]string)
+		}
+		if defaults.DefaultMaxAgentRole != "" {
+			if _, exists := project.Annotations[projectSettingMaxAgentRole]; !exists {
+				project.Annotations[projectSettingMaxAgentRole] = defaults.DefaultMaxAgentRole
+			}
+		}
+		if defaults.DefaultAgentRole != "" {
+			if _, exists := project.Annotations[projectSettingDefaultAgentRole]; !exists {
+				project.Annotations[projectSettingDefaultAgentRole] = defaults.DefaultAgentRole
+			}
+		}
+		if defaults.DefaultInstallationAgentRole != "" {
+			if _, exists := project.Annotations[projectSettingDefaultInstallationAgentRole]; !exists {
+				project.Annotations[projectSettingDefaultInstallationAgentRole] = defaults.DefaultInstallationAgentRole
+			}
+		}
+	}
+}
+
+// reserveProjectCreateQuota checks and reserves a max_projects_per_user quota
+// slot for creatorID/projectID. On failure it writes the HTTP error response
+// and returns ok=false. On success it returns a release function safe for
+// rollback stacks (using context.WithoutCancel).
+func (s *Server) reserveProjectCreateQuota(ctx context.Context, w http.ResponseWriter, creatorID, projectID string) (func(), bool) {
+	if s.quotaService == nil || creatorID == "" {
+		return func() {}, true
+	}
+	if err := s.quotaService.CheckAndReserve(ctx, store.LimitMaxProjectsPerUser, creatorID, "system", "system", projectID); err != nil {
+		if errors.Is(err, store.ErrQuotaExceeded) {
+			writeError(w, http.StatusTooManyRequests, ErrCodeQuotaExceeded,
+				"quota exceeded: max_projects_per_user", nil)
+			return nil, false
+		}
+		if errors.Is(err, ErrQuotaLockContention) {
+			writeError(w, http.StatusTooManyRequests, ErrCodeQuotaExceeded,
+				"quota check temporarily unavailable, please retry", nil)
+			return nil, false
+		}
+		writeError(w, http.StatusInternalServerError, ErrCodeRuntimeError, "quota check failed", nil)
+		return nil, false
+	}
+	return func() {
+		rbCtx := context.WithoutCancel(ctx)
+		s.quotaService.Release(rbCtx, store.LimitMaxProjectsPerUser, projectID)
+	}, true
+}
+
 func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
@@ -332,6 +397,10 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 	}
 	normalizeADOCloneURLLabel(req.Labels)
 	sanitizeSourceURLLabel(req.Labels)
+	if vErr := validateDefaultBranchLabel(req.Labels); vErr != nil {
+		ValidationError(w, vErr.message, vErr.details)
+		return
+	}
 
 	normalizedRemote, msg := normalizeRequestGitRemote(req.GitRemote)
 	if msg != "" {
@@ -438,31 +507,7 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 		project.OwnerID = user.ID()
 	}
 
-	// Apply default shared dirs from hub settings.
-	// Only stamp when the project has no shared dirs. Since
-	// CreateProjectRequest has no SharedDirs field, this is always
-	// true for direct-create — but the guard future-proofs against
-	// API evolution.
-	if len(project.SharedDirs) == 0 {
-		project.SharedDirs = s.defaultProjectSharedDirs()
-	}
-
-	// Apply hub-level default agent roles to new projects.
-	if defaults := s.hubAgentDefaults(); defaults.DefaultMaxAgentRole != "" || defaults.DefaultAgentRole != "" {
-		if project.Annotations == nil {
-			project.Annotations = make(map[string]string)
-		}
-		if defaults.DefaultMaxAgentRole != "" {
-			if _, exists := project.Annotations[projectSettingMaxAgentRole]; !exists {
-				project.Annotations[projectSettingMaxAgentRole] = defaults.DefaultMaxAgentRole
-			}
-		}
-		if defaults.DefaultAgentRole != "" {
-			if _, exists := project.Annotations[projectSettingDefaultAgentRole]; !exists {
-				project.Annotations[projectSettingDefaultAgentRole] = defaults.DefaultAgentRole
-			}
-		}
-	}
+	s.applyNewProjectDefaults(project)
 
 	// The creator becomes the project owner: the request credential must
 	// cover the owner role before anything is written.
@@ -471,21 +516,9 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Quota enforcement: check projects-per-user limit before creation.
-	if s.quotaService != nil && project.CreatedBy != "" {
-		if err := s.quotaService.CheckAndReserve(ctx, "max_projects_per_user", project.CreatedBy, "system", "system", project.ID); err != nil {
-			if errors.Is(err, store.ErrQuotaExceeded) {
-				writeError(w, http.StatusTooManyRequests, ErrCodeQuotaExceeded,
-					"quota exceeded: max_projects_per_user", nil)
-				return
-			}
-			if errors.Is(err, ErrQuotaLockContention) {
-				writeError(w, http.StatusTooManyRequests, ErrCodeQuotaExceeded,
-					"quota check temporarily unavailable, please retry", nil)
-				return
-			}
-			writeError(w, http.StatusInternalServerError, ErrCodeRuntimeError, "quota check failed", nil)
-			return
-		}
+	releaseQuota, ok := s.reserveProjectCreateQuota(ctx, w, project.CreatedBy, project.ID)
+	if !ok {
+		return
 	}
 
 	// Create the project and canonical project membership as a role binding
@@ -494,9 +527,7 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 	// project without an owner binding is unusable, so a binding or audit
 	// failure rolls back the project creation.
 	if err := s.createProjectWithOwner(ctx, project, project.CreatedBy); err != nil {
-		if s.quotaService != nil && project.CreatedBy != "" {
-			s.quotaService.Release(ctx, "max_projects_per_user", project.ID)
-		}
+		releaseQuota()
 		if errors.Is(err, errProjectOwnerBinding) {
 			s.projectsLogger().Error("CRITICAL: failed to create project owner role binding — project creation rolled back",
 				"project_id", project.ID, "user_id", project.CreatedBy, "error", err)
@@ -632,7 +663,7 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 		// Hub-native project (no git remote): create workspace directory.
 		if err := s.initHubManagedProject(ctx, project); err != nil {
 			// Workspace storage did not respond: the workspace (and its
-			// seeded .scion/settings.yaml) cannot be created, so roll back
+			// seeded .scion configuration) cannot be created, so roll back
 			// like the clone failure above and answer 503. Other failures
 			// stay best-effort, as before.
 			if errors.Is(err, errWorkspaceStorageUnavailable) {
@@ -778,7 +809,7 @@ var errProjectOwnerBinding = errors.New("project owner binding")
 // provenance cannot be resolved fails the create with an error wrapping
 // errFixtureRootUnresolved.
 func (s *Server) createProjectWithOwner(ctx context.Context, project *store.Project, ownerID string) error {
-	return s.store.WithTx(ctx, func(tx store.Store) error {
+	if err := s.store.WithTx(ctx, func(tx store.Store) error {
 		if err := stampProject(ctx, tx, project, fixturePrincipalFromContext(ctx)); err != nil {
 			return err
 		}
@@ -792,7 +823,18 @@ func (s *Server) createProjectWithOwner(ctx context.Context, project *store.Proj
 			return fmt.Errorf("%w: %w", errProjectOwnerBinding, err)
 		}
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
+	// Only refresh operational settings after create when the local cache held
+	// a leftover override for this UUID, avoiding a full ListHubSettings read
+	// on normal project creates while still clearing cached pre-fix leftovers.
+	if ops := s.GetOperationalSettings(); ops != nil {
+		if _, hasLeftover := ops.DecisionRetention().ProjectOverrides[project.ID]; hasLeftover {
+			s.refreshDecisionRetentionAfterProjectChange(project.ID)
+		}
+	}
+	return nil
 }
 
 // createProjectOwnerRoleBindingTx writes the project-owner role binding for
@@ -856,7 +898,7 @@ func (s *Server) authorizeProjectCreate(w http.ResponseWriter, r *http.Request) 
 	decision := s.projectCreateDecision(ctx, identity)
 	if !decision.Allowed {
 		logAuthzDenial(r, identity, resource, ActionCreate, decision.Reason)
-		writeForbiddenStructuredDenialCause(w, "", resource.Type, ActionCreate, decision.DeniedBy, decision.adoptionDetailsCause())
+		writeForbiddenStructuredDenialCause(w, "", resource.Type, ActionCreate, decision.DeniedBy, decision.AdoptionDetailsCause())
 		return false
 	}
 	return true
@@ -882,7 +924,7 @@ func (s *Server) projectOwnerGrantDenial(ctx context.Context) (string, error) {
 		return "cannot create binding: authorization is not available", nil
 	}
 	kept := make(map[string]bool, len(rd.Permissions))
-	for _, p := range s.authzService.intersectCredentialCaveats(scoped, rd.Permissions) {
+	for _, p := range s.authzService.IntersectCredentialCaveats(scoped, rd.Permissions) {
 		kept[p] = true
 	}
 	for _, p := range rd.Permissions {
@@ -1043,18 +1085,17 @@ func (s *Server) createProjectMembersGroup(ctx context.Context, project *store.P
 	} else {
 		s.projectsLogger().Info("created project members group",
 			"project_id", project.ID, "group", membersGroup.ID, "slug", membersSlug)
-	}
-
-	// Add the creating user to the collaboration group (best-effort).
-	if project.CreatedBy != "" {
-		if err := s.store.AddGroupMember(ctx, &store.GroupMember{
-			GroupID:    membersGroup.ID,
-			MemberType: store.GroupMemberTypeUser,
-			MemberID:   project.CreatedBy,
-			Role:       store.GroupMemberRoleOwner,
-		}); err != nil && !errors.Is(err, store.ErrAlreadyExists) {
-			s.projectsLogger().Warn("failed to add creator to project members group",
-				"project_id", project.ID, "user", project.CreatedBy, "error", err.Error())
+		// Populate the newly created collaboration group from the project's
+		// active membership-conferring role bindings (ptone/scion#2723).
+		// Existing groups adopted above are not re-populated from
+		// project.CreatedBy so a removed creator is never re-added on GET,
+		// register, or idempotent re-create; all membership rows use
+		// role=member (no stale role=owner semantics).
+		if added, _, _, syncErr := reconcileProjectMembersGroup(ctx, s.store, project.ID, membersGroup, time.Now()); syncErr != nil {
+			s.projectsLogger().Warn("failed to sync newly created project members group",
+				"project_id", project.ID, "group", membersGroup.ID, "error", syncErr.Error())
+		} else if added > 0 && project.CreatedBy != "" {
+			s.InvalidatePooledGroupCacheForUser(project.CreatedBy)
 		}
 	}
 
@@ -1117,44 +1158,95 @@ func writeWorkspaceStorageUnavailable(w http.ResponseWriter, err error) bool {
 	return true
 }
 
-// initHubManagedProject seeds the project configuration of a hub-managed
-// project: settings.yaml with the hub connection settings.
+// initHubManagedProject seeds the workspace and project configuration of a
+// hub-managed project: settings.yaml with the hub connection settings.
 //
-// On the local workspace backend this is ~/.scion/projects/<slug>/.scion,
-// inside the workspace directory it also creates (unchanged). On a shared
-// backend it is <ProjectRoot(uuid)>/.scion beside workspace/, which no
-// agent mounts, and the hub first provisions the empty workspace leaf
-// (provisionHubNativeWorkspace: the leaf at mode 2775 with the default ACL,
-// chowned to the Layout uid:gid, and the provisioning sentinel), so the
-// first agent finds a provisioned workspace. Unlike linked projects,
-// hub-managed projects keep their settings directly in that directory (no
-// split storage or marker files).
+// On the local workspace backend it creates ~/.scion/projects/<slug>, writes
+// the broker-private workspace record at ~/.scion/broker-workspaces/<slug>
+// recording project.ID, and initializes the external project configuration at
+// ~/.scion/project-configs/<slug>__<id8>/.scion/ with settings.yaml and hub
+// connection settings — without placing a .scion regular file inside the
+// workspace directory. On a shared backend it provisions the empty workspace
+// leaf at <ProjectRoot(uuid)>/workspace (provisionHubNativeWorkspace: the leaf
+// at mode 2775 with the default ACL, chowned to the Layout uid:gid, and the
+// provisioning sentinel) and seeds the project configuration at
+// <ProjectRoot(uuid)>/.scion beside workspace/, which no agent mounts.
 //
 // A shared workspace storage the hub cannot use, or a failed workspace
 // provisioning, returns an error wrapping errWorkspaceStorageUnavailable;
 // callers roll the create back.
 func (s *Server) initHubManagedProject(ctx context.Context, project *store.Project) (err error) {
-	createdRoot, err := s.provisionHubNativeWorkspace(ctx, project)
+	if s.workspaceBackendShared() {
+		createdRoot, err := s.provisionHubNativeWorkspace(ctx, project)
+		if err != nil {
+			return err
+		}
+		if createdRoot {
+			// This create made the project root: a later storage failure rolls
+			// the create back (the callers remove the row), so the tree goes too.
+			defer func() {
+				if errors.Is(err, errWorkspaceStorageUnavailable) {
+					s.removeCreatedProjectRoot(project)
+				}
+			}()
+		}
+		scionDir, err := s.ensureSharedProjectConfigDir(project)
+		if err != nil {
+			return err
+		}
+		if err := s.seedSharedProjectIdentity(project, scionDir); err != nil {
+			return err
+		}
+		return s.seedHubProjectSettings(project, scionDir)
+	}
+
+	workspacePath, err := localProjectPath(project.Slug)
 	if err != nil {
 		return err
 	}
-	if createdRoot {
-		// This create made the project root: a later storage failure rolls
-		// the create back (the callers remove the row), so the tree goes too.
-		defer func() {
-			if errors.Is(err, errWorkspaceStorageUnavailable) {
-				s.removeCreatedProjectRoot(project)
-			}
-		}()
-	}
-	scionDir, err := s.ensureProjectConfigDir(project, true)
+	globalDir := filepath.Dir(filepath.Dir(workspacePath))
+	wsDir, err := scionfs.OpenCreate(filepath.Dir(globalDir), filepath.Join(filepath.Base(globalDir), "projects", project.Slug), 0o755, scionfs.Options{
+		Policy: scionfs.PolicyPrivateState,
+	})
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to create project workspace directory: %w", err)
 	}
-	if err := s.seedSharedProjectIdentity(project, scionDir); err != nil {
-		return err
+	_ = wsDir.Close()
+	recordPath, err := config.BrokerWorkspaceRecordPath(project.Slug)
+	if err != nil {
+		return fmt.Errorf("failed to resolve broker workspace record path: %w", err)
 	}
-	return s.seedHubProjectSettings(project, scionDir)
+	if err := config.WriteWorkspaceRecord(recordPath, project.ID); err != nil {
+		return fmt.Errorf("failed to write broker workspace record: %w", err)
+	}
+	externalScionDir, err := (config.ProjectMarker{
+		ProjectID:   project.ID,
+		ProjectSlug: project.Slug,
+	}).ExternalProjectPath()
+	if err != nil {
+		return fmt.Errorf("failed to compute external project config path: %w", err)
+	}
+	relExternal, err := filepath.Rel(globalDir, externalScionDir)
+	if err != nil {
+		return fmt.Errorf("failed to resolve external project config dir: %w", err)
+	}
+	extDir, err := scionfs.OpenCreate(globalDir, relExternal, 0o755, scionfs.Options{
+		Policy: scionfs.PolicyPrivateState,
+	})
+	if err != nil {
+		return fmt.Errorf("failed to create project config directory: %w", err)
+	}
+	for _, sub := range []string{"agents", "templates"} {
+		if err := extDir.MkdirAll(sub, 0o755); err != nil {
+			_ = extDir.Close()
+			return fmt.Errorf("failed to create project config directory: %w", err)
+		}
+	}
+	_ = extDir.Close()
+	if err := s.seedHubProjectSettings(project, externalScionDir); err != nil {
+		return fmt.Errorf("failed to initialize project settings: %w", err)
+	}
+	return nil
 }
 
 // seedSharedProjectIdentity writes the project-id and project-slug files
@@ -1243,40 +1335,21 @@ func sanitizedStorageError(err error) string {
 	return "storage error (details withheld: may name a path)"
 }
 
-// ensureProjectConfigDir creates the hub-managed project's configuration
-// directory (.scion) and returns it: on a shared backend
-// <ProjectRoot(uuid)>/.scion, beside workspace/ and inside no Mount; on the
-// local backend ~/.scion/projects/<slug>/.scion, which is both the project
-// root and the workspace root. On the local backend it also creates the
-// workspace directory holding it when createWorkspace is set.
-func (s *Server) ensureProjectConfigDir(project *store.Project, createWorkspace bool) (string, error) {
+// ensureSharedProjectConfigDir creates the project's configuration directory
+// on shared workspace storage (<ProjectRoot(uuid)>/.scion, beside workspace/
+// and inside no Mount) and returns it.
+func (s *Server) ensureSharedProjectConfigDir(project *store.Project) (string, error) {
 	layout, err := s.workspaceLayout()
 	if err != nil {
 		return "", err
 	}
-	if layout.Backend.Shared() {
-		dir, err := layout.EnsureProjectConfigDir(project.ID)
-		if err != nil {
-			s.projectsLogger().Warn("failed to create project configuration directory on shared workspace storage",
-				"project_id", project.ID, "error", err)
-			return "", fmt.Errorf("project configuration: %w", errWorkspaceStorageUnavailable)
-		}
-		return dir, nil
-	}
-	workspacePath, err := localProjectPath(project.Slug)
+	dir, err := layout.EnsureProjectConfigDir(project.ID)
 	if err != nil {
-		return "", err
+		s.projectsLogger().Warn("failed to create project configuration directory on shared workspace storage",
+			"project_id", project.ID, "error", err)
+		return "", fmt.Errorf("project configuration: %w", errWorkspaceStorageUnavailable)
 	}
-	if createWorkspace {
-		if err := os.MkdirAll(workspacePath, 0755); err != nil {
-			return "", fmt.Errorf("failed to create project workspace directory: %w", err)
-		}
-	}
-	scionDir := filepath.Join(workspacePath, ".scion")
-	if err := os.MkdirAll(scionDir, 0755); err != nil {
-		return "", fmt.Errorf("failed to create .scion directory: %w", err)
-	}
-	return scionDir, nil
+	return dir, nil
 }
 
 // writeProjectSlugFile writes the project-slug file in root.
@@ -1287,8 +1360,15 @@ func writeProjectSlugFile(root *os.Root, slug string) error {
 // seedHubProjectSettings seeds the default settings.yaml in scionDir when
 // it has none and writes the hub connection settings into it.
 func (s *Server) seedHubProjectSettings(project *store.Project, scionDir string) error {
+	dir, err := scionfs.Open(scionDir, scionfs.Options{Policy: scionfs.PolicyProjectReadOnly})
+	if err != nil {
+		return fmt.Errorf("open project config dir: %w", err)
+	}
+	info, statErr := dir.Lstat("settings.yaml")
+	_ = dir.Close()
 	settingsPath := filepath.Join(scionDir, "settings.yaml")
-	if _, err := os.Stat(settingsPath); os.IsNotExist(err) {
+	switch {
+	case errors.Is(statErr, fs.ErrNotExist):
 		defaultSettings, err := config.GetProjectDefaultSettingsYAML()
 		if err != nil {
 			return fmt.Errorf("failed to read default project settings: %w", err)
@@ -1298,6 +1378,12 @@ func (s *Server) seedHubProjectSettings(project *store.Project, scionDir string)
 		if err := config.CreateSettingsFileIfMissing(settingsPath, defaultSettings); err != nil {
 			return fmt.Errorf("failed to seed settings.yaml: %w", err)
 		}
+	case statErr != nil:
+		return fmt.Errorf("inspect settings.yaml: %w", statErr)
+	case scionfs.IsSymlinkOrReparse(info.Mode()):
+		return fmt.Errorf("inspect settings.yaml: %w", scionfs.ErrSymlink)
+	case !info.Mode().IsRegular():
+		return fmt.Errorf("inspect settings.yaml: %w", scionfs.ErrNotRegular)
 	}
 	s.writeHubConnectionSettings(project, scionDir)
 	return nil
@@ -1349,10 +1435,11 @@ func (s *Server) writeHubConnectionSettings(project *store.Project, scionDir str
 // repository, which the URL check and the hardened clone refuse.
 var provisionSharedClone = provision.ProvisionShared
 
-// writeSharedCloneSourceRefused answers 422 with fixed text when err is the
-// refusal of a project's clone URL for a hub-side clone, and reports whether
-// it wrote the response.
+// writeSharedCloneSourceRefused answers 422 (or 409 for an in-flight SSH key
+// rotation) with fixed text when err is the refusal of a project's clone URL
+// for a hub-side clone, and reports whether it wrote the response.
 func writeSharedCloneSourceRefused(w http.ResponseWriter, err error) bool {
+	var unpinned *sshHostKeyUnpinnedError
 	switch {
 	case errors.Is(err, provision.ErrHostCloneURLRefused):
 		writeError(w, http.StatusUnprocessableEntity, ErrCodeInvalidRequest, provision.ErrHostCloneURLRefused.Error(), nil)
@@ -1360,6 +1447,14 @@ func writeSharedCloneSourceRefused(w http.ResponseWriter, err error) bool {
 		writeError(w, http.StatusUnprocessableEntity, ErrCodeInvalidRequest, errSSHCloneURLUnsupported.Error(), nil)
 	case errors.Is(err, errSSHCloneURLProjectSecretHTTPSOnly):
 		writeError(w, http.StatusUnprocessableEntity, ErrCodeInvalidRequest, errSSHCloneURLProjectSecretHTTPSOnly.Error(), nil)
+	case errors.Is(err, errSSHCloneURLProjectTokenHTTPSOnly):
+		writeError(w, http.StatusUnprocessableEntity, ErrCodeInvalidRequest, errSSHCloneURLProjectTokenHTTPSOnly.Error(), nil)
+	case errors.Is(err, errSSHCloneURLNoKey):
+		writeError(w, http.StatusUnprocessableEntity, ErrCodeInvalidRequest, errSSHCloneURLNoKey.Error(), nil)
+	case errors.As(err, &unpinned):
+		writeError(w, http.StatusUnprocessableEntity, ErrCodeInvalidRequest, unpinned.Error(), nil)
+	case errors.Is(err, ErrProjectSSHKeyRotating):
+		writeError(w, http.StatusConflict, ErrCodeConflict, ErrProjectSSHKeyRotating.Error(), nil)
 	default:
 		return false
 	}
@@ -1400,26 +1495,32 @@ func (s *Server) provisionSharedWorkspace(ctx context.Context, project *store.Pr
 		return storageErr("project root", err)
 	}
 
-	// The project's token is bound to its own recorded remote
-	// (CloneTokenRemote, from the project record, never the clone-url
-	// label): the clone gets it only when its URL is that remote over https,
-	// and only for that host.
-	var cloneToken string
-	if cloneCfg != nil && project.GitRemote != "" {
-		cloneToken = s.resolveCloneToken(ctx, project)
-	}
-	// With no project credential the clone runs anonymously: it is run
-	// unbound, so the hardened clone resets the hub host's own git
-	// authentication for it, on any host.
-	tokenRemote := project.GitRemote
-	if cloneToken == "" {
-		tokenRemote = ""
-	}
-	// An ssh clone URL is refused before any filesystem work, with or
-	// without a project credential (which only picks the message).
+	// Resolve transport-appropriate credentials (D11): an SSH clone URL is
+	// checked via refuseSSHCloneURL and, if admitted, loads only the project
+	// SSH identity (never the HTTPS token or provider); a non-SSH clone URL
+	// resolves only the HTTPS token bound to the project's recorded remote
+	// (never the SSH key).
+	var cloneToken, tokenRemote string
+	var cloneProvider scm.Provider
+	var cloneSSHIdentity *util.SSHIdentity
+	var cloneSSHRemote string
 	if cloneCfg != nil {
-		if err := sshCloneURLRefused(cloneCfg.URL, cloneToken != ""); err != nil {
+		cloneURL := cloneCfg.URL
+		if err := s.refuseSSHCloneURL(ctx, project, cloneURL); err != nil {
 			return err
+		}
+		if isSSHCloneURL(cloneURL) {
+			_, h, err := s.resolveHostGitAccess(ctx, project, cloneURL)
+			if err != nil {
+				return err
+			}
+			cloneSSHIdentity = h.SSHIdentity
+			cloneSSHRemote = project.GitRemote
+		} else if project.GitRemote != "" {
+			cloneProvider, cloneToken = s.resolveGitCredential(ctx, project)
+			if cloneToken != "" {
+				tokenRemote = project.GitRemote
+			}
 		}
 	}
 	createdRoot, err := projectProvisioner(layout).ProvisionSharedWorkspace(provisioner.SharedWorkspace{
@@ -1428,6 +1529,9 @@ func (s *Server) provisionSharedWorkspace(ctx context.Context, project *store.Pr
 		GitClone:         cloneCfg,
 		CloneToken:       cloneToken,
 		CloneTokenRemote: tokenRemote,
+		CloneSSHIdentity: cloneSSHIdentity,
+		CloneSSHRemote:   cloneSSHRemote,
+		CloneProvider:    cloneProvider,
 	})
 	if err == nil {
 		return nil
@@ -1646,7 +1750,7 @@ func (s *Server) cloneSharedWorkspaceProject(ctx context.Context, project *store
 		if err := s.provisionSharedWorkspace(ctx, project); err != nil {
 			return err
 		}
-		scionDir, err := s.ensureProjectConfigDir(project, false)
+		scionDir, err := s.ensureSharedProjectConfigDir(project)
 		if err != nil {
 			return err
 		}
@@ -1689,7 +1793,10 @@ func (s *Server) cloneSharedWorkspaceProject(ctx context.Context, project *store
 		if err := s.refuseSSHCloneURL(ctx, project, cloneURL); err != nil {
 			return err
 		}
-		token, hardening := s.hostGitAccess(ctx, project, cloneURL)
+		token, hardening, err := s.resolveHostGitAccess(ctx, project, cloneURL)
+		if err != nil {
+			return err
+		}
 		cloneErr = util.CloneSharedWorkspaceHardened(workspacePath, cloneURL, defaultBranch, token, hardening)
 	}
 	if cloneErr != nil {
@@ -1714,11 +1821,16 @@ func (s *Server) cloneSharedWorkspaceProject(ctx context.Context, project *store
 
 	// Seed the .scion project on top of the cloned workspace, with the hub
 	// project ID as the workspace project identity (replacing any identity
-	// the repository carries).
+	// the repository carries). Without project initialization, agents fail
+	// later with a 409 conflict, so a failure here fails the clone. The
+	// detailed error may name host paths, so it is logged here and the
+	// returned error (which reaches the API response) is fixed text.
 	scionDir := filepath.Join(workspacePath, ".scion")
 	if err := config.InitProject(scionDir, nil, config.InitProjectOpts{SkipRuntimeCheck: true, ProjectID: project.ID}); err != nil {
 		s.projectsLogger().Warn("failed to initialize .scion in cloned workspace",
 			"project_id", project.ID, "error", err.Error())
+		_ = util.RemoveAllSafe(workspacePath)
+		return errors.New("shared workspace clone failed: could not initialize .scion project")
 	}
 
 	s.writeHubConnectionSettings(project, scionDir)
@@ -1785,13 +1897,86 @@ func installationListsRepo(inst store.GitHubInstallation, ownerRepo string) bool
 	return false
 }
 
-// resolveCloneToken resolves a GitHub token for cloning a project's repository.
-// It tries GitHub App installation tokens first, then project secrets, then the
-// creating user's profile-level GitHub token as a final fallback. This last
-// fallback solves the bootstrap problem where a new project linked to a private
-// repo has no project-level credentials yet; it applies only to a project
-// whose recorded remote is on the GitHub host (personalTokenHostAllowed).
-func (s *Server) resolveCloneToken(ctx context.Context, project *store.Project) string {
+// resolveGitCredential resolves the SCM provider and HTTPS git token for
+// cloning or fetching a project's repository.
+//
+// When scm.multi_provider is disabled, it preserves legacy GitHub-only
+// behavior verbatim: GitHub App installation token > project GITHUB_TOKEN >
+// creator's user-level GITHUB_TOKEN (when personalTokenHostAllowed).
+//
+// When scm.multi_provider is enabled (design §3.7), precedence for a project
+// remote R with known provider p is:
+//  1. GitHub App installation token (when p == scm.GitHub)
+//  2. Project-scope convention keys scmauth.Keys(R) (deepest-first; D4b)
+//  3. Project-scope default key scmauth.DefaultKey(p)
+//  4. Creator's user-scope default key scmauth.DefaultKey(p), only when
+//     personalTokenHostAllowedForProvider(R, p, gitHubHost)
+//
+// Unknown providers get no token. Keys are built exclusively from the
+// remote's own provider, and secret lookups apply isProvisionCredentialSecretType
+// via credentialForImport.
+func (s *Server) resolveGitCredential(ctx context.Context, project *store.Project) (scm.Provider, string) {
+	if project == nil {
+		return "", ""
+	}
+	if !s.experimentEnabled(experiments.SCMMultiProvider) {
+		tok := s.resolveCloneTokenLegacy(ctx, project)
+		if tok == "" {
+			return "", ""
+		}
+		return scm.GitHub, tok
+	}
+
+	ghHost := s.personalTokenGitHubHost()
+	repo, ok := parseProjectSCMRemote(project.GitRemote, ghHost)
+	if !ok {
+		return "", ""
+	}
+	p := repo.Provider
+
+	// (1) GitHub App installation token for GitHub (unchanged).
+	if p == scm.GitHub && project.GitHubInstallationID != nil {
+		token, _, err := s.MintGitHubAppTokenForProject(ctx, project)
+		if err == nil && token != "" {
+			return p, token
+		}
+		if err != nil {
+			s.projectsLogger().Warn("failed to mint GitHub App token for clone, trying secrets",
+				"project_id", project.ID, "error", err.Error())
+		}
+	}
+
+	// (2) Project-scope convention keys scmauth.Keys(R), deepest-first (D4b).
+	if val, _ := s.scmConventionCredential(ctx, secret.ScopeProject, project.ID, repo); val != "" {
+		return p, val
+	}
+
+	defaultKey := scmauth.DefaultKey(p)
+	if defaultKey == "" {
+		return p, ""
+	}
+
+	// (3) Project-scope default key.
+	if val := s.credentialForImport(ctx, secret.ScopeProject, project.ID, defaultKey); val != "" {
+		return p, val
+	}
+
+	// (4) Creator's user-scope default key, only when the recorded remote is
+	// on the provider's allowed host.
+	if project.CreatedBy != "" && personalTokenHostAllowedForProvider(project.GitRemote, p, ghHost) {
+		if val := s.credentialForImport(ctx, secret.ScopeUser, project.CreatedBy, defaultKey); val != "" {
+			s.projectsLogger().Info("using creator's git token for project clone",
+				"project_id", project.ID, "user_id", project.CreatedBy, "provider", string(p))
+			return p, val
+		}
+	}
+
+	return p, ""
+}
+
+// resolveCloneTokenLegacy is the pre-multi-provider GitHub-only clone token
+// resolver, retained verbatim for when scm.multi_provider is disabled.
+func (s *Server) resolveCloneTokenLegacy(ctx context.Context, project *store.Project) string {
 	// Try GitHub App token first
 	if project.GitHubInstallationID != nil {
 		token, _, err := s.MintGitHubAppTokenForProject(ctx, project)
@@ -1923,6 +2108,10 @@ func (s *Server) handleProjectRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	normalizeADOCloneURLLabel(req.Labels)
 	sanitizeSourceURLLabel(req.Labels)
+	if vErr := validateDefaultBranchLabel(req.Labels); vErr != nil {
+		ValidationError(w, vErr.message, vErr.details)
+		return
+	}
 
 	normalizedRemote, msg := normalizeRequestGitRemote(req.GitRemote)
 	if msg != "" {
@@ -2277,7 +2466,7 @@ func (s *Server) handleProjectRegister(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// Apply hub-level default agent roles to new projects.
-		if defaults := s.hubAgentDefaults(); defaults.DefaultMaxAgentRole != "" || defaults.DefaultAgentRole != "" {
+		if defaults := s.hubAgentDefaults(); defaults.DefaultMaxAgentRole != "" || defaults.DefaultAgentRole != "" || defaults.DefaultInstallationAgentRole != "" {
 			if project.Annotations == nil {
 				project.Annotations = make(map[string]string)
 			}
@@ -2289,6 +2478,11 @@ func (s *Server) handleProjectRegister(w http.ResponseWriter, r *http.Request) {
 			if defaults.DefaultAgentRole != "" {
 				if _, exists := project.Annotations[projectSettingDefaultAgentRole]; !exists {
 					project.Annotations[projectSettingDefaultAgentRole] = defaults.DefaultAgentRole
+				}
+			}
+			if defaults.DefaultInstallationAgentRole != "" {
+				if _, exists := project.Annotations[projectSettingDefaultInstallationAgentRole]; !exists {
+					project.Annotations[projectSettingDefaultInstallationAgentRole] = defaults.DefaultInstallationAgentRole
 				}
 			}
 		}
@@ -2508,7 +2702,7 @@ func (s *Server) handleProjectRegister(w http.ResponseWriter, r *http.Request) {
 			// an empty-ID caller.
 			broker.CreatedBy = ownerForNewBroker(callerUser)
 
-			if err := s.store.CreateRuntimeBroker(ctx, broker); err != nil {
+			if err := s.store.CreateRuntimeBrokerClearingCredentials(ctx, broker); err != nil {
 				writeErrorFromErr(w, err, "")
 				return
 			}
@@ -2655,8 +2849,8 @@ func (s *Server) handleProjectRoutes(w http.ResponseWriter, r *http.Request) {
 		subPath = parts[1]
 	}
 
-	// Skip the register endpoint - it's handled separately
-	if projectIDRaw == "register" {
+	// Skip the register and import endpoints - they are handled separately
+	if projectIDRaw == "register" || projectIDRaw == "import" {
 		NotFound(w, "Project")
 		return
 	}
@@ -2732,6 +2926,10 @@ func (s *Server) handleProjectRoutes(w http.ResponseWriter, r *http.Request) {
 		})(w, r)
 		return
 	}
+	if subPath == "decisions/suggestions" {
+		s.handleProjectDecisionSuggestions(w, r, projectID)
+		return
+	}
 	if strings.HasPrefix(subPath, "decisions/") {
 		NotFound(w, "Project decision route")
 		return
@@ -2794,6 +2992,16 @@ func (s *Server) handleProjectRoutes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if subPath == "workspace-migrations" || strings.HasPrefix(subPath, "workspace-migrations/") {
+		wmPath := strings.TrimPrefix(subPath, "workspace-migrations")
+		wmPath = strings.TrimPrefix(wmPath, "/")
+		wmPath = strings.TrimSuffix(wmPath, "/")
+		s.requireExperiment(experiments.WorkspaceMigration, func(w http.ResponseWriter, r *http.Request) {
+			s.handleProjectWorkspaceMigrations(w, r, projectID, wmPath)
+		})(w, r)
+		return
+	}
+
 	// Check for nested /injected-skills path
 	if strings.HasPrefix(subPath, "injected-skills") {
 		siPath := strings.TrimPrefix(subPath, "injected-skills")
@@ -2829,12 +3037,6 @@ func (s *Server) handleProjectRoutes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Check for nested /broadcast path (message broker broadcast)
-	if subPath == "broadcast" {
-		s.handleProjectBroadcast(w, r, projectID)
-		return
-	}
-
 	// Check for nested /scheduled-events path
 	if strings.HasPrefix(subPath, "scheduled-events") {
 		eventPath := strings.TrimPrefix(subPath, "scheduled-events")
@@ -2864,16 +3066,48 @@ func (s *Server) handleProjectRoutes(w http.ResponseWriter, r *http.Request) {
 		s.handleTriggerEvents(w, r, projectID, eventPath)
 		return
 	}
+	if subPath == "trigger-fires" || strings.HasPrefix(subPath, "trigger-fires/") {
+		firePath := strings.TrimPrefix(subPath, "trigger-fires")
+		firePath = strings.TrimPrefix(firePath, "/")
+		s.handleTriggerFires(w, r, projectID, firePath)
+		return
+	}
 	if subPath == "webhook-endpoints" || strings.HasPrefix(subPath, "webhook-endpoints/") {
 		endpointPath := strings.TrimPrefix(subPath, "webhook-endpoints")
 		endpointPath = strings.TrimPrefix(endpointPath, "/")
 		s.handleWebhookEndpoints(w, r, projectID, endpointPath)
 		return
 	}
+	if subPath == "rule-proposals" || strings.HasPrefix(subPath, "rule-proposals/") {
+		proposalPath := strings.TrimPrefix(subPath, "rule-proposals")
+		proposalPath = strings.TrimPrefix(proposalPath, "/")
+		s.handleRuleProposals(w, r, projectID, proposalPath)
+		return
+	}
 
 	// Check for nested /metrics-summary path (lightweight project metrics summary)
 	if subPath == "metrics-summary" {
 		s.handleProjectMetricsSummary(w, r, projectID)
+		return
+	}
+
+	// Tokenomics Track 1 project usage summary (GET /api/v1/projects/{id}/usage)
+	// and token budgets (GET /api/v1/projects/{id}/usage/budgets,
+	// POST /api/v1/projects/{id}/usage/budgets/{budgetId}:override).
+	if subPath == "usage" {
+		s.handleProjectUsage(w, r, projectID)
+		return
+	}
+	if subPath == "usage/budgets" {
+		s.handleProjectUsageBudgets(w, r, projectID)
+		return
+	}
+	if budgetID, ok := parseUsageBudgetOverrideSubpath(subPath); ok {
+		s.handleProjectUsageBudgetOverride(w, r, projectID, budgetID)
+		return
+	}
+	if strings.HasPrefix(subPath, "usage/") {
+		NotFound(w, "Project usage route")
 		return
 	}
 
@@ -2924,6 +3158,35 @@ func (s *Server) handleProjectRoutes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Per-project System One hub instance allowlist (ptone/scion#8045, D1):
+	// …/system-one/instances and …/system-one/instances/{name}.
+	if rest, ok := strings.CutPrefix(subPath, "system-one/instances"); ok && (rest == "" || strings.HasPrefix(rest, "/")) {
+		s.handleProjectSystemOneInstances(w, r, projectID, rest)
+		return
+	}
+
+	// Read-only discovery summary of available Hub System One instances for
+	// callers who already pass project System One binding authorization (A2):
+	// …/system-one/available-instances.
+	if subPath == "system-one/available-instances" {
+		s.handleProjectSystemOneAvailableInstances(w, r, projectID)
+		return
+	}
+
+	// Standalone System One evaluation (ptone/scion#10138):
+	// …/system-one/evaluations.
+	if subPath == "system-one/evaluations" {
+		s.handleProjectSystemOneEvaluate(w, r, projectID)
+		return
+	}
+
+	// Standalone System One evaluation instance discovery (ptone/scion#10139):
+	// …/system-one/evaluation-instances.
+	if subPath == "system-one/evaluation-instances" {
+		s.handleProjectSystemOneEvaluationInstances(w, r, projectID)
+		return
+	}
+
 	// Project message policies (ptone/scion#8047):
 	// …/message-policies, …/message-policies/test, …/message-policies/decisions,
 	// …/message-policies/{policyId}, …/message-policies/{policyId}/test, and
@@ -2942,6 +3205,24 @@ func (s *Server) handleProjectRoutes(w http.ResponseWriter, r *http.Request) {
 	// Check for nested /clone path
 	if subPath == "clone" {
 		s.handleProjectClone(w, r, projectID)
+		return
+	}
+
+	// Check for nested /export and /export-inventory paths (project template bundle export, ptone/scion#1174)
+	if subPath == "export" {
+		s.handleProjectExport(w, r, projectID)
+		return
+	}
+	if subPath == "export-inventory" {
+		s.handleProjectExportInventory(w, r, projectID)
+		return
+	}
+	if subPath == "import-checklist" {
+		s.handleProjectImportChecklist(w, r, projectID)
+		return
+	}
+	if subPath == "app" || strings.HasPrefix(subPath, "app/") {
+		s.handleProjectApp(w, r, projectID, strings.TrimPrefix(strings.TrimPrefix(subPath, "app"), "/"))
 		return
 	}
 
@@ -2987,8 +3268,20 @@ func (s *Server) handleProjectRoutes(w http.ResponseWriter, r *http.Request) {
 
 	// Project GitHub App and git identity settings
 	switch subPath {
-	case "github-installation", "github-status", "github-permissions", "git-identity":
+	case "github", "github/options", "github-installation", "github-status", "github-permissions", "github-extra-repos", "git-identity":
 		s.handleProjectGitHubRoutes(w, r, projectID, subPath)
+		return
+	}
+
+	// Project Git SSH key and known_hosts management (ptone/scion#1421)
+	if subPath == "git" || strings.HasPrefix(subPath, "git/") {
+		s.handleProjectGitRoutes(w, r, projectID, subPath)
+		return
+	}
+
+	// Project Jira Cloud links, bindings, and verification (hub.jira_integration)
+	if subPath == "jira" || strings.HasPrefix(subPath, "jira/") {
+		s.handleProjectJiraRoutes(w, r, projectID, subPath)
 		return
 	}
 
@@ -3081,6 +3374,9 @@ func (s *Server) handleProjectAgents(w http.ResponseWriter, r *http.Request, pro
 		default:
 			MethodNotAllowed(w, http.MethodGet, http.MethodPatch, http.MethodDelete)
 		}
+
+	case ProjectAgentRouteLabels:
+		s.handleProjectAgentLabels(w, r, project.ID, agentIDRaw)
 
 	default:
 		action, ok := projectAgentRouteActions[route.RouteID]
@@ -3187,6 +3483,9 @@ func (s *Server) listProjectAgents(w http.ResponseWriter, r *http.Request, proje
 
 	filter, ok := projectAgentListFilter(w, query, projectID)
 	if !ok {
+		return
+	}
+	if !s.applyProjectAgentFilterQuery(ctx, w, query, GetIdentityFromContext(ctx), &filter) {
 		return
 	}
 
@@ -3302,13 +3601,42 @@ func projectAgentListFilter(w http.ResponseWriter, query url.Values, projectID s
 	return filter, true
 }
 
+// applyProjectAgentFilterQuery parses and translates ?q= for project-scoped
+// agent lists (using schemas.ProjectAgents, which excludes project: and is:).
+func (s *Server) applyProjectAgentFilterQuery(ctx context.Context, w http.ResponseWriter, query url.Values, identity Identity, filter *store.AgentFilter) bool {
+	rawQ := query.Get("q")
+	if rawQ == "" {
+		return true
+	}
+	parsed, fqErr := filterquery.Parse(rawQ, schemas.ProjectAgents.HasKey)
+	if fqErr != nil {
+		writeInvalidFilterQuery(w, fqErr)
+		return false
+	}
+	if vErr := schemas.ProjectAgents.Validate(parsed); vErr != nil {
+		writeInvalidFilterQuery(w, vErr)
+		return false
+	}
+	translated := store.TranslateAgentQuery(parsed, s.buildAgentQueryResolver(ctx, identity, nil))
+	filter.Query = translated.Terms
+	return true
+}
+
 // createProjectAgent creates an agent within a specific project
 func (s *Server) createProjectAgent(w http.ResponseWriter, r *http.Request, projectID string) {
 	ctx := r.Context()
 
+	// Authorization for every caller kind. This route had no gate at all before
+	// #591: any agent token could create an agent in any project, and it is the
+	// route the CLI uses for create/start/sync. The URL project implies no
+	// isolation by itself. Authorize before reading the body so unauthorized
+	// callers consume zero body bytes.
+	if !s.authorizeAgentCreate(w, r, projectID) {
+		return
+	}
+
 	var req CreateAgentRequest
-	if err := readJSON(r, &req); err != nil {
-		BadRequest(w, "Invalid request body: "+err.Error())
+	if !readBoundedCreateAgentRequest(w, r, &req, nil) {
 		return
 	}
 
@@ -3323,14 +3651,6 @@ func (s *Server) createProjectAgent(w http.ResponseWriter, r *http.Request, proj
 	}
 	if err := labels.Validate(req.Labels); err != nil {
 		ValidationError(w, "Invalid labels: "+err.Error(), nil)
-		return
-	}
-
-	// Authorization for every caller kind. This route had no gate at all before
-	// #591: any agent token could create an agent in any project, and it is the
-	// route the CLI uses for create/start/sync. The URL project implies no
-	// isolation by itself.
-	if !s.authorizeAgentCreate(w, r, projectID) {
 		return
 	}
 
@@ -3673,7 +3993,7 @@ func (s *Server) getProject(w http.ResponseWriter, r *http.Request, id string) {
 	}
 
 	ctx := r.Context()
-	project, err := s.store.GetProject(ctx, id)
+	project, err := s.resolveProjectByIDOrSlug(ctx, id)
 	if err != nil {
 		writeErrorFromErr(w, err, "")
 		return
@@ -3682,7 +4002,7 @@ func (s *Server) getProject(w http.ResponseWriter, r *http.Request, id string) {
 	// An agent delegated credential is served only on the route routeGuard
 	// admitted for project.read, for the project in its path
 	// (.design/agent-delegation.md §11.1).
-	if !admitDelegatedHandler(w, r, opProjectRead, projectResource(project)) {
+	if !admitDelegatedProjectHandler(w, r, opProjectRead, project) {
 		return
 	}
 
@@ -3740,11 +4060,11 @@ func (s *Server) updateProject(w http.ResponseWriter, r *http.Request, id string
 	}
 
 	var updates struct {
-		Name                   string            `json:"name,omitempty"`
-		Slug                   string            `json:"slug,omitempty"`
-		Labels                 map[string]string `json:"labels,omitempty"`
-		Annotations            json.RawMessage   `json:"annotations,omitempty"`
-		DefaultRuntimeBrokerID string            `json:"defaultRuntimeBrokerId,omitempty"`
+		Name                   string             `json:"name,omitempty"`
+		Slug                   string             `json:"slug,omitempty"`
+		Labels                 map[string]*string `json:"labels,omitempty"`
+		Annotations            json.RawMessage    `json:"annotations,omitempty"`
+		DefaultRuntimeBrokerID string             `json:"defaultRuntimeBrokerId,omitempty"`
 	}
 
 	if err := readJSON(r, &updates); err != nil {
@@ -3762,6 +4082,11 @@ func (s *Server) updateProject(w http.ResponseWriter, r *http.Request, id string
 		if changesGitHubTriggerAnnotations(project.Annotations, patchedAnnotations) {
 			writeError(w, http.StatusConflict, ErrCodeProtectedAnnotation,
 				"project annotations under scion.dev/github-triggers. are managed via /trigger-sources/github and cannot be modified by project PATCH", nil)
+			return
+		}
+		if changesBundleProvenanceAnnotations(project.Annotations, patchedAnnotations) {
+			writeError(w, http.StatusConflict, ErrCodeProtectedAnnotation,
+				"project annotations under scion.io/bundle- are server-managed import provenance and cannot be modified by project PATCH", nil)
 			return
 		}
 	}
@@ -3784,70 +4109,81 @@ func (s *Server) updateProject(w http.ResponseWriter, r *http.Request, id string
 		}
 	}
 
-	oldSlug := project.Slug
-
-	if updates.Name != "" {
-		project.Name = updates.Name
-	}
-	if updates.Slug != "" {
-		newSlug := updates.Slug
-		if newSlug != oldSlug {
-			if isReservedProjectSlug(newSlug) {
-				ValidationError(w, reservedProjectSlugMessage, map[string]interface{}{"field": "slug"})
-				return
-			}
-			if !requireProjectSlugFormat(w, newSlug) {
-				return
-			}
-			existing, err := s.store.GetProjectBySlug(ctx, newSlug)
-			if err != nil && err != store.ErrNotFound {
-				writeErrorFromErr(w, err, "")
-				return
-			}
-			if err == nil && existing.ID != project.ID {
-				writeError(w, http.StatusConflict, ErrCodeConflict,
-					fmt.Sprintf("A project with slug %q already exists", newSlug), nil)
-				return
-			}
-			project.Slug = newSlug
-		}
-	}
-	if updates.Labels != nil {
-		// Validate the clone-url only when this request adds or changes it:
-		// the full map is resent on every PATCH, and an unchanged legacy
-		// value must not block unrelated label edits (NormalizeCloneURL
-		// strips it on read).
-		if v, ok := updates.Labels[store.LabelCloneURL]; ok && v != project.Labels[store.LabelCloneURL] {
-			if msg := validateCloneURLLabelValue(updates.Labels); msg != "" {
-				ValidationError(w, msg, cloneURLLabelErrorDetails())
-				return
-			}
-		}
-		normalizeADOCloneURLLabel(updates.Labels)
-		sanitizeSourceURLLabel(updates.Labels)
-		// PATCH replaces the labels map wholesale; keep the server-owned
-		// workspace-mode label and refuse attempts to change it (design
-		// #2703 §2.4 / D6).
-		merged, err := mergePatchWorkspaceModeLabel(project.Labels, updates.Labels)
-		if err != nil {
-			ValidationError(w, err.Error(), nil)
+	if updates.Slug != "" && updates.Slug != project.Slug {
+		if isReservedProjectSlug(updates.Slug) {
+			ValidationError(w, reservedProjectSlugMessage, map[string]interface{}{"field": "slug"})
 			return
 		}
-		merged, err = mergePatchProjectOriginLabel(project.Labels, merged)
-		if err != nil {
-			ValidationError(w, err.Error(), nil)
+		if !requireProjectSlugFormat(w, updates.Slug) {
 			return
 		}
-		project.Labels = merged
-	}
-	if updates.DefaultRuntimeBrokerID != "" {
-		project.DefaultRuntimeBrokerID = updates.DefaultRuntimeBrokerID
 	}
 
-	if err := s.store.UpdateProject(ctx, project); err != nil {
-		writeErrorFromErr(w, err, "")
+	var (
+		updatedProject *store.Project
+		oldSlug        string
+		slugConflict   string
+		labelValErr    *projectLabelValidationError
+	)
+
+	txErr := s.store.WithTx(ctx, func(tx store.Store) error {
+		if err := tx.LockProjectForMembership(ctx, project.ID); err != nil {
+			return err
+		}
+		latest, err := tx.GetProject(ctx, project.ID)
+		if err != nil {
+			return err
+		}
+		oldSlug = latest.Slug
+
+		if updates.Name != "" {
+			latest.Name = updates.Name
+		}
+		if updates.Slug != "" && updates.Slug != oldSlug {
+			existing, err := tx.GetProjectBySlug(ctx, updates.Slug)
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
+			if err == nil && existing.ID != latest.ID {
+				slugConflict = updates.Slug
+				return errProjectPatchAborted
+			}
+			latest.Slug = updates.Slug
+		}
+		if updates.Labels != nil {
+			merged, vErr := mergeProjectPatchLabels(latest.Labels, updates.Labels)
+			if vErr != nil {
+				labelValErr = vErr
+				return errProjectPatchAborted
+			}
+			latest.Labels = merged
+		}
+		if updates.DefaultRuntimeBrokerID != "" {
+			latest.DefaultRuntimeBrokerID = updates.DefaultRuntimeBrokerID
+		}
+
+		if err := tx.UpdateProject(ctx, latest); err != nil {
+			return err
+		}
+		updatedProject = latest
+		return nil
+	})
+	if errors.Is(txErr, errProjectPatchAborted) {
+		if slugConflict != "" {
+			writeError(w, http.StatusConflict, ErrCodeConflict,
+				fmt.Sprintf("A project with slug %q already exists", slugConflict), nil)
+			return
+		}
+		if labelValErr != nil {
+			ValidationError(w, labelValErr.message, labelValErr.details)
+			return
+		}
+	}
+	if txErr != nil {
+		writeErrorFromErr(w, txErr, "")
 		return
 	}
+	project = updatedProject
 	s.invalidateGitHubAssociation(project.ID)
 
 	// If the slug changed, update associated group slugs and filesystem paths.
@@ -3987,10 +4323,33 @@ func (s *Server) migrateProjectSlug(ctx context.Context, project *store.Project,
 			newConfigDir := filepath.Dir(newConfigPath)
 			if _, statErr := os.Stat(oldConfigDir); statErr == nil {
 				if _, statErr := os.Stat(newConfigDir); os.IsNotExist(statErr) {
-					if err := os.MkdirAll(filepath.Dir(newConfigDir), 0755); err == nil {
+					var mkErr error
+					if handled, err := config.EnsurePrivateStateDir(filepath.Dir(newConfigDir), 0o755); handled {
+						mkErr = err
+					} else {
+						mkErr = os.MkdirAll(filepath.Dir(newConfigDir), 0755)
+					}
+					if mkErr == nil {
 						if err := os.Rename(oldConfigDir, newConfigDir); err != nil {
 							s.projectsLogger().Warn("failed to rename project config directory",
 								"project_id", project.ID, "old_path", oldConfigDir, "new_path", newConfigDir, "error", err)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Migrate the broker-private workspace record (~/.scion/broker-workspaces/<slug>)
+	// on the local backend when it belongs to this project.
+	if !s.workspaceBackendShared() {
+		if oldRec, err := config.BrokerWorkspaceRecordPath(oldSlug); err == nil {
+			if recorded, readErr := config.ReadWorkspaceRecord(oldRec); readErr == nil && strings.TrimSpace(recorded) == project.ID {
+				if newRec, err := config.BrokerWorkspaceRecordPath(newSlug); err == nil {
+					if _, statErr := os.Stat(newRec); os.IsNotExist(statErr) {
+						if err := os.Rename(oldRec, newRec); err != nil {
+							s.projectsLogger().Warn("failed to rename broker workspace record",
+								"project_id", project.ID, "old_slug", oldSlug, "new_slug", newSlug, "error", err)
 						}
 					}
 				}
@@ -4051,6 +4410,9 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request, id string
 	for agentID, keys := range result.AgentSecretKeys {
 		s.removeAgentScopedSecrets(ctx, agentID, keys)
 	}
+	// Best-effort external backend cleanup of deleted project-scoped secrets
+	// (including internal secrets such as SCION_GIT_SSH_KEY).
+	s.removeProjectScopedSecrets(ctx, id, result.ProjectSecretKeys)
 	kept := s.executePostDeletionEffects(ctx, id, deletedProject, effectInputs)
 
 	// The Hub is the only remover of the project's tree on shared project
@@ -4094,9 +4456,25 @@ func (s *Server) preEnumerateDeletionEffects(ctx context.Context, projectID stri
 		inputs.project = p
 	}
 
-	// Enumerate agents for broker dispatch.
-	if result, err := s.store.ListAgents(ctx, store.AgentFilter{ProjectID: projectID}, store.ListOptions{Limit: 1000}); err == nil {
-		inputs.agents = result.Items
+	// Enumerate all agents (including soft-deleted rows so purge-held and
+	// retained-file agents on full-capture projects get capture-gap audit and
+	// harvest records, P6.2 H3a). Paginate through all pages so a large number
+	// of soft-deleted rows cannot crowd live agents out of the first page (O2).
+	var cursor string
+	for {
+		result, err := s.store.ListAgents(ctx, store.AgentFilter{ProjectID: projectID, IncludeDeleted: true}, store.ListOptions{
+			Limit:          1000,
+			Cursor:         cursor,
+			SkipTotalCount: true,
+		})
+		if err != nil {
+			break
+		}
+		inputs.agents = append(inputs.agents, result.Items...)
+		if result.NextCursor == "" || result.NextCursor == cursor || len(result.Items) == 0 {
+			break
+		}
+		cursor = result.NextCursor
 	}
 
 	// Enumerate templates for storage file cleanup.
@@ -4130,7 +4508,9 @@ func (s *Server) executePostDeletionEffects(ctx context.Context, projectID strin
 	// target-specific info for denied requests).
 	s.warnManagedGCPServiceAccounts(ctx, projectID)
 
-	// Effect 1: Dispatch agent deletions to runtime brokers.
+	// Effect 1: Record privileged capture-gap audits for full-capture projects
+	// (Tokenomics P6.2 O1) and dispatch agent deletions to runtime brokers.
+	s.recordProjectDeleteTrajectoryGaps(ctx, project, inputs.agents)
 	s.dispatchAgentDeletions(ctx, inputs.agents)
 
 	// Effect 2: Delete template storage files (GCS/local).
@@ -4179,7 +4559,14 @@ func (s *Server) executePostDeletionEffects(ctx context.Context, projectID strin
 	// their brokers: their project tree is not removed now but after a
 	// grace (forcedDeleteGrace), by the maintenance pass.
 	var deferUntil time.Time
-	if inputs.forced && len(inputs.agents) > 0 {
+	hasLiveAgents := false
+	for i := range inputs.agents {
+		if inputs.agents[i].DeletedAt.IsZero() {
+			hasLiveAgents = true
+			break
+		}
+	}
+	if inputs.forced && hasLiveAgents {
 		deferUntil = time.Now().Add(s.forcedDeleteGrace())
 	}
 	s.startProjectStorageCleanup(project, deferUntil)
@@ -4211,10 +4598,12 @@ func (s *Server) executePostDeletionEffects(ctx context.Context, projectID strin
 		}
 	}
 
-	// Effect 7b: Remove the starred messages stored under the project (its
-	// threads and the DMs with its agents). Best effort: the read checks
-	// already hide them, and upkeep purges any left behind.
+	// Effect 7b: Remove the starred messages and emoji reactions stored under
+	// the project (its threads and the DMs with its agents). Best effort: the
+	// read checks already hide them, star upkeep purges any stars left behind,
+	// and chat retention purges deleted-conversation rows when enabled.
 	s.deleteMessageStarsOfProject(ctx, projectID)
+	s.deleteMessageReactionsOfProject(ctx, projectID)
 
 	// Effect 8: Publish project-deleted event.
 	s.events.PublishProjectDeleted(ctx, projectID)
@@ -4246,6 +4635,11 @@ func (s *Server) removeHubManagedProjectDir(projectID, slug string) string {
 		return ""
 	}
 	s.removeProjectDirUnderProjectsRoot(projectID, projectPath)
+	if recordPath, err := config.BrokerWorkspaceRecordPath(slug); err == nil {
+		if recorded, readErr := config.ReadWorkspaceRecord(recordPath); readErr == nil && strings.TrimSpace(recorded) == projectID {
+			_ = os.Remove(recordPath)
+		}
+	}
 	return projectPath
 }
 
@@ -4263,7 +4657,20 @@ func (s *Server) removeProjectDirUnderProjectsRoot(projectID, projectPath string
 			"project_id", projectID)
 		return
 	}
-	if err := util.RemoveAllSafe(projectPath); err != nil {
+	globalDir := filepath.Dir(filepath.Dir(projectPath))
+	projectsDir, err := scionfs.OpenBelow(globalDir, "projects", scionfs.Options{
+		Policy: scionfs.PolicyBrokerDelete,
+	})
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return
+		}
+		s.projectsLogger().Warn("failed to open hub-managed projects root for removal",
+			"project_id", projectID, "error_class", fsErrorClass(err))
+		return
+	}
+	defer func() { _ = projectsDir.Close() }()
+	if err := projectsDir.RemoveAll(filepath.Base(projectPath)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		s.projectsLogger().Warn("failed to remove hub-managed project directory",
 			"project_id", projectID, "error_class", fsErrorClass(err))
 	}
@@ -4322,8 +4729,45 @@ func (s *Server) removeEmbeddedBrokerProjectDir(slug, removedPath string) {
 	if removedPath != "" && localPath == filepath.Clean(removedPath) {
 		return
 	}
-	if err := util.RemoveAllSafe(localPath); err != nil {
+	projectsDir, err := scionfs.OpenBelow(globalDir, "projects", scionfs.Options{
+		Policy: scionfs.PolicyBrokerDelete,
+	})
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return
+		}
 		s.projectsLogger().Warn("embedded broker project directory removal did not complete")
+		return
+	}
+	defer func() { _ = projectsDir.Close() }()
+	if err := projectsDir.RemoveAll(slug); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		s.projectsLogger().Warn("embedded broker project directory removal did not complete")
+	}
+}
+
+// recordProjectDeleteTrajectoryGaps records a privileged MutationAudit row and
+// a terminal trajectory_harvests capture_gap row (trigger=force_delete,
+// outcome=forced) for each agent when a full-capture project is deleted (or
+// for any agent already held awaiting capture harvest), including soft-deleted
+// purge-held and retained-file agents, before broker deletes are dispatched
+// (Tokenomics P6.2 O1/H3a).
+func (s *Server) recordProjectDeleteTrajectoryGaps(ctx context.Context, project *store.Project, agents []store.Agent) {
+	fullCapture := s.experimentEnabled(experiments.TokenomicsTrajectoryCapture) &&
+		s.effectiveTrajectoryCapturePolicy(ctx, project) == telemetrycontract.TrajectoryCapturePolicyFull
+	for i := range agents {
+		agent := &agents[i]
+		record := false
+		if agent.DeletedAt.IsZero() {
+			record = fullCapture || agent.IsUnderCaptureHold()
+		} else {
+			record = agent.IsUnderCaptureHold() || (fullCapture && agent.RuntimeBrokerID != "" && agent.RunID != "")
+		}
+		if record {
+			if err := s.recordTrajectoryForceDeleteAuditAndGap(ctx, agent, "project_delete"); err != nil {
+				s.agentLifecycleLog.Warn("failed to record trajectory capture gap during project deletion",
+					"agent_id", agent.ID, "project_id", agent.ProjectID, "error", err)
+			}
+		}
 	}
 }
 

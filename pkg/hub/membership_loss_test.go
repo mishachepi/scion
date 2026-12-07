@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/authz"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -43,8 +44,7 @@ func TestHold_DescendantTree(t *testing.T) {
 	ctx := context.Background()
 	sched := f.newAgentRow("tree-sched", "", f.childC.ID, nil)
 	deleted := f.newAgentRow("tree-deleted", sched.ID, sched.ID, nil)
-	deleted.DeletedAt = time.Now()
-	require.NoError(t, f.s.UpdateAgent(ctx, deleted))
+	markAgentSoftDeletedAt(t, ctx, f.s, deleted.ID, time.Now())
 	otherProject := tid("ms-tree-other-project")
 	createRS1Project(t, f.s, otherProject, tid("ms-tree-other-owner"))
 
@@ -730,6 +730,7 @@ func TestAgentHoldLift_RootUserMissingNotAdmitted(t *testing.T) {
 	}{
 		{name: "not_found", err: store.ErrNotFound, wantCode: http.StatusConflict},
 		{name: "inactive_user", status: store.UserStatusSuspended, wantCode: http.StatusConflict},
+		{name: "invited_user", status: store.UserStatusInvited, wantCode: http.StatusConflict},
 		{name: "wrapped_not_found", err: fmt.Errorf("get user: %w", store.ErrNotFound), wantCode: http.StatusConflict},
 		{name: "nil_user", wantCode: http.StatusConflict},
 		{name: "lookup_fault", err: errors.New("injected user lookup fault"), wantCode: http.StatusInternalServerError},
@@ -877,15 +878,15 @@ func TestCeilingAgentHop_HoldLookupFaultIsCeilingError(t *testing.T) {
 	f.agentA.AppliedConfig = &store.AgentAppliedConfig{AgentRole: string(AgentRoleFull)}
 	require.NoError(t, f.s.UpdateAgent(ctx, f.agentA))
 	hs := &holdFaultStore{Store: f.s, fail: true}
-	orig := f.srv.authzService.store
-	f.srv.authzService.store = hs
-	t.Cleanup(func() { f.srv.authzService.store = orig })
+	orig := f.srv.authzService.Store()
+	f.srv.setTestAuthzStore(hs)
+	t.Cleanup(func() { f.srv.setTestAuthzStore(orig) })
 
-	_, _, err := f.srv.authzService.checkAgentHoldsPermission(ctx, f.agentA.ID, "agent.read", store.RoleScopeProject, f.projectID)
-	require.ErrorIs(t, err, errCeilingHoldLookup)
+	_, _, err := f.srv.authzService.CheckAgentHoldsPermission(ctx, f.agentA.ID, "agent.read", store.RoleScopeProject, f.projectID)
+	require.ErrorIs(t, err, authz.ErrCeilingHoldLookup)
 
-	allowed, _, cerr := f.srv.authzService.checkDelegationCeiling(ctx, agentCeilingRequest(f.childC), "agent.read", f.childC.ID, nil, nil)
-	require.ErrorIs(t, cerr, errCeilingHoldLookup)
+	allowed, _, cerr := f.srv.authzService.CheckDelegationCeiling(ctx, agentCeilingRequest(f.childC), "agent.read", f.childC.ID, nil, nil)
+	require.ErrorIs(t, cerr, authz.ErrCeilingHoldLookup)
 	assert.False(t, allowed)
 
 	// Through the decision, the error is tagged DenyCauseCeilingError and is
@@ -911,7 +912,7 @@ func TestCeilingAgentHop_HeldDelegatorNotLive(t *testing.T) {
 	ctx := context.Background()
 	f.hold(f.agentA.ID, f.userID)
 	var cause DenyCause
-	allowed, _, err := f.srv.authzService.checkDelegationCeiling(ctx, agentCeilingRequest(f.childC), "agent.read", f.childC.ID, nil, &cause)
+	allowed, _, err := f.srv.authzService.CheckDelegationCeiling(ctx, agentCeilingRequest(f.childC), "agent.read", f.childC.ID, nil, &cause)
 	require.NoError(t, err)
 	assert.False(t, allowed)
 	assert.Equal(t, DenyCauseCeilingOrphaned, cause)

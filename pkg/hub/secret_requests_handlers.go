@@ -186,19 +186,26 @@ func (s *Server) emitSecretRequestRefused(ctx context.Context, ev *MessageAction
 	s.emitMessageActionEvent(ctx, ev)
 }
 
-// secretRequestCaller verifies the caller is a signed-in human user on an
-// interactive web session (or dev credential). Agents, visitors, user access
+// messageActionHumanSessionCaller verifies the caller is a signed-in human user
+// on an interactive session (or dev credential). Agents, visitors, user access
 // tokens, and federated credentials are refused and logged as refused audit
-// events (§4.6, §4.11).
-func (s *Server) secretRequestCaller(w http.ResponseWriter, r *http.Request, msgID string) UserIdentity {
+// events for kind (ptone/scion#8747, ptone/scion#9278 §4.7).
+func (s *Server) messageActionHumanSessionCaller(w http.ResponseWriter, r *http.Request, kind, rowID, msgID string) UserIdentity {
 	ctx := r.Context()
-	if agentIdent := GetAgentIdentityFromContext(ctx); agentIdent != nil {
-		s.emitSecretRequestRefused(ctx, &MessageActionEvent{
+	emitRefused := func(actorKind, actorID, reason string) {
+		s.emitMessageActionEvent(ctx, &MessageActionEvent{
+			Kind:      kind,
+			EventType: MessageActionEventRefused,
+			RowID:     rowID,
 			MessageID: msgID,
-			ActorKind: MessageActionActorAgent,
-			ActorID:   agentIdent.ID(),
-			Reason:    ErrCodeUsersOnly,
+			ActorKind: actorKind,
+			ActorID:   actorID,
+			Reason:    reason,
+			Timestamp: time.Now().UTC(),
 		})
+	}
+	if agentIdent := GetAgentIdentityFromContext(ctx); agentIdent != nil {
+		emitRefused(MessageActionActorAgent, agentIdent.ID(), ErrCodeUsersOnly)
 		writeError(w, http.StatusForbidden, ErrCodeUsersOnly, "this endpoint is only available to users", nil)
 		return nil
 	}
@@ -208,26 +215,22 @@ func (s *Server) secretRequestCaller(w http.ResponseWriter, r *http.Request, msg
 		return nil
 	}
 	if isVisitorIdentity(user) {
-		s.emitSecretRequestRefused(ctx, &MessageActionEvent{
-			MessageID: msgID,
-			ActorKind: MessageActionActorUser,
-			ActorID:   user.ID(),
-			Reason:    "visitor_refused",
-		})
-		writeError(w, http.StatusForbidden, ErrCodeForbidden, "secret requests require a signed-in user session", nil)
+		emitRefused(MessageActionActorUser, user.ID(), "visitor_refused")
+		writeError(w, http.StatusForbidden, ErrCodeForbidden, "this endpoint requires a signed-in user session", nil)
 		return nil
 	}
 	if cls, _ := inboxCredentialOf(ctx); cls != inboxCredentialSession {
-		s.emitSecretRequestRefused(ctx, &MessageActionEvent{
-			MessageID: msgID,
-			ActorKind: MessageActionActorUser,
-			ActorID:   user.ID(),
-			Reason:    "session_required",
-		})
-		writeSessionOnlyDenial(w, ErrCodeForbidden, "secret requests require a web session", authzop.ReasonInteractiveState)
+		emitRefused(MessageActionActorUser, user.ID(), "session_required")
+		writeSessionOnlyDenial(w, ErrCodeForbidden, "this endpoint requires an interactive session", authzop.ReasonInteractiveState)
 		return nil
 	}
 	return user
+}
+
+// secretRequestCaller verifies the caller is a signed-in human user on an
+// interactive web session (or dev credential).
+func (s *Server) secretRequestCaller(w http.ResponseWriter, r *http.Request, msgID string) UserIdentity {
+	return s.messageActionHumanSessionCaller(w, r, msgaction.KindSecretRequest, "", msgID)
 }
 
 // loadSecretRequestCard loads the card's rows and its chat key.
@@ -248,64 +251,33 @@ func (s *Server) loadSecretRequestCard(w http.ResponseWriter, ctx context.Contex
 	var promptMsg *store.Message
 	if m, merr := s.store.GetMessage(ctx, msgID); merr == nil && m != nil {
 		promptMsg = m
+	} else if merr != nil && !errors.Is(merr, store.ErrNotFound) {
+		writeErrorFromErr(w, merr, "")
+		return nil, "", nil, false
 	}
 	chatKey := rows[0].ChatKey
-	if chatKey == "" && promptMsg != nil {
-		chatKey = promptMsg.ThreadID
+	if chatKey == "" {
+		convID := rows[0].ConversationID
+		if convID == "" && promptMsg != nil {
+			convID = promptMsg.ConversationID
+		}
+		if convID != "" {
+			derived, cerr := s.chatKeyForConversationID(ctx, convID)
+			if cerr != nil {
+				writeErrorFromErr(w, cerr, "")
+				return nil, "", nil, false
+			}
+			chatKey = derived
+		}
 	}
 	return rows, chatKey, promptMsg, true
 }
 
-// isSecretRequestRecipient reports whether user is a recipient of the secret
-// request card (the DM target, or a participant of the thread/project).
-// answering is false for GET (read access) and true for fulfill/dismiss (N5).
-func (s *Server) isSecretRequestRecipient(ctx context.Context, user UserIdentity, chatKey string, promptMsg *store.Message, answering bool) bool {
-	if user == nil {
-		return false
-	}
-	if chatKey == "" {
-		if promptMsg != nil {
-			if promptMsg.RecipientID != "" && promptMsg.RecipientID == user.ID() {
-				return true
-			}
-			if promptMsg.ConversationID != "" && s.store != nil {
-				if parts, err := s.store.ListParticipants(ctx, promptMsg.ConversationID); err == nil {
-					for _, p := range parts {
-						if p.PrincipalKind == "user" && p.PrincipalID == user.ID() {
-							return true
-						}
-					}
-				}
-			}
-		}
-		return false
-	}
-	if strings.HasPrefix(chatKey, "dm:") {
-		return authorizeDMKeyParticipant(ctx, user, chatKey, chatSendPath(chatKey)) == nil
-	}
-	return s.authorizeDecisionChatKey(ctx, user, chatKey, answering) == nil
-}
-
-// checkSecretRequestAgentPerm checks whether user holds action (ActionRead or
-// ActionAttach) on the requesting agent. If the agent is hard-deleted, it falls
-// back to a synthetic resource scoped to the row's project so retained cards
-// remain readable by project readers and never attachable.
+// checkSecretRequestAgentPerm delegates to checkMessageActionAgentPerm so the
+// card GET/fulfill/dismiss endpoints and the action-inbox memo share one
+// deleted-agent and permission policy.
 func (s *Server) checkSecretRequestAgentPerm(ctx context.Context, user UserIdentity, row *store.SecretRequest, action Action) (*store.Agent, bool) {
-	a, err := s.store.GetAgent(ctx, row.AgentID)
-	if err != nil || a == nil {
-		if action == ActionAttach {
-			return nil, false
-		}
-		d := s.authzService.CheckAccess(ctx, user, Resource{
-			Type:       "agent",
-			ID:         row.AgentID,
-			ParentType: "project",
-			ParentID:   row.ProjectID,
-		}, action)
-		return nil, d.Allowed
-	}
-	d := s.authzService.CheckAccess(ctx, user, agentResource(a), action)
-	return a, d.Allowed
+	return s.checkMessageActionAgentPerm(ctx, user, row.AgentID, row.ProjectID, action, nil, false)
 }
 
 func (s *Server) secretRequestViewsFor(ctx context.Context, rows []*store.SecretRequest) []SecretRequestView {
@@ -422,21 +394,39 @@ func secretRequestView(r *store.SecretRequest, replacedBy *store.SecretRequest) 
 	return v
 }
 
-func (s *Server) publishSecretRequestUpdated(ctx context.Context, row *store.SecretRequest, replacedBy *store.SecretRequest) {
+func (s *Server) publishSecretRequestRowUpdated(ctx context.Context, row *store.SecretRequest, replacedBy *store.SecretRequest) string {
 	if row == nil {
-		return
+		return ""
 	}
 	chatKey := row.ChatKey
 	if chatKey == "" {
-		if prompt, err := s.store.GetMessage(ctx, row.MessageID); err == nil && prompt != nil {
-			chatKey = prompt.ThreadID
+		convID := row.ConversationID
+		if convID == "" && row.MessageID != "" {
+			if prompt, err := s.store.GetMessage(ctx, row.MessageID); err == nil && prompt != nil {
+				convID = prompt.ConversationID
+			}
+		}
+		if convID != "" {
+			chatKey, _ = s.chatKeyForConversationID(ctx, convID)
 		}
 	}
 	if chatKey == "" {
-		return
+		return ""
 	}
 	view := secretRequestView(row, replacedBy)
 	s.publishActionUpdated(msgaction.KindSecretRequest, row.ProjectID, row.MessageID, chatKey, view)
+	return chatKey
+}
+
+func (s *Server) publishSecretRequestsDMHintsOnce(ctx context.Context, hinted map[string]struct{}, msgID, chatKey string) {
+	if chatKey == "" {
+		return
+	}
+	if _, already := hinted[msgID]; already {
+		return
+	}
+	hinted[msgID] = struct{}{}
+	s.publishDMActionInboxHint(ctx, chatKey, InboxCategoryAgentSecrets)
 }
 
 // handleSecretRequestGet serves GET /api/v1/secret-requests/{messageId}.
@@ -451,7 +441,7 @@ func (s *Server) handleSecretRequestGet(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	isRecipient := s.isSecretRequestRecipient(ctx, user, chatKey, promptMsg, false)
+	isRecipient := s.isMessageActionRecipient(ctx, user, chatKey, promptMsg, false)
 	_, canRead := s.checkSecretRequestAgentPerm(ctx, user, rows[0], ActionRead)
 	if !isRecipient || !canRead {
 		reason := "not_recipient"
@@ -474,7 +464,7 @@ func (s *Server) handleSecretRequestGet(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	canAnswer := s.isSecretRequestRecipient(ctx, user, chatKey, promptMsg, true)
+	canAnswer := s.isMessageActionRecipient(ctx, user, chatKey, promptMsg, true)
 	_, canAttach := s.checkSecretRequestAgentPerm(ctx, user, rows[0], ActionAttach)
 	now := time.Now().UTC()
 	hasPending := false
@@ -512,17 +502,18 @@ func (s *Server) handleSecretRequestGet(w http.ResponseWriter, r *http.Request, 
 	}
 
 	writeJSON(w, http.StatusOK, SecretRequestCardResponse{
-		MessageID:      msgID,
-		ProjectID:      rows[0].ProjectID,
-		ProjectName:    projectName,
-		AgentID:        rows[0].AgentID,
-		AgentName:      rows[0].AgentName,
-		ConversationID: rows[0].ConversationID,
-		ThreadID:       chatKey,
-		Intro:          intro,
-		Rows:           s.secretRequestViewsFor(ctx, rows),
-		CanRespond:     canRespond,
-		Reason:         reason,
+		MessageID:       msgID,
+		ProjectID:       rows[0].ProjectID,
+		ProjectName:     projectName,
+		AgentID:         rows[0].AgentID,
+		AgentName:       rows[0].AgentName,
+		ConversationID:  rows[0].ConversationID,
+		ThreadID:        chatKey,
+		Intro:           intro,
+		Rows:            s.secretRequestViewsFor(ctx, rows),
+		CanRespond:      canRespond,
+		PromptAvailable: promptMsg != nil,
+		Reason:          reason,
 	})
 }
 
@@ -542,7 +533,7 @@ func (s *Server) handleSecretRequestFulfill(w http.ResponseWriter, r *http.Reque
 	}
 
 	// Step 1: Authorize recipient + agent.attach.
-	isRecipient := s.isSecretRequestRecipient(ctx, user, chatKey, promptMsg, true)
+	isRecipient := s.isMessageActionRecipient(ctx, user, chatKey, promptMsg, true)
 	asker, canAttach := s.checkSecretRequestAgentPerm(ctx, user, rows[0], ActionAttach)
 	if !isRecipient || !canAttach {
 		reason := "not_recipient"
@@ -668,7 +659,11 @@ func (s *Server) handleSecretRequestFulfill(w http.ResponseWriter, r *http.Reque
 				map[string]interface{}{"field": "values"})
 			return
 		}
-		if !s.validateAgentSecretWriteConstraints(w, ctx, row.AgentID, row.Key, row.SecretType, row.Target) {
+		targetForCheck := row.Target
+		if row.SecretType == store.SecretTypeOnDemand {
+			targetForCheck = row.Key
+		}
+		if !s.validateAgentSecretWriteConstraints(w, ctx, row.AgentID, row.Key, row.SecretType, targetForCheck) {
 			return
 		}
 		claimRowIDs[i] = row.ID
@@ -736,8 +731,10 @@ func (s *Server) handleSecretRequestFulfill(w http.ResponseWriter, r *http.Reque
 	}
 
 	// Publish live "submitting" state for each claimed row (N4).
+	claimHinted := make(map[string]struct{}, 1)
 	for _, row := range claimRes.Claimed {
-		s.publishSecretRequestUpdated(ctx, row, nil)
+		chatKey := s.publishSecretRequestRowUpdated(ctx, row, nil)
+		s.publishSecretRequestsDMHintsOnce(ctx, claimHinted, row.MessageID, chatKey)
 	}
 
 	// compensate deletes keys already written in this call and rolls back the
@@ -757,9 +754,11 @@ func (s *Server) handleSecretRequestFulfill(w http.ResponseWriter, r *http.Reque
 				ClaimedAt: claimRes.ClaimedAt,
 			}); rerr == nil && n > 0 {
 				if restored, gerr := s.store.GetSecretRequestsByIDs(compCtx, claimRowIDs); gerr == nil {
+					rbHinted := make(map[string]struct{}, 1)
 					for _, id := range claimRowIDs {
 						if rr, ok := restored[id]; ok {
-							s.publishSecretRequestUpdated(compCtx, rr, nil)
+							chatKey := s.publishSecretRequestRowUpdated(compCtx, rr, nil)
+							s.publishSecretRequestsDMHintsOnce(compCtx, rbHinted, rr.MessageID, chatKey)
 						}
 					}
 				}
@@ -781,7 +780,7 @@ func (s *Server) handleSecretRequestFulfill(w http.ResponseWriter, r *http.Reque
 	for _, row := range claimRes.Claimed {
 		val := valByNorm[row.KeyNorm]
 		target := row.Target
-		if target == "" {
+		if row.SecretType == store.SecretTypeOnDemand || target == "" {
 			target = row.Key
 		}
 		setCtx, setCancel := context.WithTimeout(loopCtx, secretRequestFulfillSetTimeout)
@@ -839,7 +838,6 @@ func (s *Server) handleSecretRequestFulfill(w http.ResponseWriter, r *http.Reque
 		ID:             api.NewUUID(),
 		ProjectID:      rows[0].ProjectID,
 		ConversationID: rows[0].ConversationID,
-		ThreadID:       chatKey,
 		Sender:         userSenderAddress(user),
 		SenderID:       user.ID(),
 		Recipient:      "agent:" + rows[0].AgentName,
@@ -914,7 +912,6 @@ func (s *Server) handleSecretRequestFulfill(w http.ResponseWriter, r *http.Reque
 			RecipientID:    finRes.ResponseMessage.RecipientID,
 			Msg:            respText,
 			Type:           messages.TypeSecretResponse,
-			ThreadID:       chatKey,
 			ConversationID: finRes.ResponseMessage.ConversationID,
 		}
 		_, _ = s.dispatchActionResponse(ctx, actionResponse{
@@ -935,11 +932,13 @@ func (s *Server) handleSecretRequestFulfill(w http.ResponseWriter, r *http.Reque
 	for _, id := range claimRowIDs {
 		claimedSet[id] = true
 	}
+	fulfillHinted := make(map[string]struct{}, 1)
 	for _, row := range finRes.Rows {
 		if !claimedSet[row.ID] {
 			continue
 		}
-		s.publishSecretRequestUpdated(ctx, row, nil)
+		chatKey := s.publishSecretRequestRowUpdated(ctx, row, nil)
+		s.publishSecretRequestsDMHintsOnce(ctx, fulfillHinted, row.MessageID, chatKey)
 		details := map[string]string{
 			"secret_type": row.SecretType,
 		}
@@ -1010,7 +1009,7 @@ func (s *Server) handleSecretRequestDismiss(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	isRecipient := s.isSecretRequestRecipient(ctx, user, chatKey, promptMsg, true)
+	isRecipient := s.isMessageActionRecipient(ctx, user, chatKey, promptMsg, true)
 	asker, canAttach := s.checkSecretRequestAgentPerm(ctx, user, rows[0], ActionAttach)
 	if !isRecipient || !canAttach {
 		reason := "not_recipient"
@@ -1084,7 +1083,6 @@ func (s *Server) handleSecretRequestDismiss(w http.ResponseWriter, r *http.Reque
 		ID:             api.NewUUID(),
 		ProjectID:      rows[0].ProjectID,
 		ConversationID: rows[0].ConversationID,
-		ThreadID:       chatKey,
 		Sender:         userSenderAddress(user),
 		SenderID:       user.ID(),
 		Recipient:      "agent:" + rows[0].AgentName,
@@ -1197,7 +1195,6 @@ func (s *Server) handleSecretRequestDismiss(w http.ResponseWriter, r *http.Reque
 			RecipientID:    res.ResponseMessage.RecipientID,
 			Msg:            res.ResponseMessage.Msg,
 			Type:           messages.TypeSecretResponse,
-			ThreadID:       chatKey,
 			ConversationID: res.ResponseMessage.ConversationID,
 		}
 		_, _ = s.dispatchActionResponse(ctx, actionResponse{
@@ -1214,8 +1211,10 @@ func (s *Server) handleSecretRequestDismiss(w http.ResponseWriter, r *http.Reque
 		})
 	}
 
+	dismissHinted := make(map[string]struct{}, 1)
 	for _, row := range res.Dismissed {
-		s.publishSecretRequestUpdated(ctx, row, nil)
+		chatKey := s.publishSecretRequestRowUpdated(ctx, row, nil)
+		s.publishSecretRequestsDMHintsOnce(ctx, dismissHinted, row.MessageID, chatKey)
 		details := map[string]string{"secret_type": row.SecretType}
 		if row.Target != "" {
 			details["target"] = row.Target
@@ -1329,8 +1328,10 @@ func (s *Server) handleAgentSecretRequestWithdraw(w http.ResponseWriter, r *http
 		return
 	}
 
+	withdrawHinted := make(map[string]struct{})
 	for _, row := range res.Withdrawn {
-		s.publishSecretRequestUpdated(ctx, row, nil)
+		chatKey := s.publishSecretRequestRowUpdated(ctx, row, nil)
+		s.publishSecretRequestsDMHintsOnce(ctx, withdrawHinted, row.MessageID, chatKey)
 		details := map[string]string{"secret_type": row.SecretType}
 		if row.Target != "" {
 			details["target"] = row.Target

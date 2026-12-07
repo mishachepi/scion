@@ -209,7 +209,7 @@ func TestAuthoritativeSettings_FieldOmittedDenies(t *testing.T) {
 
 	settingStore := newFakeHubSettingStore()
 	// Messaging section exists but cross_project_messaging_enabled is not set.
-	settingStore.seed("messaging", json.RawMessage(`{"conversation_envelope_switch": true}`))
+	settingStore.seed("messaging", json.RawMessage(`{"offload_threshold_runes": 0}`))
 	ops := NewOperationalSettings(settingStore, emptyKoanf(), emptyKoanf())
 	if _, err := ops.Refresh(ctx); err != nil {
 		t.Fatalf("ops refresh: %v", err)
@@ -389,7 +389,7 @@ func TestAuthoritativeSettings_ModeChecksUseCurrentRecords(t *testing.T) {
 	}
 
 	// Target in branch mode — should be denied.
-	targetBranch := msgAuthzAgent(t, f.store, "mode-target-branch", f.projectB, store.MessageModeBranch,
+	targetBranch := msgAuthzAgent(t, f.store, "mode-target-branch", f.projectB, store.MessageModeDirect,
 		[]string{f.ownerB.ID})
 	decision = f.srv.EvaluateAgentMessage(ctx, senderIdent, targetBranch)
 	if decision.Allowed {
@@ -495,7 +495,7 @@ func TestReadAuthoritativeCrossProjectEnabled_SectionAbsent(t *testing.T) {
 func TestReadAuthoritativeCrossProjectEnabled_FieldOmitted(t *testing.T) {
 	ctx := context.Background()
 	st := newFakeHubSettingStore()
-	st.seed("messaging", json.RawMessage(`{"conversation_envelope_switch": true}`))
+	st.seed("messaging", json.RawMessage(`{"offload_threshold_runes": 0}`))
 	ops := NewOperationalSettings(st, emptyKoanf(), emptyKoanf())
 
 	result := ops.ReadAuthoritativeCrossProjectEnabled(ctx)

@@ -33,11 +33,12 @@ import (
 // It is written out key by key, independently of agentEditFields, so a
 // change of tier fails here and has to be made deliberately.
 var wantEditTier = map[string]EditTier{
-	"name":        EditTierMetadata,
-	"labels":      EditTierMetadata,
-	"annotations": EditTierMetadata,
-	"taskSummary": EditTierMetadata,
-	"messageMode": EditTierMetadata,
+	"name":          EditTierMetadata,
+	"labels":        EditTierMetadata,
+	"annotations":   EditTierMetadata,
+	"taskSummary":   EditTierMetadata,
+	"messageMode":   EditTierMetadata,
+	"suspendPolicy": EditTierMetadata,
 
 	"config.model":             EditTierContainer,
 	"config.thinking_level":    EditTierContainer,
@@ -686,6 +687,7 @@ func TestRemovedEntriesWarnings(t *testing.T) {
 	got := warnings(old, req, all, true)
 	require.Len(t, got, 3)
 	assert.Contains(t, got[0], "config.env: removed GONE now")
+	assert.Contains(t, got[0], "removed at the next start")
 	assert.Contains(t, got[1], "config.mcp_servers: removed b now")
 	assert.Contains(t, got[2], "config.volumes: removed /x now")
 

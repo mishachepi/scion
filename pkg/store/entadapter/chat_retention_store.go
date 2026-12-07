@@ -29,6 +29,7 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/ent"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/chatretentionrun"
+	"github.com/GoogleCloudPlatform/scion/pkg/observability/txdiag"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
@@ -142,7 +143,7 @@ func (s *ChatRetentionStore) SelectChatRetentionCandidates(ctx context.Context, 
 	if limit <= 0 {
 		return nil, nil
 	}
-	query := `SELECT id, created, project_id, conversation_id, thread_id FROM messages WHERE created < ?`
+	query := `SELECT id, created, project_id, conversation_id FROM messages WHERE created < ?`
 	args := []any{cutoff.UTC()}
 	if !after.IsStart() {
 		c := after.Created.UTC()
@@ -155,8 +156,7 @@ func (s *ChatRetentionStore) SelectChatRetentionCandidates(ctx context.Context, 
 }
 
 // selectCandidates runs a candidate selection (id, created, project_id,
-// conversation_id, thread_id) and scans its rows. what names the selection
-// in errors.
+// conversation_id) and scans its rows. what names the selection in errors.
 func (s *ChatRetentionStore) selectCandidates(ctx context.Context, what, query string, args []any, limit int) ([]store.ChatRetentionCandidate, error) {
 	rows, err := s.db.QueryContext(ctx, s.rebind(query), args...)
 	if err != nil {
@@ -166,13 +166,12 @@ func (s *ChatRetentionStore) selectCandidates(ctx context.Context, what, query s
 	out := make([]store.ChatRetentionCandidate, 0, limit)
 	for rows.Next() {
 		var c store.ChatRetentionCandidate
-		var conv, thread sql.NullString
-		if err := rows.Scan(&c.ID, &c.Created, &c.ProjectID, &conv, &thread); err != nil {
+		var conv sql.NullString
+		if err := rows.Scan(&c.ID, &c.Created, &c.ProjectID, &conv); err != nil {
 			return nil, fmt.Errorf("chat retention: scan %s: %w", what, err)
 		}
 		c.Created = c.Created.UTC()
 		c.ConversationID = conv.String
-		c.ThreadID = thread.String
 		out = append(out, c)
 	}
 	if err := rows.Err(); err != nil {
@@ -193,6 +192,10 @@ type chatRetentionDependent struct {
 // because its attachment IDs are captured.
 var chatRetentionDependents = []chatRetentionDependent{
 	{"webchat_message_star", func(c *store.ChatRetentionCounts) *int64 { return &c.Stars }},
+	{"webchat_message_reaction", func(c *store.ChatRetentionCounts) *int64 { return &c.Reactions }},
+	{"webchat_message_reaction_rev", func(c *store.ChatRetentionCounts) *int64 { return &c.ReactionRevs }},
+	{"webchat_reaction_event", func(c *store.ChatRetentionCounts) *int64 { return &c.ReactionEvents }},
+	{"webchat_message_recipient", func(c *store.ChatRetentionCounts) *int64 { return &c.MessageRecipients }},
 	{"webchat_mention", func(c *store.ChatRetentionCounts) *int64 { return &c.Mentions }},
 	{"webchat_message_ext", func(c *store.ChatRetentionCounts) *int64 { return &c.Ext }},
 }
@@ -203,7 +206,7 @@ func (s *ChatRetentionStore) PurgeChatMessages(ctx context.Context, ids []string
 	if err := s.requireDB(); err != nil {
 		return res, err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := txdiag.BeginTx(ctx, s.db, nil)
 	if err != nil {
 		return res, fmt.Errorf("chat retention: begin purge: %w", err)
 	}
@@ -286,7 +289,7 @@ func (s *ChatRetentionStore) PurgeFailedMessages(ctx context.Context, ids []stri
 	if err := s.requireDB(); err != nil {
 		return res, err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := txdiag.BeginTx(ctx, s.db, nil)
 	if err != nil {
 		return res, fmt.Errorf("chat retention: begin failed-message purge: %w", err)
 	}
@@ -359,15 +362,21 @@ func (s *ChatRetentionStore) purgeTx(ctx context.Context, tx *sql.Tx, ids []stri
 		return fmt.Errorf("chat retention: purge message_addressees: %w", err)
 	}
 
+	var deletedIDs []string
 	if err := s.deleteReturning(ctx, tx, "DELETE FROM messages WHERE id IN ("+in+") RETURNING id", args, func(rows *sql.Rows) error {
 		var mid string
 		if err := rows.Scan(&mid); err != nil {
 			return err
 		}
+		deletedIDs = append(deletedIDs, mid)
 		add(mid, countMessage)
 		return nil
 	}); err != nil {
 		return fmt.Errorf("chat retention: purge messages: %w", err)
+	}
+
+	if err := s.promoteOrphanedFanoutCopies(ctx, tx, deletedIDs); err != nil {
+		return err
 	}
 
 	if len(attachmentIDs) > 0 {
@@ -398,6 +407,89 @@ func (s *ChatRetentionStore) purgeTx(ctx context.Context, tx *sql.Tx, ids []stri
 		}
 		if err := rows.Err(); err != nil {
 			return fmt.Errorf("chat retention: unlinked attachments: %w", err)
+		}
+	}
+	return nil
+}
+
+// promoteOrphanedFanoutCopies keeps conversations from losing visibility of a
+// message when its primary row is purged while one or more fanout_copy=true
+// rows survive (ptone/scion#10862). For each deleted primary that still has
+// surviving fan-out copies, the earliest surviving copy (preferring non-failed
+// rows, then conversation_seq, created, id) is promoted to a visible primary
+// (fanout_copy=false, fanout_primary_id=NULL) and any remaining siblings are
+// reparented to the promoted copy so a later purge of the promoted row repeats
+// the handoff cleanly.
+func (s *ChatRetentionStore) promoteOrphanedFanoutCopies(ctx context.Context, tx *sql.Tx, deletedIDs []string) error {
+	if len(deletedIDs) == 0 {
+		return nil
+	}
+	in := s.placeholders(1, len(deletedIDs))
+	args := make([]any, len(deletedIDs))
+	for i, id := range deletedIDs {
+		args[i] = id
+	}
+	q := `SELECT id, fanout_primary_id FROM messages
+  WHERE fanout_primary_id IS NOT NULL
+    AND fanout_primary_id IN (` + in + `)
+    AND fanout_copy = true
+  ORDER BY fanout_primary_id,
+    CASE WHEN dispatch_state = '` + store.MessageDispatchFailed + `' THEN 1 ELSE 0 END,
+    COALESCE(conversation_seq, 0), created, id`
+	rows, err := tx.QueryContext(ctx, q, args...)
+	if err != nil {
+		return fmt.Errorf("chat retention: select orphaned fanout copies: %w", err)
+	}
+	var promoteIDs []string
+	promotedByPrimary := map[string]string{}
+	reparent := map[string][]string{}
+	for rows.Next() {
+		var id, primaryID string
+		if err := rows.Scan(&id, &primaryID); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("chat retention: scan orphaned fanout copy: %w", err)
+		}
+		if promoted, ok := promotedByPrimary[primaryID]; !ok {
+			promotedByPrimary[primaryID] = id
+			promoteIDs = append(promoteIDs, id)
+		} else {
+			reparent[promoted] = append(reparent[promoted], id)
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("chat retention: select orphaned fanout copies: %w", err)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("chat retention: select orphaned fanout copies: %w", err)
+	}
+	if len(promoteIDs) == 0 {
+		return nil
+	}
+
+	pArgs := make([]any, len(promoteIDs))
+	for i, id := range promoteIDs {
+		pArgs[i] = id
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE messages SET fanout_copy = false, fanout_primary_id = NULL WHERE id IN ("+s.placeholders(1, len(promoteIDs))+")", pArgs...); err != nil {
+		return fmt.Errorf("chat retention: promote orphaned fanout copies: %w", err)
+	}
+
+	firstPlaceholder := "?"
+	if s.pg {
+		firstPlaceholder = "$1"
+	}
+	for _, promoted := range promoteIDs {
+		siblings := reparent[promoted]
+		if len(siblings) == 0 {
+			continue
+		}
+		rArgs := make([]any, 0, len(siblings)+1)
+		rArgs = append(rArgs, promoted)
+		for _, sid := range siblings {
+			rArgs = append(rArgs, sid)
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE messages SET fanout_primary_id = "+firstPlaceholder+" WHERE id IN ("+s.placeholders(2, len(siblings))+")", rArgs...); err != nil {
+			return fmt.Errorf("chat retention: reparent sibling fanout copies: %w", err)
 		}
 	}
 	return nil
@@ -529,56 +621,34 @@ func (s *ChatRetentionStore) ListChatRetentionDeletedTopics(ctx context.Context,
 
 // SelectChatRetentionConversationMessages implements
 // store.ChatRetentionStore.
-func (s *ChatRetentionStore) SelectChatRetentionConversationMessages(ctx context.Context, conversationID, threadID string, limit int) ([]store.ChatRetentionCandidate, error) {
+func (s *ChatRetentionStore) SelectChatRetentionConversationMessages(ctx context.Context, conversationID string, limit int) ([]store.ChatRetentionCandidate, error) {
 	if err := s.requireDB(); err != nil {
 		return nil, err
 	}
-	if limit <= 0 {
+	if limit <= 0 || conversationID == "" {
 		return nil, nil
 	}
-	out := make([]store.ChatRetentionCandidate, 0, limit)
-	if conversationID != "" {
-		got, err := s.selectMessagesWhere(ctx, `conversation_id = ?`, conversationID, limit)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, got...)
-	}
-	if threadID != "" && len(out) < limit {
-		got, err := s.selectMessagesWhere(ctx, `thread_id = ? AND conversation_id IS NULL`, threadID, limit-len(out))
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, got...)
-	}
-	return out, nil
+	return s.selectMessagesWhere(ctx, `conversation_id = ?`, conversationID, limit)
 }
 
 // SelectChatRetentionConversationPage implements
-// store.ChatRetentionStore. The conversation_id and thread_id indexes
-// narrow the rows to one conversation; the (created, id) order is sorted
-// within it, so a page costs the conversation's rows after the position.
-// Only the preview, which cannot delete as it goes, pages this way; the
-// purge reads the first rows of what is left.
-func (s *ChatRetentionStore) SelectChatRetentionConversationPage(ctx context.Context, conversationID, threadID string, after store.ChatRetentionPosition, limit int) ([]store.ChatRetentionCandidate, error) {
+// store.ChatRetentionStore. The conversation_id index narrows the rows to one
+// conversation; the (created, id) order is sorted within it, so a page costs
+// the conversation's rows after the position. Only the preview, which cannot
+// delete as it goes, pages this way; the purge reads the first rows of what is
+// left.
+func (s *ChatRetentionStore) SelectChatRetentionConversationPage(ctx context.Context, conversationID string, after store.ChatRetentionPosition, limit int) ([]store.ChatRetentionCandidate, error) {
 	if err := s.requireDB(); err != nil {
 		return nil, err
 	}
-	if (conversationID == "") == (threadID == "") {
-		return nil, errors.New("chat retention: a conversation page needs exactly one of a conversation and a thread")
+	if conversationID == "" {
+		return nil, errors.New("chat retention: a conversation page needs a conversation id")
 	}
 	if limit <= 0 {
 		return nil, nil
 	}
-	query := `SELECT id, created, project_id, conversation_id, thread_id FROM messages WHERE `
-	var args []any
-	if conversationID != "" {
-		query += `conversation_id = ?`
-		args = append(args, conversationID)
-	} else {
-		query += `thread_id = ? AND conversation_id IS NULL`
-		args = append(args, threadID)
-	}
+	query := `SELECT id, created, project_id, conversation_id FROM messages WHERE conversation_id = ?`
+	args := []any{conversationID}
 	if !after.IsStart() {
 		c := after.Created.UTC()
 		query += ` AND created >= ? AND (created > ? OR id > ?)`

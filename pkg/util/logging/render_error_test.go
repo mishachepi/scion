@@ -68,7 +68,19 @@ func (v valuerError) LogValue() slog.Value { return slog.AnyValue(v.err) }
 // nilPtrError has an Error method that panics on a nil receiver.
 type nilPtrError struct{ msg string }
 
-func (e *nilPtrError) Error() string { return e.msg }
+func (e *nilPtrError) Error() string {
+	// Panic explicitly instead of dereferencing a nil receiver: on
+	// windows/amd64 hosts with AVX-512/AMX, recovering a hardware access
+	// violation on a small goroutine stack can write the Windows CONTEXT
+	// below stack.lo and corrupt adjacent Go heap memory (golang/go#81238),
+	// which surfaced as a bogus synctest-channel fatal error in testing.tRunner
+	// immediately after TestCloudAttrValue. fmt.Sprint's catchPanic still
+	// exercises the exact same nil-pointer recovery path for a Go panic.
+	if e == nil {
+		panic("nil *nilPtrError receiver")
+	}
+	return e.msg
+}
 
 // assertSanitizedText checks got is a sanitized, truncated rendering of
 // keyShapedError.
@@ -811,4 +823,132 @@ func TestCloudHandler_UnencodableAttrsReplacedEntryWritten(t *testing.T) {
 			})
 		}
 	})
+}
+
+type panicMarshalerSecretPayload struct {
+	Token string
+}
+
+type panickingJSONMarshaler struct {
+	val any
+}
+
+func (p panickingJSONMarshaler) MarshalJSON() ([]byte, error) {
+	panic(p.val)
+}
+
+type panickingTextMarshaler struct {
+	val any
+}
+
+func (p panickingTextMarshaler) MarshalText() ([]byte, error) {
+	panic(p.val)
+}
+
+func TestCloudMarshalPanicRedaction(t *testing.T) {
+	// Use a sentinel that SanitizeText does not strip on its own, so the test
+	// proves tryJSONMarshal and tryMarshalText themselves redact panic values.
+	const secret = "PANIC_SENTINEL_CLOUD_MARSHAL_9876543210"
+
+	cases := []struct {
+		name          string
+		val           any
+		wantPanicType string
+	}{
+		{name: "string", val: secret, wantPanicType: "string"},
+		{name: "error", val: errors.New("marshal failed: " + secret), wantPanicType: "*errors.errorString"},
+		{name: "struct", val: panicMarshalerSecretPayload{Token: secret}, wantPanicType: "logging.panicMarshalerSecretPayload"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wantErr := "panic (" + tc.wantPanicType + ")"
+			wantAttr := "!ERROR:" + wantErr
+
+			// 1. tryJSONMarshal directly
+			_, err := tryJSONMarshal(panickingJSONMarshaler{val: tc.val})
+			if err == nil {
+				t.Fatalf("tryJSONMarshal returned nil error, want %q", wantErr)
+			}
+			if err.Error() != wantErr {
+				t.Errorf("tryJSONMarshal err = %q, want %q", err.Error(), wantErr)
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Errorf("tryJSONMarshal err leaked sentinel: %q", err.Error())
+			}
+
+			// 2. tryMarshalText directly
+			_, err = tryMarshalText(panickingTextMarshaler{val: tc.val})
+			if err == nil {
+				t.Fatalf("tryMarshalText returned nil error, want %q", wantErr)
+			}
+			if err.Error() != wantErr {
+				t.Errorf("tryMarshalText err = %q, want %q", err.Error(), wantErr)
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Errorf("tryMarshalText err leaked sentinel: %q", err.Error())
+			}
+
+			// 3. cloudAttrValue with panicking json.Marshaler and encoding.TextMarshaler
+			for kind, v := range map[string]any{
+				"json_marshaler": panickingJSONMarshaler{val: tc.val},
+				"text_marshaler": panickingTextMarshaler{val: tc.val},
+			} {
+				got := cloudAttrValue(slog.AnyValue(v))
+				gotStr, ok := got.(string)
+				if !ok {
+					t.Errorf("cloudAttrValue(%s) = %#v (%T), want string %q", kind, got, got, wantAttr)
+					continue
+				}
+				if gotStr != wantAttr {
+					t.Errorf("cloudAttrValue(%s) = %q, want %q", kind, gotStr, wantAttr)
+				}
+				if strings.Contains(gotStr, secret) {
+					t.Errorf("cloudAttrValue(%s) leaked sentinel: %q", kind, gotStr)
+				}
+				if strings.Contains(gotStr, "goroutine ") {
+					t.Errorf("cloudAttrValue(%s) contained stack trace: %q", kind, gotStr)
+				}
+			}
+
+			// 4. End-to-end CloudHandler entry capture
+			var captured []gcplog.Entry
+			h := &CloudHandler{
+				level:     slog.LevelDebug,
+				component: "test",
+				logHook:   func(e gcplog.Entry) { captured = append(captured, e) },
+			}
+			slog.New(h).Info("panic marshaler attr",
+				"json_val", panickingJSONMarshaler{val: tc.val},
+				"text_val", panickingTextMarshaler{val: tc.val},
+				"text_key_map", map[panickingTextMarshaler]string{
+					{val: tc.val}: "ok",
+				},
+			)
+			if len(captured) != 1 {
+				t.Fatalf("captured entries = %d, want 1", len(captured))
+			}
+			raw, err := json.Marshal(captured[0].Payload)
+			if err != nil {
+				t.Fatalf("json.Marshal(payload): %v", err)
+			}
+			payloadStr := string(raw)
+			if strings.Contains(payloadStr, secret) {
+				t.Errorf("CloudHandler payload leaked sentinel: %s", payloadStr)
+			}
+			if strings.Contains(payloadStr, "goroutine ") {
+				t.Errorf("CloudHandler payload contained stack trace: %s", payloadStr)
+			}
+			payloadMap, ok := captured[0].Payload.(map[string]any)
+			if !ok {
+				t.Fatalf("payload type = %T, want map[string]any", captured[0].Payload)
+			}
+			if payloadMap["json_val"] != wantAttr {
+				t.Errorf("payload[json_val] = %#v, want %q", payloadMap["json_val"], wantAttr)
+			}
+			if payloadMap["text_val"] != wantAttr {
+				t.Errorf("payload[text_val] = %#v, want %q", payloadMap["text_val"], wantAttr)
+			}
+		})
+	}
 }

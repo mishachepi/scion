@@ -29,6 +29,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/googleid"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
@@ -130,7 +131,7 @@ func TestGEExchange_AccessToken_ValidGmail(t *testing.T) {
 
 func TestGEExchange_ForeignClient(t *testing.T) {
 	validator := &fakeGoogleValidator{
-		idTokenErr: fmt.Errorf("%w: audience not in allowed set", ErrGoogleUntrustedAudience),
+		idTokenErr: fmt.Errorf("%w: audience not in allowed set", googleid.ErrGoogleUntrustedAudience),
 	}
 	userStore := newFakeUserStore()
 	svc := newTestExchangeService(validator, userStore)
@@ -149,7 +150,7 @@ func TestGEExchange_ForeignClient(t *testing.T) {
 
 func TestGEExchange_ForgedToken(t *testing.T) {
 	validator := &fakeGoogleValidator{
-		idTokenErr: fmt.Errorf("%w: signature verification failed", ErrGoogleInvalidCredential),
+		idTokenErr: fmt.Errorf("%w: signature verification failed", googleid.ErrGoogleInvalidCredential),
 	}
 	userStore := newFakeUserStore()
 	svc := newTestExchangeService(validator, userStore)
@@ -168,7 +169,7 @@ func TestGEExchange_ForgedToken(t *testing.T) {
 
 func TestGEExchange_ExpiredToken(t *testing.T) {
 	validator := &fakeGoogleValidator{
-		idTokenErr: ErrGoogleExpiredCredential,
+		idTokenErr: googleid.ErrGoogleExpiredCredential,
 	}
 	userStore := newFakeUserStore()
 	svc := newTestExchangeService(validator, userStore)
@@ -471,7 +472,7 @@ func TestGEExchange_ExternalIdentityLookupFault_ServerError(t *testing.T) {
 
 func TestGEExchange_UnverifiedEmail(t *testing.T) {
 	validator := &fakeGoogleValidator{
-		idTokenErr: ErrGoogleUnverifiedEmail,
+		idTokenErr: googleid.ErrGoogleUnverifiedEmail,
 	}
 	userStore := newFakeUserStore()
 	svc := newTestExchangeService(validator, userStore)
@@ -769,7 +770,7 @@ func TestGEExchange_NoRemainingLifetime(t *testing.T) {
 func TestGEExchange_FieldDisagreement(t *testing.T) {
 	validator := &fakeGoogleValidator{
 		accessTokenErr: fmt.Errorf("%w: sub from tokeninfo != userinfo",
-			ErrGoogleFieldDisagreement),
+			googleid.ErrGoogleFieldDisagreement),
 	}
 	userStore := newFakeUserStore()
 	svc := newTestExchangeService(validator, userStore)
@@ -1107,7 +1108,7 @@ func TestGEExchange_AccessToken_AudAzpDisagreement(t *testing.T) {
 	// disagreement must be rejected (confused-deputy prevention).
 	validator := &fakeGoogleValidator{
 		accessTokenErr: fmt.Errorf("%w: aud %q differs from azp %q",
-			ErrGoogleFieldDisagreement, "client-A", "client-B"),
+			googleid.ErrGoogleFieldDisagreement, "client-A", "client-B"),
 	}
 	userStore := newFakeUserStore()
 	svc := newTestExchangeService(validator, userStore)
@@ -1477,7 +1478,7 @@ func TestGEExchange_ProvisioningAuth_DomainRestricted(t *testing.T) {
 			[]string{"allowed.com"},   // authorized domains
 			[]string{"admin@hub.com"}, // admin emails
 			"domain_restricted",       // access mode
-			userStore,
+			userStore.asStore(),
 		)
 	}
 
@@ -1522,7 +1523,7 @@ func TestGEExchange_ProvisioningAuth_DomainAllowed(t *testing.T) {
 			[]string{"allowed.com"},
 			[]string{"admin@hub.com"},
 			"domain_restricted",
-			userStore,
+			userStore.asStore(),
 		)
 	}
 
@@ -1566,7 +1567,7 @@ func TestGEExchange_ProvisioningAuth_InviteOnly_Rejected(t *testing.T) {
 			nil,                       // no domain restriction
 			[]string{"admin@hub.com"}, // admin emails
 			"invite_only",             // access mode
-			userStore,
+			userStore.asStore(),
 		)
 	}
 
@@ -1613,7 +1614,7 @@ func TestGEExchange_ProvisioningAuth_AdminBypass(t *testing.T) {
 			nil,                         // no domain restriction
 			[]string{"admin@gmail.com"}, // admin emails
 			"invite_only",               // access mode
-			userStore,
+			userStore.asStore(),
 		)
 	}
 
@@ -1954,9 +1955,7 @@ func TestGEExchange_RealValidator_IDTokenForceRefreshFailure_ExactBytes(t *testi
 	// Age the cache past forceRefresh's own 30s throttle, exactly like the
 	// validator-level force-refresh tests do.
 	gcv := validator.(*googleCredentialValidator)
-	gcv.jwksCache.mu.Lock()
-	gcv.jwksCache.fetchedAt = time.Now().Add(-1 * time.Minute)
-	gcv.jwksCache.mu.Unlock()
+	gcv.SetJWKSFetchedAtForTest(time.Now().Add(-1 * time.Minute))
 
 	body := fmt.Sprintf(`{"credential":%q,"credentialType":"id_token"}`, signIDToken(rotatedKP, validIDTokenClaims()))
 	w := httptest.NewRecorder()

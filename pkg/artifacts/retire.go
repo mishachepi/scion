@@ -95,7 +95,8 @@ func (s *Service) handleDeleteArtifact(w http.ResponseWriter, r *http.Request, i
 	}
 	// The delete applies only while the artifact is still homed where the
 	// authority was decided; after a concurrent move it answers 404.
-	switch _, err := b.store.DeleteArtifact(ctx, a.ID, DeleteOptions{Actor: s.callerActor(ctx, a, authority), ScopeRef: a.ScopeRef}); {
+	delRes, err := b.store.DeleteArtifact(ctx, a.ID, DeleteOptions{Actor: s.callerActor(ctx, a, authority), ScopeRef: a.ScopeRef})
+	switch {
 	case errors.Is(err, ErrNotFound):
 		s.logStewardPrecondition(r, logActionDelete, a, err)
 		writeNotFound(w)
@@ -104,8 +105,38 @@ func (s *Service) handleDeleteArtifact(w http.ResponseWriter, r *http.Request, i
 		writeError(w, http.StatusInternalServerError, "internal", "could not delete the artifact")
 	default:
 		s.logAllowed(r, logEntry{action: logActionDeleted, artifact: a, authority: authority})
+		notifier, _ := s.host.(ReviewRequestNotifier)
+		inbox, _ := s.host.(InboxNotifier)
+		inboxActive := inbox != nil && inbox.InboxHintsActive(ctx)
+		notifyArtifactDeleted(ctx, notifier, inbox, inboxActive, make(map[string]bool), a.ID, a.OwnerKind, a.OwnerRef, delRes)
 		w.Header().Set("Cache-Control", "private, no-store")
 		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+// notifyArtifactDeleted best-effort acknowledges unacked review-request
+// notifications for open requests removed with artifactID and sends inbox
+// invalidation hints (deduplicated through inboxHinted) for the user owner,
+// open request reviewers, and draft holders.
+func notifyArtifactDeleted(ctx context.Context, notifier ReviewRequestNotifier, inbox InboxNotifier, inboxActive bool, inboxHinted map[string]bool, artifactID, ownerKind, ownerRef string, delRes DeleteResult) {
+	hint := func(uid string) {
+		if !inboxActive || uid == "" || inboxHinted[uid] {
+			return
+		}
+		inboxHinted[uid] = true
+		inbox.InboxChanged(ctx, uid)
+	}
+	if ownerKind == PrincipalKindUser {
+		hint(ownerRef)
+	}
+	for _, uid := range delRes.OpenRequestReviewers {
+		if notifier != nil && uid != "" {
+			notifier.RequestClosed(ctx, artifactID, uid)
+		}
+		hint(uid)
+	}
+	for _, uid := range delRes.DraftHolders {
+		hint(uid)
 	}
 }
 
@@ -124,6 +155,12 @@ type ReconcileResult struct {
 	// Orphaned and Unorphaned count the artifacts marked and cleared.
 	Orphaned   int
 	Unorphaned int
+	// Transferred counts artifacts passed to a live eligible ancestor agent
+	// by the reconciler backstop (ptone/scion#9846).
+	Transferred int
+	// SuccessionErrors counts gone agent owners whose successor lookup or
+	// transfer failed transiently and were left unmarked for retry.
+	SuccessionErrors int
 }
 
 // CheckerError is ReconcileOwners' error when the host's PrincipalChecker
@@ -161,7 +198,7 @@ func ReconcileOwners(ctx context.Context, st Store, checker PrincipalChecker, no
 		log = discardLogger
 	}
 	res, err := reconcileOwners(ctx, st, checker, now, log)
-	if st != nil && checker != nil && (res.Orphaned+res.Unorphaned > 0 || err != nil) {
+	if st != nil && checker != nil && (res.Orphaned+res.Unorphaned+res.Transferred > 0 || res.SuccessionErrors > 0 || err != nil) {
 		logOwnerPass(ctx, log, res, err)
 	}
 	return res, err
@@ -198,6 +235,22 @@ func reconcileOwners(ctx context.Context, st Store, checker PrincipalChecker, no
 			gone := answered && !alive
 			switch {
 			case gone && o.Unmarked > 0:
+				if sr, ok := checker.(OwnerSuccessorResolver); ok && o.Kind == PrincipalKindAgent {
+					succ, found, serr := sr.ResolveOwnerSuccessor(ctx, o.Ref)
+					if serr != nil {
+						res.SuccessionErrors++
+						break
+					}
+					if found {
+						succ.Trigger = SuccessionTriggerReconciler
+						r, terr := TransferToSuccessor(ctx, st, succ, now, log)
+						res.Transferred += r.Transferred
+						if terr != nil {
+							res.SuccessionErrors++
+							break
+						}
+					}
+				}
 				n, err := markOwner(ctx, st, o, true, now, log)
 				res.Orphaned += n
 				if err != nil {
@@ -264,7 +317,7 @@ func logOwnerPass(ctx context.Context, log *slog.Logger, res ReconcileResult, er
 		slog.String(logKeyPrincipalKind, reconcilerActor.Kind), slog.String(logKeyPrincipalID, reconcilerActor.Ref),
 		slog.String(logKeyAuthority, reconcilerActor.Authority),
 		slog.Int(logKeyOwnersChecked, res.Owners), slog.Int(logKeyOrphanedCount, res.Orphaned),
-		slog.Int(logKeyUnorphanedCount, res.Unorphaned),
+		slog.Int(logKeyUnorphanedCount, res.Unorphaned), slog.Int(logKeyTransferredCount, res.Transferred),
 	}
 	if reason != "" {
 		attrs = append(attrs, slog.String(logKeyReason, reason))
@@ -272,16 +325,23 @@ func logOwnerPass(ctx context.Context, log *slog.Logger, res ReconcileResult, er
 	log.LogAttrs(ctx, level, "artifacts: "+logActionOwnerPass, attrs...)
 }
 
-// SweepExpired runs one expiry sweep (Store.SweepExpired) and writes one
-// decision log entry per artifact it deleted, and a summary when it deleted
-// any or failed. A nil log discards them. It returns how many it deleted.
-func SweepExpired(ctx context.Context, st Store, now time.Time, limit int, log *slog.Logger) (int, error) {
+// SweepExpired runs one expiry sweep (Store.SweepExpired), writes one
+// decision log entry per artifact it deleted, best-effort acknowledges
+// review-request notifications and sends inbox invalidation hints via host
+// (when non-nil), and logs a summary when it deleted any or failed. A nil
+// log discards them. It returns how many it deleted.
+func SweepExpired(ctx context.Context, st Store, host Host, now time.Time, limit int, log *slog.Logger) (int, error) {
 	if log == nil {
 		log = discardLogger
 	}
 	swept, err := st.SweepExpired(ctx, now, limit)
-	for _, ref := range swept {
-		writeSystemDecision(ctx, log, retentionActor, logEntry{action: logActionDeleted, artifact: &Artifact{ID: ref.ID, ScopeRef: ref.ScopeRef}})
+	notifier, _ := host.(ReviewRequestNotifier)
+	inbox, _ := host.(InboxNotifier)
+	inboxActive := inbox != nil && inbox.InboxHintsActive(ctx)
+	inboxHinted := make(map[string]bool)
+	for _, item := range swept {
+		writeSystemDecision(ctx, log, retentionActor, logEntry{action: logActionDeleted, artifact: &Artifact{ID: item.ID, ScopeRef: item.ScopeRef}})
+		notifyArtifactDeleted(ctx, notifier, inbox, inboxActive, inboxHinted, item.ID, item.OwnerKind, item.OwnerRef, item.DeleteResult)
 	}
 	if len(swept) > 0 || err != nil {
 		outcome, level := logOutcomeAllowed, slog.LevelInfo

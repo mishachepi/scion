@@ -119,6 +119,12 @@ type PluginEntry struct {
 	// "google_id_token". For Cloud Run, this is the service URL. For
 	// Kubernetes, this is the bridge's expected audience claim.
 	AuthAudience string `json:"auth_audience,omitempty" yaml:"auth_audience,omitempty" koanf:"auth_audience"`
+
+	// Surface is the optional conversation surface this broker plugin binds to
+	// (e.g. "slack", "discord", "telegram", "gchat", "teams", "native").
+	// When set, channel→surface resolution uses this value for this plugin
+	// instance before falling back to name-based mapping.
+	Surface string `json:"surface,omitempty" yaml:"surface,omitempty" koanf:"surface"`
 }
 
 // ResolvedDeploymentMode returns the deployment mode for this entry,
@@ -168,7 +174,9 @@ type PluginInfo struct {
 	Version string
 
 	// MinScionVersion is the minimum scion version this plugin targets.
-	// Scion logs a warning if the plugin targets a newer version.
+	// The hub health summary compares it against the fleet hub version and
+	// surfaces an integration_version_incompatible attention item when the hub
+	// is older.
 	MinScionVersion string
 
 	// ChannelID is the message channel identifier this broker plugin handles.

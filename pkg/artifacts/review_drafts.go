@@ -28,12 +28,17 @@ import (
 	"unicode/utf8"
 )
 
-// Durable review drafts (ptone/scion#7116, ptone/scion#8470). Each reviewer
-// principal may hold at most one saved draft per artifact, addressed strictly
-// by (artifact, caller principal) with optimistic integer revisions and no
-// administrator, steward, owner or publisher override. Draft writes skip
-// checkReview so in-progress work (including zero marks or edits outside
-// marks) is never stranded, and draft writes never notify the artifact owner.
+// Durable review drafts (ptone/scion#7116, ptone/scion#8470, ptone/scion#9309).
+// Each reviewer principal may hold at most one saved draft per artifact,
+// addressed strictly by (artifact, caller principal) with optimistic integer
+// revisions and no administrator, steward, owner or publisher override. Draft
+// content (body, note, marks, carried text, and base) is never revealed to
+// anyone other than its author. Under [D: draft-author-visibility] = (b),
+// publishers see only whether requested reviewers with an open review request
+// have a draft in progress (reviewState.draftsInProgress); unsolicited drafters
+// remain completely invisible. Draft writes skip checkReview so in-progress
+// work (including zero marks or edits outside marks) is never stranded, and
+// draft writes never notify the artifact owner.
 
 // FeatureReviewDrafts is the server-side experiment that gates the
 // review-draft routes. It equals experiments.ArtifactsReviewDrafts.
@@ -49,6 +54,12 @@ const (
 	// DraftTTL is how long an untouched review draft is kept after its last
 	// save (updated_at) before the maintenance reaper removes it.
 	DraftTTL = 30 * 24 * time.Hour
+	// ReviewRequestTTL is how long an open review request stays open after
+	// max(created_at, reminded_at) before the maintenance reaper expires it.
+	ReviewRequestTTL = 30 * 24 * time.Hour
+	// ReviewRequestClosedRetention is how long closed review request rows are
+	// kept after resolved_at before the maintenance reaper deletes them.
+	ReviewRequestClosedRetention = 90 * 24 * time.Hour
 
 	// maxReviewDraftRequestBytes caps the raw HTTP request body of PUT
 	// review-draft before JSON decoding (body + carried.body + JSON envelope).
@@ -71,6 +82,32 @@ const (
 
 // reviewDraftSegment is the path segment of the per-artifact review-draft routes.
 const reviewDraftSegment = "review-draft"
+
+// reviewDraftsSegment is the path segment of the caller's review-draft list route
+// (GET /api/v1/artifacts/review-drafts).
+const reviewDraftsSegment = "review-drafts"
+
+// ReviewDraftListResponse is the body of GET /api/v1/artifacts/review-drafts
+// (ptone/scion#8473). It carries metadata only for the caller's own saved
+// review drafts on artifacts the caller can still read and review; draft
+// bodies, notes, carried text, and inaccessible artifacts are never included.
+type ReviewDraftListResponse struct {
+	Drafts []ReviewDraftListItem `json:"drafts"`
+}
+
+// ReviewDraftListItem is one metadata-only entry in ReviewDraftListResponse.
+type ReviewDraftListItem struct {
+	ArtifactID string    `json:"artifactId"`
+	Title      string    `json:"title,omitempty"`
+	ScopeRef   string    `json:"scopeRef,omitempty"`
+	CurrentSeq int       `json:"currentSeq"`
+	Rev        int       `json:"rev"`
+	Base       int       `json:"base"`
+	Entry      string    `json:"entry"`
+	HasCarried bool      `json:"hasCarried,omitempty"`
+	SavedAt    time.Time `json:"savedAt"`
+	CreatedAt  time.Time `json:"createdAt"`
+}
 
 // ReviewDraftResponse is the body of GET /api/v1/artifacts/{id}/review-draft.
 // Draft is null when the caller has no saved draft on the artifact, keeping
@@ -125,14 +162,30 @@ type carriedDraftInput struct {
 }
 
 // ReapReviewDrafts runs one TTL reap pass (Store.ReapReviewDrafts at
-// now - DraftTTL) and writes a count-only summary entry to the artifact
-// decision log when any drafts were removed or an error occurred. It runs
-// whether or not FeatureReviewDrafts is enabled.
-func ReapReviewDrafts(ctx context.Context, st Store, now time.Time, limit int, log *slog.Logger) (int, error) {
+// now - DraftTTL), notifies each distinct user principal whose draft was
+// reaped when notifier is non-nil and has inbox hints active, and writes a
+// count-only summary entry to the artifact decision log when any drafts were
+// removed or an error occurred. It runs whether or not FeatureReviewDrafts is
+// enabled.
+func ReapReviewDrafts(ctx context.Context, st Store, notifier InboxNotifier, now time.Time, limit int, log *slog.Logger) (int, error) {
 	if log == nil {
 		log = discardLogger
 	}
-	reaped, err := st.ReapReviewDrafts(ctx, now.Add(-DraftTTL), limit)
+	keys, err := st.ReapReviewDrafts(ctx, now.Add(-DraftTTL), limit)
+	reaped := len(keys)
+	if reaped > 0 && notifier != nil && notifier.InboxHintsActive(ctx) {
+		seen := make(map[string]struct{}, reaped)
+		for _, k := range keys {
+			if k.PrincipalKind != PrincipalKindUser || k.PrincipalRef == "" {
+				continue
+			}
+			if _, ok := seen[k.PrincipalRef]; ok {
+				continue
+			}
+			seen[k.PrincipalRef] = struct{}{}
+			notifier.InboxChanged(ctx, k.PrincipalRef)
+		}
+	}
 	if reaped > 0 || err != nil {
 		outcome, level := logOutcomeAllowed, slog.LevelInfo
 		attrs := make([]slog.Attr, 0, 7)
@@ -190,7 +243,7 @@ type DraftAccessReapResult struct {
 // When any drafts were deleted or any error occurred, it writes one
 // count-only summary entry to the artifact decision log (never logging draft
 // bodies, notes or principal details).
-func ReapLostAccessReviewDrafts(ctx context.Context, st Store, auth RecipientAuthority, now time.Time, pageSize int, log *slog.Logger) (DraftAccessReapResult, error) {
+func ReapLostAccessReviewDrafts(ctx context.Context, st Store, auth RecipientAuthority, notifier InboxNotifier, now time.Time, pageSize int, log *slog.Logger) (DraftAccessReapResult, error) {
 	var res DraftAccessReapResult
 	if st == nil || auth == nil {
 		return res, nil
@@ -213,6 +266,17 @@ func ReapLostAccessReviewDrafts(ctx context.Context, st Store, auth RecipientAut
 		err     error
 	}
 	principals := make(map[string]resolvedPrincipal)
+
+	var hintedUsers map[string]struct{}
+	recordDeleted := func(k ReviewDraftKey) {
+		res.Deleted++
+		if k.PrincipalKind == PrincipalKindUser && k.PrincipalRef != "" {
+			if hintedUsers == nil {
+				hintedUsers = make(map[string]struct{})
+			}
+			hintedUsers[k.PrincipalRef] = struct{}{}
+		}
+	}
 
 	var (
 		after        *ReviewDraftKey
@@ -282,7 +346,7 @@ func ReapLostAccessReviewDrafts(ctx context.Context, st Store, auth RecipientAut
 					continue
 				}
 				if deleted {
-					res.Deleted++
+					recordDeleted(k)
 				}
 				continue
 			}
@@ -323,7 +387,7 @@ func ReapLostAccessReviewDrafts(ctx context.Context, st Store, auth RecipientAut
 				continue
 			}
 			if deleted {
-				res.Deleted++
+				recordDeleted(k)
 			}
 		}
 		if ctx.Err() != nil {
@@ -334,6 +398,12 @@ func ReapLostAccessReviewDrafts(ctx context.Context, st Store, auth RecipientAut
 		}
 		last := page[len(page)-1]
 		after = &last
+	}
+
+	if len(hintedUsers) > 0 && notifier != nil && notifier.InboxHintsActive(ctx) {
+		for uid := range hintedUsers {
+			notifier.InboxChanged(ctx, uid)
+		}
 	}
 
 	if res.Deleted > 0 || firstErr != nil {
@@ -354,6 +424,397 @@ func ReapLostAccessReviewDrafts(ctx context.Context, st Store, auth RecipientAut
 		log.LogAttrs(ctx, level, "artifacts: "+logActionDraftAccessReapPass, attrs...)
 	}
 	return res, firstErr
+}
+
+// ReviewRequestReapResult reports one review-request maintenance pass
+// (ptone/scion#9296, design §4.6 writer 7).
+type ReviewRequestReapResult struct {
+	// Checked is the number of open review requests inspected.
+	Checked int
+	// Expired is the number of open review requests transitioned to expired
+	// (either because 30 days elapsed since max(created_at, reminded_at) or
+	// because the reviewer can no longer review the artifact).
+	Expired int
+	// Purged is the number of closed review request rows deleted after the
+	// 90-day retention window past resolved_at.
+	Purged int
+	// Errors is the number of transient store, principal-resolution, or
+	// authorization errors encountered. Any request whose lookup errored is
+	// left open (fail safe).
+	Errors int
+}
+
+// ReapReviewRequests runs one review-request maintenance pass (design §4.6
+// writer 7):
+//  1. Walks open requests in (artifact_id, id) order. Any request open for at
+//     least ReviewRequestTTL (30 days) since max(created_at, reminded_at) is
+//     CAS-expired. Otherwise, when host implements RecipientAuthority,
+//     principalCanReview is evaluated and requests whose reviewer can no
+//     longer review (or whose artifact is gone) are CAS-expired. Lookup errors
+//     never close a request (fail safe).
+//  2. For each newly expired request, best-effort acknowledges the reviewer's
+//     unacked request notifications (ReviewRequestNotifier.RequestClosed) and
+//     emits an inbox invalidation hint (InboxNotifier.InboxChanged).
+//  3. Deletes up to pageSize closed rows whose resolved_at is at least
+//     ReviewRequestClosedRetention (90 days) in the past.
+//
+// It runs whether or not FeatureReviewRequests is enabled.
+func ReapReviewRequests(ctx context.Context, st Store, host Host, now time.Time, pageSize int, log *slog.Logger) (ReviewRequestReapResult, error) {
+	var res ReviewRequestReapResult
+	if st == nil {
+		return res, nil
+	}
+	if pageSize <= 0 {
+		pageSize = defaultDraftAccessReapPageSize
+	}
+	if log == nil {
+		log = discardLogger
+	}
+	var firstErr error
+	recordErr := func(err error) {
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+
+	auth, _ := host.(RecipientAuthority)
+	notifier, _ := host.(ReviewRequestNotifier)
+	inbox, _ := host.(InboxNotifier)
+	inboxActive := inbox != nil && inbox.InboxHintsActive(ctx)
+
+	type resolvedPrincipal struct {
+		subject RecipientSubject
+		err     error
+	}
+	principals := make(map[string]resolvedPrincipal)
+
+	var (
+		after        *ReviewRequestKey
+		curArtID     string
+		curArt       *Artifact
+		curArtGone   bool
+		curArtErr    error
+		grantsLoaded bool
+		grants       []Grant
+		grantsErr    error
+	)
+	loadCurGrants := func() ([]Grant, error) {
+		if !grantsLoaded {
+			grants, grantsErr = st.ListGrants(ctx, curArtID)
+			grantsLoaded = true
+		}
+		return grants, grantsErr
+	}
+
+	ttlCutoff := now.UTC().Add(-ReviewRequestTTL)
+
+	expireOne := func(rr ReviewRequest, reason string) {
+		expired, removedGrant, err := st.ExpireReviewRequest(ctx, rr.ArtifactID, rr.ID, rr.UpdatedAt, reason, now, &reconcilerActor)
+		if err != nil {
+			res.Errors++
+			recordErr(err)
+			return
+		}
+		if !expired {
+			return
+		}
+		res.Expired++
+		if rr.ArtifactID == curArtID {
+			grantsLoaded = false
+		}
+		if removedGrant != nil {
+			art := curArt
+			if rr.ArtifactID != curArtID || art == nil {
+				if loaded, aerr := st.GetArtifact(ctx, rr.ArtifactID); aerr == nil && loaded != nil {
+					art = loaded
+				} else {
+					art = &Artifact{ID: rr.ArtifactID}
+				}
+			}
+			writeSystemDecision(ctx, log, reconcilerActor, logEntry{
+				action:      logActionGrantRemoved,
+				artifact:    art,
+				subjectKind: removedGrant.SubjectKind,
+				subjectRef:  removedGrant.SubjectRef,
+				permission:  removedGrant.Permission,
+			})
+		}
+		if rr.ReviewerKind == PrincipalKindUser && rr.ReviewerRef != "" {
+			if notifier != nil {
+				notifier.RequestClosed(ctx, rr.ArtifactID, rr.ReviewerRef)
+			}
+			if inboxActive {
+				inbox.InboxChanged(ctx, rr.ReviewerRef)
+			}
+		}
+	}
+
+	for {
+		if err := ctx.Err(); err != nil {
+			recordErr(err)
+			break
+		}
+		page, err := st.ListOpenReviewRequests(ctx, after, pageSize)
+		if err != nil {
+			recordErr(err)
+			break
+		}
+		if len(page) == 0 {
+			break
+		}
+		for _, rr := range page {
+			if err := ctx.Err(); err != nil {
+				recordErr(err)
+				break
+			}
+			res.Checked++
+
+			lastActivity := rr.CreatedAt
+			if rr.RemindedAt != nil && rr.RemindedAt.After(lastActivity) {
+				lastActivity = *rr.RemindedAt
+			}
+			if !lastActivity.After(ttlCutoff) {
+				expireOne(rr, "ttl")
+				continue
+			}
+
+			if auth == nil {
+				continue
+			}
+
+			if rr.ArtifactID != curArtID {
+				curArtID = rr.ArtifactID
+				curArt = nil
+				curArtGone = false
+				curArtErr = nil
+				grantsLoaded = false
+				grants = nil
+				grantsErr = nil
+				a, aerr := st.GetArtifact(ctx, rr.ArtifactID)
+				switch {
+				case errors.Is(aerr, ErrNotFound):
+					curArtGone = true
+				case aerr != nil:
+					curArtErr = aerr
+				default:
+					curArt = a
+				}
+			}
+			if curArtErr != nil {
+				res.Errors++
+				recordErr(curArtErr)
+				continue
+			}
+			if curArtGone {
+				expireOne(rr, "artifact_deleted")
+				continue
+			}
+
+			var subject RecipientSubject
+			if rr.ReviewerKind != "" && rr.ReviewerRef != "" {
+				pref := PrincipalRef(rr.ReviewerKind, rr.ReviewerRef)
+				rp, cached := principals[pref]
+				if !cached {
+					sub, rerr := auth.ResolveRecipient(ctx, rr.ReviewerKind, rr.ReviewerRef)
+					rp = resolvedPrincipal{subject: sub, err: rerr}
+					if len(principals) >= maxDraftAccessPrincipalCache {
+						clear(principals)
+					}
+					principals[pref] = rp
+				}
+				if rp.err != nil {
+					res.Errors++
+					recordErr(rp.err)
+					continue
+				}
+				subject = rp.subject
+			}
+
+			canReview, rerr := principalCanReview(ctx, subject, curArt, rr.ReviewerKind, rr.ReviewerRef, now, loadCurGrants)
+			if rerr != nil {
+				res.Errors++
+				recordErr(rerr)
+				continue
+			}
+			if !canReview {
+				expireOne(rr, "lost_access")
+			}
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		if len(page) < pageSize {
+			break
+		}
+		last := page[len(page)-1]
+		after = &ReviewRequestKey{ArtifactID: last.ArtifactID, ID: last.ID}
+	}
+
+	if ctx.Err() == nil {
+		purged, err := st.PurgeClosedReviewRequests(ctx, now.UTC().Add(-ReviewRequestClosedRetention), pageSize)
+		if err != nil {
+			res.Errors++
+			recordErr(err)
+		} else {
+			res.Purged = purged
+		}
+	}
+
+	if res.Expired > 0 || res.Purged > 0 || firstErr != nil {
+		outcome, level := logOutcomeAllowed, slog.LevelInfo
+		attrs := make([]slog.Attr, 0, 7)
+		if firstErr != nil {
+			outcome, level = logOutcomeError, slog.LevelWarn
+			attrs = append(attrs, slog.String(logKeyReason, logReasonStoreError))
+		}
+		attrs = append(attrs,
+			slog.String(logKeyAction, logActionReviewRequestReapPass),
+			slog.String(logKeyOutcome, outcome),
+			slog.String(logKeyPrincipalKind, reconcilerActor.Kind),
+			slog.String(logKeyPrincipalID, reconcilerActor.Ref),
+			slog.String(logKeyAuthority, reconcilerActor.Authority),
+			slog.Int(logKeyCount, res.Expired+res.Purged),
+		)
+		log.LogAttrs(ctx, level, "artifacts: "+logActionReviewRequestReapPass, attrs...)
+	}
+	return res, firstErr
+}
+
+// handleListReviewDrafts implements GET /api/v1/artifacts/review-drafts
+// (ptone/scion#8473): returns metadata only for the caller's own saved review
+// drafts, newest save first, omitting any artifact that is missing, expired,
+// unreadable, or no longer reviewable by the caller so no titles or metadata
+// of inaccessible artifacts leak.
+func (s *Service) handleListReviewDrafts(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if !s.featureEnabled(ctx, FeatureReviewDrafts) {
+		writeNotFound(w)
+		return
+	}
+	if !isRead(r.Method) {
+		writeMethodNotAllowed(w, http.MethodGet, http.MethodHead)
+		return
+	}
+	b, ok := s.backend()
+	if !ok {
+		writeBackendUnavailable(w, b, "artifact storage is not configured")
+		return
+	}
+	host := newMemoHost(s.host)
+	kind, ref, _, ok := host.Principal(ctx)
+	if !ok {
+		w.Header().Set("Cache-Control", "private, no-store")
+		writeJSON(w, http.StatusOK, ReviewDraftListResponse{Drafts: []ReviewDraftListItem{}})
+		return
+	}
+	rows, err := b.store.ListReviewDraftsByPrincipal(ctx, kind, ref)
+	if err != nil {
+		slog.ErrorContext(ctx, "artifacts: list review drafts failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal", "could not list review drafts")
+		return
+	}
+	if len(rows) == 0 {
+		w.Header().Set("Cache-Control", "private, no-store")
+		writeJSON(w, http.StatusOK, ReviewDraftListResponse{Drafts: []ReviewDraftListItem{}})
+		return
+	}
+
+	// Batch-fetch live artifacts in chunks of MaxGrantsForIDs (typically 1
+	// query, since MaxDraftsPerPrincipal <= MaxGrantsForIDs).
+	artIDs := make([]string, len(rows))
+	for i, row := range rows {
+		artIDs[i] = row.ArtifactID
+	}
+	artsByID := make(map[string]*Artifact, len(rows))
+	for start := 0; start < len(artIDs); start += MaxGrantsForIDs {
+		end := min(start+MaxGrantsForIDs, len(artIDs))
+		batch, err := b.store.GetArtifacts(ctx, artIDs[start:end])
+		if err != nil {
+			slog.ErrorContext(ctx, "artifacts: batch get artifacts for review draft list failed", "error", err)
+			writeError(w, http.StatusInternalServerError, "internal", "could not list review drafts")
+			return
+		}
+		for id, a := range batch {
+			artsByID[id] = a
+		}
+	}
+
+	// Lazily batch-load grants for all live candidate artifacts on first need.
+	var (
+		grantsLoaded bool
+		grantsByID   map[string][]Grant
+		grantsErr    error
+	)
+	loadAllGrants := func() error {
+		if grantsLoaded {
+			return grantsErr
+		}
+		grantsLoaded = true
+		liveIDs := make([]string, 0, len(artsByID))
+		for _, row := range rows {
+			if _, ok := artsByID[row.ArtifactID]; ok {
+				liveIDs = append(liveIDs, row.ArtifactID)
+			}
+		}
+		grantsByID = make(map[string][]Grant, len(liveIDs))
+		for start := 0; start < len(liveIDs); start += MaxGrantsForIDs {
+			end := min(start+MaxGrantsForIDs, len(liveIDs))
+			batch, err := b.store.ListGrantsFor(ctx, liveIDs[start:end])
+			if err != nil {
+				grantsErr = err
+				return err
+			}
+			for id, gs := range batch {
+				grantsByID[id] = gs
+			}
+		}
+		return nil
+	}
+
+	now := time.Now()
+	items := make([]ReviewDraftListItem, 0, len(rows))
+	for _, row := range rows {
+		a, ok := artsByID[row.ArtifactID]
+		if !ok {
+			continue
+		}
+		artID := a.ID
+		loadGrants := func() ([]Grant, error) {
+			if err := loadAllGrants(); err != nil {
+				return nil, err
+			}
+			return grantsByID[artID], nil
+		}
+		if !canReadWithAt(ctx, host, a, now, loadGrants) {
+			if grantsErr != nil {
+				writeGrantsReadFailed(w, r, grantsErr)
+				return
+			}
+			continue
+		}
+		access, err := canWriteWith(ctx, host, a, now, host.Permits(ctx, a.ScopeRef, PermissionCreate), loadGrants)
+		if err != nil {
+			writeGrantsReadFailed(w, r, err)
+			return
+		}
+		if access == accessNone {
+			continue
+		}
+		items = append(items, ReviewDraftListItem{
+			ArtifactID: a.ID,
+			Title:      a.Title,
+			ScopeRef:   a.ScopeRef,
+			CurrentSeq: a.CurrentSeq,
+			Rev:        row.Rev,
+			Base:       row.BaseSeq,
+			Entry:      row.EntryPath,
+			HasCarried: row.HasCarried,
+			SavedAt:    row.UpdatedAt,
+			CreatedAt:  row.CreatedAt,
+		})
+	}
+	w.Header().Set("Cache-Control", "private, no-store")
+	writeJSON(w, http.StatusOK, ReviewDraftListResponse{Drafts: items})
 }
 
 // handleReviewDraft implements GET, PUT and DELETE
@@ -475,6 +936,9 @@ func (s *Service) handleDeleteReviewDraft(w http.ResponseWriter, r *http.Request
 	}
 	if deleted {
 		s.logVersion(r, logActionReviewDraftDeleted, a, 0, access)
+		if kind == PrincipalKindUser {
+			s.notifyInboxChanged(ctx, ref)
+		}
 	}
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.WriteHeader(http.StatusNoContent)
@@ -528,7 +992,7 @@ func (s *Service) handlePutReviewDraft(w http.ResponseWriter, r *http.Request, b
 		carriedBody = &cs
 	}
 
-	stored, err := b.store.PutReviewDraft(ctx, ReviewDraft{
+	stored, created, err := b.store.PutReviewDraft(ctx, ReviewDraft{
 		ArtifactID:     a.ID,
 		PrincipalKind:  kind,
 		PrincipalRef:   ref,
@@ -545,6 +1009,9 @@ func (s *Service) handlePutReviewDraft(w http.ResponseWriter, r *http.Request, b
 	case errors.As(err, &conflict):
 		writeDraftConflict(w, conflict)
 		return
+	case errors.Is(err, ErrNotFound):
+		writeNotFound(w)
+		return
 	case errors.Is(err, ErrTooManyDrafts):
 		writeError(w, http.StatusTooManyRequests, CodeTooManyDrafts,
 			fmt.Sprintf("you have %d saved draft reviews; submit or discard some", MaxDraftsPerPrincipal))
@@ -553,6 +1020,9 @@ func (s *Service) handlePutReviewDraft(w http.ResponseWriter, r *http.Request, b
 		slog.ErrorContext(ctx, "artifacts: save review draft failed", "error", err)
 		writeError(w, http.StatusInternalServerError, "internal", "could not save the review draft")
 		return
+	}
+	if created && kind == PrincipalKindUser {
+		s.notifyInboxChanged(ctx, ref)
 	}
 	writeJSON(w, http.StatusOK, PutReviewDraftResponse{
 		Rev:        stored.Rev,

@@ -19,12 +19,14 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/scim"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/trigger"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
@@ -109,6 +111,18 @@ func adminModeMiddleware(state *MaintenanceState) func(http.Handler) http.Handle
 				return
 			}
 
+			// SCIM 2.0 endpoints must return RFC 7644 application/scim+json
+			// 503 with Retry-After during maintenance mode so IdP provisioning
+			// engines back off and retry.
+			if isSCIMPath(r.URL.Path) {
+				w.Header().Set("Retry-After", strconv.Itoa(shutdownRetryAfterSeconds))
+				scim.WriteError(w, &scim.ProtocolError{
+					Status: http.StatusServiceUnavailable,
+					Detail: state.Message(),
+				})
+				return
+			}
+
 			// Allow unauthenticated public settings GET so /login JS boot, Vite
 			// dev, and CLI auth login can read branding during maintenance mode.
 			if r.Method == http.MethodGet && r.URL.Path == "/api/v1/settings/public" {
@@ -148,6 +162,46 @@ func adminModeMiddleware(state *MaintenanceState) func(http.Handler) http.Handle
 	}
 }
 
+// isMaintenanceBypassRoute reports whether path is exempt from the web
+// maintenance-mode gate, applying the same escaped/decoded path normalization
+// as isPublicRoute so middleware classification agrees with http.ServeMux.
+func isMaintenanceBypassRoute(path string) bool {
+	raw, decoded, ok := normalizePublicRoutePath(path)
+	if !ok {
+		return false
+	}
+	// Allow Hub API and SCIM 2.0 routes through — they have their own admin
+	// mode middleware via the Hub's applyMiddleware chain.
+	if strings.HasPrefix(raw, "/api/v1/") || raw == "/scim/v2" || strings.HasPrefix(raw, "/scim/v2/") {
+		return true
+	}
+	if strings.Contains(decoded, "\\") || cleanStaticPath(decoded) != decoded {
+		return false
+	}
+	switch {
+	case strings.HasPrefix(raw, "/auth/") || raw == "/login":
+		// Allow auth routes so admins can log in.
+		return true
+	case raw == "/healthz":
+		// Allow health checks.
+		return true
+	case (isStaticAssetPath(raw) && isStaticAssetPath(decoded)) || strings.HasPrefix(raw, "/brand/") || isAppIconPath(raw):
+		// Allow static assets and branding assets (required for login and maintenance pages).
+		return true
+	default:
+		return false
+	}
+}
+
+// isMaintenanceBypassRequest reports whether r targets a maintenance-exempt
+// web route, checking the escaped request path that http.ServeMux routes on.
+func isMaintenanceBypassRequest(r *http.Request) bool {
+	if r == nil || r.URL == nil {
+		return false
+	}
+	return isMaintenanceBypassRoute(r.URL.EscapedPath())
+}
+
 // adminModeWebMiddleware restricts web frontend access to admin users only
 // when maintenance mode is enabled. Auth routes and health checks are always
 // allowed through so admins can log in. Non-admin users see a self-contained
@@ -159,29 +213,7 @@ func (ws *WebServer) adminModeWebMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		path := r.URL.Path
-
-		// Allow auth routes so admins can log in.
-		if strings.HasPrefix(path, "/auth/") || path == "/login" {
-			next.ServeHTTP(w, r)
-			return
-		}
-
-		// Allow health checks.
-		if path == "/healthz" {
-			next.ServeHTTP(w, r)
-			return
-		}
-
-		// Allow static assets and branding assets (required for login and maintenance pages).
-		if isStaticAssetPath(path) || strings.HasPrefix(path, "/brand/") || isAppIconPath(path) {
-			next.ServeHTTP(w, r)
-			return
-		}
-
-		// Allow Hub API routes through — they have their own admin mode
-		// middleware via the Hub's applyMiddleware chain.
-		if strings.HasPrefix(path, "/api/v1/") {
+		if isMaintenanceBypassRequest(r) {
 			next.ServeHTTP(w, r)
 			return
 		}

@@ -43,15 +43,21 @@ type messageTestState struct {
 	allChanged   bool
 	bodyFile     string
 	rawChanged   bool
+	attach       []string
 }
 
 func saveMessageTestState() messageTestState {
+	var attachCopy []string
+	if msgAttach != nil {
+		attachCopy = append([]string(nil), msgAttach...)
+	}
 	return messageTestState{
 		projectPath:  projectPath,
 		bcastChanged: messageCmd.Flags().Lookup("broadcast").Changed,
 		allChanged:   messageCmd.Flags().Lookup("all").Changed,
 		bodyFile:     msgBodyFile,
 		rawChanged:   messageCmd.Flags().Lookup("raw").Changed,
+		attach:       attachCopy,
 	}
 }
 
@@ -61,6 +67,7 @@ func (s messageTestState) restore() {
 	messageCmd.Flags().Lookup("all").Changed = s.allChanged
 	msgBodyFile = s.bodyFile
 	messageCmd.Flags().Lookup("raw").Changed = s.rawChanged
+	msgAttach = s.attach
 }
 
 // messageMockServer creates a mock Hub server that handles project-scoped
@@ -94,32 +101,6 @@ func newMessageMockHubServer(t *testing.T, projectID string, runningAgents []hub
 			// List agents endpoint
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{
 				"agents": runningAgents,
-			})
-
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/projects/"+projectID+"/broadcast":
-			var body struct {
-				StructuredMessage *messages.StructuredMessage `json:"structured_message"`
-				Interrupt         bool                        `json:"interrupt"`
-			}
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			for _, a := range runningAgents {
-				sm := sentMessage{
-					AgentName:     a.Name,
-					StructuredMsg: body.StructuredMessage,
-					Interrupt:     body.Interrupt,
-				}
-				if body.StructuredMessage != nil {
-					sm.Message = body.StructuredMessage.Msg
-				}
-				mu.Lock()
-				sent = append(sent, sm)
-				mu.Unlock()
-			}
-			_ = json.NewEncoder(w).Encode(map[string]interface{}{
-				"status":   "accepted",
-				"total":    len(runningAgents),
-				"targeted": len(runningAgents),
-				"skipped":  0,
 			})
 
 		case r.Method == http.MethodPost:
@@ -710,13 +691,15 @@ func TestAttachFlagValidation_NonExistentFile(t *testing.T) {
 	orig := saveMessageTestState()
 	defer orig.restore()
 
-	msgAttach = []string{"/workspace/this-file-does-not-exist-xyz.go"}
+	work, _ := withTempAttachmentDirs(t)
+	msgAttach = []string{filepath.Join(work, "this-file-does-not-exist-xyz.go")}
 	defer func() { msgAttach = nil }()
 
 	// Today's path checks run once the hub's probe answers "legacy"
 	// (or refuses it); they are tested directly.
 	err := validateStagedAttachmentPaths(msgAttach)
 	require.Error(t, err)
+	assert.ErrorIs(t, err, os.ErrNotExist)
 	assert.Contains(t, err.Error(), "this-file-does-not-exist-xyz.go")
 	assert.Contains(t, err.Error(), "attachment")
 }
@@ -725,7 +708,11 @@ func TestAttachFlagValidation_OutsideAllowedRoots(t *testing.T) {
 	orig := saveMessageTestState()
 	defer orig.restore()
 
-	msgAttach = []string{"/etc/passwd"}
+	work, _ := withTempAttachmentDirs(t)
+	outside := filepath.Join(filepath.Dir(work), "outside.txt")
+	require.NoError(t, os.WriteFile(outside, []byte("secret"), 0644))
+
+	msgAttach = []string{outside}
 	defer func() { msgAttach = nil }()
 
 	err := validateStagedAttachmentPaths(msgAttach)
@@ -807,10 +794,9 @@ func TestSendGroupMessageViaHub(t *testing.T) {
 		assert.Equal(t, "group hello", s.Message)
 		require.NotNil(t, s.StructuredMsg)
 		assert.NotEmpty(t, s.StructuredMsg.Metadata["group_id"])
-		// Verify group-set type and recipients are set
+		// Verify group-set type is set and hub-internal Recipients is not serialized on the wire.
 		assert.Equal(t, messages.TypeGroupSet, s.StructuredMsg.Type, "group message type should be group-set")
-		assert.NotEmpty(t, s.StructuredMsg.Recipients, "group message should have recipients populated")
-		assert.True(t, messages.IsGroupRecipient(s.StructuredMsg.Recipients), "recipients should be a valid group[] string")
+		assert.Empty(t, s.StructuredMsg.Recipients, "recipients is hub-internal and must not be serialized on the wire")
 	}
 	assert.ElementsMatch(t, []string{"agent-a", "agent-b"}, names)
 }
@@ -980,64 +966,83 @@ func TestBareEmailRecipientAutoPrefix(t *testing.T) {
 }
 
 func TestResolveAttachmentPath(t *testing.T) {
+	work, scratchpad := withTempAttachmentDirs(t)
+	volumes := filepath.Dir(scratchpad)
+	base := filepath.Dir(work)
+
 	tests := []struct {
 		name string
 		path string
 		want string
 	}{
 		{
-			name: "relative path resolves to /workspace",
-			path: "src/main.go",
-			want: "/workspace/src/main.go",
+			name: "relative path resolves to workspace root",
+			path: filepath.Join("src", "main.go"),
+			want: filepath.Join(work, "src", "main.go"),
 		},
 		{
-			name: "bare filename resolves to /workspace",
+			name: "bare filename resolves to workspace root",
 			path: "file.txt",
-			want: "/workspace/file.txt",
+			want: filepath.Join(work, "file.txt"),
 		},
 		{
-			name: "absolute path under /workspace is accepted",
-			path: "/workspace/pkg/api/types.go",
-			want: "/workspace/pkg/api/types.go",
+			name: "absolute path under workspace root is accepted",
+			path: filepath.Join(work, "pkg", "api", "types.go"),
+			want: filepath.Join(work, "pkg", "api", "types.go"),
 		},
 		{
-			name: "absolute path under /scion-volumes is accepted",
-			path: "/scion-volumes/scratchpad/notes.md",
-			want: "/scion-volumes/scratchpad/notes.md",
+			name: "absolute path under volumes root is accepted",
+			path: filepath.Join(scratchpad, "notes.md"),
+			want: filepath.Join(scratchpad, "notes.md"),
 		},
 		{
 			name: "absolute path outside allowed roots is filtered",
-			path: "/etc/shadow",
+			path: filepath.Join(base, "etc", "shadow"),
 			want: "",
 		},
 		{
 			name: "absolute path outside allowed roots - tmp",
-			path: "/tmp/secret.txt",
+			path: filepath.Join(base, "tmp", "secret.txt"),
 			want: "",
 		},
 		{
 			name: "path with dot-dot traversal outside workspace is filtered",
-			path: "/workspace/../etc/passwd",
+			path: work + filepath.FromSlash("/../etc/passwd"),
 			want: "",
 		},
 		{
 			name: "relative path with dot-dot staying inside workspace",
-			path: "pkg/../cmd/message.go",
-			want: "/workspace/cmd/message.go",
+			path: filepath.FromSlash("pkg/../cmd/message.go"),
+			want: filepath.Join(work, "cmd", "message.go"),
 		},
 		{
 			name: "path with workspace prefix but different directory is filtered",
-			path: "/workspace-evil/secret.txt",
+			path: filepath.Join(work+"-evil", "secret.txt"),
 			want: "",
 		},
 		{
-			name: "path with scion-volumes prefix but different directory is filtered",
-			path: "/scion-volumes-other/data.txt",
+			name: "path with volumes prefix but different directory is filtered",
+			path: filepath.Join(volumes+"-other", "data.txt"),
 			want: "",
+		},
+		{
+			name: "exact workspace root is accepted",
+			path: work,
+			want: work,
+		},
+		{
+			name: "exact volumes root is accepted",
+			path: volumes,
+			want: volumes,
 		},
 		{
 			name: "path with workspace prefix no separator is filtered",
-			path: "/workspacefoo",
+			path: work + "foo",
+			want: "",
+		},
+		{
+			name: "root-relative slash path outside allowed roots is filtered",
+			path: "/pkg/api/types.go",
 			want: "",
 		},
 	}
@@ -1048,6 +1053,38 @@ func TestResolveAttachmentPath(t *testing.T) {
 			assert.Equal(t, tc.want, got)
 		})
 	}
+}
+
+func TestResolveAttachmentPath_Symlinks(t *testing.T) {
+	work, _ := withTempAttachmentDirs(t)
+	base := filepath.Dir(work)
+
+	inFile := filepath.Join(work, "real.txt")
+	require.NoError(t, os.WriteFile(inFile, []byte("ok"), 0o644))
+	outDir := filepath.Join(base, "outside")
+	outSubDir := filepath.Join(outDir, "sub")
+	require.NoError(t, os.MkdirAll(outSubDir, 0o755))
+	outFile := filepath.Join(outDir, "secret.txt")
+	require.NoError(t, os.WriteFile(outFile, []byte("secret"), 0o644))
+
+	linkIn := filepath.Join(work, "link-in.txt")
+	require.NoError(t, os.Symlink(inFile, linkIn))
+	linkOut := filepath.Join(work, "link-out.txt")
+	require.NoError(t, os.Symlink(outFile, linkOut))
+	dangling := filepath.Join(work, "dangling.txt")
+	require.NoError(t, os.Symlink(filepath.Join(outDir, "missing.txt"), dangling))
+	linkOutDir := filepath.Join(work, "link-out-dir")
+	require.NoError(t, os.Symlink(outDir, linkOutDir))
+	linkOutSub := filepath.Join(work, "link-out-sub")
+	require.NoError(t, os.Symlink(outSubDir, linkOutSub))
+
+	assert.Equal(t, inFile, resolveAttachmentPath(linkIn))
+	assert.Equal(t, "", resolveAttachmentPath(linkOut))
+	assert.Equal(t, "", resolveAttachmentPath(dangling))
+	assert.Equal(t, "", resolveAttachmentPath(filepath.Join(linkOutDir, "nonexistent.txt")))
+	// Construct without filepath.Join/filepath.Clean so ".." is preserved across the symlink.
+	dotDotEscape := linkOutSub + string(filepath.Separator) + ".." + string(filepath.Separator) + "secret.txt"
+	assert.Equal(t, "", resolveAttachmentPath(dotDotEscape))
 }
 
 func TestCopyFile(t *testing.T) {
@@ -1474,6 +1511,37 @@ func TestSendMessageViaHub_NumericAndHexTokensNotReportedAsMissingAgents(t *test
 	hubCtx := &HubContext{Client: client, Endpoint: server.URL, ProjectID: projectID}
 
 	body := "checked @10 items from @5aaf533a and @847772c4cf1e6e1a692cb12ebd06c718ebcb7d4e with @alice."
+	stderr := captureStderr(t, func() {
+		err = sendMessageViaHub(hubCtx, "primary-agent", body, false, false)
+	})
+	require.NoError(t, err)
+	require.Contains(t, stderr, "Mention notification sent to @alice.")
+	require.NotContains(t, stderr, "is not an agent in this project; no agent was notified.")
+	require.Len(t, *sent, 1)
+	require.Equal(t, []string{"alice"}, (*sent)[0].Mentions)
+}
+
+// TestSendMessageViaHub_HyphenPrefixedTokensNotReportedAsMissingAgents reproduces
+// ptone/scion#11240: prose such as "@-mentioning" must not be parsed as an agent
+// mention or trigger "is not an agent in this project" notes, while valid agent
+// mentions in the same message still resolve.
+func TestSendMessageViaHub_HyphenPrefixedTokensNotReportedAsMissingAgents(t *testing.T) {
+	orig := saveMessageTestState()
+	defer orig.restore()
+
+	projectID := "project-msg-hyphen-mentions"
+	agents := []hubclient.Agent{
+		{Name: "primary-agent", Slug: "primary-agent", Status: "running"},
+		{Name: "alice", Slug: "alice", Status: "running"},
+	}
+	server, sent := newMessageMockHubServer(t, projectID, agents)
+	defer server.Close()
+
+	client, err := hubclient.New(server.URL)
+	require.NoError(t, err)
+	hubCtx := &HubContext{Client: client, Endpoint: server.URL, ProjectID: projectID}
+
+	body := "avoid @-mentioning or @--flag when pinging @alice."
 	stderr := captureStderr(t, func() {
 		err = sendMessageViaHub(hubCtx, "primary-agent", body, false, false)
 	})
@@ -3405,4 +3473,292 @@ func TestSendMessage_DeferredMentionPrintsBeforeConfirmation(t *testing.T) {
 				"the deferred confirmation must be the last line")
 		})
 	}
+}
+
+func TestSendGroupMessageViaHub_HumanMentionsSuppressed(t *testing.T) {
+	orig := saveMessageTestState()
+	defer orig.restore()
+	t.Setenv("SCION_AGENT_NAME", "sender-agent")
+
+	projectID := "project-msg-3343-group"
+	agents := []hubclient.Agent{
+		{Name: "agent-a", Slug: "agent-a", Status: "running"},
+		{Name: "agent-b", Slug: "agent-b", Status: "running"},
+	}
+	server, _ := newMessageMockHubServer(t, projectID, agents)
+	defer server.Close()
+
+	client, err := hubclient.New(server.URL)
+	require.NoError(t, err)
+	hubCtx := &HubContext{Client: client, Endpoint: server.URL, ProjectID: projectID}
+
+	recipients := []messages.GroupRecipient{
+		{Kind: messages.RecipientAgent, Name: "agent-a"},
+		{Kind: messages.RecipientUser, Name: "alice@example.com"},
+	}
+
+	var sendErr error
+	out := captureCombinedOutput(t, func() {
+		sendErr = sendGroupMessageViaHub(hubCtx, recipients, "cc @alice @alice@example.com @bob@example.com @totally-unknown", false)
+	})
+	require.NoError(t, sendErr)
+
+	assert.NotContains(t, out, "Note: @alice is not an agent")
+	assert.NotContains(t, out, "Note: @alice@example.com is not an agent")
+	assert.NotContains(t, out, "Note: @bob@example.com is not an agent")
+	assert.Contains(t, out, "Note: @totally-unknown is not an agent in this project; no agent was notified.")
+	assert.Equal(t, "Group send complete: 2/2 accepted.", lastLine(out))
+}
+
+func TestSendGroupMessageViaHub_CollisionAndTargetMixes(t *testing.T) {
+	countMentionsTo := func(sent []sentMessage, agentName string) int {
+		n := 0
+		for _, sm := range sent {
+			if sm.AgentName == agentName && sm.StructuredMsg != nil && sm.StructuredMsg.Type == messages.TypeMention {
+				n++
+			}
+		}
+		return n
+	}
+
+	t.Run("local_part_collides_with_agent_slug", func(t *testing.T) {
+		orig := saveMessageTestState()
+		defer orig.restore()
+		t.Setenv("SCION_AGENT_NAME", "sender-agent")
+
+		projectID := "project-msg-3343-collide-local"
+		agents := []hubclient.Agent{
+			{Name: "agent-a", Slug: "agent-a", Status: "running"},
+			{Name: "alice", Slug: "alice", Status: "running"},
+		}
+		server, sent := newMessageMockHubServer(t, projectID, agents)
+		defer server.Close()
+
+		client, err := hubclient.New(server.URL)
+		require.NoError(t, err)
+		hubCtx := &HubContext{Client: client, Endpoint: server.URL, ProjectID: projectID}
+
+		recipients := []messages.GroupRecipient{
+			{Kind: messages.RecipientAgent, Name: "agent-a"},
+			{Kind: messages.RecipientUser, Name: "alice@example.com"},
+		}
+
+		var sendErr error
+		out := captureCombinedOutput(t, func() {
+			sendErr = sendGroupMessageViaHub(hubCtx, recipients, "please review @alice @alice@example.com @bob@example.com @totally-unknown", false)
+		})
+		require.NoError(t, sendErr)
+
+		assert.Equal(t, 1, countMentionsTo(*sent, "alice"), "colliding agent slug 'alice' must receive TypeMention notification")
+		assert.NotContains(t, out, "Note: @alice is not an agent")
+		assert.NotContains(t, out, "Note: @alice@example.com is not an agent")
+		assert.NotContains(t, out, "Note: @bob@example.com is not an agent")
+		assert.Contains(t, out, "Note: @totally-unknown is not an agent in this project; no agent was notified.")
+	})
+
+	t.Run("full_email_collides_with_agent_slug", func(t *testing.T) {
+		orig := saveMessageTestState()
+		defer orig.restore()
+		t.Setenv("SCION_AGENT_NAME", "sender-agent")
+
+		projectID := "project-msg-3343-collide-email"
+		agents := []hubclient.Agent{
+			{Name: "agent-a", Slug: "agent-a", Status: "running"},
+			{Name: "alice@example.com", Slug: "alice@example.com", Status: "running"},
+		}
+		server, sent := newMessageMockHubServer(t, projectID, agents)
+		defer server.Close()
+
+		client, err := hubclient.New(server.URL)
+		require.NoError(t, err)
+		hubCtx := &HubContext{Client: client, Endpoint: server.URL, ProjectID: projectID}
+
+		recipients := []messages.GroupRecipient{
+			{Kind: messages.RecipientAgent, Name: "agent-a"},
+			{Kind: messages.RecipientUser, Name: "alice@example.com"},
+		}
+
+		var sendErr error
+		out := captureCombinedOutput(t, func() {
+			sendErr = sendGroupMessageViaHub(hubCtx, recipients, "cc @alice@example.com @totally-unknown", false)
+		})
+		require.NoError(t, sendErr)
+
+		assert.Equal(t, 1, countMentionsTo(*sent, "alice@example.com"), "colliding agent slug equal to full email must receive TypeMention notification")
+		assert.Contains(t, out, "Note: @totally-unknown is not an agent in this project; no agent was notified.")
+	})
+
+	t.Run("two_users_same_local_part_no_colliding_agent", func(t *testing.T) {
+		orig := saveMessageTestState()
+		defer orig.restore()
+		t.Setenv("SCION_AGENT_NAME", "sender-agent")
+
+		projectID := "project-msg-3343-dup-local-none"
+		agents := []hubclient.Agent{
+			{Name: "agent-a", Slug: "agent-a", Status: "running"},
+		}
+		server, _ := newMessageMockHubServer(t, projectID, agents)
+		defer server.Close()
+
+		client, err := hubclient.New(server.URL)
+		require.NoError(t, err)
+		hubCtx := &HubContext{Client: client, Endpoint: server.URL, ProjectID: projectID}
+
+		recipients := []messages.GroupRecipient{
+			{Kind: messages.RecipientAgent, Name: "agent-a"},
+			{Kind: messages.RecipientUser, Name: "sam@one.example"},
+			{Kind: messages.RecipientUser, Name: "sam@two.example"},
+		}
+
+		var sendErr error
+		out := captureCombinedOutput(t, func() {
+			sendErr = sendGroupMessageViaHub(hubCtx, recipients, "cc @sam @sam@one.example @sam@two.example @totally-unknown", false)
+		})
+		require.NoError(t, sendErr)
+
+		assert.NotContains(t, out, "Note: @sam is not an agent")
+		assert.NotContains(t, out, "Note: @sam@one.example is not an agent")
+		assert.NotContains(t, out, "Note: @sam@two.example is not an agent")
+		assert.Contains(t, out, "Note: @totally-unknown is not an agent in this project; no agent was notified.")
+	})
+
+	t.Run("two_users_same_local_part_collides_with_agent", func(t *testing.T) {
+		orig := saveMessageTestState()
+		defer orig.restore()
+		t.Setenv("SCION_AGENT_NAME", "sender-agent")
+
+		projectID := "project-msg-3343-dup-local-collide"
+		agents := []hubclient.Agent{
+			{Name: "agent-a", Slug: "agent-a", Status: "running"},
+			{Name: "sam", Slug: "sam", Status: "running"},
+		}
+		server, sent := newMessageMockHubServer(t, projectID, agents)
+		defer server.Close()
+
+		client, err := hubclient.New(server.URL)
+		require.NoError(t, err)
+		hubCtx := &HubContext{Client: client, Endpoint: server.URL, ProjectID: projectID}
+
+		recipients := []messages.GroupRecipient{
+			{Kind: messages.RecipientAgent, Name: "agent-a"},
+			{Kind: messages.RecipientUser, Name: "sam@one.example"},
+			{Kind: messages.RecipientUser, Name: "sam@two.example"},
+		}
+
+		var sendErr error
+		out := captureCombinedOutput(t, func() {
+			sendErr = sendGroupMessageViaHub(hubCtx, recipients, "cc @sam @totally-unknown", false)
+		})
+		require.NoError(t, sendErr)
+
+		assert.Equal(t, 1, countMentionsTo(*sent, "sam"), "colliding agent slug 'sam' must still receive TypeMention notification")
+		assert.Contains(t, out, "Note: @totally-unknown is not an agent in this project; no agent was notified.")
+	})
+
+	t.Run("agent_only_group_targets", func(t *testing.T) {
+		orig := saveMessageTestState()
+		defer orig.restore()
+		t.Setenv("SCION_AGENT_NAME", "sender-agent")
+
+		projectID := "project-msg-3343-agent-only"
+		agents := []hubclient.Agent{
+			{Name: "agent-a", Slug: "agent-a", Status: "running"},
+			{Name: "agent-b", Slug: "agent-b", Status: "running"},
+			{Name: "agent-c", Slug: "agent-c", Status: "running"},
+		}
+		server, sent := newMessageMockHubServer(t, projectID, agents)
+		defer server.Close()
+
+		client, err := hubclient.New(server.URL)
+		require.NoError(t, err)
+		hubCtx := &HubContext{Client: client, Endpoint: server.URL, ProjectID: projectID}
+
+		recipients := []messages.GroupRecipient{
+			{Kind: messages.RecipientAgent, Name: "agent-a"},
+			{Kind: messages.RecipientAgent, Name: "agent-b"},
+		}
+
+		var sendErr error
+		out := captureCombinedOutput(t, func() {
+			sendErr = sendGroupMessageViaHub(hubCtx, recipients, "cc @agent-a @agent-b @agent-c @bob@example.com @totally-unknown", false)
+		})
+		require.NoError(t, sendErr)
+
+		assert.Equal(t, 0, countMentionsTo(*sent, "agent-a"), "group agent recipient must not get duplicate TypeMention")
+		assert.Equal(t, 0, countMentionsTo(*sent, "agent-b"), "group agent recipient must not get duplicate TypeMention")
+		assert.Equal(t, 1, countMentionsTo(*sent, "agent-c"), "non-group mentioned agent must receive TypeMention")
+		assert.NotContains(t, out, "Note: @bob@example.com is not an agent")
+		assert.Contains(t, out, "Note: @totally-unknown is not an agent in this project; no agent was notified.")
+	})
+
+	t.Run("user_only_group_targets", func(t *testing.T) {
+		orig := saveMessageTestState()
+		defer orig.restore()
+		t.Setenv("SCION_AGENT_NAME", "sender-agent")
+
+		projectID := "project-msg-3343-user-only"
+		agents := []hubclient.Agent{
+			{Name: "agent-c", Slug: "agent-c", Status: "running"},
+		}
+		server, sent := newMessageMockHubServer(t, projectID, agents)
+		defer server.Close()
+
+		client, err := hubclient.New(server.URL)
+		require.NoError(t, err)
+		hubCtx := &HubContext{Client: client, Endpoint: server.URL, ProjectID: projectID}
+
+		recipients := []messages.GroupRecipient{
+			{Kind: messages.RecipientUser, Name: "alice@example.com"},
+			{Kind: messages.RecipientUser, Name: "bob@example.com"},
+		}
+
+		var sendErr error
+		out := captureCombinedOutput(t, func() {
+			sendErr = sendGroupMessageViaHub(hubCtx, recipients, "cc @alice @bob @alice@example.com @carol@example.com @agent-c @totally-unknown", false)
+		})
+		require.NoError(t, sendErr)
+
+		assert.Equal(t, 1, countMentionsTo(*sent, "agent-c"), "mentioned agent must receive TypeMention on user-only group send")
+		assert.NotContains(t, out, "Note: @alice is not an agent")
+		assert.NotContains(t, out, "Note: @bob is not an agent")
+		assert.NotContains(t, out, "Note: @alice@example.com is not an agent")
+		assert.NotContains(t, out, "Note: @carol@example.com is not an agent")
+		assert.Contains(t, out, "Note: @totally-unknown is not an agent in this project; no agent was notified.")
+	})
+
+	t.Run("mixed_agent_and_user_non_colliding", func(t *testing.T) {
+		orig := saveMessageTestState()
+		defer orig.restore()
+		t.Setenv("SCION_AGENT_NAME", "sender-agent")
+
+		projectID := "project-msg-3343-mixed-non-collide"
+		agents := []hubclient.Agent{
+			{Name: "agent-a", Slug: "agent-a", Status: "running"},
+			{Name: "agent-b", Slug: "agent-b", Status: "running"},
+		}
+		server, sent := newMessageMockHubServer(t, projectID, agents)
+		defer server.Close()
+
+		client, err := hubclient.New(server.URL)
+		require.NoError(t, err)
+		hubCtx := &HubContext{Client: client, Endpoint: server.URL, ProjectID: projectID}
+
+		recipients := []messages.GroupRecipient{
+			{Kind: messages.RecipientAgent, Name: "agent-a"},
+			{Kind: messages.RecipientUser, Name: "carol@example.com"},
+		}
+
+		var sendErr error
+		out := captureCombinedOutput(t, func() {
+			sendErr = sendGroupMessageViaHub(hubCtx, recipients, "cc @agent-a @agent-b @carol @carol@example.com @dave@example.com @totally-unknown", false)
+		})
+		require.NoError(t, sendErr)
+
+		assert.Equal(t, 0, countMentionsTo(*sent, "agent-a"), "group agent recipient must not get duplicate TypeMention")
+		assert.Equal(t, 1, countMentionsTo(*sent, "agent-b"), "non-group mentioned agent must receive TypeMention")
+		assert.NotContains(t, out, "Note: @carol is not an agent")
+		assert.NotContains(t, out, "Note: @carol@example.com is not an agent")
+		assert.NotContains(t, out, "Note: @dave@example.com is not an agent")
+		assert.Contains(t, out, "Note: @totally-unknown is not an agent in this project; no agent was notified.")
+	})
 }

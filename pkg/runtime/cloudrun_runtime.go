@@ -45,6 +45,7 @@ import (
 	"cloud.google.com/go/run/apiv2/runpb"
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/appsnapshot"
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/envpolicy"
 	"github.com/GoogleCloudPlatform/scion/pkg/projectfs"
@@ -253,6 +254,12 @@ func (r *CloudRunRuntime) resolveConfig(ctx context.Context) error {
 }
 
 func (r *CloudRunRuntime) Name() string { return "cloudrun" }
+
+// HomeReadableByBroker implements BrokerReadableHomeRuntime: Cloud Run
+// Instances mount the broker-mounted NFS home leaf directly.
+func (r *CloudRunRuntime) HomeReadableByBroker() bool { return true }
+
+var _ BrokerReadableHomeRuntime = (*CloudRunRuntime)(nil)
 
 // ExecAvailable implements ExecCapability: exec needs a configured exec
 // connector (IAP).
@@ -527,6 +534,12 @@ func cloudRunOwnerIDs(cfg RunConfig) (uid, gid int) {
 }
 
 func (r *CloudRunRuntime) Run(ctx context.Context, cfg RunConfig) (string, error) {
+	// Project SSH git keys cannot be delivered strictly in-memory on Cloud Run
+	// (the instance API stores env vars in the persistent control-plane spec).
+	// Fail fast with a typed failure before any provisioning or API call.
+	if hasGitSSH(cfg.GitSSH) {
+		return "", newGitSSHUnsupportedByRuntimeFailure("cloudrun")
+	}
 	// Checked before anything is resolved or provisioned: other than a
 	// clone-per-agent agent, which mounts its own workspace on the share,
 	// this runtime mounts the project's shared NFS workspace (see
@@ -545,6 +558,9 @@ func (r *CloudRunRuntime) Run(ctx context.Context, cfg RunConfig) (string, error
 		return "", err
 	}
 	if _, _, err := r.cloudRunSharedDirVolumes(cfg); err != nil {
+		return "", err
+	}
+	if _, _, err := r.cloudRunAppSnapshotVolume(cfg); err != nil {
 		return "", err
 	}
 	if err := r.checkOwnerLabel(cfg); err != nil {
@@ -588,7 +604,7 @@ func (r *CloudRunRuntime) Run(ctx context.Context, cfg RunConfig) (string, error
 	// env-type secret and the runtime keys win over resolved auth. The
 	// discovery settings are emitted as plain env by buildCloudRunInstance.
 	// Deliver resolved secrets through the instance env: env-type secrets as
-	// plain variables, file/variable secrets, the hub credential, the
+	// plain variables, file secrets, the hub credential, the
 	// harness secrets and the staged resolved-auth entries as the staged
 	// blob that sciontool init writes out.
 	// Done before any provisioning so an oversized blob fails fast; its
@@ -1226,6 +1242,13 @@ func (r *CloudRunRuntime) buildCloudRunInstance(cfg RunConfig, uid, gid int, nfs
 		volumeMounts = append(volumeMounts, sdMounts...)
 	}
 
+	if appVol, appMount, err := r.cloudRunAppSnapshotVolume(cfg); err != nil {
+		return nil, err
+	} else if appVol != nil && appMount != nil {
+		volumes = append(volumes, appVol)
+		volumeMounts = append(volumeMounts, appMount)
+	}
+
 	labels := CloudRunStoredLabels(cfg.Labels)
 	// An instance created under a broker-resolved identity records it,
 	// hashed, so a later start can log whether the identity changed.
@@ -1291,6 +1314,13 @@ func (r *CloudRunRuntime) buildCloudRunInstance(cfg RunConfig, uid, gid int, nfs
 	}
 	// If none of the above, image defaults (ENTRYPOINT + CMD) are used.
 
+	var annotations map[string]string
+	if !cfg.RunDeadline.IsZero() {
+		annotations = map[string]string{
+			api.LabelRunDeadline: cfg.RunDeadline.UTC().Format(time.RFC3339),
+		}
+	}
+
 	inst := &runpb.Instance{
 		// No run.googleapis.com/ annotations: the Instances API rejects
 		// system annotations with INVALID_ARGUMENT. The instance therefore
@@ -1298,10 +1328,13 @@ func (r *CloudRunRuntime) buildCloudRunInstance(cfg RunConfig, uid, gid int, nfs
 		// that exits 0 may not be restarted. Restoring ALWAYS needs the
 		// native Instance.restartPolicy field, which runpb does not expose
 		// yet; see ptone/scion#5141.
+		// User/custom annotations (such as scion.dev/run-deadline) are accepted
+		// and preserve exact RFC3339 UTC values without GCP label sanitization.
 		LaunchStage: googleapi.LaunchStage_ALPHA,
 		Containers:  []*runpb.Container{container},
 		Volumes:     volumes,
 		Labels:      labels,
+		Annotations: annotations,
 	}
 
 	if r.config != nil {
@@ -1442,6 +1475,76 @@ func (r *CloudRunRuntime) cloudRunSharedDirVolumes(cfg RunConfig) ([]*runpb.Volu
 		})
 	}
 	return vols, mounts, nil
+}
+
+// cloudRunAppSnapshotVolume realizes cfg.AppSnapshot as a read-only Cloud Run
+// inline NFS volume from the instance's NFS share (mode M2, design §4.5).
+// Refuses with typed app_mount_unsupported when Cloud Run has no NFS backend.
+func (r *CloudRunRuntime) cloudRunAppSnapshotVolume(cfg RunConfig) (*runpb.Volume, *runpb.VolumeMount, error) {
+	if cfg.AppSnapshot == nil {
+		return nil, nil, nil
+	}
+	sds := cfg.AppSnapshotStorage
+	if sds == nil {
+		sds = cfg.SharedDirStorage
+	}
+	backendName := "local"
+	if sds != nil && sds.Backend != "" {
+		backendName = sds.Backend
+	}
+	if sds == nil || sds.Backend != string(projectfs.BackendNFS) {
+		return nil, nil, newLaunchFailure(
+			api.LaunchCodeAppMountUnsupported,
+			api.LaunchStepLaunching,
+			"",
+			fmt.Errorf("application snapshot mount unsupported on runtime \"cloudrun\" with storage backend %q", backendName),
+		)
+	}
+	var runtimeServer, runtimeExport string
+	if r.config != nil {
+		runtimeServer, runtimeExport = r.config.NFSServer, r.config.NFSExport
+	}
+	server, export, err := resolveCloudRunNFSTarget(runtimeServer, runtimeExport, sds.Server, sds.Export)
+	if err != nil {
+		return nil, nil, newLaunchFailure(
+			api.LaunchCodeAppMountUnsupported,
+			api.LaunchStepLaunching,
+			"",
+			fmt.Errorf("application snapshot mount unsupported on runtime \"cloudrun\" with storage backend %q: %w", backendName, err),
+		)
+	}
+	exportRoot := path.Clean(export)
+	if !path.IsAbs(exportRoot) {
+		return nil, nil, fmt.Errorf("cloudrun: nfs_export must be an absolute server path, got %q", export)
+	}
+	sdRoot, err := config.ResolveSubPathRoot(sds.SubPathRoot)
+	if err != nil {
+		return nil, nil, fmt.Errorf("cloudrun: invalid app snapshot NFS %w", err)
+	}
+	subPath, err := appsnapshot.SharedSubPath(filepath.ToSlash(sdRoot), cfg.AppSnapshot.Digest)
+	if err != nil {
+		return nil, nil, fmt.Errorf("cloudrun: app snapshot %q: %w", cfg.AppSnapshot.MountName, err)
+	}
+	serverPath := path.Join(exportRoot, subPath)
+	if err := validateUnixPathBelowRoot(serverPath, exportRoot); err != nil {
+		return nil, nil, fmt.Errorf("cloudrun: invalid app snapshot NFS path: %w", err)
+	}
+	target := projectfs.SharedDirTarget(cfg.AppSnapshot.MountName, false, cfg.ContainerWorkspace)
+	vol := &runpb.Volume{
+		Name: "app-snapshot",
+		VolumeType: &runpb.Volume_Nfs{
+			Nfs: &runpb.NFSVolumeSource{
+				Server:   server,
+				Path:     serverPath,
+				ReadOnly: true,
+			},
+		},
+	}
+	mount := &runpb.VolumeMount{
+		Name:      "app-snapshot",
+		MountPath: target,
+	}
+	return vol, mount, nil
 }
 
 // cloudRunIdentityLabel is the instance label holding cloudRunIdentityHash
@@ -2137,6 +2240,7 @@ func (r *CloudRunRuntime) List(ctx context.Context, labelFilter map[string]strin
 			ContainerStatus: status,
 			Phase:           phase,
 			Labels:          inst.Labels,
+			Annotations:     inst.Annotations,
 		})
 	}
 
@@ -2272,10 +2376,6 @@ func (r *CloudRunRuntime) PullImage(ctx context.Context, image string) error {
 		return fmt.Errorf("cloudrun: image must be non-empty")
 	}
 	return nil
-}
-
-func (r *CloudRunRuntime) Sync(ctx context.Context, id string, direction SyncDirection) error {
-	return fmt.Errorf("cloudrun: agent workspace sync is not supported by the Cloud Run runtime; use the Hub workspace API for hosted agents")
 }
 
 func (r *CloudRunRuntime) Exec(ctx context.Context, id string, cmd []string) (string, error) {

@@ -22,6 +22,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/GoogleCloudPlatform/scion/pkg/observability/txdiag"
 )
 
 // lockLiveArtifact takes the artifact row's lock (Postgres) or the write
@@ -101,16 +103,16 @@ func (s *sqlStore) putGrant(ctx context.Context, g *Grant, maxGrants int, crossS
 	if !actor.valid() {
 		return GrantPutUnchanged, false, errNoActor
 	}
-	// Only a user is ever told.
-	notify = notify && g.SubjectKind == SubjectPrincipal && strings.HasPrefix(g.SubjectRef, PrincipalKindUser+":")
-	// The automatic form is reserved to the creation path (ptone/scion#7134).
 	if g.CreatedByRef == SponsorReviewCreator || actor.Authority == AuthoritySponsorReview {
 		return GrantPutUnchanged, false, errSponsorReviewReserved
+	}
+	if g.CreatedByRef == BoundedReviewCreator {
+		return GrantPutUnchanged, false, errBoundedReviewReserved
 	}
 	if stewardActor(actor) && g.Permission == GrantAdmin {
 		return GrantPutUnchanged, false, ErrStewardActionNotAllowed
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := txdiag.BeginTx(ctx, s.db, nil)
 	if err != nil {
 		return GrantPutUnchanged, false, fmt.Errorf("artifacts: begin grant: %w", err)
 	}
@@ -120,6 +122,48 @@ func (s *sqlStore) putGrant(ctx context.Context, g *Grant, maxGrants int, crossS
 	}
 	if err := s.refuseAttachmentTx(ctx, tx, g.ArtifactID); err != nil {
 		return GrantPutUnchanged, false, err
+	}
+	put, notified, err := s.putGrantTx(ctx, tx, g, maxGrants, crossScope, actor, notify, time.Now(), false, false, 0)
+	if err != nil {
+		return GrantPutUnchanged, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return GrantPutUnchanged, false, fmt.Errorf("artifacts: commit grant: %w", err)
+	}
+	return put, notified, nil
+}
+
+// putGrantTx applies a principal or scope grant inside an open transaction
+// that already holds lockLiveArtifact and has passed refuseAttachmentTx.
+// When fromReviewRequest is true, a same-level write over a role-gated or
+// expired grant rewrites it into an effective grant (clearing expired
+// expires_at and replacing created_by_ref). When allowBounded is true, g must
+// be a bounded review grant (CreatedByRef == BoundedReviewCreator) and
+// maxBoundedGrants caps the number of bounded grants per artifact.
+func (s *sqlStore) putGrantTx(ctx context.Context, tx *sql.Tx, g *Grant, maxGrants int, crossScope bool, actor *Actor, notify bool, at time.Time, fromReviewRequest, allowBounded bool, maxBoundedGrants int) (GrantPut, bool, error) {
+	if g == nil || (g.SubjectKind != SubjectPrincipal && g.SubjectKind != SubjectScope) || g.SubjectRef == "" ||
+		!validGrantPermission(g.Permission) || !reviewSubjectOK(g.Permission, g.SubjectKind, g.SubjectRef) {
+		return GrantPutUnchanged, false, errors.New("artifacts: PutGrant needs a principal or scope grant with a permission (review: a user principal only)")
+	}
+	if !actor.valid() {
+		return GrantPutUnchanged, false, errNoActor
+	}
+	// Only a user is ever told.
+	notify = notify && g.SubjectKind == SubjectPrincipal && strings.HasPrefix(g.SubjectRef, PrincipalKindUser+":")
+	// The automatic sponsor form is reserved to the creation path (ptone/scion#7134).
+	if g.CreatedByRef == SponsorReviewCreator || actor.Authority == AuthoritySponsorReview {
+		return GrantPutUnchanged, false, errSponsorReviewReserved
+	}
+	if allowBounded {
+		if g.CreatedByRef != BoundedReviewCreator || g.SubjectKind != SubjectPrincipal ||
+			g.Permission != GrantReview || g.ExpiresAt != nil {
+			return GrantPutUnchanged, false, errBoundedReviewReserved
+		}
+	} else if g.CreatedByRef == BoundedReviewCreator {
+		return GrantPutUnchanged, false, errBoundedReviewReserved
+	}
+	if stewardActor(actor) && g.Permission == GrantAdmin {
+		return GrantPutUnchanged, false, ErrStewardActionNotAllowed
 	}
 	if err := s.checkExpect(ctx, tx, g.ArtifactID, actor); err != nil {
 		return GrantPutUnchanged, false, err
@@ -141,23 +185,66 @@ func (s *sqlStore) putGrant(ctx context.Context, g *Grant, maxGrants int, crossS
 		perm     string
 		by       sql.NullString
 		created  dbTime
+		expires  dbTime
 		notified bool
 	)
-	err = tx.QueryRowContext(ctx, s.rebind(`SELECT id, permission, created_by_ref, created_at FROM artifact_grant
-		WHERE artifact_id = ? AND subject_kind = ? AND subject_ref = ?`), g.ArtifactID, g.SubjectKind, g.SubjectRef).Scan(&id, &perm, &by, &created)
+	err := tx.QueryRowContext(ctx, s.rebind(`SELECT id, permission, created_by_ref, created_at, expires_at FROM artifact_grant
+		WHERE artifact_id = ? AND subject_kind = ? AND subject_ref = ?`), g.ArtifactID, g.SubjectKind, g.SubjectRef).Scan(&id, &perm, &by, &created, &expires)
 	switch {
 	case err == nil:
-		if perm != g.Permission {
-			// A level change by a person ends an automatic grant's
-			// automatic form (ptone/scion#7134): its creator becomes that
-			// person, so it no longer depends on a role in the home
-			// project. Every other grant keeps its creator.
-			newBy := by
-			if by.String == SponsorReviewCreator {
-				newBy = sql.NullString{String: PrincipalRef(actor.Kind, actor.Ref), Valid: true}
+		existingExpired := expires.Valid && !at.Before(expires.Time)
+		wasRoleGated := isRoleGatedCreator(by.String)
+		var (
+			needUpdate bool
+			newBy      = by
+			newExpires = expires.ptr()
+		)
+		if allowBounded {
+			if !existingExpired {
+				if wasRoleGated && perm == GrantReview {
+					g.ID, g.CreatedAt = id, created.Time
+					return GrantPutUnchanged, false, nil
+				}
+				// Never overwrite an unexpired ordinary grant with a bounded
+				// grant or report bounded while the reviewer still cannot review.
+				return GrantPutUnchanged, false, ErrBoundedGrantConflict
 			}
-			if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE artifact_grant SET permission = ?, created_by_ref = ? WHERE id = ?`),
-				g.Permission, newBy, id); err != nil {
+			// Rewriting an expired grant into a live bounded review grant
+			// counts against the per-artifact bounded grant cap if it was not
+			// already counted as bounded.
+			if maxBoundedGrants > 0 && by.String != BoundedReviewCreator {
+				var boundedCount int
+				if err := tx.QueryRowContext(ctx, s.rebind(`SELECT COUNT(*) FROM artifact_grant
+					WHERE artifact_id = ? AND subject_kind = ? AND created_by_ref = ?`),
+					g.ArtifactID, SubjectPrincipal, BoundedReviewCreator).Scan(&boundedCount); err != nil {
+					return GrantPutUnchanged, false, fmt.Errorf("artifacts: count bounded grants: %w", err)
+				}
+				if boundedCount >= maxBoundedGrants {
+					return GrantPutUnchanged, false, ErrTooManyGrants
+				}
+			}
+			needUpdate = true
+			newBy = sql.NullString{String: BoundedReviewCreator, Valid: true}
+			newExpires = nil
+		} else {
+			needUpdate = perm != g.Permission || by.String == BoundedReviewCreator || (fromReviewRequest && (wasRoleGated || existingExpired))
+			if needUpdate {
+				// A level change by a person, a same-level human write over a
+				// bounded grant, or a review-request raise over a role-gated
+				// grant ends the role-gated form (ptone/scion#7134,
+				// ptone/scion#5548): its creator becomes that person, so it no
+				// longer depends on a role in the home project.
+				if wasRoleGated {
+					newBy = sql.NullString{String: PrincipalRef(actor.Kind, actor.Ref), Valid: true}
+				}
+				if fromReviewRequest && existingExpired {
+					newExpires = nil
+				}
+			}
+		}
+		if needUpdate {
+			if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE artifact_grant SET permission = ?, created_by_ref = ?, expires_at = ? WHERE id = ?`),
+				g.Permission, newBy, s.nullTimeArg(newExpires), id); err != nil {
 				return GrantPutUnchanged, false, fmt.Errorf("artifacts: update grant: %w", err)
 			}
 			detail := map[string]any{
@@ -170,20 +257,28 @@ func (s *sqlStore) putGrant(ctx context.Context, g *Grant, maxGrants int, crossS
 			if notified {
 				detail["notified"] = true
 			}
-			if err := s.insertEvent(ctx, tx, g.ArtifactID, EventGrantChanged, actor, time.Now(), detail); err != nil {
+			if err := s.insertEvent(ctx, tx, g.ArtifactID, EventGrantChanged, actor, at, detail); err != nil {
 				return GrantPutUnchanged, false, err
 			}
 		}
-		if err := tx.Commit(); err != nil {
-			return GrantPutUnchanged, false, fmt.Errorf("artifacts: commit grant: %w", err)
-		}
 		g.ID, g.CreatedAt = id, created.Time
-		if perm != g.Permission {
+		if needUpdate {
 			return GrantPutChanged, notified, nil
 		}
 		return GrantPutUnchanged, false, nil
 	case !errors.Is(err, sql.ErrNoRows):
 		return GrantPutUnchanged, false, fmt.Errorf("artifacts: find grant: %w", err)
+	}
+	if allowBounded && maxBoundedGrants > 0 {
+		var boundedCount int
+		if err := tx.QueryRowContext(ctx, s.rebind(`SELECT COUNT(*) FROM artifact_grant
+			WHERE artifact_id = ? AND subject_kind = ? AND created_by_ref = ?`),
+			g.ArtifactID, SubjectPrincipal, BoundedReviewCreator).Scan(&boundedCount); err != nil {
+			return GrantPutUnchanged, false, fmt.Errorf("artifacts: count bounded grants: %w", err)
+		}
+		if boundedCount >= maxBoundedGrants {
+			return GrantPutUnchanged, false, ErrTooManyGrants
+		}
 	}
 	var n int
 	if err := tx.QueryRowContext(ctx, s.rebind(`SELECT COUNT(*) FROM artifact_grant
@@ -203,11 +298,8 @@ func (s *sqlStore) putGrant(ctx context.Context, g *Grant, maxGrants int, crossS
 	if notify {
 		detail["notified"] = true
 	}
-	if err := s.insertEvent(ctx, tx, g.ArtifactID, EventGrantCreated, actor, time.Now(), detail); err != nil {
+	if err := s.insertEvent(ctx, tx, g.ArtifactID, EventGrantCreated, actor, at, detail); err != nil {
 		return GrantPutUnchanged, false, err
-	}
-	if err := tx.Commit(); err != nil {
-		return GrantPutUnchanged, false, fmt.Errorf("artifacts: commit grant: %w", err)
 	}
 	return GrantPutCreated, notify, nil
 }
@@ -216,6 +308,10 @@ func (s *sqlStore) putGrant(ctx context.Context, g *Grant, maxGrants int, crossS
 // an artifact, that carries the automatic review grant's creator or
 // authority.
 var errSponsorReviewReserved = errors.New("artifacts: the automatic review grant is written only when an artifact is created")
+
+// errBoundedReviewReserved refuses a grant write, other than an agent review
+// request's bounded path, that carries the bounded review grant's creator.
+var errBoundedReviewReserved = errors.New("artifacts: a bounded review grant is written only by an agent review request")
 
 func (s *sqlStore) insertGrant(ctx context.Context, tx *sql.Tx, g *Grant) error {
 	if _, err := tx.ExecContext(ctx, s.rebind(`INSERT INTO artifact_grant
@@ -233,7 +329,7 @@ func (s *sqlStore) DeleteGrant(ctx context.Context, artifactID, grantID string, 
 	if !actor.valid() {
 		return errNoActor
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := txdiag.BeginTx(ctx, s.db, nil)
 	if err != nil {
 		return fmt.Errorf("artifacts: begin delete grant: %w", err)
 	}
@@ -300,7 +396,7 @@ func (s *sqlStore) UpdateArtifact(ctx context.Context, artifactID string, u Arti
 		return nil, ErrStewardActionNotAllowed
 	}
 	now := time.Now()
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := txdiag.BeginTx(ctx, s.db, nil)
 	if err != nil {
 		return nil, fmt.Errorf("artifacts: begin update: %w", err)
 	}
@@ -320,23 +416,7 @@ func (s *sqlStore) UpdateArtifact(ctx context.Context, artifactID string, u Arti
 		}
 	}
 	if u.SetExpiry {
-		var old dbTime
-		if err := tx.QueryRowContext(ctx, s.rebind(`SELECT expires_at FROM artifact WHERE id = ?`), artifactID).Scan(&old); err != nil {
-			return nil, fmt.Errorf("artifacts: read expiry: %w", err)
-		}
-		if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE artifact SET expires_at = ? WHERE id = ?`),
-			s.nullTimeArg(u.ExpiresAt), artifactID); err != nil {
-			return nil, fmt.Errorf("artifacts: set expiry: %w", err)
-		}
-		action, detail := EventExpiryCleared, map[string]any{}
-		if old.Valid {
-			detail["oldExpiresAt"] = old.Time.UTC().Format(time.RFC3339Nano)
-		}
-		if u.ExpiresAt != nil {
-			action = EventExpirySet
-			detail["newExpiresAt"] = u.ExpiresAt.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)
-		}
-		if err := s.insertEvent(ctx, tx, artifactID, action, u.Actor, now, detail); err != nil {
+		if err := s.applyExpiryTx(ctx, tx, artifactID, u.ExpiresAt, u.Actor, now); err != nil {
 			return nil, err
 		}
 	}
@@ -344,6 +424,28 @@ func (s *sqlStore) UpdateArtifact(ctx context.Context, artifactID string, u Arti
 		return nil, fmt.Errorf("artifacts: commit update: %w", err)
 	}
 	return s.GetArtifact(ctx, artifactID)
+}
+
+// applyExpiryTx updates expires_at and expiry_source on a locked artifact and
+// records the matching expiry_set or expiry_cleared event inside tx.
+func (s *sqlStore) applyExpiryTx(ctx context.Context, tx *sql.Tx, artifactID string, expiresAt *time.Time, actor *Actor, now time.Time) error {
+	var old dbTime
+	if err := tx.QueryRowContext(ctx, s.rebind(`SELECT expires_at FROM artifact WHERE id = ?`), artifactID).Scan(&old); err != nil {
+		return fmt.Errorf("artifacts: read expiry: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, s.rebind(`UPDATE artifact SET expires_at = ?, expiry_source = ? WHERE id = ?`),
+		s.nullTimeArg(expiresAt), expirySourceFor(expiresAt), artifactID); err != nil {
+		return fmt.Errorf("artifacts: set expiry: %w", err)
+	}
+	action, detail := EventExpiryCleared, map[string]any{}
+	if old.Valid {
+		detail["oldExpiresAt"] = old.Time.UTC().Format(time.RFC3339Nano)
+	}
+	if expiresAt != nil {
+		action = EventExpirySet
+		detail["newExpiresAt"] = expiresAt.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)
+	}
+	return s.insertEvent(ctx, tx, artifactID, action, actor, now, detail)
 }
 
 // moveArtifact moves a locked artifact to homeGrant's scope inside tx.
@@ -412,40 +514,41 @@ func (s *sqlStore) moveArtifact(ctx context.Context, tx *sql.Tx, artifactID stri
 }
 
 // SweepExpired implements Store.
-func (s *sqlStore) SweepExpired(ctx context.Context, now time.Time, limit int) ([]ArtifactRef, error) {
+func (s *sqlStore) SweepExpired(ctx context.Context, now time.Time, limit int) ([]SweptArtifact, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
 	at := s.timeArg(now)
-	rows, err := s.db.QueryContext(ctx, s.rebind(`SELECT id, scope_ref FROM artifact
+	rows, err := s.db.QueryContext(ctx, s.rebind(`SELECT id, scope_ref, owner_kind, owner_ref FROM artifact
 		WHERE deleted_at IS NULL AND expires_at IS NOT NULL AND expires_at <= ?
 		ORDER BY expires_at LIMIT `+strconv.Itoa(limit)), at)
 	if err != nil {
 		return nil, fmt.Errorf("artifacts: find expired: %w", err)
 	}
-	var found []ArtifactRef
+	var found []SweptArtifact
 	for rows.Next() {
-		var ref ArtifactRef
-		if err := rows.Scan(&ref.ID, &ref.ScopeRef); err != nil {
+		var item SweptArtifact
+		if err := rows.Scan(&item.ID, &item.ScopeRef, &item.OwnerKind, &item.OwnerRef); err != nil {
 			_ = rows.Close()
 			return nil, fmt.Errorf("artifacts: scan expired: %w", err)
 		}
-		found = append(found, ref)
+		found = append(found, item)
 	}
 	_ = rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("artifacts: find expired: %w", err)
 	}
-	var swept []ArtifactRef
-	for _, ref := range found {
-		_, err := s.DeleteArtifact(ctx, ref.ID, DeleteOptions{Actor: &retentionActor, ExpiredAt: &now, Now: now})
+	var swept []SweptArtifact
+	for _, item := range found {
+		delRes, err := s.DeleteArtifact(ctx, item.ID, DeleteOptions{Actor: &retentionActor, ExpiredAt: &now, Now: now})
 		switch {
 		case errors.Is(err, ErrNotFound):
 			// Deleted meanwhile, or its expiry moved since it was found.
 		case err != nil:
 			return swept, err
 		default:
-			swept = append(swept, ref)
+			item.DeleteResult = delRes
+			swept = append(swept, item)
 		}
 	}
 	return swept, nil

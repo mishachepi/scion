@@ -61,11 +61,17 @@ type evalSuite struct {
 }
 
 type evalRow struct {
-	ID     string            `json:"id"`
-	Name   string            `json:"name"`
-	Slug   string            `json:"slug"`
-	Phase  string            `json:"phase"`
-	Labels map[string]string `json:"labels"`
+	ID       string            `json:"id"`
+	Name     string            `json:"name"`
+	Slug     string            `json:"slug"`
+	Phase    string            `json:"phase"`
+	Activity string            `json:"activity"`
+	Project  string            `json:"project"`
+	Harness  string            `json:"harness"`
+	Broker   string            `json:"broker"`
+	Template string            `json:"template"`
+	Owner    string            `json:"owner"`
+	Labels   map[string]string `json:"labels"`
 }
 
 func (r evalRow) Values(key string) []string {
@@ -75,6 +81,36 @@ func (r evalRow) Values(key string) []string {
 			return nil
 		}
 		return []string{r.Phase}
+	case "activity":
+		if r.Activity == "" {
+			return nil
+		}
+		return []string{r.Activity}
+	case "project":
+		if r.Project == "" {
+			return nil
+		}
+		return []string{r.Project}
+	case "harness":
+		if r.Harness == "" {
+			return nil
+		}
+		return []string{r.Harness}
+	case "broker":
+		if r.Broker == "" {
+			return nil
+		}
+		return []string{r.Broker}
+	case "template":
+		if r.Template == "" {
+			return nil
+		}
+		return []string{r.Template}
+	case "owner":
+		if r.Owner == "" {
+			return nil
+		}
+		return []string{r.Owner}
 	case "label":
 		if len(r.Labels) == 0 {
 			return nil
@@ -308,6 +344,25 @@ func TestLimits(t *testing.T) {
 	if _, err := filterquery.Parse(strings.Join(terms, " "), known); err == nil || err.Code != filterquery.ErrCodeLimit {
 		t.Errorf("over MaxTerms: got %v, want limit error", err)
 	}
+
+	// Distinct referent cap: 20 distinct refs across project/broker/owner (with
+	// case-insensitive duplicates) pass; 21 distinct refs fail with ErrCodeLimit.
+	atCap := "project:p1,p2,p3,p4,p5,p6,p7,p8,p9,p10 broker:b1,b2,b3,b4,b5,b6,b7,b8,b9,b10 project:P1"
+	qAtCap, pErr := filterquery.Parse(atCap, known)
+	if pErr != nil {
+		t.Fatalf("Parse atCap: %v", pErr)
+	}
+	if vErr := schemas.Agents.Validate(qAtCap); vErr != nil {
+		t.Errorf("Validate atCap unexpected error: %v", vErr)
+	}
+	overCap := atCap + " owner:o1"
+	qOverCap, pErr := filterquery.Parse(overCap, known)
+	if pErr != nil {
+		t.Fatalf("Parse overCap: %v", pErr)
+	}
+	if vErr := schemas.Agents.Validate(qOverCap); vErr == nil || vErr.Code != filterquery.ErrCodeLimit {
+		t.Errorf("Validate overCap = %v, want ErrCodeLimit", vErr)
+	}
 }
 
 func FuzzParse(f *testing.F) {
@@ -321,6 +376,7 @@ func FuzzParse(f *testing.F) {
 	f.Add("label:\"unterminated")
 	f.Add("phase:running \"label:tmp\"")
 	f.Add("phase:running -\"phase:x\"")
+	f.Add("-\"a phase:running\"")
 	f.Add("\u00a0phase:running")
 	f.Add("\u0085hello\u0085")
 	f.Add("\ufeffhello\ufeff")

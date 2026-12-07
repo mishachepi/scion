@@ -27,6 +27,28 @@ import (
 // longer eligible to record the idle suspension).
 var ErrIdleSuspendPrecondition = fmt.Errorf("agent no longer eligible for idle suspend: %w", ErrVersionConflict)
 
+// IdleSuspendPreconditionError wraps ErrIdleSuspendPrecondition with the
+// specific predicate that failed during ClaimIdleSuspend and structured
+// key/value attributes (snapshot vs current row values) for diagnostics.
+type IdleSuspendPreconditionError struct {
+	Predicate string // stable snake_case name for log grouping
+	Attrs     []any  // alternating key/value slog pairs (snapshot vs current)
+}
+
+func (e *IdleSuspendPreconditionError) Error() string {
+	if e == nil || e.Predicate == "" {
+		return ErrIdleSuspendPrecondition.Error()
+	}
+	return fmt.Sprintf("%s (%s)", ErrIdleSuspendPrecondition.Error(), e.Predicate)
+}
+
+func (e *IdleSuspendPreconditionError) Unwrap() error { return ErrIdleSuspendPrecondition }
+
+// ErrAgentNeverSuspend is returned by SwapAutoSuspendRunIntent when
+// requireSuspendPolicyAuto is true and the locked agent row has
+// suspend_policy == "never".
+var ErrAgentNeverSuspend = fmt.Errorf("agent has never-suspend policy: %w", ErrVersionConflict)
+
 // IdleSuspendCursor positions a keyset page strictly after (ActivitySince, ID)
 // in ListIdleSuspendCandidates's (activity_since ASC, id ASC) ordering.
 type IdleSuspendCursor struct {
@@ -47,6 +69,36 @@ type IdleSuspendCondition struct {
 	// idle_suspend_claim_until is less than ClaimBackoff in the past (the
 	// marker an abandoned idle suspend leaves).
 	ClaimBackoff time.Duration
+	// RequireSuspendPolicyAuto, when true (lifecycle.never_suspend is on),
+	// makes ClaimIdleSuspend exempt a row whose suspend_policy is "never".
+	RequireSuspendPolicyAuto bool
+}
+
+// StalledSuspendCondition captures the snapshot and staleness preconditions
+// that must still hold on the locked agent row for ClaimStalledSuspend to
+// commit (ptone/scion#9593).
+type StalledSuspendCondition struct {
+	RunID    string
+	ClaimTTL time.Duration
+	// AllowedStartClaimID, when non-empty, permits ClaimStalledSuspend to
+	// proceed when the row holds that exact start claim ID (captured by the
+	// caller as the superseded claim to release via ReleaseSupersededStart
+	// after recording suspension and revoking delegation grants). Any other
+	// held start claim is still refused with start_claim_held.
+	AllowedStartClaimID string
+	// RequireSuspendPolicyAuto, when true (lifecycle.never_suspend is on),
+	// makes ClaimStalledSuspend exempt a row whose suspend_policy is "never".
+	RequireSuspendPolicyAuto bool
+}
+
+// EffectiveAutoSuspendClaimReason returns the suspend reason recorded for an
+// active auto-suspend claim, defaulting empty (NULL from older replicas) to
+// state.SuspendReasonIdle.
+func (a *Agent) EffectiveAutoSuspendClaimReason() state.SuspendReason {
+	if a != nil && a.AutoSuspendClaimReason != "" {
+		return state.SuspendReason(a.AutoSuspendClaimReason)
+	}
+	return state.SuspendReasonIdle
 }
 
 // HasActiveIdleSuspendClaim reports whether an idle-suspend claim lease is

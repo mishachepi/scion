@@ -183,9 +183,11 @@ const (
 // decisions or answers, carrying a stored display-name snapshot so deleted
 // actors remain readable. ProjectID is populated for asking agents (an agent
 // belongs to one project) and empty for answering users (users span projects).
+// Email is populated for answering users when recorded on their answers.
 type ProjectDecisionActor struct {
 	ID        string
 	Name      string
+	Email     string
 	ProjectID string
 }
 
@@ -203,20 +205,34 @@ type ProjectDecisionPrompt struct {
 	Decisions              []*Decision
 }
 
+// ProjectDecisionExcludeQuery is one negated free-text clause for
+// ListDecisionAnswers (e.g. `-foo` in structured filter query mode).
+type ProjectDecisionExcludeQuery struct {
+	Text     string
+	ChatKeys []string
+}
+
 // ProjectDecisionAnswerFilter filters ListDecisionAnswers (tab=made).
 type ProjectDecisionAnswerFilter struct {
-	AgentID    string     // asker_agent_id UUID
-	UserID     string     // answered_by_user_id
-	Provenance string     // ProjectDecisionProvenance* or "" for all
-	From       *time.Time // inclusive lower bound on decision_answers.created_at
-	To         *time.Time // inclusive upper bound on decision_answers.created_at
+	AgentID            string     // asker_agent_id UUID (ANDed with AgentIDs when both are set)
+	AgentIDs           []string   // asker_agent_id IN (...)
+	ExcludeAgentIDs    []string   // asker_agent_id NOT IN (...)
+	UserID             string     // answered_by_user_id (ANDed with UserIDs when both are set)
+	UserIDs            []string   // answered_by_user_id IN (...)
+	ExcludeUserIDs     []string   // answered_by_user_id NOT IN (...) (NULL rows preserved)
+	Provenance         string     // ProjectDecisionProvenance* or "" for all
+	Provenances        []string   // OR of ProjectDecisionProvenance* values
+	ExcludeProvenances []string   // AND of NOT ProjectDecisionProvenance* values
+	From               *time.Time // inclusive lower bound on decision_answers.created_at
+	To                 *time.Time // inclusive upper bound on decision_answers.created_at
 	// Query, when not empty, keeps only answers whose question text,
 	// choice label or decision key, or whose decision's asker agent name,
 	// contains it case-insensitively (matched literally: % and _ are not
 	// wildcards), or whose decision's chat_key is in QueryChatKeys (the
 	// readable conversations whose label matched Query in memory).
-	Query         string
-	QueryChatKeys []string
+	Query          string
+	QueryChatKeys  []string
+	ExcludeQueries []ProjectDecisionExcludeQuery
 }
 
 // ProjectDecisionAnswerEntry is one Made-tab decision_answers entry enriched
@@ -598,6 +614,7 @@ type DecisionAnswer struct {
 	ChoiceID     string
 	ChoiceLabel  string
 	OtherText    string // non-empty iff ChoiceID == messages.ChoiceIDOther
+	Comment      string // optional single-line plain text (<= 200 runes)
 
 	// AnsweredByUserID is empty after the user is deleted; the name and
 	// email snapshots stay.
@@ -633,11 +650,19 @@ type DecisionPromptInput struct {
 	// required; Type is set to messages.TypeDecisionPrompt and Msg to the
 	// rendered markdown fallback (Intro followed by the decisions).
 	Message *Message
+	// ChatKey, when set, records an explicit chat_key on the created decision
+	// rows for synthetic non-conversation channels (e.g. rule-proposal cards).
+	// When empty, chat_key is derived from Message.ConversationID.
+	ChatKey string
 	// Intro is the agent's body shown above the decisions; may be empty.
 	Intro string
 	// AnswerURL, when set, is the link the fallback offers for answering
 	// in Scion.
 	AnswerURL string
+	// ArtifactRefs are canonical scion://artifact/<id>[@<seq>] URIs admitted
+	// for this prompt. Any ref not already present in Intro is included in
+	// the rendered markdown fallback for non-web surfaces.
+	ArtifactRefs []string
 
 	AskerAgentID   string
 	AskerAgentName string
@@ -651,9 +676,10 @@ type DecisionPromptInput struct {
 
 // ReplacedDecision is the version a prompt replaced, as it was before.
 type ReplacedDecision struct {
-	RowID   string
-	Version int
-	Status  string // the status before it was replaced: pending or decided
+	RowID     string
+	MessageID string
+	Version   int
+	Status    string // the status before it was replaced: pending or decided
 	// Answer is its effective answer when it was decided, else nil. The
 	// answer row is kept.
 	Answer *DecisionAnswer
@@ -686,6 +712,7 @@ type RecordAnswerInput struct {
 	DecisionRowID string
 	ChoiceID      string
 	OtherText     string // required iff ChoiceID == messages.ChoiceIDOther; trimmed by store
+	Comment       string // optional single-line plain text (<= 200 runes); trimmed by store
 
 	AnsweredByUserID string
 	AnsweredByName   string
@@ -733,6 +760,7 @@ type RecordAnswerSetInput struct {
 	Surface          string // DecisionSurface*; empty defaults to DecisionSurfaceNative
 
 	Answers []AnswerSetItem
+	Comment string // optional single-line plain text (<= 200 runes); trimmed by store
 
 	// ResponseMessage is the one decision-response message of the set,
 	// stored in the same transaction (ID and ProjectID required; Type is
@@ -992,6 +1020,12 @@ type DecisionStore interface {
 	// agents table are gone), with their newest stored asker_agent_name.
 	ListProjectDecisionAgents(ctx context.Context, projectID string) ([]ProjectDecisionActor, error)
 
+	// ListProjectDecisionAgentsForProjects returns, keyed by project ID, the
+	// distinct asking agents recorded on decisions in each projectID (including
+	// hard-deleted agents), with their newest stored asker_agent_name. Projects
+	// with no decisions are omitted. Empty projectIDs returns (nil, nil).
+	ListProjectDecisionAgentsForProjects(ctx context.Context, projectIDs []string) (map[string][]ProjectDecisionActor, error)
+
 	// ListOpenPrompts returns every decision prompt in projectIDs whose
 	// chat_key is in chatKeys and that still has at least one non-settled
 	// decision row (status == pending, or status == decided with no direct
@@ -1014,6 +1048,13 @@ type DecisionStore interface {
 	// (nil, "", nil).
 	ListDecisionAnswers(ctx context.Context, projectIDs, chatKeys []string, filter ProjectDecisionAnswerFilter, cursor string, limit int) (entries []*ProjectDecisionAnswerEntry, nextCursor string, err error)
 
+	// ListDecisionAnswersForProjects is the multi-project variant of
+	// ListDecisionAnswers where each project arm is scoped to its own readable
+	// keys in chatKeysByProject[projectID] (design-scale §3.3). Projects with
+	// no readable keys are skipped. Returns the globally newest page ordered
+	// by (created_at DESC, id DESC) with identical cursor semantics.
+	ListDecisionAnswersForProjects(ctx context.Context, projectIDs []string, chatKeysByProject map[string][]string, filter ProjectDecisionAnswerFilter, cursor string, limit int) (entries []*ProjectDecisionAnswerEntry, nextCursor string, err error)
+
 	// ListDecisionFacets returns, scoped strictly to decisions/answers in
 	// projectIDs whose chat_key is in chatKeys: the distinct asking agents
 	// (each with the asker_agent_name of its newest decision), the distinct
@@ -1034,8 +1075,9 @@ type DecisionStore interface {
 	ProjectsWithUnsettledDecisions(ctx context.Context, projectIDs []string) (map[string]bool, error)
 
 	// HasPendingDecisionIndexWork reports whether any background decision
-	// indexing work is pending (e.g. settled-eligible rows still marked
-	// settled=false).
+	// indexing work is pending (settled-eligible rows still marked
+	// settled=false, or decisions/decision_answers still marked
+	// facet_indexed=false).
 	HasPendingDecisionIndexWork(ctx context.Context) (bool, error)
 
 	// SweepSettledDecisionsPage marks up to limit settled-eligible decisions
@@ -1046,6 +1088,26 @@ type DecisionStore interface {
 	// afterID = nextCursor while nextCursor != "" (even on short pages, since
 	// Postgres FOR UPDATE SKIP LOCKED may return fewer than limit rows).
 	SweepSettledDecisionsPage(ctx context.Context, afterID string, limit int) (updated int, nextCursor string, err error)
+
+	// IndexDecisionFacetsDecisionsPage indexes up to limit decisions with
+	// id > afterID (when afterID is non-empty) whose facet_indexed marker is
+	// false into decision_facet_entries and flips facet_indexed=true in one
+	// transaction. Returns the number of rows indexed and the highest decision
+	// ID scanned on this page (empty when no matching rows remain).
+	IndexDecisionFacetsDecisionsPage(ctx context.Context, afterID string, limit int) (int, string, error)
+
+	// IndexDecisionFacetsAnswersPage indexes up to limit decision_answers with
+	// id > afterID (when afterID is non-empty) whose facet_indexed marker is
+	// false into decision_facet_entries (handling superseded agent_interpreted
+	// siblings under the decision row lock) and flips facet_indexed=true in
+	// one transaction. Returns the number of rows indexed and the highest
+	// answer ID scanned on this page (empty when no matching rows remain).
+	IndexDecisionFacetsAnswersPage(ctx context.Context, afterID string, limit int) (int, string, error)
+
+	// ReconcileDecisionFacets deletes stale decision_facet_entries rows left
+	// behind by older-binary user or project deletions. Returns the number of
+	// summary rows deleted.
+	ReconcileDecisionFacets(ctx context.Context) (int, error)
 
 	// ListDecisionAnswersPerProject lists up to perProject newest non-superseded
 	// Made-tab decision_answers entries per project in projectIDs whose

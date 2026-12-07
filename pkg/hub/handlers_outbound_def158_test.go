@@ -166,7 +166,6 @@ func TestDEF158_AC1_AC2_DirectConv_NoRecipient_ChannelSetAndVisible(t *testing.T
 	assert.Equal(t, "web", stored.Channel, "AC-1: Channel should be 'web' from reply affinity")
 
 	// AC-1 supplementary: ThreadID must be the DM key.
-	assert.Equal(t, dmKey, stored.ThreadID, "ThreadID must be the DM key")
 
 	// AC-2: the message must be returned by handleConversationHistory.
 	// The read-switch is ON, so the filter is Channel:"web" + ConversationID.
@@ -265,8 +264,6 @@ func TestDEF158_SurfaceFallback_NoAffinity_ChannelDerivedFromSurface(t *testing.
 	// for native-surface conversations.
 	assert.Equal(t, "web", stored.Channel,
 		"surface fallback: Channel must be 'web' for native-surface conversation")
-	assert.Equal(t, dmKey, stored.ThreadID,
-		"surface fallback: ThreadID must still be the DM key")
 
 	// Visible on read path (Channel:"web" matches the filter).
 	code, histResp := readConversationHistoryAsUser(t, srv, user, dmKey)
@@ -467,11 +464,11 @@ func TestDEF158_AC7_OriginalValidation_StillRejects(t *testing.T) {
 	// makes the conversation kind "thread" (not "direct"), so the DEF-158
 	// post-affinity validation block is NOT reached — only the ORIGINAL
 	// validation call site at :251 can reject this.
-	body, _ := json.Marshal(OutboundMessageRequest{
-		Recipient: "user:" + user.Email,
-		Msg:       "explicit bad channel via thread",
-		Channel:   "nonexistent-spoke",
-		ThreadID:  "topic-" + project.ID,
+	body, _ := json.Marshal(map[string]any{
+		"recipient": "user:" + user.Email,
+		"msg":       "explicit bad channel via thread",
+		"channel":   "nonexistent-spoke",
+		"thread_id": "topic-" + project.ID,
 	})
 	req := httptest.NewRequest(http.MethodPost,
 		"/api/v1/agents/"+agent.ID+"/outbound-message",
@@ -485,9 +482,9 @@ func TestDEF158_AC7_OriginalValidation_StillRejects(t *testing.T) {
 	srv.handleAgentOutboundMessage(rr, req, agent.ID)
 
 	require.Equal(t, http.StatusBadRequest, rr.Code,
-		"AC-7: original validation site must still reject unregistered channels; body: %s",
+		"AC-7: explicit legacy channel/thread_id must be rejected with 400 legacy_message_field; body: %s",
 		rr.Body.String())
-	assert.Contains(t, rr.Body.String(), "nonexistent-spoke")
+	assert.Contains(t, rr.Body.String(), ErrCodeLegacyMessageField)
 }
 
 // ---------------------------------------------------------------------------
@@ -586,8 +583,6 @@ func TestDEF159_Fixed_NormalPathBackfillsChannelAndThreadID(t *testing.T) {
 	// DEF-159 fixed: backfill sets Channel and ThreadID on the normal path.
 	assert.Equal(t, "web", stored.Channel,
 		"DEF-159 fixed: on normal path with no affinity, Channel is backfilled to 'web'")
-	assert.Equal(t, dmKey, stored.ThreadID,
-		"DEF-159 fixed: on normal path, ThreadID is backfilled to the DM conversation key")
 
 	// Read-path visibility: the message IS visible in history now that
 	// Channel is backfilled to "web" (matching the history filter).

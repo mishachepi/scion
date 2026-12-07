@@ -44,6 +44,15 @@ var jsonEmbeddedTimeAllowlist = map[string]string{
 	// these to UTC before calling SetConditions.
 	"AccessPolicy.Conditions.ValidFrom":  "no write path; a new writer must normalise",
 	"AccessPolicy.Conditions.ValidUntil": "no write path; a new writer must normalise",
+
+	// Normalised on every write by entadapter's normalizeJiraASAStatus
+	// (CreateJiraServiceAccount, UpdateJiraServiceAccount, and
+	// UpdateJiraServiceAccountStatus are the only writers of status).
+	"JiraServiceAccount.Status.CheckedAt": "normalised to UTC in entadapter normalizeJiraASAStatus",
+
+	// Normalised on every write by entadapter's normalizeJiraLinkStatus
+	// (CreateJiraProjectLink and MutateJiraProjectLink are the only writers of status).
+	"JiraProjectLink.Status.CheckedAt": "normalised to UTC in entadapter normalizeJiraLinkStatus",
 }
 
 var timeType = reflect.TypeOf(time.Time{})

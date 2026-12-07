@@ -18,6 +18,7 @@ package entadapter
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -27,13 +28,14 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/agent"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
 // TestAgentStore_ListIdleSuspendCandidates_Activities verifies across every
-// Activity value (plus empty) that only idle, completed, and harness_error
-// are returned when running, past the grace cutoff, and with a recent
-// heartbeat.
+// Activity value (plus empty) that only idle, completed, harness_error,
+// quota_exhausted, and degenerate_output are returned when running, past the
+// grace cutoff, and with a recent heartbeat.
 func TestAgentStore_ListIdleSuspendCandidates_Activities(t *testing.T) {
 	ctx := context.Background()
 	s, projectID := newTestAgentStore(t)
@@ -60,9 +62,9 @@ func TestAgentStore_ListIdleSuspendCandidates_Activities(t *testing.T) {
 			wantIDs[a.ID] = string(act)
 		}
 	}
-	require.Len(t, wantIDs, 3, "expected idle, completed, and harness_error to be eligible")
+	require.Len(t, wantIDs, 5, "expected idle, completed, harness_error, quota_exhausted, and degenerate_output to be eligible")
 
-	got, err := s.ListIdleSuspendCandidates(ctx, cutoff, heartbeatRecency, liveWorkCutoff, time.Time{}, nil, 0)
+	got, err := s.ListIdleSuspendCandidates(ctx, cutoff, heartbeatRecency, liveWorkCutoff, time.Time{}, nil, 0, false)
 	require.NoError(t, err)
 
 	gotIDs := map[string]string{}
@@ -166,7 +168,7 @@ func TestAgentStore_ListIdleSuspendCandidates_Predicates(t *testing.T) {
 		Save(ctx)
 	require.NoError(t, err)
 
-	got, err := s.ListIdleSuspendCandidates(ctx, cutoff, heartbeatRecency, liveWorkCutoff, time.Time{}, nil, 0)
+	got, err := s.ListIdleSuspendCandidates(ctx, cutoff, heartbeatRecency, liveWorkCutoff, time.Time{}, nil, 0, false)
 	require.NoError(t, err)
 	gotIDs := []string{}
 	for _, a := range got {
@@ -179,12 +181,12 @@ func TestAgentStore_ListIdleSuspendCandidates_Predicates(t *testing.T) {
 	tieA := makeIdle("tie-a", now.Add(-30*time.Second))
 	setSince(tieA.ID, &past)
 
-	allOrdered, err := s.ListIdleSuspendCandidates(ctx, cutoff, heartbeatRecency, liveWorkCutoff, time.Time{}, nil, 0)
+	allOrdered, err := s.ListIdleSuspendCandidates(ctx, cutoff, heartbeatRecency, liveWorkCutoff, time.Time{}, nil, 0, false)
 	require.NoError(t, err)
 	require.Len(t, allOrdered, 3)
 	assert.Equal(t, eligible.ID, allOrdered[0].ID)
 
-	limited, err := s.ListIdleSuspendCandidates(ctx, cutoff, heartbeatRecency, liveWorkCutoff, time.Time{}, nil, 1)
+	limited, err := s.ListIdleSuspendCandidates(ctx, cutoff, heartbeatRecency, liveWorkCutoff, time.Time{}, nil, 1, false)
 	require.NoError(t, err)
 	require.Len(t, limited, 1)
 	assert.Equal(t, eligible.ID, limited[0].ID)
@@ -192,7 +194,7 @@ func TestAgentStore_ListIdleSuspendCandidates_Predicates(t *testing.T) {
 	var pagedIDs []string
 	var cursor *store.IdleSuspendCursor
 	for {
-		page, perr := s.ListIdleSuspendCandidates(ctx, cutoff, heartbeatRecency, liveWorkCutoff, time.Time{}, cursor, 1)
+		page, perr := s.ListIdleSuspendCandidates(ctx, cutoff, heartbeatRecency, liveWorkCutoff, time.Time{}, cursor, 1, false)
 		require.NoError(t, perr)
 		if len(page) == 0 {
 			break
@@ -587,6 +589,40 @@ func TestAgentStore_ClaimIdleSuspend_AndDeliveryHandshake(t *testing.T) {
 			assert.Equal(t, string(state.PhaseSuspended), afterExit.Phase)
 			assert.Equal(t, string(state.SuspendReasonIdle), afterExit.SuspendReason)
 			assert.Equal(t, string(state.ActivityIdle), afterExit.Activity)
+
+			// Multi-replica post-suspend broker heartbeat on a native-suspending
+			// runtime (Substrate) reporting Phase="suspended" with no SuspendReason
+			// before the claiming replica runs IfIdleSuspendCommit: the active claim
+			// stays held and IfIdleSuspendCommit commits SuspendReason="idle".
+			aSusp, condSusp := makeEligible("heartbeat-native-suspended")
+			_, _, cuSusp, err := s.ClaimIdleSuspend(ctx, aSusp.ID, condSusp)
+			require.NoError(t, err)
+			require.NoError(t, s.UpdateAgentStatus(ctx, aSusp.ID, store.AgentStatusUpdate{
+				Phase:              string(state.PhaseSuspended),
+				ContainerStatus:    "suspended",
+				Heartbeat:          true,
+				ReportSource:       store.StatusReportSourceRuntime,
+				ReportRunID:        aSusp.RunID,
+				GuardReincarnation: true,
+			}))
+			midSusp, err := s.GetAgent(ctx, aSusp.ID)
+			require.NoError(t, err)
+			assert.Equal(t, string(state.PhaseStopped), midSusp.Phase, "runtime Phase=suspended heartbeat must coalesce to stopped while idle-suspend claim is active")
+			assert.Empty(t, midSusp.SuspendReason)
+			assert.True(t, midSusp.IdleSuspendClaimActive)
+			require.NoError(t, s.UpdateAgentStatus(ctx, aSusp.ID, store.AgentStatusUpdate{
+				Phase:               string(state.PhaseSuspended),
+				ContainerStatus:     "stopped",
+				RetainedActivity:    string(state.ActivityIdle),
+				SuspendReason:       string(state.SuspendReasonIdle),
+				IfRunID:             aSusp.RunID,
+				IfIdleSuspendCommit: &cuSusp,
+			}))
+			afterSusp, err := s.GetAgent(ctx, aSusp.ID)
+			require.NoError(t, err)
+			assert.Equal(t, string(state.PhaseSuspended), afterSusp.Phase)
+			assert.Equal(t, string(state.SuspendReasonIdle), afterSusp.SuspendReason)
+			assert.Equal(t, string(state.ActivityIdle), afterSusp.Activity)
 		})
 	})
 
@@ -937,7 +973,7 @@ func TestAgentStore_ClaimAgentStartWakeYieldsToActiveIdleClaim(t *testing.T) {
 		CreatedAt:     now,
 	}
 	require.NoError(t, cs.CreateMessage(ctx, msg))
-	_, err = cs.PrepareOrHoldMessage(ctx, aMsg.ID, msg.ID, 100)
+	_, err = cs.PrepareOrHoldMessage(ctx, aMsg.ID, msg.ID, 100, store.HoldQueueModeAny)
 	require.NoError(t, err)
 	bindRes, err := cs.BindMessageDelivery(ctx, aMsg.ID, "deliv-1", []string{msg.ID}, now)
 	require.NoError(t, err)
@@ -997,13 +1033,702 @@ func TestAgentStore_ClaimAgentStartWakeYieldsToActiveIdleClaim(t *testing.T) {
 	assert.Equal(t, store.MessageDispatchAwaitingSession, gotMsg.DispatchState)
 	assert.Equal(t, "run-msg-2", gotMsg.HoldLaunchID)
 
-	// Converting to suspended(user) makes ExpireHeldMessagesForAgent("agent stopped") expire the row.
+	// Converting to suspended(user) preserves held rows (ptone/scion#8363),
+	// while transitioning to stopped expires them.
 	require.NoError(t, s.UpdateAgentStatus(ctx, aMsg.ID, store.AgentStatusUpdate{
 		Phase:         string(state.PhaseSuspended),
 		SuspendReason: string(state.SuspendReasonUser),
 	}))
 	expUserSuspend, err := cs.ExpireHeldMessagesForAgent(ctx, aMsg.ID, "agent stopped")
 	require.NoError(t, err)
-	require.Len(t, expUserSuspend, 1)
-	assert.Equal(t, msg.ID, expUserSuspend[0].ID)
+	assert.Empty(t, expUserSuspend, "held row must survive phase=suspended, suspend_reason=user")
+
+	require.NoError(t, s.UpdateAgentStatus(ctx, aMsg.ID, store.AgentStatusUpdate{
+		Phase: string(state.PhaseStopped),
+	}))
+	expStopped, err := cs.ExpireHeldMessagesForAgent(ctx, aMsg.ID, "agent stopped")
+	require.NoError(t, err)
+	require.Len(t, expStopped, 1)
+	assert.Equal(t, msg.ID, expStopped[0].ID)
+}
+
+func TestAgentStore_ClaimIdleSuspend_PreconditionPredicates(t *testing.T) {
+	ctx := context.Background()
+	s, projectID := newTestAgentStore(t)
+	now := time.Now().UTC()
+	idleSince := now.Add(-20 * time.Minute).Truncate(time.Microsecond)
+
+	makeEligible := func(slug string) (*store.Agent, store.IdleSuspendCondition) {
+		a := makeAgent(projectID, slug)
+		a.Phase = string(state.PhaseRunning)
+		a.Activity = string(state.ActivityIdle)
+		a.RunID = "run-pred-" + slug
+		a.LastSeen = now.Add(-15 * time.Second)
+		require.NoError(t, s.CreateAgent(ctx, a))
+		_, err := s.client.Agent.UpdateOneID(uuid.MustParse(a.ID)).
+			SetRunIntent(string(store.RunIntentRunning)).
+			SetRunIntentAt(now.Add(-30 * time.Minute)).
+			SetActivitySince(idleSince).
+			Save(ctx)
+		require.NoError(t, err)
+		got, err := s.GetAgent(ctx, a.ID)
+		require.NoError(t, err)
+		return got, store.IdleSuspendCondition{
+			RunID:                    got.RunID,
+			Activity:                 got.Activity,
+			ActivitySince:            *got.ActivitySince,
+			IdleSuspendAfter:         15 * time.Minute,
+			HeartbeatRecency:         2 * time.Minute,
+			ClaimTTL:                 30 * time.Second,
+			ClaimBackoff:             2 * time.Minute,
+			RequireSuspendPolicyAuto: true,
+		}
+	}
+
+	assertPredicate := func(t *testing.T, err error, wantPredicate string, wantKeys ...string) {
+		t.Helper()
+		require.Error(t, err)
+		assert.ErrorIs(t, err, store.ErrIdleSuspendPrecondition)
+		assert.ErrorIs(t, err, store.ErrVersionConflict)
+		var preErr *store.IdleSuspendPreconditionError
+		require.True(t, errors.As(err, &preErr), "expected *store.IdleSuspendPreconditionError, got %T: %v", err, err)
+		assert.Equal(t, wantPredicate, preErr.Predicate)
+		assert.Contains(t, preErr.Error(), wantPredicate)
+		require.Zero(t, len(preErr.Attrs)%2, "Attrs must be key/value pairs")
+		keys := make(map[string]any, len(preErr.Attrs)/2)
+		for i := 0; i < len(preErr.Attrs); i += 2 {
+			k, ok := preErr.Attrs[i].(string)
+			require.True(t, ok, "attr key at index %d must be string", i)
+			keys[k] = preErr.Attrs[i+1]
+		}
+		for _, wk := range wantKeys {
+			assert.Contains(t, keys, wk)
+		}
+	}
+
+	t.Run("row_nil", func(t *testing.T) {
+		preErr := checkIdleSuspendRow(nil, store.IdleSuspendCondition{}, now)
+		assertPredicate(t, preErr, "row_nil")
+	})
+
+	cases := []struct {
+		name          string
+		mutate        func(t *testing.T, a *store.Agent, cond *store.IdleSuspendCondition)
+		wantPredicate string
+		wantKeys      []string
+	}{
+		{
+			name: "deleted_or_deleting",
+			mutate: func(t *testing.T, a *store.Agent, _ *store.IdleSuspendCondition) {
+				_, err := s.client.Agent.UpdateOneID(uuid.MustParse(a.ID)).
+					SetDeletedAt(now).
+					Save(ctx)
+				require.NoError(t, err)
+			},
+			wantPredicate: "deleted_or_deleting",
+			wantKeys:      []string{"deleted_at", "deletion_state", "deletion_lease_at", "store_now"},
+		},
+		{
+			name: "reincarnation_in_flight",
+			mutate: func(t *testing.T, a *store.Agent, _ *store.IdleSuspendCondition) {
+				_, err := s.client.Agent.UpdateOneID(uuid.MustParse(a.ID)).
+					SetReincarnationState(store.ReincarnationStatePending).
+					Save(ctx)
+				require.NoError(t, err)
+			},
+			wantPredicate: "reincarnation_in_flight",
+			wantKeys:      []string{"reincarnation_state"},
+		},
+		{
+			name: "start_claim_held",
+			mutate: func(t *testing.T, a *store.Agent, _ *store.IdleSuspendCondition) {
+				_, err := s.ClaimAgentStart(ctx, a.ID, "hub-1", store.StartClaimUser, "", 30*time.Second)
+				require.NoError(t, err)
+			},
+			wantPredicate: "start_claim_held",
+			wantKeys:      []string{"start_claim_id", "start_claim_kind", "start_claim_state", "start_claim_owner"},
+		},
+		{
+			name: "idle_claim_active",
+			mutate: func(t *testing.T, a *store.Agent, _ *store.IdleSuspendCondition) {
+				_, err := s.client.Agent.UpdateOneID(uuid.MustParse(a.ID)).
+					SetIdleSuspendClaimUntil(time.Now().UTC().Add(time.Minute)).
+					Save(ctx)
+				require.NoError(t, err)
+			},
+			wantPredicate: "idle_claim_active",
+			wantKeys:      []string{"idle_suspend_claim_until", "store_now"},
+		},
+		{
+			name: "idle_claim_backoff",
+			mutate: func(t *testing.T, a *store.Agent, _ *store.IdleSuspendCondition) {
+				_, err := s.client.Agent.UpdateOneID(uuid.MustParse(a.ID)).
+					SetIdleSuspendClaimUntil(time.Now().UTC().Add(-10 * time.Second)).
+					Save(ctx)
+				require.NoError(t, err)
+			},
+			wantPredicate: "idle_claim_backoff",
+			wantKeys:      []string{"idle_suspend_claim_until", "claim_backoff", "store_now"},
+		},
+		{
+			name: "phase_not_running",
+			mutate: func(t *testing.T, a *store.Agent, _ *store.IdleSuspendCondition) {
+				_, err := s.client.Agent.UpdateOneID(uuid.MustParse(a.ID)).
+					SetPhase(string(state.PhaseStopped)).
+					Save(ctx)
+				require.NoError(t, err)
+			},
+			wantPredicate: "phase_not_running",
+			wantKeys:      []string{"phase"},
+		},
+		{
+			name: "suspend_policy_never",
+			mutate: func(t *testing.T, a *store.Agent, _ *store.IdleSuspendCondition) {
+				_, err := s.client.Agent.UpdateOneID(uuid.MustParse(a.ID)).
+					SetSuspendPolicy(agent.SuspendPolicyNever).
+					Save(ctx)
+				require.NoError(t, err)
+			},
+			wantPredicate: "suspend_policy_never",
+			wantKeys:      []string{"suspend_policy"},
+		},
+		{
+			name: "run_intent_not_running",
+			mutate: func(t *testing.T, a *store.Agent, _ *store.IdleSuspendCondition) {
+				_, _, err := s.SwapRunIntent(ctx, a.ID, store.RunIntentStopped)
+				require.NoError(t, err)
+			},
+			wantPredicate: "run_intent_not_running",
+			wantKeys:      []string{"run_intent"},
+		},
+		{
+			name: "run_id_mismatch",
+			mutate: func(t *testing.T, _ *store.Agent, cond *store.IdleSuspendCondition) {
+				cond.RunID = "different-run-id"
+			},
+			wantPredicate: "run_id_mismatch",
+			wantKeys:      []string{"row_run_id", "cond_run_id"},
+		},
+		{
+			name: "activity_changed_or_ineligible",
+			mutate: func(t *testing.T, a *store.Agent, _ *store.IdleSuspendCondition) {
+				_, err := s.client.Agent.UpdateOneID(uuid.MustParse(a.ID)).
+					SetActivity(string(state.ActivityThinking)).
+					Save(ctx)
+				require.NoError(t, err)
+			},
+			wantPredicate: "activity_changed_or_ineligible",
+			wantKeys:      []string{"row_activity", "cond_activity"},
+		},
+		{
+			name: "activity_since_changed",
+			mutate: func(t *testing.T, a *store.Agent, _ *store.IdleSuspendCondition) {
+				_, err := s.client.Agent.UpdateOneID(uuid.MustParse(a.ID)).
+					SetActivitySince(idleSince.Add(time.Minute)).
+					Save(ctx)
+				require.NoError(t, err)
+			},
+			wantPredicate: "activity_since_changed",
+			wantKeys:      []string{"row_activity_since", "cond_activity_since"},
+		},
+		{
+			name: "idle_grace_not_elapsed",
+			mutate: func(t *testing.T, a *store.Agent, cond *store.IdleSuspendCondition) {
+				recent := time.Now().UTC().Add(-5 * time.Minute).Truncate(time.Microsecond)
+				_, err := s.client.Agent.UpdateOneID(uuid.MustParse(a.ID)).
+					SetActivitySince(recent).
+					Save(ctx)
+				require.NoError(t, err)
+				cond.ActivitySince = recent
+			},
+			wantPredicate: "idle_grace_not_elapsed",
+			wantKeys:      []string{"row_activity_since", "idle_suspend_after", "store_now"},
+		},
+		{
+			name: "last_seen_nil",
+			mutate: func(t *testing.T, a *store.Agent, _ *store.IdleSuspendCondition) {
+				_, err := s.client.Agent.UpdateOneID(uuid.MustParse(a.ID)).
+					ClearLastSeen().
+					Save(ctx)
+				require.NoError(t, err)
+			},
+			wantPredicate: "last_seen_nil",
+		},
+		{
+			name: "heartbeat_stale",
+			mutate: func(t *testing.T, a *store.Agent, _ *store.IdleSuspendCondition) {
+				_, err := s.client.Agent.UpdateOneID(uuid.MustParse(a.ID)).
+					SetLastSeen(time.Now().UTC().Add(-10 * time.Minute)).
+					Save(ctx)
+				require.NoError(t, err)
+			},
+			wantPredicate: "heartbeat_stale",
+			wantKeys:      []string{"last_seen", "heartbeat_recency", "store_now"},
+		},
+		{
+			name: "recent_live_work",
+			mutate: func(t *testing.T, a *store.Agent, _ *store.IdleSuspendCondition) {
+				_, err := s.client.Agent.UpdateOneID(uuid.MustParse(a.ID)).
+					SetLastLiveProcessAt(time.Now().UTC().Add(-10 * time.Second)).
+					Save(ctx)
+				require.NoError(t, err)
+			},
+			wantPredicate: "recent_live_work",
+			wantKeys:      []string{"last_live_process_at", "live_work_freshness", "store_now"},
+		},
+		{
+			name: "delivery_since_activity",
+			mutate: func(t *testing.T, a *store.Agent, _ *store.IdleSuspendCondition) {
+				_, _, err := s.MarkAgentDelivery(ctx, a.ID)
+				require.NoError(t, err)
+			},
+			wantPredicate: "delivery_since_activity",
+			wantKeys:      []string{"last_delivery_at", "row_activity_since", "idle_suspend_after", "store_now"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a, cond := makeEligible("pred-" + tc.name)
+			tc.mutate(t, a, &cond)
+			_, _, _, err := s.ClaimIdleSuspend(ctx, a.ID, cond)
+			assertPredicate(t, err, tc.wantPredicate, tc.wantKeys...)
+		})
+	}
+}
+
+func TestAgentStore_IdleSuspend_DeliveryGraceWindow(t *testing.T) {
+	ctx := context.Background()
+	s, projectID := newTestAgentStore(t)
+	after := 15 * time.Minute
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	cutoff := now.Add(-after)
+	heartbeatRecency := now.Add(-2 * time.Minute)
+	liveWorkCutoff := now.Add(-store.LiveWorkFreshness)
+
+	makeRow := func(slug string, activitySince time.Time, lastDeliveryAt *time.Time) (*store.Agent, store.IdleSuspendCondition) {
+		a := makeAgent(projectID, slug)
+		a.Phase = string(state.PhaseRunning)
+		a.Activity = string(state.ActivityIdle)
+		a.RunID = "run-dg-" + slug
+		a.LastSeen = now.Add(-15 * time.Second)
+		require.NoError(t, s.CreateAgent(ctx, a))
+		upd := s.client.Agent.UpdateOneID(uuid.MustParse(a.ID)).
+			SetRunIntent(string(store.RunIntentRunning)).
+			SetRunIntentAt(now.Add(-3 * time.Hour)).
+			SetActivitySince(activitySince)
+		if lastDeliveryAt != nil {
+			upd = upd.SetLastDeliveryAt(*lastDeliveryAt)
+		}
+		_, err := upd.Save(ctx)
+		require.NoError(t, err)
+		got, err := s.GetAgent(ctx, a.ID)
+		require.NoError(t, err)
+		return got, store.IdleSuspendCondition{
+			RunID:            got.RunID,
+			Activity:         got.Activity,
+			ActivitySince:    *got.ActivitySince,
+			IdleSuspendAfter: after,
+			HeartbeatRecency: 2 * time.Minute,
+			ClaimTTL:         30 * time.Second,
+		}
+	}
+
+	assertDeliveryRejected := func(t *testing.T, err error) {
+		t.Helper()
+		require.ErrorIs(t, err, store.ErrIdleSuspendPrecondition)
+		var preErr *store.IdleSuspendPreconditionError
+		require.True(t, errors.As(err, &preErr))
+		assert.Equal(t, "delivery_since_activity", preErr.Predicate)
+	}
+
+	// Regression: deliveries >= activity_since that are older than IdleSuspendAfter
+	// (both near-simultaneous race and hours-later broadcast) must be selected and claimable.
+	nearRaceSince := now.Add(-25 * time.Minute)
+	nearRaceDelivery := nearRaceSince.Add(500 * time.Millisecond)
+	nearRaceAgent, nearRaceCond := makeRow("stale-near-race", nearRaceSince, &nearRaceDelivery)
+
+	laterSince := now.Add(-2 * time.Hour)
+	laterDelivery := now.Add(-30 * time.Minute)
+	laterAgent, laterCond := makeRow("stale-later-delivery", laterSince, &laterDelivery)
+
+	// Guard preservation: deliveries within IdleSuspendAfter (and at the exact cutoff)
+	// must be excluded from candidate listing and rejected by ClaimIdleSuspend.
+	recentDelivery := now.Add(-5 * time.Minute)
+	recentAgent, recentCond := makeRow("recent-delivery", nearRaceSince, &recentDelivery)
+
+	atCutoffDelivery := cutoff
+	atCutoffAgent, atCutoffCond := makeRow("at-cutoff-delivery", nearRaceSince, &atCutoffDelivery)
+
+	cands, err := s.ListIdleSuspendCandidates(ctx, cutoff, heartbeatRecency, liveWorkCutoff, time.Time{}, nil, 0, false)
+	require.NoError(t, err)
+	candIDs := map[string]bool{}
+	for _, c := range cands {
+		candIDs[c.ID] = true
+	}
+	assert.True(t, candIDs[nearRaceAgent.ID], "stale near-simultaneous delivery must be selected")
+	assert.True(t, candIDs[laterAgent.ID], "stale later delivery must be selected")
+	assert.False(t, candIDs[recentAgent.ID], "recent delivery within grace must be excluded")
+	assert.False(t, candIDs[atCutoffAgent.ID], "delivery at exact cutoff must be excluded")
+
+	// ClaimIdleSuspend agrees with ListIdleSuspendCandidates on every row.
+	_, _, cu1, err := s.ClaimIdleSuspend(ctx, nearRaceAgent.ID, nearRaceCond)
+	require.NoError(t, err)
+	assert.False(t, cu1.IsZero())
+
+	_, _, cu2, err := s.ClaimIdleSuspend(ctx, laterAgent.ID, laterCond)
+	require.NoError(t, err)
+	assert.False(t, cu2.IsZero())
+
+	_, _, _, err = s.ClaimIdleSuspend(ctx, recentAgent.ID, recentCond)
+	assertDeliveryRejected(t, err)
+
+	// At exact cutoff, store-clock now advances slightly past the test's now, so
+	// check checkIdleSuspendRow directly at the exact boundary timestamp as well.
+	atCutoffEnt, err := s.client.Agent.Get(ctx, uuid.MustParse(atCutoffAgent.ID))
+	require.NoError(t, err)
+	assertDeliveryRejected(t, checkIdleSuspendRow(atCutoffEnt, atCutoffCond, now))
+
+	t.Run("IdleSuspendAfter<=0 preserves unbounded delivery_since_activity rejection", func(t *testing.T) {
+		a, cond := makeRow("zero-after", nearRaceSince, &nearRaceDelivery)
+		cond.IdleSuspendAfter = 0
+		_, _, _, err := s.ClaimIdleSuspend(ctx, a.ID, cond)
+		assertDeliveryRejected(t, err)
+	})
+
+	t.Run("fresh MarkAgentDelivery blocks ClaimIdleSuspend even after earlier stale delivery", func(t *testing.T) {
+		a, cond := makeRow("fresh-mark", nearRaceSince, &nearRaceDelivery)
+		_, claimActive, err := s.MarkAgentDelivery(ctx, a.ID)
+		require.NoError(t, err)
+		assert.False(t, claimActive)
+
+		_, _, _, err = s.ClaimIdleSuspend(ctx, a.ID, cond)
+		assertDeliveryRejected(t, err)
+	})
+}
+
+func TestAgentStore_IdleSuspend_LastAttachedAtGuard(t *testing.T) {
+	ctx := context.Background()
+	s, projectID := newTestAgentStore(t)
+
+	after := 15 * time.Minute
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	cutoff := now.Add(-after)
+	heartbeatRecency := now.Add(-2 * time.Minute)
+	liveWorkCutoff := now.Add(-store.LiveWorkFreshness)
+
+	makeRow := func(slug string, activitySince time.Time, lastAttachedAt *time.Time) (*store.Agent, store.IdleSuspendCondition) {
+		a := makeAgent(projectID, slug)
+		a.Phase = string(state.PhaseRunning)
+		a.Activity = string(state.ActivityIdle)
+		a.RunID = "run-att-" + slug
+		a.LastSeen = now.Add(-15 * time.Second)
+		require.NoError(t, s.CreateAgent(ctx, a))
+		upd := s.client.Agent.UpdateOneID(uuid.MustParse(a.ID)).
+			SetRunIntent(string(store.RunIntentRunning)).
+			SetRunIntentAt(now.Add(-3 * time.Hour)).
+			SetActivitySince(activitySince)
+		if lastAttachedAt != nil {
+			upd = upd.SetLastAttachedAt(*lastAttachedAt)
+		}
+		_, err := upd.Save(ctx)
+		require.NoError(t, err)
+		got, err := s.GetAgent(ctx, a.ID)
+		require.NoError(t, err)
+		return got, store.IdleSuspendCondition{
+			RunID:            got.RunID,
+			Activity:         got.Activity,
+			ActivitySince:    *got.ActivitySince,
+			IdleSuspendAfter: after,
+			HeartbeatRecency: 2 * time.Minute,
+			ClaimTTL:         30 * time.Second,
+		}
+	}
+
+	assertAttachedRejected := func(t *testing.T, err error) {
+		t.Helper()
+		require.ErrorIs(t, err, store.ErrIdleSuspendPrecondition)
+		var preErr *store.IdleSuspendPreconditionError
+		require.True(t, errors.As(err, &preErr))
+		assert.Equal(t, "attached_since_activity", preErr.Predicate)
+	}
+
+	oldSince := now.Add(-2 * time.Hour)
+	staleAttached := now.Add(-30 * time.Minute)
+	recentAttached := now.Add(-5 * time.Minute)
+
+	staleAgent, staleCond := makeRow("stale-attached", oldSince, &staleAttached)
+	recentAgent, recentCond := makeRow("recent-attached", oldSince, &recentAttached)
+	atCutoffAgent, atCutoffCond := makeRow("at-cutoff-attached", oldSince, &cutoff)
+
+	cands, err := s.ListIdleSuspendCandidates(ctx, cutoff, heartbeatRecency, liveWorkCutoff, time.Time{}, nil, 0, false)
+	require.NoError(t, err)
+	candIDs := map[string]bool{}
+	for _, c := range cands {
+		candIDs[c.ID] = true
+	}
+	assert.True(t, candIDs[staleAgent.ID], "stale last_attached_at past grace must be selected")
+	assert.False(t, candIDs[recentAgent.ID], "recent last_attached_at within grace must be excluded")
+	assert.False(t, candIDs[atCutoffAgent.ID], "last_attached_at at exact cutoff must be excluded")
+
+	_, _, cu, err := s.ClaimIdleSuspend(ctx, staleAgent.ID, staleCond)
+	require.NoError(t, err)
+	assert.False(t, cu.IsZero())
+
+	_, _, _, err = s.ClaimIdleSuspend(ctx, recentAgent.ID, recentCond)
+	assertAttachedRejected(t, err)
+
+	atCutoffEnt, err := s.client.Agent.Get(ctx, uuid.MustParse(atCutoffAgent.ID))
+	require.NoError(t, err)
+	assertAttachedRejected(t, checkIdleSuspendRow(atCutoffEnt, atCutoffCond, now))
+}
+
+func TestAgentStore_ClaimStalledSuspend_AndDeliveryHandshake(t *testing.T) {
+	ctx := context.Background()
+	cs := newTestCompositeStore(t)
+	s := cs.AgentStore
+	s.SetIdleSuspendInProgressGate(func() bool { return true })
+
+	projectID := uuid.NewString()
+	require.NoError(t, cs.CreateProject(ctx, &store.Project{
+		ID: projectID, Name: "stalled-claim-proj", Slug: "stalled-claim-proj",
+	}))
+
+	makeStalled := func(name string) *store.Agent {
+		a := &store.Agent{
+			ID:        uuid.NewString(),
+			ProjectID: projectID,
+			Name:      name,
+			Slug:      name,
+			Phase:     string(state.PhaseRunning),
+			Activity:  string(state.ActivityStalled),
+			RunID:     "run-" + name,
+			LastSeen:  time.Now().UTC(),
+		}
+		require.NoError(t, s.CreateAgent(ctx, a))
+		_, err := s.SetAgentRunID(ctx, a.ID, a.RunID, nil)
+		require.NoError(t, err)
+		_, err = s.SetRunIntent(ctx, a.ID, store.RunIntentRunning)
+		require.NoError(t, err)
+		return a
+	}
+
+	t.Run("claim sets reason stalled, MarkAgentDelivery sees active claim, ClearIdleSuspendClaim clears both", func(t *testing.T) {
+		a := makeStalled("stalled-basic")
+		prior, intentAt, claimUntil, err := s.ClaimStalledSuspend(ctx, a.ID, store.StalledSuspendCondition{
+			RunID:    a.RunID,
+			ClaimTTL: 30 * time.Second,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, store.RunIntentRunning, prior)
+		assert.False(t, intentAt.IsZero())
+		assert.True(t, claimUntil.After(time.Now()))
+
+		// Second replica's MarkAgentDelivery observes active claim with reason "stalled".
+		fresh, claimActive, err := s.MarkAgentDelivery(ctx, a.ID)
+		require.NoError(t, err)
+		require.NotNil(t, fresh)
+		assert.True(t, claimActive)
+		assert.True(t, fresh.IdleSuspendClaimActive)
+		assert.Equal(t, string(state.SuspendReasonStalled), fresh.AutoSuspendClaimReason)
+		assert.Equal(t, state.SuspendReasonStalled, fresh.EffectiveAutoSuspendClaimReason())
+
+		// Competing stalled claim on another replica is rejected.
+		_, _, _, err = s.ClaimStalledSuspend(ctx, a.ID, store.StalledSuspendCondition{
+			RunID:    a.RunID,
+			ClaimTTL: 30 * time.Second,
+		})
+		assert.ErrorIs(t, err, store.ErrIdleSuspendPrecondition)
+
+		// ClearIdleSuspendClaim clears both timestamp and reason.
+		require.NoError(t, s.ClearIdleSuspendClaim(ctx, a.ID))
+		after, err := s.GetAgent(ctx, a.ID)
+		require.NoError(t, err)
+		assert.Nil(t, after.IdleSuspendClaimUntil)
+		assert.Empty(t, after.AutoSuspendClaimReason)
+		assert.False(t, after.IdleSuspendClaimActive)
+	})
+
+	t.Run("preconditions enforce never_suspend, stalled activity, run_id, and stalled_initializing", func(t *testing.T) {
+		aNS := makeStalled("stalled-never")
+		require.NoError(t, s.client.Agent.UpdateOneID(uuid.MustParse(aNS.ID)).
+			SetSuspendPolicy(agent.SuspendPolicyNever).Exec(ctx))
+		_, _, _, err := s.ClaimStalledSuspend(ctx, aNS.ID, store.StalledSuspendCondition{
+			RunID:                    aNS.RunID,
+			ClaimTTL:                 30 * time.Second,
+			RequireSuspendPolicyAuto: true,
+		})
+		assert.ErrorIs(t, err, store.ErrAgentNeverSuspend)
+
+		aInit := makeStalled("stalled-init")
+		require.NoError(t, s.client.Agent.UpdateOneID(uuid.MustParse(aInit.ID)).
+			SetStalledFromActivity(string(state.ActivityInitializing)).Exec(ctx))
+		_, _, _, err = s.ClaimStalledSuspend(ctx, aInit.ID, store.StalledSuspendCondition{
+			RunID:    aInit.RunID,
+			ClaimTTL: 30 * time.Second,
+		})
+		assert.ErrorIs(t, err, store.ErrIdleSuspendPrecondition)
+
+		aMismatch := makeStalled("stalled-mismatch")
+		_, _, _, err = s.ClaimStalledSuspend(ctx, aMismatch.ID, store.StalledSuspendCondition{
+			RunID:    "other-run",
+			ClaimTTL: 30 * time.Second,
+		})
+		assert.ErrorIs(t, err, store.ErrIdleSuspendPrecondition)
+	})
+
+	t.Run("user SwapRunIntent clears stalled claim and reason", func(t *testing.T) {
+		a := makeStalled("stalled-preempt")
+		_, _, _, err := s.ClaimStalledSuspend(ctx, a.ID, store.StalledSuspendCondition{
+			RunID:    a.RunID,
+			ClaimTTL: 30 * time.Second,
+		})
+		require.NoError(t, err)
+		_, _, err = s.SwapRunIntent(ctx, a.ID, store.RunIntentStopped)
+		require.NoError(t, err)
+		got, err := s.GetAgent(ctx, a.ID)
+		require.NoError(t, err)
+		assert.Nil(t, got.IdleSuspendClaimUntil)
+		assert.Empty(t, got.AutoSuspendClaimReason)
+	})
+
+	t.Run("active idle_suspend_claim_until with run_intent=running rejects via idle_claim_active", func(t *testing.T) {
+		a := makeStalled("stalled-active-claim")
+		activeUntil := time.Now().UTC().Add(time.Minute)
+		require.NoError(t, s.client.Agent.UpdateOneID(uuid.MustParse(a.ID)).
+			SetIdleSuspendClaimUntil(activeUntil).
+			Exec(ctx))
+
+		_, _, _, err := s.ClaimStalledSuspend(ctx, a.ID, store.StalledSuspendCondition{
+			RunID:    a.RunID,
+			ClaimTTL: 30 * time.Second,
+		})
+		require.ErrorIs(t, err, store.ErrIdleSuspendPrecondition)
+		var preErr *store.IdleSuspendPreconditionError
+		require.True(t, errors.As(err, &preErr), "expected IdleSuspendPreconditionError, got %T", err)
+		assert.Equal(t, "idle_claim_active", preErr.Predicate)
+
+		// Once the claim lease expires, ClaimStalledSuspend succeeds.
+		expiredAt := time.Now().UTC().Add(-time.Second)
+		require.NoError(t, s.client.Agent.UpdateOneID(uuid.MustParse(a.ID)).
+			SetIdleSuspendClaimUntil(expiredAt).
+			Exec(ctx))
+		_, _, newUntil, err := s.ClaimStalledSuspend(ctx, a.ID, store.StalledSuspendCondition{
+			RunID:    a.RunID,
+			ClaimTTL: 30 * time.Second,
+		})
+		require.NoError(t, err)
+		assert.True(t, newUntil.After(time.Now()))
+	})
+
+	t.Run("held start claim allowed only when AllowedStartClaimID matches and live commit succeeds", func(t *testing.T) {
+		a := makeStalled("stalled-held-start-claim")
+		claim, err := s.ClaimAgentStart(ctx, a.ID, "hub-run", store.StartClaimUser, "", time.Minute)
+		require.NoError(t, err)
+		require.NotEmpty(t, claim.ID)
+
+		// Without AllowedStartClaimID, a held start claim is rejected.
+		_, _, _, err = s.ClaimStalledSuspend(ctx, a.ID, store.StalledSuspendCondition{
+			RunID:    a.RunID,
+			ClaimTTL: 30 * time.Second,
+		})
+		require.ErrorIs(t, err, store.ErrIdleSuspendPrecondition)
+		var preErr *store.IdleSuspendPreconditionError
+		require.True(t, errors.As(err, &preErr))
+		assert.Equal(t, "start_claim_held", preErr.Predicate)
+
+		// With a mismatched AllowedStartClaimID, the held start claim is rejected.
+		_, _, _, err = s.ClaimStalledSuspend(ctx, a.ID, store.StalledSuspendCondition{
+			RunID:               a.RunID,
+			ClaimTTL:            30 * time.Second,
+			AllowedStartClaimID: "different-claim-id",
+		})
+		require.ErrorIs(t, err, store.ErrIdleSuspendPrecondition)
+		preErr = nil
+		require.True(t, errors.As(err, &preErr))
+		assert.Equal(t, "start_claim_held", preErr.Predicate)
+
+		// With matching AllowedStartClaimID, ClaimStalledSuspend succeeds.
+		_, intentAt, claimUntil, err := s.ClaimStalledSuspend(ctx, a.ID, store.StalledSuspendCondition{
+			RunID:               a.RunID,
+			ClaimTTL:            30 * time.Second,
+			AllowedStartClaimID: claim.ID,
+		})
+		require.NoError(t, err)
+
+		// Recovery (expired) still refuses a row holding a start claim, even
+		// when phase is already stopped and run_intent_at is backdated so
+		// IdleSuspendIntentIsOwn() holds.
+		expiredAt := time.Now().UTC().Add(-time.Second).Truncate(time.Microsecond)
+		require.NoError(t, s.client.Agent.UpdateOneID(uuid.MustParse(a.ID)).
+			SetPhase(string(state.PhaseStopped)).
+			SetIdleSuspendClaimUntil(expiredAt).
+			SetRunIntentAt(expiredAt.Add(-time.Second)).
+			Exec(ctx))
+		err = s.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{
+			IfRunID:              a.RunID,
+			IfIdleSuspendRecover: &expiredAt,
+			Phase:                string(state.PhaseSuspended),
+			ContainerStatus:      "stopped",
+			SuspendReason:        string(state.SuspendReasonStalled),
+		})
+		require.ErrorIs(t, err, store.ErrIdleSuspendPrecondition)
+
+		// Restore live claim lease, run_intent_at, and running phase, and verify
+		// live stalled commit succeeds while the superseded start claim is held,
+		// and ReleaseSupersededStart subsequently releases it.
+		require.NoError(t, s.client.Agent.UpdateOneID(uuid.MustParse(a.ID)).
+			SetPhase(string(state.PhaseRunning)).
+			SetIdleSuspendClaimUntil(claimUntil).
+			SetRunIntentAt(intentAt).
+			Exec(ctx))
+		err = s.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{
+			IfRunID:             a.RunID,
+			IfIdleSuspendCommit: &claimUntil,
+			Phase:               string(state.PhaseSuspended),
+			ContainerStatus:     "stopped",
+			SuspendReason:       string(state.SuspendReasonStalled),
+		})
+		require.NoError(t, err)
+
+		released, err := s.ReleaseSupersededStart(ctx, a.ID, claim.ID, intentAt)
+		require.NoError(t, err)
+		assert.True(t, released)
+	})
+
+	t.Run("prior stopped run_intent is allowed and returned as prior while active claim still blocks competing replica", func(t *testing.T) {
+		a := makeStalled("stalled-prior-stopped")
+		userStopAt, err := s.SetRunIntent(ctx, a.ID, store.RunIntentStopped)
+		require.NoError(t, err)
+
+		prior, intentAt, claimUntil, err := s.ClaimStalledSuspend(ctx, a.ID, store.StalledSuspendCondition{
+			RunID:    a.RunID,
+			ClaimTTL: 30 * time.Second,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, store.RunIntentStopped, prior)
+		assert.True(t, intentAt.After(userStopAt), "stalled claim must advance run_intent_at past prior user stop")
+		assert.True(t, claimUntil.After(time.Now()))
+
+		// Competing stalled claim on another replica is still rejected via idle_claim_active.
+		_, _, _, err = s.ClaimStalledSuspend(ctx, a.ID, store.StalledSuspendCondition{
+			RunID:    a.RunID,
+			ClaimTTL: 30 * time.Second,
+		})
+		require.ErrorIs(t, err, store.ErrIdleSuspendPrecondition)
+		var preErr *store.IdleSuspendPreconditionError
+		require.True(t, errors.As(err, &preErr))
+		assert.Equal(t, "idle_claim_active", preErr.Predicate)
+
+		// After clearing the claim on dispatch failure (without reverting run_intent),
+		// run_intent stays stopped with the newer timestamp and the claim is cleared.
+		require.NoError(t, s.ClearIdleSuspendClaim(ctx, a.ID))
+		after, err := s.GetAgent(ctx, a.ID)
+		require.NoError(t, err)
+		assert.Equal(t, store.RunIntentStopped, after.RunIntent)
+		require.NotNil(t, after.RunIntentAt)
+		assert.True(t, after.RunIntentAt.After(userStopAt))
+		assert.Nil(t, after.IdleSuspendClaimUntil)
+		assert.Empty(t, after.AutoSuspendClaimReason)
+	})
 }

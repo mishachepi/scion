@@ -32,9 +32,12 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
 	"github.com/GoogleCloudPlatform/scion/pkg/agentcontrol"
 	core "github.com/GoogleCloudPlatform/scion/pkg/conduit"
+	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/liveness"
 	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/log"
+	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/suppgroups"
 )
 
 // The exec routes (exec-schedules design "sciontool exec control routes",
@@ -48,6 +51,10 @@ const (
 
 // ExperimentExecSchedules is the launch-time flag of the exec routes.
 const ExperimentExecSchedules = "hub.exec_schedules"
+
+// ExperimentCommandRequests is the launch-time flag that registers the exec
+// routes on shell execution containers only (SCION_HARNESS=shell).
+const ExperimentCommandRequests = "hub.command_requests"
 
 // Key store and concurrency bounds (design D5, D9-S2).
 const (
@@ -91,6 +98,11 @@ type ExecOptions struct {
 	Workdir string
 	// Now replaces the clock in tests; nil uses time.Now.
 	Now func() time.Time
+	// OnLiveWork, when set, is called once when the exec route is constructed
+	// with its LiveWork query function so sciontool's liveness sampler can
+	// consult active/uncollected exec work without exposing *control.Handler
+	// outside the Conduit RPC session.
+	OnLiveWork func(func() *liveness.LiveWork)
 }
 
 // execBinding is what a run_id is bound to (D9-S2). A start whose run_id
@@ -102,6 +114,7 @@ type execBinding struct {
 	timeoutS             int
 	launchID             string
 	capture              string
+	workdir              string
 }
 
 // execFinal is a finished run's outcome and, when capture was requested, its
@@ -191,6 +204,9 @@ func newExecRoute(o ExecOptions) *execRoute {
 		e.now = time.Now
 	}
 	e.tombs = newExecTombs(execTombMax, execTombTTL, execTombFloor, execOutputBudget, execOutputTTL)
+	if o.OnLiveWork != nil {
+		o.OnLiveWork(e.LiveWork)
+	}
 	return e
 }
 
@@ -231,6 +247,7 @@ func (e *execRoute) startRun(ctx context.Context, req *agentcontrol.ExecStartReq
 		timeoutS:             req.TimeoutS,
 		launchID:             e.opts.LaunchID,
 		capture:              req.Capture,
+		workdir:              req.Workdir,
 	}
 	deadline := time.UnixMilli(req.NotAfterUnixMS).Add(agentcontrol.ExecClockTolerance)
 
@@ -351,11 +368,51 @@ func (e *execRoute) release(run *execRun) {
 func (e *execRoute) finish(run *execRun, final execFinal) {
 	e.mu.Lock()
 	e.release(run)
-	e.tombs.put(e.now(), &execTomb{runID: run.runID, binding: run.binding, final: final})
+	e.tombs.put(e.now(), &execTomb{
+		runID:     run.runID,
+		binding:   run.binding,
+		final:     final,
+		collected: final.outcome == agentcontrol.ExecOutcomeStartFailed,
+	})
 	e.mu.Unlock()
 	if e.finished != nil {
 		e.finished(run.runID)
 	}
+}
+
+// LiveWork reports active or uncollected Conduit exec work for sciontool's
+// liveness sampler (ptone/scion#9282 §4.10). It returns non-nil with
+// Kind=KindExec and SuppressStall=false when either:
+//   - any exec run is currently live, or
+//   - any finished tombstone has uncollected output/status within execOutputTTL.
+//
+// Guards auto-suspend only; stall marking is unaffected (same semantics as
+// KindAttached). Applies to all agents with exec routes.
+func (e *execRoute) LiveWork() *liveness.LiveWork {
+	if e == nil {
+		return nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if n := len(e.live); n > 0 {
+		detail := "1 active exec run"
+		if n > 1 {
+			detail = fmt.Sprintf("%d active exec runs", n)
+		}
+		return &liveness.LiveWork{
+			Kind:          liveness.KindExec,
+			SuppressStall: false,
+			Detail:        detail,
+		}
+	}
+	if e.tombs.hasUncollected(e.now()) {
+		return &liveness.LiveWork{
+			Kind:          liveness.KindExec,
+			SuppressStall: false,
+			Detail:        "uncollected exec output",
+		}
+	}
+	return nil
 }
 
 // prepare builds the run's spec: the environment, the working directory,
@@ -363,7 +420,7 @@ func (e *execRoute) finish(run *execRun, final execFinal) {
 // error means start_failed; its text is never shown.
 func (e *execRoute) prepare(req *agentcontrol.ExecStartRequest) (execSpec, error) {
 	o := e.opts
-	drop := o.UID > 0 && o.GID > 0
+	drop := suppgroups.ShouldDropPrivileges(o.UID, o.GID)
 	if o.RequirePrivilegeDrop && !drop {
 		return execSpec{}, errExecNoPrivilegeDrop
 	}
@@ -371,7 +428,10 @@ func (e *execRoute) prepare(req *agentcontrol.ExecStartRequest) (execSpec, error
 	if err != nil {
 		return execSpec{}, err
 	}
-	dir := execWorkdir(o.Workdir, o.Username, env)
+	dir, err := resolveExecWorkdir(req.Workdir, o.Workdir, o.Username, env)
+	if err != nil {
+		return execSpec{}, err
+	}
 	env = setEnv(env, "PWD", dir)
 	if req.TriggerContext != "" {
 		env = setEnv(env, agentcontrol.ExecTriggerContextEnvName, req.TriggerContext)
@@ -436,7 +496,9 @@ func (e *execRoute) status(ctx context.Context, runID string) execAnswer {
 		return execAnswer{status: http.StatusOK, resp: agentcontrol.ExecResponse{State: agentcontrol.ExecStateRunning}}
 	}
 	if t, ok := e.tombs.get(e.now(), runID); ok {
-		return finishedAnswer(http.StatusOK, t.final, false, true)
+		ans := finishedAnswer(http.StatusOK, t.final, false, true)
+		t.collected = true
+		return ans
 	}
 	return execAnswer{status: http.StatusNotFound, resp: agentcontrol.ExecResponse{State: agentcontrol.ExecStateUnknown}}
 }
@@ -526,6 +588,44 @@ func execLogLine(what, runID, scheduleID, capture, outputStatus string, a execAn
 		line += fmt.Sprintf(" output_status=%s", outputStatus)
 	}
 	return line
+}
+
+// errExecWorkdirInvalid: an explicit workdir does not exist or is not a
+// directory after symlink resolution. Never falls back (design §4.6).
+var errExecWorkdirInvalid = errors.New("control: requested workdir is not an existing directory")
+
+// resolveExecWorkdir resolves req.Workdir per exec_workdir.v1 (design §4.6):
+//   - "": unchanged legacy behavior (execWorkdir -> /workspace if present);
+//   - "~": the run environment's HOME (falling back to /home/<username>);
+//   - absolute path: must exist and be a directory after EvalSymlinks, else
+//     errExecWorkdirInvalid (start_failed, never falls back).
+func resolveExecWorkdir(requested, preferred, username string, env []string) (string, error) {
+	switch requested {
+	case "":
+		return execWorkdir(preferred, username, env), nil
+	case "~":
+		if home := envValue(env, "HOME"); home != "" {
+			if resolved, err := filepath.EvalSymlinks(home); err == nil && isDir(resolved) {
+				return resolved, nil
+			}
+		}
+		if username != "" {
+			fallback := "/home/" + username
+			if resolved, err := filepath.EvalSymlinks(fallback); err == nil && isDir(resolved) {
+				return resolved, nil
+			}
+		}
+		return "", errExecWorkdirInvalid
+	default:
+		if !filepath.IsAbs(requested) {
+			return "", errExecWorkdirInvalid
+		}
+		resolved, err := filepath.EvalSymlinks(requested)
+		if err != nil || !isDir(resolved) {
+			return "", errExecWorkdirInvalid
+		}
+		return resolved, nil
+	}
 }
 
 // execWorkdir is preferred if it is a directory, else the run's home: the
@@ -789,18 +889,35 @@ func (r *tailRing) finalizeTail() (string, []byte) {
 	return agentcontrol.ExecOutputCaptured, out
 }
 
+// isShellContainerForExec reports whether this container is a shell execution
+// container for exec-route registration (carry-forward I2), delegating to the
+// canonical state.IsShellExecContainerEnv predicate shared with sciontool init.
+func isShellContainerForExec(getenv func(string) string) bool {
+	return state.IsShellExecContainerEnv(getenv)
+}
+
 // ExecEnabled reports whether sciontool should register the exec routes:
-// the platform runs them (Linux) and the agent was launched with
-// hub.exec_schedules in SCION_HUB_EXPERIMENTS (sent by the hub only while
-// hub.conduit is served). Turning the experiment on later does not reach a
-// running agent: it registers the routes only after a restart.
+// the platform runs them (Linux) and the agent was launched with either:
+//   - hub.exec_schedules in SCION_HUB_EXPERIMENTS, or
+//   - hub.command_requests in SCION_HUB_EXPERIMENTS AND the container is a
+//     shell execution container (isShellContainerForExec(getenv)).
+//
+// LLM agents never gain exec routes from hub.command_requests alone (AC-S2).
+// Turning either experiment on later does not reach a running agent: it
+// registers the routes only after a restart.
 func ExecEnabled(getenv func(string) string) bool {
 	if !execSupported {
 		return false
 	}
+	isShell := isShellContainerForExec(getenv)
 	for _, name := range strings.Split(getenv(EnvHubExperiments), ",") {
-		if strings.TrimSpace(name) == ExperimentExecSchedules {
+		switch strings.TrimSpace(name) {
+		case ExperimentExecSchedules:
 			return true
+		case ExperimentCommandRequests:
+			if isShell {
+				return true
+			}
 		}
 	}
 	return false
@@ -813,6 +930,7 @@ type execTomb struct {
 	binding    execBinding
 	final      execFinal
 	finishedAt time.Time
+	collected  bool          // set on first exec-status returning finished with output
 	outputElem *list.Element // membership in execTombs.outputOrder when len(final.output) > 0
 }
 
@@ -987,3 +1105,20 @@ func (s *execTombs) put(now time.Time, t *execTomb) {
 }
 
 func (s *execTombs) len() int { return s.order.Len() }
+
+// hasUncollected reports whether any tombstone has not yet been collected by
+// exec-status and is still within its output TTL window (design §4.10).
+func (s *execTombs) hasUncollected(now time.Time) bool {
+	s.purge(now)
+	for el := s.order.Front(); el != nil; el = el.Next() {
+		t := el.Value.(*execTomb)
+		if t.collected {
+			continue
+		}
+		if s.outputTTL > 0 && now.Sub(t.finishedAt) > s.outputTTL {
+			continue
+		}
+		return true
+	}
+	return false
+}

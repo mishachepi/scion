@@ -390,13 +390,11 @@ func TestIdentityClassification_EveryTypeHasExplicitOutcome(t *testing.T) {
 				wantAttested:       true,
 			},
 			{
-				name: "hubDeliveryIdentity",
-				identity: &hubDeliveryIdentity{
-					agentID: tid("classify-hd-agent"), projectID: tid("classify-project"),
-					boundAgentID: tid("classify-hd-agent"), ancestry: []string{tid("classify-user")},
-					evidence: &storedAgentIdentity{agent: &store.Agent{ID: tid("classify-hd-agent"),
-						ProjectID: tid("classify-project"), Ancestry: []string{tid("classify-user")}}},
-				},
+				name: "HubDeliveryIdentity",
+				identity: newTestHubDeliveryIdentity(t, &store.Agent{
+					ID: tid("classify-hd-agent"), ProjectID: tid("classify-project"),
+					Ancestry: []string{tid("classify-user")},
+				}),
 				wantPrincipalKind:  PrincipalKindAgent,
 				wantCredentialKind: CredentialKindHubDelivery,
 				wantAttested:       false, // even though evidence alone is attested
@@ -547,7 +545,8 @@ func TestDecide_UnrecognizedDerivedPrincipalKindDenied(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			emitter := &countingAuditEmitter{}
-			authz := &AuthzService{decisionAuditEmitter: emitter}
+			authz := NewAuthzService(nil, nil)
+			authz.SetDecisionAuditEmitter(emitter)
 
 			decision := authz.Decide(context.Background(), AuthzRequest{
 				Principal: PrincipalContext{Identity: tc.identity},
@@ -712,7 +711,7 @@ func TestDecide_SuppliedKindCannotReclassifyIdentity(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			authz := &AuthzService{}
+			authz := NewAuthzService(nil, nil)
 			decision := authz.Decide(context.Background(), tc.request)
 			assert.False(t, decision.Allowed)
 			assert.Equal(t, tc.wantDeny, decision.Reason)
@@ -861,7 +860,8 @@ func TestDecide_EntryDenyAuditsDerivedClassification(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			emitter := &capturingAuditEmitter{}
-			authz := &AuthzService{decisionAuditEmitter: emitter}
+			authz := NewAuthzService(nil, nil)
+			authz.SetDecisionAuditEmitter(emitter)
 			decision := authz.Decide(context.Background(), tc.request)
 			assert.False(t, decision.Allowed)
 			assert.Equal(t, tc.wantReason, decision.Reason)
@@ -948,7 +948,7 @@ func TestSessionGates_DenyNonSessionCredentials(t *testing.T) {
 	devUser := NewDevUser(DevUserConfig{Username: "dev", DisplayName: "Dev", Email: "dev@localhost"})
 	scopedUAT := NewScopedUserIdentityWithCredentialID(interactiveUser, tid("session-gate-project"), []string{"agent:read"}, tid("session-gate-cred"))
 	agentJWT := &agentIdentityWrapper{&AgentTokenClaims{Claims: jwt.Claims{Subject: "agent-1"}}}
-	hubDelivery := &hubDeliveryIdentity{agentID: "session-gate-hub-delivery-agent", boundAgentID: "session-gate-hub-delivery-agent"}
+	hubDelivery := newTestHubDeliveryIdentity(t, &store.Agent{ID: "session-gate-hub-delivery-agent"})
 	delegated := adtTestIdentity("session-gate-delegated-agent", tid("session-gate-project"))
 	unknown := &unclassifiedMockIdentity{id: tid("session-gate-unknown")}
 
@@ -1136,7 +1136,7 @@ func TestDecide_UnmarkedAgentMockDeniesBeforeRelationshipOrDelegationChecks(t *t
 		id: tid("t7-unmarked-agent"), projectID: tid("t7-project"),
 		ancestry: []string{tid("t7-creator")},
 	}
-	authz := &AuthzService{}
+	authz := NewAuthzService(nil, nil)
 
 	t.Run("relationship grant via Decide (ancestor secret read)", func(t *testing.T) {
 		decision := authz.Decide(context.Background(), AuthzRequest{
@@ -1206,7 +1206,7 @@ func TestIdentityClassification_TypedNilTreatedAsMissing(t *testing.T) {
 				identity = (*peerAgentIdentity)(nil)
 			case "explainAgentIdentity":
 				identity = (*explainAgentIdentity)(nil)
-			case "hubDeliveryIdentity":
+			case "HubDeliveryIdentity":
 				identity = (*hubDeliveryIdentity)(nil)
 			case "DelegatedAgentIdentity":
 				identity = (*DelegatedAgentIdentity)(nil)
@@ -1254,7 +1254,8 @@ func TestIdentityClassification_TypedNilTreatedAsMissing(t *testing.T) {
 			}, "AncestryIsHubAttested must not panic on a typed-nil %s", name)
 
 			emitter := &recordingAuditEmitter{}
-			authz := &AuthzService{decisionAuditEmitter: emitter}
+			authz := NewAuthzService(nil, nil)
+			authz.SetDecisionAuditEmitter(emitter)
 			var decision Decision
 			require.NotPanics(t, func() {
 				decision = authz.Decide(context.Background(), AuthzRequest{

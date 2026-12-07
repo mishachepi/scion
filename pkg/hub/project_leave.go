@@ -23,6 +23,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/authz/accessconstraint"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/authzop"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
@@ -287,6 +288,7 @@ func (svc *ProjectMembershipService) LeaveProject(ctx context.Context, actor Use
 	}
 
 	var result *LeaveResult
+	var membersGroupChanged bool
 	txErr := svc.store.WithTx(ctx, func(tx store.Store) error {
 		if len(guarded) > 0 {
 			if err := leaveLockAdminGuard(ctx, tx); err != nil {
@@ -377,6 +379,11 @@ func (svc *ProjectMembershipService) LeaveProject(ctx context.Context, actor Use
 			store.MembershipLossTriggerMemberLeave, auditActorFromContext(ctx)); err != nil {
 			return err
 		}
+		if changed, syncErr := syncProjectMembersGroupPrincipalTx(ctx, tx, projectID, store.RoleBindingPrincipalUser, actorID, now); syncErr != nil {
+			return syncErr
+		} else if changed {
+			membersGroupChanged = true
+		}
 		return svc.createAuditRecord(ctx, tx, &store.MutationAuditRecord{
 			MutationType:  "project_member_leave",
 			TargetType:    "project_membership",
@@ -401,6 +408,9 @@ func (svc *ProjectMembershipService) LeaveProject(ctx context.Context, actor Use
 	// validation to invalidate: a revoked token is refused on its next
 	// use. The handler publishes the conduit authorization change.
 	svc.notifyMembershipLoss()
+	if membersGroupChanged {
+		svc.notifyGroupMembershipChanged(store.RoleBindingPrincipalUser, actorID)
+	}
 	svc.logger.Info("project member left via service",
 		"project_id", projectID, "actor", actorID,
 		"removed_roles", result.RemovedRoles, "remaining_access", result.RemainingAccess,
@@ -494,7 +504,7 @@ var leaveBindingClassFunc = leaveBindingClass
 // whose pre-read found a constraint-admin binding (lockConstraintAdminGuard).
 // A variable so a test can see that a binding appearing after the pre-read
 // is refused without taking the lock out of order.
-var leaveLockAdminGuard = lockConstraintAdminGuard
+var leaveLockAdminGuard = accessconstraint.LockConstraintAdminGuard
 
 // leaveGroupRef is one group of a group-derived refusal.
 type leaveGroupRef struct {
@@ -554,7 +564,7 @@ func activeGroupProjectBindingGroups(ctx context.Context, st store.Store, authz 
 	if err != nil {
 		return nil, fmt.Errorf("group bindings of the caller: %w", err)
 	}
-	if bindings, err = clampBindingsForUser(ctx, st, authz, userID, bindings); err != nil {
+	if bindings, err = hubClampBindingsForUser(ctx, st, authz, userID, bindings); err != nil {
 		return nil, fmt.Errorf("clamp group bindings of the caller: %w", err)
 	}
 	seen := map[string]bool{}

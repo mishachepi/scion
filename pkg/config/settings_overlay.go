@@ -16,7 +16,6 @@ package config
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -324,17 +323,6 @@ func (e *StoredProfileRuntimeNotFoundError) Error() string {
 		e.Runtime, e.Profile, available)
 }
 
-// IsStoredProfileError reports whether err is one of the typed errors
-// ResolveRuntime returns when the hub's stored profiles do not resolve:
-// *ActiveProfileError, *StoredProfileNotFoundError or
-// *StoredProfileRuntimeNotFoundError.
-func IsStoredProfileError(err error) bool {
-	var ape *ActiveProfileError
-	var spe *StoredProfileNotFoundError
-	var sre *StoredProfileRuntimeNotFoundError
-	return errors.As(err, &ape) || errors.As(err, &spe) || errors.As(err, &sre)
-}
-
 // joinAvailableProfiles lists the stored profile names, then the retained
 // built-in ones, as "a, b; retained built-in: c".
 func joinAvailableProfiles(names, retained []string) string {
@@ -439,6 +427,21 @@ func (o *SettingsOverlay) resetSingleProfileFallbackLog() {
 	if len(o.fallbackLogged) > 0 {
 		o.fallbackLogged = nil
 	}
+}
+
+// Runtimes returns a deep copy of the overlay's runtimes map. Returns nil if
+// the overlay has not been activated or no runtimes have been stored (an
+// empty stored map counts as none; see Update).
+func (o *SettingsOverlay) Runtimes() map[string]V1RuntimeConfig {
+	if o == nil {
+		return nil
+	}
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	if !o.active || o.runtimes == nil {
+		return nil
+	}
+	return cloneRuntimes(o.runtimes)
 }
 
 // Profiles returns a deep copy of the overlay's profiles map. Returns nil if

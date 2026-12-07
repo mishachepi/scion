@@ -55,6 +55,7 @@ const decisionResponseQuestionMax = 200
 type DecisionAnswerRequest struct {
 	ChoiceID       string `json:"choice_id"`
 	OtherText      string `json:"other_text,omitempty"`
+	Comment        string `json:"comment,omitempty"`
 	IdempotencyKey string `json:"idempotency_key,omitempty"`
 	Surface        string `json:"surface,omitempty"`
 }
@@ -147,6 +148,91 @@ func decisionCaller(w http.ResponseWriter, r *http.Request) UserIdentity {
 	return user
 }
 
+// agentDeletedNoSupervisorReason is the failure reason recorded on a
+// decision-response when the asking agent was deleted and no supervising
+// ancestor is available to receive the routed response.
+const agentDeletedNoSupervisorReason = "Agent unreachable (deleted; no running supervisor)"
+
+// decisionDeliveryTarget describes who should receive a decision-response.
+type decisionDeliveryTarget struct {
+	// Agent is the delivery recipient (the live asking agent, or a fallback
+	// supervising ancestor when the asker was soft-deleted). Nil when the
+	// asker is gone and no deliverable supervisor was found (or when no
+	// delivery is needed for a deleted asker).
+	Agent *store.Agent
+	// AskerDeleted is true when the original asking agent was soft- or
+	// hard-deleted.
+	AskerDeleted bool
+	// RoutedToSupervisor is true when Agent is a supervising ancestor of a
+	// soft-deleted asker.
+	RoutedToSupervisor bool
+}
+
+// decisionRouteContext carries deleted-child supervisor routing context for
+// decision-response formatting and envelope metadata.
+type decisionRouteContext struct {
+	OriginalAskerID   string
+	OriginalAskerName string
+	IsDM              bool
+}
+
+// resolveDecisionDeliveryTarget resolves the delivery recipient for a decision
+// answer. A live asker is returned directly. When the asking agent was
+// soft-deleted and needsDelivery is true, it walks deletedAsker.Ancestry
+// back-to-front via a single batch GetAgentsByIDs lookup to find the first
+// non-deleted ancestor that passes authorizeAgentMessage, is not held, and is
+// either reachable (!isAgentUnreachable) or hub-auto-wakeable
+// (canAutoWakeDecisionAsker). Hard-deleted askers (store.ErrNotFound) or
+// deleted askers with no deliverable ancestor return Agent == nil.
+func (s *Server) resolveDecisionDeliveryTarget(w http.ResponseWriter, ctx context.Context, user UserIdentity, askerAgentID string, needsDelivery bool) (decisionDeliveryTarget, bool) {
+	a, err := s.store.GetAgent(ctx, askerAgentID)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		return decisionDeliveryTarget{AskerDeleted: true}, true
+	case err != nil:
+		writeErrorFromErr(w, err, "")
+		return decisionDeliveryTarget{}, false
+	case a == nil:
+		InternalError(w)
+		return decisionDeliveryTarget{}, false
+	case a.DeletedAt.IsZero():
+		return decisionDeliveryTarget{Agent: a}, true
+	}
+	if !needsDelivery || len(a.Ancestry) == 0 {
+		return decisionDeliveryTarget{AskerDeleted: true}, true
+	}
+	ancestors, err := s.store.GetAgentsByIDs(ctx, a.Ancestry)
+	if err != nil {
+		writeErrorFromErr(w, err, "")
+		return decisionDeliveryTarget{}, false
+	}
+	for i := len(a.Ancestry) - 1; i >= 0; i-- {
+		ancID := a.Ancestry[i]
+		if ancID == "" || ancID == a.ID {
+			continue
+		}
+		cand := ancestors[ancID]
+		if cand == nil || !cand.DeletedAt.IsZero() {
+			continue
+		}
+		if allowed, _, _ := s.authorizeAgentMessage(ctx, user, cand, false); !allowed {
+			continue
+		}
+		if s.agentHeldOrUnknown(ctx, cand.ID) {
+			continue
+		}
+		unreachable, _ := s.isAgentUnreachable(cand)
+		if !unreachable || s.canAutoWakeDecisionAsker(ctx, cand) {
+			return decisionDeliveryTarget{
+				Agent:              cand,
+				AskerDeleted:       true,
+				RoutedToSupervisor: true,
+			}, true
+		}
+	}
+	return decisionDeliveryTarget{AskerDeleted: true}, true
+}
+
 // decisionAsker reads the asking agent of a decision answer, before anything
 // is recorded; both answer endpoints use it. A hard-deleted (store.ErrNotFound)
 // or soft-deleted (!a.DeletedAt.IsZero()) asker is the gone case (design
@@ -184,6 +270,22 @@ func (s *Server) decisionAsker(w http.ResponseWriter, ctx context.Context, agent
 func (s *Server) authorizeDecisionChatKey(ctx context.Context, user UserIdentity, key string, answering bool) *chatSendError {
 	if user == nil {
 		return chatSendForbidden()
+	}
+	if rpProjectID, ok := isRuleProposalChatKey(key); ok {
+		if !s.ruleProposalsEnabled() {
+			return chatSendRefusedAsNotFound("Decision")
+		}
+		if answering {
+			if !s.triggerAccessDecision(ctx, rpProjectID, ActionCreate, nil).allowed {
+				return chatSendForbidden()
+			}
+			return nil
+		}
+		// O6: card visibility for users requires trigger.create only.
+		if s.triggerAccessDecision(ctx, rpProjectID, ActionCreate, nil).allowed {
+			return nil
+		}
+		return chatSendRefusedAsNotFound("Decision")
 	}
 	s.mu.RLock()
 	wcs := s.webChatStore
@@ -285,8 +387,13 @@ func (s *Server) loadAuthorizedDecision(w http.ResponseWriter, ctx context.Conte
 		return nil, "", false
 	}
 	chatKey := d.ChatKey
-	if chatKey == "" && prompt != nil {
-		chatKey = prompt.ThreadID
+	if chatKey == "" && prompt != nil && prompt.ConversationID != "" {
+		derived, cerr := s.chatKeyForConversationID(ctx, prompt.ConversationID)
+		if cerr != nil {
+			writeErrorFromErr(w, cerr, "")
+			return nil, "", false
+		}
+		chatKey = derived
 	}
 	if chatKey == "" {
 		NotFound(w, "Decision")
@@ -324,6 +431,11 @@ func (s *Server) handleDecisionAnswer(w http.ResponseWriter, r *http.Request, ro
 	if user == nil {
 		return
 	}
+	// Steps 1 and 2: authorize on the row and its conversation before reading the body.
+	d, chatKey, ok := s.loadAuthorizedDecision(w, ctx, user, rowID, true)
+	if !ok {
+		return
+	}
 	var req DecisionAnswerRequest
 	if err := readJSON(r, &req); err != nil {
 		BadRequest(w, "Invalid request body: "+err.Error())
@@ -347,12 +459,6 @@ func (s *Server) handleDecisionAnswer(w http.ResponseWriter, r *http.Request, ro
 	if !ok {
 		ValidationError(w, fmt.Sprintf("surface %q is not supported; expected %q, %q, or %q", req.Surface, store.DecisionSurfaceNative, store.DecisionSurfaceDecisionsPage, store.DecisionSurfaceInbox),
 			map[string]interface{}{"field": "surface"})
-		return
-	}
-
-	// Steps 1 and 2: the row, its conversation, the caller's send rights.
-	d, chatKey, ok := s.loadAuthorizedDecision(w, ctx, user, rowID, true)
-	if !ok {
 		return
 	}
 	// A row of a prompt with two or more decisions is answered only with
@@ -396,6 +502,44 @@ func (s *Server) handleDecisionAnswer(w http.ResponseWriter, r *http.Request, ro
 		})
 		return
 	}
+	comment, verr := messages.NormalizeDecisionComment(req.Comment)
+	if verr != nil {
+		ValidationError(w, verr.Message, map[string]interface{}{
+			"field": verr.Field,
+			"code":  verr.Code,
+		})
+		return
+	}
+
+	// Rule proposal decision cards (ptone/scion#10465) delegate directly to
+	// the atomic rule-proposal approve/reject handlers.
+	if rpProjectID, ok := isRuleProposalChatKey(chatKey); ok {
+		res, lerr := s.store.ListRuleProposals(ctx, store.RuleProposalFilter{
+			ProjectID:   rpProjectID,
+			DecisionRef: d.ID,
+		}, store.ListOptions{Limit: 1, SkipTotalCount: true})
+		if lerr != nil {
+			writeErrorFromErr(w, lerr, "")
+			return
+		}
+		if len(res.Items) == 0 {
+			NotFound(w, "Rule proposal")
+			return
+		}
+		prop := &res.Items[0]
+		switch choice.ID {
+		case ruleProposalChoiceApprove:
+			s.approveRuleProposalCore(w, r, rpProjectID, prop.ID, ApproveRuleProposalRequest{
+				ContentDigest: prop.ContentDigest,
+				BaseRevision:  prop.BaseRevision,
+			})
+		case ruleProposalChoiceReject:
+			s.rejectRuleProposalCore(w, r, rpProjectID, prop.ID, comment)
+		default:
+			ValidationError(w, fmt.Sprintf("unsupported rule proposal choice %q", choice.ID), nil)
+		}
+		return
+	}
 
 	// Step 3a: a true replay. The answer recorded under this idempotency
 	// key, if it is this user's answer with this choice and other_text, is
@@ -405,7 +549,7 @@ func (s *Server) handleDecisionAnswer(w http.ResponseWriter, r *http.Request, ro
 	// recorded answer is a fresh answer and gets every check below.
 	if req.IdempotencyKey != "" {
 		if prior := answerWithIdempotencyKey(d, req.IdempotencyKey); prior != nil {
-			if prior.ChoiceID != choice.ID || prior.OtherText != otherText || prior.AnsweredByUserID != user.ID() {
+			if prior.ChoiceID != choice.ID || prior.OtherText != otherText || prior.Comment != comment || prior.AnsweredByUserID != user.ID() {
 				s.writeDecisionAnswered(w, ctx, d)
 				return
 			}
@@ -453,32 +597,41 @@ func (s *Server) handleDecisionAnswer(w http.ResponseWriter, r *http.Request, ro
 		return
 	}
 
-	asker, askerGone, ok := s.decisionAsker(w, ctx, d.AskerAgentID)
+	// The decision-response is a message from the user to the asking agent (or
+	// to a supervising ancestor if the asking agent was soft-deleted): it gets
+	// the messaging check of a chat send to an agent (sendAgentRouted), before
+	// anything is recorded. Nothing is delivered to a gone asker with no
+	// deliverable supervisor or for a comment-free confirm, so those need none;
+	// confirming with a comment delivers the comment to the recipient
+	// (ptone/scion#9834, D4).
+	needsDelivery := outcome != store.DecisionOutcomeConfirm || comment != ""
+	target, ok := s.resolveDecisionDeliveryTarget(w, ctx, user, d.AskerAgentID, needsDelivery)
 	if !ok {
 		return
 	}
-	// The decision-response is a message from the user to the asking agent:
-	// it gets the messaging check of a chat send to an agent
-	// (sendAgentRouted), before anything is recorded. Nothing is delivered
-	// to a gone asker or for a confirm, so those need none.
-	willDeliver := !askerGone && outcome != store.DecisionOutcomeConfirm
-	if willDeliver {
-		if allowed, reason, _ := s.authorizeAgentMessage(ctx, user, asker, false); !allowed {
-			writeError(w, http.StatusForbidden, ErrCodeMessageDenied, "Message delivery denied", map[string]interface{}{
+	willDeliver := target.Agent != nil && needsDelivery
+	if willDeliver && !target.RoutedToSupervisor {
+		if allowed, reason, _ := s.authorizeAgentMessage(ctx, user, target.Agent, false); !allowed {
+			details := map[string]interface{}{
 				"reason":        mapReasonToCode(reason),
 				"senderMode":    "user",
-				"recipientMode": asker.MessageMode,
-			})
+				"recipientMode": target.Agent.MessageMode,
+			}
+			if outcome == store.DecisionOutcomeConfirm && comment != "" {
+				details["commentOnly"] = true
+			}
+			writeError(w, http.StatusForbidden, ErrCodeMessageDenied, "Message delivery denied", details)
 			return
 		}
 	}
-	responseMsg := s.decisionResponseStoreMessage(ctx, user, d, chatKey, choice, otherText, asker, askerGone, willDeliver)
+	responseMsg := s.decisionResponseStoreMessage(ctx, user, d, chatKey, choice, otherText, comment, target, willDeliver)
 
 	// Step 5: record the answer and store the response, in one transaction.
 	answer, replayed, err := s.store.RecordAnswer(ctx, &store.RecordAnswerInput{
 		DecisionRowID:    d.ID,
 		ChoiceID:         choice.ID,
 		OtherText:        otherText,
+		Comment:          comment,
 		AnsweredByUserID: user.ID(),
 		AnsweredByName:   user.DisplayName(),
 		AnsweredByEmail:  user.Email(),
@@ -541,12 +694,21 @@ func (s *Server) handleDecisionAnswer(w http.ResponseWriter, r *http.Request, ro
 		return
 	}
 
-	// Step 6: publish the stored response, deliver it to the asker (not a
-	// confirmation: the agent already acted on that answer), and tell every
+	// Step 6: publish the stored response, deliver it to the asker (a
+	// comment-free confirmation is not delivered: the agent already acted on
+	// that answer; a confirmation with a comment is delivered), and tell every
 	// open card.
 	s.publishDecisionResponse(ctx, responseMsg, cur, answer)
-	if !askerGone && outcome != store.DecisionOutcomeConfirm {
-		s.deliverDecisionResponse(ctx, asker, responseMsg, answer, overridden)
+	if willDeliver {
+		var routeCtx *decisionRouteContext
+		if target.RoutedToSupervisor {
+			routeCtx = &decisionRouteContext{
+				OriginalAskerID:   d.AskerAgentID,
+				OriginalAskerName: d.AskerAgentName,
+				IsDM:              strings.HasPrefix(chatKey, "dm:"),
+			}
+		}
+		s.deliverDecisionResponse(ctx, target.Agent, responseMsg, answer, overridden, routeCtx)
 	}
 	s.publishDecisionUpdatedAt(ctx, d.ProjectID, d.MessageID, chatKey, view)
 	writeJSON(w, http.StatusOK, DecisionAnswerResponse{Decision: view, ResponseMessageID: answer.ResponseMessageID})
@@ -615,15 +777,19 @@ func (s *Server) canAutoWakeDecisionAsker(ctx context.Context, asker *store.Agen
 }
 
 // decisionResponseStoreMessage builds the decision-response row stored with the
-// answer: sender the answering user, recipient the asking agent, in the
-// prompt's conversation. A gone asker (askerGone; asker is then unused) or
-// one that cannot take a message (and will not auto-wake) gets the row born
-// failed, as a chat send to it would.
-func (s *Server) decisionResponseStoreMessage(ctx context.Context, user UserIdentity, d *store.Decision, chatKey string, choice messages.Choice, otherText string, asker *store.Agent, askerGone, willDeliver bool) *store.Message {
+// answer: sender the answering user, recipient the resolved delivery target
+// (the asking agent, or its supervising ancestor if the asker was soft-deleted),
+// in the prompt's conversation. A deleted asker with no deliverable supervisor
+// (target.Agent == nil) gets the row born failed; a comment-free confirmation
+// (!willDeliver) with a live asker gets not_applicable (even if unreachable,
+// ptone/scion#10525); an answer meant for delivery to an unreachable target
+// that will not auto-wake or queue gets failed.
+func (s *Server) decisionResponseStoreMessage(ctx context.Context, user UserIdentity, d *store.Decision, chatKey string, choice messages.Choice, otherText, comment string, target decisionDeliveryTarget, willDeliver bool) *store.Message {
 	body := decisionResponseLine(userDisplay(user), d.Key, choice.Label, d.Question)
 	if choice.ID == messages.ChoiceIDOther {
 		body = decisionOtherResponseLine(userDisplay(user), d.Key, choice.Label, otherText, d.Question)
 	}
+	body += decisionCommentStoredSuffix(comment)
 	m := &store.Message{
 		ID:             api.NewUUID(),
 		ProjectID:      d.ProjectID,
@@ -634,19 +800,22 @@ func (s *Server) decisionResponseStoreMessage(ctx context.Context, user UserIden
 		Type:           messages.TypeDecisionResponse,
 		AgentID:        d.AskerAgentID,
 		Channel:        "web",
-		ThreadID:       chatKey,
 		ConversationID: d.ConversationID,
 		DispatchState:  store.MessageDispatchDispatched,
 		CreatedAt:      time.Now().UTC(),
 	}
-	if askerGone {
+	if target.Agent == nil {
 		m.Recipient = "agent:" + d.AskerAgentName
-		reason := agentGoneReason
+		reason := agentDeletedNoSupervisorReason
 		m.DispatchState = store.MessageDispatchFailed
 		m.DispatchFailureReason = &reason
 	} else {
-		m.Recipient = "agent:" + asker.Slug
-		if unreachable, why := s.isAgentUnreachable(asker); unreachable && (!willDeliver || !s.canAutoWakeDecisionAsker(ctx, asker)) {
+		m.Recipient = "agent:" + target.Agent.Slug
+		m.RecipientID = target.Agent.ID
+		m.AgentID = target.Agent.ID
+		if !willDeliver {
+			m.DispatchState = store.MessageDispatchNotApplicable
+		} else if unreachable, why := s.isAgentUnreachable(target.Agent); unreachable && !s.canAutoWakeDecisionAsker(ctx, target.Agent) && !s.canQueueForSuspendedAgent(ctx, target.Agent) {
 			reason := agentUnreachableReason(why)
 			m.DispatchState = store.MessageDispatchFailed
 			m.DispatchFailureReason = &reason
@@ -664,6 +833,15 @@ func userDisplay(user UserIdentity) string {
 		return e
 	}
 	return user.ID()
+}
+
+// decisionCommentStoredSuffix formats the stored chat-copy suffix for an
+// optional decision comment, or "" when comment is empty.
+func decisionCommentStoredSuffix(comment string) string {
+	if comment == "" {
+		return ""
+	}
+	return fmt.Sprintf(" — comment: \"%s\"", messages.EscapeMarkdownPlain(comment))
 }
 
 // decisionResponseLine is the stored body of a decision-response (design 4.4):
@@ -686,10 +864,18 @@ func decisionOtherResponseLine(who, key, label, otherText, question string) stri
 		truncateRunes(plainLine(question), decisionResponseQuestionMax))
 }
 
+// decisionDMFollowUpNote returns the trailing note appended to a
+// supervisor-routed decision-response whose original prompt was in a DM
+// (where the supervisor is not a conversation participant).
+func decisionDMFollowUpNote(who string) string {
+	return fmt.Sprintf("(originally asked in a DM with %s; reply to %s directly if follow-up is needed)", who, who)
+}
+
 // decisionResponseAgentLine is the hub-formatted line delivered to the asking
-// agent (design 4.4; Other free-form text per design-8146 §4.5): the question
-// is the agent's own text, truncated.
-func decisionResponseAgentLine(a *store.DecisionAnswer, overridden *store.DecisionAnswer) string {
+// agent (or supervising ancestor when routeCtx != nil; design 4.4; Other
+// free-form text per design-8146 §4.5): the question is the agent's own text,
+// truncated.
+func decisionResponseAgentLine(a *store.DecisionAnswer, overridden *store.DecisionAnswer, routeCtx *decisionRouteContext) string {
 	who := a.AnsweredByEmail
 	if who == "" {
 		who = a.AnsweredByName
@@ -698,13 +884,27 @@ func decisionResponseAgentLine(a *store.DecisionAnswer, overridden *store.Decisi
 	if a.ChoiceID == messages.ChoiceIDOther && a.OtherText != "" {
 		otherPart = " text=" + strconv.Quote(a.OtherText)
 	}
-	line := fmt.Sprintf("[decision-response] %s v%d (%q) answer=%s (choice %s)%s by %s",
-		a.Key, a.Version, truncateRunes(plainLine(a.QuestionText), decisionResponseQuestionMax), a.ChoiceLabel, a.ChoiceID, otherPart, who)
+	choiceNote := "choice " + a.ChoiceID
+	if a.Outcome == store.DecisionOutcomeConfirm {
+		choiceNote += ", confirmed"
+	}
+	prefix := "[decision-response] "
+	if routeCtx != nil && routeCtx.OriginalAskerName != "" {
+		prefix = fmt.Sprintf("[decision-response] (for deleted child agent %q) ", routeCtx.OriginalAskerName)
+	}
+	line := fmt.Sprintf("%s%s v%d (%q) answer=%s (%s)%s by %s",
+		prefix, a.Key, a.Version, truncateRunes(plainLine(a.QuestionText), decisionResponseQuestionMax), a.ChoiceLabel, choiceNote, otherPart, who)
 	if overridden != nil {
 		line += ", overriding interpreted answer " + overridden.ChoiceLabel
 		if overridden.ChoiceID == messages.ChoiceIDOther && overridden.OtherText != "" {
 			line += " text=" + strconv.Quote(overridden.OtherText)
 		}
+	}
+	if a.Comment != "" {
+		line += "\ncomment=" + strconv.Quote(a.Comment)
+	}
+	if routeCtx != nil && routeCtx.IsDM {
+		line += "\n" + decisionDMFollowUpNote(who)
 	}
 	return line
 }
@@ -729,9 +929,16 @@ func (s *Server) publishDecisionResponse(ctx context.Context, m *store.Message, 
 	view := decisionResponseViewOf(a, d)
 	pubCtx := context.WithoutCancel(ctx)
 	opt := withDecisionEvent(&decisionEventPayload{Response: &view})
-	s.touchConversationActivity(pubCtx, m.ThreadID, m.ID)
+	chatKey := d.ChatKey
+	if chatKey == "" {
+		chatKey, _ = s.chatKeyForConversationID(pubCtx, m.ConversationID)
+	}
+	s.touchConversationActivity(pubCtx, chatKey, m.ID)
+	if strings.HasPrefix(m.Sender, "user:") {
+		s.autoAdvanceSenderReadState(pubCtx, m.SenderID, chatKey, m.ID)
+	}
 	s.events.PublishUserMessage(pubCtx, m, nil, nil, opt)
-	if !strings.HasPrefix(m.ThreadID, "dm:") {
+	if !strings.HasPrefix(chatKey, "dm:") {
 		s.fanOutThreadMessageToMembersAsync(pubCtx, m, nil, nil, opt)
 	}
 }
@@ -750,18 +957,18 @@ func (s *Server) dispatchDecisionResponse(ctx context.Context, asker *store.Agen
 	})
 }
 
-// deliverDecisionResponse dispatches the stored response to the asking agent
-// with the hub-formatted line and the hub-set decision metadata. A stopped or
-// deleted asker leaves the row failed (undeliverable semantics); the answer
-// stands either way.
-func (s *Server) deliverDecisionResponse(ctx context.Context, asker *store.Agent, m *store.Message, a *store.DecisionAnswer, overridden *store.DecisionAnswer) {
-	if asker == nil || m.DispatchState != store.MessageDispatchDispatched {
+// deliverDecisionResponse dispatches the stored response to the delivery
+// target (asking agent or supervising ancestor) with the hub-formatted line
+// and the hub-set decision metadata. A stopped or deleted target leaves the
+// row failed (undeliverable semantics); the answer stands either way.
+func (s *Server) deliverDecisionResponse(ctx context.Context, target *store.Agent, m *store.Message, a *store.DecisionAnswer, overridden *store.DecisionAnswer, routeCtx *decisionRouteContext) {
+	if target == nil || m.DispatchState != store.MessageDispatchDispatched {
 		return
 	}
 	if s.GetDispatcher() == nil {
 		return
 	}
-	line := decisionResponseAgentLine(a, overridden)
+	line := decisionResponseAgentLine(a, overridden, routeCtx)
 	sm := &messages.StructuredMessage{
 		Version:        messages.Version,
 		Timestamp:      m.CreatedAt.UTC().Format(time.RFC3339),
@@ -772,16 +979,26 @@ func (s *Server) deliverDecisionResponse(ctx context.Context, asker *store.Agent
 		Msg:            line,
 		Type:           messages.TypeDecisionResponse,
 		Channel:        m.Channel,
-		ThreadID:       m.ThreadID,
 		ConversationID: m.ConversationID,
 	}
-	_, _ = s.dispatchDecisionResponse(ctx, asker, m, line, sm, func(meta map[string]string) {
+	_, _ = s.dispatchDecisionResponse(ctx, target, m, line, sm, func(meta map[string]string) {
 		meta[messages.MetadataDecisionKey] = a.Key
 		meta[messages.MetadataDecisionVersion] = strconv.Itoa(a.Version)
 		meta[messages.MetadataChoiceID] = a.ChoiceID
 		meta[messages.MetadataDecisionProvenance] = a.Provenance
 		if a.ChoiceID == messages.ChoiceIDOther && a.OtherText != "" {
 			meta[messages.MetadataDecisionOtherText] = a.OtherText
+		}
+		if a.Comment != "" {
+			meta[messages.MetadataDecisionComment] = a.Comment
+		}
+		if routeCtx != nil {
+			if routeCtx.OriginalAskerID != "" {
+				meta[messages.MetadataDecisionOriginalAskerID] = routeCtx.OriginalAskerID
+			}
+			if routeCtx.OriginalAskerName != "" {
+				meta[messages.MetadataDecisionOriginalAskerName] = routeCtx.OriginalAskerName
+			}
 		}
 	}, "decision-response")
 }
@@ -794,7 +1011,8 @@ func (s *Server) publishDecisionUpdated(ctx context.Context, prompt *store.Messa
 	if prompt == nil {
 		return
 	}
-	s.publishDecisionUpdatedAt(ctx, prompt.ProjectID, prompt.ID, prompt.ThreadID, view)
+	chatKey, _ := s.chatKeyForConversationID(ctx, prompt.ConversationID)
+	s.publishDecisionUpdatedAt(ctx, prompt.ProjectID, prompt.ID, chatKey, view)
 }
 
 // publishDecisionUpdatedAt publishes chat.decision.updated using the decision's

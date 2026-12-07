@@ -45,6 +45,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/artifacts/remotefetch"
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/permissions"
 	"github.com/GoogleCloudPlatform/scion/pkg/storage"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/transfer"
@@ -74,6 +75,7 @@ type wpEntry struct {
 	linkname string
 	raw      bool
 	size     int64 // when set, overrides len(body) in the header
+	mode     int64 // when set, overrides default 0o644 mode in the header
 }
 
 // wpArchive builds a GitHub-style archive: a pax global header carrying
@@ -100,7 +102,11 @@ func wpArchive(t *testing.T, comment, top string, entries []wpEntry) []byte {
 		if tf == 0 {
 			tf = tar.TypeReg
 		}
-		hdr := &tar.Header{Typeflag: tf, Name: name, Mode: 0o644, Linkname: e.linkname, Format: tar.FormatPAX}
+		mode := e.mode
+		if mode == 0 {
+			mode = 0o644
+		}
+		hdr := &tar.Header{Typeflag: tf, Name: name, Mode: mode, Linkname: e.linkname, Format: tar.FormatPAX}
 		if tf == tar.TypeReg {
 			hdr.Size = int64(len(e.body))
 			if e.size > 0 {
@@ -175,12 +181,12 @@ func wpTeamEntries() []wpEntry {
 		{name: ".antigravitycli/config.json", body: "{}"},
 		{name: "README.md", body: "agent team"},
 		{name: "templates/README.md", body: "templates index"},
-		{name: "templates/coordinator/scion-agent.yaml", body: "harness: claude\n" +
+		{name: "templates/coordinator/scion-agent.yaml", body: "default_harness_config: claude\n" +
 			"skills:\n" +
 			"  - uri: gh://addyosmani/agent-skills/planning@v1\n" +
 			"  - uri: gh://microsoft/playwright-cli/playwright-cli\n"},
 		{name: "templates/coordinator/agents.md", body: "Coordinate the team.\n"},
-		{name: "templates/developer/scion-agent.yaml", body: "harness: claude\n" +
+		{name: "templates/developer/scion-agent.yaml", body: "default_harness_config: claude\n" +
 			"skills:\n" +
 			"  - uri: gh://scion-frontiers/agent-team/tdd@" + wpTeamSkillAt + "\n"},
 		{name: "templates/developer/skills/local/SKILL.md", body: "local skill\n"},
@@ -451,7 +457,7 @@ func TestWelcome_InstallPinsShasVendorsSkillsAndTakesTemplatesOnly(t *testing.T)
 			assert.NotContains(t, rel, ".antigravitycli", name)
 		}
 		assert.NotContains(t, files["scion-agent.yaml"], "skills:", name)
-		assert.Contains(t, files["scion-agent.yaml"], "harness: claude", name)
+		assert.Contains(t, files["scion-agent.yaml"], "default_harness_config: claude", name)
 	}
 
 	// Stored templates are project-scoped and carry the same files.
@@ -551,7 +557,7 @@ func TestWelcome_TemplateChangeAfterInstallIsDrift(t *testing.T) {
 func TestWelcome_SkillRepoOutsideAllowListFailsClosed(t *testing.T) {
 	f := newWelcomeFixture(t)
 	entries := wpTeamEntries()
-	entries[5] = wpEntry{name: "templates/developer/scion-agent.yaml", body: "harness: claude\nskills:\n  - uri: gh://evil-org/agent-skills/planning@v1\n"}
+	entries[5] = wpEntry{name: "templates/developer/scion-agent.yaml", body: "default_harness_config: claude\nskills:\n  - uri: gh://evil-org/agent-skills/planning@v1\n"}
 	f.setTeam(entries)
 
 	rec := f.post(welcomePreviewPath, nil)
@@ -576,7 +582,7 @@ func TestWelcome_SkillRepoIdentityIsCanonical(t *testing.T) {
 	f := newWelcomeFixture(t)
 	entries := wpTeamEntries()
 	// Case variants and a .git suffix name the same allowed repository.
-	entries[5] = wpEntry{name: "templates/developer/scion-agent.yaml", body: "harness: claude\nskills:\n" +
+	entries[5] = wpEntry{name: "templates/developer/scion-agent.yaml", body: "default_harness_config: claude\nskills:\n" +
 		"  - uri: gh://AddyOsmani/Agent-Skills.git/planning@v1\n"}
 	f.setTeam(entries)
 	f.refs["addyosmani/agent-skills@v1"] = wpSkillsSHA
@@ -603,7 +609,7 @@ func TestWelcome_SkillURIOnAnotherHostOrWithCredentialIsRefused(t *testing.T) {
 		t.Run(uri, func(t *testing.T) {
 			f := newWelcomeFixture(t)
 			entries := wpTeamEntries()
-			entries[5] = wpEntry{name: "templates/developer/scion-agent.yaml", body: "harness: claude\nskills:\n  - uri: " + uri + "\n"}
+			entries[5] = wpEntry{name: "templates/developer/scion-agent.yaml", body: "default_harness_config: claude\nskills:\n  - uri: " + uri + "\n"}
 			f.setTeam(entries)
 			rec := f.post(welcomePreviewPath, nil)
 			require.Equal(t, http.StatusUnprocessableEntity, rec.Code, rec.Body.String())
@@ -617,7 +623,7 @@ func TestWelcome_SkillURIOnAnotherHostOrWithCredentialIsRefused(t *testing.T) {
 func TestWelcome_UnresolvableSkillRefFails(t *testing.T) {
 	f := newWelcomeFixture(t)
 	entries := wpTeamEntries()
-	entries[5] = wpEntry{name: "templates/developer/scion-agent.yaml", body: "harness: claude\nskills:\n  - uri: gh://addyosmani/agent-skills/planning@missing\n"}
+	entries[5] = wpEntry{name: "templates/developer/scion-agent.yaml", body: "default_harness_config: claude\nskills:\n  - uri: gh://addyosmani/agent-skills/planning@missing\n"}
 	f.setTeam(entries)
 
 	rec := f.post(welcomePreviewPath, nil)
@@ -845,7 +851,7 @@ func TestWelcome_TemplateWithDisallowedAuthTypeFailsByName(t *testing.T) {
 	assert.ElementsMatch(t, enum, slices.Collect(maps.Keys(welcomeAllowedAuthTypes)), "welcomeAllowedAuthTypes matches the schema enum")
 
 	yamlAuth := func(line string) wpEntry {
-		return wpEntry{name: "templates/developer/scion-agent.yaml", body: "harness: claude\n" +
+		return wpEntry{name: "templates/developer/scion-agent.yaml", body: "default_harness_config: claude\n" +
 			line + "\n" +
 			"skills:\n" +
 			"  - uri: gh://scion-frontiers/agent-team/tdd@" + wpTeamSkillAt + "\n"}
@@ -895,7 +901,7 @@ func TestWelcome_TemplateWithDisallowedAuthTypeFailsByName(t *testing.T) {
 func TestWelcome_FullSchemaValidationBehindExperiment(t *testing.T) {
 	invalidEntry := wpEntry{
 		name: "templates/developer/scion-agent.yaml",
-		body: "harness: claude\nmax_duration: \"2 hours\"\nskills:\n  - uri: gh://scion-frontiers/agent-team/tdd@" + wpTeamSkillAt + "\n",
+		body: "default_harness_config: claude\nmax_duration: \"2 hours\"\nskills:\n  - uri: gh://scion-frontiers/agent-team/tdd@" + wpTeamSkillAt + "\n",
 	}
 
 	t.Run("flag_on_refuses_at_preview_naming_field", func(t *testing.T) {
@@ -956,6 +962,90 @@ func TestExtractWelcomeArchive_CapsCountedWhileStreaming(t *testing.T) {
 		_, err := wpExtract(t, body, wpTeamSHA, lim, nil)
 		require.ErrorIs(t, err, errWelcomeTooLarge, "entries outside the selection still count against the stream cap")
 	})
+	t.Run("cumulative budget across archives", func(t *testing.T) {
+		dir := t.TempDir()
+		root, err := os.OpenRoot(dir)
+		require.NoError(t, err)
+		defer func() { _ = root.Close() }()
+
+		budget := &welcomeBudget{lim: small} // MaxFiles: 2, MaxTotal: 10
+		sel := func(rel string) []string {
+			if rest, ok := strings.CutPrefix(rel, "templates/"); ok && rest != "" {
+				return []string{rest}
+			}
+			return nil
+		}
+		first := wpArchive(t, wpTeamSHA, top, []wpEntry{
+			{name: "templates/a/1", body: "12345"},
+		})
+		require.NoError(t, extractWelcomeArchive(first, wpTeamSHA, root, sel, []string{"templates"}, budget))
+		assert.Equal(t, 1, budget.files)
+		assert.Equal(t, int64(5), budget.total)
+
+		// Second archive pushes cumulative total over MaxTotal (5 + 6 > 10).
+		second := wpArchive(t, wpTeamSHA, top, []wpEntry{
+			{name: "templates/a/2", body: "123456"},
+		})
+		err = extractWelcomeArchive(second, wpTeamSHA, root, sel, []string{"templates"}, budget)
+		require.ErrorIs(t, err, errWelcomeTooLarge)
+		_, statErr := os.Stat(filepath.Join(dir, "a", "2"))
+		assert.ErrorIs(t, statErr, os.ErrNotExist)
+	})
+}
+
+func TestExtractWelcomeArchive_RepresentativeTreeModesAndMultiDest(t *testing.T) {
+	top := "r-" + wpTeamSHA
+	body := wpArchive(t, wpTeamSHA, top, []wpEntry{
+		{name: "README.md", body: "ignored\n"},
+		{name: "CLAUDE.md", typeflag: tar.TypeSymlink, linkname: "AGENTS.md"},
+		{name: "docs/dev", typeflag: tar.TypeFifo},
+		{name: "templates/", typeflag: tar.TypeDir},
+		{name: "templates/empty-dir/", typeflag: tar.TypeDir},
+		{name: "templates/shared/SKILL.md", body: "skill\n", mode: 0o600},
+		{name: "templates/shared/bin/run.sh", body: "#!/bin/sh\n", mode: 0o750},
+	})
+	sel := func(rel string) []string {
+		if rest, ok := strings.CutPrefix(rel, "templates/shared/"); ok && rest != "" {
+			return []string{"coord/skills/shared/" + rest, "dev/skills/shared/" + rest}
+		}
+		return nil
+	}
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	require.NoError(t, err)
+	defer func() { _ = root.Close() }()
+
+	budget := &welcomeBudget{lim: defaultWelcomeLimits}
+	require.NoError(t, extractWelcomeArchive(body, wpTeamSHA, root, sel, []string{"templates/shared"}, budget))
+
+	assert.Equal(t, 4, budget.files)
+	assert.Equal(t, int64(2*(len("skill\n")+len("#!/bin/sh\n"))), budget.total)
+	assert.Equal(t, 2, budget.skipped)
+
+	_, err = os.Lstat(filepath.Join(dir, "empty-dir"))
+	assert.ErrorIs(t, err, os.ErrNotExist, "standalone empty dirs are not created")
+
+	for _, tpl := range []string{"coord", "dev"} {
+		skillPath := filepath.Join(dir, tpl, "skills", "shared", "SKILL.md")
+		b, err := os.ReadFile(skillPath)
+		require.NoError(t, err)
+		assert.Equal(t, "skill\n", string(b))
+		fi, err := os.Stat(skillPath)
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0o644), fi.Mode().Perm())
+
+		runPath := filepath.Join(dir, tpl, "skills", "shared", "bin", "run.sh")
+		b, err = os.ReadFile(runPath)
+		require.NoError(t, err)
+		assert.Equal(t, "#!/bin/sh\n", string(b))
+		fi, err = os.Stat(runPath)
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0o755), fi.Mode().Perm())
+
+		dirInfo, err := os.Stat(filepath.Join(dir, tpl, "skills", "shared", "bin"))
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0o700), dirInfo.Mode().Perm())
+	}
 }
 
 func TestWelcome_DownloadCapFailsClosed(t *testing.T) {
@@ -1291,12 +1381,36 @@ func TestWelcome_CoordinatorRoleIsProjectScopedWithNoHubWideRole(t *testing.T) {
 	assert.True(t, strings.HasSuffix(agent.AppliedConfig.Task,
 		" (user:"+DevUserID+") once with scion message; ask what project they want to start; then wait."), agent.AppliedConfig.Task)
 
-	// (2) scopes: project:agent:create, and every scope is project-relative.
+	// (2) scopes: project:agent:create, and every scope is project-bounded.
+	// ScopeSystemOneEvaluate ("system_one:evaluate") is granted to baseline and
+	// full agent roles under D7(a) (ptone/scion#10138); its name does not carry
+	// a project:/agent: prefix, so assert via the permission registry that any
+	// such scope targets only existing project-scoped resources (no hub-wide or
+	// collection target).
 	scopes := ScopesForRole(AgentRole(agent.AppliedConfig.AgentRole))
 	assert.Contains(t, scopes, ScopeAgentCreate)
+	assert.Contains(t, scopes, ScopeSystemOneEvaluate)
 	for _, sc := range scopes {
-		assert.True(t, strings.HasPrefix(string(sc), "project:") || strings.HasPrefix(string(sc), "agent:"),
-			"scope %s is project-relative", sc)
+		if strings.HasPrefix(string(sc), "project:") || strings.HasPrefix(string(sc), "agent:") {
+			continue
+		}
+		var matched []permissions.Permission
+		for _, p := range permissions.Registry {
+			if slices.Contains(p.AgentScopes, string(sc)) {
+				matched = append(matched, p)
+			}
+		}
+		require.NotEmpty(t, matched, "scope %s must map to a registered permission", sc)
+		for _, p := range matched {
+			assert.Equal(t, permissions.ResourceProject, p.Resource,
+				"scope %s permission %s must target project resources only", sc, p.ID)
+			applies, reviewed := permissions.AppliesToExistingProjectTarget(p.ID)
+			assert.True(t, reviewed && applies,
+				"scope %s permission %s must apply to an existing project target", sc, p.ID)
+			assert.Equal(t, []permissions.TargetClassKind{permissions.TargetClassKindProjectScoped},
+				permissions.SupportedTargetClassesFor(p.ID),
+				"scope %s permission %s must be project-scoped only (no hub-wide target class)", sc, p.ID)
+		}
 	}
 	// (3) the token is bound to the welcome project.
 	tok, err := f.srv.GenerateAgentToken(agent.ID, agent.ProjectID, nil, AgentRole(agent.AppliedConfig.AgentRole), nil)
@@ -1321,6 +1435,27 @@ func TestWelcome_CoordinatorRoleIsProjectScopedWithNoHubWideRole(t *testing.T) {
 	assert.Contains(t, []int{http.StatusForbidden, http.StatusNotFound}, rec.Code, rec.Body.String())
 	_, err = f.store.GetAgentBySlug(ctx, other.ID, "intruder")
 	assert.ErrorIs(t, err, store.ErrNotFound)
+
+	// (5b) system_one:evaluate on the coordinator token is also strictly
+	// project-bounded: with both experiment gates open, calling another
+	// project's evaluation route is rejected by cross-project isolation (404),
+	// whereas the welcome project's own route reaches the project-scoped gate (403).
+	setServerExperimentDefault(t, f.srv, experiments.SystemOne, true)
+	setServerExperimentDefault(t, f.srv, experiments.SystemOneEvaluate, true)
+	rec = doLoopbackSystemRequest(f.srv, http.MethodPost, "/api/v1/projects/"+other.ID+"/system-one/evaluations",
+		`{}`, map[string]string{"X-Scion-Agent-Token": tok})
+	assert.Equal(t, http.StatusNotFound, rec.Code, "cross-project system_one:evaluate must be denied: %s", rec.Body.String())
+	rec = doLoopbackSystemRequest(f.srv, http.MethodPost, "/api/v1/projects/"+st.ProjectID+"/system-one/evaluations",
+		`{}`, map[string]string{"X-Scion-Agent-Token": tok})
+	assert.Equal(t, http.StatusForbidden, rec.Code, "own-project route must pass experiment and project-boundary gates: %s", rec.Body.String())
+	var evalErr struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &evalErr), rec.Body.String())
+	assert.Equal(t, ErrCodeEvaluationNotEnabled, evalErr.Error.Code,
+		"own-project 403 must come from project opt-in gate, not authz: %s", rec.Body.String())
 
 	// Q4: the coordinator resolves --type <role> against the welcome
 	// project's templates.
@@ -1765,7 +1900,7 @@ func TestWelcome_NoAuthFallbackIsRefusedAndNoAgentSurvives(t *testing.T) {
 		},
 	}))
 	entries := wpTeamEntries()
-	entries[3] = wpEntry{name: "templates/coordinator/scion-agent.yaml", body: "harness: claude\ndefault_harness_config: wp-dts\n"}
+	entries[3] = wpEntry{name: "templates/coordinator/scion-agent.yaml", body: "default_harness_config: wp-dts\n"}
 	f.setTeam(entries)
 
 	pv := f.preview()
@@ -1785,7 +1920,7 @@ func TestWelcome_NoAuthFallbackIsRefusedAndNoAgentSurvives(t *testing.T) {
 func TestWelcome_DuplicateSkillNameInATemplateFails(t *testing.T) {
 	f := newWelcomeFixture(t)
 	entries := wpTeamEntries()
-	entries[5] = wpEntry{name: "templates/developer/scion-agent.yaml", body: "harness: claude\nskills:\n" +
+	entries[5] = wpEntry{name: "templates/developer/scion-agent.yaml", body: "default_harness_config: claude\nskills:\n" +
 		"  - uri: gh://addyosmani/agent-skills/planning@v1\n" +
 		"  - uri: gh://microsoft/playwright-cli/playwright-cli\n    as: planning\n"}
 	f.setTeam(entries)
@@ -1919,4 +2054,75 @@ func TestWelcome_ExistingWelcomeSlugGetsTheNextFreeSlug(t *testing.T) {
 	assert.Equal(t, project.Slug, st.ProjectSlug, "the install result names the project as created")
 	assert.Equal(t, project.Name, st.ProjectName)
 	assert.Equal(t, project.Slug, f.ledger().ProjectSlug, "the ledger records the actual slug")
+}
+
+// wpSlowCreateDispatcher delays coordinator creation to verify handleWelcomeInstall
+// extends the real HTTP ResponseWriter's write deadline (ptone/scion#5698).
+type wpSlowCreateDispatcher struct {
+	createAgentDispatcher
+	delay time.Duration
+}
+
+func (d *wpSlowCreateDispatcher) DispatchAgentCreateWithGather(ctx context.Context, agent *store.Agent) (*CreateDispatchResult, error) {
+	select {
+	case <-time.After(d.delay):
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return d.createAgentDispatcher.DispatchAgentCreateWithGather(ctx, agent)
+}
+
+func TestWelcome_SlowCoordinatorCreateAfterWriteTimeout_GetsResponse(t *testing.T) {
+	const (
+		listenerWriteTimeout = 200 * time.Millisecond
+		launch               = 600 * time.Millisecond
+	)
+	for _, tc := range []struct {
+		name       string
+		configured time.Duration
+	}{
+		{"standalone", listenerWriteTimeout},
+		{"combo-configured-unbounded", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			shortenSyncDispatchTimeout(t, 3*time.Second)
+			require.Greater(t, launch, listenerWriteTimeout)
+			require.Less(t, launch, syncDispatchTimeout)
+
+			f := newWelcomeFixture(t)
+			f.withEmbeddedBroker()
+			f.creds = true
+			f.srv.SetDispatcher(&wpSlowCreateDispatcher{delay: launch})
+			f.srv.config.WriteTimeout = tc.configured
+
+			pv := f.preview()
+
+			hs := httptest.NewUnstartedServer(f.srv.Handler())
+			hs.Config.WriteTimeout = listenerWriteTimeout
+			hs.Start()
+			t.Cleanup(hs.Close)
+
+			body, err := json.Marshal(welcomeInstallRequest{PreviewID: pv.PreviewID})
+			require.NoError(t, err)
+			req, err := http.NewRequest(http.MethodPost, hs.URL+welcomeInstallPath, bytes.NewReader(body))
+			require.NoError(t, err)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer "+testDevToken)
+
+			start := time.Now()
+			resp, err := hs.Client().Do(req)
+			require.NoError(t, err, "welcome install response must not be severed at WriteTimeout")
+			defer func() { _ = resp.Body.Close() }()
+			assert.GreaterOrEqual(t, time.Since(start), launch, "coordinator launch must outlast WriteTimeout")
+
+			var got welcomeStateResponse
+			require.NoError(t, json.NewDecoder(resp.Body).Decode(&got), "response body must arrive in full")
+			assert.Equal(t, http.StatusOK, resp.StatusCode)
+			assert.Equal(t, welcomeStateStarted, got.State)
+			require.NotEmpty(t, got.AgentID)
+
+			_, err = f.store.GetAgent(context.Background(), got.AgentID)
+			assert.NoError(t, err, "coordinator agent row must exist")
+		})
+	}
 }

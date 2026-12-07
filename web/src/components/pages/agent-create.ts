@@ -67,14 +67,16 @@ import { apiFetch, apiFetchAllPages, parseApiError } from '../../client/api.js';
 import { showPendingSecretsStartHint } from '../../client/pending-secrets.js';
 import { getPublicSettings } from '../../client/server-feature-flags.js';
 import {
+  execContainersEnabled,
   FEATURE_FLAGS_CHANGED_EVENT,
   FLAT_BROKERS_FLAG,
   isFeatureEnabled,
+  neverSuspendEnabled,
 } from '../../utils/feature-flags.js';
 import { navigateTo } from '../../client/navigation.js';
 import { showToast } from '../../utils/toast.js';
 import { showResponseWarnings, showResponseBodyWarnings } from '../../client/response-warnings.js';
-import type { ScionAgentConfigForm } from '../shared/agent-config-form.js';
+import type { AgentLimitCeilings, ScionAgentConfigForm } from '../shared/agent-config-form.js';
 import '../shared/agent-config-form.js';
 import '../shared/status-badge.js';
 
@@ -110,12 +112,16 @@ export class ScionPageAgentCreate extends LitElement {
   @state() private profile = '';
   @state() private task = '';
   @state() private notify = true;
+  @state() private neverSuspend = false;
 
   // ── Additional Options ──────────────────────────────────────────
   /** The hub's public settings, for the hub-tier placeholders. */
   @state() private hubSettings: HubPublicDefaults = {};
   /** The selected project's settings, for the project-tier placeholders. */
   @state() private projectSettings: ProjectCreateDefaults | null = null;
+  /** Active Hub run-limit ceilings from resolved project settings, if any. */
+  @state() private limitCeilings: AgentLimitCeilings | null = null;
+  @state() private telemetryLockedByHub = false;
 
   /**
    * The GCP identity picker's state. Owned here, so submit can validate and
@@ -131,8 +137,18 @@ export class ScionPageAgentCreate extends LitElement {
   /** Whether the projectId was explicitly passed via URL query param */
   private projectFromUrl = false;
 
-  /** Cached project settings keyed by projectId */
-  private projectSettingsCache: Map<string, ProjectCreateDefaults> = new Map();
+  /** Harness prefill requested via URL query param (applied once feature flags allow). */
+  private pendingUrlHarness = '';
+
+  /** Cached resolved project settings (defaults, ceilings, telemetry lock) keyed by projectId */
+  private projectResolvedCache: Map<
+    string,
+    {
+      project: ProjectCreateDefaults;
+      ceilings: AgentLimitCeilings | null;
+      telemetryLockedByHub: boolean;
+    }
+  > = new Map();
 
   /** The currently selected Runtime Broker, if any. */
   private get selectedBroker(): RuntimeBroker | undefined {
@@ -201,6 +217,10 @@ export class ScionPageAgentCreate extends LitElement {
   private unsubscribeGcp: (() => void) | null = null;
 
   private readonly boundOnFeatureFlagsChanged = (): void => {
+    if (this.pendingUrlHarness === 'shell' && execContainersEnabled() && !this.harness) {
+      this.harness = 'shell';
+      this.pendingUrlHarness = '';
+    }
     this.syncGcpTarget();
     this.requestUpdate();
   };
@@ -271,7 +291,7 @@ export class ScionPageAgentCreate extends LitElement {
       border: 1px solid var(--scion-border, #e2e8f0);
       border-radius: var(--scion-radius-lg, 0.75rem);
       padding: 1.5rem;
-      max-width: 720px;
+      max-width: 960px;
     }
 
     .form-field {
@@ -429,6 +449,15 @@ export class ScionPageAgentCreate extends LitElement {
 
       if (params.get('advanced') === '1') {
         this.advancedOpen = true;
+      }
+
+      const harnessParam = params.get('harness');
+      if (harnessParam === 'shell') {
+        if (execContainersEnabled()) {
+          this.harness = 'shell';
+        } else {
+          this.pendingUrlHarness = 'shell';
+        }
       }
     }
 
@@ -594,9 +623,13 @@ export class ScionPageAgentCreate extends LitElement {
   private async loadProjectSettings(): Promise<void> {
     const isStale = this.projectLoadGuard();
     this.projectSettings = null;
-    const settings = await this.fetchProjectSettings(this.projectId);
+    this.limitCeilings = null;
+    this.telemetryLockedByHub = false;
+    const resolved = await this.fetchProjectResolved(this.projectId);
     if (isStale()) return;
-    this.projectSettings = settings;
+    this.projectSettings = resolved?.project ?? null;
+    this.limitCeilings = resolved?.ceilings ?? null;
+    this.telemetryLockedByHub = resolved?.telemetryLockedByHub ?? false;
   }
 
   /**
@@ -746,6 +779,7 @@ export class ScionPageAgentCreate extends LitElement {
    */
   private dropUnavailableHarnessPick(): void {
     if (!this.harness || this.harness === '__other__') return;
+    if (this.harness === 'shell' && execContainersEnabled()) return;
     const names: readonly string[] =
       this.harnessConfigs.length > 0
         ? this.harnessConfigs.map((hc) => hc.name)
@@ -784,17 +818,58 @@ export class ScionPageAgentCreate extends LitElement {
   }
 
   private async fetchProjectSettings(projectId: string): Promise<ProjectCreateDefaults | null> {
+    const resolved = await this.fetchProjectResolved(projectId);
+    return resolved?.project ?? null;
+  }
+
+  /**
+   * Fetches `/api/v1/projects/{id}/settings/resolved` once per project (falling
+   * back to `/settings` on older hubs where `/settings/resolved` is unavailable)
+   * and returns project defaults, active run-limit ceilings, and whether
+   * telemetry is locked by the hub operator.
+   */
+  private async fetchProjectResolved(projectId: string): Promise<{
+    project: ProjectCreateDefaults;
+    ceilings: AgentLimitCeilings | null;
+    telemetryLockedByHub: boolean;
+  } | null> {
     if (!projectId) return null;
 
-    const cached = this.projectSettingsCache.get(projectId);
+    const cached = this.projectResolvedCache.get(projectId);
     if (cached !== undefined) return cached;
 
     try {
+      const resolvedRes = await apiFetch(`/api/v1/projects/${projectId}/settings/resolved`);
+      if (resolvedRes.ok) {
+        const resolved = (await resolvedRes.json()) as {
+          project?: ProjectCreateDefaults;
+          settings?: Record<string, { lockedBy?: string | null; ceiling?: number | string | null }>;
+        } | null;
+        const s = resolved?.settings ?? {};
+        const ceilings: AgentLimitCeilings = {};
+        const turns = s['scion.io/default-max-turns']?.ceiling;
+        if (typeof turns === 'number' && turns > 0) ceilings.max_turns = turns;
+        const calls = s['scion.io/default-max-model-calls']?.ceiling;
+        if (typeof calls === 'number' && calls > 0) ceilings.max_model_calls = calls;
+        const dur = s['scion.io/default-max-duration']?.ceiling;
+        if (typeof dur === 'string' && dur.trim() !== '') ceilings.max_duration = dur.trim();
+        const entry = {
+          project: resolved?.project ?? {},
+          ceilings:
+            ceilings.max_turns || ceilings.max_model_calls || ceilings.max_duration
+              ? ceilings
+              : null,
+          telemetryLockedByHub: s['scion.io/telemetry-enabled']?.lockedBy === 'hub',
+        };
+        this.projectResolvedCache.set(projectId, entry);
+        return entry;
+      }
       const res = await apiFetch(`/api/v1/projects/${projectId}/settings`);
       if (res.ok) {
         const data = (await res.json()) as ProjectCreateDefaults;
-        this.projectSettingsCache.set(projectId, data);
-        return data;
+        const entry = { project: data, ceilings: null, telemetryLockedByHub: false };
+        this.projectResolvedCache.set(projectId, entry);
+        return entry;
       }
     } catch {
       // Non-critical
@@ -822,6 +897,11 @@ export class ScionPageAgentCreate extends LitElement {
   /** Resolved harness config name for submission */
   private get resolvedHarness(): string {
     return this.harness === '__other__' ? this.customHarness.trim() : this.harness;
+  }
+
+  /** Whether the selected harness config is the built-in shell execution container. */
+  private get isShellHarness(): boolean {
+    return this.resolvedHarness === 'shell';
   }
 
   /** Placeholder for the harness picker: the inherited harness config, when known. */
@@ -895,12 +975,13 @@ export class ScionPageAgentCreate extends LitElement {
         acceptAsyncLaunch: true,
       };
 
-      if (this.templateId) body.template = this.templateId;
+      if (this.templateId && !this.isShellHarness) body.template = this.templateId;
       // Only a picked harness config; unset, the hub applies its own order.
       if (this.resolvedHarness) body.harnessConfig = this.resolvedHarness;
       if (this.brokerId) body.runtimeBrokerId = this.brokerId;
       if (profile) body.profile = profile;
-      if (this.task.trim()) body.task = this.task.trim();
+      if (this.task.trim() && !this.isShellHarness) body.task = this.task.trim();
+      if (neverSuspendEnabled() && this.neverSuspend) body.suspendPolicy = 'never';
 
       // Additional Options: only what the user set. Everything else
       // (including gcp_identity with no explicit pick) is left to the hub's
@@ -1098,9 +1179,11 @@ export class ScionPageAgentCreate extends LitElement {
           <scion-agent-config-form
             mode="create"
             .placeholders=${this.placeholders}
+            .limitCeilings=${this.limitCeilings}
             .gcpIdentity=${this.gcp}
             ?branchAvailable=${!!this.selectedProject?.gitRemote &&
             !isSharedWorkspace(this.selectedProject)}
+            ?telemetryLockedByHub=${this.telemetryLockedByHub}
             ?disabled=${this.submitting}
           ></scion-agent-config-form>
         </sl-details>
@@ -1176,34 +1259,38 @@ export class ScionPageAgentCreate extends LitElement {
           `
         : nothing}
 
-      <!-- Template -->
-      <div class="form-field">
-        <label for="template">Template</label>
-        <sl-select
-          id="template"
-          placeholder="Select a template..."
-          .value=${this.templateId}
-          @sl-change=${(e: Event) => this.onTemplateChange(e)}
-        >
-          ${this.filteredTemplates.map(
-            (t) =>
-              html`<sl-option value=${t.id}
-                >${t.displayName || t.name}${t.scope === 'project'
-                  ? ' (project)'
-                  : t.scope === 'user'
-                    ? ' (user)'
-                    : t.scope === 'global'
-                      ? ' (global)'
-                      : ''}${t.description ? ` - ${t.description}` : ''}</sl-option
-              >`
-          )}
-        </sl-select>
-        ${this.templatesLoadFailed
-          ? html`<div class="hint" style="color: var(--sl-color-danger-600);">
-              Could not load templates. Reload the page to try again.
-            </div>`
-          : html`<div class="hint">Agent configuration template.</div>`}
-      </div>
+      <!-- Template (hidden for shell execution containers, which take no template) -->
+      ${!this.isShellHarness
+        ? html`
+            <div class="form-field">
+              <label for="template">Template</label>
+              <sl-select
+                id="template"
+                placeholder="Select a template..."
+                .value=${this.templateId}
+                @sl-change=${(e: Event) => this.onTemplateChange(e)}
+              >
+                ${this.filteredTemplates.map(
+                  (t) =>
+                    html`<sl-option value=${t.id}
+                      >${t.displayName || t.name}${t.scope === 'project'
+                        ? ' (project)'
+                        : t.scope === 'user'
+                          ? ' (user)'
+                          : t.scope === 'global'
+                            ? ' (global)'
+                            : ''}${t.description ? ` - ${t.description}` : ''}</sl-option
+                    >`
+                )}
+              </sl-select>
+              ${this.templatesLoadFailed
+                ? html`<div class="hint" style="color: var(--sl-color-danger-600);">
+                    Could not load templates. Reload the page to try again.
+                  </div>`
+                : html`<div class="hint">Agent configuration template.</div>`}
+            </div>
+          `
+        : nothing}
 
       <!-- Harness Config -->
       <div class="form-field">
@@ -1232,12 +1319,17 @@ export class ScionPageAgentCreate extends LitElement {
             : KNOWN_HARNESS_NAMES.map(
                 (name) => html` <sl-option value=${name}>${harnessDisplayName(name)}</sl-option> `
               )}
+          ${execContainersEnabled() && !this.harnessConfigs.some((hc) => hc.name === 'shell')
+            ? html`<sl-option value="shell">Execution container <small>(shell)</small></sl-option>`
+            : nothing}
           <sl-option value="__other__">Other...</sl-option>
         </sl-select>
         <div class="hint">
-          ${this.templateHarnessHint
-            ? this.templateHarnessHint
-            : 'The LLM harness configuration to use. Leave unset to inherit it.'}
+          ${this.isShellHarness
+            ? 'A shell-only execution container with no LLM harness. Keep credentials in $HOME, never in /workspace.'
+            : this.templateHarnessHint
+              ? this.templateHarnessHint
+              : 'The LLM harness configuration to use. Leave unset to inherit it.'}
         </div>
       </div>
 
@@ -1310,21 +1402,25 @@ export class ScionPageAgentCreate extends LitElement {
           `
         : nothing}
 
-      <!-- Task -->
-      <div class="form-field">
-        <label for="task">Task</label>
-        <sl-textarea
-          id="task"
-          placeholder="Describe what this agent should work on..."
-          .value=${this.task}
-          @sl-input=${(e: Event) => {
-            this.task = (e.target as HTMLElement & { value: string }).value;
-          }}
-          rows="4"
-          resize="auto"
-        ></sl-textarea>
-        <div class="hint">The task or prompt to start the agent with.</div>
-      </div>
+      <!-- Task (hidden for shell execution containers, which refuse initial tasks) -->
+      ${!this.isShellHarness
+        ? html`
+            <div class="form-field">
+              <label for="task">Task</label>
+              <sl-textarea
+                id="task"
+                placeholder="Describe what this agent should work on..."
+                .value=${this.task}
+                @sl-input=${(e: Event) => {
+                  this.task = (e.target as HTMLElement & { value: string }).value;
+                }}
+                rows="4"
+                resize="auto"
+              ></sl-textarea>
+              <div class="hint">The task or prompt to start the agent with.</div>
+            </div>
+          `
+        : nothing}
 
       <!-- Notify -->
       <div class="notify-field">
@@ -1340,6 +1436,29 @@ export class ScionPageAgentCreate extends LitElement {
           <span class="help-badge">?</span>
         </sl-tooltip>
       </div>
+
+      ${neverSuspendEnabled()
+        ? html`
+            <!-- Never Suspend -->
+            <div class="notify-field">
+              <sl-checkbox
+                data-testid="never-suspend-checkbox"
+                ?checked=${this.neverSuspend}
+                @sl-change=${(e: Event) => {
+                  this.neverSuspend = (e.target as HTMLInputElement).checked;
+                }}
+              >
+                Never suspend
+              </sl-checkbox>
+              <sl-tooltip
+                content="Skip automatic idle/stalled and bulk suspends. Manual suspend requires force; stop and membership-loss holds are unaffected."
+                hoist
+              >
+                <span class="help-badge">?</span>
+              </sl-tooltip>
+            </div>
+          `
+        : nothing}
     `;
   }
 }

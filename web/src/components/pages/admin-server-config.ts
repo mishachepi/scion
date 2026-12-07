@@ -23,15 +23,19 @@
  */
 
 import { LitElement, html, css, nothing } from 'lit';
-import type { TemplateResult } from 'lit';
-import { customElement, state } from 'lit/decorators.js';
+import type { PropertyValues, TemplateResult } from 'lit';
+import { customElement, property, state } from 'lit/decorators.js';
+import { DialogKeyboardController, keyboardSafeDialogStyles } from '../shared/dialog-keyboard.js';
 
 import { apiFetch, extractApiError } from '../../client/api.js';
+import { loadAdminStatus } from '../../client/admin-status.js';
 import { getPublicSettings, invalidatePublicSettings } from '../../client/server-feature-flags.js';
+import { stateManager } from '../../client/state.js';
+import { canManageExperiments, type AdminStatus } from '../../lib/admin-permissions.js';
 import { KNOWN_HARNESS_NAMES, harnessDisplayName } from '../../shared/harness-utils.js';
 import { normalizeModelAlias } from '../../shared/model-utils.js';
 import { isKubernetesRuntimeType } from '../../shared/runtime-kind.js';
-import type { RuntimeBroker, GCPServiceAccount } from '../../shared/types.js';
+import type { PageData, RuntimeBroker, GCPServiceAccount } from '../../shared/types.js';
 import { formatInstantWithZone, isValidTimeZone } from '../../utils/time.js';
 import { isHttpUrl } from '../../utils/http-url.js';
 import '../shared/timezone-picker.js';
@@ -39,29 +43,30 @@ import type { UpdateStatus } from './admin-maintenance-update-card.js';
 import type { TimezoneChangeDetail } from '../shared/timezone-picker.js';
 import { DisplayZoneController } from '../../utils/display-zone-controller.js';
 import {
-  fallbackFieldKey,
   fieldErrorMessages,
   genericSaveErrorText,
   readSettingsSaveError,
   sectionPathsFromSchema,
 } from '../../shared/settings-save-errors.js';
-import { dirtySectionsPayload, revisionsFromMetadata } from '../../shared/settings-dirty.js';
+import {
+  dirtySectionsPayload,
+  filterPayloadToScope,
+  revisionsFromMetadata,
+} from '../../shared/settings-dirty.js';
 import { diffPayload } from '../../shared/settings-diff.js';
 import type {
   SettingsConflict,
   SettingsFieldError,
-  SettingsSaveError,
   SettingsSkippedKey,
 } from '../../shared/settings-save-errors.js';
 import {
-  renderConflictNotice,
   renderFieldErrorMessages,
-  renderLayer0Notice,
   renderSectionErrorSummary,
   settingsErrorStyles,
 } from '../shared/settings-error-views.js';
 import './admin-experiments.js';
 import './admin-chat-retention.js';
+import './admin-decision-retention.js';
 import { showConfirm } from '../shared/confirm-dialog.js';
 import {
   issuesAt,
@@ -79,31 +84,33 @@ import {
 } from '../../shared/k8s-placement.js';
 import {
   type ImageRegistryProvenance,
-  hasOtherProfileEnvOverrides,
   imageRegistryBadgeLines,
-  profileImageRegistryEnvLine,
   profileInheritedHint,
 } from './image-registry-provenance.js';
 import {
   type EnvKeyValue,
   envValueFor,
-  envValuesUnder,
   formatEnvValue,
   hasInEffect,
+  isLayer1Only,
 } from './admin-server-config-env-values.js';
 import {
-  type EnvNotInEffectCause,
   envBadgeStyles,
   readOnlyFieldStyles,
   renderEnvBadge as envBadgeView,
   renderEnvLockBadge,
   renderEnvBadgeUnder as envBadgeUnderView,
   renderEnvValueLine as envValueLineView,
-  renderEnvValuesList as envValuesListView,
   renderKeysEnvBadge,
 } from '../shared/env-badge-views.js';
 import {
   ADMIN_MANAGED_BROKERS_FLAG,
+  AGENT_LIMIT_CEILINGS_FLAG,
+  TELEMETRY_ENFORCEMENT_FLAG,
+  TOKENOMICS_TRAJECTORY_CAPTURE_FLAG,
+  agentLimitCeilingsEnabled,
+  telemetryEnforcementEnabled,
+  trajectoryCaptureEnabled,
   CUSTOM_DEFAULT_USER_ROLE_FLAG,
   FEATURE_FLAGS_CHANGED_EVENT,
   FLAT_BROKERS_FLAG,
@@ -223,6 +230,43 @@ interface V1ServerHubConfig {
   gcp_iam_check_mode?: string;
   gcp_iam_deny_unknown_policy?: string;
   observability?: V1ServerHubObservabilityConfig;
+  uploads?: V1ServerHubUploadsConfig;
+}
+
+/**
+ * Hub upload limits, chunk sizing, and resumable session quotas
+ * (server.hub.uploads, ptone/scion#9619 & #8654). Omitted keys keep their
+ * stored value; null resets a key to its default.
+ */
+interface V1ServerHubUploadsConfig {
+  max_attachment_size?: number | null;
+  max_workspace_file_size?: number | null;
+  chunk_bytes?: number | null;
+  session_idle_ttl?: string | null;
+  session_max_lifetime?: string | null;
+  max_sessions_per_user?: number | null;
+  max_pending_bytes_per_user?: number | null;
+  max_pending_bytes_hub?: number | null;
+}
+
+/**
+ * Hub-level artifact service settings (DB-only Layer-1 section `artifacts`).
+ * Omitted keys use their compiled defaults; null clears a stored key.
+ */
+interface ArtifactsSettings {
+  enabled?: boolean | null;
+  max_file_bytes?: number | null;
+  max_bundle_bytes?: number | null;
+  max_files?: number | null;
+  default_retention_days?: number | null;
+  link_default_ttl_hours?: number | null;
+  link_max_ttl_hours?: number | null;
+  gc_grace_hours?: number | null;
+  remote_images_enabled?: boolean | null;
+  remote_image_max_count?: number | null;
+  remote_image_max_bytes?: number | null;
+  remote_image_fetch_timeout_s?: number | null;
+  remote_image_total_budget_s?: number | null;
 }
 
 /**
@@ -336,31 +380,6 @@ interface V1GitHubAppConfig {
   installation_url?: string;
 }
 
-/**
- * The server.github_app block echoed by the main Server Config save. Every
- * non-secret field is present, so an empty one goes as an explicit clear (0
- * or ""): the server keeps the stored value for an omitted key, so dropping
- * an empty field would restore it.
- *
- * The echo is the state when the card last loaded or saved, so a save from a
- * stale tab can clear a value set elsewhere since then. That last-write-wins
- * risk applies to every field on this page; optimistic concurrency is
- * tracked in ptone/scion#3922.
- */
-function githubAppEcho(
-  appId: number | undefined,
-  apiBaseUrl: string | undefined,
-  installationUrl: string | undefined,
-  webhooksEnabled: boolean
-): V1GitHubAppConfig {
-  return {
-    app_id: appId || 0,
-    api_base_url: apiBaseUrl || '',
-    webhooks_enabled: webhooksEnabled,
-    installation_url: installationUrl || '',
-  };
-}
-
 interface V1ServerConfig {
   mode?: string;
   log_level?: string;
@@ -399,8 +418,14 @@ interface V1TelemetryLocalConfig {
   console?: boolean;
 }
 
+interface V1TelemetryTrajectoryConfig {
+  allow_project_opt_out?: boolean;
+}
+
 interface V1TelemetryConfig {
   enabled?: boolean;
+  enforced?: boolean;
+  trajectory?: V1TelemetryTrajectoryConfig;
   cloud?: V1TelemetryCloudConfig;
   hub?: V1TelemetryHubConfig;
   local?: V1TelemetryLocalConfig;
@@ -516,6 +541,7 @@ interface ServerConfigResponse {
   default_thinking_level?: number | null;
   default_max_agent_role?: string;
   default_agent_role?: string;
+  default_installation_agent_role?: string;
   default_runtime_broker?: string;
   default_timezone?: string;
   default_gcp_identity_mode?: string;
@@ -528,6 +554,10 @@ interface ServerConfigResponse {
   agent_secrets?: { user_scope_only?: boolean };
 
   broker_policy?: { admin_managed_only?: boolean };
+
+  agent_limits?: { max_turns?: number; max_model_calls?: number; max_duration?: string };
+
+  artifacts?: ArtifactsSettings;
 
   // Settings-DB metadata (DB-backed hubs, any driver; absent when the hub has no operational settings)
   settings_tier?: 'db' | 'file';
@@ -550,9 +580,10 @@ interface ServerConfigResponse {
   image_registry_provenance?: ImageRegistryProvenance;
   section_metadata?: Record<string, SectionMetadataInfo>;
   superseded_keys?: Record<string, SupersededKeyInfo[]>;
-  deprecated_env_keys?: DeprecatedEnvKeyInfo[];
   default_user_role_warning?: DefaultUserRoleWarning;
+  telemetry_enforced_warning?: string;
   eligible_default_roles?: EligibleDefaultRole[];
+  ineligible_default_roles?: IneligibleDefaultRole[];
 }
 
 interface DefaultUserRoleWarning {
@@ -566,6 +597,14 @@ interface EligibleDefaultRole {
   id: string;
   name: string;
   description?: string;
+}
+
+interface IneligibleDefaultRole {
+  id: string;
+  name: string;
+  description?: string;
+  reason: string;
+  blocking_permissions?: string[];
 }
 
 interface HarnessConfigEntry {
@@ -612,7 +651,6 @@ interface RunningKeyValue {
 interface PublicURLStatus {
   effective: string;
   source: string; // "env" | "flag" | "database" | "file" | a fallback label
-  pinned_by?: string; // SCION_SERVER_HUB_ENDPOINT, --base-url or SCION_SERVER_BASE_URL
 }
 
 /**
@@ -713,13 +751,6 @@ interface SupersededKeyInfo {
   source: string; // "seed_env" | "yaml" | "server_env" | "default"
 }
 
-/** A SCION_SERVER_* env var that targets a Layer-1 key (deprecated, migrate to SCION_SEED_*). */
-interface DeprecatedEnvKeyInfo {
-  env_var: string;
-  koanf_key: string;
-  seed_equivalent: string;
-}
-
 /** Conflict info from a 409 revision_conflict response. */
 interface ConflictInfo {
   message: string;
@@ -728,34 +759,6 @@ interface ConflictInfo {
   appliedKeys: string[];
   pendingRestart: string[];
   skipped: SkippedKey[];
-}
-
-interface GitHubInstallationInfo {
-  installation_id: number;
-  account_login: string;
-  account_type: string;
-  repositories: string[];
-  status: string;
-}
-
-interface RateLimitInfo {
-  limit: number;
-  remaining: number;
-  reset: string;
-  used: number;
-}
-
-interface GitHubAppConfigData {
-  app_id: number;
-  api_base_url?: string;
-  webhooks_enabled: boolean;
-  configured: boolean;
-  has_private_key: boolean;
-  private_key_source?: 'config' | 'file' | 'secret' | '';
-  private_key_overrides_secret?: boolean;
-  has_webhook_secret: boolean;
-  installation_url?: string;
-  rate_limit?: RateLimitInfo;
 }
 
 /**
@@ -787,6 +790,15 @@ const KOANF_KEY_LABELS: Record<string, string> = {
   // hub_observability section
   'server.hub.observability.metrics_enabled': 'Hub Metrics Export',
   'server.hub.observability.tracing_enabled': 'Hub Trace Export',
+  // uploads section
+  'server.hub.uploads.max_attachment_size': 'Uploads: Max Attachment Size',
+  'server.hub.uploads.max_workspace_file_size': 'Uploads: Max Workspace File Size',
+  'server.hub.uploads.chunk_bytes': 'Uploads: Chunk Size',
+  'server.hub.uploads.session_idle_ttl': 'Uploads: Session Idle TTL',
+  'server.hub.uploads.session_max_lifetime': 'Uploads: Session Max Lifetime',
+  'server.hub.uploads.max_sessions_per_user': 'Uploads: Max Sessions Per User',
+  'server.hub.uploads.max_pending_bytes_per_user': 'Uploads: Max Pending Bytes Per User',
+  'server.hub.uploads.max_pending_bytes_hub': 'Uploads: Max Pending Bytes (Hub)',
   // auto_expose_ports section
   'auto_expose_ports.enabled': 'Auto-Expose Ports Enabled',
   // quotas section
@@ -795,6 +807,25 @@ const KOANF_KEY_LABELS: Record<string, string> = {
   'agent_secrets.user_scope_only': 'Agent Secrets: Profile Scope Only',
   // broker_policy section
   'broker_policy.admin_managed_only': 'Runtime Broker Policy: Admin-Managed Only',
+  // agent_limits section
+  'agent_limits.max_turns': 'Agent Limit Ceilings: Max Turns',
+  'agent_limits.max_model_calls': 'Agent Limit Ceilings: Max Model Calls',
+  'agent_limits.max_duration': 'Agent Limit Ceilings: Max Duration',
+  // artifacts section
+  artifacts: 'Artifacts',
+  'artifacts.enabled': 'Artifacts: Enabled',
+  'artifacts.default_retention_days': 'Artifacts: Default Retention (days)',
+  'artifacts.gc_grace_hours': 'Artifacts: Blob GC Grace Period (hours)',
+  'artifacts.link_default_ttl_hours': 'Artifacts: Default Share Link TTL (hours)',
+  'artifacts.link_max_ttl_hours': 'Artifacts: Max Share Link TTL (hours)',
+  'artifacts.max_file_bytes': 'Artifacts: Max File Size (bytes)',
+  'artifacts.max_bundle_bytes': 'Artifacts: Max Bundle Size (bytes)',
+  'artifacts.max_files': 'Artifacts: Max Files Per Version',
+  'artifacts.remote_images_enabled': 'Artifacts: Fetch Remote Images',
+  'artifacts.remote_image_max_count': 'Artifacts: Max Remote Images Per Version',
+  'artifacts.remote_image_max_bytes': 'Artifacts: Max Remote Image Size (bytes)',
+  'artifacts.remote_image_fetch_timeout_s': 'Artifacts: Remote Image Fetch Timeout (seconds)',
+  'artifacts.remote_image_total_budget_s': 'Artifacts: Remote Image Total Budget (seconds)',
   // telemetry section
   'telemetry.enabled': 'Telemetry Enabled',
   'telemetry.cloud.enabled': 'Cloud Export Enabled',
@@ -817,6 +848,7 @@ const KOANF_KEY_LABELS: Record<string, string> = {
   default_thinking_level: 'Default Thinking Level',
   default_max_agent_role: 'Default Maximum Agent Role',
   default_agent_role: 'Default Agent Role',
+  default_installation_agent_role: 'Default Installation Agent Role',
   default_runtime_broker: 'Default Runtime Broker',
   default_timezone: 'Default Timezone',
   default_gcp_identity_mode: 'Default GCP Identity Mode',
@@ -851,8 +883,8 @@ const KEYS_REJECTED_CODES = new Set([
   'unsaved_keys_rejected',
 ]);
 
-/** Why a field is read-only: hosted Layer-0, env-pinned, workstation flag-managed, pinned, or read only at startup (DB-backed hubs). */
-type ReadOnlyReason = 'bootstrap' | 'env' | 'flag' | 'pinned' | 'startup';
+/** Why a field is read-only: hosted Layer-0, env-overridden Layer-0, workstation flag-managed, or read only at startup (DB-backed hubs). */
+type ReadOnlyReason = 'bootstrap' | 'env' | 'flag' | 'startup';
 
 /** The agent start timing keys under server.hub (lifecycle section). */
 type StartTimingKey =
@@ -907,15 +939,6 @@ function startTimingsFrom(hub: V1ServerHubConfig): Record<StartTimingKey, string
   return out;
 }
 
-/**
- * What wins over an environment value that is not in effect, for a field's
- * read-only reason: a start-up default or flag for 'flag' and 'bootstrap',
- * else the saved setting.
- */
-function envCause(reason?: ReadOnlyReason): EnvNotInEffectCause {
-  return reason === 'flag' || reason === 'bootstrap' ? 'startup' : 'saved';
-}
-
 /** koanf path of the project default scratchpad toggle (ptone/scion#3837). */
 const SCRATCHPAD_KEY = 'project_defaults.default_scratchpad';
 
@@ -956,6 +979,351 @@ const CLOUD_LOGGING_KEY = 'telemetry.cloud.cloud_logging';
 const PUBLIC_URL_KEY = 'server.hub.public_url';
 const HUB_METRICS_ENABLED_KEY = 'server.hub.observability.metrics_enabled';
 const HUB_TRACING_ENABLED_KEY = 'server.hub.observability.tracing_enabled';
+
+type HubUploadFieldKey = keyof V1ServerHubUploadsConfig;
+
+interface HubUploadFieldSpec {
+  key: HubUploadFieldKey;
+  label: string;
+  kind: 'int' | 'duration';
+  defaultLabel: string;
+  placeholder: string;
+  hint: string;
+  min?: number;
+  max?: number;
+}
+
+/**
+ * Editable fields under `server.hub.uploads` (Layer-1 section `uploads`).
+ * `max_workspace_file_size` intentionally omits a hard-coded `max` attribute
+ * so its upper bound stays data-driven / enforced by the server.
+ */
+const HUB_UPLOAD_FIELDS: readonly HubUploadFieldSpec[] = [
+  {
+    key: 'max_attachment_size',
+    label: 'Max Attachment Size (bytes)',
+    kind: 'int',
+    defaultLabel: '10 MiB (default)',
+    placeholder: '10485760',
+    hint: '0–104857600 bytes (default 10 MiB).',
+    min: 0,
+    max: 104857600,
+  },
+  {
+    key: 'max_workspace_file_size',
+    label: 'Max Workspace File Size (bytes)',
+    kind: 'int',
+    defaultLabel: '50 MiB (default)',
+    placeholder: '52428800',
+    hint: 'Maximum single workspace/shared-dir file size in bytes (default 50 MiB; validated by server).',
+    min: 0,
+  },
+  {
+    key: 'chunk_bytes',
+    label: 'Chunk Size (bytes)',
+    kind: 'int',
+    defaultLabel: '8 MiB (default)',
+    placeholder: '8388608',
+    hint: '1048576–16777216 bytes (1 MiB–16 MiB, default 8 MiB).',
+    min: 1048576,
+    max: 16777216,
+  },
+  {
+    key: 'session_idle_ttl',
+    label: 'Session Idle TTL',
+    kind: 'duration',
+    defaultLabel: '1h (default)',
+    placeholder: '1h',
+    hint: 'Go duration between 5m and 24h (default 1h).',
+  },
+  {
+    key: 'session_max_lifetime',
+    label: 'Session Max Lifetime',
+    kind: 'duration',
+    defaultLabel: '24h (default)',
+    placeholder: '24h',
+    hint: 'Go duration ≥ Session Idle TTL and ≤ 7d (default 24h).',
+  },
+  {
+    key: 'max_sessions_per_user',
+    label: 'Max Sessions Per User',
+    kind: 'int',
+    defaultLabel: '4 (default)',
+    placeholder: '4',
+    hint: '1–64 concurrent upload sessions per user (default 4).',
+    min: 1,
+    max: 64,
+  },
+  {
+    key: 'max_pending_bytes_per_user',
+    label: 'Max Pending Bytes Per User',
+    kind: 'int',
+    defaultLabel: '2 GiB (default)',
+    placeholder: '2147483648',
+    hint: '≥ 1 byte (default 2 GiB). Warns if below the largest per-file limit.',
+    min: 1,
+  },
+  {
+    key: 'max_pending_bytes_hub',
+    label: 'Max Pending Bytes (Hub)',
+    kind: 'int',
+    defaultLabel: '16 GiB (default)',
+    placeholder: '17179869184',
+    hint: '≥ Max Pending Bytes Per User (default 16 GiB).',
+    min: 1,
+  },
+];
+
+function emptyHubUploads(): Record<HubUploadFieldKey, string> {
+  return {
+    max_attachment_size: '',
+    max_workspace_file_size: '',
+    chunk_bytes: '',
+    session_idle_ttl: '',
+    session_max_lifetime: '',
+    max_sessions_per_user: '',
+    max_pending_bytes_per_user: '',
+    max_pending_bytes_hub: '',
+  };
+}
+
+function hubUploadsFrom(uploads?: V1ServerHubUploadsConfig): Record<HubUploadFieldKey, string> {
+  const out = emptyHubUploads();
+  if (!uploads) return out;
+  for (const field of HUB_UPLOAD_FIELDS) {
+    const val = uploads[field.key];
+    if (field.kind === 'int' && typeof val === 'number' && Number.isFinite(val)) {
+      out[field.key] = String(val);
+    } else if (field.kind === 'duration' && typeof val === 'string' && val.trim()) {
+      out[field.key] = val.trim();
+    }
+  }
+  return out;
+}
+
+type ArtifactFieldKey = keyof ArtifactsSettings;
+
+interface ArtifactFieldSpec {
+  key: ArtifactFieldKey;
+  label: string;
+  kind: 'bool' | 'int';
+  defaultLabel: string;
+  placeholder?: string;
+  hint: string;
+  min?: number;
+  max?: number;
+}
+
+/**
+ * Editable fields of the DB-only `artifacts` section (matching
+ * `opsettings.ArtifactsSettings` and its compiled defaults).
+ */
+const ARTIFACT_FIELDS: readonly ArtifactFieldSpec[] = [
+  {
+    key: 'enabled',
+    label: 'Artifact Service',
+    kind: 'bool',
+    defaultLabel: 'Enabled (default)',
+    hint: 'Hub-level switch for the artifact service on top of the hub.artifacts experiment (default enabled).',
+  },
+  {
+    key: 'default_retention_days',
+    label: 'Default Retention (days)',
+    kind: 'int',
+    defaultLabel: '0 — keep forever (default)',
+    placeholder: '0',
+    hint: 'Days to keep newly created artifacts when no expiry is set. 0 keeps forever; leave empty for default (0). Applies going forward only — existing artifacts with no expiry are unaffected.',
+    min: 0,
+  },
+  {
+    key: 'gc_grace_hours',
+    label: 'Blob GC Grace Period (hours)',
+    kind: 'int',
+    defaultLabel: '168 h / 7 days (default)',
+    placeholder: '168',
+    hint: 'Hours unreferenced blobs are kept before garbage collection (≥ 24; default 168 / 7 days).',
+    min: 24,
+  },
+  {
+    key: 'link_default_ttl_hours',
+    label: 'Default Share Link TTL (hours)',
+    kind: 'int',
+    defaultLabel: '168 h / 7 days (default)',
+    placeholder: '168',
+    hint: 'Default lifetime for share links without an explicit expiry (≥ 1, ≤ Max Share Link TTL; default 168).',
+    min: 1,
+  },
+  {
+    key: 'link_max_ttl_hours',
+    label: 'Max Share Link TTL (hours)',
+    kind: 'int',
+    defaultLabel: '720 h / 30 days (default)',
+    placeholder: '720',
+    hint: 'Maximum lifetime allowed for share links (≥ Default Share Link TTL; default 720).',
+    min: 1,
+  },
+  {
+    key: 'max_file_bytes',
+    label: 'Max File Size (bytes)',
+    kind: 'int',
+    defaultLabel: '32 MiB (default)',
+    placeholder: '33554432',
+    hint: 'Maximum size of a single file in an artifact version (≥ 1, ≤ Max Bundle Size; default 32 MiB).',
+    min: 1,
+  },
+  {
+    key: 'max_bundle_bytes',
+    label: 'Max Bundle Size (bytes)',
+    kind: 'int',
+    defaultLabel: '256 MiB (default)',
+    placeholder: '268435456',
+    hint: 'Maximum total size of all files in one artifact version (≥ Max File Size; default 256 MiB).',
+    min: 1,
+  },
+  {
+    key: 'max_files',
+    label: 'Max Files Per Version',
+    kind: 'int',
+    defaultLabel: '200 (default)',
+    placeholder: '200',
+    hint: 'Maximum number of files in one artifact version (≥ 1; default 200).',
+    min: 1,
+  },
+  {
+    key: 'remote_images_enabled',
+    label: 'Fetch Remote Images',
+    kind: 'bool',
+    defaultLabel: 'Enabled (default)',
+    hint: 'Fetch remote images referenced by markdown artifacts at publish time (default enabled).',
+  },
+  {
+    key: 'remote_image_max_count',
+    label: 'Max Remote Images Per Version',
+    kind: 'int',
+    defaultLabel: '32 (default)',
+    placeholder: '32',
+    hint: 'Maximum remote images fetched for one version (≥ 1, ≤ Max Files; default 32).',
+    min: 1,
+  },
+  {
+    key: 'remote_image_max_bytes',
+    label: 'Max Remote Image Size (bytes)',
+    kind: 'int',
+    defaultLabel: '5 MiB (default)',
+    placeholder: '5242880',
+    hint: 'Maximum size of one fetched remote image (≥ 1, ≤ Max File Size; default 5 MiB).',
+    min: 1,
+  },
+  {
+    key: 'remote_image_fetch_timeout_s',
+    label: 'Remote Image Fetch Timeout (seconds)',
+    kind: 'int',
+    defaultLabel: '10 s (default)',
+    placeholder: '10',
+    hint: 'Per-image fetch timeout in seconds (1–60, ≤ Total Budget; default 10).',
+    min: 1,
+    max: 60,
+  },
+  {
+    key: 'remote_image_total_budget_s',
+    label: 'Remote Image Total Budget (seconds)',
+    kind: 'int',
+    defaultLabel: '30 s (default)',
+    placeholder: '30',
+    hint: 'Total time budget for fetching all remote images in one version (1–60, ≥ Fetch Timeout; default 30).',
+    min: 1,
+    max: 60,
+  },
+];
+
+function emptyArtifactsSettings(): Record<ArtifactFieldKey, string> {
+  return {
+    enabled: '',
+    max_file_bytes: '',
+    max_bundle_bytes: '',
+    max_files: '',
+    default_retention_days: '',
+    link_default_ttl_hours: '',
+    link_max_ttl_hours: '',
+    gc_grace_hours: '',
+    remote_images_enabled: '',
+    remote_image_max_count: '',
+    remote_image_max_bytes: '',
+    remote_image_fetch_timeout_s: '',
+    remote_image_total_budget_s: '',
+  };
+}
+
+function artifactsSettingsFrom(art?: ArtifactsSettings): Record<ArtifactFieldKey, string> {
+  const out = emptyArtifactsSettings();
+  if (!art) return out;
+  for (const field of ARTIFACT_FIELDS) {
+    const val = art[field.key];
+    if (field.kind === 'bool' && typeof val === 'boolean') {
+      out[field.key] = val ? 'true' : 'false';
+    } else if (field.kind === 'int' && typeof val === 'number' && Number.isFinite(val)) {
+      out[field.key] = String(val);
+    }
+  }
+  return out;
+}
+
+/**
+ * Validates edited `artifacts` fields against the same range and cross-field
+ * rules enforced by `opsettings.ArtifactsSettings.Resolve`.
+ */
+function validateArtifactsSettings(values: Record<ArtifactFieldKey, string>): string[] {
+  const errors: string[] = [];
+  const parsed: Partial<Record<ArtifactFieldKey, number>> = {};
+
+  for (const field of ARTIFACT_FIELDS) {
+    if (field.kind !== 'int') continue;
+    const raw = values[field.key].trim();
+    if (raw === '') continue;
+    const num = Number(raw);
+    if (!Number.isInteger(num)) {
+      errors.push(`${field.label} must be a whole number.`);
+      continue;
+    }
+    if (field.min !== undefined && num < field.min) {
+      errors.push(`${field.label} must be at least ${field.min}.`);
+      continue;
+    }
+    if (field.max !== undefined && num > field.max) {
+      errors.push(`${field.label} must be at most ${field.max}.`);
+      continue;
+    }
+    parsed[field.key] = num;
+  }
+
+  const maxFile = parsed.max_file_bytes ?? 33554432;
+  const maxBundle = parsed.max_bundle_bytes ?? 268435456;
+  if (maxFile > maxBundle) {
+    errors.push('Max File Size cannot exceed Max Bundle Size.');
+  }
+
+  const linkDefault = parsed.link_default_ttl_hours ?? 168;
+  const linkMax = parsed.link_max_ttl_hours ?? 720;
+  if (linkDefault > linkMax) {
+    errors.push('Default Share Link TTL cannot exceed Max Share Link TTL.');
+  }
+
+  const maxFiles = parsed.max_files ?? 200;
+  if (parsed.remote_image_max_count !== undefined && parsed.remote_image_max_count > maxFiles) {
+    errors.push('Max Remote Images Per Version cannot exceed Max Files Per Version.');
+  }
+  if (parsed.remote_image_max_bytes !== undefined && parsed.remote_image_max_bytes > maxFile) {
+    errors.push('Max Remote Image Size cannot exceed Max File Size.');
+  }
+
+  const fetchTimeout = parsed.remote_image_fetch_timeout_s ?? 10;
+  const totalBudget = parsed.remote_image_total_budget_s ?? 30;
+  if (totalBudget < fetchTimeout) {
+    errors.push('Remote Image Total Budget cannot be less than Remote Image Fetch Timeout.');
+  }
+
+  return errors;
+}
 
 /**
  * Workstation fields that `scion server start` overrides at every start
@@ -1151,11 +1519,467 @@ function stripInstanceRemovedStorageOverrides(
   return instances;
 }
 
+// ── Scoped settings layout (admin-nav split) ──
+
+/**
+ * Page scope determining which tabs, sections, save payload keys, save
+ * blockers, and extra loaders are active on a settings page.
+ *
+ * Subclasses (Access Settings, Operations Settings) inherit the entire form
+ * engine and override `scope`.
+ */
+export type ServerConfigScope = 'configuration' | 'access' | 'operations';
+
+export interface ServerConfigBlocker {
+  id: string;
+  className: string;
+  message: string;
+}
+
+export interface ServerConfigSectionDef {
+  /** Unique stable section identifier across all scopes. */
+  id: string;
+  /** Renders the section DOM inside its tab panel. */
+  render: (host: ScionPageAdminServerConfig) => TemplateResult | typeof nothing;
+  /**
+   * Dotted koanf keys or prefixes owned by this section for scoped save
+   * filtering (both DB mode and file mode). Empty for sections that persist
+   * through their own endpoint.
+   */
+  payloadKeys: readonly string[];
+  /**
+   * Optional additional koanf keys owned by this section for page-top banner
+   * scoping (e.g. read-only or separate-endpoint keys that are not in
+   * `payloadKeys`, such as `project_defaults.scratchpad`).
+   */
+  bannerKeys?: readonly string[];
+  /** Save blockers owned by this section. */
+  blockers?: ReadonlyArray<(host: ScionPageAdminServerConfig) => ServerConfigBlocker[]>;
+  /** Extra async loaders run once on connect when this section is in scope. */
+  loads?: ReadonlyArray<(host: ScionPageAdminServerConfig) => Promise<void>>;
+  /**
+   * Extra async loaders run on initial load and whenever the page reloads
+   * config (e.g. Reset), when this section is in scope.
+   */
+  reloadLoads?: ReadonlyArray<(host: ScionPageAdminServerConfig) => Promise<void>>;
+  /** Optional callback run when client feature flags change while this section is in scope. */
+  onFlagsChanged?: (host: ScionPageAdminServerConfig, customDefaultRoleTurnedOn: boolean) => void;
+  /** Optional visibility predicate for the section. Defaults to true. */
+  visible?: (host: ScionPageAdminServerConfig) => boolean;
+}
+
+export interface ServerConfigTabDef {
+  id: string;
+  label: string;
+  sections: readonly ServerConfigSectionDef[];
+  /** Optional visibility predicate for the whole tab (e.g. Experiments). */
+  visible?: (host: ScionPageAdminServerConfig) => boolean;
+  /**
+   * When true, every section on the tab persists through its own API so the
+   * page-level Save & Reload / Reset bar is hidden while this tab is active.
+   */
+  ownSave?: boolean;
+}
+
+export interface ServerConfigPageMeta {
+  icon: string;
+  title: string;
+  shortTitle: string;
+  description: string;
+  showVersionHeader: boolean;
+  showMovedNotice: boolean;
+  /**
+   * When true, page-top env-override / superseded / deprecated-env banners
+   * also include keys not claimed by any scope in SERVER_CONFIG_LAYOUT so no
+   * override or deprecation warning disappears.
+   */
+  claimUnownedBannerKeys?: boolean;
+}
+
+export const SERVER_CONFIG_PAGE_META: Record<ServerConfigScope, ServerConfigPageMeta> = {
+  configuration: {
+    icon: 'sliders',
+    title: 'Server Configuration',
+    shortTitle: 'Server Config',
+    description:
+      'How the hub is built: mode and endpoints, defaults for agents and projects, runtimes, brokers and storage. Some changes take effect immediately; others require a server restart.',
+    showVersionHeader: false,
+    showMovedNotice: true,
+    claimUnownedBannerKeys: true,
+  },
+  access: {
+    icon: 'key',
+    title: 'Access Settings',
+    shortTitle: 'Access Settings',
+    description:
+      'Who can sign in to this hub, and what agents and Runtime Brokers are allowed to reach. Saving here updates only the settings on this page.',
+    showVersionHeader: false,
+    showMovedNotice: false,
+  },
+  operations: {
+    icon: 'toggles',
+    title: 'Operations Settings',
+    shortTitle: 'Operations Settings',
+    description:
+      'How the running hub behaves over time: agent lifecycle, retention, observability and experiment rollout. Saving here updates only the settings on this page.',
+    showVersionHeader: true,
+    showMovedNotice: false,
+  },
+};
+
+const LIFECYCLE_PAYLOAD_KEYS: readonly string[] = [
+  'server.hub.soft_delete_retention',
+  'server.hub.soft_delete_retain_files',
+  'server.hub.auto_suspend_stalled',
+  'server.hub.stalled_threshold',
+  'server.hub.auto_suspend_idle',
+  'server.hub.idle_suspend_after',
+  ...START_TIMINGS.map((t) => `server.hub.${t.key}`),
+];
+
+export const SERVER_CONFIG_LAYOUT: Record<ServerConfigScope, readonly ServerConfigTabDef[]> = {
+  configuration: [
+    {
+      id: 'general',
+      label: 'General',
+      sections: [
+        {
+          id: 'general.core',
+          render: (host) => host.renderGeneralCoreSection(),
+          payloadKeys: ['server.mode', 'server.log_level', 'image_registry', 'active_profile'],
+        },
+        {
+          id: 'hub.api_server',
+          render: (host) => host.renderHubApiServerSection(),
+          payloadKeys: [
+            'server.hub.port',
+            'server.hub.host',
+            'server.hub.public_url',
+            'server.hub.monitoring_dashboard_url',
+            'server.hub.read_timeout',
+            'server.hub.write_timeout',
+            'server.notification_channels',
+          ],
+          bannerKeys: ['server.hub.content_url'],
+        },
+        {
+          id: 'hub.message_broker',
+          render: (host) => host.renderMessageBrokerSection(),
+          payloadKeys: ['server.message_broker'],
+        },
+        {
+          id: 'hub.native_chat',
+          render: (host) => host.renderNativeChatSection(),
+          payloadKeys: ['server.native_chat'],
+        },
+      ],
+    },
+    {
+      id: 'agent-defaults',
+      label: 'Agent Defaults',
+      sections: [
+        {
+          id: 'general.agent_defaults',
+          render: (host) => host.renderAgentDefaultsSection(),
+          payloadKeys: [
+            'default_template',
+            'default_harness_config',
+            'default_model',
+            'default_thinking_level',
+            'default_runtime_broker',
+            'default_timezone',
+            'default_gcp_identity_mode',
+            'default_gcp_identity_service_account_id',
+            'workspace_path',
+            'telemetry.enabled',
+            'telemetry.enforced',
+            'telemetry.trajectory',
+            'auto_expose_ports',
+            'default_max_turns',
+            'default_max_model_calls',
+            'default_max_duration',
+            'default_resources',
+          ],
+          blockers: [(host) => host.getResourceQuantityBlockers()],
+          loads: [
+            (host) => host.loadHarnessConfigs(),
+            (host) => host.loadRuntimeBrokers(),
+            (host) => host.loadHubGCPServiceAccounts(),
+          ],
+        },
+        {
+          id: 'general.agent_limits',
+          render: (host) => host.renderAgentLimitsSection(),
+          payloadKeys: ['agent_limits'],
+        },
+        {
+          id: 'general.project_defaults',
+          render: (host) => host.renderProjectDefaultsSection(),
+          payloadKeys: [],
+          bannerKeys: [SCRATCHPAD_KEY],
+          reloadLoads: [(host) => host.loadProjectDefaults()],
+        },
+        {
+          id: 'general.quotas',
+          render: (host) => host.renderQuotasSection(),
+          payloadKeys: ['quotas'],
+        },
+      ],
+    },
+    {
+      id: 'broker',
+      label: 'Runtime Broker',
+      sections: [
+        {
+          id: 'broker.config',
+          render: (host) => host.renderBrokerConfigSection(),
+          payloadKeys: [
+            'server.broker.enabled',
+            'server.broker.port',
+            'server.broker.host',
+            'server.broker.hub_endpoint',
+            'server.broker.container_hub_endpoint',
+            'server.broker.broker_name',
+            'server.broker.broker_nickname',
+            'server.broker.auto_provide',
+          ],
+        },
+        {
+          id: 'broker.instances',
+          render: (host) => host.renderBrokerInstancesSection(),
+          payloadKeys: ['server.broker.instances'],
+          blockers: [(host) => host.getBrokerInstanceBlockers()],
+        },
+      ],
+    },
+    {
+      id: 'runtimes-profiles',
+      label: 'Runtimes & Profiles',
+      sections: [
+        {
+          id: 'runtimes_profiles.runtimes',
+          render: (host) => host.renderRuntimesSection(),
+          payloadKeys: ['runtimes'],
+          blockers: [
+            (host) => host.getPlacementBlockers(),
+            (host) => host.getResourceQuantityBlockers(),
+          ],
+        },
+        {
+          id: 'runtimes_profiles.profiles',
+          render: (host) => host.renderProfilesSection(),
+          payloadKeys: ['profiles'],
+          blockers: [(host) => host.getResourceQuantityBlockers()],
+        },
+        {
+          id: 'runtimes_profiles.harness_configs',
+          render: (host) => host.renderHarnessConfigsSection(),
+          payloadKeys: ['harness_configs'],
+          blockers: [(host) => host.getHarnessConfigBlockers()],
+        },
+      ],
+    },
+    {
+      id: 'data',
+      label: 'Data & Storage',
+      sections: [
+        {
+          id: 'data.database',
+          render: (host) => host.renderDatabaseSection(),
+          payloadKeys: ['server.database'],
+        },
+        {
+          id: 'data.storage',
+          render: (host) => host.renderStorageSection(),
+          payloadKeys: ['server.storage'],
+        },
+        {
+          id: 'data.secrets',
+          render: (host) => host.renderSecretsBackendSection(),
+          payloadKeys: ['server.secrets'],
+        },
+        {
+          id: 'hub.uploads',
+          render: (host) => host.renderHubUploadsSection(),
+          payloadKeys: ['server.hub.uploads'],
+        },
+        {
+          id: 'hub.artifacts',
+          render: (host) => host.renderArtifactsSection(),
+          payloadKeys: ['artifacts'],
+          blockers: [(host) => host.getArtifactsBlockers()],
+        },
+      ],
+    },
+  ],
+  access: [
+    {
+      id: 'signin',
+      label: 'Sign-in',
+      sections: [
+        {
+          id: 'auth.access',
+          render: (host) => host.renderAuthAccessSection(),
+          payloadKeys: ['server.auth.user_access_mode', 'server.auth.default_user_role'],
+          onFlagsChanged: (host, customDefaultRoleTurnedOn) => {
+            if (customDefaultRoleTurnedOn) {
+              void host.refreshDefaultUserRoles();
+            }
+          },
+        },
+        {
+          id: 'auth.admin_emails',
+          render: (host) => host.renderAdminEmailsSection(),
+          payloadKeys: ['server.hub.admin_emails'],
+        },
+        {
+          id: 'auth.oauth',
+          render: (host) => host.renderAuthOAuthSection(),
+          payloadKeys: ['server.oauth'],
+        },
+        {
+          id: 'auth.dev',
+          render: (host) => host.renderAuthDevSection(),
+          payloadKeys: [
+            'server.auth.dev_mode',
+            'server.auth.dev_token',
+            'server.auth.authorized_domains',
+          ],
+        },
+        {
+          id: 'auth.federation_link',
+          render: (host) => host.renderFederationLinkCard(),
+          payloadKeys: [],
+        },
+      ],
+    },
+    {
+      id: 'agent-access',
+      label: 'Agent & Broker Access',
+      sections: [
+        {
+          id: 'general.agent_secrets',
+          render: (host) => host.renderAgentSecretsSection(),
+          payloadKeys: ['agent_secrets'],
+        },
+        {
+          id: 'hub.cross_project_messaging',
+          render: (host) => host.renderCrossProjectMessagingSection(),
+          payloadKeys: [],
+          loads: [(host) => host.loadMessagingSettings()],
+        },
+        {
+          id: 'general.broker_policy',
+          render: (host) => host.renderBrokerPolicySection(),
+          payloadKeys: ['broker_policy'],
+        },
+      ],
+    },
+    {
+      id: 'gcp-identity',
+      label: 'GCP Identity',
+      sections: [
+        {
+          id: 'gcp.iam',
+          render: (host) => host.renderGcpIamSection(),
+          payloadKeys: ['server.hub.gcp_iam_check_mode', 'server.hub.gcp_iam_deny_unknown_policy'],
+        },
+        {
+          id: 'gcp.quota',
+          render: (host) => host.renderGcpQuotaSection(),
+          payloadKeys: [],
+        },
+      ],
+    },
+  ],
+  operations: [
+    {
+      id: 'lifecycle',
+      label: 'Lifecycle & Retention',
+      sections: [
+        {
+          id: 'hub.lifecycle',
+          render: (host) => host.renderAgentLifecycleSection(),
+          payloadKeys: LIFECYCLE_PAYLOAD_KEYS,
+        },
+        {
+          id: 'hub.chat_retention',
+          render: (host) => host.renderChatRetentionSection(),
+          payloadKeys: [],
+        },
+        {
+          id: 'hub.decision_retention',
+          render: (host) => host.renderDecisionRetentionSection(),
+          payloadKeys: [],
+        },
+      ],
+    },
+    {
+      id: 'observability',
+      label: 'Observability',
+      sections: [
+        {
+          id: 'telemetry.cloud',
+          render: (host) => host.renderTelemetryCloudSection(),
+          payloadKeys: ['telemetry.cloud'],
+        },
+        {
+          id: 'telemetry.hub',
+          render: (host) => host.renderTelemetryHubSection(),
+          payloadKeys: ['telemetry.hub'],
+        },
+        {
+          id: 'hub.observability',
+          render: (host) => host.renderHubObservabilitySection(),
+          payloadKeys: ['server.hub.observability'],
+        },
+      ],
+    },
+    {
+      id: 'experiments',
+      label: 'Experiments',
+      visible: (host) => host.canUpdateExperiments,
+      ownSave: true,
+      sections: [
+        {
+          id: 'experiments',
+          render: (host) => host.renderExperimentsSection(),
+          payloadKeys: [],
+        },
+      ],
+    },
+  ],
+};
+
+/** Union of all payloadKeys and bannerKeys across every scope in SERVER_CONFIG_LAYOUT. */
+function allLayoutBannerKeys(): string[] {
+  const keys: string[] = [];
+  for (const tabs of Object.values(SERVER_CONFIG_LAYOUT)) {
+    for (const tab of tabs) {
+      for (const sec of tab.sections) {
+        for (const k of sec.payloadKeys) keys.push(k);
+        if (sec.bannerKeys) {
+          for (const k of sec.bannerKeys) keys.push(k);
+        }
+      }
+    }
+  }
+  return keys;
+}
+
 @customElement('scion-page-admin-server-config')
 export class ScionPageAdminServerConfig extends LitElement {
+  readonly _dialogKeyboard = new DialogKeyboardController(this);
+  /** Page data from the router (provides current user id for admin-status lookup). */
+  @property({ type: Object }) pageData?: PageData;
+
+  /** Page scope controlling which tabs, sections, saves, blockers and loads apply. */
+  protected readonly scope: ServerConfigScope = 'configuration';
+
   /** Re-renders absolute times when the display timezone changes. */
   readonly _zone = new DisplayZoneController(this);
 
+  @state() protected adminStatus: AdminStatus | null = null;
   @state() private loading = true;
   @state() private saving = false;
   @state() private error: string | null = null;
@@ -1192,6 +2016,13 @@ export class ScionPageAdminServerConfig extends LitElement {
   @state() private defaultMaxTurns = 0;
   @state() private defaultMaxModelCalls = 0;
   @state() private defaultMaxDuration = '';
+  // Hub agent limit ceilings (DB-only agent_limits section; 0/empty = no ceiling)
+  @state() private agentLimitMaxTurns = 0;
+  @state() private agentLimitMaxModelCalls = 0;
+  @state() private agentLimitMaxDuration = '';
+  private loadedAgentLimitMaxTurns = 0;
+  private loadedAgentLimitMaxModelCalls = 0;
+  private loadedAgentLimitMaxDuration = '';
   @state() private defaultResCpuReq = '';
   @state() private defaultResMemReq = '';
   @state() private defaultResCpuLim = '';
@@ -1213,6 +2044,7 @@ export class ScionPageAdminServerConfig extends LitElement {
   // Agent authorization
   @state() private defaultMaxAgentRole = '';
   @state() private defaultAgentRole = '';
+  @state() private defaultInstallationAgentRole = '';
   @state() private defaultRuntimeBroker = '';
   // The loaded default runtime broker (as shown, see
   // normalizeDefaultRuntimeBroker); a save sends the key only when the
@@ -1240,6 +2072,9 @@ export class ScionPageAdminServerConfig extends LitElement {
   @state() private scratchpadEnabled = true;
   @state() private scratchpadApiAvailable = true;
   @state() private scratchpadLoading = false;
+  @state() private projectDefaultsRevision: number | null = null;
+  @state() private scratchpadError: string | null = null;
+  @state() private scratchpadConflict: ConflictInfo | null = null;
 
   // Server
   @state() private serverMode = '';
@@ -1307,6 +2142,8 @@ export class ScionPageAdminServerConfig extends LitElement {
   @state() private authDefaultUserRole = 'member';
   @state() private defaultUserRoleWarning: DefaultUserRoleWarning | null = null;
   @state() private eligibleDefaultRoles: EligibleDefaultRole[] = [];
+  @state() private ineligibleDefaultRoles: IneligibleDefaultRole[] = [];
+  private customDefaultRoleFlagEnabled = false;
 
   // Storage
   @state() private storageProvider = '';
@@ -1343,6 +2180,11 @@ export class ScionPageAdminServerConfig extends LitElement {
   // Telemetry
   @state() private telemetryEnabled: boolean | null = null;
   private loadedTelemetryEnabled: boolean | null = null;
+  @state() private telemetryEnforced = false;
+  private loadedTelemetryEnforced = false;
+  @state() private telemetryEnforcedWarning = '';
+  @state() private telemetryTrajectoryAllowProjectOptOut = true;
+  private loadedTelemetryTrajectoryAllowProjectOptOut = true;
   @state() private telemetryCloudEnabled: boolean | null = null;
   private loadedTelemetryCloudEnabled: boolean | null = null;
   @state() private telemetryCloudEndpoint = '';
@@ -1354,12 +2196,6 @@ export class ScionPageAdminServerConfig extends LitElement {
   @state() private telemetryHubEnabled: boolean | null = null;
   private loadedTelemetryHubEnabled: boolean | null = null;
   @state() private telemetryHubReportInterval = '';
-  /**
-   * Stored telemetry.local, kept only so a file-mode save (which replaces the
-   * whole telemetry object) writes it back unchanged. No UI edits it: nothing
-   * reads these keys (ptone/scion#4103).
-   */
-  private storedTelemetryLocal: V1TelemetryLocalConfig | undefined;
 
   // Message Broker
   @state() private messageBrokerEnabled = false;
@@ -1388,41 +2224,6 @@ export class ScionPageAdminServerConfig extends LitElement {
   @state() private crossProjectMessagingLoading = false;
   @state() private crossProjectMessagingError: string | null = null;
   @state() private crossProjectMessagingSuccess: string | null = null;
-
-  // GitHub App
-  @state() private githubAppConfigured = false;
-  /**
-   * True once GET /api/v1/github-app has succeeded, false after one fails.
-   * Until it is true the card's fields hold defaults, not the stored config,
-   * so the card cannot be saved and the main save does not echo
-   * server.github_app: either would send the defaults as explicit clears
-   * and wipe the stored App. A reload keeps the previous value while it is
-   * in flight (so the reload after a card save does not flash the "did not
-   * load" hint) and sets it from the result.
-   */
-  @state() private githubAppLoaded = false;
-  @state() private githubAppId = 0;
-  @state() private githubAppApiBaseUrl = '';
-  @state() private githubAppWebhooksEnabled = false;
-  @state() private githubAppHasPrivateKey = false;
-  @state() private githubAppPrivateKeySource = '';
-  @state() private githubAppPrivateKeyOverridesSecret = false;
-  @state() private githubAppHasWebhookSecret = false;
-  @state() private githubAppPrivateKey = '';
-  @state() private githubAppWebhookSecret = '';
-  @state() private githubAppInstallationUrl = '';
-  @state() private githubAppSaving = false;
-  @state() private githubAppError: string | null = null;
-  // Structured error from the last failed GitHub App card save
-  // (PUT /api/v1/github-app, ptone/scion#3923).
-  @state() private githubAppSaveError: SettingsSaveError | null = null;
-  @state() private githubAppSuccess: string | null = null;
-  @state() private githubAppInstallations: GitHubInstallationInfo[] = [];
-  @state() private githubAppInstallationsLoading = false;
-  @state() private githubAppSyncLoading = false;
-  @state() private githubAppSyncResult: string | null = null;
-  @state() private githubAppDiscoverLoading = false;
-  @state() private githubAppRateLimit: RateLimitInfo | null = null;
 
   // GCP Identity Quota
   @state() private gcpQuotaLoading = false;
@@ -1462,13 +2263,22 @@ export class ScionPageAdminServerConfig extends LitElement {
   @state() private hubTracingEnabled: boolean | null = null;
   private loadedHubMetricsEnabled: boolean | null = null;
   private loadedHubTracingEnabled: boolean | null = null;
+
+  // ── Hub uploads (server.hub.uploads, ptone/scion#9619 & #8654) ──
+  // Empty string = unset (hub default). Sent only when changed; cleared = null.
+  @state() private hubUploads: Record<HubUploadFieldKey, string> = emptyHubUploads();
+  private loadedHubUploads: Record<HubUploadFieldKey, string> = emptyHubUploads();
+
+  // ── Hub artifacts (DB-only Layer-1 section `artifacts`) ──
+  // Empty string = unset (compiled default). Sent only when changed; cleared = null.
+  @state() private artifactsSettings: Record<ArtifactFieldKey, string> = emptyArtifactsSettings();
+  private loadedArtifactsSettings: Record<ArtifactFieldKey, string> = emptyArtifactsSettings();
   @state() private sectionMetadata: Record<string, SectionMetadataInfo> | null = null;
   @state() private ignoredKeysNotice: string[] | null = null;
   // Warnings the last save returned (accepted values worth a look, such
   // as a memory value without a unit).
   @state() private saveWarningsNotice: string[] | null = null;
   @state() private supersededKeys: Record<string, SupersededKeyInfo[]> | null = null;
-  @state() private deprecatedEnvKeys: DeprecatedEnvKeyInfo[] | null = null;
   @state() private resetConfirmSection: string | null = null;
   @state() private resettingSection = false;
 
@@ -1489,6 +2299,8 @@ export class ScionPageAdminServerConfig extends LitElement {
   private envKeys: Set<string> = new Set();
 
   static override styles = css`
+    ${keyboardSafeDialogStyles}
+
     ${settingsErrorStyles}
     ${envBadgeStyles}
     ${readOnlyFieldStyles}
@@ -1991,48 +2803,6 @@ export class ScionPageAdminServerConfig extends LitElement {
       color: var(--sl-color-primary-600, #2563eb);
     }
 
-    /* ── Settings-DB: deprecated env keys notice ── */
-
-    .deprecated-notice {
-      padding: 0.75rem 1rem;
-      margin-bottom: 1rem;
-      border-radius: var(--scion-radius, 0.5rem);
-      background: var(--sl-color-warning-50, #fffbeb);
-      border: 1px solid var(--sl-color-warning-200, #fde68a);
-      color: var(--sl-color-warning-800, #92400e);
-      font-size: 0.8125rem;
-    }
-
-    .deprecated-notice-title {
-      display: flex;
-      align-items: center;
-      gap: 0.5rem;
-      font-weight: 600;
-      margin-bottom: 0.5rem;
-    }
-
-    .deprecated-notice-title sl-icon {
-      font-size: 1rem;
-    }
-
-    .deprecated-notice-list {
-      list-style: none;
-      margin: 0;
-      padding: 0;
-    }
-
-    .deprecated-notice-list li {
-      padding: 0.25rem 0;
-    }
-
-    .deprecated-notice-list code {
-      font-family: var(--sl-font-mono, monospace);
-      font-size: 0.75rem;
-      background: var(--sl-color-warning-100, #fef3c7);
-      padding: 0.125rem 0.375rem;
-      border-radius: var(--scion-radius-sm);
-    }
-
     /* ── Settings-DB: reset confirm dialog ── */
 
     .reset-confirm-text {
@@ -2212,27 +2982,268 @@ export class ScionPageAdminServerConfig extends LitElement {
       font-family: var(--sl-font-mono, monospace);
       font-size: 0.75rem;
     }
+    .moved-notice {
+      display: flex;
+      align-items: flex-start;
+      gap: 0.75rem;
+      padding: 0.75rem 1rem;
+      margin-bottom: 1.25rem;
+      font-size: 0.875rem;
+      color: var(--scion-text, #1e293b);
+      background: var(--scion-bg-subtle, #f8fafc);
+      border: 1px solid var(--scion-border, #e2e8f0);
+      border-radius: var(--scion-radius, 0.5rem);
+    }
+
+    .moved-notice sl-icon {
+      color: var(--scion-primary, #3b82f6);
+      flex-shrink: 0;
+      margin-top: 0.15rem;
+    }
+
+    .moved-notice-body {
+      flex: 1;
+    }
+
+    .moved-notice-body ul {
+      margin: 0.35rem 0 0;
+      padding-left: 1.25rem;
+    }
+
+    .moved-notice-body li {
+      margin-top: 0.2rem;
+    }
+
+    .moved-notice-body a {
+      color: var(--scion-primary, #3b82f6);
+      text-decoration: none;
+      font-weight: 500;
+    }
+
+    .moved-notice-body a:hover {
+      text-decoration: underline;
+    }
+
+    .actions-scope-hint {
+      font-size: 0.8125rem;
+      color: var(--scion-text-muted, #64748b);
+      margin-left: 0.25rem;
+    }
+
+    .federation-link-card {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+      padding: 1rem 1.25rem;
+      background: var(--scion-bg-subtle, #f8fafc);
+      border: 1px solid var(--scion-border, #e2e8f0);
+      border-radius: var(--scion-radius-lg, 0.75rem);
+      margin-bottom: 1.5rem;
+    }
+
+    .federation-link-card sl-icon {
+      font-size: 1.25rem;
+      color: var(--scion-primary, #3b82f6);
+      flex-shrink: 0;
+    }
+
+    .federation-link-card-body {
+      flex: 1;
+      font-size: 0.875rem;
+      color: var(--scion-text, #1e293b);
+    }
+
+    .federation-link-card-desc {
+      margin-top: 0.15rem;
+      font-size: 0.8125rem;
+      color: var(--scion-text-muted, #64748b);
+    }
   `;
 
+  private get pageMeta(): ServerConfigPageMeta {
+    return SERVER_CONFIG_PAGE_META[this.scope];
+  }
+
+  private get scopeTabs(): readonly ServerConfigTabDef[] {
+    return SERVER_CONFIG_LAYOUT[this.scope];
+  }
+
+  private get visibleTabs(): ServerConfigTabDef[] {
+    return this.scopeTabs.filter((tab) => !tab.visible || tab.visible(this));
+  }
+
+  private get inScopeSections(): ServerConfigSectionDef[] {
+    const out: ServerConfigSectionDef[] = [];
+    for (const tab of this.scopeTabs) {
+      for (const sec of tab.sections) {
+        out.push(sec);
+      }
+    }
+    return out;
+  }
+
+  private get inScopePayloadKeys(): string[] {
+    const keys: string[] = [];
+    for (const sec of this.inScopeSections) {
+      for (const k of sec.payloadKeys) {
+        keys.push(k);
+      }
+    }
+    return keys;
+  }
+
+  private get inScopeBannerKeys(): string[] {
+    const keys: string[] = [];
+    for (const sec of this.inScopeSections) {
+      for (const k of sec.payloadKeys) {
+        keys.push(k);
+      }
+      if (sec.bannerKeys) {
+        for (const k of sec.bannerKeys) {
+          keys.push(k);
+        }
+      }
+    }
+    return keys;
+  }
+
+  private isKeyInScope(koanfKey: string): boolean {
+    const matches = (keys: readonly string[]) =>
+      keys.some((k) => koanfKey === k || koanfKey.startsWith(`${k}.`));
+    if (matches(this.inScopeBannerKeys)) return true;
+    if (this.pageMeta.claimUnownedBannerKeys && !matches(allLayoutBannerKeys())) return true;
+    return false;
+  }
+
+  private get needsAdminStatus(): boolean {
+    return (
+      this.pageMeta.showVersionHeader ||
+      this.scopeTabs.some(
+        (tab) => Boolean(tab.visible) || tab.sections.some((sec) => Boolean(sec.visible))
+      )
+    );
+  }
+
+  private get inScopeBlockers(): ServerConfigBlocker[] {
+    const seen = new Set<string>();
+    const out: ServerConfigBlocker[] = [];
+    for (const sec of this.inScopeSections) {
+      if (sec.visible && !sec.visible(this)) continue;
+      if (!sec.blockers) continue;
+      for (const fn of sec.blockers) {
+        for (const blocker of fn(this)) {
+          if (seen.has(blocker.id)) continue;
+          seen.add(blocker.id);
+          out.push(blocker);
+        }
+      }
+    }
+    return out;
+  }
+
+  /** @internal */
+  get canUpdateExperiments(): boolean {
+    return canManageExperiments(this.adminStatus);
+  }
+
+  /** @internal */
+  get isSuperAdmin(): boolean {
+    return this.adminStatus?.isSuperAdmin === true;
+  }
+
+  private ensureValidActiveTab(): void {
+    const tabs = this.visibleTabs;
+    if (tabs.length === 0) return;
+    if (!tabs.some((t) => t.id === this.activeTab)) {
+      this.activeTab = tabs[0].id;
+    }
+  }
+
   private readonly onFlagsChanged = (): void => {
+    const nowEnabled = isFeatureEnabled(CUSTOM_DEFAULT_USER_ROLE_FLAG);
+    const turnedOn = !this.customDefaultRoleFlagEnabled && nowEnabled;
+    this.customDefaultRoleFlagEnabled = nowEnabled;
     this.requestUpdate();
+    for (const sec of this.inScopeSections) {
+      sec.onFlagsChanged?.(this, turnedOn);
+    }
   };
 
   override connectedCallback(): void {
     super.connectedCallback();
+    this.activeTab = this.visibleTabs[0]?.id ?? 'general';
+    this.customDefaultRoleFlagEnabled = isFeatureEnabled(CUSTOM_DEFAULT_USER_ROLE_FLAG);
     window.addEventListener(FEATURE_FLAGS_CHANGED_EVENT, this.onFlagsChanged);
     void this.loadConfig();
-    void this.loadHarnessConfigs();
-    void this.loadRuntimeBrokers();
-    void this.loadHubGCPServiceAccounts();
-    void this.loadGitHubAppInstallations();
-    void this.loadMessagingSettings();
-    void this.loadUpdateStatus();
+    this.runScopedLoads();
+  }
+
+  private runScopedLoads(): void {
+    const ran = new Set<(host: ScionPageAdminServerConfig) => Promise<void>>();
+    for (const sec of this.inScopeSections) {
+      if (!sec.loads) continue;
+      for (const loader of sec.loads) {
+        if (ran.has(loader)) continue;
+        ran.add(loader);
+        void loader(this);
+      }
+    }
+    if (this.pageMeta.showVersionHeader) {
+      void this.loadUpdateStatus();
+    }
+    if (this.needsAdminStatus) {
+      void this.loadPermissions();
+    }
+  }
+
+  private async loadPermissions(): Promise<void> {
+    const userId = this.pageData?.user?.id ?? stateManager.getCurrentUserId();
+    if (!userId) {
+      this.adminStatus = null;
+      this.ensureValidActiveTab();
+      return;
+    }
+    try {
+      const status = await loadAdminStatus(userId);
+      if (!this.isConnected) return;
+      this.adminStatus = status;
+      this.ensureValidActiveTab();
+    } catch {
+      if (!this.isConnected) return;
+      this.adminStatus = null;
+      this.ensureValidActiveTab();
+    }
+  }
+
+  override updated(changedProperties: PropertyValues): void {
+    super.updated(changedProperties);
+    if (changedProperties.has('pageData') && this.needsAdminStatus) {
+      void this.loadPermissions();
+    }
   }
 
   override disconnectedCallback(): void {
     window.removeEventListener(FEATURE_FLAGS_CHANGED_EVENT, this.onFlagsChanged);
     super.disconnectedCallback();
+  }
+
+  /** @internal */
+  async refreshDefaultUserRoles(): Promise<void> {
+    try {
+      const res = await apiFetch('/api/v1/admin/server-config');
+      if (!res.ok || !this.isConnected) return;
+      const data = (await res.json()) as ServerConfigResponse;
+      if (!this.isConnected) return;
+      this.defaultUserRoleWarning = data.default_user_role_warning ?? null;
+      this.eligibleDefaultRoles = Array.isArray(data.eligible_default_roles)
+        ? data.eligible_default_roles
+        : [];
+      this.ineligibleDefaultRoles = Array.isArray(data.ineligible_default_roles)
+        ? data.ineligible_default_roles
+        : [];
+    } catch {
+      // Leave current role lists intact if background refresh fails.
+    }
   }
 
   private async loadConfig(): Promise<void> {
@@ -2241,11 +3252,20 @@ export class ScionPageAdminServerConfig extends LitElement {
     this.ignoredKeysNotice = null;
     this.saveWarningsNotice = null;
     try {
-      const [res] = await Promise.all([
+      const promises: Promise<unknown>[] = [
         apiFetch('/api/v1/admin/server-config'),
         this.loadSchemaKeys(),
-        this.loadProjectDefaults(),
-      ]);
+      ];
+      const ranReloadLoads = new Set<(host: ScionPageAdminServerConfig) => Promise<void>>();
+      for (const sec of this.inScopeSections) {
+        if (!sec.reloadLoads) continue;
+        for (const loader of sec.reloadLoads) {
+          if (ranReloadLoads.has(loader)) continue;
+          ranReloadLoads.add(loader);
+          promises.push(loader(this));
+        }
+      }
+      const [res] = (await Promise.all(promises)) as [Response, ...unknown[]];
       if (!res.ok) {
         this.error = await extractApiError(res, 'Failed to load server configuration');
         return;
@@ -2254,9 +3274,6 @@ export class ScionPageAdminServerConfig extends LitElement {
       this.rawConfig = data;
       this.populateForm(data);
       this.layer0Snapshot = this.buildLayer0Candidate();
-      // Load GitHub App config before releasing the loading gate so values
-      // are present when the form first renders (avoids Shoelace timing issues).
-      await this.loadGitHubAppConfig();
       // The baseline is taken after every field is loaded, so an unchanged
       // form compares equal section by section.
       if (this.settingsTier === 'db') {
@@ -2273,7 +3290,8 @@ export class ScionPageAdminServerConfig extends LitElement {
     }
   }
 
-  private async loadProjectDefaults(): Promise<void> {
+  /** @internal */
+  async loadProjectDefaults(): Promise<void> {
     try {
       const res = await apiFetch('/api/v1/admin/project-defaults');
       if (res.status === 501) {
@@ -2281,8 +3299,14 @@ export class ScionPageAdminServerConfig extends LitElement {
         return;
       }
       if (!res.ok) return;
-      const data = (await res.json()) as { default_scratchpad?: boolean };
+      const data = (await res.json()) as {
+        default_scratchpad?: boolean;
+        revision?: number;
+      };
       this.scratchpadEnabled = data.default_scratchpad !== false;
+      this.projectDefaultsRevision = typeof data.revision === 'number' ? data.revision : null;
+      this.scratchpadConflict = null;
+      this.scratchpadError = null;
       this.scratchpadApiAvailable = true;
     } catch {
       this.scratchpadApiAvailable = false;
@@ -2290,18 +3314,56 @@ export class ScionPageAdminServerConfig extends LitElement {
   }
 
   private async saveScratchpadDefault(enabled: boolean): Promise<void> {
+    const previous = this.scratchpadEnabled;
+    this.scratchpadEnabled = enabled;
     this.scratchpadLoading = true;
+    this.scratchpadError = null;
+    this.scratchpadConflict = null;
     try {
+      const payload: { default_scratchpad: boolean; expected_revision?: number } = {
+        default_scratchpad: enabled,
+      };
+      if (this.projectDefaultsRevision !== null) {
+        payload.expected_revision = this.projectDefaultsRevision;
+      }
       const res = await apiFetch('/api/v1/admin/project-defaults', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ default_scratchpad: enabled }),
+        body: JSON.stringify(payload),
       });
-      if (res.ok) {
-        this.scratchpadEnabled = enabled;
+      if (!res.ok) {
+        this.scratchpadEnabled = previous;
+        const err = await readSettingsSaveError(res, {
+          sectionKoanfPaths: this.sectionKoanfPaths ?? undefined,
+          defaultSection: 'project_defaults',
+        });
+        if (err.kind === 'conflict') {
+          this.scratchpadConflict = {
+            message: err.message || 'Project defaults changed concurrently; reload and save again.',
+            conflicted: err.conflicted,
+            appliedKeys: err.appliedKeys,
+            pendingRestart: err.pendingRestart,
+            skipped: err.skipped,
+          };
+          return;
+        }
+        this.scratchpadError = genericSaveErrorText(
+          err,
+          `Failed to save project defaults: HTTP ${res.status}`
+        );
+        return;
+      }
+      const data = (await res.json()) as {
+        default_scratchpad?: boolean;
+        revision?: number;
+      };
+      this.scratchpadEnabled = data.default_scratchpad ?? enabled;
+      if (typeof data.revision === 'number') {
+        this.projectDefaultsRevision = data.revision;
       }
     } catch {
-      // Silently fail — the toggle will revert visually on reload
+      this.scratchpadEnabled = previous;
+      this.scratchpadError = 'Failed to save project defaults.';
     } finally {
       this.scratchpadLoading = false;
     }
@@ -2343,6 +3405,13 @@ export class ScionPageAdminServerConfig extends LitElement {
     this.defaultMaxTurns = data.default_max_turns || 0;
     this.defaultMaxModelCalls = data.default_max_model_calls || 0;
     this.defaultMaxDuration = data.default_max_duration || '';
+    // Hub agent limit ceilings
+    this.agentLimitMaxTurns = data.agent_limits?.max_turns || 0;
+    this.agentLimitMaxModelCalls = data.agent_limits?.max_model_calls || 0;
+    this.agentLimitMaxDuration = data.agent_limits?.max_duration || '';
+    this.loadedAgentLimitMaxTurns = this.agentLimitMaxTurns;
+    this.loadedAgentLimitMaxModelCalls = this.agentLimitMaxModelCalls;
+    this.loadedAgentLimitMaxDuration = this.agentLimitMaxDuration;
     const defRes = data.default_resources;
     this.defaultResCpuReq = defRes?.requests?.cpu || '';
     this.defaultResMemReq = defRes?.requests?.memory || '';
@@ -2370,6 +3439,7 @@ export class ScionPageAdminServerConfig extends LitElement {
     this.defaultThinkingLevel = data.default_thinking_level || null;
     this.defaultMaxAgentRole = data.default_max_agent_role || '';
     this.defaultAgentRole = data.default_agent_role || '';
+    this.defaultInstallationAgentRole = data.default_installation_agent_role || '';
     this.defaultRuntimeBroker = data.default_runtime_broker || '';
     this.loadedDefaultRuntimeBroker = this.defaultRuntimeBroker;
     this.normalizeDefaultRuntimeBroker();
@@ -2452,6 +3522,9 @@ export class ScionPageAdminServerConfig extends LitElement {
     this.eligibleDefaultRoles = Array.isArray(data.eligible_default_roles)
       ? data.eligible_default_roles
       : [];
+    this.ineligibleDefaultRoles = Array.isArray(data.ineligible_default_roles)
+      ? data.ineligible_default_roles
+      : [];
 
     // Storage
     const storageBlock = srv.storage ?? {};
@@ -2475,8 +3548,10 @@ export class ScionPageAdminServerConfig extends LitElement {
 
     // Telemetry
     const tel = data.telemetry;
-    this.storedTelemetryLocal = tel?.local;
     this.telemetryEnabled = tel?.enabled ?? null;
+    this.telemetryEnforced = tel?.enforced === true;
+    this.telemetryEnforcedWarning = data.telemetry_enforced_warning || '';
+    this.telemetryTrajectoryAllowProjectOptOut = tel?.trajectory?.allow_project_opt_out ?? true;
     this.telemetryCloudEnabled = tel?.cloud?.enabled ?? null;
     this.telemetryCloudEndpoint = tel?.cloud?.endpoint || '';
     this.telemetryCloudProtocol = tel?.cloud?.protocol || '';
@@ -2486,6 +3561,12 @@ export class ScionPageAdminServerConfig extends LitElement {
     this.telemetryHubEnabled = tel?.hub?.enabled ?? null;
     this.telemetryHubReportInterval = tel?.hub?.report_interval || '';
     this.loadedTelemetryEnabled = this.telemetryEnabled;
+    // When telemetry_enforced_warning is present, the DB row carries an
+    // invalid stored enforced=true (e.g. with enabled=false). Treat loaded as
+    // true so leaving the switch unchecked while enabling telemetry sends
+    // enforced:false and clears the stray flag instead of silently arming it.
+    this.loadedTelemetryEnforced = this.telemetryEnforced || Boolean(this.telemetryEnforcedWarning);
+    this.loadedTelemetryTrajectoryAllowProjectOptOut = this.telemetryTrajectoryAllowProjectOptOut;
     this.loadedTelemetryCloudEnabled = this.telemetryCloudEnabled;
     this.loadedTelemetryCloudCloudLogging = this.telemetryCloudCloudLogging;
     this.loadedTelemetryHubEnabled = this.telemetryHubEnabled;
@@ -2512,6 +3593,14 @@ export class ScionPageAdminServerConfig extends LitElement {
     this.hubTracingEnabled = obs?.tracing_enabled ?? null;
     this.loadedHubMetricsEnabled = this.hubMetricsEnabled;
     this.loadedHubTracingEnabled = this.hubTracingEnabled;
+
+    // Hub uploads — absent means unset (hub default).
+    this.hubUploads = hubUploadsFrom(data.server?.hub?.uploads);
+    this.loadedHubUploads = { ...this.hubUploads };
+
+    // Hub artifacts (DB-only Layer-1 section) — absent means unset (compiled defaults).
+    this.artifactsSettings = artifactsSettingsFrom(data.artifacts);
+    this.loadedArtifactsSettings = { ...this.artifactsSettings };
 
     // Runtimes, profiles, harness_configs — deep-copy into editable state
     this.runtimes = data.runtimes
@@ -2556,16 +3645,11 @@ export class ScionPageAdminServerConfig extends LitElement {
     this.imageRegistryProvenance = data.image_registry_provenance || null;
     this.observabilityExport = data.observability_export || null;
     this.sectionMetadata = data.section_metadata || null;
-    // The hub leaves a pinned public URL out of superseded_keys
-    // (computeSupersededKeys), so the list is shown as it is.
     this.supersededKeys = data.superseded_keys || null;
-    this.deprecatedEnvKeys =
-      data.deprecated_env_keys && data.deprecated_env_keys.length > 0
-        ? data.deprecated_env_keys
-        : null;
   }
 
-  private async loadHarnessConfigs(): Promise<void> {
+  /** @internal */
+  async loadHarnessConfigs(): Promise<void> {
     try {
       const res = await apiFetch('/api/v1/harness-configs?status=active&scope=global&limit=100');
       if (res.ok) {
@@ -2578,7 +3662,8 @@ export class ScionPageAdminServerConfig extends LitElement {
     }
   }
 
-  private async loadRuntimeBrokers(): Promise<void> {
+  /** @internal */
+  async loadRuntimeBrokers(): Promise<void> {
     try {
       const res = await apiFetch('/api/v1/runtime-brokers?limit=200');
       if (res.ok) {
@@ -2620,7 +3705,8 @@ export class ScionPageAdminServerConfig extends LitElement {
   // the hub-wide default GCP identity mode. Scoped to "hub" only — a
   // hub-wide default naming a project-scoped account would silently fail
   // reachability checks in every project but the one that owns it.
-  private async loadHubGCPServiceAccounts(): Promise<void> {
+  /** @internal */
+  async loadHubGCPServiceAccounts(): Promise<void> {
     try {
       const res = await apiFetch('/api/v1/gcp-service-accounts?scope=hub');
       if (res.ok) {
@@ -2755,18 +3841,15 @@ export class ScionPageAdminServerConfig extends LitElement {
    * and file-only keys to settings.yaml, so only env-pinned keys are locked.
    */
   private get layer1Only(): boolean {
-    return this.settingsTier === 'db' && !this.layer0Editable;
+    return isLayer1Only(this.settingsTier, this.layer0Editable);
   }
 
   private readOnlyReason(koanfKey: string): ReadOnlyReason | null {
-    // The public URL is pinned by an operator setting on this node: the hub
-    // uses that value and ignores a saved one (ptone/scion#3905).
-    if (koanfKey === PUBLIC_URL_KEY && this.publicUrlStatus?.pinned_by) return 'pinned';
     if (koanfKey === CLOUD_LOGGING_KEY && this.settingsTier === 'db') return 'startup';
     if (this.layer1Only) {
       return this.layer1Keys.has(koanfKey) ? null : 'bootstrap';
     }
-    if (this.envKeys.has(koanfKey)) return 'env';
+    if (!this.layer1Keys.has(koanfKey) && this.envKeys.has(koanfKey)) return 'env';
     // On a workstation hub these are overridden at every start by the
     // workstation defaults and server start flags, so editing them in
     // settings.yaml has no effect.
@@ -2787,15 +3870,13 @@ export class ScionPageAdminServerConfig extends LitElement {
 
   private renderReadOnlyBadge(reason: ReadOnlyReason): ReturnType<typeof html> {
     const text =
-      reason === 'pinned'
-        ? `🔒 Set by ${this.publicUrlStatus?.pinned_by ?? 'an operator setting'}`
-        : reason === 'startup'
-          ? '🔒 Read at startup from settings.yaml or SCION_CLOUD_LOGGING'
-          : reason === 'bootstrap'
-            ? '🔒 Managed via deployment configuration'
-            : reason === 'flag'
-              ? '🔒 Set by workstation startup defaults / server flags'
-              : null;
+      reason === 'startup'
+        ? '🔒 Read at startup from settings.yaml or SCION_CLOUD_LOGGING'
+        : reason === 'bootstrap'
+          ? '🔒 Managed via deployment configuration'
+          : reason === 'flag'
+            ? '🔒 Set by workstation startup defaults / server flags'
+            : null;
     if (text === null) return renderEnvLockBadge();
     return html`<span class="read-only-badge">${text}</span>`;
   }
@@ -2842,12 +3923,10 @@ export class ScionPageAdminServerConfig extends LitElement {
     editableTemplate: ReturnType<typeof html>
   ): ReturnType<typeof html> {
     const reason = this.readOnlyReason(koanfKey);
-    // A read-only field whose key the environment sets on this node (any
-    // reason but a pinned public URL, whose read-only value is already the
-    // one in effect).
+    // A read-only Layer-0 field whose key the environment sets on this node.
     // A masked entry carries no in-effect state, so it keeps the field's
     // plain rendering (hasInEffect).
-    const found = reason && reason !== 'pinned' ? envValueFor(this.envValues, [koanfKey]) : null;
+    const found = reason ? envValueFor(this.envValues, [koanfKey]) : null;
     const env = found && hasInEffect(found.ev) ? found : null;
     if (reason && env && env.ev.in_effect) {
       // The value in effect is the environment value; a stored value that
@@ -2856,33 +3935,24 @@ export class ScionPageAdminServerConfig extends LitElement {
           class="read-only-value env-value-primary"
           >${formatEnvValue(env.ev) || '—'}</span
         >${env.ev.saved_differs
-          ? this.renderSavedNotInEffect(koanfKey, displayValue)
+          ? this.renderSavedNotInEffect(displayValue)
           : nothing}${this.renderFieldErrors(koanfKey)}`;
     }
     if (reason && env) {
-      // The environment sets the key, but another value wins on this node,
-      // without the env lock text. Only a Layer-1 key on a DB-backed hub can
-      // lose to a saved value, which is the value shown and wins. Anything
-      // else loses to a start-up default or flag, whose value the page does
-      // not receive: the value shown is then only the configured one
+      // The environment sets the Layer-0 key, but a start-up default or flag
+      // wins on this node. The value shown is only the configured one
       // (settings.yaml or the default), labelled so it does not read as the
       // value in effect.
-      const cause: ReadOnlyReason =
-        this.settingsTier === 'db' && this.layer1Keys.has(koanfKey) ? 'env' : 'flag';
-      const configuredLabel =
-        cause === 'flag'
-          ? html`<span class="hint env-value-configured-label"
-              >Configured value (settings.yaml or default), not the value in effect:</span
-            >`
-          : nothing;
+      const configuredLabel = html`<span class="hint env-value-configured-label"
+        >Configured value (settings.yaml or default), not the value in effect:</span
+      >`;
       return html`${reason === 'env'
           ? nothing
           : this.renderReadOnlyBadge(reason)}${this.envBadgeTemplate(
-          false,
-          cause
+          false
         )}${this.renderRunningValueLine(koanfKey)}${configuredLabel}<span class="read-only-value"
           >${displayValue || '—'}</span
-        >${this.renderEnvValueLine(env.ev, cause)}${this.renderFieldErrors(koanfKey)}`;
+        >${this.renderEnvValueLine(env.ev)}${this.renderFieldErrors(koanfKey)}`;
     }
     if (reason) {
       const running = this.renderRunningValueLine(koanfKey);
@@ -2980,17 +4050,8 @@ export class ScionPageAdminServerConfig extends LitElement {
     return this.defaultGCPIdentityMode === 'assign' ? said : '';
   }
 
-  /**
-   * The hub default GCP identity mode this node runs with: the environment
-   * value when env_values reports it in effect (a file-tier hub), else the
-   * form value (ptone/scion#3071). It decides whether the account field
-   * shows; the save still sends the mode only when the form may edit it.
-   */
+  /** The hub default GCP identity mode (Layer-1). */
   private get effectiveGCPIdentityMode(): string {
-    const env = envValueFor(this.envValues, ['default_gcp_identity_mode']);
-    if (env && hasInEffect(env.ev) && env.ev.in_effect && typeof env.ev.value === 'string') {
-      return env.ev.value;
-    }
     return this.defaultGCPIdentityMode;
   }
 
@@ -3106,6 +4167,7 @@ export class ScionPageAdminServerConfig extends LitElement {
     )
       hub.gcp_iam_deny_unknown_policy = this.hubGcpIamDenyUnknownPolicy;
     this.addHubObservability(hub, ok);
+    this.addHubUploads(hub, ok);
     if (Object.keys(hub).length > 0) server.hub = hub;
 
     // Auth — only Layer-1 auth fields
@@ -3129,19 +4191,15 @@ export class ScionPageAdminServerConfig extends LitElement {
     // Broker, database, storage, secrets, message_broker, native_chat —
     // all Layer-0, omitted
 
-    // Preserve notification channels and GitHub App from raw config
-    // (server.oauth is Layer-0 / secrets stack — excluded from DB payload).
+    // Preserve notification channels from raw config
+    // (server.oauth is Layer-0 / secrets stack — excluded from DB payload;
+    // server.github_app is managed under Integrations → GitHub and omitted
+    // here so the server keeps what it has stored).
     // A block still holding a masked secret is the unedited GET value: omit
     // it so the server keeps what it has stored.
     const ncDb = this.rawConfig?.server?.notification_channels;
     if (ncDb && !containsMaskedValue(ncDb)) {
       server.notification_channels = ncDb;
-    }
-    // github_app is echoed only once the card has loaded it (see
-    // githubAppLoaded); left out, the server keeps what it has stored.
-    const ghDb = this.githubAppLoaded ? this.rawConfig?.server?.github_app : undefined;
-    if (ghDb && !containsMaskedValue(ghDb)) {
-      server.github_app = ghDb;
     }
 
     if (Object.keys(server).length > 0) payload.server = server;
@@ -3151,6 +4209,22 @@ export class ScionPageAdminServerConfig extends LitElement {
     if (ok('telemetry.enabled')) {
       const telemetry: Record<string, unknown> = {};
       putTriState(telemetry, 'enabled', this.telemetryEnabled, this.loadedTelemetryEnabled);
+      if (
+        (telemetryEnforcementEnabled() &&
+          this.telemetryEnforced !== this.loadedTelemetryEnforced) ||
+        (Boolean(this.telemetryEnforcedWarning) && !this.telemetryEnforced)
+      ) {
+        telemetry.enforced = this.telemetryEnforced;
+      }
+      if (
+        trajectoryCaptureEnabled() &&
+        this.telemetryTrajectoryAllowProjectOptOut !==
+          this.loadedTelemetryTrajectoryAllowProjectOptOut
+      ) {
+        telemetry.trajectory = {
+          allow_project_opt_out: this.telemetryTrajectoryAllowProjectOptOut,
+        };
+      }
       if (ok('telemetry.cloud.enabled')) {
         const cloud: Record<string, unknown> = {
           endpoint: this.telemetryCloudEndpoint,
@@ -3237,6 +4311,26 @@ export class ScionPageAdminServerConfig extends LitElement {
     }
   }
 
+  private addAgentLimitsToPayload(payload: Record<string, unknown>): void {
+    const duration = this.agentLimitMaxDuration.trim();
+    const changed =
+      this.agentLimitMaxTurns !== this.loadedAgentLimitMaxTurns ||
+      this.agentLimitMaxModelCalls !== this.loadedAgentLimitMaxModelCalls ||
+      duration !== this.loadedAgentLimitMaxDuration.trim();
+    if (!changed) return;
+    const block: Record<string, unknown> = {};
+    if (this.agentLimitMaxTurns > 0) block.max_turns = this.agentLimitMaxTurns;
+    if (this.agentLimitMaxModelCalls > 0) block.max_model_calls = this.agentLimitMaxModelCalls;
+    if (duration) block.max_duration = duration;
+    // Send explicit null for a full clear so it is never dropped as an empty
+    // object, and carry expected_revisions.agent_limits for optimistic CAS.
+    payload.agent_limits = Object.keys(block).length > 0 ? block : null;
+    const expectedRevisions =
+      (payload.expected_revisions as Record<string, number> | undefined) ?? {};
+    expectedRevisions.agent_limits = this.loadedRevisions['agent_limits'] ?? 0;
+    payload.expected_revisions = expectedRevisions;
+  }
+
   /**
    * Adds the hub observability export switches to a hub payload block, each
    * only when it changed: a switch stays unset until an admin sets it, and
@@ -3252,6 +4346,31 @@ export class ScionPageAdminServerConfig extends LitElement {
       obs.tracing_enabled = this.hubTracingEnabled;
     }
     if (Object.keys(obs).length > 0) hub.observability = obs;
+  }
+
+  /**
+   * Adds changed `server.hub.uploads` fields to a hub payload block:
+   * omitted keys keep their stored value, and clearing a field sends `null`
+   * to reset it to its default.
+   */
+  private addHubUploads(hub: Record<string, unknown>, ok: (key: string) => boolean): void {
+    const uploads: Record<string, unknown> = {};
+    for (const field of HUB_UPLOAD_FIELDS) {
+      const fullKey = `server.hub.uploads.${field.key}`;
+      if (!ok(fullKey)) continue;
+      const cur = this.hubUploads[field.key].trim();
+      const prev = this.loadedHubUploads[field.key].trim();
+      if (cur === prev) continue;
+      if (cur === '') {
+        uploads[field.key] = null;
+      } else if (field.kind === 'int') {
+        const parsed = Number(cur);
+        uploads[field.key] = Number.isFinite(parsed) ? Math.trunc(parsed) : cur;
+      } else {
+        uploads[field.key] = cur;
+      }
+    }
+    if (Object.keys(uploads).length > 0) hub.uploads = uploads;
   }
 
   /**
@@ -3277,7 +4396,13 @@ export class ScionPageAdminServerConfig extends LitElement {
    * keeps the legacy file payload.
    */
   private buildSavePayload(): Record<string, unknown> {
-    if (this.settingsTier !== 'db') return this.buildFilePayload();
+    if (this.settingsTier !== 'db') {
+      return filterPayloadToScope(
+        this.buildFilePayload(),
+        this.inScopePayloadKeys,
+        this.sectionKoanfPaths
+      );
+    }
     let payload = this.buildLayer1Payload();
     // Only the sections changed since load, each whole, with the revision
     // read at load (0 for a section with no stored row): a section another
@@ -3296,8 +4421,45 @@ export class ScionPageAdminServerConfig extends LitElement {
         payload.expected_revisions = dirty.expectedRevisions;
       }
     }
+    // agent_limits and artifacts are DB-only with no KoanfPaths, so they are
+    // attached after dirtySectionsPayload (which would otherwise drop empty
+    // clears and omit their expected_revisions entries).
+    this.addAgentLimitsToPayload(payload);
+    this.addArtifactsToPayload(payload);
     if (this.layer0Editable) mergePayload(payload, this.buildLayer0Payload());
-    return payload;
+    return filterPayloadToScope(payload, this.inScopePayloadKeys, this.sectionKoanfPaths);
+  }
+
+  private addArtifactsToPayload(payload: Record<string, unknown>): void {
+    const block: Record<string, unknown> = {};
+    for (const field of ARTIFACT_FIELDS) {
+      const cur = this.artifactsSettings[field.key].trim();
+      const prev = this.loadedArtifactsSettings[field.key].trim();
+      if (cur === prev) continue;
+      if (cur === '') {
+        block[field.key] = null;
+      } else if (field.kind === 'bool') {
+        block[field.key] = cur === 'true';
+      } else {
+        const parsed = Number(cur);
+        block[field.key] = Number.isFinite(parsed) ? Math.trunc(parsed) : cur;
+      }
+    }
+    if (Object.keys(block).length === 0) return;
+    payload.artifacts = block;
+    const expectedRevisions =
+      (payload.expected_revisions as Record<string, number> | undefined) ?? {};
+    expectedRevisions.artifacts = this.loadedRevisions['artifacts'] ?? 0;
+    payload.expected_revisions = expectedRevisions;
+  }
+
+  private get artifactsValidationErrors(): string[] {
+    if (this.settingsTier !== 'db') return [];
+    return validateArtifactsSettings(this.artifactsSettings);
+  }
+
+  private get hasArtifactsErrors(): boolean {
+    return this.artifactsValidationErrors.length > 0;
   }
 
   /**
@@ -3525,6 +4687,7 @@ export class ScionPageAdminServerConfig extends LitElement {
     if (ok('server.hub.gcp_iam_deny_unknown_policy'))
       hub.gcp_iam_deny_unknown_policy = this.hubGcpIamDenyUnknownPolicy;
     this.addHubObservability(hub, ok);
+    this.addHubUploads(hub, ok);
     server.hub = hub;
 
     // Broker
@@ -3604,7 +4767,9 @@ export class ScionPageAdminServerConfig extends LitElement {
       server.native_chat = { enabled: this.nativeChatEnabled };
     }
 
-    // Preserve notification channels, OAuth, and GitHub App from raw config.
+    // Preserve notification channels and OAuth from raw config
+    // (server.github_app is managed under Integrations → GitHub and omitted
+    // here so the server keeps what it has stored).
     // A block still holding a masked secret is the unedited GET value: omit
     // it so the server keeps what it has stored (file mode merges the server
     // section key by key).
@@ -3615,10 +4780,6 @@ export class ScionPageAdminServerConfig extends LitElement {
     const oauthFile = this.rawConfig?.server?.oauth;
     if (oauthFile && !containsMaskedValue(oauthFile)) {
       server.oauth = oauthFile;
-    }
-    const ghFile = this.githubAppLoaded ? this.rawConfig?.server?.github_app : undefined;
-    if (ghFile && !containsMaskedValue(ghFile)) {
-      server.github_app = ghFile;
     }
 
     payload.server = server;
@@ -3667,9 +4828,6 @@ export class ScionPageAdminServerConfig extends LitElement {
       if (hasDefinedValue(hub)) telemetry.hub = hub;
     }
     if (Object.keys(telemetry).length > 0) {
-      // A file-mode save replaces the whole telemetry object, so echo the
-      // stored telemetry.local back to keep it (ptone/scion#4103).
-      if (this.storedTelemetryLocal) telemetry.local = this.storedTelemetryLocal;
       payload.telemetry = telemetry;
     }
 
@@ -3792,14 +4950,8 @@ export class ScionPageAdminServerConfig extends LitElement {
 
   /** Inline validation and deployment-managed messages for one field. */
   private renderFieldErrors(koanfKey: string): typeof nothing | ReturnType<typeof html> {
-    const messages = [
-      ...fieldErrorMessages(this.validationErrors, koanfKey),
-      ...fieldErrorMessages(this.githubAppFieldErrors, koanfKey),
-    ];
-    const layer0Keys = [
-      ...(this.safetyNetKeys ?? []),
-      ...(this.githubAppSaveError?.kind === 'layer0' ? this.githubAppSaveError.keys : []),
-    ];
+    const messages = fieldErrorMessages(this.validationErrors, koanfKey);
+    const layer0Keys = this.safetyNetKeys ?? [];
     const layer0 = layer0Keys.some((k) => k === koanfKey || k.startsWith(`${koanfKey}.`));
     if (messages.length === 0 && !layer0) return nothing;
     // No role="alert" here: the section summary and the page banner already
@@ -3810,41 +4962,6 @@ export class ScionPageAdminServerConfig extends LitElement {
           here.</span
         >`
       : nothing}`;
-  }
-
-  /**
-   * Validation entries from a failed GitHub App card save. The card's body
-   * uses the section's leaf names (app_id, private_key, ...), so a path
-   * that maps to no registered koanf path is placed under server.github_app.
-   *
-   * PUT /api/v1/github-app emits no validation, conflict or layer0 body
-   * today (only invalid_request and internal errors). This handling is kept
-   * so the card shows such errors at the field once the handler sends them,
-   * in the same shape as the server-config PUT (ptone/scion#3923).
-   */
-  private get githubAppFieldErrors(): SettingsFieldError[] {
-    const err = this.githubAppSaveError;
-    if (err?.kind !== 'validation') return [];
-    return err.fieldErrors.map((e) =>
-      e.key === null ? { ...e, key: fallbackFieldKey('server.github_app', e.path) } : e
-    );
-  }
-
-  private renderGitHubAppSaveError(): typeof nothing | ReturnType<typeof html> {
-    const err = this.githubAppSaveError;
-    if (!err) return nothing;
-    if (err.kind === 'conflict') {
-      return renderConflictNotice(err, () => {
-        this.githubAppSaveError = null;
-        this.githubAppError = null;
-        this.githubAppSuccess = null;
-        this.githubAppPrivateKey = '';
-        this.githubAppWebhookSecret = '';
-        void this.loadGitHubAppConfig();
-      });
-    }
-    if (err.kind === 'layer0') return renderLayer0Notice(err);
-    return renderSectionErrorSummary(this.githubAppFieldErrors, 'github_app_card');
   }
 
   /**
@@ -3873,21 +4990,18 @@ export class ScionPageAdminServerConfig extends LitElement {
   }
 
   override render() {
+    const meta = this.pageMeta;
     return html`
       <div class="header">
-        <sl-icon name="sliders"></sl-icon>
-        <h1>Server Configuration</h1>
+        <sl-icon name=${meta.icon}></sl-icon>
+        <h1>${meta.title}</h1>
       </div>
-      <p class="header-description">
-        Edit the global server settings (settings.yaml). Some changes take effect immediately;
-        others require a server restart.
-      </p>
+      <p class="header-description">${meta.description}</p>
 
-      ${this.loading ? nothing : this.renderEnvOverrideBanner()} ${this.renderDeprecatedEnvNotice()}
-      ${this.renderSupersededPanel()} ${this.renderConflictBanner()}
-      ${this.renderValidationErrors()} ${this.renderSafetyNetNotice()}
-      ${this.renderIgnoredKeysNotice()} ${this.renderSaveWarningsNotice()}
-      ${this.renderResetConfirmDialog()}
+      ${this.loading ? nothing : this.renderEnvOverrideBanner()} ${this.renderSupersededPanel()}
+      ${this.renderConflictBanner()} ${this.renderValidationErrors()}
+      ${this.renderSafetyNetNotice()} ${this.renderIgnoredKeysNotice()}
+      ${this.renderSaveWarningsNotice()} ${this.renderResetConfirmDialog()}
       ${this.error ? html`<div class="status-message error">${this.error}</div>` : nothing}
       ${this.successMessage
         ? html`<div class="status-message success">
@@ -3907,7 +5021,8 @@ export class ScionPageAdminServerConfig extends LitElement {
    * on Layer-1 settings keys. Lists affected fields in human-readable form.
    */
   private renderEnvOverrideBanner(): typeof nothing | ReturnType<typeof html> {
-    if (this.envOverrides.length === 0) return nothing;
+    const scopedOverrides = this.envOverrides.filter((key) => this.isKeyInScope(key));
+    if (scopedOverrides.length === 0) return nothing;
     return html`
       <details class="env-override-banner">
         <summary>
@@ -3916,7 +5031,7 @@ export class ScionPageAdminServerConfig extends LitElement {
           Some settings are overridden by environment variables on this node
         </summary>
         <div class="env-override-banner-keys">
-          ${this.envOverrides.map((key) => html`<code>${KOANF_KEY_LABELS[key] || key}</code>`)}
+          ${scopedOverrides.map((key) => html`<code>${KOANF_KEY_LABELS[key] || key}</code>`)}
         </div>
       </details>
     `;
@@ -3931,28 +5046,23 @@ export class ScionPageAdminServerConfig extends LitElement {
   }
 
   /**
-   * The environment value of an editable field. In effect: the primary
+   * The environment value of a Layer-0 field. In effect: the primary
    * "In effect on this node" line, and the control below holds the saved
-   * value, which is not in effect here. Not in effect: a secondary line, the
-   * saved value winning.
+   * value, which is not in effect here. Not in effect: a secondary line
+   * noting that a start-up default or flag wins.
    */
-  private renderEnvValueLine(ev: EnvKeyValue, reason?: ReadOnlyReason): ReturnType<typeof html> {
-    return envValueLineView(ev, envCause(reason));
+  private renderEnvValueLine(ev: EnvKeyValue): ReturnType<typeof html> {
+    return envValueLineView(ev);
   }
 
   /**
-   * The stored value of a read-only field whose environment value is in
-   * effect, labelled as not in effect. Callers show it only when the server
-   * reports saved_differs. A Layer-1 key on a DB-backed hub is stored in the
-   * database; anything else in settings.yaml.
+   * The stored settings.yaml value of a read-only Layer-0 field whose
+   * environment value is in effect, labelled as not in effect. Callers show
+   * it only when the server reports saved_differs.
    */
-  private renderSavedNotInEffect(koanfKey: string, displayValue: string): ReturnType<typeof html> {
-    const where =
-      this.settingsTier === 'db' && this.layer1Keys.has(koanfKey)
-        ? 'Saved value'
-        : 'settings.yaml value';
+  private renderSavedNotInEffect(displayValue: string): ReturnType<typeof html> {
     return html`<span class="hint env-value-saved"
-      >${where}, not in effect on this node: <code>${displayValue || '—'}</code></span
+      >settings.yaml value, not in effect on this node: <code>${displayValue || '—'}</code></span
     >`;
   }
 
@@ -3976,25 +5086,23 @@ export class ScionPageAdminServerConfig extends LitElement {
 
   /**
    * The hub URL in effect on this hub and where it came from, as resolved at
-   * startup. Not shown when an operator setting pins the field (the
-   * read-only value is then the value in effect).
+   * startup.
    */
   private renderPublicUrlInEffect(): typeof nothing | ReturnType<typeof html> {
     const st = this.publicUrlStatus;
-    if (!st || st.pinned_by || !st.effective) return nothing;
+    if (!st || !st.effective) return nothing;
     return html`<span class="hint public-url-in-effect"
       >In effect: <code>${st.effective}</code> (from ${st.source})</span
     >`;
   }
 
   /**
-   * The one image_registry badge, from the server's provenance: how an
-   * environment variable sets the hub-wide value, and every Runtime Broker
-   * whose SCION_IMAGE_REGISTRY overrides it for its agents. It replaces the
-   * generic env-override badge for this key (ptone/scion#3916).
+   * The one image_registry badge, from the server's provenance: when
+   * SCION_IMAGE_REGISTRY sets the hub-wide value, and every Runtime Broker
+   * whose SCION_IMAGE_REGISTRY overrides it for its agents (ptone/scion#3916).
    */
   private renderImageRegistryBadge(): typeof nothing | ReturnType<typeof html> {
-    const lines = imageRegistryBadgeLines(this.imageRegistryProvenance, this.envOverrides);
+    const lines = imageRegistryBadgeLines(this.imageRegistryProvenance);
     if (lines.length === 0) return nothing;
     return html`
       <span class="env-badge image-registry-badge">
@@ -4002,30 +5110,6 @@ export class ScionPageAdminServerConfig extends LitElement {
         ${lines.map((l, i) => html`${i > 0 ? html`<br />` : nothing}${l}`)}
       </span>
     `;
-  }
-
-  /**
-   * The profiles section's env badge: profile image_registry keys are
-   * startup values a saved profile value replaces, so they get their own
-   * text; any other overridden profile key keeps the generic badge.
-   */
-  private renderProfilesEnvBadge(): typeof nothing | ReturnType<typeof html> {
-    const registryLine = profileImageRegistryEnvLine(this.envOverrides);
-    // The other profile keys get the same in-effect list as the runtimes
-    // section (env_values), or the generic badge without it.
-    const others = envValuesUnder(this.envValues, 'profiles').filter(
-      (e) => !e.key.endsWith('.image_registry')
-    );
-    const generic = hasOtherProfileEnvOverrides(this.envOverrides)
-      ? others.length > 0
-        ? this.renderEnvValuesList(others)
-        : this.envBadgeTemplate()
-      : nothing;
-    if (!registryLine) return generic;
-    return html`${generic}<span class="env-badge image-registry-badge">
-        <sl-icon name="exclamation-triangle"></sl-icon>
-        ${registryLine}
-      </span>`;
   }
 
   /** What a profile without a saved image_registry inherits, and from where. */
@@ -4039,27 +5123,19 @@ export class ScionPageAdminServerConfig extends LitElement {
 
   /**
    * The env-override badge shared by renderEnvBadge and renderEnvBadgeUnder.
-   * inEffect false (the server reports that a saved value wins over the
-   * environment value) says so instead of claiming an override.
+   * inEffect false (the server reports that a start-up default or flag wins
+   * over the environment value) says so instead of claiming an override.
    */
-  private envBadgeTemplate(inEffect = true, reason?: ReadOnlyReason): ReturnType<typeof html> {
-    return envBadgeView(inEffect, envCause(reason));
+  private envBadgeTemplate(inEffect = true): ReturnType<typeof html> {
+    return envBadgeView(inEffect);
   }
 
   /**
-   * Renders the env-override badge for a map-valued section (runtimes,
-   * profiles) whose env_overrides entries are leaf keys under the section
-   * (e.g. profiles.local.runtime from SCION_SERVER_PROFILES_LOCAL_RUNTIME).
+   * Renders the env-override badge for a Layer-0 map-valued section whose
+   * env_overrides entries are leaf keys under the section.
    */
   private renderEnvBadgeUnder(prefix: string): typeof nothing | ReturnType<typeof html> {
     return envBadgeUnderView(this.envOverrides, this.envValues, prefix);
-  }
-
-  /** The section badge and the list of env_values entries of a map section. */
-  private renderEnvValuesList(
-    entries: Array<{ key: string; ev: EnvKeyValue }>
-  ): ReturnType<typeof html> {
-    return envValuesListView(entries);
   }
 
   /**
@@ -4124,13 +5200,15 @@ export class ScionPageAdminServerConfig extends LitElement {
     </span>`;
   }
 
-  /** Renders the page-top panel listing all superseded keys across sections. */
+  /** Renders the page-top panel listing all superseded keys in the current page scope. */
   private renderSupersededPanel(): typeof nothing | ReturnType<typeof html> {
     if (!this.supersededKeys) return nothing;
     const allKeys: { section: string; key: string; source: string }[] = [];
     for (const [section, keys] of Object.entries(this.supersededKeys)) {
       for (const sk of keys) {
-        allKeys.push({ section, key: sk.key, source: sk.source });
+        if (this.isKeyInScope(sk.key)) {
+          allKeys.push({ section, key: sk.key, source: sk.source });
+        }
       }
     }
     if (allKeys.length === 0) return nothing;
@@ -4164,25 +5242,6 @@ export class ScionPageAdminServerConfig extends LitElement {
                 <span class="superseded-source">(from ${sourceLabel(sk.source)})</span>
               </li>
             `
-          )}
-        </ul>
-      </div>
-    `;
-  }
-
-  /** Renders the page-top deprecation notice for SCION_SERVER_* env vars on Layer-1 keys. */
-  private renderDeprecatedEnvNotice(): typeof nothing | ReturnType<typeof html> {
-    if (!this.deprecatedEnvKeys || this.deprecatedEnvKeys.length === 0) return nothing;
-    return html`
-      <div class="deprecated-notice">
-        <div class="deprecated-notice-title">
-          <sl-icon name="exclamation-triangle"></sl-icon>
-          SCION_SERVER_* variables are deprecated for operational settings — use SCION_SEED_*
-          instead
-        </div>
-        <ul class="deprecated-notice-list">
-          ${this.deprecatedEnvKeys.map(
-            (dk) => html` <li><code>${dk.env_var}</code> → <code>${dk.seed_equivalent}</code></li> `
           )}
         </ul>
       </div>
@@ -4254,9 +5313,19 @@ export class ScionPageAdminServerConfig extends LitElement {
     return html`<h3 class="section-title">${title}</h3>`;
   }
 
+  /**
+   * Human-readable field list for stored sections whose fields span multiple
+   * UI cards, shown in the Reset to bootstrap confirmation dialog.
+   */
+  private static readonly SECTION_RESET_FIELDS: Record<string, string> = {
+    access: 'User Access Mode, Default User Role, Admin Emails, and Authorized Domains',
+  };
+
   /** Renders the reset confirmation dialog. */
   private renderResetConfirmDialog(): typeof nothing | ReturnType<typeof html> {
     if (!this.resetConfirmSection) return nothing;
+    const affectedFields =
+      ScionPageAdminServerConfig.SECTION_RESET_FIELDS[this.resetConfirmSection];
     return html`
       <sl-dialog
         label="Reset to Bootstrap"
@@ -4266,8 +5335,11 @@ export class ScionPageAdminServerConfig extends LitElement {
         }}
       >
         <div class="reset-confirm-text">
-          This will revert the <strong>${this.resetConfirmSection}</strong> section to its
-          deployment-provided values. Any admin-set values in this section will be lost. Continue?
+          This will revert the <strong>${this.resetConfirmSection}</strong> section${affectedFields
+            ? html` (${affectedFields})`
+            : nothing}
+          to its deployment-provided values. Any admin-set values in this section will be lost.
+          Continue?
         </div>
         <sl-button
           slot="footer"
@@ -4444,6 +5516,39 @@ export class ScionPageAdminServerConfig extends LitElement {
     `;
   }
 
+  private renderScratchpadConflictBanner(): typeof nothing | ReturnType<typeof html> {
+    if (!this.scratchpadConflict) return nothing;
+    return html`
+      <div class="conflict-banner" role="alert" data-conflict-banner="project_defaults">
+        <div class="conflict-banner-title">
+          <sl-icon name="exclamation-triangle"></sl-icon>
+          Project defaults have been changed since you loaded this page
+        </div>
+        <div>Reload to see the latest value, then try your change again.</div>
+        ${this.scratchpadConflict.conflicted.length > 0
+          ? html`<div class="conflict-banner-sections">
+              Changed:
+              ${this.scratchpadConflict.conflicted.map((c) => html` <code>${c.section}</code>`)}
+            </div>`
+          : nothing}
+        <div class="conflict-banner-actions">
+          <sl-button
+            size="small"
+            variant="warning"
+            @click=${() => {
+              this.scratchpadConflict = null;
+              this.scratchpadError = null;
+              void this.loadProjectDefaults();
+            }}
+          >
+            <sl-icon slot="prefix" name="arrow-clockwise"></sl-icon>
+            Reload
+          </sl-button>
+        </div>
+      </div>
+    `;
+  }
+
   private renderSafetyNetNotice(): typeof nothing | ReturnType<typeof html> {
     if (!this.safetyNetKeys || this.safetyNetKeys.length === 0) return nothing;
     return html`
@@ -4481,8 +5586,108 @@ export class ScionPageAdminServerConfig extends LitElement {
     `;
   }
 
-  private renderForm() {
+  /** @internal */
+  getHarnessConfigBlockers(): ServerConfigBlocker[] {
+    if (!this.hasHarnessConfigErrors) return [];
+    return [
+      {
+        id: 'harness-config',
+        className: 'error',
+        message:
+          'Cannot save: one or more harness config entries contain invalid JSON. Fix the errors on the Runtimes & Profiles tab before saving.',
+      },
+    ];
+  }
+
+  /** @internal */
+  getPlacementBlockers(): ServerConfigBlocker[] {
+    if (!this.hasPlacementErrors) return [];
+    return [
+      {
+        id: 'placement',
+        className: 'error placement-blocked',
+        message: `Cannot save: fix the Kubernetes placement values marked as invalid (${this.placementIssues.errors.map((e) => e.path).join(', ')}).`,
+      },
+    ];
+  }
+
+  /** @internal */
+  getBrokerInstanceBlockers(): ServerConfigBlocker[] {
+    if (!this.hasBrokerInstanceErrors) return [];
+    return [
+      {
+        id: 'broker-instances',
+        className: 'error broker-instances-blocked',
+        message: `Cannot save: fix the Runtime Broker instance values marked as invalid (${this.brokerInstanceIssues.errors.map((e) => e.path).join(', ')}).`,
+      },
+    ];
+  }
+
+  /** @internal */
+  getResourceQuantityBlockers(): ServerConfigBlocker[] {
+    if (!this.hasResourceQuantityErrors) return [];
+    return [
+      {
+        id: 'resource-quantity',
+        className: 'error resource-quantity-blocked',
+        message: `Cannot save: fix the resource values marked as invalid (${this.resourceQuantityIssues.errors.map((e) => e.path).join(', ')}).`,
+      },
+    ];
+  }
+
+  /** @internal */
+  getArtifactsBlockers(): ServerConfigBlocker[] {
+    if (!this.hasArtifactsErrors) return [];
+    return [
+      {
+        id: 'artifacts',
+        className: 'error artifacts-blocked',
+        message:
+          'Cannot save: fix the Artifacts settings errors on the Data & Storage tab before saving.',
+      },
+    ];
+  }
+
+  private renderMovedNotice() {
     return html`
+      <div class="moved-notice" data-moved-settings-notice data-github-app-moved-notice>
+        <sl-icon name="info-circle"></sl-icon>
+        <div class="moved-notice-body">
+          <strong>Some settings have moved.</strong> Server Config now covers how the hub is built.
+          <ul>
+            <li>
+              Sign-in (Authentication, Admin Emails), GCP Identity, Agent Secrets, Cross-Project
+              Agent Messaging, and Runtime Broker Policy &rarr;
+              <a href="/admin/access-settings">Access Settings</a>
+            </li>
+            <li>
+              Agent Lifecycle, Chat and Decision retention, Telemetry (Cloud Export &amp; Hub
+              Reporting), Hub Observability Export, and Experiments &rarr;
+              <a href="/admin/operations-settings">Operations Settings</a>
+            </li>
+            <li>
+              GitHub App &rarr;
+              <a href="/admin/integrations/github">Integrations &rarr; GitHub</a>
+            </li>
+          </ul>
+        </div>
+      </div>
+    `;
+  }
+
+  private renderForm() {
+    const meta = this.pageMeta;
+    const tabs = this.visibleTabs;
+    const effectiveActiveTab = tabs.some((t) => t.id === this.activeTab)
+      ? this.activeTab
+      : (tabs[0]?.id ?? this.activeTab);
+    const activeTabDef = tabs.find((t) => t.id === effectiveActiveTab);
+    const blockers = this.inScopeBlockers;
+
+    return html`
+      ${meta.showVersionHeader ? this.renderVersionInfo() : nothing}
+      ${meta.showMovedNotice ? this.renderMovedNotice() : nothing}
+
       <sl-tab-group
         @sl-tab-show=${(e: CustomEvent) => {
           // The nested Agent Defaults tab group's sl-tab-show bubbles here;
@@ -4492,84 +5697,35 @@ export class ScionPageAdminServerConfig extends LitElement {
           this.activeTab = (e.detail as { name: string }).name;
         }}
       >
-        <sl-tab slot="nav" panel="general" ?active=${this.activeTab === 'general'}>General</sl-tab>
-        <sl-tab slot="nav" panel="hub-server" ?active=${this.activeTab === 'hub-server'}
-          >Hub Server</sl-tab
-        >
-        <sl-tab slot="nav" panel="broker" ?active=${this.activeTab === 'broker'}
-          >Runtime Broker</sl-tab
-        >
-        <sl-tab slot="nav" panel="data" ?active=${this.activeTab === 'data'}>Data & Storage</sl-tab>
-        <sl-tab
-          slot="nav"
-          panel="runtimes-profiles"
-          ?active=${this.activeTab === 'runtimes-profiles'}
-          >Runtimes & Profiles</sl-tab
-        >
-        <sl-tab slot="nav" panel="auth" ?active=${this.activeTab === 'auth'}>Authentication</sl-tab>
-        <sl-tab slot="nav" panel="telemetry" ?active=${this.activeTab === 'telemetry'}
-          >Telemetry</sl-tab
-        >
-        <sl-tab slot="nav" panel="github-app" ?active=${this.activeTab === 'github-app'}
-          >GitHub App</sl-tab
-        >
-        <sl-tab slot="nav" panel="gcp-identity" ?active=${this.activeTab === 'gcp-identity'}
-          >GCP Identity</sl-tab
-        >
-        <sl-tab slot="nav" panel="experiments" ?active=${this.activeTab === 'experiments'}
-          >Experiments</sl-tab
-        >
-
-        <sl-tab-panel name="general">${this.renderGeneralTab()}</sl-tab-panel>
-        <sl-tab-panel name="hub-server">${this.renderHubServerTab()}</sl-tab-panel>
-        <sl-tab-panel name="broker">${this.renderBrokerTab()}</sl-tab-panel>
-        <sl-tab-panel name="data">${this.renderDataTab()}</sl-tab-panel>
-        <sl-tab-panel name="runtimes-profiles">${this.renderRuntimesProfilesTab()}</sl-tab-panel>
-        <sl-tab-panel name="auth">${this.renderAuthTab()}</sl-tab-panel>
-        <sl-tab-panel name="telemetry">${this.renderTelemetryTab()}</sl-tab-panel>
-        <sl-tab-panel name="github-app">${this.renderGitHubAppTab()}</sl-tab-panel>
-        <sl-tab-panel name="gcp-identity">${this.renderGCPIdentityTab()}</sl-tab-panel>
-        <sl-tab-panel name="experiments">
-          <scion-admin-experiments
-            .active=${this.activeTab === 'experiments'}
-          ></scion-admin-experiments>
-        </sl-tab-panel>
+        ${tabs.map(
+          (tab) => html`
+            <sl-tab slot="nav" panel=${tab.id} ?active=${effectiveActiveTab === tab.id}
+              >${tab.label}</sl-tab
+            >
+          `
+        )}
+        ${tabs.map(
+          (tab) => html`
+            <sl-tab-panel name=${tab.id}>
+              ${tab.sections
+                .filter((sec) => !sec.visible || sec.visible(this))
+                .map((sec) => sec.render(this))}
+            </sl-tab-panel>
+          `
+        )}
       </sl-tab-group>
 
-      ${this.activeTab !== 'experiments'
+      ${!activeTabDef?.ownSave
         ? html`
-            ${this.hasHarnessConfigErrors
-              ? html`<div class="error" style="margin-bottom:0.75rem;">
-                  Cannot save: one or more harness config entries contain invalid JSON. Fix the
-                  errors on the Runtimes &amp; Profiles tab before saving.
-                </div>`
-              : nothing}
-            ${this.hasPlacementErrors
-              ? html`<div class="error placement-blocked" style="margin-bottom:0.75rem;">
-                  Cannot save: fix the Kubernetes placement values marked as invalid
-                  (${this.placementIssues.errors.map((e) => e.path).join(', ')}).
-                </div>`
-              : nothing}
-            ${this.hasBrokerInstanceErrors
-              ? html`<div class="error broker-instances-blocked" style="margin-bottom:0.75rem;">
-                  Cannot save: fix the Runtime Broker instance values marked as invalid
-                  (${this.brokerInstanceIssues.errors.map((e) => e.path).join(', ')}).
-                </div>`
-              : nothing}
-            ${this.hasResourceQuantityErrors
-              ? html`<div class="error resource-quantity-blocked" style="margin-bottom:0.75rem;">
-                  Cannot save: fix the resource values marked as invalid
-                  (${this.resourceQuantityIssues.errors.map((e) => e.path).join(', ')}).
-                </div>`
-              : nothing}
+            ${blockers.map(
+              (b) =>
+                html`<div class=${b.className} style="margin-bottom:0.75rem;">${b.message}</div>`
+            )}
             <div class="actions">
               <sl-button
                 variant="primary"
                 ?loading=${this.saving}
-                ?disabled=${this.hasHarnessConfigErrors ||
-                this.hasResourceQuantityErrors ||
-                this.hasPlacementErrors ||
-                this.hasBrokerInstanceErrors}
+                ?disabled=${blockers.length > 0}
                 @click=${() => {
                   void this.handleSave();
                 }}
@@ -4584,6 +5740,7 @@ export class ScionPageAdminServerConfig extends LitElement {
               >
                 Reset
               </sl-button>
+              <span class="actions-scope-hint">Saves only ${meta.shortTitle} sections</span>
             </div>
           `
         : nothing}
@@ -4609,7 +5766,11 @@ export class ScionPageAdminServerConfig extends LitElement {
                 : nothing}</span
             >`
           : nothing}
-        <a class="manage-updates-link" href="/admin/maintenance">Manage updates &rarr;</a>
+        ${this.isSuperAdmin
+          ? html`<a class="manage-updates-link" href="/admin/maintenance"
+              >Manage updates in Maintenance &rarr;</a
+            >`
+          : nothing}
       </div>
     `;
   }
@@ -4641,10 +5802,9 @@ export class ScionPageAdminServerConfig extends LitElement {
     `;
   }
 
-  private renderGeneralTab() {
+  /** @internal */
+  renderGeneralCoreSection() {
     return html`
-      ${this.renderVersionInfo()}
-
       <!-- Card 1: General -->
       <div class="section">
         <h3 class="section-title">General</h3>
@@ -4718,7 +5878,12 @@ export class ScionPageAdminServerConfig extends LitElement {
           </div>
         </div>
       </div>
+    `;
+  }
 
+  /** @internal */
+  renderAgentDefaultsSection() {
+    return html`
       <!-- Card 2: Agent Defaults with sub-tabs -->
       <div class="section">
         ${this.renderSectionHeader('Agent Defaults', 'agent_defaults')}
@@ -4850,10 +6015,107 @@ export class ScionPageAdminServerConfig extends LitElement {
                     loaded: this.loadedTelemetryEnabled,
                     unsetChecked: false,
                     unsetLabel: 'Not set (default applies)',
-                    set: (v) => (this.telemetryEnabled = v),
+                    set: (v) => {
+                      this.telemetryEnabled = v;
+                      if (v !== true) {
+                        this.telemetryEnforced = false;
+                      }
+                    },
                   })}
                   <span class="hint">Default opt-in state for new agents</span>
                 </div>
+                ${telemetryEnforcementEnabled()
+                  ? html`<div class="form-field full-width">
+                      <sl-switch
+                        data-testid="telemetry-enforced-switch"
+                        ?checked=${this.telemetryEnforced}
+                        ?disabled=${this.telemetryEnabled !== true || this.settingsTier === 'file'}
+                        @sl-change=${(e: Event) => {
+                          this.telemetryEnforced = (e.target as HTMLInputElement).checked;
+                        }}
+                      >
+                        Enforce telemetry for all agents
+                      </sl-switch>
+                      <span class="hint"
+                        >Prevent projects and requesters from disabling telemetry. Requires Enable
+                        Telemetry to be turned on.</span
+                      >
+                      ${this.telemetryEnforcedWarning
+                        ? html`<sl-alert
+                            variant="warning"
+                            open
+                            data-testid="telemetry-enforced-warning"
+                            style="margin-top: 0.5rem"
+                          >
+                            <sl-icon slot="icon" name="exclamation-triangle"></sl-icon>
+                            ${this.telemetryEnforcedWarning}
+                          </sl-alert>`
+                        : nothing}
+                    </div>`
+                  : this.telemetryEnforced || this.telemetryEnforcedWarning
+                    ? html`<div class="form-field full-width">
+                        ${this.telemetryEnforced
+                          ? html`<sl-alert
+                              variant="warning"
+                              open
+                              data-testid="telemetry-enforcement-mismatch"
+                            >
+                              <sl-icon slot="icon" name="exclamation-triangle"></sl-icon>
+                              <code>telemetry.enforced</code> is stored as <strong>true</strong>,
+                              but experiment <code>${TELEMETRY_ENFORCEMENT_FLAG}</code> is off.
+                              Hub-enforced telemetry is not currently active. Enable the experiment
+                              on <a href="/admin/experiments">Admin &gt; Experiments</a> to activate
+                              enforcement.
+                            </sl-alert>`
+                          : nothing}
+                        ${this.telemetryEnforcedWarning
+                          ? html`<sl-alert
+                              variant="warning"
+                              open
+                              data-testid="telemetry-enforced-warning"
+                              style="margin-top: 0.5rem"
+                            >
+                              <sl-icon slot="icon" name="exclamation-triangle"></sl-icon>
+                              ${this.telemetryEnforcedWarning}
+                            </sl-alert>`
+                          : nothing}
+                      </div>`
+                    : nothing}
+                ${trajectoryCaptureEnabled()
+                  ? html`<div class="form-field full-width">
+                      <sl-switch
+                        data-testid="telemetry-trajectory-allow-opt-out-switch"
+                        ?checked=${this.telemetryTrajectoryAllowProjectOptOut}
+                        ?disabled=${this.settingsTier === 'file'}
+                        @sl-change=${(e: Event) => {
+                          this.telemetryTrajectoryAllowProjectOptOut = (
+                            e.target as HTMLInputElement
+                          ).checked;
+                        }}
+                      >
+                        Allow projects to opt out of trajectory capture
+                      </sl-switch>
+                      <span class="hint"
+                        >When turned off, all projects are locked to full trajectory capture and
+                        cannot lower their setting to metadata-only or off.</span
+                      >
+                    </div>`
+                  : !this.telemetryTrajectoryAllowProjectOptOut
+                    ? html`<div class="form-field full-width">
+                        <sl-alert
+                          variant="warning"
+                          open
+                          data-testid="telemetry-trajectory-opt-out-mismatch"
+                        >
+                          <sl-icon slot="icon" name="exclamation-triangle"></sl-icon>
+                          <code>telemetry.trajectory.allow_project_opt_out</code> is stored as
+                          <strong>false</strong>, but experiment
+                          <code>${TOKENOMICS_TRAJECTORY_CAPTURE_FLAG}</code> is off. Enable the
+                          experiment on <a href="/admin/experiments">Admin &gt; Experiments</a> to
+                          activate trajectory capture policy enforcement.
+                        </sl-alert>
+                      </div>`
+                    : nothing}
                 <div class="form-field full-width">
                   ${this.renderTriStateSwitch({
                     key: 'auto_expose_ports.enabled',
@@ -4981,6 +6243,16 @@ export class ScionPageAdminServerConfig extends LitElement {
                     per-project.</span
                   >
                   ${this.renderUnsavableField(this.defaultMaxAgentRole || 'Full (default)')}
+                </div>
+                <div class="form-field">
+                  <label>Default Installation Agent Role</label>
+                  <span class="hint"
+                    >Default role for GitHub installation-token trigger agents when agentRole is
+                    omitted. Can be overridden per-project.</span
+                  >
+                  ${this.renderUnsavableField(
+                    this.defaultInstallationAgentRole || 'Baseline (default)'
+                  )}
                 </div>
                 <div class="form-field">
                   <label>Default Runtime Broker</label>
@@ -5253,40 +6525,46 @@ export class ScionPageAdminServerConfig extends LitElement {
           </sl-tab-group>
         </div>
       </div>
+    `;
+  }
 
+  /** @internal */
+  renderProjectDefaultsSection() {
+    if (!this.scratchpadApiAvailable) return nothing;
+    return html`
       <!-- Card 3: Project Default Settings -->
-      ${this.scratchpadApiAvailable
-        ? html`
-            <div class="section">
-              <h3 class="section-title">Project Default Settings</h3>
-              <div class="form-grid">
-                <div class="form-field full-width">
-                  ${
-                    // The toggle's value comes from /admin/project-defaults,
-                    // not this page's server-config GET, so this badge does
-                    // not go through renderEnvBadge (whose keys the
-                    // env-keys test checks against the GET's values).
-                    renderKeysEnvBadge(this.envOverrides, this.envValues, [SCRATCHPAD_KEY])
-                  }
-                  <sl-switch
-                    ?checked=${this.scratchpadEnabled}
-                    ?disabled=${this.scratchpadLoading}
-                    @sl-change=${(e: Event) => {
-                      const checked = (e.target as HTMLInputElement).checked;
-                      void this.saveScratchpadDefault(checked);
-                    }}
-                    >Enable default scratchpad shared directory</sl-switch
-                  >
-                  <span class="hint"
-                    >When enabled, new projects automatically get a shared scratchpad directory for
-                    inter-agent communication.</span
-                  >
-                </div>
-              </div>
-            </div>
-          `
-        : nothing}
+      <div class="section" data-section="project_defaults">
+        <h3 class="section-title">Project Default Settings</h3>
+        ${this.renderScratchpadConflictBanner()}
+        ${this.scratchpadError
+          ? html`<div class="status-message error" role="alert" style="margin-bottom: 0.75rem">
+              ${this.scratchpadError}
+            </div>`
+          : nothing}
+        <div class="form-grid">
+          <div class="form-field full-width">
+            <sl-switch
+              ?checked=${this.scratchpadEnabled}
+              ?disabled=${this.scratchpadLoading}
+              @sl-change=${(e: Event) => {
+                const checked = (e.target as HTMLInputElement).checked;
+                void this.saveScratchpadDefault(checked);
+              }}
+              >Enable default scratchpad shared directory</sl-switch
+            >
+            <span class="hint"
+              >When enabled, new projects automatically get a shared scratchpad directory for
+              inter-agent communication.</span
+            >
+          </div>
+        </div>
+      </div>
+    `;
+  }
 
+  /** @internal */
+  renderQuotasSection() {
+    return html`
       <!-- Card 4: Quotas -->
       <div class="section">
         <h3 class="section-title">Quotas</h3>
@@ -5309,7 +6587,12 @@ export class ScionPageAdminServerConfig extends LitElement {
           </div>
         </div>
       </div>
+    `;
+  }
 
+  /** @internal */
+  renderAgentSecretsSection() {
+    return html`
       <!-- Card: Agent Secrets -->
       <div class="section">
         <h3 class="section-title">Agent Secrets</h3>
@@ -5332,12 +6615,96 @@ export class ScionPageAdminServerConfig extends LitElement {
           </div>
         </div>
       </div>
-
-      ${this.renderBrokerPolicySection()}
     `;
   }
 
-  private renderBrokerPolicySection() {
+  /** @internal */
+  renderAgentLimitsSection() {
+    if (this.settingsTier !== 'db') {
+      return nothing;
+    }
+    const expEnabled = agentLimitCeilingsEnabled();
+    const hasStoredCeilings =
+      this.loadedAgentLimitMaxTurns > 0 ||
+      this.loadedAgentLimitMaxModelCalls > 0 ||
+      this.loadedAgentLimitMaxDuration.trim() !== '';
+    if (!expEnabled) {
+      if (!hasStoredCeilings) {
+        return nothing;
+      }
+      return html`
+        <div class="section" data-section="agent-limits-mismatch">
+          <h3 class="section-title">Agent Limit Ceilings</h3>
+          <sl-alert variant="warning" open data-agent-limits-mismatch>
+            <sl-icon slot="icon" name="exclamation-triangle"></sl-icon>
+            <code>agent_limits</code> ceilings are stored, but experiment
+            <code>${AGENT_LIMIT_CEILINGS_FLAG}</code> is off. Run-limit ceilings are not currently
+            enforced. Enable the experiment on
+            <a href="/admin/experiments">Admin &gt; Experiments</a> to activate enforcement.
+          </sl-alert>
+        </div>
+      `;
+    }
+    return html`
+      <!-- Card: Agent Limit Ceilings -->
+      <div class="section" data-section="agent-limits">
+        ${this.renderSectionHeader('Agent Limit Ceilings', 'agent_limits')}
+        ${this.renderSectionMeta('agent_limits')}
+        <p class="hint" style="margin: 0 0 1rem 0;">
+          Upper bounds enforced across all projects and agents. Setting a ceiling disables
+          &ldquo;Unlimited&rdquo; for that limit. Turn and model-call limits are cooperative budget
+          guardrails (tracked by in-container harness hooks), not a security boundary.
+        </p>
+        <div class="form-grid">
+          <div class="form-field">
+            <sl-input
+              label="Max Turns Ceiling"
+              help-text="Maximum conversation turns allowed per run (empty = no ceiling)"
+              type="number"
+              min="0"
+              data-field="agent_limits.max_turns"
+              value=${this.agentLimitMaxTurns ? String(this.agentLimitMaxTurns) : ''}
+              placeholder="No ceiling"
+              @sl-input=${(e: Event) => {
+                const raw = parseInt((e.target as HTMLInputElement).value, 10);
+                this.agentLimitMaxTurns = Number.isFinite(raw) && raw > 0 ? raw : 0;
+              }}
+            ></sl-input>
+          </div>
+          <div class="form-field">
+            <sl-input
+              label="Max Model Calls Ceiling"
+              help-text="Maximum LLM API calls allowed per run (empty = no ceiling)"
+              type="number"
+              min="0"
+              data-field="agent_limits.max_model_calls"
+              value=${this.agentLimitMaxModelCalls ? String(this.agentLimitMaxModelCalls) : ''}
+              placeholder="No ceiling"
+              @sl-input=${(e: Event) => {
+                const raw = parseInt((e.target as HTMLInputElement).value, 10);
+                this.agentLimitMaxModelCalls = Number.isFinite(raw) && raw > 0 ? raw : 0;
+              }}
+            ></sl-input>
+          </div>
+          <div class="form-field full-width">
+            <sl-input
+              label="Max Duration Ceiling"
+              help-text="Maximum run duration allowed (Go duration, e.g. 4h, 30m; empty = no ceiling)"
+              data-field="agent_limits.max_duration"
+              value=${this.agentLimitMaxDuration}
+              placeholder="No ceiling (e.g. 4h, 30m)"
+              @sl-input=${(e: Event) => {
+                this.agentLimitMaxDuration = (e.target as HTMLInputElement).value;
+              }}
+            ></sl-input>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  /** @internal */
+  renderBrokerPolicySection() {
     const expEnabled = isFeatureEnabled(ADMIN_MANAGED_BROKERS_FLAG);
     if (!expEnabled) {
       if (this.brokerPolicyAdminManagedOnly !== true) {
@@ -5383,7 +6750,8 @@ export class ScionPageAdminServerConfig extends LitElement {
     `;
   }
 
-  private renderMessageBrokerSection() {
+  /** @internal */
+  renderMessageBrokerSection() {
     return html`
       <div class="section">
         <h3 class="section-title">Message Broker</h3>
@@ -5421,7 +6789,8 @@ export class ScionPageAdminServerConfig extends LitElement {
     `;
   }
 
-  private renderNativeChatSection() {
+  /** @internal */
+  renderNativeChatSection() {
     return html`
       <div class="section">
         <h3 class="section-title">Native Chat</h3>
@@ -5448,7 +6817,8 @@ export class ScionPageAdminServerConfig extends LitElement {
     `;
   }
 
-  private renderHubServerTab() {
+  /** @internal */
+  renderHubApiServerSection() {
     return html`
       <div class="section">
         ${this.renderSectionHeader('Hub API Server', 'endpoints')}
@@ -5490,14 +6860,14 @@ export class ScionPageAdminServerConfig extends LitElement {
             >
             ${this.renderFieldValue(
               PUBLIC_URL_KEY,
-              this.publicUrlStatus?.pinned_by ? this.publicUrlStatus.effective : this.hubPublicUrl,
-              html`${this.renderEnvBadge(PUBLIC_URL_KEY)}<sl-input
-                  value=${this.hubPublicUrl}
-                  placeholder="https://hub.example.com"
-                  @sl-input=${(e: Event) => {
-                    this.hubPublicUrl = (e.target as HTMLInputElement).value;
-                  }}
-                ></sl-input>`
+              this.hubPublicUrl,
+              html`<sl-input
+                value=${this.hubPublicUrl}
+                placeholder="https://hub.example.com"
+                @sl-input=${(e: Event) => {
+                  this.hubPublicUrl = (e.target as HTMLInputElement).value;
+                }}
+              ></sl-input>`
             )}${this.renderPublicUrlInEffect()}
           </div>
           <div class="form-field full-width">
@@ -5554,25 +6924,19 @@ export class ScionPageAdminServerConfig extends LitElement {
             )}
           </div>
           <div class="form-field full-width">
-            <label>Admin Emails</label>
-            <span class="hint"
-              >Comma-separated list of email addresses to auto-promote to admin</span
+            <span class="hint" data-admin-emails-moved-hint
+              >Admin Emails moved to
+              <a href="/admin/access-settings">Access Settings &rarr; Sign-in</a>.</span
             >
-            ${this.renderFieldValue(
-              'server.hub.admin_emails',
-              this.hubAdminEmails,
-              html`${this.renderEnvBadge('server.hub.admin_emails')}<sl-input
-                  value=${this.hubAdminEmails}
-                  placeholder="admin@example.com, ops@example.com"
-                  @sl-input=${(e: Event) => {
-                    this.hubAdminEmails = (e.target as HTMLInputElement).value;
-                  }}
-                ></sl-input>`
-            )}
           </div>
         </div>
       </div>
+    `;
+  }
 
+  /** @internal */
+  renderAgentLifecycleSection() {
+    return html`
       <div class="section">
         ${this.renderSectionHeader('Agent Lifecycle', 'lifecycle')}
         ${this.renderSectionMeta('lifecycle')}
@@ -5684,10 +7048,25 @@ export class ScionPageAdminServerConfig extends LitElement {
         </div>
         ${this.renderStartTimings()}
       </div>
+    `;
+  }
 
-      ${this.renderHubObservabilitySection()} ${this.renderNativeChatSection()}
-      ${this.renderMessageBrokerSection()} ${this.renderCrossProjectMessagingSection()}
-      <scion-admin-chat-retention></scion-admin-chat-retention>
+  /** @internal */
+  renderChatRetentionSection() {
+    return html`<scion-admin-chat-retention></scion-admin-chat-retention>`;
+  }
+
+  /** @internal */
+  renderDecisionRetentionSection() {
+    return html`<scion-admin-decision-retention></scion-admin-decision-retention>`;
+  }
+
+  /** @internal */
+  renderExperimentsSection() {
+    return html`
+      <scion-admin-experiments
+        .active=${this.activeTab === 'experiments'}
+      ></scion-admin-experiments>
     `;
   }
 
@@ -5731,12 +7110,140 @@ export class ScionPageAdminServerConfig extends LitElement {
   }
 
   /**
+   * Hub upload limits, chunk sizing, and resumable session quotas
+   * (`server.hub.uploads`, Layer-1 section `uploads`).
+   */
+  /** @internal */
+  renderHubUploadsSection(): ReturnType<typeof html> {
+    return html`
+      <div class="section" data-section="uploads">
+        ${this.renderSectionHeader('Uploads', 'uploads')} ${this.renderSectionMeta('uploads')}
+        <p class="hint" style="margin: 0 0 1rem 0;">
+          Per-file upload limits, chunk sizing, and resumable session quotas. Leave a field empty to
+          use the hub default. Changes apply live across all replicas.
+        </p>
+        <div class="form-grid">
+          ${HUB_UPLOAD_FIELDS.map((field) => {
+            const fullKey = `server.hub.uploads.${field.key}`;
+            const val = this.hubUploads[field.key];
+            const display = val || field.defaultLabel;
+            return html`
+              <div class="form-field">
+                <label>${field.label}</label>
+                <span class="hint">${field.hint}</span>
+                ${this.renderFieldValue(
+                  fullKey,
+                  display,
+                  html`${this.renderEnvBadge(fullKey)}<sl-input
+                      data-field=${fullKey}
+                      type=${field.kind === 'int' ? 'number' : 'text'}
+                      min=${field.min !== undefined ? String(field.min) : nothing}
+                      max=${field.max !== undefined ? String(field.max) : nothing}
+                      value=${val}
+                      placeholder=${field.placeholder}
+                      @sl-input=${(e: Event): void => {
+                        this.hubUploads = {
+                          ...this.hubUploads,
+                          [field.key]: (e.target as HTMLInputElement).value,
+                        };
+                      }}
+                    ></sl-input>`
+                )}
+              </div>
+            `;
+          })}
+        </div>
+      </div>
+    `;
+  }
+
+  /**
+   * Hub artifact service settings (DB-only Layer-1 section `artifacts`).
+   */
+  /** @internal */
+  renderArtifactsSection(): ReturnType<typeof html> | typeof nothing {
+    if (this.settingsTier !== 'db') return nothing;
+    const validationErrors = this.artifactsValidationErrors;
+    return html`
+      <div class="section" data-section="artifacts">
+        ${this.renderSectionHeader('Artifacts', 'artifacts')} ${this.renderSectionMeta('artifacts')}
+        <p class="hint" style="margin: 0 0 1rem 0;">
+          Artifact retention, share link lifetimes, size limits, and remote image fetching. Leave a
+          field empty to use the hub default. Changes apply live without restart. Retention changes
+          apply going forward only: existing artifacts with no expiry are unaffected.
+        </p>
+        ${validationErrors.length > 0
+          ? html`
+              <sl-alert
+                variant="danger"
+                open
+                data-artifacts-validation-error
+                style="margin-bottom: 1rem;"
+              >
+                <ul style="margin: 0; padding-left: 1.25rem;">
+                  ${validationErrors.map((msg) => html`<li>${msg}</li>`)}
+                </ul>
+              </sl-alert>
+            `
+          : nothing}
+        <div class="form-grid">
+          ${ARTIFACT_FIELDS.map((field) => {
+            const fullKey = `artifacts.${field.key}`;
+            const val = this.artifactsSettings[field.key];
+            return html`
+              <div class="form-field">
+                ${field.kind === 'bool'
+                  ? html`
+                      <sl-select
+                        data-field=${fullKey}
+                        label=${field.label}
+                        value=${val}
+                        @sl-change=${(e: Event): void => {
+                          this.artifactsSettings = {
+                            ...this.artifactsSettings,
+                            [field.key]: (e.target as HTMLSelectElement).value,
+                          };
+                        }}
+                      >
+                        <sl-option value="">${field.defaultLabel}</sl-option>
+                        <sl-option value="true">Enabled</sl-option>
+                        <sl-option value="false">Disabled</sl-option>
+                      </sl-select>
+                    `
+                  : html`
+                      <sl-input
+                        data-field=${fullKey}
+                        label=${field.label}
+                        type="number"
+                        min=${field.min !== undefined ? String(field.min) : nothing}
+                        max=${field.max !== undefined ? String(field.max) : nothing}
+                        value=${val}
+                        placeholder=${field.placeholder ?? nothing}
+                        @sl-input=${(e: Event): void => {
+                          this.artifactsSettings = {
+                            ...this.artifactsSettings,
+                            [field.key]: (e.target as HTMLInputElement).value,
+                          };
+                        }}
+                      ></sl-input>
+                    `}
+                <span class="hint">${field.hint}</span>
+              </div>
+            `;
+          })}
+        </div>
+      </div>
+    `;
+  }
+
+  /**
    * The hub's own metrics and trace export: one switch per exporter (applies
    * after a restart) and, read-only, the exporters as started with the
    * export project and its source (ptone/scion#4914). The export project is
    * not editable here.
    */
-  private renderHubObservabilitySection(): ReturnType<typeof html> {
+  /** @internal */
+  renderHubObservabilitySection(): ReturnType<typeof html> {
     return html`
       <div class="section hub-observability">
         ${this.renderSectionHeader('Hub Observability Export', 'hub_observability')}
@@ -5833,7 +7340,8 @@ export class ScionPageAdminServerConfig extends LitElement {
       >`;
   }
 
-  private renderCrossProjectMessagingSection() {
+  /** @internal */
+  renderCrossProjectMessagingSection() {
     return html`
       <div class="section">
         <h3 class="section-title">Cross-Project Agent Messaging</h3>
@@ -5875,23 +7383,16 @@ export class ScionPageAdminServerConfig extends LitElement {
 
   // ── Runtimes & Profiles tab ──
 
-  private renderRuntimesProfilesTab() {
-    return html`
-      ${this.renderRuntimesSection()} ${this.renderProfilesSection()}
-      ${this.renderHarnessConfigsSection()}
-    `;
-  }
-
   // ── Runtimes section ──
 
-  private renderRuntimesSection() {
+  /** @internal */
+  renderRuntimesSection() {
     const runtimeNames = Object.keys(this.runtimes);
     const runtimeReadOnly = this.readOnlyReason('runtimes');
     return html`
       <div class="section">
         ${this.renderSectionHeader('Runtimes', 'runtimes')} ${this.renderSectionMeta('runtimes')}
         ${runtimeReadOnly ? html`${this.renderReadOnlyBadge(runtimeReadOnly)}` : nothing}
-        ${this.renderEnvBadgeUnder('runtimes')}
         ${runtimeNames.length === 0
           ? html`<p class="hint">No runtimes configured.</p>`
           : runtimeNames.map((name) => this.renderRuntimeEntry(name, !!runtimeReadOnly))}
@@ -6718,7 +8219,8 @@ export class ScionPageAdminServerConfig extends LitElement {
 
   // ── Profiles section ──
 
-  private renderProfilesSection() {
+  /** @internal */
+  renderProfilesSection() {
     const profileNames = Object.keys(this.profiles);
     const profileReadOnly = this.readOnlyReason('profiles');
     const runtimeNames = Object.keys(this.runtimes);
@@ -6726,7 +8228,6 @@ export class ScionPageAdminServerConfig extends LitElement {
       <div class="section">
         ${this.renderSectionHeader('Profiles', 'profiles')} ${this.renderSectionMeta('profiles')}
         ${profileReadOnly ? html`${this.renderReadOnlyBadge(profileReadOnly)}` : nothing}
-        ${this.renderProfilesEnvBadge()}
         ${profileNames.length === 0
           ? html`<p class="hint">No profiles configured.</p>`
           : profileNames.map((name) =>
@@ -7036,7 +8537,8 @@ export class ScionPageAdminServerConfig extends LitElement {
 
   // ── Harness Configs section ──
 
-  private renderHarnessConfigsSection() {
+  /** @internal */
+  renderHarnessConfigsSection() {
     const configNames = Object.keys(this.harnessConfigsMap);
     const hcReadOnly = this.readOnlyReason('harness_configs');
     return html`
@@ -7044,7 +8546,6 @@ export class ScionPageAdminServerConfig extends LitElement {
         ${this.renderSectionHeader('Harness Configs', 'harness_configs')}
         ${this.renderSectionMeta('harness_configs')}
         ${hcReadOnly ? html`${this.renderReadOnlyBadge(hcReadOnly)}` : nothing}
-        ${this.renderEnvBadgeUnder('harness_configs')}
         ${configNames.length === 0
           ? html`<p class="hint">No harness configs configured.</p>`
           : configNames.map((name) => this.renderHarnessConfigEntry(name, !!hcReadOnly))}
@@ -7174,7 +8675,8 @@ export class ScionPageAdminServerConfig extends LitElement {
     }
   }
 
-  private renderBrokerTab() {
+  /** @internal */
+  renderBrokerConfigSection() {
     return html`
       <div class="section">
         <h3 class="section-title">Runtime Broker</h3>
@@ -7288,7 +8790,6 @@ export class ScionPageAdminServerConfig extends LitElement {
           </div>
         </div>
       </div>
-      ${this.renderBrokerInstancesSection()}
     `;
   }
 
@@ -7552,15 +9053,25 @@ export class ScionPageAdminServerConfig extends LitElement {
     );
   }
 
+  private formatIneligibleRoleReason(role: IneligibleDefaultRole): string {
+    if (role.blocking_permissions && role.blocking_permissions.length > 0) {
+      return `unsupported permissions: ${role.blocking_permissions.join(', ')}`;
+    }
+    return role.reason || 'not eligible';
+  }
+
   private renderDefaultUserRoleControl() {
     const customDefaultRoleEnabled = isFeatureEnabled(CUSTOM_DEFAULT_USER_ROLE_FLAG);
     const eligibleRoles = customDefaultRoleEnabled ? this.eligibleDefaultRoles : [];
+    const ineligibleRoles = customDefaultRoleEnabled ? this.ineligibleDefaultRoles : [];
     const isBuiltinRole =
       !this.authDefaultUserRole ||
       this.authDefaultUserRole === 'member' ||
       this.authDefaultUserRole === 'viewer';
     const hasUnavailableConfiguredRole =
-      !isBuiltinRole && !eligibleRoles.some((r) => r.name === this.authDefaultUserRole);
+      !isBuiltinRole &&
+      !eligibleRoles.some((r) => r.name === this.authDefaultUserRole) &&
+      !ineligibleRoles.some((r) => r.name === this.authDefaultUserRole);
 
     return html`
       ${this.renderFieldValue(
@@ -7575,7 +9086,7 @@ export class ScionPageAdminServerConfig extends LitElement {
           >
             <sl-option value="member">Member</sl-option>
             <sl-option value="viewer">Viewer</sl-option>
-            ${eligibleRoles.length > 0 || hasUnavailableConfiguredRole
+            ${eligibleRoles.length > 0 || ineligibleRoles.length > 0 || hasUnavailableConfiguredRole
               ? html`<sl-divider></sl-divider>`
               : nothing}
             ${eligibleRoles.map(
@@ -7585,6 +9096,17 @@ export class ScionPageAdminServerConfig extends LitElement {
                 </sl-option>
               `
             )}
+            ${ineligibleRoles.map((role) => {
+              const optionValue =
+                role.name === 'member' || role.name === 'viewer'
+                  ? `ineligible:${role.id}`
+                  : role.name;
+              return html`
+                <sl-option value=${optionValue} disabled>
+                  ${role.name} (ineligible: ${this.formatIneligibleRoleReason(role)})
+                </sl-option>
+              `;
+            })}
             ${hasUnavailableConfiguredRole
               ? html`
                   <sl-option value=${this.authDefaultUserRole} disabled>
@@ -7594,6 +9116,31 @@ export class ScionPageAdminServerConfig extends LitElement {
               : nothing}
           </sl-select>`
       )}
+      ${ineligibleRoles.length > 0
+        ? html`
+            <div class="hint default-user-role-ineligible" style="margin-top: 0.5rem">
+              <p>
+                <strong>Ineligible custom system roles</strong> (cannot be selected as default user
+                role; edit on <a href="/admin/roles">Admin &gt; Roles</a>):
+              </p>
+              <ul>
+                ${ineligibleRoles.map(
+                  (role) => html`
+                    <li>
+                      <code>${role.name}</code>:
+                      ${role.blocking_permissions && role.blocking_permissions.length > 0
+                        ? html`unsupported permissions:
+                          ${role.blocking_permissions.map(
+                            (perm, idx) => html`${idx > 0 ? ', ' : ''}<code>${perm}</code>`
+                          )}`
+                        : role.reason || 'not eligible'}
+                    </li>
+                  `
+                )}
+              </ul>
+            </div>
+          `
+        : nothing}
       ${this.defaultUserRoleWarning
         ? html`<sl-alert
             class="default-user-role-warning"
@@ -7608,7 +9155,8 @@ export class ScionPageAdminServerConfig extends LitElement {
     `;
   }
 
-  private renderBrokerInstancesSection() {
+  /** @internal */
+  renderBrokerInstancesSection() {
     if (
       !isFeatureEnabled(FLAT_BROKERS_FLAG) &&
       this.brokerInstances.length === 0 &&
@@ -8026,7 +9574,8 @@ export class ScionPageAdminServerConfig extends LitElement {
     </details>`;
   }
 
-  private renderDataTab() {
+  /** @internal */
+  renderDatabaseSection() {
     return html`
       <div class="section">
         <h3 class="section-title">Database</h3>
@@ -8067,7 +9616,12 @@ export class ScionPageAdminServerConfig extends LitElement {
           </div>
         </div>
       </div>
+    `;
+  }
 
+  /** @internal */
+  renderStorageSection() {
+    return html`
       <div class="section">
         <h3 class="section-title">Storage</h3>
         <div class="form-grid">
@@ -8115,7 +9669,12 @@ export class ScionPageAdminServerConfig extends LitElement {
           </div>
         </div>
       </div>
+    `;
+  }
 
+  /** @internal */
+  renderSecretsBackendSection() {
+    return html`
       <div class="section">
         <h3 class="section-title">Secrets Backend</h3>
         <div class="form-grid">
@@ -8175,7 +9734,8 @@ export class ScionPageAdminServerConfig extends LitElement {
     `;
   }
 
-  private renderAuthTab() {
+  /** @internal */
+  renderAuthAccessSection() {
     return html`
       <div class="section">
         ${this.renderSectionHeader('User Access Mode', 'access')}
@@ -8256,7 +9816,60 @@ export class ScionPageAdminServerConfig extends LitElement {
           </div>
         </div>
       </div>
+    `;
+  }
 
+  /** @internal */
+  renderAdminEmailsSection() {
+    return html`
+      <div class="section">
+        <h3 class="section-title">Admin Emails</h3>
+        <div class="form-grid">
+          <div class="form-field full-width">
+            <label>Admin Emails</label>
+            <span class="hint"
+              >Comma-separated list of email addresses to auto-promote to admin. Saved together with
+              User Access Mode and Authorized Domains; Reset to bootstrap on User Access Mode also
+              resets it.</span
+            >
+            ${this.renderFieldValue(
+              'server.hub.admin_emails',
+              this.hubAdminEmails,
+              html`${this.renderEnvBadge('server.hub.admin_emails')}<sl-input
+                  value=${this.hubAdminEmails}
+                  placeholder="admin@example.com, ops@example.com"
+                  @sl-input=${(e: Event) => {
+                    this.hubAdminEmails = (e.target as HTMLInputElement).value;
+                  }}
+                ></sl-input>`
+            )}
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  /** @internal */
+  renderFederationLinkCard() {
+    return html`
+      <div class="federation-link-card" data-federation-link-card>
+        <sl-icon name="globe"></sl-icon>
+        <div class="federation-link-card-body">
+          <strong>External identity issuers and visitor grants</strong>
+          <div class="federation-link-card-desc">
+            OIDC / JWT trusted issuers and project visitor grants are configured on Federation.
+          </div>
+        </div>
+        <sl-button href="/admin/federation" size="small" variant="default">
+          Open Federation
+        </sl-button>
+      </div>
+    `;
+  }
+
+  /** @internal */
+  renderAuthDevSection() {
+    return html`
       <div class="section">
         <h3 class="section-title">Development Auth</h3>
         <div class="form-grid">
@@ -8311,7 +9924,12 @@ export class ScionPageAdminServerConfig extends LitElement {
           </div>
         </div>
       </div>
+    `;
+  }
 
+  /** @internal */
+  renderAuthOAuthSection() {
+    return html`
       <div class="section">
         <h3 class="section-title">OAuth Providers</h3>
         <p class="hint" style="margin: 0 0 1rem 0">
@@ -8358,10 +9976,15 @@ export class ScionPageAdminServerConfig extends LitElement {
     `;
   }
 
-  private renderTelemetryTab() {
+  /** @internal */
+  renderTelemetryCloudSection() {
     return html`
       <div class="section">
         <h3 class="section-title">Cloud Export (OTLP)</h3>
+        <p class="hint" data-telemetry-shared-note style="margin: 0 0 1rem 0">
+          Stored in the <code>telemetry</code> section, shared with
+          <a href="/admin/server-config">Server Config &rarr; Agent Defaults</a>.
+        </p>
         <div class="form-grid">
           <div class="form-field full-width">
             ${this.renderTriStateSwitch({
@@ -8446,7 +10069,12 @@ export class ScionPageAdminServerConfig extends LitElement {
           </div>
         </div>
       </div>
+    `;
+  }
 
+  /** @internal */
+  renderTelemetryHubSection() {
+    return html`
       <div class="section">
         <h3 class="section-title">Hub Reporting</h3>
         <div class="form-grid">
@@ -8482,7 +10110,8 @@ export class ScionPageAdminServerConfig extends LitElement {
 
   // ── GCP Identity Tab ──
 
-  private renderGCPIdentityTab() {
+  /** @internal */
+  renderGcpIamSection() {
     return html`
       <div class="section">
         <h3 class="section-title">IAM Permission Checking</h3>
@@ -8533,7 +10162,12 @@ export class ScionPageAdminServerConfig extends LitElement {
           </div>
         </div>
       </div>
+    `;
+  }
 
+  /** @internal */
+  renderGcpQuotaSection() {
+    return html`
       <div class="section">
         <h3 class="section-title">GCP Service Account Minting</h3>
         ${this.gcpQuotaLoading
@@ -8642,395 +10276,10 @@ export class ScionPageAdminServerConfig extends LitElement {
 
   // ── GitHub App Tab ──
 
-  private renderGitHubAppTab() {
-    return html`
-      ${this.githubAppError
-        ? html`<div class="status-message error">${this.githubAppError}</div>`
-        : ''}
-      ${this.githubAppSuccess
-        ? html`<div class="status-message success">${this.githubAppSuccess}</div>`
-        : ''}
-
-      <div class="section">
-        ${this.renderSectionHeader('GitHub App Configuration', 'github_app')}
-        ${this.renderGitHubAppSaveError()} ${this.renderSectionMeta('github_app')}
-        <div class="form-grid">
-          <div class="form-field">
-            <label>App ID</label>
-            <span class="hint">The numeric ID of your registered GitHub App</span>
-            ${this.renderFieldValue(
-              'server.github_app.app_id',
-              this.githubAppId ? String(this.githubAppId) : '—',
-              html`${this.renderEnvBadge('server.github_app.app_id', 'server.github_app')}<sl-input
-                  .value=${this.githubAppId ? String(this.githubAppId) : ''}
-                  placeholder="e.g. 123456"
-                  inputmode="numeric"
-                  @sl-input=${(e: Event) => {
-                    this.githubAppId = parseInt((e.target as HTMLInputElement).value) || 0;
-                  }}
-                ></sl-input>`
-            )}
-          </div>
-          <div class="form-field">
-            <label>API Base URL</label>
-            <span class="hint"
-              >Override for GitHub Enterprise Server (leave empty for github.com)</span
-            >
-            ${this.renderFieldValue(
-              'server.github_app.api_base_url',
-              this.githubAppApiBaseUrl || '—',
-              html`${this.renderEnvBadge(
-                  'server.github_app.api_base_url',
-                  'server.github_app'
-                )}<sl-input
-                  .value=${this.githubAppApiBaseUrl}
-                  placeholder="https://api.github.com"
-                  @sl-input=${(e: Event) => {
-                    this.githubAppApiBaseUrl = (e.target as HTMLInputElement).value;
-                  }}
-                ></sl-input>`
-            )}
-          </div>
-          <div class="form-field full-width">
-            <label>Private Key (PEM)</label>
-            <span class="hint">
-              ${this.githubAppHasPrivateKey
-                ? 'A private key is configured. Paste a new key to replace it, or leave empty to keep the current key.'
-                : 'Paste the PEM-encoded private key from your GitHub App settings.'}
-            </span>
-            <sl-textarea
-              rows=${4}
-              .value=${this.githubAppPrivateKey}
-              placeholder=${this.githubAppHasPrivateKey
-                ? '(configured — leave empty to keep current)'
-                : '-----BEGIN RSA PRIVATE KEY-----\n...'}
-              @sl-input=${(e: Event) => {
-                this.githubAppPrivateKey = (e.target as HTMLTextAreaElement).value;
-              }}
-            ></sl-textarea>
-            ${this.renderFieldErrors('server.github_app.private_key')}
-            ${this.githubAppHasPrivateKey
-              ? html`<span
-                  data-github-app-key-source
-                  style="font-size: 0.75rem; color: var(--scion-success-text, #166534);"
-                  >${this.githubAppPrivateKeySource === 'config'
-                    ? 'Active key source: server configuration / environment'
-                    : this.githubAppPrivateKeySource === 'file'
-                      ? 'Active key source: private key file (private_key_path)'
-                      : 'Stored as hub secret: GITHUB_APP_PRIVATE_KEY'}</span
-                >`
-              : ''}
-            ${this.githubAppPrivateKeyOverridesSecret
-              ? html`<div
-                  class="status-message warning"
-                  data-github-app-key-override-warning
-                  style="margin-top: 0.5rem; margin-bottom: 0;"
-                >
-                  A configured private key
-                  (${this.githubAppPrivateKeySource === 'file'
-                    ? 'private_key_path'
-                    : 'server configuration / environment'})
-                  is overriding the stored hub secret (GITHUB_APP_PRIVATE_KEY). Remove the
-                  configured private key or private_key_path to use the key uploaded here.
-                </div>`
-              : ''}
-          </div>
-          <div class="form-field">
-            <label>Webhook Secret</label>
-            <span class="hint">
-              ${this.githubAppHasWebhookSecret
-                ? 'A webhook secret is configured. Enter a new value to replace it.'
-                : 'Secret for validating incoming GitHub webhook payloads.'}
-            </span>
-            <sl-input
-              type="password"
-              password-toggle
-              .value=${this.githubAppWebhookSecret}
-              placeholder=${this.githubAppHasWebhookSecret
-                ? '(configured — leave empty to keep current)'
-                : 'whsec_...'}
-              @sl-input=${(e: Event) => {
-                this.githubAppWebhookSecret = (e.target as HTMLInputElement).value;
-              }}
-            ></sl-input>
-            ${this.renderFieldErrors('server.github_app.webhook_secret')}
-            ${this.githubAppHasWebhookSecret
-              ? html`<span style="font-size: 0.75rem; color: var(--scion-success-text, #166534);"
-                  >Stored as hub secret: GITHUB_APP_WEBHOOK_SECRET</span
-                >`
-              : ''}
-          </div>
-          <div class="form-field">
-            <label>Webhooks</label>
-            <span class="hint"
-              >Indicates webhooks are configured on GitHub: adjusts background installation health
-              checks from every 6 hours to every 24 hours. Incoming webhooks are accepted whenever a
-              webhook secret is configured.</span
-            >
-            ${this.renderFieldValue(
-              'server.github_app.webhooks_enabled',
-              this.githubAppWebhooksEnabled ? 'Enabled' : 'Disabled',
-              html`${this.renderEnvBadge(
-                  'server.github_app.webhooks_enabled',
-                  'server.github_app'
-                )}<sl-switch
-                  .checked=${this.githubAppWebhooksEnabled}
-                  @sl-change=${(e: Event) => {
-                    this.githubAppWebhooksEnabled = (e.target as HTMLInputElement).checked;
-                  }}
-                >
-                  ${this.githubAppWebhooksEnabled ? 'Enabled' : 'Disabled'}
-                </sl-switch>`
-            )}
-          </div>
-          <div class="form-field full-width">
-            <label>Public Installation URL</label>
-            <span class="hint"
-              >The public link where users can install this GitHub App on their org or account</span
-            >
-            ${this.renderFieldValue(
-              'server.github_app.installation_url',
-              this.githubAppInstallationUrl || '—',
-              html`${this.renderEnvBadge(
-                  'server.github_app.installation_url',
-                  'server.github_app'
-                )}<sl-input
-                  .value=${this.githubAppInstallationUrl}
-                  placeholder="https://github.com/apps/your-app-name/installations/new"
-                  @sl-input=${(e: Event) => {
-                    this.githubAppInstallationUrl = (e.target as HTMLInputElement).value;
-                  }}
-                ></sl-input>`
-            )}
-          </div>
-        </div>
-
-        ${this.githubAppRateLimit
-          ? html`
-              <div style="margin-top: 1rem;">
-                <span class="hint">Rate Limit</span>
-                <div style="font-size: 0.875rem; margin-top: 0.25rem;">
-                  ${this.githubAppRateLimit.remaining}/${this.githubAppRateLimit.limit} remaining
-                  ${this.githubAppRateLimit.remaining < this.githubAppRateLimit.limit / 5
-                    ? html`<span style="color: var(--sl-color-danger-600);"> (low)</span>`
-                    : ''}
-                </div>
-              </div>
-            `
-          : ''}
-
-        <div class="actions">
-          <sl-button
-            variant="primary"
-            ?loading=${this.githubAppSaving}
-            ?disabled=${!this.githubAppLoaded}
-            data-action="save-github-app"
-            @click=${() => this.handleSaveGitHubApp()}
-          >
-            <sl-icon slot="prefix" name="check-lg"></sl-icon>
-            Save GitHub App Configuration
-          </sl-button>
-          ${!this.githubAppLoaded
-            ? html`<span
-                class="hint"
-                data-github-app-not-loaded
-                style="font-size: 0.75rem; color: var(--scion-text-muted, #64748b);"
-                >Cannot save: the GitHub App configuration did not load. Reload the page.</span
-              >`
-            : this.githubAppConfigured
-              ? html`<span style="font-size: 0.75rem; color: var(--scion-success-text, #166534);"
-                  >Configured</span
-                >`
-              : html`<span style="font-size: 0.75rem; color: var(--scion-text-muted, #64748b);"
-                  >Not configured</span
-                >`}
-        </div>
-      </div>
-
-      ${this.githubAppConfigured
-        ? html`
-            <div class="section">
-              <h3 class="section-title">Installations</h3>
-              <div style="display: flex; gap: 0.5rem; margin-bottom: 1rem;">
-                <sl-button
-                  size="small"
-                  variant="default"
-                  ?loading=${this.githubAppDiscoverLoading}
-                  @click=${() => this.handleGitHubAppDiscover()}
-                >
-                  <sl-icon slot="prefix" name="arrow-clockwise"></sl-icon>
-                  Discover from GitHub
-                </sl-button>
-                <sl-button
-                  size="small"
-                  variant="default"
-                  ?loading=${this.githubAppSyncLoading}
-                  @click=${() => this.handleGitHubAppSyncPermissions()}
-                >
-                  <sl-icon slot="prefix" name="shield-check"></sl-icon>
-                  Sync Permissions
-                </sl-button>
-              </div>
-
-              ${this.githubAppSyncResult
-                ? html` <div class="status-message success">${this.githubAppSyncResult}</div> `
-                : ''}
-              ${this.githubAppInstallationsLoading
-                ? html`<div style="text-align: center; padding: 1rem;">
-                    <sl-spinner></sl-spinner>
-                  </div>`
-                : this.githubAppInstallations.length === 0
-                  ? html`<p style="color: var(--scion-text-muted);">
-                      No installations found. Click "Discover from GitHub" to sync.
-                    </p>`
-                  : html`
-                      <div style="display: flex; flex-direction: column; gap: 0.5rem;">
-                        ${this.githubAppInstallations.map(
-                          (inst) => html`
-                            <div
-                              style="display: flex; align-items: center; gap: 0.75rem; padding: 0.75rem; background: var(--scion-bg-subtle, #f8fafc); border: 1px solid var(--scion-border, #e2e8f0); border-radius: var(--scion-radius, 0.5rem);"
-                            >
-                              <sl-icon
-                                name=${inst.account_type === 'Organization' ? 'building' : 'person'}
-                              ></sl-icon>
-                              <div style="flex: 1;">
-                                <strong>${inst.account_login}</strong>
-                                <div style="font-size: 0.75rem; color: var(--scion-text-muted);">
-                                  ${inst.account_type} · ${inst.repositories?.length || 0} repos ·
-                                  ID: ${inst.installation_id}
-                                </div>
-                              </div>
-                              <span
-                                style="font-size: 0.6875rem; padding: 0.125rem 0.5rem; border-radius: 9999px; background: ${inst.status ===
-                                'active'
-                                  ? 'var(--scion-badge-success-bg, #dcfce7)'
-                                  : 'var(--scion-error-bg, #fef2f2)'}; color: ${inst.status ===
-                                'active'
-                                  ? 'var(--scion-badge-success-text, #166534)'
-                                  : 'var(--scion-error-text, #991b1b)'};"
-                              >
-                                ${inst.status}
-                              </span>
-                            </div>
-                          `
-                        )}
-                      </div>
-                    `}
-            </div>
-          `
-        : ''}
-    `;
-  }
-
-  /**
-   * Keeps the main save's baseline in step with the github_app echo the
-   * page rewrites after load (a GitHub App card save, or a reload of the
-   * card). The echo is not an edit of the main form, so the section must
-   * not count as changed on the next main save (ptone/scion#3922). No-op
-   * before the first baseline (the initial load takes it afterwards).
-   */
-  private syncGitHubAppBaseline(): void {
-    if (!this.layer1Baseline) return;
-    const server = this.buildLayer1Payload().server as Record<string, unknown> | undefined;
-    const current = server?.github_app;
-    const base = this.layer1Baseline;
-    if (current === undefined) {
-      const baseServer = base.server as Record<string, unknown> | undefined;
-      if (baseServer) delete baseServer.github_app;
-      return;
-    }
-    if (typeof base.server !== 'object' || base.server === null) base.server = {};
-    (base.server as Record<string, unknown>).github_app = JSON.parse(JSON.stringify(current));
-  }
-
-  /**
-   * Re-reads one section's revision from GET /api/v1/admin/server-config
-   * after a save made outside the main form changed it. Leaves the loaded
-   * revision as it was if the read fails (a later save then answers 409
-   * and the reload banner, which is safe).
-   */
-  private async refreshSectionRevision(section: string): Promise<void> {
-    if (this.settingsTier !== 'db') return;
-    try {
-      const res = await apiFetch('/api/v1/admin/server-config');
-      if (!res.ok) return;
-      const data = (await res.json()) as ServerConfigResponse;
-      const rev = revisionsFromMetadata(data.section_metadata)[section];
-      if (typeof rev === 'number') {
-        this.loadedRevisions = { ...this.loadedRevisions, [section]: rev };
-      }
-      if (this.sectionMetadata && data.section_metadata?.[section]) {
-        this.sectionMetadata = {
-          ...this.sectionMetadata,
-          [section]: data.section_metadata[section],
-        };
-      }
-    } catch {
-      // keep the loaded revision
-    }
-  }
-
-  private async loadGitHubAppConfig(): Promise<void> {
-    try {
-      const res = await apiFetch('/api/v1/github-app');
-      if (res.ok) {
-        this.githubAppError = null;
-        const data = (await res.json()) as GitHubAppConfigData;
-        this.githubAppConfigured = data.configured;
-        this.githubAppId = data.app_id;
-        this.githubAppApiBaseUrl = data.api_base_url || '';
-        this.githubAppWebhooksEnabled = data.webhooks_enabled;
-        this.githubAppHasPrivateKey = data.has_private_key;
-        this.githubAppPrivateKeySource = data.private_key_source || '';
-        this.githubAppPrivateKeyOverridesSecret = Boolean(data.private_key_overrides_secret);
-        this.githubAppHasWebhookSecret = data.has_webhook_secret;
-        this.githubAppInstallationUrl = data.installation_url || '';
-        this.githubAppRateLimit = data.rate_limit || null;
-        // Keep rawConfig in sync so Save & Reload preserves these values
-        if (this.rawConfig) {
-          if (!this.rawConfig.server) {
-            this.rawConfig.server = {};
-          }
-          this.rawConfig.server.github_app = githubAppEcho(
-            data.app_id,
-            data.api_base_url,
-            data.installation_url,
-            data.webhooks_enabled
-          );
-        }
-        // Clear write-only fields after load
-        this.githubAppPrivateKey = '';
-        this.githubAppWebhookSecret = '';
-        this.githubAppLoaded = true;
-        this.syncGitHubAppBaseline();
-      } else {
-        this.githubAppLoaded = false;
-        this.githubAppError = await extractApiError(res, 'Failed to load GitHub App configuration');
-      }
-    } catch {
-      this.githubAppLoaded = false;
-      this.githubAppError = 'Failed to load GitHub App configuration';
-    }
-  }
-
-  private async loadGitHubAppInstallations(): Promise<void> {
-    this.githubAppInstallationsLoading = true;
-    try {
-      const res = await apiFetch('/api/v1/github-app/installations');
-      if (res.ok) {
-        const data = (await res.json()) as { installations: GitHubInstallationInfo[] };
-        this.githubAppInstallations = data.installations || [];
-      }
-    } catch (e) {
-      // Non-critical
-    } finally {
-      this.githubAppInstallationsLoading = false;
-    }
-  }
-
   // ── Cross-project messaging (admin/messaging API) ──
 
-  private async loadMessagingSettings(): Promise<void> {
+  /** @internal */
+  async loadMessagingSettings(): Promise<void> {
     try {
       const res = await apiFetch('/api/v1/admin/messaging');
       if (res.ok) {
@@ -9094,135 +10343,6 @@ export class ScionPageAdminServerConfig extends LitElement {
       this.crossProjectMessagingEnabled = previous; // revert
     } finally {
       this.crossProjectMessagingLoading = false;
-    }
-  }
-
-  private async handleGitHubAppDiscover(): Promise<void> {
-    this.githubAppDiscoverLoading = true;
-    this.githubAppSyncResult = null;
-    try {
-      const res = await apiFetch('/api/v1/github-app/installations/discover', { method: 'POST' });
-      if (res.ok) {
-        const data = (await res.json()) as { total: number };
-        this.githubAppSyncResult = `Discovered ${data.total} installation(s) from GitHub.`;
-        await this.loadGitHubAppInstallations();
-      } else {
-        const err = (await res.json().catch(() => ({}))) as { message?: string };
-        this.githubAppSyncResult = `Discovery failed: ${err.message || res.statusText}`;
-      }
-    } catch (e) {
-      this.githubAppSyncResult = 'Discovery failed: network error';
-    } finally {
-      this.githubAppDiscoverLoading = false;
-    }
-  }
-
-  private async handleGitHubAppSyncPermissions(): Promise<void> {
-    this.githubAppSyncLoading = true;
-    this.githubAppSyncResult = null;
-    try {
-      const res = await apiFetch('/api/v1/github-app/sync-permissions', { method: 'POST' });
-      if (res.ok) {
-        const data = (await res.json()) as {
-          affected_projects?: number;
-          app_permissions?: Record<string, string>;
-        };
-        const perms = data.app_permissions
-          ? Object.entries(data.app_permissions)
-              .map(([k, v]) => `${k}:${v}`)
-              .join(', ')
-          : 'none';
-        this.githubAppSyncResult = `Permissions synced. App permissions: ${perms}. ${data.affected_projects || 0} project(s) affected.`;
-      } else {
-        const err = (await res.json().catch(() => ({}))) as { message?: string };
-        this.githubAppSyncResult = `Sync failed: ${err.message || res.statusText}`;
-      }
-    } catch (e) {
-      this.githubAppSyncResult = 'Sync failed: network error';
-    } finally {
-      this.githubAppSyncLoading = false;
-    }
-  }
-
-  private async handleSaveGitHubApp(): Promise<void> {
-    // The fields hold defaults, not the stored config, until the load
-    // succeeds; saving them would clear the stored App (see githubAppLoaded).
-    if (!this.githubAppLoaded) return;
-    this.githubAppSaving = true;
-    this.githubAppError = null;
-    this.githubAppSaveError = null;
-    this.githubAppSuccess = null;
-
-    try {
-      // Every non-secret field is sent, so a cleared one goes as an
-      // explicit clear (0 or ""). The endpoint reads null as "keep the
-      // stored value", so null cannot be used here.
-      const payload: Record<string, unknown> = {
-        app_id: this.githubAppId || 0,
-        api_base_url: this.githubAppApiBaseUrl,
-        webhooks_enabled: this.githubAppWebhooksEnabled,
-        installation_url: this.githubAppInstallationUrl,
-      };
-
-      // Only send secrets if the user provided new values
-      if (this.githubAppPrivateKey.trim()) {
-        payload.private_key = this.githubAppPrivateKey.trim();
-      }
-      if (this.githubAppWebhookSecret.trim()) {
-        payload.webhook_secret = this.githubAppWebhookSecret.trim();
-      }
-
-      const res = await apiFetch('/api/v1/github-app', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-
-      if (!res.ok) {
-        const err = await readSettingsSaveError(res, {
-          sectionKoanfPaths: this.sectionKoanfPaths,
-          defaultSection: 'github_app',
-        });
-        if (err.kind === 'generic') {
-          this.githubAppError = genericSaveErrorText(
-            err,
-            'Failed to save GitHub App configuration'
-          );
-        } else {
-          this.githubAppSaveError = err;
-        }
-        return;
-      }
-
-      this.githubAppSuccess = 'GitHub App configuration saved successfully.';
-      // Update rawConfig so the main Save & Reload preserves current values
-      if (this.rawConfig) {
-        if (!this.rawConfig.server) {
-          this.rawConfig.server = {};
-        }
-        this.rawConfig.server.github_app = githubAppEcho(
-          this.githubAppId,
-          this.githubAppApiBaseUrl,
-          this.githubAppInstallationUrl,
-          this.githubAppWebhooksEnabled
-        );
-      }
-      // The card's save bumped the github_app section's revision: re-read it
-      // BEFORE the card reload below, which re-baselines the echo. A save by
-      // someone else in between then leaves an older revision next to a
-      // newer echo, so a later main save of github_app fails safe with a
-      // 409, never a newer revision next to an older echo.
-      await this.refreshSectionRevision('github_app');
-      // Reload to get fresh state (has_private_key, has_webhook_secret, configured)
-      await this.loadGitHubAppConfig();
-      // Reload installations if now configured
-      if (this.githubAppConfigured) {
-        await this.loadGitHubAppInstallations();
-      }
-    } catch {
-      this.githubAppError = 'Failed to save GitHub App configuration';
-    } finally {
-      this.githubAppSaving = false;
     }
   }
 

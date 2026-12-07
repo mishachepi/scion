@@ -15,6 +15,8 @@
 package store
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net/url"
 	"strings"
@@ -31,8 +33,22 @@ const FederationIdentityProvider = "federation"
 // sign-in or email-keyed lookup can produce it.
 const (
 	federatedEmailLocalPrefix = "fed+"
-	federatedEmailTLD         = ".invalid"
+	// FederatedWorkloadMarkerPrefix is the local-part prefix of the
+	// deterministic reserved FederatedEmail stored on federated workload
+	// accounts.
+	FederatedWorkloadMarkerPrefix = "fed+wl-"
+	// FederatedWorkloadMarkerSuffix is the reserved TLD suffix of the
+	// deterministic FederatedEmail stored on federated workload accounts.
+	FederatedWorkloadMarkerSuffix = federatedEmailTLD
+	federatedEmailTLD             = ".invalid"
 )
+
+// FederatedWorkload pairs a federated workload account row with its linked
+// federation subject from ExternalIdentityBinding.
+type FederatedWorkload struct {
+	User    *User
+	Subject string
+}
 
 // ErrFederatedAccountRefused is returned when a path other than the
 // federated account path tries to create a federated account or an address
@@ -98,4 +114,43 @@ func IsFederatedSyntheticEmail(email string) bool {
 	}
 	domain := strings.TrimSuffix(e[at+1:], ".")
 	return strings.HasPrefix(e[:at], federatedEmailLocalPrefix) && strings.HasSuffix(domain, federatedEmailTLD)
+}
+
+// FederatedWorkloadMarkerEmail returns the deterministic reserved
+// FederatedEmail of the workload account for (issuerURL, subject):
+// fed+wl-<lowercase hex of sha256(subject)[:20 bytes]>@<issuer host>.invalid.
+// subject is trimmed of surrounding white space before hashing; it is NOT
+// case-folded. It returns ErrInvalidInput when subject is empty or issuerURL
+// has no host.
+func FederatedWorkloadMarkerEmail(issuerURL, subject string) (string, error) {
+	sub := strings.TrimSpace(subject)
+	if sub == "" {
+		return "", fmt.Errorf("%w: a federated workload requires a subject", ErrInvalidInput)
+	}
+	u, err := url.Parse(NormalizeFederatedIssuer(issuerURL))
+	if err != nil {
+		return "", fmt.Errorf("%w: invalid issuer URL: %v", ErrInvalidInput, err)
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if host == "" {
+		return "", fmt.Errorf("%w: issuer URL %q has no host", ErrInvalidInput, issuerURL)
+	}
+	sum := sha256.Sum256([]byte(sub))
+	return FederatedWorkloadMarkerPrefix + hex.EncodeToString(sum[:20]) + "@" + host + federatedEmailTLD, nil
+}
+
+// IsFederatedWorkloadMarker reports whether email is a federated workload
+// marker: a local part starting with "fed+wl-" (with a non-empty suffix) in a
+// domain under the .invalid TLD. It implies IsFederatedSyntheticEmail.
+func IsFederatedWorkloadMarker(email string) bool {
+	e := strings.ToLower(strings.TrimSpace(email))
+	at := strings.LastIndex(e, "@")
+	if at < 0 {
+		return false
+	}
+	local := e[:at]
+	domain := strings.TrimSuffix(e[at+1:], ".")
+	return strings.HasPrefix(local, FederatedWorkloadMarkerPrefix) &&
+		len(local) > len(FederatedWorkloadMarkerPrefix) &&
+		strings.HasSuffix(domain, federatedEmailTLD)
 }

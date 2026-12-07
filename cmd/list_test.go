@@ -30,6 +30,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/hubclient"
 	"github.com/GoogleCloudPlatform/scion/pkg/hubsync"
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -1330,6 +1331,48 @@ func TestListCmd_RelationshipFlagsNoOptDefVal(t *testing.T) {
 	}
 }
 
+func TestListCmd_FlagUsagesClean(t *testing.T) {
+	usages := listCmd.Flags().FlagUsages()
+	assert.NotContains(t, usages, "\x00", "FlagUsages must not contain NUL bytes")
+	assert.Contains(t, usages, `--descendants string[="<inferred>"]`)
+	assert.Contains(t, usages, `--ancestors string[="<inferred>"]`)
+	assert.Contains(t, usages, `--lineage string[="<inferred>"]`)
+}
+
+func TestListCmd_RelationshipFlagParsing_BareAndExplicit(t *testing.T) {
+	for _, flagName := range []string{"descendants", "ancestors", "lineage"} {
+		t.Run("bare --"+flagName, func(t *testing.T) {
+			t.Setenv("SCION_CLI_MODE", "agent")
+			t.Setenv("SCION_AGENT_ID", "agent-self-123")
+			var val string
+			c := &cobra.Command{Use: "test"}
+			c.Flags().StringVar(&val, flagName, "", "")
+			c.Flags().Lookup(flagName).NoOptDefVal = scopeInferSentinel
+			require.NoError(t, c.ParseFlags([]string{"--" + flagName}))
+			assert.Equal(t, scopeInferSentinel, val)
+
+			agentRef, userID, err := resolveRelationshipReference(context.Background(), nil, val)
+			require.NoError(t, err)
+			assert.Equal(t, "agent-self-123", agentRef)
+			assert.Empty(t, userID)
+		})
+
+		t.Run("explicit --"+flagName+"=value", func(t *testing.T) {
+			var val string
+			c := &cobra.Command{Use: "test"}
+			c.Flags().StringVar(&val, flagName, "", "")
+			c.Flags().Lookup(flagName).NoOptDefVal = scopeInferSentinel
+			require.NoError(t, c.ParseFlags([]string{"--" + flagName + "=target-agent"}))
+			assert.Equal(t, "target-agent", val)
+
+			agentRef, userID, err := resolveRelationshipReference(context.Background(), nil, val)
+			require.NoError(t, err)
+			assert.Equal(t, "target-agent", agentRef)
+			assert.Empty(t, userID)
+		})
+	}
+}
+
 func TestListCmd_RelationshipFlagsMutuallyExclusive(t *testing.T) {
 	tests := [][2]string{
 		{"descendants", "ancestors"},
@@ -1645,6 +1688,119 @@ func TestResolveOwnerID(t *testing.T) {
 		_, err := resolveOwnerID(context.Background(), client, "nobody")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "no matching user")
+	})
+}
+
+func TestResolveOwnerID_AgentModeForbidden(t *testing.T) {
+	const meID = "11111111-1111-1111-1111-111111111111"
+	const targetUserID = "22222222-2222-2222-2222-222222222222"
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/v1/auth/me":
+			_ = json.NewEncoder(w).Encode(hubclient.User{ID: meID, Email: "me@example.com"})
+		case r.URL.Path == "/api/v1/users" || strings.HasPrefix(r.URL.Path, "/api/v1/users/"):
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]string{
+					"code":    "forbidden",
+					"message": "Forbidden",
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	client, err := hubclient.New(server.URL)
+	require.NoError(t, err)
+
+	t.Run("agent mode passes UUID through on 403", func(t *testing.T) {
+		t.Setenv("SCION_CLI_MODE", "agent")
+		id, err := resolveOwnerID(context.Background(), client, targetUserID)
+		require.NoError(t, err)
+		assert.Equal(t, targetUserID, id)
+	})
+
+	t.Run("agent mode email returns actionable error on 403", func(t *testing.T) {
+		t.Setenv("SCION_CLI_MODE", "agent")
+		_, err := resolveOwnerID(context.Background(), client, "alice@example.com")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not available to agents")
+		assert.Contains(t, err.Error(), "user ID")
+		assert.Contains(t, err.Error(), "--owner me")
+		assert.NotContains(t, strings.ToLower(err.Error()), "forbidden")
+	})
+
+	t.Run("agent mode display name returns actionable error on 403", func(t *testing.T) {
+		t.Setenv("SCION_CLI_MODE", "agent")
+		_, err := resolveOwnerID(context.Background(), client, "Alice")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not available to agents")
+		assert.NotContains(t, strings.ToLower(err.Error()), "forbidden")
+	})
+
+	t.Run("agent mode me still resolves via auth/me", func(t *testing.T) {
+		t.Setenv("SCION_CLI_MODE", "agent")
+		id, err := resolveOwnerID(context.Background(), client, "me")
+		require.NoError(t, err)
+		assert.Equal(t, meID, id)
+	})
+
+	t.Run("human mode email keeps standard forbidden error", func(t *testing.T) {
+		t.Setenv("SCION_CLI_MODE", "human")
+		_, err := resolveOwnerID(context.Background(), client, "alice@example.com")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to resolve --owner")
+		assert.NotContains(t, err.Error(), "not available to agents")
+	})
+}
+
+func TestAddProjectBrokersJSON_AgentModeSkipsBrokerList(t *testing.T) {
+	called := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called++
+		if r.URL.Path == "/api/v1/runtime-brokers" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"brokers": []map[string]any{
+					{"id": "b1", "name": "broker-1", "status": "online"},
+				},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer server.Close()
+
+	client, err := hubclient.New(server.URL)
+	require.NoError(t, err)
+
+	t.Run("agent mode skips broker list call", func(t *testing.T) {
+		t.Setenv("SCION_CLI_MODE", "agent")
+		called = 0
+		res := map[string]interface{}{}
+		addProjectBrokersJSON(context.Background(), client, "proj-1", res)
+		assert.Equal(t, 0, called)
+		assert.NotContains(t, res, "brokers")
+		assert.NotContains(t, res, "brokersError")
+	})
+
+	t.Run("agent mode skips broker list call in printProjectBrokers", func(t *testing.T) {
+		t.Setenv("SCION_CLI_MODE", "agent")
+		called = 0
+		printProjectBrokers(context.Background(), client, "proj-1")
+		assert.Equal(t, 0, called)
+	})
+
+	t.Run("human mode populates brokers", func(t *testing.T) {
+		t.Setenv("SCION_CLI_MODE", "human")
+		called = 0
+		res := map[string]interface{}{}
+		addProjectBrokersJSON(context.Background(), client, "proj-1", res)
+		assert.Equal(t, 1, called)
+		assert.Contains(t, res, "brokers")
+		assert.NotContains(t, res, "brokersError")
 	})
 }
 
@@ -2576,6 +2732,16 @@ func TestFormatAgentLastActivity(t *testing.T) {
 			expected: "harness error, 2m ago",
 		},
 		{
+			name:     "quota_exhausted shows its reason and retry-after",
+			agent:    api.AgentInfo{Activity: "quota_exhausted", Detail: &api.AgentDetail{Message: "model API: 429 TPM (retry after 5m)"}},
+			expected: "quota exhausted: model API: 429 TPM (retry after 5m), 2m ago",
+		},
+		{
+			name:     "quota_exhausted without a reason",
+			agent:    api.AgentInfo{Activity: "quota_exhausted"},
+			expected: "quota exhausted, 2m ago",
+		},
+		{
 			name:     "stalled shows the activity it stalled from",
 			agent:    api.AgentInfo{Activity: "stalled", StalledFromActivity: "executing"},
 			expected: "stalled (was executing), 2m ago",
@@ -2638,6 +2804,33 @@ func TestHubclientAgent_DecodesStalledFromActivity(t *testing.T) {
 	var a hubclient.Agent
 	require.NoError(t, json.Unmarshal([]byte(`{"slug":"a","activity":"stalled","stalledFromActivity":"working"}`), &a))
 	assert.Equal(t, "working", a.StalledFromActivity)
+}
+
+func TestHubAgentToAgentInfo_LastReincarnatedAt(t *testing.T) {
+	ts := time.Date(2026, 11, 28, 11, 15, 0, 0, time.UTC)
+
+	var decoded hubclient.Agent
+	require.NoError(t, json.Unmarshal([]byte(`{"slug":"a","lastReincarnatedAt":"2026-11-28T11:15:00Z"}`), &decoded))
+	require.NotNil(t, decoded.LastReincarnatedAt)
+	assert.True(t, decoded.LastReincarnatedAt.Equal(ts))
+
+	info := hubAgentToAgentInfo(decoded)
+	require.NotNil(t, info.LastReincarnatedAt)
+	assert.True(t, info.LastReincarnatedAt.Equal(ts))
+
+	raw, err := json.Marshal(info)
+	require.NoError(t, err)
+	var m map[string]any
+	require.NoError(t, json.Unmarshal(raw, &m))
+	assert.Equal(t, ts.Format(time.RFC3339), m["lastReincarnatedAt"])
+
+	// Never-reincarnated agent omits lastReincarnatedAt from JSON.
+	rawNever, err := json.Marshal(hubAgentToAgentInfo(hubclient.Agent{Slug: "b"}))
+	require.NoError(t, err)
+	var mNever map[string]any
+	require.NoError(t, json.Unmarshal(rawNever, &mNever))
+	_, has := mNever["lastReincarnatedAt"]
+	assert.False(t, has)
 }
 
 func TestDisplayAgents_SuspendedRetainedActivity(t *testing.T) {

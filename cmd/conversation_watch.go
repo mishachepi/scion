@@ -54,7 +54,6 @@ var (
 	convWatchFilter       string
 	convWatchLimit        int
 	convWatchTimeout      time.Duration
-	convWatchJSON         bool
 )
 
 // watchExitError carries a specific non-zero exit code for conversation watch
@@ -122,7 +121,6 @@ func init() {
 	conversationWatchCmd.Flags().StringVar(&convWatchFilter, "filter", "others", "Message filter: others, all, or addressed")
 	conversationWatchCmd.Flags().IntVar(&convWatchLimit, "limit", 50, "Maximum number of messages to return (1-200)")
 	conversationWatchCmd.Flags().DurationVar(&convWatchTimeout, "timeout", 0, "Total time budget (0 means wait indefinitely)")
-	conversationWatchCmd.Flags().BoolVar(&convWatchJSON, "json", false, "Output as compact JSON (single object in --once mode, NDJSON in stream mode)")
 }
 
 type watchParams struct {
@@ -157,12 +155,12 @@ func runConversationWatch(cmd *cobra.Command, args []string) error {
 		return newUsageError("invalid --timeout %s: must be non-negative", convWatchTimeout)
 	}
 
-	jsonOut := convWatchJSON || isJSONOutput()
+	jsonOut := isJSONOutput()
 	if jsonOut {
 		outputFormat = "json"
 	}
 
-	_, client, err := requireHubClient()
+	settings, client, err := requireHubClient()
 	if err != nil {
 		return err
 	}
@@ -174,7 +172,7 @@ func runConversationWatch(cmd *cobra.Command, args []string) error {
 	defer stop()
 
 	resolveCtx, resolveCancel := context.WithTimeout(sigCtx, 30*time.Second)
-	conversationID, err := resolveConversationRef(resolveCtx, client, args[0])
+	conversationID, err := resolveConversationRef(resolveCtx, client, optionalProjectID(settings), args[0])
 	resolveCancel()
 	if err != nil {
 		if errors.Is(sigCtx.Err(), context.Canceled) {
@@ -535,14 +533,27 @@ func writeWatchOnceTimeout(params watchParams, nextCursor string, truncated bool
 
 func writeWatchEventPlain(stdout io.Writer, evt hubclient.WatchEvent) error {
 	ts := clitime.Format(evt.OccurredAt, clitime.Full)
-	sender, recipient, body := "", "", ""
-	if evt.Data != nil {
-		sender = evt.Data.Sender
-		recipient = evt.Data.Recipient
-		body = evt.Data.Msg
-	}
-	if _, err := fmt.Fprintf(stdout, "[%s] %s -> %s\n%s\n", ts, sender, recipient, body); err != nil {
-		return err
+	if isReactionHistoryMessage(evt.Data) {
+		if _, err := fmt.Fprintf(stdout, "[%s] %s\n", ts, formatReactionHistoryLine(evt.Data)); err != nil {
+			return err
+		}
+	} else {
+		sender, recipient, body := "", "", ""
+		if evt.Data != nil {
+			sender = evt.Data.Sender
+			recipient = evt.Data.Recipient
+			body = evt.Data.Msg
+		}
+		if _, err := fmt.Fprintf(stdout, "[%s] %s -> %s\n%s\n", ts, sender, recipient, body); err != nil {
+			return err
+		}
+		if evt.Data != nil {
+			if summary := formatReactionSummaryLine(evt.Data.Reactions); summary != "" {
+				if _, err := fmt.Fprintf(stdout, "  %s\n", summary); err != nil {
+					return err
+				}
+			}
+		}
 	}
 	if flusher, ok := stdout.(interface{ Flush() error }); ok {
 		return flusher.Flush()

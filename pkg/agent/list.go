@@ -55,8 +55,7 @@ import (
 //   - Any other key (for example agent_id, assigned only at start) is unknown
 //     to a created agent and never matches.
 //
-// The scan runs only when filter carries scion.project_path, or when filter
-// is empty or only {scion.agent: true} (the current and global projects).
+// The scan runs only when filter carries scion.project_path.
 func (m *AgentManager) List(ctx context.Context, filter map[string]string) ([]api.AgentInfo, error) {
 	agents, err := m.listRuntime(ctx, filter)
 	if err != nil {
@@ -66,19 +65,8 @@ func (m *AgentManager) List(ctx context.Context, filter map[string]string) ([]ap
 	// Also find "created" agents that don't have a container yet. An explicit
 	// project path identifies which local project directory to scan.
 	var projectsToScan []string
-	projectPath := filter["scion.project_path"]
-	if projectPath != "" {
+	if projectPath := filter["scion.project_path"]; projectPath != "" {
 		projectsToScan = append(projectsToScan, projectPath)
-	} else if len(filter) == 0 || (len(filter) == 1 && filter["scion.agent"] == "true") {
-		// Default: scan current resolved project dir and global dir
-		pd, _ := config.GetResolvedProjectDir("")
-		if pd != "" {
-			projectsToScan = append(projectsToScan, pd)
-		}
-		gd, _ := config.GetGlobalDir()
-		if gd != "" && gd != pd {
-			projectsToScan = append(projectsToScan, gd)
-		}
 	}
 
 	runningNames := make(map[string]bool)
@@ -103,7 +91,6 @@ func (m *AgentManager) List(ctx context.Context, filter map[string]string) ([]ap
 			// layouts (see .design/hub-shared-workspace-isolation.md) since
 			// the runtime label set doesn't carry the workspace mode.
 			agentDir := config.ResolveAgentDir(agents[i].ProjectPath, agents[i].Name)
-			scionJSON := filepath.Join(agentDir, "scion-agent.json")
 			agentHome := config.GetAgentHomePath(agents[i].ProjectPath, agents[i].Name)
 			agentInfoJSON := filepath.Join(agentHome, "agent-info.json")
 			terminalPhase := terminalRuntimePhase(agents[i])
@@ -124,9 +111,10 @@ func (m *AgentManager) List(ctx context.Context, filter map[string]string) ([]ap
 				var info api.AgentInfo
 				if err := json.Unmarshal(data, &info); err == nil {
 					parsedInfo = &info
-					if terminalPhase == "" {
+					if terminalPhase == "" && runtimePhases[agents[i].Name] != string(state.PhaseSuspended) {
 						agents[i].Phase = info.Phase
 						agents[i].Activity = info.Activity
+						agents[i].InitRunID = info.InitRunID
 					}
 					if agents[i].Template == "" {
 						agents[i].Template = info.Template
@@ -140,6 +128,7 @@ func (m *AgentManager) List(ctx context.Context, filter map[string]string) ([]ap
 			if terminalPhase != "" {
 				agents[i].Phase = terminalPhase
 				agents[i].Activity = ""
+				agents[i].InitRunID = ""
 				// Best-effort convergence: only persist if on-disk state
 				// differs from the terminal phase we want to record.
 				// An owned manager writes only under a trusted project path.
@@ -193,7 +182,7 @@ func (m *AgentManager) List(ctx context.Context, filter map[string]string) ([]ap
 			}
 
 			// Then load scion-agent.json for legacy support or missing fields
-			if data, err := os.ReadFile(scionJSON); err == nil {
+			if data, err := ReadAgentConfigFile(agentDir); err == nil {
 				var cfg api.ScionConfig
 				if err := json.Unmarshal(data, &cfg); err == nil && cfg.Info != nil {
 					if agents[i].Phase == "" {
@@ -222,7 +211,7 @@ func (m *AgentManager) List(ctx context.Context, filter map[string]string) ([]ap
 		isContainerRunning := runtimePhase == string(state.PhaseRunning)
 		isContainerStopped := runtimePhase == string(state.PhaseStopped) || runtimePhase == string(state.PhaseError)
 
-		if isContainerRunning && agents[i].Phase == string(state.PhaseStopped) {
+		if isContainerRunning && (agents[i].Phase == string(state.PhaseStopped) || agents[i].Phase == string(state.PhaseSuspended)) {
 			agents[i].Phase = string(state.PhaseRunning)
 		}
 		if isContainerStopped {
@@ -267,6 +256,14 @@ func (m *AgentManager) List(ctx context.Context, filter map[string]string) ([]ap
 			agents[i].Phase = string(state.PhaseStarting)
 			agents[i].Activity = ""
 		}
+		// A runtime that reports "suspended" (e.g. a natively checkpointed
+		// Substrate microVM) is authoritative over a stale "running" phase or
+		// activity in host-side agent-info.json, without mutating agent-info.json
+		// on disk while the checkpointed entry lives.
+		if runtimePhase == string(state.PhaseSuspended) && !startFailed {
+			agents[i].Phase = string(state.PhaseSuspended)
+			agents[i].Activity = ""
+		}
 	}
 
 	for _, gp := range projectsToScan {
@@ -297,7 +294,6 @@ func (m *AgentManager) List(ctx context.Context, filter map[string]string) ([]ap
 
 				// Check scion-agent.json and home/agent-info.json
 				agentDir := filepath.Join(agentsDir, e.Name())
-				agentScionJSON := filepath.Join(agentDir, "scion-agent.json")
 				agentHome := config.GetAgentHomePath(gp, e.Name())
 				agentInfoJSON := filepath.Join(agentHome, "agent-info.json")
 
@@ -312,8 +308,10 @@ func (m *AgentManager) List(ctx context.Context, filter map[string]string) ([]ap
 				}
 
 				// Fallback to scion-agent.json if info is missing (legacy)
+				hasConfigFile := false
 				if info == nil {
-					if data, err := os.ReadFile(agentScionJSON); err == nil {
+					if data, err := ReadAgentConfigFile(agentDir); err == nil {
+						hasConfigFile = true
 						var cfg api.ScionConfig
 						if err := json.Unmarshal(data, &cfg); err == nil {
 							info = cfg.Info
@@ -321,10 +319,10 @@ func (m *AgentManager) List(ctx context.Context, filter map[string]string) ([]ap
 					}
 				}
 
-				// If we still have no info, check if scion-agent.json exists at all to confirm it's an agent
+				// If we still have no info, check if scion-agent.json was readable to confirm it's an agent
 				// but we can't report much.
 				if info == nil {
-					if _, err := os.Stat(agentScionJSON); err == nil {
+					if hasConfigFile {
 						// It's an agent directory but we can't read info.
 						// Maybe report minimal info?
 						info = &api.AgentInfo{
@@ -483,7 +481,7 @@ func terminalRuntimePhase(agent api.AgentInfo) string {
 	case state.PhaseStopped, state.PhaseError, state.PhaseHalted:
 		return agent.Phase
 	case state.PhaseCreated, state.PhaseProvisioning, state.PhaseCloning,
-		state.PhaseStarting, state.PhaseRunning, state.PhaseStopping:
+		state.PhaseStarting, state.PhaseRunning, state.PhaseStopping, state.PhaseSuspended:
 		return ""
 	}
 	if agent.Phase != scionruntime.LegacyAgentPhaseEnded {

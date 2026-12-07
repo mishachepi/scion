@@ -22,6 +22,14 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
+func firstTriggerAction(tr store.Trigger) store.TriggerAction {
+	actions, err := triggerActions(tr)
+	if err != nil || len(actions) == 0 {
+		return store.TriggerAction{Type: tr.ActionType, Payload: tr.ActionPayload}
+	}
+	return actions[0]
+}
+
 // fireScheduledActionForTest runs a scheduled event through the native fire
 // core (Server.fireActionWithRawError) using the registered FireAction (or the
 // default built-in action for actionType on bare test servers that did not call
@@ -168,7 +176,7 @@ func authorizeDispatchAgentForTest(ctx context.Context, srv *Server, evt store.S
 		_ = json.Unmarshal([]byte(evt.Payload), &p)
 	}
 	rec := scheduledRecordedAuthority(evt)
-	if _, _, err := srv.authorizeDispatchAgentFire(ctx, evt.ProjectID, evt.ID, rec.DefinitionKind, auth, identity, AgentRole(p.AgentRole), p.NoAuth); err != nil {
+	if _, _, err := srv.authorizeDispatchAgentFire(ctx, evt.ProjectID, evt.ID, rec.DefinitionKind, auth, identity, AgentRole(p.AgentRole), p.NoAuth, "", ""); err != nil {
 		return testDispatchCreator{}, err
 	}
 	return testDispatchCreator{

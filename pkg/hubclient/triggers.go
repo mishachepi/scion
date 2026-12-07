@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"time"
@@ -40,6 +41,12 @@ type WebhookEndpointService interface {
 	// List returns webhook endpoints matching the filter criteria.
 	List(ctx context.Context, opts *ListWebhookEndpointsOptions) (*ListWebhookEndpointsResponse, error)
 
+	// Update updates a webhook endpoint's mutable settings (description, status,
+	// agent binding, auth/replay/rate/body limits).
+	Update(ctx context.Context, id string, req *UpdateWebhookEndpointRequest) (*WebhookEndpoint, error)
+
+	// RotateSecret rotates a webhook endpoint's signing secret, returning the new secret once.
+	RotateSecret(ctx context.Context, id string) (*WebhookEndpointRotated, error)
 	// Delete deletes a webhook endpoint and pauses its active dependent triggers.
 	Delete(ctx context.Context, id string) error
 }
@@ -72,12 +79,31 @@ type TriggerService interface {
 
 	// Render compiles and renders all template slots of a trigger against a stored event without firing.
 	Render(ctx context.Context, id, eventID string) (*TriggerRenderResponse, error)
+
+	// Simulate dry-run evaluates triggers against a stored event without firing, claiming, or enqueuing.
+	Simulate(ctx context.Context, req *SimulateTriggersRequest) (*SimulateTriggersResponse, error)
+
+	// Dialects returns the admitted-dialect capability list for authoring new trigger match rules.
+	Dialects(ctx context.Context) ([]TriggerDialectCapability, error)
+
+	// CreateChatBinding binds a group/topic conversation as a chat trigger source.
+	CreateChatBinding(ctx context.Context, conversationID string) (*ChatTriggerBinding, error)
+
+	// ListChatBindings lists bound conversations for the project's chat trigger source.
+	ListChatBindings(ctx context.Context) (*ListChatTriggerBindingsResponse, error)
+
+	// DeleteChatBinding unbinds a conversation from the project's chat trigger source.
+	DeleteChatBinding(ctx context.Context, idOrConversationID string) error
 }
 
 // TriggerEventService handles read-only trigger event operations scoped to a project.
 type TriggerEventService interface {
 	// Get retrieves a trigger event by ID, including headers and JSON payload.
 	Get(ctx context.Context, id string) (*TriggerEventDetail, error)
+
+	// GetPayload streams the raw JSON payload for a trigger event (GET .../trigger-events/{id}?payload=1).
+	// Callers must close the returned io.ReadCloser.
+	GetPayload(ctx context.Context, id string) (io.ReadCloser, error)
 
 	// List returns trigger events matching the filter criteria.
 	List(ctx context.Context, opts *ListTriggerEventsOptions) (*ListTriggerEventsResponse, error)
@@ -121,30 +147,91 @@ type WebhookEndpointDefaultTriggerSpec struct {
 	Wake      bool   `json:"wake,omitempty"`
 }
 
+// WebhookEndpointRateLimitSpec configures per-endpoint ingress token-bucket limits.
+type WebhookEndpointRateLimitSpec struct {
+	PerSecond int `json:"perSecond,omitempty"`
+	Burst     int `json:"burst,omitempty"`
+}
+
+// WebhookEndpointRoutingHints configures optional RFC 6901 JSON pointers for
+// extracting event type, subject, and dedup key from a verified webhook body.
+type WebhookEndpointRoutingHints struct {
+	TypePath    string `json:"typePath,omitempty"`
+	SubjectPath string `json:"subjectPath,omitempty"`
+	DedupPath   string `json:"dedupPath,omitempty"`
+}
+
+// WebhookEndpointRoutingHintsPatch supports partial PATCH updates of routing hints.
+type WebhookEndpointRoutingHintsPatch struct {
+	TypePath    *string `json:"typePath,omitempty"`
+	SubjectPath *string `json:"subjectPath,omitempty"`
+	DedupPath   *string `json:"dedupPath,omitempty"`
+}
+
 // CreateWebhookEndpointRequest is the client-side request for creating a webhook endpoint.
 type CreateWebhookEndpointRequest struct {
-	Name           string                             `json:"name"`
-	Description    string                             `json:"description,omitempty"`
-	SignatureMode  string                             `json:"signatureMode,omitempty"`
-	DefaultTrigger *WebhookEndpointDefaultTriggerSpec `json:"defaultTrigger,omitempty"`
+	Name                string                             `json:"name"`
+	Description         string                             `json:"description,omitempty"`
+	AuthMode            string                             `json:"auth,omitempty"`
+	AllowProjectAgents  bool                               `json:"allowProjectAgents,omitempty"`
+	SignatureMode       string                             `json:"signatureMode,omitempty"`
+	RoutingHints        *WebhookEndpointRoutingHints       `json:"routingHints,omitempty"`
+	MaxBodyBytes        int                                `json:"maxBodyBytes,omitempty"`
+	RateLimit           *WebhookEndpointRateLimitSpec      `json:"rateLimit,omitempty"`
+	ReplayWindowSeconds int                                `json:"replayWindowSeconds,omitempty"`
+	BoundAgentID        string                             `json:"boundAgentId,omitempty"`
+	BoundLifetime       string                             `json:"boundLifetime,omitempty"`
+	DefaultTrigger      *WebhookEndpointDefaultTriggerSpec `json:"defaultTrigger,omitempty"`
+	Trigger             *WebhookEndpointDefaultTriggerSpec `json:"trigger,omitempty"`
+}
+
+// UpdateWebhookEndpointRequest is the client-side request for PATCH /webhook-endpoints/{id}.
+type UpdateWebhookEndpointRequest struct {
+	Description         *string                           `json:"description,omitempty"`
+	Status              *string                           `json:"status,omitempty"`
+	BoundAgentID        *string                           `json:"boundAgentId,omitempty"`
+	BoundLifetime       *string                           `json:"boundLifetime,omitempty"`
+	AuthMode            *string                           `json:"auth,omitempty"`
+	AllowProjectAgents  *bool                             `json:"allowProjectAgents,omitempty"`
+	SignatureMode       *string                           `json:"signatureMode,omitempty"`
+	RoutingHints        *WebhookEndpointRoutingHintsPatch `json:"routingHints,omitempty"`
+	MaxBodyBytes        *int                              `json:"maxBodyBytes,omitempty"`
+	RateLimit           *WebhookEndpointRateLimitSpec     `json:"rateLimit,omitempty"`
+	ReplayWindowSeconds *int                              `json:"replayWindowSeconds,omitempty"`
+}
+
+// WebhookEndpointBoundAgent identifies the agent a webhook endpoint is bound to.
+type WebhookEndpointBoundAgent struct {
+	ID   string `json:"id"`
+	Name string `json:"name,omitempty"`
 }
 
 // WebhookEndpoint represents a webhook endpoint returned by GET and LIST routes.
 type WebhookEndpoint struct {
-	ID             string     `json:"id"`
-	ProjectID      string     `json:"projectId"`
-	Name           string     `json:"name"`
-	Description    string     `json:"description,omitempty"`
-	URL            string     `json:"url"`
-	SignatureMode  string     `json:"signatureMode"`
-	SecretVersion  int        `json:"secretVersion"`
-	Status         string     `json:"status"`
-	LastReceivedAt *time.Time `json:"lastReceivedAt,omitempty"`
-	ReceiveCount   int        `json:"receiveCount"`
-	RejectCount    int        `json:"rejectCount"`
-	CreatedBy      string     `json:"createdBy,omitempty"`
-	CreatedAt      time.Time  `json:"createdAt"`
-	UpdatedAt      time.Time  `json:"updatedAt"`
+	ID                  string                        `json:"id"`
+	ProjectID           string                        `json:"projectId"`
+	Name                string                        `json:"name"`
+	Description         string                        `json:"description,omitempty"`
+	URL                 string                        `json:"url"`
+	AuthMode            string                        `json:"auth"`
+	AllowProjectAgents  bool                          `json:"allowProjectAgents,omitempty"`
+	SignatureMode       string                        `json:"signatureMode"`
+	RoutingHints        *WebhookEndpointRoutingHints  `json:"routingHints,omitempty"`
+	MaxBodyBytes        int                           `json:"maxBodyBytes"`
+	RateLimit           *WebhookEndpointRateLimitSpec `json:"rateLimit,omitempty"`
+	ReplayWindowSeconds int                           `json:"replayWindowSeconds"`
+	SecretVersion       int                           `json:"secretVersion"`
+	SecretRotatedAt     *time.Time                    `json:"secretRotatedAt,omitempty"`
+	ConfigVersion       int                           `json:"configVersion"`
+	Status              string                        `json:"status"`
+	BoundAgent          *WebhookEndpointBoundAgent    `json:"boundAgent,omitempty"`
+	BoundLifetime       string                        `json:"boundLifetime,omitempty"`
+	LastReceivedAt      *time.Time                    `json:"lastReceivedAt,omitempty"`
+	ReceiveCount        int                           `json:"receiveCount"`
+	RejectCount         int                           `json:"rejectCount"`
+	CreatedBy           string                        `json:"createdBy,omitempty"`
+	CreatedAt           time.Time                     `json:"createdAt"`
+	UpdatedAt           time.Time                     `json:"updatedAt"`
 }
 
 // WebhookEndpointCreated is returned once when creating a webhook endpoint.
@@ -155,11 +242,19 @@ type WebhookEndpointCreated struct {
 	Trigger   *Trigger `json:"trigger,omitempty"`
 }
 
+// WebhookEndpointRotated is returned once when rotating a webhook endpoint's secret.
+type WebhookEndpointRotated struct {
+	WebhookEndpoint
+	Secret             string    `json:"secret"`
+	GraceWindowExpires time.Time `json:"graceWindowExpires,omitzero"`
+}
+
 // ListWebhookEndpointsOptions configures webhook endpoint listing.
 type ListWebhookEndpointsOptions struct {
-	Name   string
-	Status string
-	Page   apiclient.PageOptions
+	Name         string
+	Status       string
+	BoundAgentID string
+	Page         apiclient.PageOptions
 }
 
 // ListWebhookEndpointsResponse is the response from listing webhook endpoints.
@@ -202,26 +297,42 @@ type TriggerMatchPatchSpec struct {
 	Form    *json.RawMessage        `json:"form,omitempty"`
 }
 
+// DispatchAgentAckComment configures an optional GitHub acknowledgement comment
+// posted after a dispatch_agent trigger fire succeeds (Stage 3 §7.2).
+type DispatchAgentAckComment struct {
+	Body string `json:"body"`
+}
+
 // TriggerActionSpec holds the action executed when a trigger matches.
 type TriggerActionSpec struct {
-	Type          string            `json:"type"`
-	AgentID       string            `json:"agentId,omitempty"`
-	AgentName     string            `json:"agentName,omitempty"`
-	Message       string            `json:"message,omitempty"`
-	Interrupt     bool              `json:"interrupt,omitempty"`
-	Plain         bool              `json:"plain,omitempty"`
-	Wake          bool              `json:"wake,omitempty"`
-	NameConflict  string            `json:"nameConflict,omitempty"`
-	Template      string            `json:"template,omitempty"`
-	Task          string            `json:"task,omitempty"`
-	Branch        string            `json:"branch,omitempty"`
-	Labels        map[string]string `json:"labels,omitempty"`
-	Ephemeral     bool              `json:"ephemeral,omitempty"`
-	GithubToken   string            `json:"githubToken,omitempty"`
-	AgentRole     string            `json:"agentRole,omitempty"`
-	ReuseMessage  string            `json:"reuseMessage,omitempty"`
-	UntrustedVars []string          `json:"untrustedVars,omitempty"`
-	NoAuth        bool              `json:"noAuth,omitempty"`
+	Type               string                   `json:"type"`
+	AgentID            string                   `json:"agentId,omitempty"`
+	AgentName          string                   `json:"agentName,omitempty"`
+	Message            string                   `json:"message,omitempty"`
+	Interrupt          bool                     `json:"interrupt,omitempty"`
+	Plain              bool                     `json:"plain,omitempty"`
+	Wake               bool                     `json:"wake,omitempty"`
+	Offline            string                   `json:"offline,omitempty"`
+	QueueTTLSeconds    int                      `json:"queueTtlSeconds,omitempty"`
+	NameConflict       string                   `json:"nameConflict,omitempty"`
+	Template           string                   `json:"template,omitempty"`
+	Task               string                   `json:"task,omitempty"`
+	Branch             string                   `json:"branch,omitempty"`
+	Labels             map[string]string        `json:"labels,omitempty"`
+	Ephemeral          bool                     `json:"ephemeral,omitempty"`
+	GithubToken        string                   `json:"githubToken,omitempty"`
+	AgentRole          string                   `json:"agentRole,omitempty"`
+	AgentRoleSource    string                   `json:"agentRoleSource,omitempty"`
+	EffectiveAgentRole string                   `json:"effectiveAgentRole,omitempty"`
+	ReuseMessage       string                   `json:"reuseMessage,omitempty"`
+	AckComment         *DispatchAgentAckComment `json:"ackComment,omitempty"`
+	UntrustedVars      []string                 `json:"untrustedVars,omitempty"`
+	NoAuth             bool                     `json:"noAuth,omitempty"`
+
+	// github.comment action fields (Stage 3 §7.1).
+	Body          string `json:"body,omitempty"`
+	Target        string `json:"target,omitempty"`
+	ReplyInThread bool   `json:"replyInThread,omitempty"`
 
 	// exec action fields (Stage 2 P8, ptone/scion#8241).
 	Command           []string `json:"command,omitempty"`
@@ -240,9 +351,8 @@ type TriggerRenderUsedVar struct {
 
 // TriggerRenderSlotResult holds the rendered text and used variables for one slot.
 type TriggerRenderSlotResult struct {
-	Rendered   string                 `json:"rendered"`
-	Used       []TriggerRenderUsedVar `json:"used"`
-	Templating string                 `json:"templating,omitempty"`
+	Rendered string                 `json:"rendered"`
+	Used     []TriggerRenderUsedVar `json:"used"`
 }
 
 // TriggerRenderSlots holds rendered slot outputs keyed by slot name.
@@ -266,9 +376,12 @@ type TriggerRenderError struct {
 
 // TriggerRenderResponse is the response from POST /triggers/{id}/render?eventId=<id>.
 type TriggerRenderResponse struct {
-	Slots  TriggerRenderSlots   `json:"slots"`
-	Errors []TriggerRenderError `json:"errors"`
-	Notes  []string             `json:"notes,omitempty"`
+	Slots              TriggerRenderSlots   `json:"slots"`
+	Errors             []TriggerRenderError `json:"errors"`
+	Notes              []string             `json:"notes,omitempty"`
+	EffectiveAgentRole string               `json:"effectiveAgentRole,omitempty"`
+	StoredAgentRole    string               `json:"storedAgentRole,omitempty"`
+	AgentRoleSource    string               `json:"agentRoleSource,omitempty"`
 }
 
 // TriggerSubjectSpec configures per-subject handling for a trigger.
@@ -287,49 +400,94 @@ type TriggerSubjectPatchSpec struct {
 	CoalesceWindow *string `json:"coalesce_window,omitempty"`
 }
 
+// TriggerNotifySpec configures failure notifications on a trigger definition
+// (Stage 2 §10).
+type TriggerNotifySpec struct {
+	OnOutcomes []string `json:"onOutcomes,omitempty"`
+	UserNotice *bool    `json:"userNotice,omitempty"`
+	AgentID    string   `json:"agentId,omitempty"`
+	AgentName  string   `json:"agentName,omitempty"`
+}
+
+// TriggerNotifyPatchSpec holds partial updates to a trigger's notify block.
+type TriggerNotifyPatchSpec struct {
+	OnOutcomes *[]string `json:"onOutcomes,omitempty"`
+	UserNotice *bool     `json:"userNotice,omitempty"`
+	AgentID    *string   `json:"agentId,omitempty"`
+	AgentName  *string   `json:"agentName,omitempty"`
+}
+
+// TriggerLintWarning is an advisory authoring warning returned by the Hub on
+// trigger create/update (e.g. dyn() on a declared object type).
+type TriggerLintWarning struct {
+	Slot    string `json:"slot"`
+	Element int    `json:"element,omitempty"`
+	Code    string `json:"code"`
+	Line    int    `json:"line,omitempty"`
+	Column  int    `json:"column,omitempty"`
+	Message string `json:"message"`
+}
+
 // Trigger represents a trigger definition returned by the Hub API.
 type Trigger struct {
-	ID                    string             `json:"id"`
-	ProjectID             string             `json:"projectId"`
-	Name                  string             `json:"name"`
-	Description           string             `json:"description,omitempty"`
-	Source                TriggerSourceSpec  `json:"source"`
-	Match                 TriggerMatchSpec   `json:"match"`
-	Action                TriggerActionSpec  `json:"action"`
-	Subject               TriggerSubjectSpec `json:"subject"`
-	Status                string             `json:"status"`
-	StatusReason          string             `json:"statusReason,omitempty"`
-	AuthorizationRevision int                `json:"authorizationRevision"`
-	LastFireAt            *time.Time         `json:"lastFireAt,omitempty"`
-	LastFireStatus        string             `json:"lastFireStatus,omitempty"`
-	LastFireError         string             `json:"lastFireError,omitempty"`
-	FireCount             int                `json:"fireCount"`
-	ErrorCount            int                `json:"errorCount"`
-	CreatedBy             string             `json:"createdBy,omitempty"`
-	CreatedAt             time.Time          `json:"createdAt"`
-	UpdatedAt             time.Time          `json:"updatedAt"`
+	ID                      string               `json:"id"`
+	ProjectID               string               `json:"projectId"`
+	Name                    string               `json:"name"`
+	Description             string               `json:"description,omitempty"`
+	Source                  TriggerSourceSpec    `json:"source"`
+	Match                   TriggerMatchSpec     `json:"match"`
+	Action                  TriggerActionSpec    `json:"action"`
+	Actions                 []TriggerActionSpec  `json:"actions"`
+	ActionsBroken           bool                 `json:"actionsBroken,omitempty"`
+	Subject                 TriggerSubjectSpec   `json:"subject"`
+	MaxFiresPerMinute       int                  `json:"maxFiresPerMinute,omitempty"`
+	MaxConcurrentDispatches int                  `json:"maxConcurrentDispatches,omitempty"`
+	IncludeAgentMessages    bool                 `json:"includeAgentMessages,omitempty"`
+	Notify                  *TriggerNotifySpec   `json:"notify,omitempty"`
+	Status                  string               `json:"status"`
+	StatusReason            string               `json:"statusReason,omitempty"`
+	AuthorizationRevision   int                  `json:"authorizationRevision"`
+	LastFireAt              *time.Time           `json:"lastFireAt,omitempty"`
+	LastFireStatus          string               `json:"lastFireStatus,omitempty"`
+	LastFireError           string               `json:"lastFireError,omitempty"`
+	FireCount               int                  `json:"fireCount"`
+	ErrorCount              int                  `json:"errorCount"`
+	Warnings                []TriggerLintWarning `json:"warnings,omitempty"`
+	CreatedBy               string               `json:"createdBy,omitempty"`
+	CreatedAt               time.Time            `json:"createdAt"`
+	UpdatedAt               time.Time            `json:"updatedAt"`
 }
 
 // CreateTriggerRequest is the client-side request for creating a trigger.
 type CreateTriggerRequest struct {
-	Name        string              `json:"name"`
-	Description string              `json:"description,omitempty"`
-	Source      TriggerSourceSpec   `json:"source"`
-	Match       *TriggerMatchSpec   `json:"match,omitempty"`
-	Action      TriggerActionSpec   `json:"action"`
-	Subject     *TriggerSubjectSpec `json:"subject,omitempty"`
+	Name                    string              `json:"name"`
+	Description             string              `json:"description,omitempty"`
+	Source                  TriggerSourceSpec   `json:"source"`
+	Match                   *TriggerMatchSpec   `json:"match,omitempty"`
+	Action                  TriggerActionSpec   `json:"action,omitzero"`
+	Actions                 []TriggerActionSpec `json:"actions,omitempty"`
+	Subject                 *TriggerSubjectSpec `json:"subject,omitempty"`
+	MaxFiresPerMinute       int                 `json:"maxFiresPerMinute,omitempty"`
+	MaxConcurrentDispatches int                 `json:"maxConcurrentDispatches,omitempty"`
+	IncludeAgentMessages    bool                `json:"includeAgentMessages,omitempty"`
+	Notify                  *TriggerNotifySpec  `json:"notify,omitempty"`
 }
 
 // UpdateTriggerRequest is the client-side request for updating a trigger.
 type UpdateTriggerRequest struct {
-	Name             *string                  `json:"name,omitempty"`
-	Description      *string                  `json:"description,omitempty"`
-	Source           *TriggerSourceSpec       `json:"source,omitempty"`
-	Match            *TriggerMatchPatchSpec   `json:"match,omitempty"`
-	Action           *TriggerActionSpec       `json:"action,omitempty"`
-	Subject          *TriggerSubjectPatchSpec `json:"subject,omitempty"`
-	ExpectedRevision *int                     `json:"expectedRevision,omitempty"`
-	IfMatch          string                   `json:"-"`
+	Name                    *string                  `json:"name,omitempty"`
+	Description             *string                  `json:"description,omitempty"`
+	Source                  *TriggerSourceSpec       `json:"source,omitempty"`
+	Match                   *TriggerMatchPatchSpec   `json:"match,omitempty"`
+	Action                  *TriggerActionSpec       `json:"action,omitempty"`
+	Actions                 *[]TriggerActionSpec     `json:"actions,omitempty"`
+	Subject                 *TriggerSubjectPatchSpec `json:"subject,omitempty"`
+	MaxFiresPerMinute       *int                     `json:"maxFiresPerMinute,omitempty"`
+	MaxConcurrentDispatches *int                     `json:"maxConcurrentDispatches,omitempty"`
+	IncludeAgentMessages    *bool                    `json:"includeAgentMessages,omitempty"`
+	Notify                  *TriggerNotifyPatchSpec  `json:"notify,omitempty"`
+	ExpectedRevision        *int                     `json:"expectedRevision,omitempty"`
+	IfMatch                 string                   `json:"-"`
 }
 
 // ListTriggersOptions configures trigger listing.
@@ -375,15 +533,21 @@ type TriggerFire struct {
 	TriggerID      string            `json:"triggerId"`
 	EventID        string            `json:"eventId"`
 	ProjectID      string            `json:"projectId"`
+	ActionIndex    int               `json:"actionIndex"`
+	ActionType     string            `json:"actionType,omitempty"`
 	Subject        string            `json:"subject,omitempty"`
 	Status         string            `json:"status"`
 	ResultRef      string            `json:"resultRef,omitempty"`
+	TargetAgentID  string            `json:"targetAgentId,omitempty"`
+	WaitUntil      *time.Time        `json:"waitUntil,omitempty"`
+	Attempts       int               `json:"attempts,omitempty"`
 	Error          string            `json:"error,omitempty"`
 	MatchedThrough string            `json:"matchedThrough,omitempty"`
 	DecidedDialect string            `json:"decidedDialect,omitempty"`
 	RuleTrace      *TriggerRuleTrace `json:"ruleTrace,omitempty"`
 	NotBefore      *time.Time        `json:"notBefore,omitempty"`
 	ExecSummary    *ExecSummary      `json:"execSummary,omitempty"`
+	Facts          json.RawMessage   `json:"facts,omitempty"`
 	StartedAt      time.Time         `json:"startedAt"`
 	FinishedAt     *time.Time        `json:"finishedAt,omitempty"`
 }
@@ -413,6 +577,7 @@ type TriggerEventSummary struct {
 	ReceivedAt   time.Time           `json:"receivedAt"`
 	Attributes   map[string]string   `json:"attributes,omitempty"`
 	Lists        map[string][]string `json:"lists,omitempty"`
+	PayloadRef   string              `json:"payloadRef,omitempty"`
 	PayloadBytes int                 `json:"payloadBytes"`
 	Status       string              `json:"status"`
 	MatchCount   int                 `json:"matchCount"`
@@ -427,6 +592,7 @@ type TriggerEventDetail struct {
 	TriggerEventSummary
 	Headers map[string]string `json:"headers,omitempty"`
 	Payload json.RawMessage   `json:"payload,omitempty"`
+	Facts   json.RawMessage   `json:"facts,omitempty"`
 }
 
 // ListTriggerEventsOptions configures trigger event listing.
@@ -472,6 +638,9 @@ func (s *webhookEndpointService) List(ctx context.Context, opts *ListWebhookEndp
 		if opts.Status != "" {
 			query.Set("status", opts.Status)
 		}
+		if opts.BoundAgentID != "" {
+			query.Set("boundAgentId", opts.BoundAgentID)
+		}
 		opts.Page.ToQuery(query)
 	}
 	resp, err := s.c.getWithQuery(ctx, s.basePath(), query, nil)
@@ -479,6 +648,22 @@ func (s *webhookEndpointService) List(ctx context.Context, opts *ListWebhookEndp
 		return nil, err
 	}
 	return apiclient.DecodeRequired[ListWebhookEndpointsResponse](resp)
+}
+
+func (s *webhookEndpointService) Update(ctx context.Context, id string, req *UpdateWebhookEndpointRequest) (*WebhookEndpoint, error) {
+	resp, err := s.c.patch(ctx, s.basePath()+"/"+url.PathEscape(id), req, nil)
+	if err != nil {
+		return nil, err
+	}
+	return apiclient.DecodeRequired[WebhookEndpoint](resp)
+}
+
+func (s *webhookEndpointService) RotateSecret(ctx context.Context, id string) (*WebhookEndpointRotated, error) {
+	resp, err := s.c.post(ctx, s.basePath()+"/"+url.PathEscape(id)+"/rotate-secret", nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	return apiclient.DecodeRequired[WebhookEndpointRotated](resp)
 }
 
 func (s *webhookEndpointService) Delete(ctx context.Context, id string) error {
@@ -493,6 +678,9 @@ func (s *triggerService) Create(ctx context.Context, req *CreateTriggerRequest) 
 	resp, err := s.c.post(ctx, s.basePath(), req, nil)
 	if err != nil {
 		return nil, err
+	}
+	if resp.StatusCode == http.StatusAccepted {
+		return nil, decodeRuleProposalSubmitted(resp)
 	}
 	return apiclient.DecodeRequired[Trigger](resp)
 }
@@ -539,6 +727,9 @@ func (s *triggerService) Update(ctx context.Context, id string, req *UpdateTrigg
 	if err != nil {
 		return nil, err
 	}
+	if resp.StatusCode == http.StatusAccepted {
+		return nil, decodeRuleProposalSubmitted(resp)
+	}
 	return apiclient.DecodeRequired[Trigger](resp)
 }
 
@@ -546,6 +737,9 @@ func (s *triggerService) Delete(ctx context.Context, id string) error {
 	resp, err := s.c.delete(ctx, s.basePath()+"/"+url.PathEscape(id), nil)
 	if err != nil {
 		return err
+	}
+	if resp.StatusCode == http.StatusAccepted {
+		return decodeRuleProposalSubmitted(resp)
 	}
 	return apiclient.CheckResponse(resp)
 }
@@ -555,6 +749,9 @@ func (s *triggerService) Pause(ctx context.Context, id string) (*Trigger, error)
 	if err != nil {
 		return nil, err
 	}
+	if resp.StatusCode == http.StatusAccepted {
+		return nil, decodeRuleProposalSubmitted(resp)
+	}
 	return apiclient.DecodeRequired[Trigger](resp)
 }
 
@@ -562,6 +759,9 @@ func (s *triggerService) Resume(ctx context.Context, id string) (*Trigger, error
 	resp, err := s.c.post(ctx, s.basePath()+"/"+url.PathEscape(id)+"/resume", nil, nil)
 	if err != nil {
 		return nil, err
+	}
+	if resp.StatusCode == http.StatusAccepted {
+		return nil, decodeRuleProposalSubmitted(resp)
 	}
 	return apiclient.DecodeRequired[Trigger](resp)
 }
@@ -576,6 +776,26 @@ func (s *triggerService) History(ctx context.Context, id string, opts *ListTrigg
 		return nil, err
 	}
 	return apiclient.DecodeRequired[ListTriggerFiresResponse](resp)
+}
+
+// TriggerDialectCapability describes whether a rule dialect is admitted for
+// authoring new trigger match rules in a project.
+type TriggerDialectCapability struct {
+	Dialect  string `json:"dialect"`
+	Admitted bool   `json:"admitted"`
+	Reason   string `json:"reason,omitempty"`
+}
+
+func (s *triggerService) Dialects(ctx context.Context) ([]TriggerDialectCapability, error) {
+	resp, err := s.c.get(ctx, s.basePath()+"/dialects", nil)
+	if err != nil {
+		return nil, err
+	}
+	out, err := apiclient.DecodeRequired[[]TriggerDialectCapability](resp)
+	if err != nil {
+		return nil, err
+	}
+	return *out, nil
 }
 
 func (s *triggerService) Render(ctx context.Context, id, eventID string) (*TriggerRenderResponse, error) {
@@ -594,12 +814,124 @@ func (s *triggerService) Render(ctx context.Context, id, eventID string) (*Trigg
 	return apiclient.DecodeRequired[TriggerRenderResponse](resp)
 }
 
+// SimulateTriggersRequest is the client-side request body for
+// POST /api/v1/projects/{projectId}/triggers/simulate.
+type SimulateTriggersRequest struct {
+	EventID       string   `json:"eventId"`
+	TriggerIDs    []string `json:"triggerIds,omitempty"`
+	IncludeValues *bool    `json:"includeValues,omitempty"`
+}
+
+// SimulateEventSummary describes the event evaluated by a simulate call.
+type SimulateEventSummary struct {
+	ID         string            `json:"id,omitempty"`
+	Type       string            `json:"type"`
+	Subject    string            `json:"subject,omitempty"`
+	Attributes map[string]string `json:"attributes,omitempty"`
+	Source     TriggerSourceSpec `json:"source"`
+	Synthetic  bool              `json:"synthetic"`
+	ReceivedAt *time.Time        `json:"receivedAt,omitempty"`
+}
+
+// CandidateTriggerRef identifies one candidate trigger in a simulate response.
+type CandidateTriggerRef struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Revision int    `json:"revision"`
+	Status   string `json:"status"`
+}
+
+// CandidateTypesResult reports whether match_types prefiltering matched the event type.
+type CandidateTypesResult struct {
+	Match bool `json:"match"`
+}
+
+// CandidateRuleElement describes one evaluated rule element in a candidate trace.
+type CandidateRuleElement struct {
+	Index      int    `json:"i"`
+	Dialect    string `json:"dialect"`
+	Class      string `json:"class"`
+	Reason     string `json:"reason,omitempty"`
+	DurationMs int64  `json:"duration_ms"`
+	Provenance string `json:"provenance,omitempty"`
+}
+
+// CandidateSubjectTrace reports the derived fire subject and subject-policy preview.
+type CandidateSubjectTrace struct {
+	Value   string `json:"value,omitempty"`
+	Mode    string `json:"mode,omitempty"`
+	Preview string `json:"preview,omitempty"`
+	AgentID string `json:"agent_id,omitempty"`
+}
+
+// CandidateActionTrace reports per-action validation and authority checks.
+type CandidateActionTrace struct {
+	Index     int    `json:"index"`
+	Type      string `json:"type"`
+	Validate  string `json:"validate"`
+	Authority string `json:"authority,omitempty"`
+	Note      string `json:"note,omitempty"`
+}
+
+// CandidateLimitsTrace reports read-only rate and concurrency limit previews.
+type CandidateLimitsTrace struct {
+	Rate        string `json:"rate,omitempty"`
+	Concurrency string `json:"concurrency,omitempty"`
+}
+
+// CandidateTrace is one candidate trigger's dry-run evaluation trace.
+type CandidateTrace struct {
+	Trigger        CandidateTriggerRef    `json:"trigger"`
+	Types          CandidateTypesResult   `json:"types"`
+	Elements       []CandidateRuleElement `json:"elements,omitempty"`
+	Unexecuted     []int                  `json:"unexecuted,omitempty"`
+	MatchedThrough string                 `json:"matched_through"`
+	DecidedDialect string                 `json:"decided_dialect,omitempty"`
+	Outcome        string                 `json:"outcome"`
+	Reason         string                 `json:"reason,omitempty"`
+	Subject        *CandidateSubjectTrace `json:"subject,omitempty"`
+	Actions        []CandidateActionTrace `json:"actions,omitempty"`
+	Limits         *CandidateLimitsTrace  `json:"limits,omitempty"`
+}
+
+// SimulateTriggersResponse is the response body of POST /triggers/simulate.
+type SimulateTriggersResponse struct {
+	Event        SimulateEventSummary `json:"event"`
+	Candidates   []CandidateTrace     `json:"candidates"`
+	Notes        []string             `json:"notes,omitempty"`
+	BudgetUsedMs int64                `json:"budgetUsedMs"`
+}
+
+func (s *triggerService) Simulate(ctx context.Context, req *SimulateTriggersRequest) (*SimulateTriggersResponse, error) {
+	if req == nil {
+		req = &SimulateTriggersRequest{}
+	}
+	resp, err := s.c.post(ctx, s.basePath()+"/simulate", req, nil)
+	if err != nil {
+		return nil, err
+	}
+	return apiclient.DecodeRequired[SimulateTriggersResponse](resp)
+}
+
 func (s *triggerEventService) Get(ctx context.Context, id string) (*TriggerEventDetail, error) {
 	resp, err := s.c.get(ctx, s.basePath()+"/"+url.PathEscape(id), nil)
 	if err != nil {
 		return nil, err
 	}
 	return apiclient.DecodeRequired[TriggerEventDetail](resp)
+}
+
+func (s *triggerEventService) GetPayload(ctx context.Context, id string) (io.ReadCloser, error) {
+	query := url.Values{}
+	query.Set("payload", "1")
+	resp, err := s.c.getWithQuery(ctx, s.basePath()+"/"+url.PathEscape(id), query, nil)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return nil, apiclient.CheckResponse(resp)
+	}
+	return resp.Body, nil
 }
 
 func (s *triggerEventService) List(ctx context.Context, opts *ListTriggerEventsOptions) (*ListTriggerEventsResponse, error) {

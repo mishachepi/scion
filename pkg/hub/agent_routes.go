@@ -30,44 +30,59 @@ type AgentSubRouteID string
 
 // Agent sub-routes under /api/v1/agents/.
 const (
-	AgentRouteStopAll            AgentSubRouteID = "agents.stopAll"
-	AgentRouteRoot               AgentSubRouteID = "agents.byId"
-	AgentRoutePTY                AgentSubRouteID = "agents.pty"
-	AgentRouteWorkspace          AgentSubRouteID = "agents.workspace"
-	AgentRouteGroups             AgentSubRouteID = "agents.groups"
-	AgentRoutePorts              AgentSubRouteID = "agents.ports"
-	AgentRoutePortsTunnel        AgentSubRouteID = "agents.ports.tunnel"
-	AgentRoutePortItem           AgentSubRouteID = "agents.ports.item"
-	AgentRoutePortProxy          AgentSubRouteID = "agents.ports.proxy"
-	AgentRouteLogs               AgentSubRouteID = "agents.logs"
-	AgentRouteScreen             AgentSubRouteID = "agents.screen"
-	AgentRouteCloudLogs          AgentSubRouteID = "agents.cloudLogs"
-	AgentRouteCloudLogsStream    AgentSubRouteID = "agents.cloudLogs.stream"
-	AgentRouteMessageLogs        AgentSubRouteID = "agents.messageLogs"
-	AgentRouteMessageLogsStream  AgentSubRouteID = "agents.messageLogs.stream"
-	AgentRouteMessages           AgentSubRouteID = "agents.messages"
-	AgentRouteMessagesStream     AgentSubRouteID = "agents.messages.stream"
-	AgentRouteSecrets            AgentSubRouteID = "agents.secrets"
-	AgentRouteMetricsSummary     AgentSubRouteID = "agents.metrics.summary"
-	AgentRouteActionStatus       AgentSubRouteID = "agents.action.status"
-	AgentRouteActionStart        AgentSubRouteID = "agents.action.start"
-	AgentRouteActionStop         AgentSubRouteID = "agents.action.stop"
-	AgentRouteActionSuspend      AgentSubRouteID = "agents.action.suspend"
-	AgentRouteActionRestart      AgentSubRouteID = "agents.action.restart"
-	AgentRouteActionMessage      AgentSubRouteID = "agents.action.message"
-	AgentRouteActionExec         AgentSubRouteID = "agents.action.exec"
-	AgentRouteActionRestore      AgentSubRouteID = "agents.action.restore"
-	AgentRouteActionEnv          AgentSubRouteID = "agents.action.env"
-	AgentRouteActionTokenRefresh AgentSubRouteID = "agents.action.tokenRefresh"
-	AgentRouteActionRefreshToken AgentSubRouteID = "agents.action.refreshToken"
-	AgentRouteActionOutbound     AgentSubRouteID = "agents.action.outboundMessage"
-	AgentRouteActionMetrics      AgentSubRouteID = "agents.action.metrics"
-	AgentRouteActionMessageMode  AgentSubRouteID = "agents.action.setMessageMode"
-	AgentRouteActionReincarnate  AgentSubRouteID = "agents.action.reincarnate"
-	AgentRouteActionResetAuth    AgentSubRouteID = "agents.action.resetAuth"
-	AgentRouteActionKeys         AgentSubRouteID = "agents.action.keys"
-	AgentRouteHoldLift           AgentSubRouteID = "agents.hold.lift"
-	AgentRoutePendingConfig      AgentSubRouteID = "agents.pendingConfig"
+	AgentRouteStopAll                   AgentSubRouteID = "agents.stopAll"
+	AgentRouteRoot                      AgentSubRouteID = "agents.byId"
+	AgentRoutePTY                       AgentSubRouteID = "agents.pty"
+	AgentRouteWorkspace                 AgentSubRouteID = "agents.workspace"
+	AgentRouteGroups                    AgentSubRouteID = "agents.groups"
+	AgentRoutePorts                     AgentSubRouteID = "agents.ports"
+	AgentRoutePortsTunnel               AgentSubRouteID = "agents.ports.tunnel"
+	AgentRoutePortItem                  AgentSubRouteID = "agents.ports.item"
+	AgentRoutePortProxy                 AgentSubRouteID = "agents.ports.proxy"
+	AgentRouteLogs                      AgentSubRouteID = "agents.logs"
+	AgentRouteScreen                    AgentSubRouteID = "agents.screen"
+	AgentRouteCloudLogs                 AgentSubRouteID = "agents.cloudLogs"
+	AgentRouteCloudLogsStream           AgentSubRouteID = "agents.cloudLogs.stream"
+	AgentRouteMessageLogs               AgentSubRouteID = "agents.messageLogs"
+	AgentRouteMessageLogsStream         AgentSubRouteID = "agents.messageLogs.stream"
+	AgentRouteMessages                  AgentSubRouteID = "agents.messages"
+	AgentRouteMessagesStream            AgentSubRouteID = "agents.messages.stream"
+	AgentRouteSecrets                   AgentSubRouteID = "agents.secrets"
+	AgentRouteMetricsSummary            AgentSubRouteID = "agents.metrics.summary"
+	AgentRouteUsage                     AgentSubRouteID = "agents.usage"
+	AgentRouteUsageEvents               AgentSubRouteID = "agents.usage.events"
+	AgentRouteUsageCapabilities         AgentSubRouteID = "agents.usage.capabilities"
+	AgentRouteTrajectoryPrepare         AgentSubRouteID = "agents.trajectory.segments.prepare"
+	AgentRouteTrajectoryCommit          AgentSubRouteID = "agents.trajectory.segments.commit"
+	AgentRouteTrajectoryContent         AgentSubRouteID = "agents.trajectory.segments.content"
+	AgentRouteTrajectorySegments        AgentSubRouteID = "agents.trajectory.segments"
+	AgentRouteTrajectoryDownload        AgentSubRouteID = "agents.trajectory.segments.download"
+	AgentRouteTrajectoryRuns            AgentSubRouteID = "agents.trajectory.runs"
+	AgentRouteTrajectoryRunSessions     AgentSubRouteID = "agents.trajectory.runs.sessions"
+	AgentRouteTrajectorySessionDownload AgentSubRouteID = "agents.trajectory.runs.sessions.download"
+	AgentRouteTrajectorySessionContent  AgentSubRouteID = "agents.trajectory.runs.sessions.content"
+	AgentRouteActionStatus              AgentSubRouteID = "agents.action.status"
+	AgentRouteActionStart               AgentSubRouteID = "agents.action.start"
+	AgentRouteActionStop                AgentSubRouteID = "agents.action.stop"
+	AgentRouteActionSuspend             AgentSubRouteID = "agents.action.suspend"
+	AgentRouteActionRestart             AgentSubRouteID = "agents.action.restart"
+	AgentRouteActionMessage             AgentSubRouteID = "agents.action.message"
+	AgentRouteActionExec                AgentSubRouteID = "agents.action.exec"
+	AgentRouteActionRestore             AgentSubRouteID = "agents.action.restore"
+	AgentRouteActionEnv                 AgentSubRouteID = "agents.action.env"
+	AgentRouteActionTokenRefresh        AgentSubRouteID = "agents.action.tokenRefresh"
+	AgentRouteActionRefreshToken        AgentSubRouteID = "agents.action.refreshToken"
+	AgentRouteActionJiraToken           AgentSubRouteID = "agents.action.jiraToken"
+	AgentRouteActionOutbound            AgentSubRouteID = "agents.action.outboundMessage"
+	AgentRouteActionMetrics             AgentSubRouteID = "agents.action.metrics"
+	AgentRouteActionMessageMode         AgentSubRouteID = "agents.action.setMessageMode"
+	AgentRouteActionReincarnate         AgentSubRouteID = "agents.action.reincarnate"
+	AgentRouteActionResetAuth           AgentSubRouteID = "agents.action.resetAuth"
+	AgentRouteActionKeys                AgentSubRouteID = "agents.action.keys"
+	AgentRouteHoldLift                  AgentSubRouteID = "agents.hold.lift"
+	AgentRouteAcknowledgeMounts         AgentSubRouteID = "agents.acknowledgeMounts"
+	AgentRoutePendingConfig             AgentSubRouteID = "agents.pendingConfig"
+	AgentRouteLabels                    AgentSubRouteID = "agents.labels"
 	// Agent delegation (.design/agent-delegation.md §18.4).
 	AgentRouteDelegations          AgentSubRouteID = "agents.delegations"
 	AgentRouteDelegationExchange   AgentSubRouteID = "agents.delegations.exchange"
@@ -101,6 +116,7 @@ const (
 	ProjectAgentRouteActionReincarnate AgentSubRouteID = "projects.agents.action.reincarnate"
 	ProjectAgentRouteActionResetAuth   AgentSubRouteID = "projects.agents.action.resetAuth"
 	ProjectAgentRouteActionKeys        AgentSubRouteID = "projects.agents.action.keys"
+	ProjectAgentRouteLabels            AgentSubRouteID = "projects.agents.labels"
 )
 
 // AgentSubRouteSuffix is the typed tail of an agent sub-route.
@@ -181,35 +197,50 @@ func (row agentSubRouteRow) operation(method string) authzop.OperationID {
 
 // Catalog operation IDs used by agent sub-routes.
 const (
-	opAgentRead             authzop.OperationID = "agent.read"
-	opAgentUpdate           authzop.OperationID = "agent.update"
-	opAgentDelete           authzop.OperationID = "agent.lifecycle.delete"
-	opAgentAttach           authzop.OperationID = "agent.attach"
-	opAgentPortAccess       authzop.OperationID = "agent.portaccess"
-	opAgentStopAll          authzop.OperationID = "agent.stopall"
-	opAgentLifecycleControl authzop.OperationID = "agent.lifecycle.control"
-	opAgentLifecycleRestore authzop.OperationID = "agent.lifecycle.restore"
-	opAgentExec             authzop.OperationID = "agent.lifecycle.exec"
-	opAgentEnv              authzop.OperationID = "agent.lifecycle.env"
-	opAgentResetAuth        authzop.OperationID = "agent.lifecycle.resetauth"
-	opAgentHoldLift         authzop.OperationID = "agent.hold.lift"
-	opAgentPendingDiscard   authzop.OperationID = "agent.update.pendingconfig.delete"
-	opAgentReincarnate      authzop.OperationID = "agent.lifecycle.reincarnate"
-	opAgentSetMessageMode   authzop.OperationID = "agent.setmessagemode"
-	opAgentTokenRefresh     authzop.OperationID = "agent.token.refresh"
-	opAgentOutboundMessage  authzop.OperationID = "agent.outbound.message"
-	opAgentMetricsReport    authzop.OperationID = "agent.metrics.report"
-	opAgentStatusUpdate     authzop.OperationID = "agent.status.update"
-	opAgentLogsRead         authzop.OperationID = "agent.logs.read"
-	opAgentScreenRead       authzop.OperationID = "agent.screen.read"
-	opAgentMessagesRead     authzop.OperationID = "agent.messages.read"
-	opAgentMetricsRead      authzop.OperationID = "agent.metrics.read"
-	opAgentKeys             authzop.OperationID = "agent.lifecycle.keys"
-	opAgentActionMessage    authzop.OperationID = "agent.action.message"
-	opAgentPortList         authzop.OperationID = "agent.port.list"
-	opAgentPortRegister     authzop.OperationID = "agent.port.register"
-	opAgentPortTunnel       authzop.OperationID = "agent.port.tunnel"
-	opAgentStopAllProject   authzop.OperationID = "agent.stopall.project"
+	opAgentRead                         authzop.OperationID = "agent.read"
+	opAgentUpdate                       authzop.OperationID = "agent.update"
+	opAgentLabelsUpdate                 authzop.OperationID = "agent.labels.update"
+	opAgentDelete                       authzop.OperationID = "agent.lifecycle.delete"
+	opAgentAttach                       authzop.OperationID = "agent.attach"
+	opAgentPortAccess                   authzop.OperationID = "agent.portaccess"
+	opAgentStopAll                      authzop.OperationID = "agent.stopall"
+	opAgentLifecycleControl             authzop.OperationID = "agent.lifecycle.control"
+	opAgentLifecycleRestore             authzop.OperationID = "agent.lifecycle.restore"
+	opAgentExec                         authzop.OperationID = "agent.lifecycle.exec"
+	opAgentEnv                          authzop.OperationID = "agent.lifecycle.env"
+	opAgentResetAuth                    authzop.OperationID = "agent.lifecycle.resetauth"
+	opAgentHoldLift                     authzop.OperationID = "agent.hold.lift"
+	opAgentAcknowledgeMounts            authzop.OperationID = "agent.mounts.acknowledge"
+	opAgentPendingDiscard               authzop.OperationID = "agent.update.pendingconfig.delete"
+	opAgentReincarnate                  authzop.OperationID = "agent.lifecycle.reincarnate"
+	opAgentSetMessageMode               authzop.OperationID = "agent.setmessagemode"
+	opAgentTokenRefresh                 authzop.OperationID = "agent.token.refresh"
+	opAgentOutboundMessage              authzop.OperationID = "agent.outbound.message"
+	opAgentMetricsReport                authzop.OperationID = "agent.metrics.report"
+	opAgentUsageRead                    authzop.OperationID = "agent.usage.read"
+	opAgentUsageIngest                  authzop.OperationID = "agent.usage.ingest"
+	opAgentUsageCapabilities            authzop.OperationID = "agent.usage.capabilities"
+	opAgentTrajectoryPrepare            authzop.OperationID = "agent.trajectory.segments.prepare"
+	opAgentTrajectoryCommit             authzop.OperationID = "agent.trajectory.segments.commit"
+	opAgentTrajectoryContent            authzop.OperationID = "agent.trajectory.segments.content"
+	opAgentTrajectoryContentRead        authzop.OperationID = "agent.trajectory.segments.content.read"
+	opAgentTrajectoryList               authzop.OperationID = "project.trajectory.segments.list"
+	opAgentTrajectoryDownload           authzop.OperationID = "project.trajectory.segments.download"
+	opAgentTrajectoryRunsList           authzop.OperationID = "project.trajectory.runs.list"
+	opAgentTrajectoryRunSessionsList    authzop.OperationID = "project.trajectory.sessions.list"
+	opAgentTrajectorySessionDownload    authzop.OperationID = "project.trajectory.sessions.download"
+	opAgentTrajectorySessionContentRead authzop.OperationID = "agent.trajectory.sessions.content.read"
+	opAgentStatusUpdate                 authzop.OperationID = "agent.status.update"
+	opAgentLogsRead                     authzop.OperationID = "agent.logs.read"
+	opAgentScreenRead                   authzop.OperationID = "agent.screen.read"
+	opAgentMessagesRead                 authzop.OperationID = "agent.messages.read"
+	opAgentMetricsRead                  authzop.OperationID = "agent.metrics.read"
+	opAgentKeys                         authzop.OperationID = "agent.lifecycle.keys"
+	opAgentActionMessage                authzop.OperationID = "agent.action.message"
+	opAgentPortList                     authzop.OperationID = "agent.port.list"
+	opAgentPortRegister                 authzop.OperationID = "agent.port.register"
+	opAgentPortTunnel                   authzop.OperationID = "agent.port.tunnel"
+	opAgentStopAllProject               authzop.OperationID = "agent.stopall.project"
 
 	opAgentDelegationCreate           authzop.OperationID = "agent.delegation.create"
 	opAgentDelegationExchange         authzop.OperationID = "agent.delegation.exchange"
@@ -263,6 +294,21 @@ var agentSubRouteTable = []agentSubRouteRow{
 	{id: AgentRouteMessagesStream, form: agentFormByID, segs: []string{"messages", "stream"}, ops: getOp(opAgentMessagesRead), kind: authzop.EntryPointSSE},
 	{id: AgentRouteSecrets, form: agentFormByID, segs: []string{"secrets"}, opaque: true},
 	{id: AgentRouteMetricsSummary, form: agentFormByID, segs: []string{"metrics", "summary"}, ops: getOp(opAgentMetricsRead)},
+	{id: AgentRouteUsage, form: agentFormByID, segs: []string{"usage"}, ops: getOp(opAgentUsageRead)},
+	{id: AgentRouteUsageEvents, form: agentFormByID, segs: []string{"usage", "events"}, ops: postOp(opAgentUsageIngest)},
+	{id: AgentRouteUsageCapabilities, form: agentFormByID, segs: []string{"usage", "capabilities"}, ops: getOp(opAgentUsageCapabilities)},
+	{id: AgentRouteTrajectoryPrepare, form: agentFormByID, segs: []string{"trajectory", "segments:prepare"}, ops: postOp(opAgentTrajectoryPrepare)},
+	{id: AgentRouteTrajectoryCommit, form: agentFormByID, segs: []string{"trajectory", "segments:commit"}, ops: postOp(opAgentTrajectoryCommit)},
+	{id: AgentRouteTrajectorySegments, form: agentFormByID, segs: []string{"trajectory", "segments"}, ops: getOp(opAgentTrajectoryList)},
+	{id: AgentRouteTrajectoryDownload, form: agentFormByID, segs: []string{"trajectory", "segments", agentRouteParam, "download"}, ops: getOp(opAgentTrajectoryDownload), paramNames: []string{"{segmentId}"}},
+	{id: AgentRouteTrajectoryContent, form: agentFormByID, segs: []string{"trajectory", "segments", agentRouteParam, "content"}, ops: map[string]authzop.OperationID{
+		http.MethodPut: opAgentTrajectoryContent,
+		http.MethodGet: opAgentTrajectoryContentRead,
+	}, paramNames: []string{"{segmentId}"}},
+	{id: AgentRouteTrajectoryRuns, form: agentFormByID, segs: []string{"trajectory", "runs"}, ops: getOp(opAgentTrajectoryRunsList)},
+	{id: AgentRouteTrajectoryRunSessions, form: agentFormByID, segs: []string{"trajectory", "runs", agentRouteParam, "sessions"}, ops: getOp(opAgentTrajectoryRunSessionsList), paramNames: []string{"{runId}"}},
+	{id: AgentRouteTrajectorySessionDownload, form: agentFormByID, segs: []string{"trajectory", "runs", agentRouteParam, "sessions", agentRouteParam, "download"}, ops: getOp(opAgentTrajectorySessionDownload), paramNames: []string{"{runId}", "{sessionId}"}},
+	{id: AgentRouteTrajectorySessionContent, form: agentFormByID, segs: []string{"trajectory", "runs", agentRouteParam, "sessions", agentRouteParam, "content"}, ops: getOp(opAgentTrajectorySessionContentRead), paramNames: []string{"{runId}", "{sessionId}"}},
 	{id: AgentRouteActionStatus, form: agentFormByID, segs: []string{"status"}, ops: postOp(opAgentStatusUpdate)},
 	{id: AgentRouteActionStart, form: agentFormByID, segs: []string{"start"}, ops: postOp(opAgentLifecycleControl)},
 	{id: AgentRouteActionStop, form: agentFormByID, segs: []string{"stop"}, ops: postOp(opAgentLifecycleControl)},
@@ -274,6 +320,7 @@ var agentSubRouteTable = []agentSubRouteRow{
 	{id: AgentRouteActionEnv, form: agentFormByID, segs: []string{"env"}, ops: postOp(opAgentEnv)},
 	{id: AgentRouteActionTokenRefresh, form: agentFormByID, segs: []string{"token", "refresh"}, ops: postOp(opAgentTokenRefresh)},
 	{id: AgentRouteActionRefreshToken, form: agentFormByID, segs: []string{"refresh-token"}, ops: postOp(opAgentTokenRefresh)},
+	{id: AgentRouteActionJiraToken, form: agentFormByID, segs: []string{"jira-token"}, ops: postOp(opAgentTokenRefresh)},
 	{id: AgentRouteActionOutbound, form: agentFormByID, segs: []string{"outbound-message"}, ops: postOp(opAgentOutboundMessage)},
 	{id: AgentRouteActionMetrics, form: agentFormByID, segs: []string{"metrics"}, ops: postOp(opAgentMetricsReport)},
 	{id: AgentRouteActionMessageMode, form: agentFormByID, segs: []string{"set_message_mode"}, ops: postOp(opAgentSetMessageMode)},
@@ -284,9 +331,13 @@ var agentSubRouteTable = []agentSubRouteRow{
 	{id: AgentRouteActionKeys, form: agentFormByID, segs: []string{"keys"}, ops: postOp(opAgentKeys)},
 	// Hub-admin lift of an agent's holds (ptone/scion#3433).
 	{id: AgentRouteHoldLift, form: agentFormByID, segs: []string{"hold", "lift"}, ops: postOp(opAgentHoldLift)},
+	// Hub-admin acknowledgement of an unverified missing-bind-source hold (ptone/scion#7171).
+	{id: AgentRouteAcknowledgeMounts, form: agentFormByID, segs: []string{"acknowledge-mounts"}, ops: postOp(opAgentAcknowledgeMounts)},
 	// Discard of held config edits (ptone/scion#3976), behind
 	// hub.agent_edit_held.
 	{id: AgentRoutePendingConfig, form: agentFormByID, segs: []string{"pending-config"}, ops: map[string]authzop.OperationID{http.MethodDelete: opAgentPendingDiscard}},
+	// Server-side label merge (ptone/scion#9521).
+	{id: AgentRouteLabels, form: agentFormByID, segs: []string{"labels"}, ops: map[string]authzop.OperationID{http.MethodPatch: opAgentLabelsUpdate}},
 	// Agent delegation (.design/agent-delegation.md §18.4): grant issuance
 	// and credential exchange, behind hub.agent_delegation; grant list,
 	// read, revoke and revoke-all, and delegated credential revoke, which
@@ -341,6 +392,8 @@ var agentSubRouteTable = []agentSubRouteRow{
 	// See AgentRouteActionKeys above: same early-branch choke point
 	// (handleProjectAgentAction's authorizeAgentKeys call).
 	{id: ProjectAgentRouteActionKeys, form: agentFormProject, segs: []string{"keys"}, ops: postOp(opAgentKeys)},
+	// Server-side label merge (ptone/scion#9521).
+	{id: ProjectAgentRouteLabels, form: agentFormProject, segs: []string{"labels"}, ops: map[string]authzop.OperationID{http.MethodPatch: opAgentLabelsUpdate}},
 }
 
 // agentRoutePatternPrefix returns the catalog-style pattern prefix of a form.

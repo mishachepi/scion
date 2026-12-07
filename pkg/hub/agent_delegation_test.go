@@ -75,7 +75,7 @@ func newADTFixture(t *testing.T, name string) *adtFixture {
 	f := &adtFixture{uatCreateFixture: newUATCreateFixture(t, name)}
 	f.faults, _ = installStoreFault(t, f.srv, func(inner store.Store, sw *storeFaultSwitch) *adtFaultStore {
 		sw.Arm() // adtFaultStore gates on its own per-test enable
-		return &adtFaultStore{Store: inner}
+		return newADTFaultStore(inner)
 	})
 	adtSetExperiment(t, f.srv, true)
 	f.alice = f.creator
@@ -405,11 +405,13 @@ func TestAgentDelegationIssuance_Refusals(t *testing.T) {
 		require.NoError(t, err)
 		stored.Phase = "suspended"
 		require.NoError(t, f.store.UpdateAgent(context.Background(), stored))
+		require.NoError(t, f.store.UpdateAgentStatus(context.Background(), stored.ID, store.AgentStatusUpdate{Phase: "suspended"}))
 		t.Cleanup(func() {
 			again, err := f.store.GetAgent(context.Background(), f.agentA.ID)
 			require.NoError(t, err)
 			again.Phase = f.agentA.Phase
 			require.NoError(t, f.store.UpdateAgent(context.Background(), again))
+			require.NoError(t, f.store.UpdateAgentStatus(context.Background(), again.ID, store.AgentStatusUpdate{Phase: f.agentA.Phase}))
 		})
 		adtAssertAPIError(t, f.issue(t, alice, f.agentA.ID, hubRead()), http.StatusConflict, errCodeAgentNotEligible)
 	})

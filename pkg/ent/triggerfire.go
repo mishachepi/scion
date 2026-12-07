@@ -43,8 +43,14 @@ type TriggerFire struct {
 	Subject string `json:"subject,omitempty"`
 	// ActionType holds the value of the "action_type" field.
 	ActionType string `json:"action_type,omitempty"`
+	// ActionIndex holds the value of the "action_index" field.
+	ActionIndex int `json:"action_index,omitempty"`
 	// Status holds the value of the "status" field.
 	Status string `json:"status,omitempty"`
+	// RateDecision holds the value of the "rate_decision" field.
+	RateDecision string `json:"rate_decision,omitempty"`
+	// CounterFlushed holds the value of the "counter_flushed" field.
+	CounterFlushed bool `json:"counter_flushed,omitempty"`
 	// Error holds the value of the "error" field.
 	Error string `json:"error,omitempty"`
 	// ResultRef holds the value of the "result_ref" field.
@@ -57,6 +63,10 @@ type TriggerFire struct {
 	RuleTrace string `json:"rule_trace,omitempty"`
 	// TargetAgentID holds the value of the "target_agent_id" field.
 	TargetAgentID *uuid.UUID `json:"target_agent_id,omitempty"`
+	// WaitUntil holds the value of the "wait_until" field.
+	WaitUntil *time.Time `json:"wait_until,omitempty"`
+	// Attempts holds the value of the "attempts" field.
+	Attempts int `json:"attempts,omitempty"`
 	// ExecutorKind holds the value of the "executor_kind" field.
 	ExecutorKind string `json:"executor_kind,omitempty"`
 	// ExecutorID holds the value of the "executor_id" field.
@@ -69,6 +79,8 @@ type TriggerFire struct {
 	DeferredAt *time.Time `json:"deferred_at,omitempty"`
 	// StartedAt holds the value of the "started_at" field.
 	StartedAt time.Time `json:"started_at,omitempty"`
+	// DeliveryStartedAt holds the value of the "delivery_started_at" field.
+	DeliveryStartedAt *time.Time `json:"delivery_started_at,omitempty"`
 	// FinishedAt holds the value of the "finished_at" field.
 	FinishedAt *time.Time `json:"finished_at,omitempty"`
 	// Created holds the value of the "created" field.
@@ -106,11 +118,13 @@ func (*TriggerFire) scanValues(columns []string) ([]any, error) {
 		switch columns[i] {
 		case triggerfire.FieldTargetAgentID:
 			values[i] = &sql.NullScanner{S: new(uuid.UUID)}
-		case triggerfire.FieldAttributionVersion, triggerfire.FieldAuthorizationRevision:
+		case triggerfire.FieldCounterFlushed:
+			values[i] = new(sql.NullBool)
+		case triggerfire.FieldAttributionVersion, triggerfire.FieldAuthorizationRevision, triggerfire.FieldActionIndex, triggerfire.FieldAttempts:
 			values[i] = new(sql.NullInt64)
-		case triggerfire.FieldInitiatorPrincipalKind, triggerfire.FieldInitiatorPrincipalID, triggerfire.FieldInitiatorCredentialKind, triggerfire.FieldInitiatorCredentialID, triggerfire.FieldInitiatorCredentialSnapshot, triggerfire.FieldSubject, triggerfire.FieldActionType, triggerfire.FieldStatus, triggerfire.FieldError, triggerfire.FieldResultRef, triggerfire.FieldMatchedThrough, triggerfire.FieldDecidedDialect, triggerfire.FieldRuleTrace, triggerfire.FieldExecutorKind, triggerfire.FieldExecutorID:
+		case triggerfire.FieldInitiatorPrincipalKind, triggerfire.FieldInitiatorPrincipalID, triggerfire.FieldInitiatorCredentialKind, triggerfire.FieldInitiatorCredentialID, triggerfire.FieldInitiatorCredentialSnapshot, triggerfire.FieldSubject, triggerfire.FieldActionType, triggerfire.FieldStatus, triggerfire.FieldRateDecision, triggerfire.FieldError, triggerfire.FieldResultRef, triggerfire.FieldMatchedThrough, triggerfire.FieldDecidedDialect, triggerfire.FieldRuleTrace, triggerfire.FieldExecutorKind, triggerfire.FieldExecutorID:
 			values[i] = new(sql.NullString)
-		case triggerfire.FieldLeaseUntil, triggerfire.FieldNotBefore, triggerfire.FieldDeferredAt, triggerfire.FieldStartedAt, triggerfire.FieldFinishedAt, triggerfire.FieldCreated:
+		case triggerfire.FieldWaitUntil, triggerfire.FieldLeaseUntil, triggerfire.FieldNotBefore, triggerfire.FieldDeferredAt, triggerfire.FieldStartedAt, triggerfire.FieldDeliveryStartedAt, triggerfire.FieldFinishedAt, triggerfire.FieldCreated:
 			values[i] = new(sql.NullTime)
 		case triggerfire.FieldID, triggerfire.FieldProjectID, triggerfire.FieldTriggerID, triggerfire.FieldEventID:
 			values[i] = new(uuid.UUID)
@@ -214,11 +228,29 @@ func (_m *TriggerFire) assignValues(columns []string, values []any) error {
 			} else if value.Valid {
 				_m.ActionType = value.String
 			}
+		case triggerfire.FieldActionIndex:
+			if value, ok := values[i].(*sql.NullInt64); !ok {
+				return fmt.Errorf("unexpected type %T for field action_index", values[i])
+			} else if value.Valid {
+				_m.ActionIndex = int(value.Int64)
+			}
 		case triggerfire.FieldStatus:
 			if value, ok := values[i].(*sql.NullString); !ok {
 				return fmt.Errorf("unexpected type %T for field status", values[i])
 			} else if value.Valid {
 				_m.Status = value.String
+			}
+		case triggerfire.FieldRateDecision:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field rate_decision", values[i])
+			} else if value.Valid {
+				_m.RateDecision = value.String
+			}
+		case triggerfire.FieldCounterFlushed:
+			if value, ok := values[i].(*sql.NullBool); !ok {
+				return fmt.Errorf("unexpected type %T for field counter_flushed", values[i])
+			} else if value.Valid {
+				_m.CounterFlushed = value.Bool
 			}
 		case triggerfire.FieldError:
 			if value, ok := values[i].(*sql.NullString); !ok {
@@ -257,6 +289,19 @@ func (_m *TriggerFire) assignValues(columns []string, values []any) error {
 				_m.TargetAgentID = new(uuid.UUID)
 				*_m.TargetAgentID = *value.S.(*uuid.UUID)
 			}
+		case triggerfire.FieldWaitUntil:
+			if value, ok := values[i].(*sql.NullTime); !ok {
+				return fmt.Errorf("unexpected type %T for field wait_until", values[i])
+			} else if value.Valid {
+				_m.WaitUntil = new(time.Time)
+				*_m.WaitUntil = value.Time
+			}
+		case triggerfire.FieldAttempts:
+			if value, ok := values[i].(*sql.NullInt64); !ok {
+				return fmt.Errorf("unexpected type %T for field attempts", values[i])
+			} else if value.Valid {
+				_m.Attempts = int(value.Int64)
+			}
 		case triggerfire.FieldExecutorKind:
 			if value, ok := values[i].(*sql.NullString); !ok {
 				return fmt.Errorf("unexpected type %T for field executor_kind", values[i])
@@ -294,6 +339,13 @@ func (_m *TriggerFire) assignValues(columns []string, values []any) error {
 				return fmt.Errorf("unexpected type %T for field started_at", values[i])
 			} else if value.Valid {
 				_m.StartedAt = value.Time
+			}
+		case triggerfire.FieldDeliveryStartedAt:
+			if value, ok := values[i].(*sql.NullTime); !ok {
+				return fmt.Errorf("unexpected type %T for field delivery_started_at", values[i])
+			} else if value.Valid {
+				_m.DeliveryStartedAt = new(time.Time)
+				*_m.DeliveryStartedAt = value.Time
 			}
 		case triggerfire.FieldFinishedAt:
 			if value, ok := values[i].(*sql.NullTime); !ok {
@@ -399,8 +451,17 @@ func (_m *TriggerFire) String() string {
 	builder.WriteString("action_type=")
 	builder.WriteString(_m.ActionType)
 	builder.WriteString(", ")
+	builder.WriteString("action_index=")
+	builder.WriteString(fmt.Sprintf("%v", _m.ActionIndex))
+	builder.WriteString(", ")
 	builder.WriteString("status=")
 	builder.WriteString(_m.Status)
+	builder.WriteString(", ")
+	builder.WriteString("rate_decision=")
+	builder.WriteString(_m.RateDecision)
+	builder.WriteString(", ")
+	builder.WriteString("counter_flushed=")
+	builder.WriteString(fmt.Sprintf("%v", _m.CounterFlushed))
 	builder.WriteString(", ")
 	builder.WriteString("error=")
 	builder.WriteString(_m.Error)
@@ -421,6 +482,14 @@ func (_m *TriggerFire) String() string {
 		builder.WriteString("target_agent_id=")
 		builder.WriteString(fmt.Sprintf("%v", *v))
 	}
+	builder.WriteString(", ")
+	if v := _m.WaitUntil; v != nil {
+		builder.WriteString("wait_until=")
+		builder.WriteString(v.Format(time.ANSIC))
+	}
+	builder.WriteString(", ")
+	builder.WriteString("attempts=")
+	builder.WriteString(fmt.Sprintf("%v", _m.Attempts))
 	builder.WriteString(", ")
 	builder.WriteString("executor_kind=")
 	builder.WriteString(_m.ExecutorKind)
@@ -443,6 +512,11 @@ func (_m *TriggerFire) String() string {
 	builder.WriteString(", ")
 	builder.WriteString("started_at=")
 	builder.WriteString(_m.StartedAt.Format(time.ANSIC))
+	builder.WriteString(", ")
+	if v := _m.DeliveryStartedAt; v != nil {
+		builder.WriteString("delivery_started_at=")
+		builder.WriteString(v.Format(time.ANSIC))
+	}
 	builder.WriteString(", ")
 	if v := _m.FinishedAt; v != nil {
 		builder.WriteString("finished_at=")

@@ -290,8 +290,7 @@ func TestDeleteGate_Restore(t *testing.T) {
 		t.Run(seed.name, func(t *testing.T) {
 			srv, s := testServer(t)
 			agent := setupBrokerAgentInPhase(t, s, "dg-restore-"+string(rune('a'+i)), state.PhaseStopped)
-			agent.DeletedAt = time.Now()
-			require.NoError(t, s.UpdateAgent(context.Background(), agent))
+			markAgentSoftDeletedAt(t, context.Background(), s, agent.ID, time.Now())
 			seedAgentDeletion(t, s, agent.ID, seed)
 
 			rec := doRequest(t, srv, http.MethodPost, "/api/v1/projects/"+agent.ProjectID+"/agents/"+agent.ID+"/restore", nil)
@@ -395,8 +394,7 @@ func TestDeleteGuard_StatusReport(t *testing.T) {
 		pub := &trackingEventPublisher{}
 		srv.SetEventPublisher(pub)
 		agent := setupBrokerAgentInPhase(t, s, "dg-status-soft", state.PhaseRunning)
-		agent.DeletedAt = time.Now()
-		require.NoError(t, s.UpdateAgent(context.Background(), agent))
+		markAgentSoftDeletedAt(t, context.Background(), s, agent.ID, time.Now())
 
 		post(t, srv, agent)
 
@@ -412,6 +410,57 @@ func TestDeleteGuard_StatusReport(t *testing.T) {
 		a.DeletionLeaseAt = &lease
 		ec := 1
 		su := store.AgentStatusUpdate{Phase: "error", Activity: "crashed", Message: "m", ExitCode: &ec, ExitReason: "crashed"}
+		guardAgentPhaseTransition(a, &su)
+		assert.Equal(t, store.AgentStatusUpdate{}, su)
+	})
+
+	t.Run("held: nothing changes", func(t *testing.T) {
+		srv, s := testServer(t)
+		broker, project := newQuotaTestBrokerAndProject(t, s, "dg-status-held")
+		agent := newQuotaTestAgent(t, s, broker, project, "dg-status-held-ag", state.PhaseStopped)
+		reserveBrokerSlot(t, s, broker, agent.ID)
+		held := store.DeletionStateHeld
+		code := store.DeletionCodeCapturePending
+		n, err := s.UpdateAgentDeletion(context.Background(), agent.ID, store.DeletionPredicate{}, store.DeletionFields{
+			State: &held, Code: &code, ClearLeaseAt: true, BumpClaim: true,
+		})
+		require.NoError(t, err)
+		require.Equal(t, 1, n)
+		before, err := s.GetAgent(context.Background(), agent.ID)
+		require.NoError(t, err)
+		require.False(t, deletionActive(before), "precondition: held row has no live lease")
+
+		ec := 1
+		body, err := json.Marshal(store.AgentStatusUpdate{
+			Phase: "running", Activity: "working", Message: "revived", ExitCode: &ec, ExitReason: "crashed",
+		})
+		require.NoError(t, err)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/agents/"+agent.ID+"/status", bytes.NewReader(body))
+		req = req.WithContext(contextWithIdentity(req.Context(), agentIdentityFor(agent.ID, agent.ProjectID, ScopeAgentStatusUpdate)))
+		rec := httptest.NewRecorder()
+		srv.updateAgentStatus(rec, req, agent.ID)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+		var res statusUpdateResult
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &res))
+		assert.False(t, res.Applied, "held status report must be a guarded no-op")
+		assert.Equal(t, statusUpdateReasonDeleteInProgress, res.Reason)
+
+		got, err := s.GetAgent(context.Background(), agent.ID)
+		require.NoError(t, err)
+		assert.Equal(t, before.Phase, got.Phase)
+		assert.Equal(t, before.Activity, got.Activity)
+		assert.Equal(t, before.Message, got.Message)
+		assert.Nil(t, got.ExitCode)
+		assert.Empty(t, got.ExitReason)
+		assert.EqualValues(t, 1, brokerReservationCount(t, s, broker.ID), "a report on a held row must not alter quota reservation")
+	})
+
+	t.Run("guard 0c (held)", func(t *testing.T) {
+		a := &store.Agent{Phase: "stopped", DeletionState: store.DeletionStateHeld}
+		assert.Equal(t, statusUpdateReasonDeleteInProgress, statusGuardNoopReason(a))
+		ec := 1
+		su := store.AgentStatusUpdate{Phase: "running", Activity: "working", Message: "m", ExitCode: &ec, ExitReason: "crashed"}
 		guardAgentPhaseTransition(a, &su)
 		assert.Equal(t, store.AgentStatusUpdate{}, su)
 	})
@@ -451,6 +500,41 @@ func TestDeleteGuard_Heartbeat(t *testing.T) {
 		assert.EqualValues(t, 1, brokerReservationCount(t, s, broker.ID), "legacy heartbeat during a delete must not release the quota slot")
 	})
 
+	t.Run("held", func(t *testing.T) {
+		srv, s := testServer(t)
+		broker, project := newQuotaTestBrokerAndProject(t, s, "dg-hb-held")
+		agent := newQuotaTestAgent(t, s, broker, project, "dg-hb-held-agent", state.PhaseRunning)
+		reserveBrokerSlot(t, s, broker, agent.ID)
+		held := store.DeletionStateHeld
+		delCode := store.DeletionCodeCapturePending
+		n, err := s.UpdateAgentDeletion(context.Background(), agent.ID, store.DeletionPredicate{}, store.DeletionFields{
+			State: &held, Code: &delCode, ClearLeaseAt: true, BumpClaim: true,
+		})
+		require.NoError(t, err)
+		require.Equal(t, 1, n)
+		before := getAgentState(t, s, agent.Slug, project.ID)
+		require.False(t, deletionActive(before), "precondition: held row has no live lease")
+
+		ec := 137
+		code := sendHeartbeat(t, srv, broker.ID, project.ID, brokerAgentHeartbeat{
+			Slug: agent.Slug, Phase: "stopped", Activity: "crashed", ExitCode: &ec, ExitReason: "crashed", Message: "dead",
+		})
+		require.Equal(t, http.StatusOK, code)
+		got := getAgentState(t, s, agent.Slug, project.ID)
+		assert.Equal(t, string(state.PhaseRunning), got.Phase)
+		assert.Equal(t, before.Activity, got.Activity)
+		assert.Nil(t, got.ExitCode)
+		assert.Empty(t, got.Message)
+		assert.EqualValues(t, 1, brokerReservationCount(t, s, broker.ID), "a heartbeat on a held row must not release the quota slot")
+
+		// Legacy (no structured phase) path is suppressed too.
+		code = sendHeartbeat(t, srv, broker.ID, project.ID, brokerAgentHeartbeat{Slug: agent.Slug, ContainerStatus: "Exited (1) 3 seconds ago"})
+		require.Equal(t, http.StatusOK, code)
+		got = getAgentState(t, s, agent.Slug, project.ID)
+		assert.Equal(t, string(state.PhaseRunning), got.Phase)
+		assert.EqualValues(t, 1, brokerReservationCount(t, s, broker.ID), "legacy heartbeat on a held row must not release the quota slot")
+	})
+
 	// A soft-deleted row is never resolved by the heartbeat (GetAgentBySlug
 	// skips deleted rows), so its report changes and publishes nothing.
 	t.Run("soft-deleted: slug unresolved", func(t *testing.T) {
@@ -458,8 +542,7 @@ func TestDeleteGuard_Heartbeat(t *testing.T) {
 		pub := &trackingEventPublisher{}
 		srv.SetEventPublisher(pub)
 		agent := getAgentState(t, s, slug, projectID)
-		agent.DeletedAt = time.Now()
-		require.NoError(t, s.UpdateAgent(context.Background(), agent))
+		markAgentSoftDeletedAt(t, context.Background(), s, agent.ID, time.Now())
 		_, err := s.GetAgentBySlug(context.Background(), projectID, slug)
 		require.ErrorIs(t, err, store.ErrNotFound, "precondition: the heartbeat cannot resolve a soft-deleted slug")
 
@@ -478,7 +561,7 @@ func TestDeleteGuard_Heartbeat(t *testing.T) {
 func TestStartGate_StoreErrorFailsClosed(t *testing.T) {
 	srv, s := testServer(t)
 	agent := setupBrokerAgentInPhase(t, s, "dg-failclosed", state.PhaseStopped)
-	srv.store = &dispatchErrStore{Store: s}
+	srv.store = newDispatchErrStore(s)
 	ref := srv.startGate(context.Background(), agent, startEntryStart)
 	require.True(t, ref.refuses())
 	assert.Equal(t, http.StatusInternalServerError, ref.HTTPStatus)
@@ -697,16 +780,24 @@ func (d *reincarnateClaimDispatcher) DispatchAgentStart(ctx context.Context, age
 type completionFailStore struct {
 	store.Store
 	fromGeneration int
-	once           sync.Once
+	once           *sync.Once
 	failed         chan struct{}
 }
 
 func (c *completionFailStore) UpdateAgent(ctx context.Context, a *store.Agent) error {
 	if a.ReincarnationState == store.ReincarnationStateNone && a.Generation > c.fromGeneration {
-		c.once.Do(func() { close(c.failed) })
+		if c.once != nil {
+			c.once.Do(func() { close(c.failed) })
+		}
 		return errors.New("completion write failed")
 	}
 	return c.Store.UpdateAgent(ctx, a)
+}
+
+func (c *completionFailStore) WithTx(ctx context.Context, fn func(tx store.Store) error) error {
+	return c.Store.WithTx(ctx, func(tx store.Store) error {
+		return fn(&completionFailStore{Store: tx, fromGeneration: c.fromGeneration, once: c.once, failed: c.failed})
+	})
 }
 
 // recordOutcomeStore intercepts the reincarnate worker's record CAS to
@@ -812,7 +903,7 @@ func TestDeleteGate_ReincarnateCompletionClearsFailedMarker(t *testing.T) {
 		srv, s, project, broker := setupReincarnateTestServer(t, newReincarnateTestDispatcher())
 		agent := newReincarnateTestAgent(t, s, project, broker, nil)
 		seedAgentDeletion(t, s, agent.ID, failedSeed)
-		fs := &completionFailStore{Store: s, fromGeneration: agent.Generation, failed: make(chan struct{})}
+		fs := &completionFailStore{Store: s, fromGeneration: agent.Generation, once: &sync.Once{}, failed: make(chan struct{})}
 		srv.store = fs
 		// The worker logs "reincarnation completed" as its last act, after
 		// the clear and the (failed) completion write.
@@ -946,6 +1037,7 @@ func (h *logSignalHandler) WithGroup(string) slog.Handler      { return h }
 // The guard predicates treat a nil agent as "no delete".
 func TestDeleteGuards_NilAgent(t *testing.T) {
 	assert.False(t, deletionActive(nil))
+	assert.False(t, deleteOwnsStatus(nil))
 	assert.False(t, deleteStopNoop(nil))
 	srv, _ := testServer(t)
 	blocked, err := srv.deleteBlocksStart(context.Background(), nil)

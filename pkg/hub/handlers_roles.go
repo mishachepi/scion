@@ -31,6 +31,8 @@ import (
 	gouuid "github.com/google/uuid"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/apierr"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/authz/accessconstraint"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/authzop"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/permissions"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
@@ -71,6 +73,18 @@ type createRoleBindingRequest struct {
 	ExpiresAt        *time.Time `json:"expiresAt,omitempty"`
 }
 
+// replaceRoleBindingRequest is the payload for POST /api/v1/admin/role-bindings/replace.
+type replaceRoleBindingRequest struct {
+	ExistingBindingID   string     `json:"existingBindingId"`
+	NewRoleDefinitionID string     `json:"newRoleDefinitionId"`
+	PrincipalType       string     `json:"principalType,omitempty"`
+	PrincipalID         string     `json:"principalId,omitempty"`
+	ScopeType           string     `json:"scopeType,omitempty"`
+	ScopeID             string     `json:"scopeId,omitempty"`
+	NotBefore           *time.Time `json:"notBefore,omitempty"`
+	ExpiresAt           *time.Time `json:"expiresAt,omitempty"`
+}
+
 // listRoleDefinitionsResponse wraps the list result for the API.
 type listRoleDefinitionsResponse struct {
 	Items      []*store.RoleDefinition `json:"items"`
@@ -92,6 +106,11 @@ type RoleBindingInfo struct {
 	// SourceGroupName is the human-friendly group display name when Source
 	// is a group ID (not "direct").
 	SourceGroupName string `json:"sourceGroupName,omitempty"`
+	// ManagedBy is set when this binding is managed by a server configuration
+	// setting rather than directly editable on the Role Bindings page (for
+	// example, "default_user_role" for the canonical hub-members group's
+	// system-scope binding).
+	ManagedBy string `json:"managedBy,omitempty"`
 }
 
 // listRoleBindingsResponse wraps the list result for the API.
@@ -305,9 +324,25 @@ func (s *Server) handleAdminRoleBindings(w http.ResponseWriter, r *http.Request)
 //   - System-scoped requests require role_binding.create at hub scope —
 //     same as before.
 func (s *Server) createRoleBindingScopeAware(w http.ResponseWriter, r *http.Request) {
-	// Read body so we can peek at scope and replay for createRoleBinding.
-	bodyBytes, err := io.ReadAll(r.Body)
+	// Extract identity before reading the body (required for both paths).
+	identity := GetIdentityFromContext(r.Context())
+	if identity == nil {
+		writeError(w, http.StatusUnauthorized, ErrCodeUnauthorized, "authentication required", nil)
+		return
+	}
+	user, ok := identity.(UserIdentity)
+	if !ok {
+		Forbidden(w)
+		return
+	}
+
+	// Read body (bounded) so we can peek at scope and replay for createRoleBinding.
+	bodyBytes, err := io.ReadAll(http.MaxBytesReader(w, r.Body, apierr.DefaultMaxJSONBodyBytes))
 	if err != nil {
+		if isMaxBytesError(err) {
+			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds maximum size", nil)
+			return
+		}
 		BadRequest(w, "failed to read request body")
 		return
 	}
@@ -320,18 +355,6 @@ func (s *Server) createRoleBindingScopeAware(w http.ResponseWriter, r *http.Requ
 	}
 	if err := json.Unmarshal(bodyBytes, &peek); err != nil {
 		BadRequest(w, "invalid request body: "+err.Error())
-		return
-	}
-
-	// Extract identity (required for both paths).
-	identity := GetIdentityFromContext(r.Context())
-	if identity == nil {
-		writeError(w, http.StatusUnauthorized, ErrCodeUnauthorized, "authentication required", nil)
-		return
-	}
-	user, ok := identity.(UserIdentity)
-	if !ok {
-		Forbidden(w)
 		return
 	}
 
@@ -377,6 +400,456 @@ func (s *Server) createRoleBindingScopeAware(w http.ResponseWriter, r *http.Requ
 	// Replay the body so createRoleBinding can parse it normally.
 	r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 	s.createRoleBinding(w, r, user)
+}
+
+var errReplaceNoOp = errors.New("new role definition must differ from the existing role")
+
+// handleAdminRoleBindingsReplace handles POST /api/v1/admin/role-bindings/replace.
+// It atomically replaces an existing role binding with a new role definition
+// while enforcing scope-appropriate authorization, non-amplification
+// (CanDelegate), super-admin and constraint-admin lockout guards, D4
+// built-in project membership invariants, transactional audit logging, and
+// conduit authz change notification.
+func (s *Server) handleAdminRoleBindingsReplace(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		MethodNotAllowed(w, http.MethodPost)
+		return
+	}
+
+	ctx := r.Context()
+	identity := GetIdentityFromContext(ctx)
+	if identity == nil {
+		writeError(w, http.StatusUnauthorized, ErrCodeUnauthorized, "authentication required", nil)
+		return
+	}
+	user, ok := identity.(UserIdentity)
+	if !ok {
+		Forbidden(w)
+		return
+	}
+	if s.authzService == nil {
+		Forbidden(w)
+		return
+	}
+
+	bodyBytes, err := io.ReadAll(http.MaxBytesReader(w, r.Body, apierr.DefaultMaxJSONBodyBytes))
+	if err != nil {
+		if isMaxBytesError(err) {
+			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds maximum size", nil)
+			return
+		}
+		BadRequest(w, "failed to read request body")
+		return
+	}
+	_ = r.Body.Close()
+
+	var req replaceRoleBindingRequest
+	if err := json.Unmarshal(bodyBytes, &req); err != nil {
+		BadRequest(w, "invalid request body: "+err.Error())
+		return
+	}
+
+	req.ExistingBindingID = strings.TrimSpace(req.ExistingBindingID)
+	req.NewRoleDefinitionID = strings.TrimSpace(req.NewRoleDefinitionID)
+
+	// Peek at the existing binding and role definitions solely to determine
+	// whether this is a built-in project -> built-in project transition
+	// (which may be authorized via project.manage on the project). Every
+	// other case — including missing fields, binding, or role definition —
+	// requires hub-level role_binding.delete + role_binding.create before
+	// returning 400/404 so unauthorized callers always get 403.
+	var existing *store.RoleBinding
+	var existingErr error
+	if req.ExistingBindingID != "" {
+		existing, existingErr = s.store.GetRoleBinding(ctx, req.ExistingBindingID)
+		if existingErr != nil && !errors.Is(existingErr, store.ErrNotFound) {
+			writeErrorFromErr(w, existingErr, "")
+			return
+		}
+	}
+
+	if req.ExistingBindingID != "" && req.NewRoleDefinitionID != "" &&
+		existingErr == nil && existing != nil &&
+		existing.ScopeType == store.RoleScopeProject && existing.ScopeID != "" {
+		oldRD, oldErr := s.store.GetRoleDefinition(ctx, existing.RoleDefinitionID)
+		if oldErr != nil && !errors.Is(oldErr, store.ErrNotFound) {
+			writeErrorFromErr(w, oldErr, "")
+			return
+		}
+		newRD, newErr := s.store.GetRoleDefinition(ctx, req.NewRoleDefinitionID)
+		if newErr != nil && !errors.Is(newErr, store.ErrNotFound) {
+			writeErrorFromErr(w, newErr, "")
+			return
+		}
+		if oldErr == nil && newErr == nil &&
+			store.IsBuiltInProjectMembershipRoleDef(oldRD) &&
+			store.IsBuiltInProjectMembershipRoleDef(newRD) {
+			s.replaceBuiltInProjectRoleBinding(w, r, user, req, existing)
+			return
+		}
+	}
+
+	// System-scope, custom project-scope, mixed project-scope, or missing
+	// fields/binding/role: require hub-level role_binding.delete AND role_binding.create.
+	if _, ok := s.requireWritePermissionForRoleBinding(w, r, "role_binding.delete", "delete"); !ok {
+		return
+	}
+	if _, ok := s.requireWritePermissionForRoleBinding(w, r, "role_binding.create", "create"); !ok {
+		return
+	}
+
+	if req.ExistingBindingID == "" {
+		BadRequest(w, "existingBindingId is required")
+		return
+	}
+	if req.NewRoleDefinitionID == "" {
+		BadRequest(w, "newRoleDefinitionId is required")
+		return
+	}
+	if existingErr != nil || existing == nil {
+		NotFound(w, "Role Binding")
+		return
+	}
+
+	s.replaceGovernedRoleBinding(w, r, user, req, existing)
+}
+
+// validateReplaceRequestIdentity rejects mismatches when optional principal or
+// scope fields are supplied in the replace request body. Replacement is always
+// server-authoritative on the existing binding's principal and scope.
+func validateReplaceRequestIdentity(req replaceRoleBindingRequest, existing *store.RoleBinding) string {
+	if req.PrincipalType != "" && req.PrincipalType != existing.PrincipalType {
+		return "principalType does not match existing binding"
+	}
+	if req.PrincipalID != "" && req.PrincipalID != existing.PrincipalID {
+		return "principalId does not match existing binding"
+	}
+	if req.ScopeType != "" && req.ScopeType != existing.ScopeType {
+		return "scopeType does not match existing binding"
+	}
+	if req.ScopeID != "" && req.ScopeID != existing.ScopeID {
+		return "scopeId does not match existing binding"
+	}
+	return ""
+}
+
+// replaceBuiltInProjectRoleBinding handles built-in project -> built-in project
+// role binding replacement by authorizing via project.manage (or hub-level
+// role_binding.delete + role_binding.create) and delegating to
+// ProjectMembershipService.UpdateMemberRole for D4 delete-before-create
+// ordering, project governance, last-owner protection, membership-loss
+// reconciliation, and transactional audit.
+func (s *Server) replaceBuiltInProjectRoleBinding(
+	w http.ResponseWriter, r *http.Request, user UserIdentity,
+	req replaceRoleBindingRequest, existing *store.RoleBinding,
+) {
+	ctx := r.Context()
+
+	if !s.authzService.CheckAccess(ctx, user, Resource{Type: "project", ID: existing.ScopeID}, ActionManage).Allowed {
+		if _, ok := s.requireWritePermissionForRoleBinding(w, r, "role_binding.delete", "delete"); !ok {
+			return
+		}
+		if _, ok := s.requireWritePermissionForRoleBinding(w, r, "role_binding.create", "create"); !ok {
+			return
+		}
+	}
+
+	if msg := validateReplaceRequestIdentity(req, existing); msg != "" {
+		BadRequest(w, msg)
+		return
+	}
+	if existing.RoleDefinitionID == req.NewRoleDefinitionID {
+		BadRequest(w, errReplaceNoOp.Error())
+		return
+	}
+
+	if s.membershipService == nil {
+		writeError(w, http.StatusInternalServerError, "internal_error",
+			"membership service unavailable — project-scope mutations require governance", nil)
+		return
+	}
+
+	result, denial := s.membershipService.UpdateMemberRole(ctx, MembershipRequest{
+		Op:            MembershipOpUpdate,
+		ProjectID:     existing.ScopeID,
+		Actor:         user,
+		BindingID:     existing.ID,
+		PrincipalType: existing.PrincipalType,
+		PrincipalID:   existing.PrincipalID,
+		NewRoleDefID:  req.NewRoleDefinitionID,
+	})
+	if denial != nil && !denial.Allowed {
+		details := legacyMembershipDenialDetails(denial)
+		if denial.HTTPStatus == http.StatusForbidden {
+			details = withSessionOnlyDenialDetails(map[string]interface{}{
+				"resource_type": "role_binding",
+				"denied_action": "create",
+			}, denial.Details)
+		}
+		writeError(w, denial.HTTPStatus, denial.DenialCode, denial.Reason, details)
+		return
+	}
+
+	s.publishConduitAuthzChanged(conduitAuthzMatchForRoleBinding(existing))
+	slog.Info("role binding replaced (via membership service)",
+		"old_binding_id", existing.ID, "new_binding_id", result.Binding.ID,
+		"project_id", existing.ScopeID, "actor", user.Email())
+	writeJSON(w, http.StatusOK, result.Binding)
+}
+
+// replaceGovernedRoleBinding handles system-scoped and custom project-scoped
+// atomic role binding replacement via GovernanceService.ReplaceRoleBindingWithOptions.
+func (s *Server) replaceGovernedRoleBinding(
+	w http.ResponseWriter, r *http.Request, user UserIdentity,
+	req replaceRoleBindingRequest, existing *store.RoleBinding,
+) {
+	ctx := r.Context()
+
+	// The canonical hub-members group's system-scope role binding is managed
+	// exclusively by server.auth.default_user_role (ptone/scion#10376).
+	if existing.PrincipalType == store.RoleBindingPrincipalGroup && existing.ScopeType == store.RoleScopeSystem {
+		g, err := s.store.GetGroup(ctx, existing.PrincipalID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			writeErrorFromErr(w, err, "")
+			return
+		}
+		if err == nil && g.Slug == hubMembersSlug {
+			writeHubMembersBindingManagedError(w)
+			return
+		}
+	}
+
+	oldRD, err := s.store.GetRoleDefinition(ctx, existing.RoleDefinitionID)
+	if err != nil {
+		writeErrorFromErr(w, err, "")
+		return
+	}
+	newRD, err := s.store.GetRoleDefinition(ctx, req.NewRoleDefinitionID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			BadRequest(w, "new role definition not found")
+			return
+		}
+		writeErrorFromErr(w, err, "")
+		return
+	}
+
+	if msg := validateReplaceRequestIdentity(req, existing); msg != "" {
+		BadRequest(w, msg)
+		return
+	}
+	if existing.RoleDefinitionID == newRD.ID {
+		BadRequest(w, errReplaceNoOp.Error())
+		return
+	}
+	if newRD.ScopeType != existing.ScopeType {
+		BadRequest(w, "new role definition scope does not match existing binding scope")
+		return
+	}
+
+	// Built-in project membership roles and custom project roles are
+	// independent layers; reject mixed transitions so built-in membership
+	// invariants (D4, last-owner, membership-loss reconciliation) are never
+	// bypassed.
+	if existing.ScopeType == store.RoleScopeProject &&
+		(store.IsBuiltInProjectMembershipRoleDef(oldRD) || store.IsBuiltInProjectMembershipRoleDef(newRD)) {
+		BadRequest(w, "cannot replace a built-in project membership role with a custom project role or vice versa; manage built-in project membership and custom project roles separately")
+		return
+	}
+
+	// Defense-in-depth containment checks (matching createRoleBinding).
+	if existing.PrincipalType == store.RoleBindingPrincipalAgent && existing.ScopeType == store.RoleScopeSystem {
+		BadRequest(w, "agent principals are project-bound and cannot hold system-scoped role bindings")
+		return
+	}
+	if existing.PrincipalType == store.RoleBindingPrincipalUser && existing.ScopeType == store.RoleScopeSystem {
+		target, err := s.store.GetUser(ctx, existing.PrincipalID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) && !errors.Is(err, store.ErrInvalidInput) {
+			writeErrorFromErr(w, err, "")
+			return
+		}
+		if err == nil && !target.IsHumanKind() {
+			writeError(w, http.StatusUnprocessableEntity, ErrCodeUnprocessable,
+				"a test identity cannot hold hub-level role bindings",
+				map[string]interface{}{"reason": "test_identity_hub_binding_forbidden"})
+			return
+		}
+	}
+	if existing.PrincipalType == store.RoleBindingPrincipalGroup {
+		g, err := s.store.GetGroup(ctx, existing.PrincipalID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			writeErrorFromErr(w, err, "")
+			return
+		}
+		if err == nil && store.IsProjectMembersGroup(g) {
+			writeError(w, http.StatusBadRequest, ErrCodePrincipalIneligible,
+				projectMembersGroupPrincipalMessage, projectMembersGroupPrincipalDetails(existing.PrincipalID))
+			return
+		}
+	}
+
+	// Preserve existing validity window unless explicitly overridden.
+	// Override each bound independently so supplying only one field never
+	// silently clears the other (e.g. dropping an expiration date or
+	// activating a future-scheduled binding early).
+	notBefore := existing.NotBefore
+	expiresAt := existing.ExpiresAt
+	if req.NotBefore != nil {
+		notBefore = req.NotBefore
+	}
+	if req.ExpiresAt != nil {
+		if !req.ExpiresAt.After(time.Now()) {
+			BadRequest(w, "expiresAt must be in the future")
+			return
+		}
+		expiresAt = req.ExpiresAt
+	}
+	if notBefore != nil && expiresAt != nil && !expiresAt.After(*notBefore) {
+		BadRequest(w, "expiresAt must be after notBefore")
+		return
+	}
+
+	// Super-admin replacement protection (parity with deleteSystemSuperAdminBinding):
+	// credential boundary, CanDelegate on super-admin, self-lockout, and
+	// serialized checkLastSuperAdminTx inside WithTx.
+	isReplacingSuperAdmin := existing.ScopeType == store.RoleScopeSystem && oldRD.Name == store.SystemRoleSuperAdmin
+	if isReplacingSuperAdmin {
+		if !sessionCredentialAllowed(ctx) {
+			writeSessionOnlyDenial(w, ErrCodeForbidden,
+				fmt.Sprintf("super-admin binding replacement requires an interactive session; credential kind %q is not allowed",
+					GetCredentialContextFromContext(ctx).Kind),
+				authzop.ReasonGovernancePending)
+			return
+		}
+		canDelOld := s.authzService.CanDelegate(ctx, user, GrantDescriptor{
+			Type:             GrantTypeRoleBinding,
+			RoleDefinitionID: oldRD.ID,
+			ScopeType:        store.RoleScopeSystem,
+		})
+		if !canDelOld.Allowed {
+			writeForbiddenStructured(w, "insufficient authority to replace super-admin binding: "+canDelOld.Reason, "role_binding", Action("delete"))
+			return
+		}
+		if existing.PrincipalType == store.RoleBindingPrincipalUser && existing.PrincipalID == user.ID() {
+			writeError(w, http.StatusConflict, "self_lockout",
+				"cannot replace your own super-admin binding; ask another admin", nil)
+			return
+		}
+	}
+
+	// CanDelegate on the new role: non-amplification invariant.
+	// Also enforces UAT restrictions: system-scoped grants are refused to all
+	// UATs, and custom project-scoped grants require project.manage plus every
+	// permission of newRD within the token's selectors.
+	canDelegateDecision := s.authzService.CanDelegate(ctx, user, GrantDescriptor{
+		Type:             GrantTypeRoleBinding,
+		RoleDefinitionID: newRD.ID,
+		ScopeType:        existing.ScopeType,
+		ScopeID:          existing.ScopeID,
+		GranteeType:      existing.PrincipalType,
+		GranteeID:        existing.PrincipalID,
+	})
+	if !canDelegateDecision.Allowed {
+		writeForbiddenStructured(w, "cannot replace binding: "+canDelegateDecision.Reason, "role_binding", Action("create"))
+		return
+	}
+
+	if s.governanceService == nil {
+		writeError(w, http.StatusInternalServerError, "internal_error",
+			"governance service unavailable", nil)
+		return
+	}
+
+	newBinding := &store.RoleBinding{
+		RoleDefinitionID: newRD.ID,
+		PrincipalType:    existing.PrincipalType,
+		PrincipalID:      existing.PrincipalID,
+		ScopeType:        existing.ScopeType,
+		ScopeID:          existing.ScopeID,
+		NotBefore:        notBefore,
+		ExpiresAt:        expiresAt,
+		CreatedBy:        user.ID(),
+	}
+
+	created, err := s.governanceService.ReplaceRoleBindingWithOptions(ctx, existing.ID, newBinding, "", accessconstraint.ReplaceRoleBindingOptions{
+		PreMutationCheck: func(ctx context.Context, tx store.Store, txExisting *store.RoleBinding, txOldRD, txNewRD *store.RoleDefinition) error {
+			if txExisting.RoleDefinitionID == txNewRD.ID {
+				return errReplaceNoOp
+			}
+			if txExisting.ScopeType == store.RoleScopeSystem && txOldRD.Name == store.SystemRoleSuperAdmin {
+				if err := s.checkLastSuperAdminTx(ctx, tx, txExisting.PrincipalID, txOldRD); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+		AuditHook: func(ctx context.Context, tx store.Store, txExisting, txCreated *store.RoleBinding, _, _ *store.RoleDefinition) error {
+			// A project-scoped custom role replacement can end a principal's
+			// access to the project (ptone/scion#3433): enqueue the
+			// membership-loss check in the same transaction as the mutation.
+			if txExisting.ScopeType == store.RoleScopeProject && txExisting.ScopeID != "" {
+				if err := enqueueMembershipLossForPrincipalTx(ctx, tx, txExisting.PrincipalType, txExisting.PrincipalID, txExisting.ScopeID, store.MembershipLossTriggerMemberRoleChange, auditActorFromContext(ctx)); err != nil {
+					return err
+				}
+			}
+			return s.writeRoleBindingAuditTx(ctx, tx, &store.MutationAuditRecord{
+				MutationType:      "role_binding_replace",
+				TargetType:        "role_binding",
+				TargetID:          txCreated.ID,
+				BeforeSummary:     roleBindingSummary(txExisting),
+				AfterSummary:      roleBindingSummary(txCreated),
+				CanDelegateResult: "allow",
+				CanDelegateReason: canDelegateDecision.Reason,
+			})
+		},
+	})
+	if err != nil {
+		if errors.Is(err, errLastSuperAdmin) {
+			writeError(w, http.StatusConflict, "last_admin", err.Error(), nil)
+			return
+		}
+		if writeConstraintAdminLockoutError(w, err) {
+			return
+		}
+		if errors.Is(err, errHubRoleOnInvitedUser) {
+			Conflict(w, errHubRoleOnInvitedUser.Error())
+			return
+		}
+		if errors.Is(err, store.ErrAlreadyExists) {
+			Conflict(w, "this role binding already exists")
+			return
+		}
+		if errors.Is(err, store.ErrBuiltInMembershipConflict) {
+			Conflict(w, "principal already has a built-in membership role in this project")
+			return
+		}
+		if errors.Is(err, store.ErrSuperAdminBindingRestricted) {
+			writeForbidden(w, "super-admin role bindings can only be created by the system reconciler")
+			return
+		}
+		if errors.Is(err, store.ErrNotFound) {
+			NotFound(w, "Role Binding")
+			return
+		}
+		if errors.Is(err, errReplaceNoOp) {
+			BadRequest(w, errReplaceNoOp.Error())
+			return
+		}
+		writeErrorFromErr(w, err, "")
+		return
+	}
+
+	if existing.ScopeType == store.RoleScopeProject && s.membershipService != nil {
+		s.membershipService.notifyMembershipLoss()
+	}
+	s.publishConduitAuthzChanged(conduitAuthzMatchForRoleBinding(existing))
+	slog.Info("role binding replaced",
+		"old_binding_id", existing.ID, "new_binding_id", created.ID,
+		"old_role_definition_id", existing.RoleDefinitionID,
+		"new_role_definition_id", created.RoleDefinitionID,
+		"principal", existing.PrincipalType+":"+existing.PrincipalID,
+		"actor", user.Email())
+	writeJSON(w, http.StatusOK, created)
 }
 
 // handleAdminRoleBindingByID handles DELETE on /api/v1/admin/role-bindings/:id
@@ -574,6 +1047,8 @@ func (s *Server) createRoleDefinition(w http.ResponseWriter, r *http.Request, us
 		return
 	}
 
+	s.reconcileHubMembersIfRoleMatchesDefault(r.Context(), created.ScopeType, created.Name)
+
 	slog.Info("role definition created",
 		"role_id", created.ID, "name", created.Name, "actor", user.Email())
 
@@ -615,15 +1090,15 @@ func (s *Server) updateRoleDefinition(w http.ResponseWriter, r *http.Request, id
 		return
 	}
 
-	// Guard against adding unsupported catalog permissions to a custom
+	// Guard against adding unsupported catalog write permissions to a custom
 	// system-scope role that is currently configured as server.auth.default_user_role
-	// or still held by users via SystemDefaultRoleCreatedBy bindings
-	// (ptone/scion#8288, ptone/scion#7779). Compare against the configured
+	// or bound to the canonical hub-members group (ptone/scion#8288,
+	// ptone/scion#7779, ptone/scion#10376). Compare against the configured
 	// custom role name (skipping built-in member/viewer so an unrelated custom
 	// role sharing a reserved name is unaffected) and check both existing.Name
 	// and req.Name so renaming an ineligible role onto the active name is also
-	// rejected. Checking existing sentinel bindings keeps the guard active even
-	// after a role is renamed away or default_user_role is changed to another role.
+	// rejected. Checking whether the role is bound to hub-members keeps the
+	// guard active even if the role is renamed away from default_user_role.
 	if existing.ScopeType == store.RoleScopeSystem {
 		if bad := unsupportedPermissionsForDefaultUserRole(req.Permissions); len(bad) > 0 {
 			if activeDefault := s.configuredCustomDefaultUserRole(); s.experimentEnabled(experiments.CustomDefaultUserRole) &&
@@ -632,13 +1107,13 @@ func (s *Server) updateRoleDefinition(w http.ResponseWriter, r *http.Request, id
 				BadRequest(w, fmt.Sprintf("cannot add permissions %s to role %q while it is configured as server.auth.default_user_role", strings.Join(bad, ", "), activeDefault))
 				return
 			}
-			hasHolders, err := roleHasSystemDefaultRoleBindings(r.Context(), s.store, existing.ID)
+			boundToHubMembers, err := roleIsBoundToHubMembers(r.Context(), s.store, existing.ID)
 			if err != nil {
 				writeErrorFromErr(w, err, "")
 				return
 			}
-			if hasHolders {
-				BadRequest(w, fmt.Sprintf("cannot add permissions %s to role %q while users hold it as a default user role", strings.Join(bad, ", "), existing.Name))
+			if boundToHubMembers {
+				BadRequest(w, fmt.Sprintf("cannot add permissions %s to role %q while it is bound to the hub-members group", strings.Join(bad, ", "), existing.Name))
 				return
 			}
 		}
@@ -657,6 +1132,7 @@ func (s *Server) updateRoleDefinition(w http.ResponseWriter, r *http.Request, id
 		}
 	}
 
+	oldName := existing.Name
 	existing.Name = req.Name
 	existing.Description = req.Description
 	existing.Permissions = req.Permissions
@@ -670,6 +1146,12 @@ func (s *Server) updateRoleDefinition(w http.ResponseWriter, r *http.Request, id
 		writeErrorFromErr(w, err, "")
 		return
 	}
+
+	// If a system-scope role write touches the configured custom
+	// default_user_role (rename away/onto, or permission edit changing
+	// eligibility), immediately reconcile hub-members so effective grants stay
+	// aligned with GET /admin/server-config.
+	s.reconcileHubMembersIfRoleMatchesDefault(r.Context(), existing.ScopeType, oldName, req.Name)
 
 	s.publishConduitAuthzChanged(conduitAuthzMatch{})
 	slog.Info("role definition updated",
@@ -716,18 +1198,6 @@ func (s *Server) deleteRoleDefinition(w http.ResponseWriter, r *http.Request, id
 }
 
 func (s *Server) duplicateRoleDefinition(w http.ResponseWriter, r *http.Request, sourceID string, user UserIdentity) {
-	var req duplicateRoleDefinitionRequest
-	if err := readJSON(r, &req); err != nil {
-		BadRequest(w, "invalid request body: "+err.Error())
-		return
-	}
-
-	req.Name = strings.TrimSpace(req.Name)
-	if req.Name == "" {
-		BadRequest(w, "name is required")
-		return
-	}
-
 	// Fetch source role (works for both system and custom roles).
 	source, err := s.store.GetRoleDefinition(r.Context(), sourceID)
 	if err != nil {
@@ -759,6 +1229,18 @@ func (s *Server) duplicateRoleDefinition(w http.ResponseWriter, r *http.Request,
 		}
 	}
 
+	var req duplicateRoleDefinitionRequest
+	if err := readJSON(r, &req); err != nil {
+		BadRequest(w, "invalid request body: "+err.Error())
+		return
+	}
+
+	req.Name = strings.TrimSpace(req.Name)
+	if req.Name == "" {
+		BadRequest(w, "name is required")
+		return
+	}
+
 	rd := &store.RoleDefinition{
 		Name:        req.Name,
 		Description: source.Description,
@@ -776,6 +1258,8 @@ func (s *Server) duplicateRoleDefinition(w http.ResponseWriter, r *http.Request,
 		writeErrorFromErr(w, err, "")
 		return
 	}
+
+	s.reconcileHubMembersIfRoleMatchesDefault(r.Context(), created.ScopeType, created.Name)
 
 	slog.Info("role definition duplicated",
 		"source_id", sourceID, "new_role_id", created.ID,
@@ -1035,6 +1519,8 @@ func (s *Server) importRoleDefinitions(w http.ResponseWriter, r *http.Request, u
 		resp.Created++
 		resp.Items = append(resp.Items, item)
 
+		s.reconcileHubMembersIfRoleMatchesDefault(r.Context(), created.ScopeType, created.Name)
+
 		slog.Info("role definition imported",
 			"role_id", created.ID, "name", created.Name, "actor", user.Email())
 	}
@@ -1135,6 +1621,7 @@ func (s *Server) listRoleBindings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.enrichBindingRoleNames(ctx, enriched)
+	s.enrichManagedBy(ctx, enriched)
 
 	writeJSON(w, http.StatusOK, listRoleBindingsResponse{
 		Items:      enriched,
@@ -1292,6 +1779,7 @@ func (s *Server) listRoleBindingsForPrincipal(w http.ResponseWriter, r *http.Req
 	}
 
 	s.enrichBindingRoleNames(ctx, enriched)
+	s.enrichManagedBy(ctx, enriched)
 
 	writeJSON(w, http.StatusOK, listRoleBindingsResponse{
 		Items:      enriched,
@@ -1366,6 +1854,7 @@ func (s *Server) createRoleBinding(w http.ResponseWriter, r *http.Request, user 
 	// actor is authorized; the remaining routes are already behind hub-level
 	// role_binding.create.
 	principalIsMembersGroup := false
+	principalIsHubMembersGroup := false
 
 	// Verify group exists and is visible to the caller for group principals.
 	// Try UUID first, fall back to slug lookup (mirrors email→UUID for users).
@@ -1381,10 +1870,15 @@ func (s *Server) createRoleBinding(w http.ResponseWriter, r *http.Request, user 
 		}
 		req.PrincipalID = g.ID
 		principalIsMembersGroup = store.IsProjectMembersGroup(g)
+		principalIsHubMembersGroup = g.Slug == hubMembersSlug
 	}
 
 	if req.ScopeType != store.RoleScopeSystem && req.ScopeType != store.RoleScopeProject {
 		BadRequest(w, "scopeType must be \"system\" or \"project\"")
+		return
+	}
+	if principalIsHubMembersGroup && req.ScopeType == store.RoleScopeSystem {
+		writeHubMembersBindingManagedError(w)
 		return
 	}
 	if req.ScopeType == store.RoleScopeProject && req.ScopeID == "" {
@@ -1670,6 +2164,20 @@ func (s *Server) deleteRoleBinding(w http.ResponseWriter, r *http.Request, id st
 		return
 	}
 
+	// The canonical hub-members group's system-scope role binding is managed
+	// exclusively by server.auth.default_user_role (ptone/scion#10376).
+	if binding.ScopeType == store.RoleScopeSystem && binding.PrincipalType == store.RoleBindingPrincipalGroup {
+		g, err := s.store.GetGroup(ctx, binding.PrincipalID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			writeErrorFromErr(w, err, "")
+			return
+		}
+		if err == nil && g.Slug == hubMembersSlug {
+			writeHubMembersBindingManagedError(w)
+			return
+		}
+	}
+
 	// R6: system-scoped super-admin binding deletion must go through the
 	// same invariant guards as user PATCH role demotion: CanDelegate,
 	// last-admin serialized check, self-lockout, and transactional audit.
@@ -1882,11 +2390,42 @@ func (s *Server) listBindingsForUser(w http.ResponseWriter, r *http.Request, use
 	}
 
 	s.enrichBindingRoleNames(ctx, enriched)
+	s.enrichManagedBy(ctx, enriched)
 
 	writeJSON(w, http.StatusOK, listRoleBindingsResponse{
 		Items:      enriched,
 		TotalCount: len(enriched),
 	})
+}
+
+// enrichManagedBy marks the canonical hub-members group's system-scope binding
+// as managed by server.auth.default_user_role so the Role Bindings UI can route
+// edits to Admin > Server Config instead of offering replace/delete actions.
+func (s *Server) enrichManagedBy(ctx context.Context, bindings []RoleBindingInfo) {
+	if s.store == nil || len(bindings) == 0 {
+		return
+	}
+	hasSystemGroup := false
+	for i := range bindings {
+		if bindings[i].ScopeType == store.RoleScopeSystem && bindings[i].PrincipalType == store.RoleBindingPrincipalGroup {
+			hasSystemGroup = true
+			break
+		}
+	}
+	if !hasSystemGroup {
+		return
+	}
+	group, err := s.store.GetGroupBySlug(ctx, hubMembersSlug)
+	if err != nil || group == nil {
+		return
+	}
+	for i := range bindings {
+		if bindings[i].ScopeType == store.RoleScopeSystem &&
+			bindings[i].PrincipalType == store.RoleBindingPrincipalGroup &&
+			bindings[i].PrincipalID == group.ID {
+			bindings[i].ManagedBy = "default_user_role"
+		}
+	}
 }
 
 // enrichBindingRoleNames resolves role-definition names for a slice of

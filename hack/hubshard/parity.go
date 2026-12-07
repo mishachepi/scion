@@ -62,28 +62,46 @@ type sharding struct {
 	absDir     string
 	files      map[string]*fileInfo // the test files as on disk (no hubshard tags)
 	an         *analysis
-	assign     map[string]int // file -> shard, 0 = common
+	splits     map[string]*splitResult // orig name -> split result for split common files
+	assign     map[string]int          // file (or split file) -> shard, 0 = common
 	n          int
 	pkg        string
-	tagged     map[string][]byte    // sharded file -> its contents with the hubshard clause
+	tagged     map[string][]byte    // overlay-modified/added test file -> contents
 	imports    map[string][]byte    // generated imports file -> contents
 	genFiles   map[string]*fileInfo // every test file as the overlay build sees it
 	genImports map[string]*fileInfo // the generated imports files, parsed
 }
 
-func newSharding(dir string, files map[string]*fileInfo, an *analysis, assign map[string]int, n int) (*sharding, error) {
+func newSharding(dir string, files map[string]*fileInfo, an *analysis, splits map[string]*splitResult, assign map[string]int, n int) (*sharding, error) {
 	absDir, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, err
 	}
 	s := &sharding{
-		absDir: absDir, files: files, an: an, assign: assign, n: n,
+		absDir: absDir, files: files, an: an, splits: splits, assign: assign, n: n,
 		pkg:      testPackage(files),
 		tagged:   map[string][]byte{},
 		genFiles: map[string]*fileInfo{},
 	}
 	for _, name := range sortedNames(files) {
 		f := files[name]
+		if sp, ok := splits[name]; ok {
+			s.tagged[name] = sp.commonSrc
+			s.genFiles[name] = sp.commonInfo
+			for _, p := range sp.pieces {
+				out, err := rewrite(p.splitInfo, assign[p.splitName])
+				if err != nil {
+					return nil, fmt.Errorf("%s: %w", p.splitName, err)
+				}
+				s.tagged[p.splitName] = out
+				g, err := parseFile(filepath.Join(dir, p.splitName), out)
+				if err != nil {
+					return nil, fmt.Errorf("generated %s: %w", p.splitName, err)
+				}
+				s.genFiles[p.splitName] = g
+			}
+			continue
+		}
 		out, err := rewrite(f, assign[name])
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", name, err)
@@ -207,26 +225,168 @@ func (s *sharding) runShard(name string) int {
 }
 
 // locate prints "<test> <K>" for each test name: the shard that runs it
-// under tags. It fails if a name is in no file compiled under tags, so a
-// renamed or deleted test cannot drop out of a hand-maintained list
-// silently.
+// under tags. Known names are still printed before returning an error if
+// any name is in no file compiled under tags, so callers get partial
+// results while the non-zero exit status still prevents a renamed or
+// deleted test from dropping out of a hand-maintained list silently.
 func (s *sharding) locate(w io.Writer, tags []string, names []string) error {
-	m, err := testsIn(s.files, tags)
+	// Without the hubshard tag, every (!hubshard || hubshard_K) clause
+	// evaluates to true, so testsIn(s.genFiles, tags) matches the exact
+	// overlay file (including split common files) that holds each test.
+	m, err := testsIn(s.genFiles, tags)
 	if err != nil {
 		return err
 	}
 	var b bytes.Buffer
 	var missing []string
+	var hasWhitespace, hasPipe bool
 	for _, t := range names {
 		decl := m[t]
 		if len(decl) == 0 {
-			missing = append(missing, t)
+			if strings.Contains(t, "|") {
+				hasPipe = true
+			}
+			if strings.ContainsAny(t, " \t\n\r") {
+				hasWhitespace = true
+				missing = append(missing, fmt.Sprintf("%q", t))
+			} else {
+				missing = append(missing, t)
+			}
 			continue
 		}
 		fmt.Fprintf(&b, "%s %d\n", t, s.runShard(decl[0]))
 	}
+	if b.Len() > 0 {
+		if _, err := w.Write(b.Bytes()); err != nil {
+			return err
+		}
+	}
 	if len(missing) > 0 {
+		var hints []string
+		if hasWhitespace {
+			hints = append(hints, "argument contains whitespace; pass each test name as a separate argument, not a single space-joined string")
+		}
+		if hasPipe {
+			hints = append(hints, "-locate takes exact test names as separate arguments, not a '|'-separated regex; use -match for regexes")
+		}
+		if len(hints) > 0 {
+			return fmt.Errorf("no pkg/hub test file compiled with -tags %q declares: %s (hint: %s)", strings.Join(tags, ","), strings.Join(missing, " "), strings.Join(hints, "; "))
+		}
 		return fmt.Errorf("no pkg/hub test file compiled with -tags %q declares: %s", strings.Join(tags, ","), strings.Join(missing, " "))
+	}
+	return nil
+}
+
+// topLevelRunRegex extracts the top-level test-name regex from a go test -run
+// pattern. Go's testing package splits -run on top-level '/' (subtest levels)
+// and allows top-level '|' alternation across slash-separated paths, while
+// preserving '/' and '|' inside character classes, parentheses, or escapes.
+func topLevelRunRegex(pattern string) string {
+	var alts []string
+	var cur strings.Builder
+	parenDepth := 0
+	bracketDepth := 0
+	escaped := false
+	skipSub := false
+	for i := 0; i < len(pattern); i++ {
+		c := pattern[i]
+		if escaped {
+			if !skipSub {
+				cur.WriteByte(c)
+			}
+			escaped = false
+			continue
+		}
+		if c == '\\' {
+			if !skipSub {
+				cur.WriteByte(c)
+			}
+			escaped = true
+			continue
+		}
+		if c == '[' {
+			bracketDepth++
+			if !skipSub {
+				cur.WriteByte(c)
+			}
+			continue
+		}
+		if c == ']' {
+			if bracketDepth > 0 {
+				bracketDepth--
+			}
+			if !skipSub {
+				cur.WriteByte(c)
+			}
+			continue
+		}
+		if bracketDepth > 0 {
+			if !skipSub {
+				cur.WriteByte(c)
+			}
+			continue
+		}
+		switch c {
+		case '(':
+			parenDepth++
+			if !skipSub {
+				cur.WriteByte(c)
+			}
+		case ')':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+			if !skipSub {
+				cur.WriteByte(c)
+			}
+		case '|':
+			if parenDepth == 0 {
+				alts = append(alts, cur.String())
+				cur.Reset()
+				skipSub = false
+			} else if !skipSub {
+				cur.WriteByte(c)
+			}
+		case '/':
+			if parenDepth == 0 {
+				skipSub = true
+			} else if !skipSub {
+				cur.WriteByte(c)
+			}
+		default:
+			if !skipSub {
+				cur.WriteByte(c)
+			}
+		}
+	}
+	alts = append(alts, cur.String())
+	if len(alts) == 1 {
+		return alts[0]
+	}
+	return "(?:" + strings.Join(alts, ")|(?:") + ")"
+}
+
+// matchRun prints "<test> <K>" (sorted by test name) for every runnable test
+// (Test*, Fuzz*, Example*) compiled under tags whose top-level name matches the
+// go test -run pattern. Benchmarks are excluded because -run does not execute
+// them. Returns an error only if the pattern is an invalid regular expression.
+func (s *sharding) matchRun(w io.Writer, tags []string, pattern string) error {
+	re, err := regexp.Compile(topLevelRunRegex(pattern))
+	if err != nil {
+		return fmt.Errorf("invalid -run pattern %q: %w", pattern, err)
+	}
+	m, err := testsIn(s.genFiles, tags)
+	if err != nil {
+		return err
+	}
+	var b bytes.Buffer
+	for _, t := range sortedKeys(m) {
+		if strings.HasPrefix(t, "Benchmark") {
+			continue
+		}
+		if re.MatchString(t) {
+			fmt.Fprintf(&b, "%s %d\n", t, s.runShard(m[t][0]))
+		}
 	}
 	_, err = w.Write(b.Bytes())
 	return err
@@ -280,10 +440,13 @@ func (s *sharding) parity(w io.Writer) error {
 	}
 	for _, name := range sortedNames(s.genFiles) {
 		if s.files[name] == nil {
-			problems = append(problems, fmt.Sprintf("%s: in the overlay build but not in the tree", name))
+			orig := splitOrigin(name)
+			if orig == "" || s.splits[orig] == nil {
+				problems = append(problems, fmt.Sprintf("%s: in the overlay build but not in the tree", name))
+			}
 		}
 	}
-	problems = append(problems, breakage(s.an, s.genFiles, s.assign, s.n)...)
+	problems = append(problems, breakage(analyze(s.genFiles), s.genFiles, s.assign, s.n)...)
 	problems = append(problems, importBreakage(s.genFiles, s.genImports, s.pkg)...)
 	var b bytes.Buffer
 	for _, warn := range sideEffectWarnings(s.genFiles, s.pkg) {
@@ -420,11 +583,15 @@ func (s *sharding) tagPlacement() ([]string, error) {
 	var problems []string
 	for _, name := range sortedNames(s.genFiles) {
 		g := s.genFiles[name]
-		if s.files[name] == nil {
-			continue // reported by parity
+		orig := name
+		if s.files[orig] == nil {
+			orig = splitOrigin(name)
+			if orig == "" || s.files[orig] == nil {
+				continue // reported by parity
+			}
 		}
 		for _, cfg := range parityConfigs {
-			ok, err := matchSrc(name, s.files[name].src, cfg.tags)
+			ok, err := matchSrc(orig, s.files[orig].src, cfg.tags)
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", name, err)
 			}

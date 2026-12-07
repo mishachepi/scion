@@ -18,10 +18,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"strings"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/artifacts"
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
@@ -66,37 +66,41 @@ type decisionStoreError struct{ err error }
 func (e *decisionStoreError) Error() string { return e.err.Error() }
 func (e *decisionStoreError) Unwrap() error { return e.err }
 
+// jsonKeyPresent records whether a JSON key appeared in a decoded object,
+// regardless of its value (including null, false, or empty arrays).
+type jsonKeyPresent bool
+
+func (p *jsonKeyPresent) UnmarshalJSON([]byte) error {
+	*p = true
+	return nil
+}
+
+// rejectLegacyChoicesFields answers 400 validation_error and reports true when
+// an outbound-message request carries the removed legacy "choices" or
+// "choices_update" keys, even if empty or null (ptone/scion#8249).
+func rejectLegacyChoicesFields(w http.ResponseWriter, hasChoices, hasChoicesUpdate bool) bool {
+	if hasChoices {
+		ValidationError(w,
+			`the legacy "choices" field was removed; it was renamed to "decisions" — update your scion CLI`,
+			map[string]interface{}{"field": "choices"})
+		return true
+	}
+	if hasChoicesUpdate {
+		ValidationError(w,
+			`the legacy "choices_update" field was removed; it was renamed to "decisions_update" (for "decisions") — update your scion CLI`,
+			map[string]interface{}{"field": "choices_update"})
+		return true
+	}
+	return false
+}
+
 // prepareDecisionPromptSend checks a send that carries decisions, before any
 // routing: the experiment (400 experiment_disabled when off, never a silent
 // drop), --update without decisions, a recipient that is an agent or a
-// broadcast, attachments, and the decisions themselves. It returns nil and
-// true for an ordinary send, and false when it wrote the refusal.
-func (s *Server) prepareDecisionPromptSend(w http.ResponseWriter, agentID string, req *OutboundMessageRequest) (*decisionPromptSend, bool) {
-	decisionsInput := req.Decisions
-	decisionsUpdate := req.DecisionsUpdate
-
-	// legacy choices fallback: remove in ptone/scion#8249
-	if req.Choices != nil && req.Decisions != nil {
-		writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest,
-			"cannot specify both decisions and legacy choices",
-			map[string]interface{}{"field": "decisions"})
-		return nil, false
-	}
-	if (req.Decisions == nil && req.Choices != nil) || (!req.DecisionsUpdate && req.ChoicesUpdate) {
-		if decisionsInput == nil {
-			decisionsInput = req.Choices
-		}
-		if !decisionsUpdate {
-			decisionsUpdate = req.ChoicesUpdate
-		}
-		if s.messageLog != nil {
-			s.messageLog.Debug("legacy choices request field used", "agent_id", agentID)
-		} else {
-			slog.Debug("legacy choices request field used", "agent_id", agentID)
-		}
-	}
-
-	if decisionsInput == nil && !decisionsUpdate {
+// broadcast, and the decisions themselves. It returns nil and true for an
+// ordinary send, and false when it wrote the refusal.
+func (s *Server) prepareDecisionPromptSend(w http.ResponseWriter, req *OutboundMessageRequest) (*decisionPromptSend, bool) {
+	if req.Decisions == nil && !req.DecisionsUpdate {
 		return nil, true
 	}
 	if !s.experimentEnabled(experiments.Decisions) {
@@ -105,7 +109,7 @@ func (s *Server) prepareDecisionPromptSend(w http.ResponseWriter, agentID string
 			map[string]interface{}{"experiment": experiments.Decisions})
 		return nil, false
 	}
-	if decisionsInput == nil {
+	if req.Decisions == nil {
 		ValidationError(w, "decisions_update requires decisions", map[string]interface{}{"field": "decisions_update"})
 		return nil, false
 	}
@@ -115,17 +119,13 @@ func (s *Server) prepareDecisionPromptSend(w http.ResponseWriter, agentID string
 			map[string]interface{}{"field": "recipient"})
 		return nil, false
 	}
-	if len(req.Attachments) > 0 || len(req.AttachmentIDs) > 0 {
-		ValidationError(w, "a message with decisions cannot carry attachments", map[string]interface{}{"field": "attachments"})
-		return nil, false
-	}
-	decisions, err := messages.NormalizeDecisions("decisions", decisionsInput)
+	decisions, err := messages.NormalizeDecisions("decisions", req.Decisions)
 	if err != nil {
 		writeDecisionValidationErrors(w, err)
 		return nil, false
 	}
 	// The intro is set from the body once its mentions are rewritten.
-	return &decisionPromptSend{decisions: decisions, update: decisionsUpdate}, true
+	return &decisionPromptSend{decisions: decisions, update: req.DecisionsUpdate}, true
 }
 
 // isBroadcastRecipient reports whether a recipient names a broadcast.
@@ -183,27 +183,39 @@ func writeDecisionStoreError(w http.ResponseWriter, err error) bool {
 }
 
 // decisionAnswerURL is the absolute link to the prompt in web chat, or "" when
-// the hub has no public URL or the message has no thread to link to.
-func (s *Server) decisionAnswerURL(m *store.Message) string {
+// the hub has no public URL or the message has no conversation to link to.
+func (s *Server) decisionAnswerURL(ctx context.Context, m *store.Message) string {
 	base := strings.TrimRight(s.HubEndpoints().Public, "/")
-	if base == "" || m.ThreadID == "" {
+	if base == "" || m == nil {
 		return ""
 	}
-	if strings.HasPrefix(m.ThreadID, "dm:") {
-		return base + starDMPermalink(m.ThreadID, m.ID)
+	chatKey, _ := s.chatKeyForConversationID(ctx, m.ConversationID)
+	if chatKey == "" {
+		return ""
 	}
-	return base + starPermalink(m.ProjectID, m.ThreadID, m.ID)
+	if strings.HasPrefix(chatKey, "dm:") {
+		return base + starDMPermalink(chatKey, m.ID)
+	}
+	return base + starPermalink(m.ProjectID, chatKey, m.ID)
 }
 
 // storeDecisionPrompt stores the prompt message and its decisions in one
 // transaction (CreateDecisionPrompt renders msg and sets the type), then
 // copies the stored body and type onto the structured message that is
 // published. A refusal comes back as a decisionStoreError.
-func (s *Server) storeDecisionPrompt(ctx context.Context, dp *decisionPromptSend, agent *store.Agent, storeMsg *store.Message, structuredMsg *messages.StructuredMessage) error {
+func (s *Server) storeDecisionPrompt(ctx context.Context, dp *decisionPromptSend, agent *store.Agent, storeMsg *store.Message, structuredMsg *messages.StructuredMessage, artifactRefs []artifacts.MessageRef) error {
+	var refURIs []string
+	if len(artifactRefs) > 0 {
+		refURIs = make([]string, len(artifactRefs))
+		for i, r := range artifactRefs {
+			refURIs[i] = r.String()
+		}
+	}
 	res, err := s.store.CreateDecisionPrompt(ctx, &store.DecisionPromptInput{
 		Message:        storeMsg,
 		Intro:          dp.intro,
-		AnswerURL:      s.decisionAnswerURL(storeMsg),
+		AnswerURL:      s.decisionAnswerURL(ctx, storeMsg),
+		ArtifactRefs:   refURIs,
 		AskerAgentID:   agent.ID,
 		AskerAgentName: agentDisplayName(agent),
 		Decisions:      dp.decisions,
@@ -238,12 +250,15 @@ func (s *Server) publishReplacedDecisions(ctx context.Context, res *store.Decisi
 		}
 		chatKey := old.ChatKey
 		if chatKey == "" {
-			prompt, err := s.store.GetMessage(ctx, old.MessageID)
-			if err != nil {
-				s.messageLog.Warn("decisions: replaced decision's prompt not found for decision.updated", "row_id", old.ID, "message_id", old.MessageID, "error", err)
-				continue
+			convID := old.ConversationID
+			if convID == "" {
+				if prompt, err := s.store.GetMessage(ctx, old.MessageID); err == nil && prompt != nil {
+					convID = prompt.ConversationID
+				}
 			}
-			chatKey = prompt.ThreadID
+			if convID != "" {
+				chatKey, _ = s.chatKeyForConversationID(ctx, convID)
+			}
 		}
 		if chatKey == "" {
 			s.messageLog.Warn("decisions: replaced decision has no chat_key for decision.updated", "row_id", old.ID, "message_id", old.MessageID)
@@ -251,6 +266,58 @@ func (s *Server) publishReplacedDecisions(ctx context.Context, res *store.Decisi
 		}
 		s.publishDecisionUpdatedAt(ctx, old.ProjectID, old.MessageID, chatKey, s.decisionViewFor(ctx, old))
 	}
+}
+
+// decisionUpdateDroppedArtifactsNotice returns an agent-facing notice when a
+// --update decision prompt replaces one or more prompts that carried artifact
+// references which are not present in kept (compared by artifact ID, so
+// bumping @seq is not treated as a drop). Best effort: returns "" on error or
+// when no references were dropped.
+func (s *Server) decisionUpdateDroppedArtifactsNotice(ctx context.Context, res *store.DecisionPromptResult, kept []artifacts.MessageRef) string {
+	if res == nil || !s.artifactRefsActive() {
+		return ""
+	}
+	st := s.ArtifactStore()
+	if st == nil {
+		return ""
+	}
+	var oldMsgIDs []string
+	seenMsg := make(map[string]bool)
+	for _, d := range res.Decisions {
+		if d.Replaced == nil || d.Replaced.MessageID == "" || seenMsg[d.Replaced.MessageID] {
+			continue
+		}
+		seenMsg[d.Replaced.MessageID] = true
+		oldMsgIDs = append(oldMsgIDs, d.Replaced.MessageID)
+	}
+	if len(oldMsgIDs) == 0 {
+		return ""
+	}
+	recorded, err := st.ListMessageRefs(ctx, oldMsgIDs)
+	if err != nil {
+		s.messageLog.Warn("decisions: failed to check replaced prompt artifact refs", "error", err)
+		return ""
+	}
+	keptIDs := make(map[string]bool, len(kept))
+	for _, r := range kept {
+		keptIDs[r.ArtifactID] = true
+	}
+	var droppedURIs []string
+	seenArt := make(map[string]bool)
+	for _, msgID := range oldMsgIDs {
+		for _, r := range recorded[msgID] {
+			if keptIDs[r.ArtifactID] || seenArt[r.ArtifactID] {
+				continue
+			}
+			seenArt[r.ArtifactID] = true
+			droppedURIs = append(droppedURIs, r.String())
+		}
+	}
+	if len(droppedURIs) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%d artifact reference(s) from the replaced decision prompt are not attached to the new prompt (%s); pass --artifact to attach them if unintentional",
+		len(droppedURIs), strings.Join(droppedURIs, ", "))
 }
 
 // DecisionSendResult is one decision in a decision prompt send response.

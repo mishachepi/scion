@@ -49,11 +49,11 @@ import (
 
 const encTestHubID = "enc-test-hub"
 
-// encSigningKeys are the seven ensureSigningKey backups New creates.
+// encSigningKeys are the eight ensureSigningKey backups New creates.
 var encSigningKeys = []string{
 	SecretKeyAgentSigningKey, SecretKeyUserSigningKey, SecretKeyDownloadSigningKey,
 	SecretKeyArtifactViewKey, SecretKeyAttachmentDeliveryKey, SecretKeyListCursorKey,
-	SecretKeyPortViewKey,
+	SecretKeyPortViewKey, SecretKeyGitHubScopeKey,
 }
 
 // newOIDCHubTestStore creates an in-memory SQLite store for the OIDC key
@@ -416,7 +416,9 @@ func TestCiphertextReplacementKeepsIdentities(t *testing.T) {
 	ref := "gcpsm:projects/fake/secrets/agent"
 	agent, err := st.GetSecret(ctx, SecretKeyAgentSigningKey, store.ScopeHub, encTestHubID)
 	require.NoError(t, err)
-	applied, err := st.UpdateSecretRefIfMatches(ctx, agent.Key, agent.Scope, agent.ScopeID, "", agent.Version, ref)
+	applied, err := st.UpdateSecretRefIfMatches(ctx, agent.Key, agent.Scope, agent.ScopeID, store.SecretRefCondition{
+		ID: agent.ID, Ref: "", Version: agent.Version, SecretType: agent.SecretType,
+	}, ref)
 	require.NoError(t, err)
 	require.True(t, applied)
 

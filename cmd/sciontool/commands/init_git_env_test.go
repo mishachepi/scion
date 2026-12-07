@@ -29,6 +29,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/envpolicy"
 	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/initenv"
 	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/rootexec"
+	"github.com/GoogleCloudPlatform/scion/pkg/testutil"
 )
 
 func TestConfigureGitCommandWithPolicy_FromScratchEnvAndWithheldFiltering(t *testing.T) {
@@ -58,8 +59,9 @@ func TestConfigureGitCommandWithPolicy_FromScratchEnvAndWithheldFiltering(t *tes
 	}
 
 	t.Run("uid>0 uses agentHome and excludes ambient/withheld vars", func(t *testing.T) {
+		uid, gid := nonRootTestUIDGID()
 		cmd := exec.CommandContext(context.Background(), "git", "status")
-		configureGitCommandWithPolicy(cmd, os.Getuid(), os.Getgid(), "/home/scion", pol)
+		configureGitCommandWithPolicy(cmd, uid, gid, "/home/scion", pol)
 		want := []string{
 			"PATH=" + strings.Join(rootexec.SearchPath, ":"),
 			"HOME=/home/scion",
@@ -70,7 +72,7 @@ func TestConfigureGitCommandWithPolicy_FromScratchEnvAndWithheldFiltering(t *tes
 			"NO_PROXY=localhost",
 		}
 		if !slices.Equal(cmd.Env, want) {
-			t.Errorf("cmd.Env =\n%v\nwant:\n%v", cmd.Env, want)
+			t.Errorf("cmd.Env mismatch: %s", testutil.DiffEnvSlices(want, cmd.Env))
 		}
 	})
 
@@ -88,7 +90,7 @@ func TestConfigureGitCommandWithPolicy_FromScratchEnvAndWithheldFiltering(t *tes
 			"GITHUB_TOKEN=explicit-token",
 		}
 		if !slices.Equal(cmd.Env, want) {
-			t.Errorf("cmd.Env =\n%v\nwant:\n%v", cmd.Env, want)
+			t.Errorf("cmd.Env mismatch: %s", testutil.DiffEnvSlices(want, cmd.Env))
 		}
 	})
 }

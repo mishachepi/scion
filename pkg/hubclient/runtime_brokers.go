@@ -163,11 +163,17 @@ type AgentLaunchReportInfo struct {
 	// the broker build (sent only when the start resolved the
 	// configuration). Older brokers omit them, and the hub then records
 	// nothing.
-	TemplateHash          string `json:"templateHash,omitempty"`
-	Harness               string `json:"harness,omitempty"`
-	Model                 string `json:"model,omitempty"`
-	HarnessConfigRevision string `json:"harnessConfigRevision,omitempty"`
-	BrokerBuild           string `json:"brokerBuild,omitempty"`
+	TemplateHash          string                       `json:"templateHash,omitempty"`
+	Harness               string                       `json:"harness,omitempty"`
+	Model                 string                       `json:"model,omitempty"`
+	HarnessConfigRevision string                       `json:"harnessConfigRevision,omitempty"`
+	BrokerBuild           string                       `json:"brokerBuild,omitempty"`
+	MaxTurns              int                          `json:"maxTurns,omitempty"`
+	MaxModelCalls         int                          `json:"maxModelCalls,omitempty"`
+	MaxDuration           string                       `json:"maxDuration,omitempty"`
+	RunDeadline           string                       `json:"runDeadline,omitempty"`
+	LimitsClampedBy       []string                     `json:"limitsClampedBy,omitempty"`
+	KubernetesIdentity    *api.AgentKubernetesIdentity `json:"kubernetesIdentity,omitempty"`
 }
 
 // AgentLaunchReportResult is ApplyLaunchReport's answer (design §3.2),
@@ -240,6 +246,13 @@ type MessageDelivery struct {
 	MessageID string `json:"messageId"`
 	AgentID   string `json:"agentId,omitempty"`
 	ProjectID string `json:"projectId,omitempty"`
+	// Outcome fields (ptone/scion#4484 / #9749). Optional and additive;
+	// older hubs ignore unknown JSON fields.
+	Outcome  string `json:"outcome,omitempty"`
+	Stage    string `json:"stage,omitempty"`
+	Verified *bool  `json:"verified,omitempty"`
+	Verify   string `json:"verify,omitempty"`
+	Attempts int    `json:"attempts,omitempty"`
 }
 
 // MessageFailuresReport is the body of a message-failures report.
@@ -468,6 +481,7 @@ type AgentHeartbeat struct {
 	Status          string `json:"status"`
 	Phase           string `json:"phase,omitempty"`
 	Activity        string `json:"activity,omitempty"`
+	InitRunID       string `json:"initRunId,omitempty"` // Per-run nonce from agent-info.json written by sciontool init (ptone/scion#10319)
 	ContainerStatus string `json:"containerStatus,omitempty"`
 	Message         string `json:"message,omitempty"`     // Error or status message from agent-info.json
 	HarnessAuth     string `json:"harnessAuth,omitempty"` // Resolved auth method from container labels

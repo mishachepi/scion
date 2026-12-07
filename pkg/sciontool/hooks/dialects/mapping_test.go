@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/hooks"
+	"github.com/GoogleCloudPlatform/scion/pkg/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -899,5 +900,297 @@ func TestMappingDialect_Parse_SuccessField(t *testing.T) {
 		})
 		require.NoError(t, err)
 		assert.True(t, event.Data.Success)
+	})
+}
+
+func TestMappingDialect_MeasuredZeroTokensAndPresence(t *testing.T) {
+	t.Run("top-level measured zeros set presence while absent/null/invalid do not", func(t *testing.T) {
+		md := NewMappingDialect(MappingDialectSpec{
+			Dialect:        "test",
+			EventNameField: "hook_event_name",
+			Mappings: map[string]MappingEntrySpec{
+				"ModelEnd": {Event: hooks.EventModelEnd},
+			},
+		})
+		ev, err := md.Parse(map[string]interface{}{
+			"hook_event_name":    "ModelEnd",
+			"input_tokens":       float64(100),
+			"output_tokens":      float64(0),
+			"cached_tokens":      nil,
+			"cache_write_tokens": float64(-5),
+			"reasoning_tokens":   "not-a-number",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, int64(100), ev.Data.InputTokens)
+		assert.True(t, ev.Data.HasInputTokens())
+		assert.Equal(t, int64(0), ev.Data.OutputTokens)
+		assert.True(t, ev.Data.HasOutputTokens())
+		assert.False(t, ev.Data.HasCachedTokens())
+		assert.False(t, ev.Data.HasCacheWriteTokens())
+		assert.False(t, ev.Data.HasReasoningTokens())
+	})
+
+	t.Run("measured zero prevents alias and nested usage fallbacks from overwriting", func(t *testing.T) {
+		md := NewMappingDialect(MappingDialectSpec{
+			Dialect:        "test",
+			EventNameField: "hook_event_name",
+			Mappings: map[string]MappingEntrySpec{
+				"ModelEnd": {Event: hooks.EventModelEnd},
+			},
+		})
+		ev, err := md.Parse(map[string]interface{}{
+			"hook_event_name":   "ModelEnd",
+			"input_tokens":      float64(0),
+			"prompt_tokens":     float64(999),
+			"cached_tokens":     float64(0),
+			"cache_read_tokens": float64(888),
+			"usage": map[string]interface{}{
+				"input_tokens":  float64(777),
+				"output_tokens": float64(666),
+			},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, int64(0), ev.Data.InputTokens)
+		assert.True(t, ev.Data.HasInputTokens())
+		assert.Equal(t, int64(0), ev.Data.CachedTokens)
+		assert.True(t, ev.Data.HasCachedTokens())
+		// Top-level input_tokens was present, so nested usage fallback does not run.
+		assert.False(t, ev.Data.HasOutputTokens())
+	})
+
+	t.Run("nested usage preserves all five measured zeros", func(t *testing.T) {
+		md := NewMappingDialect(MappingDialectSpec{
+			Dialect:        "test",
+			EventNameField: "hook_event_name",
+			Mappings: map[string]MappingEntrySpec{
+				"ModelEnd": {Event: hooks.EventModelEnd},
+			},
+		})
+		ev, err := md.Parse(map[string]interface{}{
+			"hook_event_name": "ModelEnd",
+			"usage": map[string]interface{}{
+				"input_tokens":       float64(0),
+				"output_tokens":      float64(0),
+				"cached_tokens":      float64(0),
+				"cache_write_tokens": float64(0),
+				"reasoning_tokens":   float64(0),
+			},
+		})
+		require.NoError(t, err)
+		assert.True(t, ev.Data.HasInputTokens())
+		assert.True(t, ev.Data.HasOutputTokens())
+		assert.True(t, ev.Data.HasCachedTokens())
+		assert.True(t, ev.Data.HasCacheWriteTokens())
+		assert.True(t, ev.Data.HasReasoningTokens())
+		assert.Equal(t, int64(0), ev.Data.InputTokens)
+		assert.Equal(t, int64(0), ev.Data.OutputTokens)
+		assert.Equal(t, int64(0), ev.Data.CachedTokens)
+		assert.Equal(t, int64(0), ev.Data.CacheWriteTokens)
+		assert.Equal(t, int64(0), ev.Data.ReasoningTokens)
+	})
+
+	t.Run("fields dotted paths preserve measured zero and are not overwritten by extractTokens", func(t *testing.T) {
+		md := NewMappingDialect(MappingDialectSpec{
+			Dialect:        "test",
+			EventNameField: "hook_event_name",
+			Mappings: map[string]MappingEntrySpec{
+				"ModelEnd": {
+					Event: hooks.EventModelEnd,
+					Fields: map[string]string{
+						"input_tokens":       ".metrics.in",
+						"output_tokens":      ".metrics.out",
+						"cached_tokens":      ".metrics.cr",
+						"cache_write_tokens": ".metrics.cw",
+						"reasoning_tokens":   ".metrics.reas",
+					},
+				},
+			},
+		})
+		ev, err := md.Parse(map[string]interface{}{
+			"hook_event_name": "ModelEnd",
+			"input_tokens":    float64(999),
+			"metrics": map[string]interface{}{
+				"in":   float64(0),
+				"out":  float64(12),
+				"cr":   float64(0),
+				"cw":   float64(0),
+				"reas": float64(0),
+			},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, int64(0), ev.Data.InputTokens)
+		assert.True(t, ev.Data.HasInputTokens())
+		assert.Equal(t, int64(12), ev.Data.OutputTokens)
+		assert.True(t, ev.Data.HasOutputTokens())
+		assert.Equal(t, int64(0), ev.Data.CachedTokens)
+		assert.True(t, ev.Data.HasCachedTokens())
+		assert.Equal(t, int64(0), ev.Data.CacheWriteTokens)
+		assert.True(t, ev.Data.HasCacheWriteTokens())
+		assert.Equal(t, int64(0), ev.Data.ReasoningTokens)
+		assert.True(t, ev.Data.HasReasoningTokens())
+	})
+}
+
+func TestMappingDialect_Parse_FailedFlag(t *testing.T) {
+	md, err := LoadMappingDialect(writeSpec(t, `
+dialect: test
+event_name_field: hook_event_name
+mappings:
+  PostToolUse:
+    event: tool-end
+    fields:
+      tool_name: toolName
+      error: error
+  PostToolUseFailure:
+    event: tool-end
+    failed: true
+    fields:
+      tool_name: toolName
+      error: error
+`))
+	require.NoError(t, err)
+
+	tests := []struct {
+		name        string
+		payload     map[string]interface{}
+		wantFailed  bool
+		wantSuccess bool
+		wantError   string
+	}{
+		{
+			name: "failure event with empty error string",
+			payload: map[string]interface{}{
+				"hook_event_name": "PostToolUseFailure",
+				"toolName":        "Bash",
+				"error":           "",
+			},
+			wantFailed:  true,
+			wantSuccess: false,
+			wantError:   "",
+		},
+		{
+			name: "failure event with missing error field",
+			payload: map[string]interface{}{
+				"hook_event_name": "PostToolUseFailure",
+				"toolName":        "Bash",
+			},
+			wantFailed:  true,
+			wantSuccess: false,
+			wantError:   "",
+		},
+		{
+			name: "failure event with non-empty error",
+			payload: map[string]interface{}{
+				"hook_event_name": "PostToolUseFailure",
+				"toolName":        "Bash",
+				"error":           "exit status 1",
+			},
+			wantFailed:  true,
+			wantSuccess: false,
+			wantError:   "exit status 1",
+		},
+		{
+			name: "failure event overrides top-level success true",
+			payload: map[string]interface{}{
+				"hook_event_name": "PostToolUseFailure",
+				"toolName":        "Bash",
+				"success":         true,
+			},
+			wantFailed:  true,
+			wantSuccess: false,
+		},
+		{
+			name: "normal event without success or error",
+			payload: map[string]interface{}{
+				"hook_event_name": "PostToolUse",
+				"toolName":        "Bash",
+				"error":           "",
+			},
+			wantFailed:  false,
+			wantSuccess: false,
+		},
+		{
+			name: "normal event with explicit success true",
+			payload: map[string]interface{}{
+				"hook_event_name": "PostToolUse",
+				"toolName":        "Bash",
+				"success":         true,
+			},
+			wantFailed:  false,
+			wantSuccess: true,
+		},
+		{
+			name: "normal event with explicit success false",
+			payload: map[string]interface{}{
+				"hook_event_name": "PostToolUse",
+				"toolName":        "Bash",
+				"success":         false,
+			},
+			wantFailed:  true,
+			wantSuccess: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ev, err := md.Parse(tc.payload)
+			require.NoError(t, err)
+			assert.Equal(t, hooks.EventToolEnd, ev.Name)
+			assert.Equal(t, "Bash", ev.Data.ToolName)
+			assert.Equal(t, tc.wantFailed, ev.Data.Failed)
+			assert.Equal(t, tc.wantSuccess, ev.Data.Success)
+			assert.Equal(t, tc.wantError, ev.Data.Error)
+		})
+	}
+}
+
+func TestBundledDialects_FailureEvents(t *testing.T) {
+	t.Run("grok-build PostToolUseFailure with empty error", func(t *testing.T) {
+		md, err := LoadMappingDialect(testutil.HarnessDialectPath(t, "grok-build"))
+		require.NoError(t, err)
+
+		ev, err := md.Parse(map[string]interface{}{
+			"hook_event_name": "PostToolUseFailure",
+			"toolName":        "Bash",
+			"error":           "",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, hooks.EventToolEnd, ev.Name)
+		assert.Equal(t, "Bash", ev.Data.ToolName)
+		assert.True(t, ev.Data.Failed)
+		assert.False(t, ev.Data.Success)
+		assert.Empty(t, ev.Data.Error)
+
+		okEv, err := md.Parse(map[string]interface{}{
+			"hook_event_name": "PostToolUse",
+			"toolName":        "Bash",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, hooks.EventToolEnd, okEv.Name)
+		assert.False(t, okEv.Data.Failed)
+
+		stopFailEv, err := md.Parse(map[string]interface{}{
+			"hook_event_name": "StopFailure",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, hooks.EventAgentError, stopFailEv.Name)
+		assert.True(t, stopFailEv.Data.Failed)
+		assert.False(t, stopFailEv.Data.Success)
+	})
+
+	t.Run("copilot errorOccurred with empty error message", func(t *testing.T) {
+		md, err := LoadMappingDialect(testutil.HarnessDialectPath(t, "copilot"))
+		require.NoError(t, err)
+
+		ev, err := md.Parse(map[string]interface{}{
+			"hook_event_name": "errorOccurred",
+			"errorContext":    "model_call",
+			"error":           map[string]interface{}{"message": ""},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, hooks.EventModelEnd, ev.Name)
+		assert.True(t, ev.Data.Uncounted)
+		assert.True(t, ev.Data.Failed)
+		assert.False(t, ev.Data.Success)
 	})
 }

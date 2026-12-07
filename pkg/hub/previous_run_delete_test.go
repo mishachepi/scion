@@ -107,6 +107,7 @@ func newPrevRunFixture(t *testing.T, name string, phase state.Phase) *prevRunFix
 	require.Empty(t, a.PreviousRunIDs, "a first create has no previous run")
 	a.Phase = string(phase)
 	require.NoError(t, s.UpdateAgent(context.Background(), a))
+	require.NoError(t, s.UpdateAgentStatus(context.Background(), a.ID, store.AgentStatusUpdate{Phase: string(phase)}))
 	return &prevRunFixture{srv: srv, store: s, broker: b, agent: a, firstRun: sent.RunID}
 }
 
@@ -278,6 +279,7 @@ func TestPreviousRunDelete_TwoUnsettledStarts_KeepsOldestRun(t *testing.T) {
 		if a.Phase != string(state.PhaseStopped) {
 			a.Phase = string(state.PhaseStopped)
 			require.NoError(t, f.store.UpdateAgent(context.Background(), a))
+			require.NoError(t, f.store.UpdateAgentStatus(context.Background(), a.ID, store.AgentStatusUpdate{Phase: string(state.PhaseStopped)}))
 		}
 	}
 	require.Len(t, runs, 2)
@@ -309,7 +311,7 @@ func TestPreviousRunDelete_PreviousRunDeleteFails_FailsDelete(t *testing.T) {
 		minted = runID
 		rec := doRequest(t, f.srv, http.MethodDelete, "/api/v1/agents/"+f.agent.ID, nil)
 		require.Equal(t, http.StatusBadGateway, rec.Code, rec.Body.String())
-		code, _ := errorBody(t, rec)
+		code := decodeAPIError(t, rec.Body.Bytes()).Error.Code
 		assert.NotEmpty(t, code)
 		return nil, errors.New("connection reset by peer")
 	}
@@ -373,6 +375,7 @@ func (f *prevRunFixture) stopAgent(t *testing.T) {
 	if a.Phase != string(state.PhaseStopped) {
 		a.Phase = string(state.PhaseStopped)
 		require.NoError(t, f.store.UpdateAgent(context.Background(), a))
+		require.NoError(t, f.store.UpdateAgentStatus(context.Background(), a.ID, store.AgentStatusUpdate{Phase: string(state.PhaseStopped)}))
 	}
 }
 

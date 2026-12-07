@@ -15,8 +15,10 @@
 package entadapter
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -245,16 +247,30 @@ func updateSecretRow(ctx context.Context, c *ent.Client, secret *store.Secret) e
 
 // UpdateSecretRefIfMatches conditionally updates only the secret_ref column,
 // applying the change (and incrementing version) only if the row's current
-// secret_ref equals expectedRef AND its current version equals
-// expectedVersion. See store.SecretStore for the full contract, including
-// why the version predicate is required, not merely the ref (ptone/scion#2152
-// round-4 review finding 1).
+// ID, secret_ref, version, and secret_type all match expected. See
+// store.SecretStore for the full contract.
 //
 // The write is fenced (ptone/scion#1530 §6): it takes the policy lock and
 // then the row lock like every payload write, and under a policy it returns
 // store.ErrEncryptionPolicyMismatch instead of leaving a row with neither a
 // value nor a ref (newRef "" on a reference-only row).
-func (s *SecretStore) UpdateSecretRefIfMatches(ctx context.Context, key, scope, scopeID string, expectedRef string, expectedVersion int, newRef string) (bool, error) {
+func (s *SecretStore) UpdateSecretRefIfMatches(ctx context.Context, key, scope, scopeID string, expected store.SecretRefCondition, newRef string) (bool, error) {
+	return s.updateSecretRefIfMatches(ctx, key, scope, scopeID, expected, newRef, false)
+}
+
+// UpdateSecretRefAndClearValueIfMatches conditionally sets secret_ref to
+// newRef, clears encrypted_value to "", and increments version only if the
+// row's current ID, secret_ref, version, and secret_type all match expected.
+// See store.SecretStore for the full contract.
+func (s *SecretStore) UpdateSecretRefAndClearValueIfMatches(ctx context.Context, key, scope, scopeID string, expected store.SecretRefCondition, newRef string) (bool, error) {
+	return s.updateSecretRefIfMatches(ctx, key, scope, scopeID, expected, newRef, true)
+}
+
+func (s *SecretStore) updateSecretRefIfMatches(ctx context.Context, key, scope, scopeID string, expected store.SecretRefCondition, newRef string, clearValue bool) (bool, error) {
+	uid, err := parseUUID(expected.ID)
+	if err != nil {
+		return false, err
+	}
 	// secret_ref is an optional (nullable) column: a record that never had a
 	// ref set stores SQL NULL, not "". entsecret.SecretRefEQ("") compiles to
 	// "secret_ref = ''", which SQL NULL never matches — so matching an
@@ -276,12 +292,12 @@ func (s *SecretStore) UpdateSecretRefIfMatches(ctx context.Context, key, scope, 
 	// (Exception: this method persists a literal "" when newRef is empty,
 	// which the reference-only conformance in pkg/store/storetest uses to
 	// reach the arm before a policy exists.)
-	refPredicate := entsecret.SecretRefEQ(expectedRef)
-	if expectedRef == "" {
+	refPredicate := entsecret.SecretRefEQ(expected.Ref)
+	if expected.Ref == "" {
 		refPredicate = entsecret.Or(entsecret.SecretRefIsNil(), entsecret.SecretRefEQ(""))
 	}
 	applied := false
-	err := s.runFencedWrite(ctx, func(c *ent.Client) error {
+	err = s.runFencedWrite(ctx, func(c *ent.Client) error {
 		// Lock order: policy, then the secret row. A reference-only row
 		// (empty value) holds its payload in the ref, so under a policy
 		// the ref must not be cleared from it.
@@ -296,24 +312,36 @@ func (s *SecretStore) UpdateSecretRefIfMatches(ctx context.Context, key, scope, 
 		if err != nil {
 			return err
 		}
-		if existing.SecretRef != expectedRef || existing.Version != expectedVersion {
+		if existing.ID != uid.String() ||
+			existing.SecretRef != expected.Ref ||
+			existing.Version != expected.Version ||
+			existing.SecretType != expected.SecretType {
 			return nil // the compare fails: not applied
 		}
-		if !policy.AllowsRowPayload(existing.EncryptedValue, newRef) {
+		resultingValue := existing.EncryptedValue
+		if clearValue {
+			resultingValue = ""
+		}
+		if !policy.AllowsRowPayload(resultingValue, newRef) {
 			return store.ErrEncryptionPolicyMismatch
 		}
-		n, err := c.Secret.Update().
+		upd := c.Secret.Update().
 			Where(
+				entsecret.IDEQ(uid),
 				entsecret.KeyEQ(key),
 				entsecret.ScopeEQ(scope),
 				entsecret.ScopeIDEQ(scopeID),
 				refPredicate,
-				entsecret.VersionEQ(expectedVersion),
+				entsecret.VersionEQ(expected.Version),
+				entsecret.SecretTypeEQ(entsecret.SecretType(expected.SecretType)),
 			).
 			SetSecretRef(newRef).
 			AddVersion(1).
-			SetUpdated(time.Now()).
-			Save(ctx)
+			SetUpdated(time.Now())
+		if clearValue {
+			upd.SetEncryptedValue("")
+		}
+		n, err := upd.Save(ctx)
 		if err != nil {
 			return mapError(err)
 		}
@@ -584,7 +612,7 @@ func (s *SecretStore) GetSecretValue(ctx context.Context, key, scope, scopeID st
 
 // entEnvVarToStore converts an Ent EnvVar entity to a store.EnvVar model.
 func entEnvVarToStore(e *ent.EnvVar) store.EnvVar {
-	return store.EnvVar{
+	ev := store.EnvVar{
 		ID:            e.ID.String(),
 		Key:           e.Key,
 		Value:         e.Value,
@@ -599,6 +627,13 @@ func entEnvVarToStore(e *ent.EnvVar) store.EnvVar {
 		Updated:       e.Updated,
 		CreatedBy:     e.CreatedBy,
 	}
+	if e.ManagedBy != nil {
+		ev.ManagedBy = *e.ManagedBy
+	}
+	if e.AppSlug != nil {
+		ev.AppSlug = *e.AppSlug
+	}
+	return ev
 }
 
 // CreateEnvVar creates a new environment variable.
@@ -636,6 +671,12 @@ func (s *SecretStore) CreateEnvVar(ctx context.Context, envVar *store.EnvVar) er
 	}
 	if envVar.CreatedBy != "" {
 		create.SetCreatedBy(envVar.CreatedBy)
+	}
+	if envVar.ManagedBy != "" {
+		create.SetManagedBy(envVar.ManagedBy)
+	}
+	if envVar.AppSlug != "" {
+		create.SetAppSlug(envVar.AppSlug)
 	}
 
 	if _, err := create.Save(ctx); err != nil {
@@ -753,7 +794,12 @@ func (s *SecretStore) DeleteEnvVarsByScope(ctx context.Context, scope, scopeID s
 }
 
 // ListProgenyEnvVars returns user-scoped env vars with allowProgeny=true and
-// injectionMode="always" whose createdBy is in the given set of ancestor IDs.
+// injectionMode="always" whose createdBy is in the given ancestorIDs chain.
+// ancestorIDs follows store.Agent.Ancestry order (root-first: [root, ..., parent]),
+// so higher indices represent nearer ancestors. Results are stably ordered by
+// Key ascending and, for duplicate keys, nearest ancestor first (highest index
+// in ancestorIDs) so first-match callers resolve the nearest ancestor
+// deterministically regardless of DB row order.
 func (s *SecretStore) ListProgenyEnvVars(ctx context.Context, ancestorIDs []string) ([]store.EnvVar, error) {
 	if len(ancestorIDs) == 0 {
 		return nil, nil
@@ -776,6 +822,19 @@ func (s *SecretStore) ListProgenyEnvVars(ctx context.Context, ancestorIDs []stri
 	for _, e := range rows {
 		envVars = append(envVars, entEnvVarToStore(e))
 	}
+
+	ancestorRank := make(map[string]int, len(ancestorIDs))
+	for i, id := range ancestorIDs {
+		ancestorRank[id] = i
+	}
+	slices.SortStableFunc(envVars, func(a, b store.EnvVar) int {
+		if c := cmp.Compare(a.Key, b.Key); c != 0 {
+			return c
+		}
+		// Higher index in root-first ancestorIDs is nearer and comes first.
+		return cmp.Compare(ancestorRank[b.CreatedBy], ancestorRank[a.CreatedBy])
+	})
+
 	return envVars, nil
 }
 

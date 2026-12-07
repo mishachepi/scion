@@ -114,6 +114,7 @@ func newDecisionAutoWakeFixture(t *testing.T, idleSuspendOn bool) *decisionAutoW
 	f.agent.Phase = string(state.PhaseRunning)
 	f.agent.MessageMode = store.MessageModeProject
 	require.NoError(t, f.store.UpdateAgent(ctx, f.agent))
+	require.NoError(t, f.store.UpdateAgentStatus(ctx, f.agent.ID, store.AgentStatusUpdate{Phase: string(state.PhaseRunning)}))
 
 	t.Cleanup(func() { f.srv.autoWakeWork.wg.Wait() })
 	return &decisionAutoWakeFixture{scheduledSendFixture: f, disp: disp}
@@ -173,7 +174,6 @@ func (f *decisionAutoWakeFixture) seedPrompt(t *testing.T, rawDecisions string, 
 		ConversationID: conv.ID,
 		AgentID:        f.agent.ID,
 		Channel:        "web",
-		ThreadID:       f.topicID,
 		CreatedAt:      createdAt,
 		DispatchState:  store.MessageDispatchDispatched,
 	}
@@ -366,9 +366,8 @@ func TestDecisionAnswer_DoesNotAutoWakeUserSuspendedHeldOrExperimentOff(t *testi
 
 		stored, err := f.store.GetMessage(context.Background(), out.ResponseMessageID)
 		require.NoError(t, err)
-		assert.Equal(t, store.MessageDispatchFailed, stored.DispatchState)
-		require.NotNil(t, stored.DispatchFailureReason)
-		assert.Equal(t, agentUnreachableReason(string(state.PhaseSuspended)), *stored.DispatchFailureReason)
+		assert.Equal(t, store.MessageDispatchAwaitingSession, stored.DispatchState)
+		assert.Equal(t, store.MessageHoldKindSuspended, stored.HoldKind)
 	})
 
 	t.Run("experiment_off", func(t *testing.T) {
@@ -388,9 +387,8 @@ func TestDecisionAnswer_DoesNotAutoWakeUserSuspendedHeldOrExperimentOff(t *testi
 
 		stored, err := f.store.GetMessage(context.Background(), out.ResponseMessageID)
 		require.NoError(t, err)
-		assert.Equal(t, store.MessageDispatchFailed, stored.DispatchState)
-		require.NotNil(t, stored.DispatchFailureReason)
-		assert.Equal(t, agentUnreachableReason(string(state.PhaseSuspended)), *stored.DispatchFailureReason)
+		assert.Equal(t, store.MessageDispatchAwaitingSession, stored.DispatchState)
+		assert.Equal(t, store.MessageHoldKindSuspended, stored.HoldKind)
 	})
 
 	t.Run("held_agent", func(t *testing.T) {
@@ -438,8 +436,8 @@ func TestDecisionAnswer_DoesNotAutoWakeUserSuspendedHeldOrExperimentOff(t *testi
 		require.Equal(t, http.StatusOK, rr.Code, "body: %s", rr.Body.String())
 		var out DismissDecisionPromptResponse
 		require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &out))
-		assert.False(t, out.Delivered)
-		assert.Equal(t, DismissDeliveryUnreachable, out.DeliveryStatus)
+		assert.True(t, out.Delivered)
+		assert.Equal(t, DismissDeliveryHeld, out.DeliveryStatus)
 
 		f.srv.autoWakeWork.wg.Wait()
 		assert.Empty(t, f.disp.getStartCalls(), "user-suspended agent must not auto-wake on dismiss")
@@ -447,9 +445,8 @@ func TestDecisionAnswer_DoesNotAutoWakeUserSuspendedHeldOrExperimentOff(t *testi
 
 		stored, err := f.store.GetMessage(context.Background(), out.ResponseMessageID)
 		require.NoError(t, err)
-		assert.Equal(t, store.MessageDispatchFailed, stored.DispatchState)
-		require.NotNil(t, stored.DispatchFailureReason)
-		assert.Equal(t, agentUnreachableReason(string(state.PhaseSuspended)), *stored.DispatchFailureReason)
+		assert.Equal(t, store.MessageDispatchAwaitingSession, stored.DispatchState)
+		assert.Equal(t, store.MessageHoldKindSuspended, stored.HoldKind)
 	})
 }
 
@@ -475,7 +472,6 @@ func TestDecisionAnswer_InterpretedConfirmNoWakeOverrideWakes(t *testing.T) {
 		Type:           "instruction",
 		AgentID:        f.agent.ID,
 		Channel:        "web",
-		ThreadID:       f.topicID,
 		ConversationID: conv.ID,
 		DispatchState:  store.MessageDispatchDispatched,
 		CreatedAt:      promptTime.Add(time.Minute),
@@ -489,12 +485,20 @@ func TestDecisionAnswer_InterpretedConfirmNoWakeOverrideWakes(t *testing.T) {
 
 	f.suspendAgent(t, state.SuspendReasonIdle)
 
-	// Confirming an interpreted answer delivers nothing and must NOT wake.
+	// Confirming an interpreted answer delivers nothing and must NOT wake,
+	// and stores not_applicable rather than failed: agent unreachable (ptone/scion#10525 OQ1).
 	rr := doRequestAsUser(t, f.srv, f.bob, http.MethodPost, "/api/v1/decisions/"+prompt1.Decisions[0].RowID+"/answer", map[string]any{"choice_id": "1"})
 	require.Equal(t, http.StatusOK, rr.Code, "body: %s", rr.Body.String())
+	var confOut DecisionAnswerResponse
+	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &confOut))
 	f.srv.autoWakeWork.wg.Wait()
 	assert.Empty(t, f.disp.getStartCalls(), "confirming an interpreted answer must not wake the asking agent")
 	assert.Empty(t, f.disp.delivered())
+	storedConf, err := f.store.GetMessage(ctx, confOut.ResponseMessageID)
+	require.NoError(t, err)
+	assert.Equal(t, store.MessageDispatchNotApplicable, storedConf.DispatchState)
+	assert.Equal(t, store.DeliveryStatusNotApplicable, storedConf.DeliveryStatus)
+	assert.Nil(t, storedConf.DispatchFailureReason)
 
 	// Overriding an interpreted answer DOES deliver and MUST wake.
 	rr = doRequestAsUser(t, f.srv, f.bob, http.MethodPost, "/api/v1/decisions/"+prompt2.Decisions[0].RowID+"/answer", map[string]any{"choice_id": "2"})
@@ -551,4 +555,163 @@ func TestDecisionAnswer_CoalescesConcurrentAutoWakesNoDuplicates(t *testing.T) {
 		delivered[1].structured.Metadata[messages.MetadataDecisionKey],
 	}
 	assert.ElementsMatch(t, []string{"C1", "C2"}, keys)
+}
+
+func TestDecisionAnswer_DeletedAskerAutoWakesHubSuspendedSupervisor(t *testing.T) {
+	ctx := context.Background()
+
+	seedChildPrompt := func(t *testing.T, f *decisionAutoWakeFixture, child *store.Agent, key string) string {
+		t.Helper()
+		conv, err := f.store.GetConversationByExternalRef(ctx, "native", "thread:"+f.project.ID+":"+f.topicID)
+		require.NoError(t, err)
+		decs, err := messages.NormalizeDecisions("decisions", decisionInputs(t, `[{"id":"`+key+`","question":"Proceed?","choices":["yes","no"]}]`))
+		require.NoError(t, err)
+		res, err := f.store.CreateDecisionPrompt(ctx, &store.DecisionPromptInput{
+			Message: &store.Message{
+				ID: api.NewUUID(), ProjectID: f.project.ID,
+				Sender: "agent:" + child.Slug, SenderID: child.ID,
+				Recipient: "chat", ConversationID: conv.ID,
+				Channel: "web", CreatedAt: time.Now().UTC(),
+			},
+			Intro: "child prompt", AskerAgentID: child.ID, AskerAgentName: child.Name,
+			ChatKey: f.topicID, Decisions: decs,
+		})
+		require.NoError(t, err)
+		return res.Decisions[0].RowID
+	}
+
+	softDelete := func(t *testing.T, f *decisionAutoWakeFixture, agentID string) {
+		t.Helper()
+		now := time.Now().UTC()
+		n, err := f.store.UpdateAgentDeletion(ctx, agentID, store.DeletionPredicate{}, store.DeletionFields{DeletedAt: &now})
+		require.NoError(t, err)
+		require.Equal(t, 1, n)
+	}
+
+	// 1. Hub-suspended direct creator (SuspendReasonIdle) is auto-woken rather than
+	//    bypassed to a running grandparent (Option 1-B2).
+	t.Run("auto-wakes hub-suspended direct creator over running grandparent", func(t *testing.T) {
+		f := newDecisionAutoWakeFixture(t, true)
+		f.readyOnStart(t)
+
+		grandparent := &store.Agent{
+			ID: api.NewUUID(), Slug: "running-gp", Name: "Running Grandparent",
+			ProjectID: f.project.ID, RuntimeBrokerID: f.agent.RuntimeBrokerID,
+			OwnerID: f.bob.ID, CreatedBy: f.bob.ID,
+			Ancestry: []string{f.bob.ID},
+			Phase:    string(state.PhaseRunning), Activity: "idle",
+			MessageMode: store.MessageModeProject,
+		}
+		require.NoError(t, f.store.CreateAgent(ctx, grandparent))
+
+		// Use f.agent as the hub-suspended direct creator so f.readyOnStart transitions it to running.
+		directSup := f.agent
+		f.suspendAgent(t, state.SuspendReasonIdle)
+
+		child := &store.Agent{
+			ID: api.NewUUID(), Slug: "wake-child", Name: "Wake Child",
+			ProjectID: f.project.ID, RuntimeBrokerID: grandparent.RuntimeBrokerID,
+			OwnerID: f.bob.ID, CreatedBy: directSup.ID,
+			Ancestry: []string{f.bob.ID, grandparent.ID, directSup.ID},
+			Phase:    string(state.PhaseRunning), MessageMode: store.MessageModeProject,
+		}
+		require.NoError(t, f.store.CreateAgent(ctx, child))
+
+		rowID := seedChildPrompt(t, f, child, "W1")
+		softDelete(t, f, child.ID)
+
+		rr := doRequestAsUser(t, f.srv, f.bob, http.MethodPost, "/api/v1/decisions/"+rowID+"/answer", map[string]any{"choice_id": "1"})
+		require.Equal(t, http.StatusOK, rr.Code, "body: %s", rr.Body.String())
+		f.srv.autoWakeWork.wg.Wait()
+
+		require.Len(t, f.disp.getStartCalls(), 1, "hub-suspended direct creator must be auto-woken")
+		assert.Equal(t, directSup.ID, f.disp.getStartCalls()[0].AgentID)
+		delivered := f.disp.delivered()
+		require.Len(t, delivered, 1)
+		assert.Equal(t, directSup.ID, delivered[0].agentID)
+		assert.Contains(t, delivered[0].message, `(for deleted child agent "Wake Child")`)
+		assert.Equal(t, child.ID, delivered[0].structured.Metadata[messages.MetadataDecisionOriginalAskerID])
+		assert.Equal(t, child.Name, delivered[0].structured.Metadata[messages.MetadataDecisionOriginalAskerName])
+	})
+
+	// 2. User-suspended direct creator is skipped in favor of running grandparent.
+	t.Run("skips user-suspended direct creator to running grandparent", func(t *testing.T) {
+		f := newDecisionAutoWakeFixture(t, true)
+		grandparent := f.agent // already running
+		userSusp := &store.Agent{
+			ID: api.NewUUID(), Slug: "user-susp-sup", Name: "User Suspended Sup",
+			ProjectID: f.project.ID, RuntimeBrokerID: grandparent.RuntimeBrokerID,
+			OwnerID: f.bob.ID, CreatedBy: grandparent.ID,
+			Ancestry: []string{f.bob.ID, grandparent.ID},
+			Phase:    string(state.PhaseSuspended), SuspendReason: string(state.SuspendReasonUser),
+			MessageMode: store.MessageModeProject,
+		}
+		require.NoError(t, f.store.CreateAgent(ctx, userSusp))
+		child := &store.Agent{
+			ID: api.NewUUID(), Slug: "user-susp-child", Name: "User Susp Child",
+			ProjectID: f.project.ID, RuntimeBrokerID: grandparent.RuntimeBrokerID,
+			OwnerID: f.bob.ID, CreatedBy: userSusp.ID,
+			Ancestry: []string{f.bob.ID, grandparent.ID, userSusp.ID},
+			Phase:    string(state.PhaseRunning), MessageMode: store.MessageModeProject,
+		}
+		require.NoError(t, f.store.CreateAgent(ctx, child))
+
+		rowID := seedChildPrompt(t, f, child, "W2")
+		softDelete(t, f, child.ID)
+
+		rr := doRequestAsUser(t, f.srv, f.bob, http.MethodPost, "/api/v1/decisions/"+rowID+"/answer", map[string]any{"choice_id": "1"})
+		require.Equal(t, http.StatusOK, rr.Code, "body: %s", rr.Body.String())
+		f.srv.autoWakeWork.wg.Wait()
+
+		assert.Empty(t, f.disp.getStartCalls(), "user-suspended supervisor must not be auto-woken")
+		delivered := f.disp.delivered()
+		require.Len(t, delivered, 1)
+		assert.Equal(t, grandparent.ID, delivered[0].agentID)
+		assert.Contains(t, delivered[0].message, `(for deleted child agent "User Susp Child")`)
+	})
+
+	// 3. Held hub-suspended direct creator is skipped in favor of running grandparent.
+	t.Run("skips held direct creator to running grandparent", func(t *testing.T) {
+		f := newDecisionAutoWakeFixture(t, true)
+		grandparent := f.agent // already running
+		heldSup := &store.Agent{
+			ID: api.NewUUID(), Slug: "held-sup", Name: "Held Sup",
+			ProjectID: f.project.ID, RuntimeBrokerID: grandparent.RuntimeBrokerID,
+			OwnerID: f.bob.ID, CreatedBy: grandparent.ID,
+			Ancestry: []string{f.bob.ID, grandparent.ID},
+			Phase:    string(state.PhaseSuspended), SuspendReason: string(state.SuspendReasonIdle),
+			MessageMode: store.MessageModeProject,
+		}
+		require.NoError(t, f.store.CreateAgent(ctx, heldSup))
+		_, err := f.store.CreateAgentHolds(ctx, []*store.AgentHold{{
+			AgentID:           heldSup.ID,
+			ProjectID:         f.project.ID,
+			Cause:             store.AgentHoldCauseOwnerAccessEnded,
+			RootPrincipalType: store.AgentHoldRootUser,
+			RootPrincipalID:   f.bob.ID,
+			Trigger:           store.MembershipLossTriggerMemberRemove,
+		}})
+		require.NoError(t, err)
+		child := &store.Agent{
+			ID: api.NewUUID(), Slug: "held-child", Name: "Held Child",
+			ProjectID: f.project.ID, RuntimeBrokerID: grandparent.RuntimeBrokerID,
+			OwnerID: f.bob.ID, CreatedBy: heldSup.ID,
+			Ancestry: []string{f.bob.ID, grandparent.ID, heldSup.ID},
+			Phase:    string(state.PhaseRunning), MessageMode: store.MessageModeProject,
+		}
+		require.NoError(t, f.store.CreateAgent(ctx, child))
+
+		rowID := seedChildPrompt(t, f, child, "W3")
+		softDelete(t, f, child.ID)
+
+		rr := doRequestAsUser(t, f.srv, f.bob, http.MethodPost, "/api/v1/decisions/"+rowID+"/answer", map[string]any{"choice_id": "1"})
+		require.Equal(t, http.StatusOK, rr.Code, "body: %s", rr.Body.String())
+		f.srv.autoWakeWork.wg.Wait()
+
+		assert.Empty(t, f.disp.getStartCalls(), "held supervisor must not be auto-woken")
+		delivered := f.disp.delivered()
+		require.Len(t, delivered, 1)
+		assert.Equal(t, grandparent.ID, delivered[0].agentID)
+		assert.Contains(t, delivered[0].message, `(for deleted child agent "Held Child")`)
+	})
 }

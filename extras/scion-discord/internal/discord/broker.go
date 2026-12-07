@@ -83,16 +83,15 @@ type Config struct {
 type inboundPayload struct {
 	Topic   string                      `json:"topic"`
 	Message *messages.StructuredMessage `json:"message"`
+	plugin.InboundConversation
 }
 
 // routedInboundPayload is the JSON body sent to the hub routed inbound endpoint.
 type routedInboundPayload struct {
 	ProjectID    string                      `json:"project_id"`
 	DefaultAgent string                      `json:"default_agent,omitempty"`
-	Surface      string                      `json:"surface,omitempty"`
-	ExternalRef  string                      `json:"external_ref,omitempty"`
-	ParentRef    string                      `json:"parent_ref,omitempty"`
 	Message      *messages.StructuredMessage `json:"message"`
+	plugin.InboundConversation
 }
 
 // routedInboundResult is the success response from the hub routed endpoint.
@@ -190,11 +189,12 @@ type DiscordBroker struct {
 	session *discordgo.Session // Discord gateway session
 	botUser *discordgo.User    // Bot's own user info
 
-	hubURL     string
-	hmacKey    string
-	brokerID   string
-	pluginName string
-	httpClient *http.Client
+	hubURL                 string
+	hmacKey                string
+	brokerID               string
+	pluginName             string
+	hubInboundConversation bool
+	httpClient             *http.Client
 
 	store Store
 
@@ -211,7 +211,7 @@ type DiscordBroker struct {
 	sendQueue *SendQueue
 	webhooks  *WebhookManager
 
-	gatewayConnected bool // set true in handleReady, false on disconnect
+	gatewayConnected bool // set true in handleReady/handleResumed, false on disconnect
 	bootstrapDone    bool // set true after first successful bootstrap subscription
 
 	threadParents map[string]string // channelID -> parentID (cached thread lookups)
@@ -293,6 +293,9 @@ func (b *DiscordBroker) Configure(config map[string]string) error {
 	}
 	if v, ok := config["plugin_name"]; ok {
 		b.pluginName = v
+	}
+	if _, ok := config[plugin.ConfigKeyHubInboundConversation]; ok {
+		b.hubInboundConversation = plugin.HubSupportsInboundConversation(config)
 	}
 
 	// Phase 1: Bot token configuration.
@@ -383,7 +386,7 @@ func (b *DiscordBroker) Configure(config map[string]string) error {
 		dbDriver, hasDriver := config["database_driver"]
 		dbURL, hasURL := config["database_url"]
 		if hasDriver && dbDriver == "postgres" && hasURL && dbURL != "" {
-			store, err := NewPostgresStore(dbURL)
+			store, err := NewPostgresStoreWithMaxConns(dbURL, parsePostgresMaxOpenConns(config))
 			if err != nil {
 				return fmt.Errorf("init postgres store: %w", err)
 			}
@@ -633,10 +636,10 @@ func (b *DiscordBroker) Publish(ctx context.Context, topic string, msg *messages
 		return fmt.Errorf("message is nil")
 	}
 
-	// Channel filtering: if the message targets a specific channel that
-	// isn't ours, skip it. FanOutEventBus already does this, but
-	// belt-and-suspenders.
-	if msg != nil && msg.Channel != "" && msg.Channel != "discord" {
+	// Surface filtering: if the message targets a specific surface that
+	// isn't ours (including "native"/"web"), skip it. FanOutEventBus
+	// already does this, but belt-and-suspenders.
+	if !plugin.MatchesSurface(msg, "discord") {
 		return nil
 	}
 
@@ -693,12 +696,23 @@ func (b *DiscordBroker) Publish(ctx context.Context, topic string, msg *messages
 		return nil
 	}
 
-	// Only an all-digit ThreadID is a Discord channel or thread ID. Any
-	// other ThreadID (such as a Scion direct-message conversation key) is
-	// never sent to Discord as a channel ID: the message is resolved to the
-	// addressed user's own Discord channel below and is never broadcast.
-	recipientRouted := msg.ThreadID != "" && !isDiscordSnowflake(msg.ThreadID)
-	discordThreadID := msg.ThreadID
+	convTarget := plugin.ResolveConversationTarget(msg)
+
+	// A direct or native-surface conversation addressed to a user is always
+	// recipient-routed (P5a/P5b O1). Agent-to-agent conversations (observer
+	// copies) are NOT recipient-routed so they reach Priority 3 and are
+	// filtered per link by ShowAgentToAgent.
+	// Against a pre-P5a hub (Conversation == nil), any non-snowflake ExternalRef
+	// (such as a Scion "dm:..." conversation key) is also treated as recipient-
+	// routed so it is never sent to Discord as a channel ID or broadcast.
+	isNativeSurface := msg.Conversation != nil && msg.Conversation.Surface == "native"
+	recipientRouted := ((convTarget.Kind == "direct" || isNativeSurface) && strings.HasPrefix(msg.Recipient, "user:")) ||
+		(convTarget.Kind == "direct" && msg.Channel != "") ||
+		(msg.Conversation == nil && convTarget.ExternalRef != "" && !isDiscordSnowflake(convTarget.ExternalRef))
+	discordThreadID := convTarget.ExternalRef
+	if convTarget.Kind == "direct" {
+		discordThreadID = ""
+	}
 	if recipientRouted {
 		discordThreadID = ""
 		if !strings.HasPrefix(msg.Recipient, "user:") {
@@ -958,6 +972,7 @@ func (b *DiscordBroker) sendInputNeeded(
 ) error {
 	requestID := generateRequestID()
 	_, components := RenderInputNeeded(msg, agentSlug, requestID)
+	text = appendInputNeededChoices(text, msg, maxDiscordMessageLength)
 
 	var sent *discordgo.Message
 	var err error
@@ -1176,6 +1191,7 @@ func (b *DiscordBroker) startGateway() error {
 
 	// Register gateway event handlers.
 	session.AddHandler(b.handleReady)
+	session.AddHandler(b.handleResumed)
 	session.AddHandler(b.handleDisconnect)
 	session.AddHandler(b.handleGuildCreate)
 	session.AddHandler(b.handleGuildDelete)
@@ -1214,6 +1230,17 @@ func (b *DiscordBroker) handleReady(_ *discordgo.Session, r *discordgo.Ready) {
 			b.log.Error("Failed to register slash commands", "error", err)
 		}
 	}
+}
+
+// handleResumed is called when the bot resumes a Discord gateway session
+// after a disconnect. Discord sends Resumed instead of Ready on session
+// resume, so gatewayConnected must be restored here as well.
+func (b *DiscordBroker) handleResumed(_ *discordgo.Session, _ *discordgo.Resumed) {
+	b.mu.Lock()
+	b.gatewayConnected = true
+	b.mu.Unlock()
+
+	b.log.Info("Discord gateway session resumed")
 }
 
 // handleDisconnect is called when the bot disconnects from the Discord gateway.
@@ -1810,7 +1837,6 @@ func (b *DiscordBroker) handleIncomingMessage(s *discordgo.Session, m *discordgo
 				Version:     messages.Version,
 				Timestamp:   m.Timestamp.UTC().Format(time.RFC3339),
 				Channel:     "discord",
-				ThreadID:    channelID,
 				Sender:      sender,
 				SenderID:    senderID,
 				Recipient:   recipient,
@@ -1826,7 +1852,6 @@ func (b *DiscordBroker) handleIncomingMessage(s *discordgo.Session, m *discordgo
 			msg = messages.NewMention(sender, recipient, cleanText, mentionSource)
 			msg.SenderID = senderID
 			msg.Channel = "discord"
-			msg.ThreadID = channelID
 			for k, v := range buildDiscordMeta() {
 				msg.Metadata[k] = v
 			}
@@ -1871,7 +1896,6 @@ func (b *DiscordBroker) handleIncomingMessage(s *discordgo.Session, m *discordgo
 			mentionMsg := messages.NewMention(sender, "agent:"+bm.Name, cleanText, mentionSource)
 			mentionMsg.SenderID = senderID
 			mentionMsg.Channel = "discord"
-			mentionMsg.ThreadID = channelID
 			for k, v := range buildDiscordMeta() {
 				mentionMsg.Metadata[k] = v
 			}
@@ -1966,7 +1990,6 @@ func (b *DiscordBroker) handleRoutedInbound(
 		Version:     messages.Version,
 		Timestamp:   time.Now().UTC().Format(time.RFC3339),
 		Channel:     "discord",
-		ThreadID:    channelID,
 		Sender:      sender,
 		SenderID:    senderID,
 		Msg:         cleanText,
@@ -2027,6 +2050,42 @@ func (b *DiscordBroker) handleRoutedInbound(
 
 // --- Hub delivery ---
 
+// discordInboundConversation derives the Phase 11 / P5 top-level conversation
+// addressing (surface, external_ref, parent_ref, legacy_ref) for an inbound
+// Discord message. Surface is always set to "discord" even when external_ref
+// is empty, and legacy_ref carries the exact msg.ThreadID value for the hub's
+// read-only Phase-5 continuity fallback.
+func (b *DiscordBroker) discordInboundConversation(msg *messages.StructuredMessage) plugin.InboundConversation {
+	if msg == nil {
+		return plugin.InboundConversation{}
+	}
+	var channelID, parentID string
+	if msg.Metadata != nil {
+		channelID = msg.Metadata["discord_channel_id"]
+		parentID = msg.Metadata["discord_parent_channel_id"]
+	}
+	conv := plugin.InboundConversation{
+		Surface:   "discord",
+		LegacyRef: channelID,
+	}
+	if channelID == "" {
+		return conv
+	}
+	if parentID == "" {
+		b.mu.RLock()
+		if b.threadParents != nil {
+			parentID = b.threadParents[channelID]
+		}
+		b.mu.RUnlock()
+	}
+	if parentID == channelID {
+		parentID = ""
+	}
+	conv.ExternalRef = channelID
+	conv.ParentRef = parentID
+	return conv
+}
+
 // deliverInbound sends a message to the hub API or InboundHandler.
 // Returns a non-nil *hubError when the hub rejects the message with an HTTP
 // error status (4xx/5xx), allowing callers to surface feedback to the sender.
@@ -2037,6 +2096,7 @@ func (b *DiscordBroker) deliverInbound(topic string, msg *messages.StructuredMes
 	hmacKey := b.hmacKey
 	brokerID := b.brokerID
 	pluginName := b.pluginName
+	hubInboundConv := b.hubInboundConversation
 	b.mu.RUnlock()
 
 	if handler != nil {
@@ -2052,6 +2112,9 @@ func (b *DiscordBroker) deliverInbound(topic string, msg *messages.StructuredMes
 	payload := inboundPayload{
 		Topic:   topic,
 		Message: msg,
+	}
+	if hubInboundConv {
+		payload.InboundConversation = b.discordInboundConversation(msg)
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -2103,6 +2166,7 @@ func (b *DiscordBroker) deliverRoutedInbound(projectID, defaultAgent string, msg
 	hmacKey := b.hmacKey
 	brokerID := b.brokerID
 	pluginName := b.pluginName
+	hubInboundConv := b.hubInboundConversation
 	b.mu.RUnlock()
 
 	if hubURL == "" {
@@ -2115,6 +2179,9 @@ func (b *DiscordBroker) deliverRoutedInbound(projectID, defaultAgent string, msg
 		ProjectID:    projectID,
 		DefaultAgent: defaultAgent,
 		Message:      msg,
+	}
+	if hubInboundConv {
+		payload.InboundConversation = b.discordInboundConversation(msg)
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {

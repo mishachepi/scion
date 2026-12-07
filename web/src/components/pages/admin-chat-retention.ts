@@ -32,6 +32,7 @@
 
 import { LitElement, html, css, nothing } from 'lit';
 import { customElement, state } from 'lit/decorators.js';
+import { DialogKeyboardController, keyboardSafeDialogStyles } from '../shared/dialog-keyboard.js';
 import { apiFetch, apiErrorMessageFromBody } from '../../client/api.js';
 import {
   CHAT_RETENTION_FLAG,
@@ -41,13 +42,13 @@ import {
 import { formatInstantWithZone } from '../../utils/time.js';
 import { formatNumber } from '../../utils/format-number.js';
 import { DisplayZoneController } from '../../utils/display-zone-controller.js';
+import { OP_POLL_MS, pollMaintenanceOperationStep } from './admin-decision-retention.js';
 
 const API_PATH = '/api/v1/admin/chat-retention';
 const PREVIEW_OP = 'chat-retention-preview';
+const MANUAL_RUN_OP = 'chat-retention-run';
 const PREVIEW_RUN_PATH = `/api/v1/admin/maintenance/operations/${PREVIEW_OP}/run`;
-/** How often a started preview is checked, and for how long at most. */
-const PREVIEW_POLL_MS = 2000;
-const PREVIEW_POLL_MAX = 900;
+const MANUAL_RUN_PATH = `/api/v1/admin/maintenance/operations/${MANUAL_RUN_OP}/run`;
 
 /** Sweep tuning, as pkg/hub/admin_chat_retention.go sends it. */
 export interface ChatRetentionSweep {
@@ -379,6 +380,7 @@ function formFrom(s: ChatRetentionSettings): RetentionForm {
 
 @customElement('scion-admin-chat-retention')
 export class ScionAdminChatRetention extends LitElement {
+  readonly _dialogKeyboard = new DialogKeyboardController(this);
   @state() private flagOn = isFeatureEnabled(CHAT_RETENTION_FLAG);
   @state() private loading = false;
   @state() private saving = false;
@@ -395,9 +397,15 @@ export class ScionAdminChatRetention extends LitElement {
   /** A preview this panel started is still running. */
   @state() private previewRunning = false;
   @state() private previewError: string | null = null;
+  @state() private manualRunStarting = false;
+  /** A manual run this panel started is still running. */
+  @state() private manualRunRunning = false;
+  @state() private confirmManualRunOpen = false;
+  @state() private manualRunError: string | null = null;
 
   private loadRequested = false;
   private previewPoll: ReturnType<typeof setTimeout> | null = null;
+  private manualRunPoll: ReturnType<typeof setTimeout> | null = null;
   /** Re-renders the last applied cutoff when the display zone changes. */
   readonly _zone = new DisplayZoneController(this);
 
@@ -407,6 +415,8 @@ export class ScionAdminChatRetention extends LitElement {
   };
 
   static override styles = css`
+    ${keyboardSafeDialogStyles}
+
     :host {
       display: block;
     }
@@ -554,6 +564,7 @@ export class ScionAdminChatRetention extends LitElement {
   override disconnectedCallback(): void {
     window.removeEventListener(FEATURE_FLAGS_CHANGED_EVENT, this.onFlagsChanged);
     this.stopPreviewPoll();
+    this.stopManualRunPoll();
     super.disconnectedCallback();
   }
 
@@ -561,6 +572,13 @@ export class ScionAdminChatRetention extends LitElement {
     if (this.previewPoll !== null) {
       clearTimeout(this.previewPoll);
       this.previewPoll = null;
+    }
+  }
+
+  private stopManualRunPoll(): void {
+    if (this.manualRunPoll !== null) {
+      clearTimeout(this.manualRunPoll);
+      this.manualRunPoll = null;
     }
   }
 
@@ -707,32 +725,85 @@ export class ScionAdminChatRetention extends LitElement {
     }
   }
 
-  private pollPreview(runId: string, attempt: number): void {
+  private pollPreview(runId: string, attempt: number, consecutiveErrors = 0): void {
     this.stopPreviewPoll();
     this.previewPoll = setTimeout(() => {
       this.previewPoll = null;
       void (async () => {
-        let running = attempt + 1 < PREVIEW_POLL_MAX;
-        try {
-          const res = await apiFetch(
-            `/api/v1/admin/maintenance/operations/${PREVIEW_OP}/runs/${encodeURIComponent(runId)}`
-          );
-          if (res.ok) {
-            const run = (await res.json()) as { status?: string };
-            running = running && run.status === 'running';
-          }
-        } catch {
-          // Try again on the next check.
-        }
+        const result = await pollMaintenanceOperationStep({
+          op: PREVIEW_OP,
+          runId,
+          attempt,
+          consecutiveErrors,
+          label: 'preview',
+          failedFallback: 'Preview failed.',
+        });
         if (!this.isConnected) return;
-        if (running) {
-          this.pollPreview(runId, attempt + 1);
+        if (result.error) {
+          this.previewError = result.error;
+        }
+        if (result.running) {
+          this.pollPreview(runId, attempt + 1, result.consecutiveErrors);
           return;
         }
         this.previewRunning = false;
         await this.loadHistory();
       })();
-    }, PREVIEW_POLL_MS);
+    }, OP_POLL_MS);
+  }
+
+  private async startManualRun(): Promise<void> {
+    this.confirmManualRunOpen = false;
+    this.manualRunError = null;
+    this.manualRunStarting = true;
+    try {
+      const res = await apiFetch(MANUAL_RUN_PATH, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ params: {} }),
+      });
+      const body = (await res.json().catch(() => null)) as { runId?: string } | null;
+      if (!res.ok || !body?.runId) {
+        this.manualRunError = retentionSaveErrors(body, 'Failed to start chat retention run').join(
+          ' '
+        );
+        return;
+      }
+      this.manualRunRunning = true;
+      await this.loadHistory();
+      this.pollManualRun(body.runId, 0);
+    } catch {
+      this.manualRunError = 'Failed to start chat retention run';
+    } finally {
+      this.manualRunStarting = false;
+    }
+  }
+
+  private pollManualRun(runId: string, attempt: number, consecutiveErrors = 0): void {
+    this.stopManualRunPoll();
+    this.manualRunPoll = setTimeout(() => {
+      this.manualRunPoll = null;
+      void (async () => {
+        const result = await pollMaintenanceOperationStep({
+          op: MANUAL_RUN_OP,
+          runId,
+          attempt,
+          consecutiveErrors,
+          label: 'chat retention run',
+          failedFallback: 'Chat retention run failed.',
+        });
+        if (!this.isConnected) return;
+        if (result.error) {
+          this.manualRunError = result.error;
+        }
+        if (result.running) {
+          this.pollManualRun(runId, attempt + 1, result.consecutiveErrors);
+          return;
+        }
+        this.manualRunRunning = false;
+        await this.loadHistory();
+      })();
+    }, OP_POLL_MS);
   }
 
   private updateForm(patch: Partial<RetentionForm>): void {
@@ -913,6 +984,7 @@ export class ScionAdminChatRetention extends LitElement {
         <span class="meta">Revision: ${this.settings.revision}</span>
       </div>
       ${this.renderHistory(windowValid ? days : null)} ${this.renderConfirmDialog()}
+      ${this.renderManualRunDialog()}
     `;
   }
 
@@ -925,6 +997,7 @@ export class ScionAdminChatRetention extends LitElement {
     const matches = previewDone && preview ? previewMatchesSaved(preview, s) : false;
     const backlog = matches ? backlogEstimate(preview, s.purged_since_preview) : null;
     const busy = this.previewStarting || this.previewRunning;
+    const manualBusy = this.manualRunStarting || this.manualRunRunning;
     return html`
       <div class="history">
         <h4 class="subsection-title">Preview and run history</h4>
@@ -946,9 +1019,19 @@ export class ScionAdminChatRetention extends LitElement {
             class="run-preview"
             size="small"
             ?loading=${busy}
-            ?disabled=${busy}
+            ?disabled=${busy || manualBusy}
             @click=${() => void this.startPreview()}
             >Run preview</sl-button
+          >
+          <sl-button
+            class="run-manual"
+            size="small"
+            ?loading=${manualBusy}
+            ?disabled=${!s.enabled || busy || manualBusy}
+            @click=${() => {
+              this.confirmManualRunOpen = true;
+            }}
+            >Run now</sl-button
           >
           <span class="hint"
             >${formDays !== null
@@ -959,6 +1042,11 @@ export class ScionAdminChatRetention extends LitElement {
         ${this.previewError
           ? html`<div class="status-message error preview-error" role="alert">
               ${this.previewError}
+            </div>`
+          : nothing}
+        ${this.manualRunError
+          ? html`<div class="status-message error manual-run-error" role="alert">
+              ${this.manualRunError}
             </div>`
           : nothing}
         ${runs.length === 0
@@ -1011,7 +1099,8 @@ export class ScionAdminChatRetention extends LitElement {
         class="confirm-dialog"
         label="Delete messages permanently?"
         ?open=${body !== null}
-        @sl-request-close=${() => {
+        @sl-request-close=${(e: Event) => {
+          if (e.target !== e.currentTarget) return;
           this.pendingSave = null;
         }}
       >
@@ -1045,6 +1134,43 @@ export class ScionAdminChatRetention extends LitElement {
           variant="danger"
           @click=${() => void this.confirmSave()}
           >Save and delete</sl-button
+        >
+      </sl-dialog>
+    `;
+  }
+
+  private renderManualRunDialog() {
+    const s = this.settings;
+    return html`
+      <sl-dialog
+        class="manual-run-dialog"
+        label="Run chat retention now?"
+        ?open=${this.confirmManualRunOpen}
+        @sl-request-close=${(e: Event) => {
+          if (e.target !== e.currentTarget) return;
+          this.confirmManualRunOpen = false;
+        }}
+      >
+        <p class="manual-run-change">
+          This runs the saved chat retention policy now and permanently deletes eligible messages
+          and unreferenced attachments. Deleted messages cannot be restored; take a database backup
+          first.
+        </p>
+        <p class="manual-run-preview">${lastPreviewSummary(s?.last_preview)}</p>
+        <sl-button
+          slot="footer"
+          class="manual-run-cancel"
+          @click=${() => {
+            this.confirmManualRunOpen = false;
+          }}
+          >Cancel</sl-button
+        >
+        <sl-button
+          slot="footer"
+          class="manual-run-confirm"
+          variant="danger"
+          @click=${() => void this.startManualRun()}
+          >Run now</sl-button
         >
       </sl-dialog>
     `;

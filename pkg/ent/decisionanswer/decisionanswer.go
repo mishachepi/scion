@@ -33,6 +33,8 @@ const (
 	FieldChoiceLabel = "choice_label"
 	// FieldOtherText holds the string denoting the other_text field in the database.
 	FieldOtherText = "other_text"
+	// FieldComment holds the string denoting the comment field in the database.
+	FieldComment = "comment"
 	// FieldAnsweredByUserID holds the string denoting the answered_by_user_id field in the database.
 	FieldAnsweredByUserID = "answered_by_user_id"
 	// FieldAnsweredByName holds the string denoting the answered_by_name field in the database.
@@ -63,6 +65,8 @@ const (
 	FieldBatchID = "batch_id"
 	// FieldMatchedDefault holds the string denoting the matched_default field in the database.
 	FieldMatchedDefault = "matched_default"
+	// FieldFacetIndexed holds the string denoting the facet_indexed field in the database.
+	FieldFacetIndexed = "facet_indexed"
 	// FieldCreatedAt holds the string denoting the created_at field in the database.
 	FieldCreatedAt = "created_at"
 	// Table holds the table name of the decisionanswer in the database.
@@ -81,6 +85,7 @@ var Columns = []string{
 	FieldChoiceID,
 	FieldChoiceLabel,
 	FieldOtherText,
+	FieldComment,
 	FieldAnsweredByUserID,
 	FieldAnsweredByName,
 	FieldAnsweredByEmail,
@@ -96,6 +101,7 @@ var Columns = []string{
 	FieldIdempotencyKey,
 	FieldBatchID,
 	FieldMatchedDefault,
+	FieldFacetIndexed,
 	FieldCreatedAt,
 }
 
@@ -124,6 +130,8 @@ var (
 	IdempotencyKeyValidator func(string) error
 	// DefaultMatchedDefault holds the default value on creation for the "matched_default" field.
 	DefaultMatchedDefault bool
+	// DefaultFacetIndexed holds the default value on creation for the "facet_indexed" field.
+	DefaultFacetIndexed bool
 	// DefaultCreatedAt holds the default value on creation for the "created_at" field.
 	DefaultCreatedAt func() time.Time
 	// DefaultID holds the default value on creation for the "id" field.
@@ -264,6 +272,11 @@ func ByOtherText(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldOtherText, opts...).ToFunc()
 }
 
+// ByComment orders the results by the comment field.
+func ByComment(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldComment, opts...).ToFunc()
+}
+
 // ByAnsweredByUserID orders the results by the answered_by_user_id field.
 func ByAnsweredByUserID(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldAnsweredByUserID, opts...).ToFunc()
@@ -337,6 +350,11 @@ func ByBatchID(opts ...sql.OrderTermOption) OrderOption {
 // ByMatchedDefault orders the results by the matched_default field.
 func ByMatchedDefault(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldMatchedDefault, opts...).ToFunc()
+}
+
+// ByFacetIndexed orders the results by the facet_indexed field.
+func ByFacetIndexed(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldFacetIndexed, opts...).ToFunc()
 }
 
 // ByCreatedAt orders the results by the created_at field.

@@ -410,7 +410,7 @@ func TestScopeReissue_T4_PerScopeWithhold(t *testing.T) {
 	t.Cleanup(func() { reissueLiveCheckFault = prev })
 
 	resp := f.run(t, f.child, false)
-	assert.Equal(t, []string{string(ScopeProjectArtifactRead), string(ScopeProjectSkillWrite)}, resp.Added)
+	assert.Equal(t, []string{string(ScopeProjectArtifactRead), string(ScopeProjectArtifactRequestReview), string(ScopeProjectSkillWrite), string(ScopeSystemOneEvaluate)}, resp.Added)
 	assert.Contains(t, resp.Withheld, reissueWithheldScope{Scope: string(ScopeProjectArtifactWrite), Cause: reissueWithheldLookup})
 	assert.NotContains(t, f.activeEdge(t, f.child).PermissionIDs, "artifact.create")
 
@@ -664,6 +664,7 @@ func TestScopeReissue_StoppedAgentNotPushed(t *testing.T) {
 	child := f.reload(t, f.child)
 	child.Phase = string(state.PhaseStopped)
 	require.NoError(t, f.store.UpdateAgent(context.Background(), child))
+	require.NoError(t, f.store.UpdateAgentStatus(context.Background(), child.ID, store.AgentStatusUpdate{Phase: string(state.PhaseStopped)}))
 
 	f.client.resetAuthCalled = false
 	resp := f.run(t, f.child, false)

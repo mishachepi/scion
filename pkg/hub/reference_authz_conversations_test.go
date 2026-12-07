@@ -31,20 +31,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
+	"github.com/GoogleCloudPlatform/scion/pkg/messaging"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
-
-// disableWriteDenySwitch turns the conversation envelope switch off on srv.
-func disableWriteDenySwitch(t *testing.T, srv *Server) {
-	t.Helper()
-	fakeStore := newFakeHubSettingStore()
-	ops := NewOperationalSettings(fakeStore, emptyKoanf(), emptyKoanf())
-	fakeStore.seed("messaging", json.RawMessage(`{"conversation_envelope_switch":false}`))
-	_, err := ops.Refresh(context.Background())
-	require.NoError(t, err)
-	srv.SetOperationalSettings(ops)
-	require.False(t, srv.writeDenyEnabled(), "write-deny must be off")
-}
 
 // externalRefFixture is the routed inbound fixture plus a conversation that
 // a chat thread reference already names in another project.
@@ -72,8 +61,10 @@ func newExternalRefFixture(t *testing.T) externalRefFixture {
 	}
 	require.NoError(t, env.store.CreateProject(ctx, other))
 
-	const surface, ref = "slack", "C0EXTREF:1700000000.000100"
+	const surface = "slack"
 	otherProjectID := other.ID
+	ref, err := messaging.ThreadConversationExternalRef(otherProjectID, "C0EXTREF:1700000000.000100")
+	require.NoError(t, err)
 	conv, err := env.store.UpsertConversationByExternalRef(ctx, &store.Conversation{
 		Kind:        "group",
 		Surface:     surface,
@@ -111,7 +102,7 @@ func (f externalRefFixture) postLegacyInbound(t *testing.T, surface, ref string)
 	require.NoError(t, err)
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/broker/inbound", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	req = req.WithContext(contextWithBrokerIdentity(req.Context(), NewBrokerIdentity("test-broker")))
+	req = req.WithContext(contextWithBrokerIdentity(req.Context(), testPluginBrokerIdentity(t, f.srv, surface)))
 	rec := httptest.NewRecorder()
 	f.srv.mux.ServeHTTP(rec, req)
 	return rec
@@ -202,37 +193,6 @@ func TestBrokerInbound_ExternalRefOfOtherProjectNotReused(t *testing.T) {
 	})
 }
 
-// TestBrokerInbound_ExternalRefMismatchRefusedWithWriteDenyOff: with the
-// conversation envelope switch off, other resolution failures continue
-// without a conversation, but a reference of another project is still
-// refused with the same answer.
-func TestBrokerInbound_ExternalRefMismatchRefusedWithWriteDenyOff(t *testing.T) {
-	t.Run("inbound", func(t *testing.T) {
-		f := newExternalRefFixture(t)
-		unresolved := f.postLegacyInbound(t, f.surface, "thread:bad")
-		require.Equal(t, http.StatusConflict, unresolved.Code)
-
-		disableWriteDenySwitch(t, f.srv)
-		rec := f.postLegacyInbound(t, f.surface, f.ref)
-		require.Equal(t, http.StatusConflict, rec.Code, "body: %s", rec.Body.String())
-		assert.Equal(t, unresolved.Body.String(), rec.Body.String())
-		f.requireNothingDelivered(t)
-	})
-
-	t.Run("routed", func(t *testing.T) {
-		f := newExternalRefFixture(t)
-		unresolved := f.postRoutedInbound(t, f.surface, "thread:bad")
-		require.Equal(t, http.StatusConflict, unresolved.Code)
-
-		disableWriteDenySwitch(t, f.srv)
-		rec := f.postRoutedInbound(t, f.surface, f.ref)
-		require.Equal(t, http.StatusConflict, rec.Code, "body: %s", rec.Body.String())
-		assert.True(t, strings.Contains(rec.Body.String(), `"status":"conversation_not_resolved"`), "body: %s", rec.Body.String())
-		assert.Equal(t, routedBodyWithoutMessageIDs(t, unresolved), routedBodyWithoutMessageIDs(t, rec))
-		f.requireNothingDelivered(t)
-	})
-}
-
 func externalRefMessage(target *store.Agent, surface, ref, parent string) MessageRequest {
 	return MessageRequest{
 		StructuredMessage: &messages.StructuredMessage{
@@ -246,7 +206,7 @@ func externalRefMessage(target *store.Agent, surface, ref, parent string) Messag
 	}
 }
 
-const chatIntegrationsOnly = "surface and external_ref are set by chat integrations"
+const chatIntegrationsOnly = "surface, external_ref, parent_ref and legacy_ref are set by chat integrations"
 
 // TestAgentMessage_ExternalRefFromNonIntegrationCallerRefused: on
 // /agents/{id}/message only chat integrations (broker-authenticated callers)
@@ -263,22 +223,28 @@ func TestAgentMessage_ExternalRefFromNonIntegrationCallerRefused(t *testing.T) {
 	}
 
 	cases := []struct {
-		name                 string
-		caller               Identity
-		surface, ref, parent string
+		name                            string
+		caller                          Identity
+		surface, ref, parent, legacyRef string
 	}{
-		{"user surface and external_ref", alice, "slack", "C0USER:1.1", ""},
-		{"agent surface and external_ref", agentA, "slack", "C0AGENT:1.1", ""},
-		{"user parent_ref alone", alice, "", "", "C0PARENT"},
-		{"agent parent_ref alone", agentA, "", "", "C0PARENT"},
+		{"user surface and external_ref", alice, "slack", "C0USER:1.1", "", ""},
+		{"agent surface and external_ref", agentA, "slack", "C0AGENT:1.1", "", ""},
+		{"user parent_ref alone", alice, "", "", "C0PARENT", ""},
+		{"agent parent_ref alone", agentA, "", "", "C0PARENT", ""},
+		{"user legacy_ref alone", alice, "", "", "", "1700000000.000100"},
+		{"agent legacy_ref alone", agentA, "", "", "", "1700000000.000100"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := postAgentMessageAs(t, f.srv, asIdentity(tc.caller), f.aa, externalRefMessage(f.aa, tc.surface, tc.ref, tc.parent))
+			req := externalRefMessage(f.aa, tc.surface, tc.ref, tc.parent)
+			req.LegacyRef = tc.legacyRef
+			got := postAgentMessageAs(t, f.srv, asIdentity(tc.caller), f.aa, req)
 			require.Equal(t, http.StatusBadRequest, got.status, got.body)
 			assert.Contains(t, got.body, chatIntegrationsOnly)
 			if tc.ref != "" {
-				_, err := f.st.GetConversationByExternalRef(ctx, tc.surface, tc.ref)
+				wantKey, keyErr := messaging.ThreadConversationExternalRef(f.projA.ID, tc.ref)
+				require.NoError(t, keyErr)
+				_, err := f.st.GetConversationByExternalRef(ctx, tc.surface, wantKey)
 				assert.ErrorIs(t, err, store.ErrNotFound, "no conversation is created")
 			}
 		})
@@ -291,7 +257,9 @@ func TestAgentMessage_ExternalRefFromNonIntegrationCallerRefused(t *testing.T) {
 		}
 		got := postAgentMessageAs(t, f.srv, withBroker, f.aa, externalRefMessage(f.aa, "slack", ref, "C0BROKER"))
 		require.NotContains(t, got.body, chatIntegrationsOnly)
-		conv, err := f.st.GetConversationByExternalRef(ctx, "slack", ref)
+		wantKey, keyErr := messaging.ThreadConversationExternalRef(f.projA.ID, ref)
+		require.NoError(t, keyErr)
+		conv, err := f.st.GetConversationByExternalRef(ctx, "slack", wantKey)
 		require.NoError(t, err, "the chat integration's reference resolves a conversation (answer: %d %s)", got.status, got.body)
 		require.NotNil(t, conv.ProjectID)
 		assert.Equal(t, f.projA.ID, *conv.ProjectID)
@@ -695,8 +663,10 @@ func TestAgentMessage_ChatIntegrationRefOfOtherProjectNotReused(t *testing.T) {
 		return contextWithIdentity(contextWithBrokerIdentity(c, NewBrokerIdentity("test-broker")), alice)
 	}
 
-	const surface, ref = "slack", "C0OTHERPROJ:1.1"
+	const surface = "slack"
 	projB := f.projB.ID
+	ref, err := messaging.ThreadConversationExternalRef(projB, "C0OTHERPROJ:1.1")
+	require.NoError(t, err)
 	owned, err := f.st.UpsertConversationByExternalRef(ctx, &store.Conversation{
 		Kind: "group", Surface: surface, ExternalRef: ref, ParentRef: "C0OTHERPROJ",
 		DisplayName: "project B thread", DriftState: "active", ProjectID: &projB,
@@ -705,17 +675,11 @@ func TestAgentMessage_ChatIntegrationRefOfOtherProjectNotReused(t *testing.T) {
 	before, err := f.st.GetConversation(ctx, owned.ID)
 	require.NoError(t, err)
 
-	enableWriteDenySwitch(t, f.srv)
 	unresolved := postAgentMessageAs(t, f.srv, withBroker, f.aa, externalRefMessage(f.aa, surface, "thread:bad", ""))
 	require.Equal(t, http.StatusConflict, unresolved.status, unresolved.body)
 
-	for _, writeDeny := range []bool{true, false} {
-		if !writeDeny {
-			disableWriteDenySwitch(t, f.srv)
-		}
-		got := postAgentMessageAs(t, f.srv, withBroker, f.aa, externalRefMessage(f.aa, surface, ref, "C0OTHERPROJ"))
-		requireSameAnswer(t, unresolved, got)
-	}
+	got := postAgentMessageAs(t, f.srv, withBroker, f.aa, externalRefMessage(f.aa, surface, ref, "C0OTHERPROJ"))
+	requireSameAnswer(t, unresolved, got)
 
 	assert.Empty(t, dispatcher.getCalls(), "nothing dispatched")
 	msgs, err := f.st.ListMessages(ctx, store.MessageFilter{AgentID: f.aa.ID}, store.ListOptions{Limit: 10})
@@ -767,7 +731,7 @@ func TestScheduledTargetReadable_LookupErrorTreatedAsUnreadable(t *testing.T) {
 	require.False(t, unknownOK, unknown.Body.String())
 	require.Equal(t, http.StatusNotFound, unknown.Code, unknown.Body.String())
 
-	srv.authzService = NewAuthzService(grantLookupFaultStore{Store: s}, srv.authzService.logger)
+	srv.authzService = NewAuthzService(grantLookupFaultStore{Store: s}, srv.authzService.Logger())
 	assert.False(t, srv.scheduledTargetReadable(ctx, author, agentA), "a failed decision is not readable")
 	gotOK, got := authoring(agentA.ID)
 	assert.Equal(t, unknownOK, gotOK, got.Body.String())
@@ -790,9 +754,9 @@ func TestBrokerInbound_ThreadKeyOfOtherProjectNotResolved(t *testing.T) {
 		f := newExternalRefFixture(t)
 		key := "thread:" + f.otherProject.ID + ":" + tid("extref-other-thread-inbound")
 		unresolved := f.postLegacyInbound(t, "native", "thread:bad")
-		require.Equal(t, http.StatusConflict, unresolved.Code, unresolved.Body.String())
+		require.Equal(t, http.StatusBadRequest, unresolved.Code, unresolved.Body.String())
 		rec := f.postLegacyInbound(t, "native", key)
-		require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 		assert.Equal(t, unresolved.Body.String(), rec.Body.String())
 		f.requireNothingDelivered(t)
 		requireNoConversation(t, f, key)
@@ -801,9 +765,9 @@ func TestBrokerInbound_ThreadKeyOfOtherProjectNotResolved(t *testing.T) {
 		f := newExternalRefFixture(t)
 		key := "thread:" + f.otherProject.ID + ":" + tid("extref-other-thread-routed")
 		unresolved := f.postRoutedInbound(t, "native", "thread:bad")
-		require.Equal(t, http.StatusConflict, unresolved.Code, unresolved.Body.String())
+		require.Equal(t, http.StatusBadRequest, unresolved.Code, unresolved.Body.String())
 		rec := f.postRoutedInbound(t, "native", key)
-		require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 		assert.Equal(t, routedBodyWithoutMessageIDs(t, unresolved), routedBodyWithoutMessageIDs(t, rec))
 		f.requireNothingDelivered(t)
 		requireNoConversation(t, f, key)

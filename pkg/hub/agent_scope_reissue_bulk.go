@@ -226,7 +226,7 @@ func (s *Server) reissueDepths(ctx context.Context, agents []store.Agent) (depth
 		inSet[a.ID] = true
 	}
 	for _, a := range agents {
-		edges, err := s.authzService.activeProjectEdges(ctx, a.ID, a.ProjectID)
+		edges, err := s.authzService.ActiveProjectEdges(ctx, a.ID, a.ProjectID)
 		if err != nil || len(edges) != 1 {
 			if err != nil {
 				slog.ErrorContext(ctx, "scope re-issue: bulk depth: edge lookup failed", "agent_id", a.ID, "error", err)
@@ -272,7 +272,7 @@ func (s *Server) runScopeReissueBulk(ctx context.Context, operator reissueOperat
 	if dryRun {
 		// The would-be result of each agent is handed to the agents after
 		// it, so the dry run reports exactly what --apply would change.
-		ctx = withReissueOverlay(ctx, newReissueOverlay())
+		ctx = WithReissueOverlay(ctx, newReissueOverlay())
 	}
 
 	// Group by project, then by depth.

@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
@@ -32,6 +33,13 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
+// defaultAgentPidsLimit caps the processes and threads one agent container
+// may hold (docker run --pids-limit). Without it a container inherits the
+// host's limit (about 200k), so a runaway agent can exhaust the host: one
+// spawning keyring daemons reached 44k threads (#210). Busy agents use a
+// few hundred.
+const defaultAgentPidsLimit = 4096
+
 type DockerRuntime struct {
 	Command string
 	Host    string
@@ -43,6 +51,10 @@ type DockerRuntime struct {
 	// afterward in Go — so there is never a reason to run it twice at once.
 	// Its zero value is ready to use.
 	listGroup singleflight.Group
+
+	// gitSSHDirs tracks host tmpfs staging directories by container ID/name so
+	// Stop and Delete remove them promptly.
+	gitSSHDirs hostGitSSHTracker
 }
 
 func NewDockerRuntime() *DockerRuntime {
@@ -54,6 +66,14 @@ func NewDockerRuntime() *DockerRuntime {
 func (r *DockerRuntime) Name() string {
 	return "docker"
 }
+
+// HomeReadableByBroker implements BrokerReadableHomeRuntime: Docker bind-mounts
+// the broker-local agent home into the container.
+func (r *DockerRuntime) HomeReadableByBroker() bool {
+	return true
+}
+
+var _ BrokerReadableHomeRuntime = (*DockerRuntime)(nil)
 
 func (r *DockerRuntime) ExecUser() string {
 	return "scion"
@@ -68,6 +88,21 @@ func (r *DockerRuntime) Run(ctx context.Context, config RunConfig) (string, erro
 	}
 	config.RuntimeName = r.Name()
 	r.Options.apply(&config)
+
+	var hostGitSSHDir string
+	if hasGitSSH(config.GitSSH) {
+		var err error
+		hostGitSSHDir, err = stageHostGitSSHDir(r.Name(), config.GitSSH)
+		if err != nil {
+			return "", err
+		}
+		config.gitSSHHostStagingDir = hostGitSSHDir
+		defer func() {
+			if hostGitSSHDir != "" {
+				_ = os.RemoveAll(hostGitSSHDir)
+			}
+		}()
+	}
 
 	args, err := buildCommonRunArgs(config)
 	if err != nil {
@@ -99,6 +134,8 @@ func (r *DockerRuntime) Run(ctx context.Context, config RunConfig) (string, erro
 	if err != nil {
 		return "", err
 	}
+	newArgs = appendContainerGoRuntimeEnvArgs(newArgs, config.Resources, args)
+	newArgs = append(newArgs, "--pids-limit", strconv.Itoa(defaultAgentPidsLimit))
 
 	newArgs = appendSharedDirGroupArgs(newArgs, config, "docker", true)
 
@@ -146,6 +183,10 @@ func (r *DockerRuntime) Run(ctx context.Context, config RunConfig) (string, erro
 			return "", fmt.Errorf("metadata network setup failed: %w", err)
 		}
 	}
+	if hostGitSSHDir != "" {
+		r.gitSSHDirs.Track(id, config.Name, hostGitSSHDir)
+		hostGitSSHDir = ""
+	}
 	reportContainerCreated(hooks, config.Name, out)
 	return id, nil
 }
@@ -181,6 +222,7 @@ func stopTimeoutArgs(ref RunRef) []string {
 // is already unique per run, so ref.RunID needs no further check here; run
 // targeting is enforced by the caller resolving the ID from List.
 func (r *DockerRuntime) Stop(ctx context.Context, ref RunRef) error {
+	defer r.gitSSHDirs.CleanupOrInspect(ctx, r.Command, ref.ID)
 	args := append([]string{"stop"}, stopTimeoutArgs(ref)...)
 	out, err := runSimpleCommand(ctx, r.Command, append(args, ref.ID)...)
 	if err != nil && out != "" {
@@ -196,17 +238,24 @@ func (r *DockerRuntime) Stop(ctx context.Context, ref RunRef) error {
 // unique per run, so ref.RunID needs no further check here; run targeting is
 // enforced by the caller resolving the ID from List.
 func (r *DockerRuntime) Delete(ctx context.Context, ref RunRef) error {
+	r.gitSSHDirs.CleanupOrInspect(ctx, r.Command, ref.ID)
 	removeNetnsSetupContainers(ctx, r.Command, ref.ID)
 	_, err := runSimpleCommand(ctx, r.Command, "rm", "-f", ref.ID)
 	return err
 }
 
 type dockerListOutput struct {
-	ID     string `json:"ID"`
-	Names  string `json:"Names"`
-	Status string `json:"Status"`
-	Image  string `json:"Image"`
-	Labels string `json:"Labels"`
+	ID          string  `json:"ID"`
+	Names       string  `json:"Names"`
+	Status      string  `json:"Status"`
+	Image       string  `json:"Image"`
+	Labels      string  `json:"Labels"`
+	RunDeadline *string `json:"RunDeadline,omitempty"`
+	ScionAgent  *string `json:"ScionAgent,omitempty"`
+	RunID       *string `json:"RunID,omitempty"`
+	ScionName   *string `json:"ScionName,omitempty"`
+	AgentID     *string `json:"AgentID,omitempty"`
+	ProjectID   *string `json:"ProjectID,omitempty"`
 }
 
 // dockerListFormat renders exactly the fields in dockerListOutput as JSON.
@@ -217,7 +266,11 @@ type dockerListOutput struct {
 // filesystem (snapshotter.Usage) and fails the whole `docker ps` call when a
 // file disappears mid-walk, which is routine for agent containers with busy
 // /tmp directories. See ptone/scion#1867.
-const dockerListFormat = `{"ID":{{json .ID}},"Names":{{json .Names}},"Status":{{json .Status}},"Image":{{json .Image}},"Labels":{{json .Labels}}}`
+//
+// Broker identity and enforcement labels are additionally extracted via
+// Docker's `.Label "<key>"` template method, which reads directly from the
+// container's label map and is immune to comma-splitting ambiguity in `.Labels`.
+const dockerListFormat = `{"ID":{{json .ID}},"Names":{{json .Names}},"Status":{{json .Status}},"Image":{{json .Image}},"Labels":{{json .Labels}},"RunDeadline":{{json (.Label "scion.dev/run-deadline")}},"ScionAgent":{{json (.Label "scion.agent")}},"RunID":{{json (.Label "scion.run_id")}},"ScionName":{{json (.Label "scion.name")}},"AgentID":{{json (.Label "agent_id")}},"ProjectID":{{json (.Label "scion.project_id")}}}`
 
 // Bounded retry/backoff for `docker ps`. Even with the size-free format
 // (dockerListFormat, see #1867/#1888) `docker ps` can still fail
@@ -276,13 +329,8 @@ func (r *DockerRuntime) List(ctx context.Context, labelFilter map[string]string)
 			continue
 		}
 
-		labels := make(map[string]string)
-		for _, pair := range strings.Split(d.Labels, ",") {
-			parts := strings.SplitN(pair, "=", 2)
-			if len(parts) == 2 {
-				labels[parts[0]] = parts[1]
-			}
-		}
+		labels := parseDockerListLabels(d.Labels)
+		d.applyAuthoritativeLabels(labels)
 
 		// Filter by labels if requested
 		match := LabelsMatchFilter(labels, labelFilter)
@@ -294,6 +342,7 @@ func (r *DockerRuntime) List(ctx context.Context, labelFilter map[string]string)
 				agentName = d.Names
 			}
 			info := api.AgentInfo{
+				ID:              labels[api.LabelAgentID],
 				ContainerID:     d.ID,
 				RunID:           labels[api.LabelRunID],
 				Name:            agentName,
@@ -374,7 +423,10 @@ func (r *DockerRuntime) Attach(ctx context.Context, id string) error {
 		return fmt.Errorf("failed to list containers: %w", err)
 	}
 
-	agent := findContainerAgent(agents, id)
+	agent, err := findContainerAgent(agents, id)
+	if err != nil {
+		return err
+	}
 	if agent == nil {
 		return fmt.Errorf("agent '%s' container not found, it may have exited and been removed", id)
 	}
@@ -478,31 +530,17 @@ func (r *DockerRuntime) PullImage(ctx context.Context, image string) error {
 	return nil
 }
 
-func (r *DockerRuntime) Sync(ctx context.Context, id string, direction SyncDirection) error {
-	agents, err := r.List(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("failed to list containers: %w", err)
-	}
-
-	agent := findContainerAgent(agents, id)
-	if agent == nil {
-		return fmt.Errorf("agent '%s' container not found", id)
-	}
-
-	// Check for GCS volumes
-	if encoded := agent.Labels["scion.gcs_volumes"]; encoded != "" {
-		return syncGCSVolumes(ctx, encoded, direction)
-	}
-
-	// Docker runtime uses bind mounts for normal volumes, so sync is automatic/noop
-	return nil
-}
-
 func (r *DockerRuntime) Exec(ctx context.Context, id string, cmd []string) (string, error) {
 	// Resolve slug/name to actual container ID (container names include the
 	// project prefix, e.g. "myproject--agent", so the bare slug won't match).
-	if agents, err := r.List(ctx, nil); err == nil {
-		id = resolveContainerID(agents, id)
+	if !resolvedContainerID(ctx) {
+		if agents, err := r.List(ctx, nil); err == nil {
+			resolved, err := resolveContainerID(agents, id)
+			if err != nil {
+				return "", err
+			}
+			id = resolved
+		}
 	}
 	args := append([]string{"exec", "--user", "scion", id}, cmd...)
 	out, err := runCombinedCommand(ctx, r.Command, args...)
@@ -516,11 +554,20 @@ func (r *DockerRuntime) Exec(ctx context.Context, id string, cmd []string) (stri
 // without it, data written to stdin never reaches the container even though
 // os/exec has a Stdin set on the outer `docker` process. See #1355.
 func (r *DockerRuntime) ExecWithStdin(ctx context.Context, id string, cmd []string, stdin io.Reader) (string, error) {
-	if agents, err := r.List(ctx, nil); err == nil {
-		id = resolveContainerID(agents, id)
+	if !resolvedContainerID(ctx) {
+		if agents, err := r.List(ctx, nil); err == nil {
+			resolved, err := resolveContainerID(agents, id)
+			if err != nil {
+				return "", err
+			}
+			id = resolved
+		}
 	}
 	args := append([]string{"exec", "-i", "--user", "scion", id}, cmd...)
-	return runSimpleCommandWithStdin(ctx, stdin, r.Command, args...)
+	out, err := runSimpleCommandWithStdin(ctx, stdin, r.Command, args...)
+	// A container removed after the lookup above must surface as
+	// ErrContainerNotFound, not as the command's exit (ptone/scion#10631).
+	return out, dockerExecNotFound.classifyExecErr(ctx, err, out, id, r.List)
 }
 
 // GetWorkspacePath returns the host path to the container's /workspace mount.
@@ -550,4 +597,73 @@ func (r *DockerRuntime) GetWorkspacePath(ctx context.Context, id string) (string
 	}
 
 	return "", fmt.Errorf("no /workspace mount found for container %s", id)
+}
+
+// applyAuthoritativeLabels overlays the direct `.Label "<key>"` extractions
+// from dockerListFormat onto the comma-split label map. When present (non-nil),
+// each field reflects Docker's container label map directly and overrides (or
+// removes, when empty) any spoofed entry injected via commas inside another
+// label's value.
+func (d dockerListOutput) applyAuthoritativeLabels(labels map[string]string) {
+	applyAuthoritativeDockerLabel(labels, api.LabelRunDeadline, d.RunDeadline)
+	applyAuthoritativeDockerLabel(labels, "scion.agent", d.ScionAgent)
+	applyAuthoritativeDockerLabel(labels, api.LabelRunID, d.RunID)
+	applyAuthoritativeDockerLabel(labels, "scion.name", d.ScionName)
+	applyAuthoritativeDockerLabel(labels, "agent_id", d.AgentID)
+	applyAuthoritativeDockerLabel(labels, projectkeys.LabelProjectID, d.ProjectID)
+}
+
+func applyAuthoritativeDockerLabel(labels map[string]string, key string, val *string) {
+	if val == nil {
+		return
+	}
+	if *val == "" {
+		delete(labels, key)
+		return
+	}
+	labels[key] = *val
+}
+
+// parseDockerListLabels parses Docker's comma-separated `k=v,k=v` label
+// string from `docker ps --format {{json .Labels}}`. Because Docker formats
+// labels from an unordered map and a comma inside another label's value can
+// inject a duplicate `scion.dev/run-deadline` entry, duplicate run-deadline
+// keys fail closed: keep the earliest parseable RFC3339 timestamp, and treat
+// any unparsable duplicate as immediately expired.
+func parseDockerListLabels(raw string) map[string]string {
+	labels := make(map[string]string)
+	for _, pair := range strings.Split(raw, ",") {
+		parts := strings.SplitN(pair, "=", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		k, v := parts[0], parts[1]
+		if k == api.LabelRunDeadline {
+			if prev, exists := labels[k]; exists {
+				labels[k] = mergeDockerRunDeadline(prev, v)
+				continue
+			}
+		}
+		if k == "scion.agent" {
+			if prev, exists := labels[k]; exists && (prev == "true" || v == "true") {
+				labels[k] = "true"
+				continue
+			}
+		}
+		labels[k] = v
+	}
+	return labels
+}
+
+func mergeDockerRunDeadline(prev, next string) string {
+	const expiredSentinel = "1970-01-01T00:00:00Z"
+	tPrev, errPrev := time.Parse(time.RFC3339, strings.TrimSpace(prev))
+	tNext, errNext := time.Parse(time.RFC3339, strings.TrimSpace(next))
+	if errPrev != nil || errNext != nil {
+		return expiredSentinel
+	}
+	if tNext.Before(tPrev) {
+		return tNext.UTC().Format(time.RFC3339)
+	}
+	return tPrev.UTC().Format(time.RFC3339)
 }

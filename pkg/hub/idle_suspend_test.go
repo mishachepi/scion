@@ -174,9 +174,11 @@ func TestIdleSuspend_EveryActivityTable(t *testing.T) {
 	all = append(all, "")
 
 	eligible := map[string]bool{
-		string(state.ActivityIdle):         true,
-		string(state.ActivityCompleted):    true,
-		string(state.ActivityHarnessError): true,
+		string(state.ActivityIdle):             true,
+		string(state.ActivityCompleted):        true,
+		string(state.ActivityHarnessError):     true,
+		string(state.ActivityQuotaExhausted):   true,
+		string(state.ActivityDegenerateOutput): true,
 	}
 
 	for _, act := range all {
@@ -471,6 +473,28 @@ func TestIdleSuspend_FreshRereadSkipsChangedState(t *testing.T) {
 			wantSuspend: false,
 		},
 		{
+			name: "recent delivery within grace skips before probes",
+			mutate: func(t *testing.T, s store.Store, id string, now time.Time) {
+				db := s.(*entadapter.CompositeStore).DB()
+				_, err := db.ExecContext(context.Background(),
+					"UPDATE agents SET last_delivery_at = ? WHERE id = ?",
+					now.Add(-5*time.Minute).UTC(), id)
+				require.NoError(t, err)
+			},
+			wantSuspend: false,
+		},
+		{
+			name: "stale delivery after activity_since past grace suspends",
+			mutate: func(t *testing.T, s store.Store, id string, now time.Time) {
+				db := s.(*entadapter.CompositeStore).DB()
+				_, err := db.ExecContext(context.Background(),
+					"UPDATE agents SET last_delivery_at = ? WHERE id = ?",
+					now.Add(-18*time.Minute).UTC(), id)
+				require.NoError(t, err)
+			},
+			wantSuspend: true,
+		},
+		{
 			name:        "unchanged candidate suspends",
 			mutate:      func(_ *testing.T, _ store.Store, _ string, _ time.Time) {},
 			wantSuspend: true,
@@ -680,6 +704,7 @@ func TestSuspendConversion_HubSuspendedToUser(t *testing.T) {
 			srv, s, sender, target, disp := autoWakeFixture(t, reason)
 			target.Activity = string(state.ActivityCompleted)
 			require.NoError(t, s.UpdateAgent(ctx, target))
+			require.NoError(t, s.UpdateAgentStatus(ctx, target.ID, store.AgentStatusUpdate{Activity: string(state.ActivityCompleted)}))
 
 			// Mark the broker offline to prove conversion performs no runtime dispatch.
 			broker, err := s.GetRuntimeBroker(ctx, target.RuntimeBrokerID)
@@ -697,13 +722,15 @@ func TestSuspendConversion_HubSuspendedToUser(t *testing.T) {
 			assert.Equal(t, string(state.ActivityCompleted), got.Activity, "conversion to user suspend must preserve retained activity")
 			assert.Equal(t, string(state.SuspendReasonUser), got.SuspendReason)
 
-			// Bring broker back online and verify future DMs without --wake no longer auto-wake.
+			// Bring broker back online and verify future DMs without --wake no longer auto-wake (they queue for resume).
 			broker.Status = store.BrokerStatusOnline
 			require.NoError(t, s.UpdateRuntimeBroker(ctx, broker))
-			_, dmErr := srv.ExecuteAgentDM(ctx, awAgentDMInput(sender, got, "should not auto-wake"))
-			require.NotNil(t, dmErr)
-			assert.Equal(t, ErrCodeAgentNotRunning, dmErr.Code)
+			res, dmErr := srv.ExecuteAgentDM(ctx, awAgentDMInput(sender, got, "should not auto-wake"))
+			require.Nil(t, dmErr)
+			require.NotNil(t, res)
+			assert.True(t, res.Held)
 			assert.Empty(t, disp.getStartCalls())
+			assert.Empty(t, disp.getMessageCalls())
 		})
 	}
 
@@ -725,6 +752,7 @@ func TestSuspendConversion_HubSuspendedToUser(t *testing.T) {
 		srv, s, _, target, disp := autoWakeFixture(t, state.SuspendReasonUser)
 		target.Activity = string(state.ActivityCompleted)
 		require.NoError(t, s.UpdateAgent(ctx, target))
+		require.NoError(t, s.UpdateAgentStatus(ctx, target.ID, store.AgentStatusUpdate{Activity: string(state.ActivityCompleted)}))
 
 		// Mark the broker offline to prove no runtime dispatch occurs.
 		broker, err := s.GetRuntimeBroker(ctx, target.RuntimeBrokerID)
@@ -750,6 +778,7 @@ func TestSuspendConversion_HubSuspendedToUser(t *testing.T) {
 			srv, s, _, target, _ := autoWakeFixture(t, "")
 			target.Activity = string(state.ActivityIdle)
 			require.NoError(t, s.UpdateAgent(ctx, target))
+			require.NoError(t, s.UpdateAgentStatus(ctx, target.ID, store.AgentStatusUpdate{Activity: string(state.ActivityIdle)}))
 
 			broker, err := s.GetRuntimeBroker(ctx, target.RuntimeBrokerID)
 			require.NoError(t, err)
@@ -797,6 +826,7 @@ func TestSuspendConversion_HubSuspendedToUser(t *testing.T) {
 			srv, s, sender, target, disp := autoWakeFixture(t, reason)
 			target.Activity = string(state.ActivityCompleted)
 			require.NoError(t, s.UpdateAgent(ctx, target))
+			require.NoError(t, s.UpdateAgentStatus(ctx, target.ID, store.AgentStatusUpdate{Activity: string(state.ActivityCompleted)}))
 			_, err := s.CreateAgentHolds(ctx, []*store.AgentHold{{
 				AgentID:           target.ID,
 				ProjectID:         target.ProjectID,
@@ -833,10 +863,12 @@ func TestSuspendConversion_HubSuspendedToUser(t *testing.T) {
 			broker.Status = store.BrokerStatusOnline
 			require.NoError(t, s.UpdateRuntimeBroker(ctx, broker))
 
-			_, dmErr := srv.ExecuteAgentDM(ctx, awAgentDMInput(sender, got, "should not auto-wake after hold lift"))
-			require.NotNil(t, dmErr)
-			assert.Equal(t, ErrCodeAgentNotRunning, dmErr.Code)
+			res, dmErr := srv.ExecuteAgentDM(ctx, awAgentDMInput(sender, got, "should not auto-wake after hold lift"))
+			require.Nil(t, dmErr)
+			require.NotNil(t, res)
+			assert.True(t, res.Held)
 			assert.Empty(t, disp.getStartCalls())
+			assert.Empty(t, disp.getMessageCalls())
 		}
 	})
 
@@ -846,6 +878,7 @@ func TestSuspendConversion_HubSuspendedToUser(t *testing.T) {
 			srv, s, _, target, _ := autoWakeFixture(t, reason)
 			target.Activity = string(state.ActivityCompleted)
 			require.NoError(t, s.UpdateAgent(ctx, target))
+			require.NoError(t, s.UpdateAgentStatus(ctx, target.ID, store.AgentStatusUpdate{Activity: string(state.ActivityCompleted)}))
 			setIdleSuspendExperiment(t, srv, false)
 
 			broker, err := s.GetRuntimeBroker(ctx, target.RuntimeBrokerID)
@@ -953,13 +986,17 @@ func TestGroupMessage_AutoWakeHintForHubSuspendedMember(t *testing.T) {
 					break
 				}
 			}
-			assert.Equal(t, "failed", suspRes.Status)
-			assert.Contains(t, suspRes.Error, "group messages do not wake agents")
+			assert.Equal(t, "held", suspRes.Status)
+			assert.Empty(t, suspRes.Error)
+			// Verify the groupMemberDeliverableError helper still formats the wake hint accurately.
+			hintErr := srv.groupMemberDeliverableError(agents["grp-susp"])
+			require.NotNil(t, hintErr)
+			assert.Contains(t, hintErr.Message, "group messages do not wake agents")
 			if tc.wantAutoHint {
-				assert.Contains(t, suspRes.Error, "message it directly to wake and deliver")
-				assert.NotContains(t, suspRes.Error, "--wake")
+				assert.Contains(t, hintErr.Message, "message it directly to wake and deliver")
+				assert.NotContains(t, hintErr.Message, "--wake")
 			} else {
-				assert.Contains(t, suspRes.Error, "message it directly with --wake")
+				assert.Contains(t, hintErr.Message, "message it directly with --wake")
 			}
 		})
 	}
@@ -1255,6 +1292,110 @@ func TestIdleSuspend_PostReadTOCTOU(t *testing.T) {
 	}
 }
 
+// TestIdleSuspend_DeliveryGraceWindow verifies the full sweep and claim path
+// when last_delivery_at >= activity_since: deliveries older than
+// IdleSuspendAfter no longer pin the agent alive forever, while deliveries
+// within IdleSuspendAfter (or arriving right before ClaimIdleSuspend) still
+// prevent suspension.
+func TestIdleSuspend_DeliveryGraceWindow(t *testing.T) {
+	t.Run("sweep suspends stale delivery and skips recent delivery", func(t *testing.T) {
+		ctx := context.Background()
+		srv, s := testServer(t)
+		disp := &runIntentDispatcher{}
+		srv.SetDispatcher(disp)
+		enableIdleSweepForTest(t, srv, 15*time.Minute)
+
+		now := time.Now().UTC()
+		pastGrace := now.Add(-25 * time.Minute)
+		staleAgent := newIdleCandidateBrokerAgent(t, s, "stale-delivery-sweep", string(state.ActivityIdle), &pastGrace, now.Add(-15*time.Second))
+		recentAgent := newIdleCandidateBrokerAgent(t, s, "recent-delivery-sweep", string(state.ActivityIdle), &pastGrace, now.Add(-15*time.Second))
+
+		db := s.(*entadapter.CompositeStore).DB()
+		_, err := db.ExecContext(ctx, "UPDATE agents SET last_delivery_at = ? WHERE id = ?", now.Add(-20*time.Minute), staleAgent.ID)
+		require.NoError(t, err)
+		_, err = db.ExecContext(ctx, "UPDATE agents SET last_delivery_at = ? WHERE id = ?", now.Add(-5*time.Minute), recentAgent.ID)
+		require.NoError(t, err)
+
+		srv.agentIdleSuspendHandler()(ctx)
+		srv.waitAutoSuspendIdle()
+
+		assert.Equal(t, int32(1), disp.stops.Load(), "only the agent whose delivery is past the grace window should be stopped")
+
+		gotStale, err := s.GetAgent(ctx, staleAgent.ID)
+		require.NoError(t, err)
+		assert.Equal(t, string(state.PhaseSuspended), gotStale.Phase)
+		assert.Equal(t, string(state.SuspendReasonIdle), gotStale.SuspendReason)
+
+		gotRecent, err := s.GetAgent(ctx, recentAgent.ID)
+		require.NoError(t, err)
+		assert.Equal(t, string(state.PhaseRunning), gotRecent.Phase)
+		assert.Empty(t, gotRecent.SuspendReason)
+	})
+
+	t.Run("fresh MarkAgentDelivery after GetAgent still blocks ClaimIdleSuspend", func(t *testing.T) {
+		ctx := context.Background()
+		srv, rawStore, wrapped, fault := testServerWithStoreFault(t, func(inner store.Store, f *storeFaultSwitch) *afterWorkerReadStore {
+			return &afterWorkerReadStore{Store: inner, fault: f}
+		})
+		disp := &runIntentDispatcher{}
+		srv.SetDispatcher(disp)
+		enableIdleSweepForTest(t, srv, 15*time.Minute)
+
+		now := time.Now().UTC()
+		pastGrace := now.Add(-25 * time.Minute)
+		snapshot := newIdleCandidateBrokerAgent(t, rawStore, "delivery-race-guard", string(state.ActivityIdle), &pastGrace, now.Add(-15*time.Second))
+		db := rawStore.(*entadapter.CompositeStore).DB()
+		_, err := db.ExecContext(ctx, "UPDATE agents SET last_delivery_at = ? WHERE id = ?", now.Add(-20*time.Minute), snapshot.ID)
+		require.NoError(t, err)
+
+		wrapped.targetID = snapshot.ID
+		wrapped.afterRead = func() {
+			_, claimActive, markErr := rawStore.MarkAgentDelivery(ctx, snapshot.ID)
+			require.NoError(t, markErr)
+			require.False(t, claimActive)
+		}
+		fault.Arm()
+
+		srv.autoSuspendAgents(ctx, []autoSuspendItem{{agent: *snapshot, reason: state.SuspendReasonIdle}})
+
+		assert.Zero(t, disp.stops.Load(), "fresh delivery before claim must abort before DispatchAgentStop")
+		got, err := rawStore.GetAgent(ctx, snapshot.ID)
+		require.NoError(t, err)
+		assert.Equal(t, string(state.PhaseRunning), got.Phase)
+		assert.Empty(t, got.SuspendReason)
+	})
+
+	t.Run("activity round-trip advancing activity_since after GetAgent still blocks ClaimIdleSuspend", func(t *testing.T) {
+		ctx := context.Background()
+		srv, rawStore, wrapped, fault := testServerWithStoreFault(t, func(inner store.Store, f *storeFaultSwitch) *afterWorkerReadStore {
+			return &afterWorkerReadStore{Store: inner, fault: f}
+		})
+		disp := &runIntentDispatcher{}
+		srv.SetDispatcher(disp)
+		enableIdleSweepForTest(t, srv, 15*time.Minute)
+
+		now := time.Now().UTC()
+		pastGrace := now.Add(-25 * time.Minute)
+		snapshot := newIdleCandidateBrokerAgent(t, rawStore, "activity-roundtrip-guard", string(state.ActivityIdle), &pastGrace, now.Add(-15*time.Second))
+		db := rawStore.(*entadapter.CompositeStore).DB()
+
+		wrapped.targetID = snapshot.ID
+		wrapped.afterRead = func() {
+			_, execErr := db.ExecContext(ctx, "UPDATE agents SET activity_since = ? WHERE id = ?", pastGrace.Add(time.Minute), snapshot.ID)
+			require.NoError(t, execErr)
+		}
+		fault.Arm()
+
+		srv.autoSuspendAgents(ctx, []autoSuspendItem{{agent: *snapshot, reason: state.SuspendReasonIdle}})
+
+		assert.Zero(t, disp.stops.Load(), "activity_since change before claim must abort before DispatchAgentStop")
+		got, err := rawStore.GetAgent(ctx, snapshot.ID)
+		require.NoError(t, err)
+		assert.Equal(t, string(state.PhaseRunning), got.Phase)
+		assert.Empty(t, got.SuspendReason)
+	})
+}
+
 func TestIdleSuspend_RetainedActivityDisplayAndSuspendedOnlyNotification(t *testing.T) {
 	cases := []struct {
 		act       state.Activity
@@ -1501,12 +1642,7 @@ func TestIdleSuspend_DelegatedSenderDMWithActiveClaim(t *testing.T) {
 		require.NoError(t, err)
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/agents/"+target.ID+"/message", bytes.NewReader(bodyBytes))
 		req.Header.Set("Content-Type", "application/json")
-		delegated := &DelegatedAgentIdentity{
-			agentID:           sender.ID,
-			agentProjectID:    sender.ProjectID,
-			authorizingUserID: DevUserID,
-			grantID:           tid("delegated-claim-grant"),
-		}
+		delegated := newTestDelegatedAgentIdentity(sender.ID, sender.ProjectID, DevUserID, tid("delegated-claim-grant"))
 		req = req.WithContext(contextWithIdentity(req.Context(), delegated))
 		rec := httptest.NewRecorder()
 		srv.handleAgentMessage(rec, req, target.ID)
@@ -1540,12 +1676,7 @@ func TestIdleSuspend_DelegatedSenderDMWithActiveClaim(t *testing.T) {
 		require.NoError(t, err)
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/agents/"+target.ID+"/message", bytes.NewReader(bodyBytes))
 		req.Header.Set("Content-Type", "application/json")
-		delegated := &DelegatedAgentIdentity{
-			agentID:           sender.ID,
-			agentProjectID:    sender.ProjectID,
-			authorizingUserID: DevUserID,
-			grantID:           tid("delegated-race-claim-grant"),
-		}
+		delegated := newTestDelegatedAgentIdentity(sender.ID, sender.ProjectID, DevUserID, tid("delegated-race-claim-grant"))
 		req = req.WithContext(contextWithIdentity(req.Context(), delegated))
 		rec := httptest.NewRecorder()
 		srv.handleAgentMessage(rec, req, target.ID)
@@ -1587,28 +1718,11 @@ func TestIdleSuspend_NonAutoWakePathsWithActiveClaimAndPreClaimMark(t *testing.T
 			},
 		},
 		{
-			name: "broadcast_direct",
-			run: func(t *testing.T, srv *Server, _ store.Store, u *store.User, _ *store.Agent, target *store.Agent) {
-				req := httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+target.ProjectID+"/broadcast", nil)
-				req = req.WithContext(contextWithIdentity(req.Context(), authUser(u)))
-				rec := httptest.NewRecorder()
-				sm := &messages.StructuredMessage{
-					Version:   messages.Version,
-					Timestamp: time.Now().UTC().Format(time.RFC3339),
-					Sender:    "user:" + u.ID,
-					SenderID:  u.ID,
-					Recipient: "broadcast",
-					Msg:       "broadcast msg",
-					Type:      messages.TypeInstruction,
-				}
-				srv.broadcastDirect(rec, req, target.ProjectID, sm, false, []store.Agent{*target})
-			},
-		},
-		{
 			name: "broker_inbound",
 			run: func(t *testing.T, srv *Server, _ store.Store, u *store.User, _ *store.Agent, target *store.Agent) {
 				bodyBytes, err := json.Marshal(inboundMessageRequest{
-					Topic: "scion.project." + target.ProjectID + ".agent." + target.Slug + ".messages",
+					Surface: "slack",
+					Topic:   "scion.project." + target.ProjectID + ".agent." + target.Slug + ".messages",
 					Message: &messages.StructuredMessage{
 						Version:   messages.Version,
 						Timestamp: time.Now().UTC().Format(time.RFC3339),
@@ -1623,7 +1737,7 @@ func TestIdleSuspend_NonAutoWakePathsWithActiveClaimAndPreClaimMark(t *testing.T
 				require.NoError(t, err)
 				req := httptest.NewRequest(http.MethodPost, "/api/v1/broker/inbound", bytes.NewReader(bodyBytes))
 				req.Header.Set("Content-Type", "application/json")
-				req = req.WithContext(contextWithBrokerIdentity(req.Context(), NewBrokerIdentity(target.RuntimeBrokerID)))
+				req = req.WithContext(contextWithBrokerIdentity(req.Context(), testPluginBrokerIdentity(t, srv, "slack")))
 				rec := httptest.NewRecorder()
 				srv.handleBrokerInbound(rec, req)
 			},
@@ -1632,6 +1746,7 @@ func TestIdleSuspend_NonAutoWakePathsWithActiveClaimAndPreClaimMark(t *testing.T
 			name: "routed_inbound",
 			run: func(t *testing.T, srv *Server, _ store.Store, u *store.User, _ *store.Agent, target *store.Agent) {
 				reqPayload := &routedInboundRequest{
+					Surface:   "slack",
 					ProjectID: target.ProjectID,
 					Message: &messages.StructuredMessage{
 						Version:   messages.Version,
@@ -1707,7 +1822,7 @@ func TestIdleSuspend_NonAutoWakePathsWithActiveClaimAndPreClaimMark(t *testing.T
 					Key:        "A",
 					Version:    1,
 					Provenance: "selected",
-				}, nil)
+				}, nil, nil)
 			},
 		},
 		{
@@ -1739,7 +1854,7 @@ func TestIdleSuspend_NonAutoWakePathsWithActiveClaimAndPreClaimMark(t *testing.T
 				require.NoError(t, s.CreateMessage(context.Background(), m))
 				srv.deliverDecisionSetResponse(context.Background(), target, m, tid("prompt-id"), &store.AnswerSetResult{
 					BatchID: tid("batch-id"),
-				}, nil)
+				}, nil, nil)
 			},
 		},
 	}
@@ -1874,9 +1989,9 @@ type countingIdleCandidatesStore struct {
 	listCalls atomic.Int32
 }
 
-func (w *countingIdleCandidatesStore) ListIdleSuspendCandidates(ctx context.Context, cutoff, heartbeatRecency, liveWorkCutoff, backoffCutoff time.Time, after *store.IdleSuspendCursor, limit int) ([]store.Agent, error) {
+func (w *countingIdleCandidatesStore) ListIdleSuspendCandidates(ctx context.Context, cutoff, heartbeatRecency, liveWorkCutoff, backoffCutoff time.Time, after *store.IdleSuspendCursor, limit int, excludeNeverSuspend bool) ([]store.Agent, error) {
 	w.listCalls.Add(1)
-	return w.Store.ListIdleSuspendCandidates(ctx, cutoff, heartbeatRecency, liveWorkCutoff, backoffCutoff, after, limit)
+	return w.Store.ListIdleSuspendCandidates(ctx, cutoff, heartbeatRecency, liveWorkCutoff, backoffCutoff, after, limit, excludeNeverSuspend)
 }
 
 type claimBeforeMarkStore struct {
@@ -2057,12 +2172,18 @@ func TestIdleSuspend_UserLifecycleDuringClaimWins(t *testing.T) {
 				assert.Equal(t, tc.wantReason, final.SuspendReason)
 				assert.Nil(t, final.IdleSuspendClaimUntil)
 
-				// Subsequent DM without --wake must be refused, NEVER auto-woken.
+				// Subsequent DM without --wake must never auto-wake: user-suspended queues for resume, stopped refuses with 409.
 				res, dmErr := srv.ExecuteAgentDM(ctx, awAgentDMInput(sender, final, "must not auto-wake"))
-				assert.Nil(t, res)
-				require.NotNil(t, dmErr)
-				assert.Equal(t, http.StatusConflict, dmErr.HTTPStatus)
-				assert.Equal(t, ErrCodeAgentNotRunning, dmErr.Code)
+				if tc.wantPhase == string(state.PhaseSuspended) {
+					require.Nil(t, dmErr)
+					require.NotNil(t, res)
+					assert.True(t, res.Held)
+				} else {
+					assert.Nil(t, res)
+					require.NotNil(t, dmErr)
+					assert.Equal(t, http.StatusConflict, dmErr.HTTPStatus)
+					assert.Equal(t, ErrCodeAgentNotRunning, dmErr.Code)
+				}
 				assert.Empty(t, disp.getStartCalls(), "agent stopped/suspended by user must never auto-wake")
 				assert.Empty(t, disp.getMessageCalls())
 			})

@@ -37,8 +37,12 @@ type secretTestState struct {
 	projectPath        string
 	secretProjectScope string
 	secretBrokerScope  string
+	secretAgentScope   string
 	secretScope        string
-	secretOutputJSON   bool
+	outputJSONFlag     bool
+	secretType         string
+	secretTarget       string
+	secretAllowProgeny bool
 }
 
 func saveSecretTestState() secretTestState {
@@ -47,8 +51,12 @@ func saveSecretTestState() secretTestState {
 		projectPath:        projectPath,
 		secretProjectScope: secretProjectScope,
 		secretBrokerScope:  secretBrokerScope,
+		secretAgentScope:   secretAgentScope,
 		secretScope:        secretScope,
-		secretOutputJSON:   secretOutputJSON,
+		outputJSONFlag:     outputJSONFlag,
+		secretType:         secretType,
+		secretTarget:       secretTarget,
+		secretAllowProgeny: secretAllowProgeny,
 	}
 }
 
@@ -57,8 +65,12 @@ func (s secretTestState) restore() {
 	projectPath = s.projectPath
 	secretProjectScope = s.secretProjectScope
 	secretBrokerScope = s.secretBrokerScope
+	secretAgentScope = s.secretAgentScope
 	secretScope = s.secretScope
-	secretOutputJSON = s.secretOutputJSON
+	outputJSONFlag = s.outputJSONFlag
+	secretType = s.secretType
+	secretTarget = s.secretTarget
+	secretAllowProgeny = s.secretAllowProgeny
 }
 
 // setupSecretProject creates a project directory with settings pointing to the given hub endpoint.
@@ -129,7 +141,7 @@ func TestHubSecretListCmd_Flags(t *testing.T) {
 	// Verify required flags are present on the list command.
 	assert.NotNil(t, hubSecretListCmd.Flags().Lookup("project"), "list command should have --project flag")
 	assert.NotNil(t, hubSecretListCmd.Flags().Lookup("broker"), "list command should have --broker flag")
-	assert.NotNil(t, hubSecretListCmd.Flags().Lookup("json"), "list command should have --json flag")
+	assert.NotNil(t, hubSecretListCmd.InheritedFlags().Lookup("json"), "list command should inherit --json flag")
 }
 
 func TestHubSecretListCmd_NoArgs(t *testing.T) {
@@ -156,7 +168,7 @@ func TestRunSecretList_WithResults(t *testing.T) {
 	projectDir := setupSecretProject(t, tmpHome, server.URL)
 	projectPath = projectDir
 
-	secretOutputJSON = false
+	outputJSONFlag = false
 	secretProjectScope = ""
 	secretBrokerScope = ""
 
@@ -193,7 +205,7 @@ func TestRunSecretList_Empty(t *testing.T) {
 			projectPath = setupSecretProject(t, tmpHome, server.URL)
 
 			outputFormat = tt.format
-			secretOutputJSON = tt.jsonFlag
+			outputJSONFlag = tt.jsonFlag
 			secretProjectScope = ""
 			secretBrokerScope = ""
 			secretScope = ""
@@ -473,7 +485,7 @@ func setupSecretListTest(t *testing.T) {
 	t.Setenv("SCION_HUB_ENDPOINT", server.URL)
 	projectPath = setupSecretProject(t, tmpHome, server.URL)
 
-	secretOutputJSON = false
+	outputJSONFlag = false
 	secretProjectScope = ""
 	secretBrokerScope = ""
 	secretScope = ""
@@ -526,7 +538,7 @@ func TestRunSecretList_FormatJSON(t *testing.T) {
 
 func TestRunSecretList_JSONFlagMetadataOnly(t *testing.T) {
 	setupSecretListTest(t)
-	secretOutputJSON = true
+	outputJSONFlag = true
 
 	out := captureStdout(t, func() {
 		require.NoError(t, runSecretList(hubSecretListCmd, nil))
@@ -553,4 +565,337 @@ func TestRunSecretList_TableOutput(t *testing.T) {
 		fmt.Sprintf("%-30s  %-8s  %-12s  %-8s  %-8s  %s\n", "CONFIG", "approved", "environment", "-", "v1", updated2)
 	assert.Equal(t, want, out)
 	assert.NotContains(t, out, "do-not-print")
+}
+
+func newHubSecretSetTestCmd() *cobra.Command {
+	c := &cobra.Command{Use: "set"}
+	c.Flags().StringVar(&secretScope, "scope", "", "")
+	c.Flags().StringVar(&secretProjectScope, "project", "", "")
+	c.Flags().Lookup("project").NoOptDefVal = scopeInferSentinel
+	c.Flags().StringVar(&secretBrokerScope, "broker", "", "")
+	c.Flags().Lookup("broker").NoOptDefVal = scopeInferSentinel
+	c.Flags().StringVar(&secretAgentScope, "agent", "", "")
+	c.Flags().StringVar(&secretType, "type", "", "")
+	c.Flags().StringVar(&secretTarget, "target", "", "")
+	c.Flags().BoolVar(&secretAllowProgeny, "allow-progeny", false, "")
+	return c
+}
+
+func newHubSecretUpdateTestCmd() *cobra.Command {
+	c := &cobra.Command{Use: "update"}
+	c.Flags().StringVar(&secretScope, "scope", "", "")
+	c.Flags().StringVar(&secretProjectScope, "project", "", "")
+	c.Flags().Lookup("project").NoOptDefVal = scopeInferSentinel
+	c.Flags().StringVar(&secretBrokerScope, "broker", "", "")
+	c.Flags().Lookup("broker").NoOptDefVal = scopeInferSentinel
+	c.Flags().StringVar(&secretAgentScope, "agent", "", "")
+	c.Flags().StringP("description", "d", "", "")
+	c.Flags().String("injection-mode", "", "")
+	c.Flags().String("type", "", "")
+	c.Flags().String("target", "", "")
+	c.Flags().Bool("allow-progeny", false, "")
+	return c
+}
+
+func TestHubSecretSet_TypeAndOnDemandValidation(t *testing.T) {
+	tests := []struct {
+		name    string
+		flags   map[string]string
+		wantErr string
+	}{
+		{
+			name:    "variable type rejected naming on_demand",
+			flags:   map[string]string{"type": "variable"},
+			wantErr: "on_demand",
+		},
+		{
+			name:    "unknown type rejected",
+			flags:   map[string]string{"type": "bogus"},
+			wantErr: "environment, file, on_demand",
+		},
+		{
+			name:    "on_demand rejected at hub scope",
+			flags:   map[string]string{"type": "on_demand", "scope": "hub"},
+			wantErr: "only supported at project and agent scope",
+		},
+		{
+			name:    "on_demand rejected at user scope",
+			flags:   map[string]string{"type": "on_demand", "scope": "user"},
+			wantErr: "only supported at project and agent scope",
+		},
+		{
+			name:    "on_demand rejected at default user scope",
+			flags:   map[string]string{"type": "on_demand"},
+			wantErr: "only supported at project and agent scope",
+		},
+		{
+			name:    "on_demand rejected at broker scope",
+			flags:   map[string]string{"type": "on_demand", "broker": "b1"},
+			wantErr: "only supported at project and agent scope",
+		},
+		{
+			name:    "on_demand rejected with target",
+			flags:   map[string]string{"type": "on_demand", "project": "p1", "target": "OTHER"},
+			wantErr: "--target cannot be used with --type on_demand",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			orig := saveSecretTestState()
+			defer orig.restore()
+			secretScope = ""
+			secretProjectScope = ""
+			secretBrokerScope = ""
+			secretAgentScope = ""
+			secretType = ""
+			secretTarget = ""
+			secretAllowProgeny = false
+
+			c := newHubSecretSetTestCmd()
+			for k, v := range tt.flags {
+				require.NoError(t, c.Flags().Set(k, v))
+			}
+
+			err := runSecretSet(c, []string{"MY_KEY", "my-val"})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErr)
+		})
+	}
+
+	t.Run("on_demand accepted at project scope", func(t *testing.T) {
+		orig := saveSecretTestState()
+		defer orig.restore()
+
+		var captured map[string]interface{}
+		projectID := "11111111-1111-1111-1111-111111111111"
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.URL.Path == "/healthz" && r.Method == http.MethodGet:
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{"status": "ok"})
+			case r.URL.Path == "/api/v1/projects/"+projectID && r.Method == http.MethodGet:
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{"id": projectID, "name": "test-project"})
+			case r.Method == http.MethodPut && len(r.URL.Path) > len("/api/v1/secrets/"):
+				var body map[string]interface{}
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Errorf("failed to decode request body: %v", err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				captured = body
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"secret":  map[string]interface{}{"key": "MY_KEY", "scope": "project", "type": "on_demand", "version": 1, "created": "2026-01-01T00:00:00Z", "updated": "2026-01-01T00:00:00Z"},
+					"created": true,
+				})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer server.Close()
+
+		tmpHome := t.TempDir()
+		t.Setenv("HOME", tmpHome)
+		t.Setenv("SCION_HUB_ENDPOINT", server.URL)
+		projectPath = setupSecretProject(t, tmpHome, server.URL)
+
+		secretScope = ""
+		secretProjectScope = ""
+		secretBrokerScope = ""
+		secretAgentScope = ""
+		secretType = ""
+		secretTarget = ""
+		secretAllowProgeny = false
+
+		c := newHubSecretSetTestCmd()
+		require.NoError(t, c.Flags().Set("type", "on_demand"))
+		require.NoError(t, c.Flags().Set("project", projectID))
+
+		err := runSecretSet(c, []string{"MY_KEY", "my-val"})
+		require.NoError(t, err)
+		assert.Equal(t, "on_demand", captured["type"])
+		assert.Equal(t, "project", captured["scope"])
+		assert.Empty(t, captured["target"])
+	})
+}
+
+func TestHubSecretUpdateArgs_TypeAndOnDemandValidation(t *testing.T) {
+	tests := []struct {
+		name    string
+		flags   map[string]string
+		wantErr string
+	}{
+		{
+			name:    "variable type rejected naming on_demand",
+			flags:   map[string]string{"type": "variable", "project": "p1"},
+			wantErr: "on_demand",
+		},
+		{
+			name:    "unknown type rejected",
+			flags:   map[string]string{"type": "bogus", "project": "p1"},
+			wantErr: "environment, file, on_demand",
+		},
+		{
+			name:    "on_demand rejected with injection-mode always",
+			flags:   map[string]string{"type": "on_demand", "project": "p1", "injection-mode": "always"},
+			wantErr: "--injection-mode cannot be used with --type on_demand",
+		},
+		{
+			name:    "on_demand rejected with injection-mode as_needed",
+			flags:   map[string]string{"type": "on_demand", "project": "p1", "injection-mode": "as_needed"},
+			wantErr: "--injection-mode cannot be used with --type on_demand",
+		},
+		{
+			name:    "on_demand rejected with target",
+			flags:   map[string]string{"type": "on_demand", "project": "p1", "target": "OTHER"},
+			wantErr: "--target cannot be used with --type on_demand",
+		},
+		{
+			name:    "on_demand rejected at hub scope",
+			flags:   map[string]string{"type": "on_demand", "scope": "hub"},
+			wantErr: "only supported at project and agent scope",
+		},
+		{
+			name:    "on_demand rejected at user scope",
+			flags:   map[string]string{"type": "on_demand", "scope": "user"},
+			wantErr: "only supported at project and agent scope",
+		},
+		{
+			name:    "on_demand rejected at default user scope",
+			flags:   map[string]string{"type": "on_demand"},
+			wantErr: "only supported at project and agent scope",
+		},
+		{
+			name:    "on_demand rejected at broker scope",
+			flags:   map[string]string{"type": "on_demand", "broker": "b1"},
+			wantErr: "only supported at project and agent scope",
+		},
+		{
+			name:  "on_demand accepted at project scope",
+			flags: map[string]string{"type": "on_demand", "project": "p1"},
+		},
+		{
+			name:  "on_demand accepted at agent scope",
+			flags: map[string]string{"type": "on_demand", "agent": "my-agent"},
+		},
+		{
+			name:  "environment accepted",
+			flags: map[string]string{"type": "environment"},
+		},
+		{
+			name:  "file accepted",
+			flags: map[string]string{"type": "file"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			orig := saveSecretTestState()
+			defer orig.restore()
+			secretScope = ""
+			secretProjectScope = ""
+			secretBrokerScope = ""
+			secretAgentScope = ""
+
+			c := newHubSecretUpdateTestCmd()
+			for k, v := range tt.flags {
+				require.NoError(t, c.Flags().Set(k, v))
+			}
+
+			err := secretUpdateArgs(c, []string{"MY_KEY"})
+			if tt.wantErr == "" {
+				assert.NoError(t, err)
+			} else {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestHubSecretCmds_FlagUsagesClean(t *testing.T) {
+	for _, cmd := range []*cobra.Command{hubSecretSetCmd, hubSecretGetCmd, hubSecretListCmd, hubSecretClearCmd, hubSecretUpdateCmd} {
+		t.Run(cmd.Name(), func(t *testing.T) {
+			usages := cmd.Flags().FlagUsages()
+			assert.NotContains(t, usages, "\x00", "FlagUsages must not contain NUL bytes")
+			assert.Contains(t, usages, `--project string[="<inferred>"]`)
+			assert.Contains(t, usages, `--broker string[="<inferred>"]`)
+			assert.Contains(t, usages, `--scope string`)
+		})
+	}
+}
+
+func TestHubSecretFlagParsing_BareAndExplicit(t *testing.T) {
+	settings := &config.Settings{
+		Hub: &config.HubClientConfig{
+			ProjectID: "proj-inferred-id",
+			BrokerID:  "broker-inferred-id",
+		},
+	}
+
+	makeCmd := func(args ...string) (*cobra.Command, error) {
+		secretScope = ""
+		secretProjectScope = ""
+		secretBrokerScope = ""
+		secretAgentScope = ""
+		c := newHubSecretSetTestCmd()
+		return c, c.ParseFlags(args)
+	}
+
+	t.Run("omitted defaults to user scope", func(t *testing.T) {
+		orig := saveSecretTestState()
+		defer orig.restore()
+		c, err := makeCmd()
+		require.NoError(t, err)
+		target, err := resolveSecretScope(c, settings)
+		require.NoError(t, err)
+		assert.Equal(t, "user", target.scope)
+		assert.Empty(t, target.id)
+	})
+
+	t.Run("bare --project infers project from settings", func(t *testing.T) {
+		orig := saveSecretTestState()
+		defer orig.restore()
+		t.Chdir(t.TempDir())
+		projectPath = ""
+		c, err := makeCmd("--project")
+		require.NoError(t, err)
+		target, err := resolveSecretScope(c, settings)
+		require.NoError(t, err)
+		assert.Equal(t, "project", target.scope)
+		assert.Equal(t, "proj-inferred-id", target.id)
+	})
+
+	t.Run("explicit --project=value uses provided value", func(t *testing.T) {
+		orig := saveSecretTestState()
+		defer orig.restore()
+		c, err := makeCmd("--project=my-project")
+		require.NoError(t, err)
+		target, err := resolveSecretScope(c, settings)
+		require.NoError(t, err)
+		assert.Equal(t, "project", target.scope)
+		assert.Equal(t, "my-project", target.id)
+	})
+
+	t.Run("bare --broker infers broker from settings", func(t *testing.T) {
+		orig := saveSecretTestState()
+		defer orig.restore()
+		c, err := makeCmd("--broker")
+		require.NoError(t, err)
+		target, err := resolveSecretScope(c, settings)
+		require.NoError(t, err)
+		assert.Equal(t, "runtime_broker", target.scope)
+		assert.Equal(t, "broker-inferred-id", target.id)
+	})
+
+	t.Run("explicit --broker=value uses provided value", func(t *testing.T) {
+		orig := saveSecretTestState()
+		defer orig.restore()
+		c, err := makeCmd("--broker=my-broker")
+		require.NoError(t, err)
+		target, err := resolveSecretScope(c, settings)
+		require.NoError(t, err)
+		assert.Equal(t, "runtime_broker", target.scope)
+		assert.Equal(t, "my-broker", target.id)
+	})
 }

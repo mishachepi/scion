@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -41,6 +42,13 @@ type StatusHandler struct {
 	// StatusPath is the path to the agent-info.json file.
 	StatusPath string
 
+	// InitRunID is the per-run readiness nonce created by `sciontool init`
+	// (/tmp/scion-init-run). When non-empty, every write that records a
+	// non-empty Activity stamps initRunId in agent-info.json so the Hub's
+	// heartbeat merge can distinguish this init run's activity from a stale
+	// pre-suspend file (ptone/scion#10319).
+	InitRunID string
+
 	// lockOpts tunes the agent-info lock. Tests shorten the wait.
 	lockOpts agentinfolock.Options
 	// tmuxSink, when non-nil, mirrors activity to tmux user-options
@@ -62,6 +70,14 @@ type StatusHandler struct {
 // method of h (that deadlocks) or start another update of the same file
 // (that waits out the lock wait and then writes unlocked).
 func (h *StatusHandler) update(mutate func(info map[string]interface{}) bool) error {
+	return h.updateWithOptions(false, mutate)
+}
+
+func (h *StatusHandler) updateWithMessage(mutate func(info map[string]interface{}) bool) error {
+	return h.updateWithOptions(true, mutate)
+}
+
+func (h *StatusHandler) updateWithOptions(explicitMessage bool, mutate func(info map[string]interface{}) bool) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	opts := h.lockOpts
@@ -76,13 +92,17 @@ func (h *StatusHandler) update(mutate func(info map[string]interface{}) bool) er
 	}
 	return agentinfolock.Update(h.StatusPath, opts, func() error {
 		info := h.readAgentInfoMap()
+		prevPhase, _ := info["phase"].(string)
 		prevActivity, _ := info["activity"].(string)
 		prevMessage := detailMessage(info)
 		if !mutate(info) {
 			return nil
 		}
-		dropStaleHarnessErrorReason(info, prevActivity, prevMessage)
+		if !explicitMessage {
+			dropStaleDetailMessage(info, prevPhase, prevActivity, prevMessage)
+		}
 		stampActivitySince(info, prevActivity, time.Now())
+		stampInitRunID(info, h.InitRunID)
 		return h.writeAgentInfoLocked(info)
 	})
 }
@@ -94,19 +114,24 @@ func detailMessage(info map[string]interface{}) string {
 	return message
 }
 
-// dropStaleHarnessErrorReason removes the harness_error reason from
-// detail.message when a write replaced the harness_error activity and left
-// the reason in place, so no later reader (the broker heartbeat relays
-// detail.message) shows the cleared error. A write that set its own
-// message keeps it.
-func dropStaleHarnessErrorReason(info map[string]interface{}, prevActivity, prevMessage string) {
-	if prevActivity != string(state.ActivityHarnessError) || prevMessage == "" {
+// dropStaleDetailMessage removes detail.message when a write carrying no new
+// message transitions activity or moves into starting/running, so stale
+// refusal/error text never survives a start, resume, or activity change
+// (ptone/scion#11061). Same-activity writes (for example a second tool call
+// while executing) leave detail.message untouched, and AUTH_LOST: notices are
+// preserved across same-run activity transitions so the broker heartbeat can
+// relay them to the Hub until AUTH_RESET or a new start/resume clears them.
+func dropStaleDetailMessage(info map[string]interface{}, prevPhase, prevActivity, prevMessage string) {
+	if prevMessage == "" || detailMessage(info) != prevMessage {
 		return
 	}
-	if current, _ := info["activity"].(string); current == string(state.ActivityHarnessError) {
+	currPhase, _ := info["phase"].(string)
+	currActivity, _ := info["activity"].(string)
+	if currPhase != prevPhase && (currPhase == string(state.PhaseStarting) || currPhase == string(state.PhaseRunning)) {
+		applyMessage(info, "")
 		return
 	}
-	if detailMessage(info) == prevMessage {
+	if currActivity != prevActivity && !strings.HasPrefix(prevMessage, "AUTH_LOST:") {
 		applyMessage(info, "")
 	}
 }
@@ -117,6 +142,31 @@ func dropStaleHarnessErrorReason(info map[string]interface{}, prevActivity, prev
 // began is that tool call's process, and the tool-call stall suppression
 // is capped by the time since then.
 const activitySinceKey = "activitySince"
+
+// initRunIDKey is the agent-info.json field carrying sciontool init's per-run
+// nonce alongside Activity (ptone/scion#10319).
+const initRunIDKey = "initRunId"
+
+// primarySessionIDKey is the agent-info.json field recording the primary
+// harness session's session_id for the current run. Short auxiliary sessions
+// (for example Claude Code helper sessions during startup) carry a different
+// session_id; their SessionEnd must not mark the live agent stopped
+// (ptone/scion#10502).
+const primarySessionIDKey = "primarySessionId"
+
+// stampInitRunID records initRunID in agent-info.json whenever a non-empty
+// activity is present and initRunID is configured, and removes it when
+// activity is cleared.
+func stampInitRunID(info map[string]interface{}, initRunID string) {
+	after, _ := info["activity"].(string)
+	if after == "" {
+		delete(info, initRunIDKey)
+		return
+	}
+	if initRunID != "" {
+		info[initRunIDKey] = initRunID
+	}
+}
 
 // stampActivitySince sets activitySinceKey to now when the write changed the
 // activity from before, or set an activity on a record that has no stamp
@@ -313,9 +363,10 @@ func (h *StatusHandler) Handle(event *hooks.Event) error {
 	}
 
 	// The parent's turn ended on an error the harness reported: the harness
-	// is alive at its prompt but the turn failed (see setHarnessError).
+	// is alive at its prompt but the turn failed (see setHarnessFailure).
 	if isTurnEndError(event) {
-		return h.setHarnessError(harnessErrorReason(event))
+		act, reason := turnEndError(event)
+		return h.setHarnessFailure(act, reason, parentWorkSessionID(event))
 	}
 
 	result := eventToPhaseActivity(event)
@@ -325,6 +376,9 @@ func (h *StatusHandler) Handle(event *hooks.Event) error {
 
 	// Phase-level changes (pre-start, post-start, pre-stop, session-end)
 	if result.isPhase {
+		if event.Name == hooks.EventSessionEnd {
+			return h.handleSessionEnd(event, result.phase, result.activity)
+		}
 		return h.UpdatePhase(result.phase, result.activity, "")
 	}
 
@@ -333,15 +387,16 @@ func (h *StatusHandler) Handle(event *hooks.Event) error {
 	// agent-end rule: a status the parent agent set and still holds (for
 	// example an ask_user waiting_for_input, or completed) stays in place.
 	if isHeldSubagentEvent(event) {
-		return h.updateActivityIfNotSticky(result.activity, event.Data.ToolName, clearNotificationWaiting, subagentID(event))
+		return h.updateActivityIfNotSticky(result.activity, event.Data.ToolName, clearNotificationWaiting, subagentID(event), "")
 	}
 
 	// A session-start that restarts the session inside the running harness
 	// (clear, compact) is not new work. It releases only a notification-set
 	// wait, which keeps the stale-owner bound for that wait; every other
-	// activity is kept.
+	// activity is kept. If a primary session was already confirmed by real
+	// work, it also rolls over primarySessionId to the restarted session.
 	if isInPlaceSessionStart(event) {
-		return h.releaseNotificationWaitOnRestart()
+		return h.releaseNotificationWaitOnRestart(event.Data.SessionID)
 	}
 
 	// New work events (prompt-submit, agent-start, and a session-start of a
@@ -350,12 +405,19 @@ func (h *StatusHandler) Handle(event *hooks.Event) error {
 	// session-start while still initializing leaves initializing in place so
 	// sciontool init's readiness watcher transitions it to idle once
 	// readiness settles.
+	//
+	// SessionStart itself does NOT confirm primarySessionId because auxiliary
+	// startup sessions fire SessionStart(startup)/SessionEnd(other) in
+	// arbitrary order relative to the primary session. PromptSubmit and
+	// AgentStart represent real parent work and do confirm primarySessionId.
 	if isNewWorkEvent(event.Name) {
 		if event.Name == hooks.EventSessionStart && !hasInitialTask() {
 			return h.updateSessionStartWithoutInitialTask(result.activity)
 		}
-		return h.UpdateActivity(result.activity, "")
+		return h.handleNewWorkEvent(event, result.activity)
 	}
+
+	workSessionID := parentWorkSessionID(event)
 
 	// Tool-start events require special handling for sticky states.
 	if event.Name == hooks.EventToolStart {
@@ -370,7 +432,7 @@ func (h *StatusHandler) Handle(event *hooks.Event) error {
 			if isSubagentEvent(event) {
 				return h.setWaitingFromNotificationFor(subagentID(event))
 			}
-			return h.setParentQuestionWait()
+			return h.setParentQuestionWaitForSession(workSessionID)
 		}
 
 		// Tool-start clears waiting_for_input of either kind (the user has
@@ -380,7 +442,7 @@ func (h *StatusHandler) Handle(event *hooks.Event) error {
 		// tools while a background sub-agent's question is open. The
 		// HubHandler reports executing only when this write happened, so the
 		// Hub and the local status agree.
-		return h.updateActivityIfNotSticky(result.activity, event.Data.ToolName, clearAnyWaiting, "")
+		return h.updateActivityIfNotSticky(result.activity, event.Data.ToolName, clearAnyWaiting, "", workSessionID)
 	}
 
 	// Notification event: set waiting_for_input directly (sticky), marked as
@@ -389,7 +451,7 @@ func (h *StatusHandler) Handle(event *hooks.Event) error {
 	// never replaces limits_exceeded or crashed (see
 	// setWaitingFromNotificationFor).
 	if event.Name == hooks.EventNotification {
-		return h.setWaitingFromNotificationFor(subagentID(event))
+		return h.setWaitingFromNotificationForSession(subagentID(event), workSessionID)
 	}
 
 	// Tool-end and agent-end: the harness prompt that a Notification reported
@@ -403,13 +465,13 @@ func (h *StatusHandler) Handle(event *hooks.Event) error {
 	// parent's Stop reports that no background work is in flight (see
 	// reportsNoBackgroundWork).
 	if reportsNoBackgroundWork(event) {
-		return h.endTurnWithNoBackgroundWork(result.activity)
+		return h.endTurnWithNoBackgroundWork(result.activity, workSessionID)
 	}
 	if event.Name == hooks.EventAgentEnd && !isSubagentEvent(event) {
-		return h.updateActivityIfNotSticky(result.activity, "", clearAgentEnd, "")
+		return h.updateActivityIfNotSticky(result.activity, "", clearAgentEnd, "", workSessionID)
 	}
 	if event.Name == hooks.EventToolEnd || event.Name == hooks.EventAgentEnd {
-		return h.updateActivityIfNotSticky(result.activity, "", clearNotificationWaiting, subagentID(event))
+		return h.updateActivityIfNotSticky(result.activity, "", clearNotificationWaiting, subagentID(event), workSessionID)
 	}
 
 	// model-start and an error-free model-end are turn progress: the
@@ -423,12 +485,12 @@ func (h *StatusHandler) Handle(event *hooks.Event) error {
 		if event.Name == hooks.EventModelStart {
 			clearRule = clearModelStart
 		}
-		return h.updateActivityIfNotSticky(result.activity, "", clearRule, "")
+		return h.updateActivityIfNotSticky(result.activity, "", clearRule, "", workSessionID)
 	}
 
 	// All other events: update activity only if current activity is not
 	// sticky.
-	return h.updateActivityIfNotSticky(result.activity, "", clearNone, "")
+	return h.updateActivityIfNotSticky(result.activity, "", clearNone, "", workSessionID)
 }
 
 // isHarnessProgressEvent reports whether event is the parent's model-start,
@@ -449,15 +511,18 @@ func isHarnessProgressEvent(event *hooks.Event) bool {
 	return false
 }
 
-// setHarnessError records that the harness reported a turn-ending error:
-// activity harness_error with reason in detail.message. It replaces every
-// activity except completed (the agent finished its task before the turn
-// failed) and the terminal limits_exceeded and crashed. Like
-// SetHarnessErrorIf, it writes only while the phase is running (or not
-// recorded): a turn error reported while the agent stops or after it
-// stopped is not a live harness at its prompt. It is one locked update.
-func (h *StatusHandler) setHarnessError(reason string) error {
-	return h.update(func(info map[string]interface{}) bool {
+// setHarnessFailure records that the harness reported a turn-ending error:
+// activity harness_error or quota_exhausted with reason in detail.message. It
+// replaces every activity except completed (the agent finished its task before
+// the turn failed) and the terminal limits_exceeded and crashed. Like
+// SetHarnessFailureIf, it writes only while the phase is running (or not
+// recorded): a turn error reported while the agent stops or after it stopped
+// is not a live harness at its prompt. It is one locked update.
+func (h *StatusHandler) setHarnessFailure(activity state.Activity, reason, sessionID string) error {
+	if !isHarnessFailureActivity(activity) {
+		activity = state.ActivityHarnessError
+	}
+	return h.updateWithMessage(func(info map[string]interface{}) bool {
 		if phase := stringField(info, "phase"); phase != "" && phase != string(state.PhaseRunning) {
 			return false
 		}
@@ -465,7 +530,8 @@ func (h *StatusHandler) setHarnessError(reason string) error {
 		if current == state.ActivityCompleted || current.IsTerminal() {
 			return false
 		}
-		applyActivity(info, state.ActivityHarnessError, "")
+		recordPrimarySessionID(info, sessionID, false)
+		applyActivity(info, activity, "")
 		applyMessage(info, reason)
 		return true
 	})
@@ -500,6 +566,10 @@ func stringField(info map[string]interface{}, key string) string {
 // last owner. The check and the write are one locked update, as is the
 // owner list change.
 func (h *StatusHandler) setWaitingFromNotificationFor(owner string) error {
+	return h.setWaitingFromNotificationForSession(owner, "")
+}
+
+func (h *StatusHandler) setWaitingFromNotificationForSession(owner, sessionID string) error {
 	return h.update(func(info map[string]interface{}) bool {
 		askUser := isAskUserWaiting(info)
 		agentSet := isAgentSetWaiting(info)
@@ -532,6 +602,9 @@ func (h *StatusHandler) setWaitingFromNotificationFor(owner string) error {
 			parent = parentWaitAgent
 		}
 
+		if owner == "" {
+			recordPrimarySessionID(info, sessionID, false)
+		}
 		info["activity"] = string(state.ActivityWaitingForInput)
 		info[activitySourceKey] = activitySourceNotification
 		setNotificationWaitOwners(info, owners)
@@ -558,11 +631,16 @@ func (h *StatusHandler) setWaitingFromNotificationFor(owner string) error {
 // and completed are still replaced, since the agent really is asking. It is
 // one locked update.
 func (h *StatusHandler) setParentQuestionWait() error {
+	return h.setParentQuestionWaitForSession("")
+}
+
+func (h *StatusHandler) setParentQuestionWaitForSession(sessionID string) error {
 	return h.update(func(info map[string]interface{}) bool {
 		current, _ := info["activity"].(string)
 		if state.Activity(current).IsTerminal() {
 			return false
 		}
+		recordPrimarySessionID(info, sessionID, false)
 		if isNotificationWaiting(info) && len(notificationWaitOwners(info)) > 0 {
 			info[parentWaitKey] = parentWaitAgent
 			delete(info, askUserTurnEndedKey)
@@ -582,7 +660,7 @@ func (h *StatusHandler) setParentQuestionWait() error {
 // stale: the owner list is dropped (the parent's own wait, if recorded, is
 // restored) and the Stop then follows the rule for a wait with no owners. It
 // is one locked update.
-func (h *StatusHandler) endTurnWithNoBackgroundWork(activity state.Activity) error {
+func (h *StatusHandler) endTurnWithNoBackgroundWork(activity state.Activity, sessionID string) error {
 	return h.update(func(info map[string]interface{}) bool {
 		dropped := false
 		if isNotificationWaiting(info) && len(notificationWaitOwners(info)) > 0 {
@@ -592,6 +670,7 @@ func (h *StatusHandler) endTurnWithNoBackgroundWork(activity state.Activity) err
 		if blocks, released := stickyBlocksUpdate(info, clearAgentEnd, ""); blocks {
 			return dropped || released
 		}
+		recordPrimarySessionID(info, sessionID, false)
 		applyActivity(info, activity, "")
 		return true
 	})
@@ -657,10 +736,17 @@ func (h *StatusHandler) releaseNotificationWaitOwner(owner string) error {
 // wait, blocked, completed, limits_exceeded, crashed, initializing (a restart
 // during init says nothing about readiness) and any non-sticky activity. It
 // is one locked update.
-func (h *StatusHandler) releaseNotificationWaitOnRestart() error {
+func (h *StatusHandler) releaseNotificationWaitOnRestart(sessionID string) error {
 	return h.update(func(info map[string]interface{}) bool {
+		// Only roll over primarySessionId if a primary session was already
+		// confirmed by real work; an in-place restart before any work leaves
+		// agent-info.json untouched when no notification wait is open.
+		updatedSession := false
+		if stringField(info, primarySessionIDKey) != "" {
+			updatedSession = recordPrimarySessionID(info, sessionID, true)
+		}
 		if !isNotificationWaiting(info) {
-			return false
+			return updatedSession
 		}
 		if isParentAgentWait(parentWaitOf(info)) {
 			restoreParentWait(info)
@@ -677,6 +763,114 @@ func (h *StatusHandler) releaseNotificationWaitOnRestart() error {
 // reload, see hooks.ClassifySessionStart).
 func isInPlaceSessionStart(event *hooks.Event) bool {
 	return event.Name == hooks.EventSessionStart && hooks.ClassifySessionStart(event.Data.Source) == hooks.SessionInPlace
+}
+
+// isInPlaceSessionEnd reports whether event is a session-end whose reason
+// indicates an in-place session restart (clear, compact, reload) rather than
+// the harness exiting. Claude Code fires SessionEnd(reason="clear") right
+// before SessionStart(source="clear") while the harness stays alive.
+func isInPlaceSessionEnd(event *hooks.Event) bool {
+	if event.Name != hooks.EventSessionEnd {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(event.Data.Reason)) {
+	case "clear", "compact", "reload":
+		return true
+	}
+	return false
+}
+
+// parentWorkSessionID returns event's session_id when event represents real
+// work in the parent session (not a sub-agent event, not session-start, not
+// session-end, and not a Scion lifecycle event). Only real parent work
+// confirms primarySessionId, so auxiliary startup sessions that emit
+// SessionStart(startup)/SessionEnd(other) in any order relative to the
+// primary session never become primary (ptone/scion#10502).
+func parentWorkSessionID(event *hooks.Event) string {
+	if event == nil || event.Data.SessionID == "" || isSubagentEvent(event) {
+		return ""
+	}
+	switch event.Name {
+	case hooks.EventSessionStart, hooks.EventSessionEnd,
+		hooks.EventPreStart, hooks.EventPostStart, hooks.EventPreStop,
+		hooks.EventSubagentEnd:
+		return ""
+	}
+	return event.Data.SessionID
+}
+
+// isNonPrimarySessionEnd reports whether a session-end event belongs to a
+// non-primary session and must not transition the agent to PhaseStopped:
+//   - an in-place session restart (reason clear, compact, or reload);
+//   - a sub-agent event (agent_id != "" && agent_id != session_id);
+//   - an event carrying a non-empty session_id when no primary session has
+//     been confirmed by real work yet, or when session_id differs from the
+//     confirmed primarySessionId.
+//
+// An event with no session_id (such as sciontool init's RunSessionEnd
+// lifecycle hook, or harnesses that do not report session_id) is never
+// rejected by the primary-session check.
+func isNonPrimarySessionEnd(event *hooks.Event, info map[string]interface{}) bool {
+	if event.Name != hooks.EventSessionEnd {
+		return false
+	}
+	if isInPlaceSessionEnd(event) || isSubagentEvent(event) {
+		return true
+	}
+	if event.Data.SessionID == "" {
+		return false
+	}
+	primary := stringField(info, primarySessionIDKey)
+	return primary == "" || event.Data.SessionID != primary
+}
+
+// recordPrimarySessionID stores sessionID in info[primarySessionIDKey] when
+// sessionID is non-empty and either overwrite is true (in-place session
+// restart such as clear/compact) or no primary session ID is recorded yet.
+// It returns true when info was modified.
+func recordPrimarySessionID(info map[string]interface{}, sessionID string, overwrite bool) bool {
+	if sessionID == "" {
+		return false
+	}
+	current := stringField(info, primarySessionIDKey)
+	if current == sessionID || (current != "" && !overwrite) {
+		return false
+	}
+	info[primarySessionIDKey] = sessionID
+	return true
+}
+
+// handleSessionEnd transitions the agent to PhaseStopped only when event
+// belongs to the confirmed primary session (or carries no session_id, such as
+// sciontool init's shutdown lifecycle hook). Non-primary SessionEnd events
+// leave agent-info.json untouched.
+func (h *StatusHandler) handleSessionEnd(event *hooks.Event, phase state.Phase, activity state.Activity) error {
+	return h.update(func(info map[string]interface{}) bool {
+		if isNonPrimarySessionEnd(event, info) {
+			return false
+		}
+		info["phase"] = string(phase)
+		delete(info, primarySessionIDKey)
+		applyActivity(info, activity, "")
+		return true
+	})
+}
+
+// handleNewWorkEvent handles a parent new-work event (prompt-submit,
+// agent-start, or new session-start), recording primarySessionId for real
+// work events (prompt-submit / agent-start, not session-start), restoring
+// phase from stopped to running on session-start, and updating activity
+// unconditionally.
+func (h *StatusHandler) handleNewWorkEvent(event *hooks.Event, activity state.Activity) error {
+	workSessionID := parentWorkSessionID(event)
+	return h.update(func(info map[string]interface{}) bool {
+		recordPrimarySessionID(info, workSessionID, false)
+		if event.Name == hooks.EventSessionStart && stringField(info, "phase") == string(state.PhaseStopped) {
+			info["phase"] = string(state.PhaseRunning)
+		}
+		applyActivity(info, activity, "")
+		return true
+	})
 }
 
 // isHeldNonWaitingActivity reports whether activity is a held status other
@@ -869,9 +1063,18 @@ func applyMessage(info map[string]interface{}, message string) {
 
 // UpdatePhase writes both phase and activity to the agent-info.json file atomically.
 // Used for lifecycle phase changes (pre-start, post-start, pre-stop, session-end).
+// Non-running phase transitions (pre-start, pre-stop, stopped, error) clear
+// primarySessionId; post-start (PhaseRunning) preserves it so a fast hook that
+// arrived before the child startup check window is not erased.
 func (h *StatusHandler) UpdatePhase(phase state.Phase, activity state.Activity, toolName string) error {
 	return h.update(func(info map[string]interface{}) bool {
 		info["phase"] = string(phase)
+		if phase != state.PhaseRunning {
+			delete(info, primarySessionIDKey)
+		}
+		if phase == state.PhaseStarting || phase == state.PhaseRunning {
+			applyMessage(info, "")
+		}
 		applyActivity(info, activity, toolName)
 		return true
 	})
@@ -881,8 +1084,11 @@ func (h *StatusHandler) UpdatePhase(phase state.Phase, activity state.Activity, 
 // locked read-modify-write, so no other writer can land between the phase
 // and its message (#4681). An empty message removes detail.message.
 func (h *StatusHandler) UpdatePhaseAndMessage(phase state.Phase, activity state.Activity, message string) error {
-	return h.update(func(info map[string]interface{}) bool {
+	return h.updateWithMessage(func(info map[string]interface{}) bool {
 		info["phase"] = string(phase)
+		if phase != state.PhaseRunning {
+			delete(info, primarySessionIDKey)
+		}
 		applyActivity(info, activity, "")
 		applyMessage(info, message)
 		return true
@@ -947,7 +1153,7 @@ func (h *StatusHandler) CurrentActivitySince() (state.Activity, time.Time) {
 // This is used to persist error messages so the broker heartbeat can
 // relay them to the hub even after the container exits.
 func (h *StatusHandler) SetMessage(message string) error {
-	return h.update(func(info map[string]interface{}) bool {
+	return h.updateWithMessage(func(info map[string]interface{}) bool {
 		applyMessage(info, message)
 		return true
 	})
@@ -997,6 +1203,18 @@ func (c waitingClear) clearsHarnessError() bool {
 	return c == clearAnyWaiting || c == clearHarnessError || c == clearModelStart
 }
 
+// clearsDegenerateOutput reports whether an event with clear rule c replaces
+// degenerate_output. Unlike harness_error, an error-free model-end
+// (clearHarnessError) does NOT clear degenerate_output: a collapsed model
+// invocation that triggered the watchdog mid-turn emits PostInvocation
+// (EventModelEnd) when it ends (for example, hitting max output tokens), which
+// is the end of the broken turn rather than genuine new progress. Only genuine
+// new-turn / new-work progress (model-start, tool-start, or isNewWorkEvent)
+// clears degenerate_output.
+func (c waitingClear) clearsDegenerateOutput() bool {
+	return c == clearAnyWaiting || c == clearModelStart
+}
+
 // stickyBlocksUpdate reports whether the activity recorded in info is sticky
 // and must not be overwritten by an event with the given clear rule. Only
 // waiting_for_input and harness_error (see clearsHarnessError) can be
@@ -1013,7 +1231,10 @@ func stickyBlocksUpdate(info map[string]interface{}, clear waitingClear, subagen
 	if !isStickyActivity(currentActivity) {
 		return false, false
 	}
-	if currentActivity == string(state.ActivityHarnessError) {
+	if currentActivity == string(state.ActivityDegenerateOutput) {
+		return !clear.clearsDegenerateOutput(), false
+	}
+	if isHarnessFailureActivity(state.Activity(currentActivity)) {
 		return !clear.clearsHarnessError(), false
 	}
 	if currentActivity != string(state.ActivityWaitingForInput) {
@@ -1130,12 +1351,15 @@ func stickyBlocksUpdate(info map[string]interface{}, clear waitingClear, subagen
 // updateActivityIfNotSticky updates the activity only if the current activity
 // is not sticky, or is a waiting_for_input that clear allows this event to
 // clear. subagent is the event's sub-agent agent_id, or "" for the parent.
-func (h *StatusHandler) updateActivityIfNotSticky(activity state.Activity, toolName string, clear waitingClear, subagent string) error {
+func (h *StatusHandler) updateActivityIfNotSticky(activity state.Activity, toolName string, clear waitingClear, subagent, sessionID string) error {
 	return h.update(func(info map[string]interface{}) bool {
 		if blocks, released := stickyBlocksUpdate(info, clear, subagent); blocks {
 			// Activity is sticky, don't overwrite. When only this
 			// sub-agent's owner entry changed, write that.
 			return released
+		}
+		if subagent == "" {
+			recordPrimarySessionID(info, sessionID, false)
 		}
 		// activity is never empty here, so applyActivity always sets it.
 		applyActivity(info, activity, toolName)
@@ -1228,6 +1452,9 @@ func (h *StatusHandler) updateSessionStartWithoutInitialTask(activity state.Acti
 	return h.update(func(info map[string]interface{}) bool {
 		if current, _ := info["activity"].(string); current == string(state.ActivityInitializing) {
 			return false
+		}
+		if stringField(info, "phase") == string(state.PhaseStopped) {
+			info["phase"] = string(state.PhaseRunning)
 		}
 		applyActivity(info, activity, "")
 		return true

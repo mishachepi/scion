@@ -63,6 +63,15 @@ const (
 	// MaxInputTokens is the documented Gemini Decision 1 context limit covering
 	// input and all questions (PV3 brief §1, §5.1).
 	MaxInputTokens = 262144
+
+	// KnownModelGeminiDecision1 is the primary documented Gemini Decisions model
+	// identifier (ai.google.dev gemini-api/docs/models/gemini-decision-1).
+	KnownModelGeminiDecision1 = "gemini-decision-1"
+
+	// BatchAttestationManifestGeminiDecision1 is the verified benchmark report
+	// MANIFEST.sha256 for Gemini Decision 1 multi-question batching at n=16
+	// (A2.1 §9.4, ptone/scion#10061).
+	BatchAttestationManifestGeminiDecision1 = "f374628a0352c2883050e3eeb936ecc0316af23a623218c38f7473a0beca3f0f"
 )
 
 var confidenceMetricDecl = provider.MetricDecl{
@@ -86,7 +95,31 @@ var (
 	_ provider.InstanceValidator  = (*Adapter)(nil)
 	_ provider.DefaultSecretRefer = (*Adapter)(nil)
 	_ provider.SecretNamePolicy   = (*Adapter)(nil)
+	_ provider.ModelCatalog       = (*Adapter)(nil)
+	_ provider.BatchAttester      = (*Adapter)(nil)
 )
+
+// BatchAttestations declares the benchmark-attested multi-question batching
+// configurations for Gemini Decision 1 (A2.1 §9.4, 4a–4c).
+//
+// Residual (4c): Gemini Decision 1 omits a served model version in responses
+// (provenance records model_unreported), so attestation is keyed on the
+// configured alias "gemini-decision-1" and re-attestation is required on any
+// adapter-version or configured-model change.
+func (a *Adapter) BatchAttestations() []provider.BatchAttestation {
+	return []provider.BatchAttestation{
+		{
+			Key: provider.BatchAttestationKey{
+				Adapter:        AdapterName,
+				AdapterVersion: AdapterVersion,
+				Model:          KnownModelGeminiDecision1,
+				Endpoint:       DefaultEndpoint,
+			},
+			MaxQuestions:   16,
+			ManifestSHA256: BatchAttestationManifestGeminiDecision1,
+		},
+	}
+}
 
 // New constructs a Gemini Decision 1 provider Adapter.
 func New() *Adapter {
@@ -119,6 +152,19 @@ func (a *Adapter) DefaultSecretRefName() string {
 // gemini_decisions: ["GEMINI_API_KEY"] (PV3 Addendum F §F10).
 func (a *Adapter) AllowedSecretNames() []string {
 	return []string{provider.DefaultGeminiAPIKeySecretName}
+}
+
+// KnownModels returns a defensive copy of the static, provider-documented model
+// catalog for Gemini Decisions (ai.google.dev gemini-api/docs/models/gemini-decision-1).
+// It performs no I/O and requires no credentials.
+func (a *Adapter) KnownModels() []provider.ModelDecl {
+	return []provider.ModelDecl{
+		{
+			ID:          KnownModelGeminiDecision1,
+			DisplayName: "Gemini Decision 1",
+			Source:      provider.ModelSourceProviderDoc,
+		},
+	}
 }
 
 // ValidateInstance checks Gemini-specific instance configuration (requiring a

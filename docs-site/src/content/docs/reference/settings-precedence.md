@@ -344,6 +344,8 @@ derives its order from it: the resolver (`resolveEnvFromStorage`), the storage s
 env-gather provenance reporter (`Server.buildEnvGatherResponse`). Changing the list is the only edit
 needed to change the **resolution** order and the provenance label.
 
+*(Plain environment variables and `envScopePrecedence` stay four-scope. Secrets add a fifth, highest scope — `agent` — above `user` in `scopePrecedence` (`pkg/secret/secret.go`) when the `hub.agent_secrets` [experiment](/scion/reference/experiments/) is enabled: `runtime_broker < hub < project < user < agent`; see [Agent-Scoped Secrets](/scion/hosted/user/secrets/#agent-scoped-secrets).)*
+
 The env-gather reporter labels each key the Hub supplied with the source whose value won the
 dispatch merge:
 
@@ -552,15 +554,6 @@ unchanged.
 
 A template cannot set `SCION_AUTO_EXPOSE_PORTS`: it is a `SCION_*` key, which template env
 ignores (`Changed in this release`: template env used to be a tier of this order).
-
-Agents created by an older hub may still carry a project or hub value stamped into their inline
-config, where it looks explicit. The rerunnable maintenance migration `auto-expose-env-normalize` (run it
-from the hub admin maintenance page, or with
-`POST /api/v1/admin/maintenance/migrations/auto-expose-env-normalize/run`) removes such a stamp and re-derives the value from the project
-exactly as reincarnate would. A running agent keeps the old value in its container until
-it is next provisioned or reincarnated. A run that had to skip agents (its log reports
-`skipped N agent(s)`) still shows as completed, and the maintenance page does not offer completed
-migrations again, so re-run it with the `POST` call above.
 
 The other auto-expose variables (`SCION_AUTO_EXPOSE_MODE`, `SCION_AUTO_EXPOSE_PORTS_LIST`,
 `SCION_AUTO_EXPOSE_INTERVAL`, `SCION_AUTO_EXPOSE_MIN_PORT`) have no project or hub tier and follow
@@ -823,11 +816,24 @@ over every lower tier, and no default fills it.
 | --- | --- |
 | Highest | the requester's explicit CLI flags (`--model`, `--harness-config`, ...) |
 | | the agent-create request / inline config |
+| | **(`thinking_level` only)** the resolved model size alias's declared level (`model-alias-thinking-levels.yaml`), including the harness-config default `model:` alias when no rung sets a model |
 | | the project's `scion.io/default-*` annotation (e.g., `scion.io/default-harness-config`, `scion.io/default-model`, `scion.io/default-thinking-level`) |
 | | the template's `scion-agent.yaml` (for `harness_config`: only a declared `harness_config` / `default_harness_config`, never the template's `harness` type) |
 | | hub `agent_defaults` (`default_harness_config`, `default_model`, `default_thinking_level`, resolved by the hub at create; `default_max_turns`, `default_max_model_calls`, `default_max_duration`, applied by the broker on every start in a database-backed hub; in file mode the hub sends nothing and the broker's `settings.yaml` defaults apply alone) |
 | | the broker's own `settings.yaml` defaults (e.g., `default_max_turns` / `default_max_model_calls` / `default_max_duration`) |
 | Lowest | the harness-config's own `config.yaml` (for `model`; see below) |
+
+For `thinking_level`, when a harness-config bundle ships a `model-alias-thinking-levels.yaml`
+sidecar (such as Antigravity), the resolved size alias's thinking level sits between an explicit
+request `--thinking-level` and all default rungs (project, template, and Hub defaults). Concrete
+model IDs and harnesses without that sidecar skip this rung. An explicit `PATCH` to a concrete
+model clears the alias level, and `PATCH` with `thinking_level: null` returns to the alias level.
+When no Hub rung sets a model, the Hub still sends the harness-config default `model:` alias's
+thinking level (`SCION_THINKING_LEVEL`), so a model selected only on the broker side (such as a
+broker settings-profile model) inherits that Hub-sent level rather than its own alias level unless
+an explicit `--thinking-level` is supplied. Until the web UI displays the effective thinking level
+directly, the agent view continues to show the default-ladder value even when an alias level
+overrides it at dispatch.
 
 When a template declares both `harness_config` and `default_harness_config`,
 `default_harness_config` wins, on the hub and on the broker (`config.ResolveHarnessConfigName`).
@@ -1340,7 +1346,7 @@ Notes:
   To keep `latest`, set `image_tag: latest` (`scion config set --global image_tag latest`, then
   restart the server). To turn the default off for the whole Hub, run
   `scion hub experiments disable hub.image_tag_version_default`, or switch it off under
-  **Admin → Server Config → Experiments**. The release version comes from the build's version
+  **Admin → Operations Settings → Experiments**. The release version comes from the build's version
   stamp only: a build of a tagged commit with local changes counts as that release.
 - While `hub.image_tag_setting` is off, a set `image_tag` is not applied: image references keep
   their tags, and the set value suppresses the version default. A Hub settings save that sets or changes a profile's `image_tag`, in

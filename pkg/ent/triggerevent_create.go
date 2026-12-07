@@ -142,6 +142,20 @@ func (_c *TriggerEventCreate) SetNillablePayload(v *string) *TriggerEventCreate 
 	return _c
 }
 
+// SetPayloadRef sets the "payload_ref" field.
+func (_c *TriggerEventCreate) SetPayloadRef(v string) *TriggerEventCreate {
+	_c.mutation.SetPayloadRef(v)
+	return _c
+}
+
+// SetNillablePayloadRef sets the "payload_ref" field if the given value is not nil.
+func (_c *TriggerEventCreate) SetNillablePayloadRef(v *string) *TriggerEventCreate {
+	if v != nil {
+		_c.SetPayloadRef(*v)
+	}
+	return _c
+}
+
 // SetPayloadBytes sets the "payload_bytes" field.
 func (_c *TriggerEventCreate) SetPayloadBytes(v int) *TriggerEventCreate {
 	_c.mutation.SetPayloadBytes(v)
@@ -152,6 +166,34 @@ func (_c *TriggerEventCreate) SetPayloadBytes(v int) *TriggerEventCreate {
 func (_c *TriggerEventCreate) SetNillablePayloadBytes(v *int) *TriggerEventCreate {
 	if v != nil {
 		_c.SetPayloadBytes(*v)
+	}
+	return _c
+}
+
+// SetFacts sets the "facts" field.
+func (_c *TriggerEventCreate) SetFacts(v string) *TriggerEventCreate {
+	_c.mutation.SetFacts(v)
+	return _c
+}
+
+// SetNillableFacts sets the "facts" field if the given value is not nil.
+func (_c *TriggerEventCreate) SetNillableFacts(v *string) *TriggerEventCreate {
+	if v != nil {
+		_c.SetFacts(*v)
+	}
+	return _c
+}
+
+// SetOrigin sets the "origin" field.
+func (_c *TriggerEventCreate) SetOrigin(v string) *TriggerEventCreate {
+	_c.mutation.SetOrigin(v)
+	return _c
+}
+
+// SetNillableOrigin sets the "origin" field if the given value is not nil.
+func (_c *TriggerEventCreate) SetNillableOrigin(v *string) *TriggerEventCreate {
+	if v != nil {
+		_c.SetOrigin(*v)
 	}
 	return _c
 }
@@ -309,9 +351,21 @@ func (_c *TriggerEventCreate) defaults() {
 		v := triggerevent.DefaultPayload
 		_c.mutation.SetPayload(v)
 	}
+	if _, ok := _c.mutation.PayloadRef(); !ok {
+		v := triggerevent.DefaultPayloadRef
+		_c.mutation.SetPayloadRef(v)
+	}
 	if _, ok := _c.mutation.PayloadBytes(); !ok {
 		v := triggerevent.DefaultPayloadBytes
 		_c.mutation.SetPayloadBytes(v)
+	}
+	if _, ok := _c.mutation.Facts(); !ok {
+		v := triggerevent.DefaultFacts
+		_c.mutation.SetFacts(v)
+	}
+	if _, ok := _c.mutation.Origin(); !ok {
+		v := triggerevent.DefaultOrigin
+		_c.mutation.SetOrigin(v)
 	}
 	if _, ok := _c.mutation.Status(); !ok {
 		v := triggerevent.DefaultStatus
@@ -401,8 +455,17 @@ func (_c *TriggerEventCreate) check() error {
 	if _, ok := _c.mutation.Payload(); !ok {
 		return &ValidationError{Name: "payload", err: errors.New(`ent: missing required field "TriggerEvent.payload"`)}
 	}
+	if _, ok := _c.mutation.PayloadRef(); !ok {
+		return &ValidationError{Name: "payload_ref", err: errors.New(`ent: missing required field "TriggerEvent.payload_ref"`)}
+	}
 	if _, ok := _c.mutation.PayloadBytes(); !ok {
 		return &ValidationError{Name: "payload_bytes", err: errors.New(`ent: missing required field "TriggerEvent.payload_bytes"`)}
+	}
+	if _, ok := _c.mutation.Facts(); !ok {
+		return &ValidationError{Name: "facts", err: errors.New(`ent: missing required field "TriggerEvent.facts"`)}
+	}
+	if _, ok := _c.mutation.Origin(); !ok {
+		return &ValidationError{Name: "origin", err: errors.New(`ent: missing required field "TriggerEvent.origin"`)}
 	}
 	if _, ok := _c.mutation.Status(); !ok {
 		return &ValidationError{Name: "status", err: errors.New(`ent: missing required field "TriggerEvent.status"`)}
@@ -504,9 +567,21 @@ func (_c *TriggerEventCreate) createSpec() (*TriggerEvent, *sqlgraph.CreateSpec)
 		_spec.SetField(triggerevent.FieldPayload, field.TypeString, value)
 		_node.Payload = value
 	}
+	if value, ok := _c.mutation.PayloadRef(); ok {
+		_spec.SetField(triggerevent.FieldPayloadRef, field.TypeString, value)
+		_node.PayloadRef = value
+	}
 	if value, ok := _c.mutation.PayloadBytes(); ok {
 		_spec.SetField(triggerevent.FieldPayloadBytes, field.TypeInt, value)
 		_node.PayloadBytes = value
+	}
+	if value, ok := _c.mutation.Facts(); ok {
+		_spec.SetField(triggerevent.FieldFacts, field.TypeString, value)
+		_node.Facts = value
+	}
+	if value, ok := _c.mutation.Origin(); ok {
+		_spec.SetField(triggerevent.FieldOrigin, field.TypeString, value)
+		_node.Origin = value
 	}
 	if value, ok := _c.mutation.Status(); ok {
 		_spec.SetField(triggerevent.FieldStatus, field.TypeString, value)
@@ -742,8 +817,17 @@ func (u *TriggerEventUpsertOne) UpdateNewValues() *TriggerEventUpsertOne {
 		if _, exists := u.create.mutation.Payload(); exists {
 			s.SetIgnore(triggerevent.FieldPayload)
 		}
+		if _, exists := u.create.mutation.PayloadRef(); exists {
+			s.SetIgnore(triggerevent.FieldPayloadRef)
+		}
 		if _, exists := u.create.mutation.PayloadBytes(); exists {
 			s.SetIgnore(triggerevent.FieldPayloadBytes)
+		}
+		if _, exists := u.create.mutation.Facts(); exists {
+			s.SetIgnore(triggerevent.FieldFacts)
+		}
+		if _, exists := u.create.mutation.Origin(); exists {
+			s.SetIgnore(triggerevent.FieldOrigin)
 		}
 		if _, exists := u.create.mutation.Created(); exists {
 			s.SetIgnore(triggerevent.FieldCreated)
@@ -1121,8 +1205,17 @@ func (u *TriggerEventUpsertBulk) UpdateNewValues() *TriggerEventUpsertBulk {
 			if _, exists := b.mutation.Payload(); exists {
 				s.SetIgnore(triggerevent.FieldPayload)
 			}
+			if _, exists := b.mutation.PayloadRef(); exists {
+				s.SetIgnore(triggerevent.FieldPayloadRef)
+			}
 			if _, exists := b.mutation.PayloadBytes(); exists {
 				s.SetIgnore(triggerevent.FieldPayloadBytes)
+			}
+			if _, exists := b.mutation.Facts(); exists {
+				s.SetIgnore(triggerevent.FieldFacts)
+			}
+			if _, exists := b.mutation.Origin(); exists {
+				s.SetIgnore(triggerevent.FieldOrigin)
 			}
 			if _, exists := b.mutation.Created(); exists {
 				s.SetIgnore(triggerevent.FieldCreated)

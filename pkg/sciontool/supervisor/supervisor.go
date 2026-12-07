@@ -12,8 +12,11 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
+	"testing"
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/dirfd"
@@ -36,12 +39,11 @@ var ErrNoCommand = errors.New("no command specified")
 var ErrAlreadyStarted = errors.New("supervisor already started")
 
 // ErrPrivilegeDropRequired is returned by Run when Config.RequirePrivilegeDrop
-// is set but Config.UID/GID do not both pass the same UID>0 && GID>0
-// predicate the credential drop itself uses (see Run's Credential-setting
-// block): a "no drop" decision reaching this point in enforced mode must be
-// a hard, fail-closed error rather than a silent run-as-root — the same
-// fail-closed principle commands.requirePrivilegeDropOrFail already applies
-// one layer up, at RunInit's own call site. In practice, the equivalent
+// is set but Config.UID/GID do not both pass suppgroups.ShouldDropPrivileges
+// (UID>0 && GID>0): a "no drop" decision reaching this point in enforced mode
+// must be a hard, fail-closed error rather than a silent run-as-root — the
+// same fail-closed principle commands.requirePrivilegeDropOrFail already
+// applies one layer up, at RunInit's own call site. In practice, the equivalent
 // clamp on requirePrivilegeDropOrFail already makes this unreachable in
 // enforced mode (it refuses to reach Supervisor.Run at all unless UID>0 &&
 // GID>0), so this is belt-and-suspenders against a future caller that
@@ -115,6 +117,13 @@ type Config struct {
 	// TUI harnesses (claude, gemini) get SIGTTIN on tty reads and exit
 	// instead of rendering. Ignored when stdin is not a terminal.
 	ForegroundTTY bool
+	// WorkloadIsolation strips all SCION_* control environment variables from
+	// the child environment as the last step of childEnv (after HOME/USER,
+	// SCION_EXTRA_PATH, AuthEnv, EnvOverlay, and SecretOverrides), keeping
+	// only keys in workloadScionAllowlist (initially empty). Enabled for
+	// shell execution containers so tmux shells, Conduit SSH sessions, and
+	// approved commands run in a clean workstation environment.
+	WorkloadIsolation bool
 }
 
 // DefaultConfig returns a Config with sensible defaults.
@@ -226,7 +235,7 @@ func (s *Supervisor) Run(ctx context.Context, args []string) (int, error) {
 
 	// Drop privileges if UID/GID specified (skip in rootless mode where
 	// UID 0 inside the container is already the unprivileged host user).
-	if s.config.UID > 0 && s.config.GID > 0 {
+	if suppgroups.ShouldDropPrivileges(s.config.UID, s.config.GID) {
 		// Keeps the runtime-granted nfs shared-dir groups (ptone/scion#3155).
 		s.cmd.SysProcAttr.Credential = suppgroups.Credential(uint32(s.config.UID), uint32(s.config.GID))
 		log.Debug("Child will run as UID=%d, GID=%d", s.config.UID, s.config.GID)
@@ -238,8 +247,8 @@ func (s *Supervisor) Run(ctx context.Context, args []string) (int, error) {
 	// Pre-start hooks run as root and may create files (e.g. .claude/, agent-info.json)
 	// that the child process needs to write to. Without this, the child (running as
 	// UID/GID from the credential drop) gets permission denied on its own home.
-	if s.config.UID > 0 && s.config.GID > 0 && s.config.Username != "" {
-		home := "/home/" + s.config.Username
+	if suppgroups.ShouldDropPrivileges(s.config.UID, s.config.GID) && s.config.Username != "" {
+		home := resolveSupervisorHomeDir(s.config.Username)
 		err := chownRecursive(home, s.config.UID, s.config.GID, s.config.RequirePrivilegeDrop)
 		if err != nil {
 			log.Error("Failed to chown home directory %s: %v", home, err)
@@ -471,8 +480,11 @@ func childEnv(cfg Config, base []string, applySecrets, logSteps bool) ([]string,
 		env = setEnvVar(env, "HOME", home)
 		env = setEnvVar(env, "USER", cfg.Username)
 		env = setEnvVar(env, "LOGNAME", cfg.Username)
+		if shell := resolveUserShell(cfg.Username); shell != "" {
+			env = setEnvVar(env, "SHELL", shell)
+		}
 		if logSteps {
-			log.Debug("Child env: HOME=%s, USER=%s, LOGNAME=%s", home, cfg.Username, cfg.Username)
+			log.Debug("Child env: HOME=%s, USER=%s, LOGNAME=%s, SHELL=%s", home, cfg.Username, cfg.Username, getEnvVar(env, "SHELL"))
 		}
 	}
 
@@ -486,6 +498,21 @@ func childEnv(cfg Config, base []string, applySecrets, logSteps bool) ([]string,
 		env = removeEnvVar(env, "SCION_EXTRA_PATH")
 		if logSteps {
 			log.Debug("Applied SCION_EXTRA_PATH: PATH=%s", newPath)
+		}
+	}
+
+	// Apply SCION_APPEND_PATH: append its value to PATH (after system tools so
+	// application binaries cannot shadow git, sh, or harness binaries), then
+	// remove it from env (ptone/scion#11027).
+	if appendPath := getEnvVar(env, "SCION_APPEND_PATH"); appendPath != "" {
+		newPath := appendPath
+		if currentPath := getEnvVar(env, "PATH"); currentPath != "" {
+			newPath = currentPath + ":" + appendPath
+		}
+		env = setEnvVar(env, "PATH", newPath)
+		env = removeEnvVar(env, "SCION_APPEND_PATH")
+		if logSteps {
+			log.Debug("Applied SCION_APPEND_PATH: PATH=%s", newPath)
 		}
 	}
 
@@ -539,7 +566,32 @@ func childEnv(cfg Config, base []string, applySecrets, logSteps bool) ([]string,
 	if cfg.NativeTelemetryPolicy != "" {
 		env = removeEnvVar(env, hooks.NativeTelemetryPolicyKey)
 	}
+	if cfg.WorkloadIsolation {
+		env = StripScionControlEnv(env)
+	}
 	return env, nil
+}
+
+// workloadScionAllowlist holds SCION_* variable names explicitly permitted to
+// cross the PID 1 -> workload boundary when Config.WorkloadIsolation is set.
+// Intentionally empty: all SCION_* control variables are stripped by prefix.
+var workloadScionAllowlist = map[string]bool{}
+
+// StripScionControlEnv removes every KEY=VALUE entry whose key starts with
+// "SCION_" unless the key is in workloadScionAllowlist.
+func StripScionControlEnv(env []string) []string {
+	result := make([]string, 0, len(env))
+	for _, e := range env {
+		key := e
+		if i := strings.IndexByte(e, '='); i >= 0 {
+			key = e[:i]
+		}
+		if strings.HasPrefix(key, "SCION_") && !workloadScionAllowlist[key] {
+			continue
+		}
+		result = append(result, e)
+	}
+	return result
 }
 
 // setEnvVar sets or replaces an environment variable in a list of KEY=VALUE strings.
@@ -689,3 +741,74 @@ func logChownEntryError(name string, cerr error) {
 // it) without needing a real mount to exercise. The production value is
 // fixed; only tests reassign it, and always restore it afterward.
 var checkMountSource = fsutil.CheckMountSource
+
+var (
+	homeBaseDirMu         sync.RWMutex
+	homeBaseDir           = "/home"
+	homeBaseDirOverridden bool
+)
+
+// SetHomeBaseDirForTest redirects Supervisor.Run's home-directory chown base
+// from "/home" to dir for the duration of a test (or TestMain), returning a
+// cleanup function that restores the previous value. Under `go test`,
+// Supervisor.Run panics if it attempts to chown "/home/<username>" without
+// this override active, preventing a root test runner from mutating the
+// container's real /home/scion (ptone/scion#10004).
+func SetHomeBaseDirForTest(dir string) func() {
+	homeBaseDirMu.Lock()
+	origDir := homeBaseDir
+	origOverridden := homeBaseDirOverridden
+	homeBaseDir = dir
+	homeBaseDirOverridden = true
+	homeBaseDirMu.Unlock()
+
+	return func() {
+		homeBaseDirMu.Lock()
+		homeBaseDir = origDir
+		homeBaseDirOverridden = origOverridden
+		homeBaseDirMu.Unlock()
+	}
+}
+
+// passwdFilePath is the passwd file read by resolveUserShell. Tests may
+// override it to exercise login-shell resolution deterministically.
+var passwdFilePath = "/etc/passwd"
+
+// resolveUserShell returns the login shell configured for username in
+// passwdFilePath (e.g. "/bin/zsh"), or "" if the user is not found or has a
+// non-interactive shell (/sbin/nologin, /usr/sbin/nologin, /bin/false).
+func resolveUserShell(username string) string {
+	data, err := os.ReadFile(passwdFilePath)
+	if err != nil {
+		return ""
+	}
+	prefix := username + ":"
+	for _, line := range strings.Split(string(data), "\n") {
+		if !strings.HasPrefix(line, prefix) {
+			continue
+		}
+		fields := strings.Split(line, ":")
+		if len(fields) < 7 {
+			return ""
+		}
+		sh := strings.TrimSpace(fields[6])
+		switch sh {
+		case "", "/sbin/nologin", "/usr/sbin/nologin", "/bin/false", "/usr/bin/false":
+			return ""
+		}
+		return sh
+	}
+	return ""
+}
+
+func resolveSupervisorHomeDir(username string) string {
+	homeBaseDirMu.RLock()
+	base := homeBaseDir
+	overridden := homeBaseDirOverridden
+	homeBaseDirMu.RUnlock()
+
+	if testing.Testing() && !overridden {
+		panic(fmt.Sprintf("scion/supervisor: Supervisor.Run attempted to chown /home/%s during a test without supervisor.SetHomeBaseDirForTest()", username))
+	}
+	return filepath.Join(base, username)
+}

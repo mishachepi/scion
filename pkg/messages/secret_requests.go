@@ -47,7 +47,7 @@ const (
 const (
 	SecretRequestTypeEnvironment = "environment"
 	SecretRequestTypeFile        = "file"
-	SecretRequestTypeVariable    = "variable"
+	SecretRequestTypeOnDemand    = "on_demand"
 )
 
 // secretRequestKeyRe matches valid secret keys (uppercase/lowercase letters,
@@ -195,12 +195,14 @@ func NormalizeSecretRequests(root string, in []SecretRequestInput) ([]SecretRequ
 
 		secretType := strings.TrimSpace(item.Type)
 		if secretType == "" {
-			secretType = SecretRequestTypeEnvironment
+			secretType = SecretRequestTypeOnDemand
 		}
 		switch secretType {
-		case SecretRequestTypeEnvironment, SecretRequestTypeFile, SecretRequestTypeVariable:
+		case SecretRequestTypeEnvironment, SecretRequestTypeFile, SecretRequestTypeOnDemand:
+		case "variable": // retired legacy type mapped to on_demand
+			secretType = SecretRequestTypeOnDemand
 		default:
-			add(p+".type", DecisionErrInvalid, "type must be one of: environment, file, variable")
+			add(p+".type", DecisionErrInvalid, "type must be one of: environment, file, on_demand")
 		}
 
 		target := strings.TrimSpace(item.Target)
@@ -211,6 +213,12 @@ func NormalizeSecretRequests(root string, in []SecretRequestInput) ([]SecretRequ
 			case utf8.RuneCountInString(target) > MaxSecretRequestTargetLen:
 				add(p+".target", DecisionErrTooLong, "target is at most %d characters", MaxSecretRequestTargetLen)
 			}
+		}
+		if secretType == SecretRequestTypeOnDemand {
+			if target != "" && target != key {
+				add(p+".target", DecisionErrInvalid, "target is not supported when type is \"on_demand\"")
+			}
+			target = ""
 		}
 		if secretType == SecretRequestTypeFile {
 			if target == "" {
@@ -365,7 +373,10 @@ type SecretRequestCardResponse struct {
 	Intro          string              `json:"intro,omitempty"`
 	Rows           []SecretRequestView `json:"rows"`
 	CanRespond     bool                `json:"canRespond"`
-	Reason         string              `json:"reason,omitempty"`
+	// PromptAvailable is true when the original prompt message still exists in
+	// chat storage so the UI can link directly to it.
+	PromptAvailable bool   `json:"promptAvailable"`
+	Reason          string `json:"reason,omitempty"`
 }
 
 // FulfillSecretRequestBody is the request body of

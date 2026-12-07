@@ -162,11 +162,11 @@ func TestPublishUserMessage_ArtifactAttachmentsOnChatSubjectsOnly(t *testing.T) 
 	agentID := "22222222-0000-4000-8000-000000000002"
 	topic := "33333333-0000-4000-8000-000000000003"
 	dmKey := "dm:agent:" + agentID + ":user:" + userID
-	message := func(id, thread string) *store.Message {
+	message := func(id, convID string) *store.Message {
 		return &store.Message{
 			ID: id, ProjectID: "p1", Sender: "agent:coder", SenderID: agentID,
 			Recipient: "user:alice", RecipientID: userID, AgentID: agentID, Msg: "see this",
-			Channel: "web", ThreadID: thread, CreatedAt: time.Now(),
+			Channel: "web", ConversationID: convID, CreatedAt: time.Now(),
 		}
 	}
 	others := []string{"user." + userID + ".message", "project.p1.user.message", "agent." + agentID + ".message"}
@@ -179,7 +179,7 @@ func TestPublishUserMessage_ArtifactAttachmentsOnChatSubjectsOnly(t *testing.T) 
 		{
 			name: "topic thread",
 			publish: func(pub *ChannelEventPublisher) {
-				pub.PublishUserMessage(context.Background(), message("m-topic", topic), refs, nil)
+				pub.PublishUserMessage(context.Background(), message("m-topic", "conv-topic"), refs, nil)
 			},
 			carry: []string{"project.p1.chat.message"},
 			omit:  others,
@@ -187,7 +187,7 @@ func TestPublishUserMessage_ArtifactAttachmentsOnChatSubjectsOnly(t *testing.T) 
 		{
 			name: "dm",
 			publish: func(pub *ChannelEventPublisher) {
-				pub.PublishUserMessage(context.Background(), message("m-dm", dmKey), refs, nil)
+				pub.PublishUserMessage(context.Background(), message("m-dm", "conv-dm"), refs, nil)
 			},
 			carry: []string{"user." + userID + ".chat.dm", "user." + agentID + ".chat.dm"},
 			omit:  others,
@@ -195,7 +195,7 @@ func TestPublishUserMessage_ArtifactAttachmentsOnChatSubjectsOnly(t *testing.T) 
 		{
 			name: "member fan-out",
 			publish: func(pub *ChannelEventPublisher) {
-				pub.PublishChatMemberMessage(context.Background(), message("m-member", topic), refs, nil, []string{"u2"})
+				pub.PublishChatMemberMessage(context.Background(), message("m-member", "conv-topic"), refs, nil, []string{"u2"})
 			},
 			carry: []string{"user.u2.chat.message"},
 		},
@@ -203,6 +203,16 @@ func TestPublishUserMessage_ArtifactAttachmentsOnChatSubjectsOnly(t *testing.T) 
 		t.Run(tc.name, func(t *testing.T) {
 			pub := NewChannelEventPublisher()
 			defer pub.Close()
+			pub.SetConversationResolver(func(_ context.Context, convID string) (string, string) {
+				switch convID {
+				case "conv-topic":
+					return "group", topic
+				case "conv-dm":
+					return "direct", dmKey
+				default:
+					return "", ""
+				}
+			})
 			chans := map[string]<-chan Event{}
 			for _, subj := range append(append([]string{}, tc.carry...), tc.omit...) {
 				ch, unsub := pub.Subscribe(subj)
@@ -289,15 +299,10 @@ func hubCallerFuncs(t *testing.T, names ...string) map[string][]string {
 	return out
 }
 
-// TestOpenBoundAttachment_OnlyFromSendPath: OpenBoundAttachment checks no
-// caller, so pkg/hub calls it only from stageArtifactAttachment, and that
-// only from stageChatAttachments (design section 2).
-func TestOpenBoundAttachment_OnlyFromSendPath(t *testing.T) {
-	sites := hubCallerFuncs(t, "OpenBoundAttachment", "stageArtifactAttachment")
-	require.Equal(t, []string{"attachments_artifacts.go:stageArtifactAttachment"}, sites["OpenBoundAttachment"])
-	require.Equal(t, []string{"handlers_chat_v2.go:stageChatAttachments"}, sites["stageArtifactAttachment"])
-	// The capability redemption route is the one other caller-less read of
-	// a bound attachment (ptone/scion#4596, section 8.3).
+// TestServeBoundAttachment_OnlyFromDeliveryRoute: ServeBoundAttachment is
+// the sole caller-less read of a bound attachment (ptone/scion#4596,
+// section 8.3), called only from the capability redemption route.
+func TestServeBoundAttachment_OnlyFromDeliveryRoute(t *testing.T) {
 	require.Equal(t, []string{"attachment_delivery.go:handleAttachmentDelivery"}, hubCallerFuncs(t, "ServeBoundAttachment")["ServeBoundAttachment"])
 }
 
@@ -345,14 +350,15 @@ func TestAttachmentDecision_OnlyFromDeliveryComponent(t *testing.T) {
 // the recipient's attachment plan.
 var renderNeverCarries = map[string]string{
 	"handlers_agent_messaging.go:handleGroupMessage":            "hub group sends refuse attachment_ids",
-	"handlers_agent_messaging.go:broadcastDirect":               "project broadcasts refuse attachment_ids",
-	"handlers_agent_messaging.go:processMentions":               "human and broker mention fan-out is out of phase 2",
 	"messagebroker.go:deliverToAgent":                           "artifact attachments never travel on the bus",
 	"handlers_broker_inbound_routed.go:dispatchRoutedRecipient": "chat plugins move attachments in a later phase",
 	"notifications.go:dispatchToAgent":                          "notifications carry no attachments",
 	"action_message.go:deliverMessageAction":                    "event notices carry no attachments",
-	"artifacts_review.go:deliverArtifactReview":                 "artifact review notices carry no attachments",
+	"artifacts_review.go:deliverArtifactReviewNotice":           "artifact review notices carry no attachments",
+	"artifacts_review.go:dispatchReviewRequestDismissNotice":    "artifact review-request dismiss notices carry no attachments",
+	"artifacts_transfer.go:dispatchTransferNotice":              "artifact ownership transfer notices carry no attachments",
 	"message_hold_redrive.go:processClaimedHeldRow":             "held message re-drive excludes attachments (ptone/scion#7939)",
+	"handlers_reactions.go:deliverReactionNotice":               "reaction notices carry no attachments",
 }
 
 // renderSite is one RenderDeliveryText call: its file:function and whether
@@ -461,7 +467,7 @@ func TestRenderSites_ApplyAttachmentPlan(t *testing.T) {
 		require.True(t, s.plan, "%s renders a delivery without the attachment plan; pass Plan or classify it in renderNeverCarries", s.where)
 		planned++
 	}
-	require.Equal(t, 7, planned, "the seven delivery render sites pass the plan")
+	require.Equal(t, 8, planned, "the eight delivery render sites pass the plan")
 }
 
 // TestNeverCarriesSites_NoDeliveries: the functions on the never-carries

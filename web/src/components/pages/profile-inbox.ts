@@ -15,32 +15,28 @@
  */
 
 /**
- * Profile Inbox page (`/profile/inbox`, ptone/scion#8962, design §6.3–§6.4).
+ * Profile Inbox page (`/profile/inbox`, ptone/scion#9289, ptone/scion#9290, design §6.1–§6.3).
  *
  * Gated on `web.inbox_dashboard`: when off (or when the hub answers 404),
  * renders `<scion-page-404>`.
  *
- * Phase 1 renders the Approvals card (pending user-scope secrets with inline
- * approve/reject) and hides disabled categories.
+ * Renders the responsive summary-of-state card grid from the data-driven
+ * `INBOX_CARDS` registry. Disabled categories are hidden; unavailable
+ * categories show their descriptor and a sign-in note; empty cards show
+ * "Nothing Waiting" with no action links.
  */
 
 import { LitElement, css, html, nothing, type TemplateResult } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 
 import type { PageData } from '../../shared/types.js';
-import { apiFetch } from '../../client/api.js';
 import { dispatchPageTitle } from '../../client/page-title.js';
 import {
   INBOX_SUMMARY_CHANGED_EVENT,
   inboxSummaryStore,
-  type InboxApprovalPreview,
   type InboxCategory,
   type InboxSummaryResponse,
 } from '../../client/inbox-summary.js';
-import {
-  PENDING_SECRETS_API,
-  PENDING_SECRETS_CHANGED_EVENT,
-} from '../../client/pending-secrets.js';
 import {
   PROFILE_DECISIONS_COUNT_CHANGED_EVENT,
   fetchProfileDecisionProbe,
@@ -48,26 +44,217 @@ import {
   resolveProfileDecisionVisibility,
   type ProfileDecisionVisibility,
 } from '../../client/profile-decisions.js';
-import { stateManager } from '../../client/state.js';
 import {
+  ARTIFACTS_REVIEW_DRAFTS_FLAG,
+  ARTIFACTS_REVIEW_REQUESTS_FLAG,
   FEATURE_FLAGS_CHANGED_EVENT,
   decisionsEnabled,
+  isFeatureEnabled,
   isInboxDashboardEnabled,
 } from '../../utils/feature-flags.js';
-import { showToast } from '../../utils/toast.js';
+import {
+  INBOX_NOTHING_WAITING,
+  formatInboxProseSegments,
+  type InboxLinkKey,
+} from '../../utils/inbox-prose.js';
 import { inboxTabStripStyles, renderInboxTabStrip } from '../shared/inbox-tabs.js';
 import './not-found.js';
 
-function formatRelativeExpiry(iso: string): string {
-  const ms = Date.parse(iso) - Date.now();
-  if (Number.isNaN(ms)) return '';
-  if (ms <= 0) return 'expired';
-  const mins = Math.ceil(ms / 60_000);
-  if (mins < 60) return `expires in ${mins}m`;
-  const hours = Math.round(mins / 60);
-  if (hours < 48) return `expires in ${hours}h`;
-  const days = Math.round(hours / 24);
-  return `expires in ${days}d`;
+export type InboxCardKey = 'decisions' | 'secrets' | 'executions' | 'waiting' | 'reviews' | 'chat';
+
+export interface InboxCardConfig {
+  key: InboxCardKey;
+  icon: string;
+  title: string;
+  descriptor: string;
+  defaultHref: string;
+}
+
+/**
+ * Data-driven Inbox card registry in canonical display order
+ * (design §6.3, amended 2026-11-26 for the single merged Secrets card).
+ */
+export const INBOX_CARDS: readonly InboxCardConfig[] = [
+  {
+    key: 'decisions',
+    icon: 'signpost-split',
+    title: 'Decisions',
+    descriptor: 'Open decisions answerable by you',
+    defaultHref: '/profile/decisions?tab=pending',
+  },
+  {
+    key: 'secrets',
+    icon: 'shield-lock',
+    title: 'Secrets',
+    descriptor: 'Secret requests from agents and secrets awaiting your approval',
+    defaultHref: '/profile/secrets',
+  },
+  {
+    key: 'executions',
+    icon: 'terminal',
+    title: 'Agent Executions',
+    descriptor: 'Command execution requests from agents, awaiting your approval',
+    defaultHref: '/profile/agent-executions',
+  },
+  {
+    key: 'waiting',
+    icon: 'hourglass-split',
+    title: 'Agents Waiting',
+    descriptor: 'Agents waiting for input in your projects',
+    defaultHref: '/agents?q=activity%3Awaiting_for_input',
+  },
+  {
+    key: 'reviews',
+    icon: 'clipboard-check',
+    title: 'Artifact Reviews',
+    descriptor: 'Reviews on your artifacts, review requests for you, and your unfinished drafts',
+    defaultHref: '/artifacts?review_on_latest=1&owner=me',
+  },
+  {
+    key: 'chat',
+    icon: 'chat-dots',
+    title: 'Chat',
+    descriptor: 'Unread conversations and starred messages',
+    defaultHref: '/chat',
+  },
+];
+
+/**
+ * Web-owned hrefs for non-primary inline prose link keys (design §14.3).
+ * `reviews-to-address` resolves to the hub-owned primary href (`cat.href`).
+ */
+export const INBOX_LINK_HREFS: Partial<
+  Record<Exclude<InboxLinkKey, 'primary' | 'secrets-requests' | 'secrets-pending'>, string>
+> = {
+  'chat-unread': '/chat?filter=unread',
+  'chat-mentions': '/chat?filter=mentions',
+  'chat-starred': '/chat?filter=starred',
+  'reviews-requested': '/artifacts?requested=1',
+  'reviews-drafts': '/artifacts?drafts=1',
+};
+
+function resolveMergedSecretsCategory(
+  categories: InboxSummaryResponse['categories']
+): InboxCategory | null {
+  const asCat = categories.agent_secrets;
+  const psCat = categories.pending_secrets;
+  if (!asCat && !psCat) return null;
+
+  const asState = asCat?.state ?? 'disabled';
+  const psState = psCat?.state ?? 'disabled';
+
+  if (asState === 'disabled' && psState === 'disabled') {
+    return {
+      state: 'disabled',
+      count: 0,
+      capped: false,
+      countsTowardTotal: false,
+      href: '/profile/secrets',
+      previews: [],
+    };
+  }
+
+  if (asState === 'error' || psState === 'error') {
+    const errorCode = (asState === 'error' ? asCat?.errorCode : psCat?.errorCode) ?? 'internal';
+    return {
+      state: 'error',
+      count: 0,
+      capped: false,
+      countsTowardTotal: false,
+      href: '/profile/secrets',
+      errorCode,
+      previews: [],
+    };
+  }
+
+  const asOK = asState === 'ok';
+  const psOK = psState === 'ok';
+
+  if (!asOK && !psOK) {
+    return {
+      state: 'unavailable',
+      count: 0,
+      capped: false,
+      countsTowardTotal: false,
+      href: psCat?.href || asCat?.href || '/profile/secrets',
+      previews: [],
+    };
+  }
+
+  const secretRequests = asOK && asCat ? asCat.count : 0;
+  const pendingSecrets = psOK && psCat ? psCat.count : 0;
+  const requestsCapped = Boolean(asOK && asCat?.capped);
+  const pendingCapped = Boolean(psOK && psCat?.capped);
+  const count = secretRequests + pendingSecrets;
+  const capped = requestsCapped || pendingCapped;
+
+  let projects = 0;
+  if (asOK && asCat) {
+    if (typeof asCat.breakdown?.secretsProjects === 'number') {
+      projects = asCat.breakdown.secretsProjects;
+    } else {
+      projects = asCat.breakdown?.projects ?? 0;
+      if (psOK && psCat && projects === 0) {
+        projects = psCat.breakdown?.projects ?? 0;
+      }
+    }
+  } else if (psOK && psCat) {
+    projects = psCat.breakdown?.projects ?? 0;
+  }
+
+  return {
+    state: 'ok',
+    count,
+    capped,
+    countsTowardTotal: true,
+    href: psCat?.href || asCat?.href || '/profile/secrets',
+    previews: [],
+    breakdown: {
+      secretRequests,
+      secretRequestsCapped: requestsCapped ? 1 : 0,
+      agents: asOK && asCat ? (asCat.breakdown?.agents ?? 0) : 0,
+      pendingSecrets,
+      pendingSecretsCapped: pendingCapped ? 1 : 0,
+      projects,
+    },
+  };
+}
+
+function resolveCardCategory(
+  cardKey: InboxCardKey,
+  categories: InboxSummaryResponse['categories']
+): InboxCategory | null {
+  if (cardKey === 'secrets') {
+    return resolveMergedSecretsCategory(categories);
+  }
+  if (cardKey === 'executions') {
+    return categories.agent_executions ?? null;
+  }
+  return categories[cardKey] ?? null;
+}
+
+function resolveInboxLinkHref(
+  link: InboxLinkKey,
+  cat: InboxCategory,
+  card: InboxCardConfig,
+  categories?: InboxSummaryResponse['categories']
+): string | undefined {
+  if (link === 'primary' || link === 'reviews-to-address') {
+    return cat.href || card.defaultHref;
+  }
+  if (link === 'secrets-requests') {
+    return categories?.agent_secrets?.href || '/profile/agent-secrets';
+  }
+  if (link === 'secrets-pending') {
+    return categories?.pending_secrets?.href || '/profile/secrets';
+  }
+  if (link === 'reviews-requested' && !isFeatureEnabled(ARTIFACTS_REVIEW_REQUESTS_FLAG)) {
+    return undefined;
+  }
+  if (link === 'reviews-drafts' && !isFeatureEnabled(ARTIFACTS_REVIEW_DRAFTS_FLAG)) {
+    return undefined;
+  }
+  return INBOX_LINK_HREFS[link];
 }
 
 @customElement('scion-page-profile-inbox')
@@ -89,12 +276,6 @@ export class ScionPageProfileInbox extends LitElement {
 
   @state()
   private unavailable404 = false;
-
-  @state()
-  private busyIds = new Set<string>();
-
-  @state()
-  private confirmApproval: InboxApprovalPreview | null = null;
 
   /** Mirrors `<scion-profile-nav>`'s 404 probe state for the Decisions sub-tab. */
   @state()
@@ -121,6 +302,7 @@ export class ScionPageProfileInbox extends LitElement {
     } else {
       this.decisionsNavVisibility = 'unknown';
     }
+    this.requestUpdate();
   };
 
   private boundOnProfileDecisionsCountChanged = (e: Event): void => {
@@ -181,6 +363,7 @@ export class ScionPageProfileInbox extends LitElement {
         display: grid;
         grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
         gap: 1rem;
+        align-items: stretch;
       }
 
       .inbox-card {
@@ -221,26 +404,46 @@ export class ScionPageProfileInbox extends LitElement {
         color: var(--scion-text, #1e293b);
       }
 
-      .card-view-all {
-        display: inline-flex;
-        align-items: center;
-        gap: 0.25rem;
-        font-size: 0.8125rem;
-        font-weight: 500;
-        color: var(--scion-primary, #3b82f6);
-        text-decoration: none;
-        white-space: nowrap;
-      }
-
-      .card-view-all:hover {
-        text-decoration: underline;
-      }
-
       .card-body {
-        padding: 0.75rem 1rem;
+        display: flex;
+        flex-direction: column;
+        flex: 1;
+        gap: 0.5rem;
+        padding: 0.875rem 1rem;
       }
 
-      .card-empty {
+      .card-descriptor {
+        margin: 0;
+        font-size: 0.8125rem;
+        font-style: italic;
+        color: var(--scion-text-muted, #64748b);
+      }
+
+      .card-prose {
+        margin: 0;
+        font-size: 0.9375rem;
+        color: var(--scion-text, #1e293b);
+      }
+
+      .card-prose-link {
+        color: var(--scion-primary, #3b82f6);
+        font-weight: 500;
+        text-decoration: underline;
+        text-underline-offset: 0.15em;
+      }
+
+      .card-prose-link:hover {
+        color: var(--scion-primary-hover, #2563eb);
+      }
+
+      .card-prose-link:focus-visible {
+        outline: 2px solid var(--scion-primary, #3b82f6);
+        outline-offset: 2px;
+        border-radius: var(--scion-radius-sm, 0.25rem);
+      }
+
+      .card-empty,
+      .card-unavailable {
         margin: 0;
         font-size: 0.875rem;
         color: var(--scion-text-muted, #64748b);
@@ -255,111 +458,38 @@ export class ScionPageProfileInbox extends LitElement {
         color: var(--sl-color-danger-600, #dc2626);
       }
 
-      .preview-list {
-        list-style: none;
-        margin: 0;
-        padding: 0;
-        display: flex;
-        flex-direction: column;
-        gap: 0.625rem;
-      }
-
-      .preview-row {
-        display: flex;
-        align-items: flex-start;
-        justify-content: space-between;
-        gap: 0.75rem;
-        padding: 0.625rem 0.75rem;
-        border: 1px solid var(--scion-border, #e2e8f0);
-        border-radius: var(--scion-radius-sm, 0.375rem);
-        background: var(--scion-bg-subtle, #f1f5f9);
-      }
-
-      .preview-info {
-        min-width: 0;
-        flex: 1;
-      }
-
-      .preview-key {
-        display: inline-block;
-        font-family: var(--scion-font-mono, monospace);
-        font-size: 0.85rem;
-        font-weight: 600;
-        color: var(--scion-text, #1e293b);
-        text-decoration: none;
-        word-break: break-all;
-      }
-
-      .preview-key:hover {
-        color: var(--scion-primary, #3b82f6);
-        text-decoration: underline;
-      }
-
-      .preview-meta {
-        margin-top: 0.25rem;
-        display: flex;
-        flex-wrap: wrap;
-        align-items: center;
-        gap: 0.375rem;
-        font-size: 0.75rem;
-        color: var(--scion-text-muted, #64748b);
-      }
-
-      .preview-actions {
-        display: flex;
-        align-items: center;
-        gap: 0.375rem;
-        flex-shrink: 0;
-      }
-
       .loading-state {
         display: flex;
         align-items: center;
+        justify-content: center;
         gap: 0.75rem;
-        padding: 2rem 0;
+        padding: 3rem 1rem;
         color: var(--scion-text-muted, #64748b);
-        font-size: 0.9rem;
       }
 
-      .confirm-details {
-        margin: 0.75rem 0 0;
-        padding: 0.75rem;
-        border-radius: var(--scion-radius-sm, 0.375rem);
-        background: var(--scion-bg-subtle, #f1f5f9);
-        font-size: 0.875rem;
-        display: grid;
-        grid-template-columns: auto 1fr;
-        gap: 0.375rem 0.75rem;
-      }
-
-      .confirm-details dt {
-        color: var(--scion-text-muted, #64748b);
-        font-weight: 500;
-      }
-
-      .confirm-details dd {
-        margin: 0;
-        color: var(--scion-text, #1e293b);
-        word-break: break-all;
-      }
-
-      .dialog-footer {
-        display: flex;
-        justify-content: flex-end;
-        gap: 0.5rem;
+      @media (max-width: 480px) {
+        :host {
+          padding: 1rem 0.75rem;
+        }
+        .card-grid {
+          grid-template-columns: 1fr;
+        }
       }
     `,
   ];
 
   override connectedCallback(): void {
     super.connectedCallback();
+    dispatchPageTitle(this, 'Inbox');
     this.enabled = isInboxDashboardEnabled();
-    window.addEventListener(INBOX_SUMMARY_CHANGED_EVENT, this.boundOnSummaryChanged);
-    window.addEventListener(FEATURE_FLAGS_CHANGED_EVENT, this.boundOnFeatureFlagsChanged);
-    window.addEventListener(
-      PROFILE_DECISIONS_COUNT_CHANGED_EVENT,
-      this.boundOnProfileDecisionsCountChanged
-    );
+    if (typeof window !== 'undefined') {
+      window.addEventListener(INBOX_SUMMARY_CHANGED_EVENT, this.boundOnSummaryChanged);
+      window.addEventListener(FEATURE_FLAGS_CHANGED_EVENT, this.boundOnFeatureFlagsChanged);
+      window.addEventListener(
+        PROFILE_DECISIONS_COUNT_CHANGED_EVENT,
+        this.boundOnProfileDecisionsCountChanged
+      );
+    }
     if (this.enabled) {
       this.startStore();
       if (decisionsEnabled()) {
@@ -370,13 +500,35 @@ export class ScionPageProfileInbox extends LitElement {
 
   override disconnectedCallback(): void {
     super.disconnectedCallback();
-    window.removeEventListener(INBOX_SUMMARY_CHANGED_EVENT, this.boundOnSummaryChanged);
-    window.removeEventListener(FEATURE_FLAGS_CHANGED_EVENT, this.boundOnFeatureFlagsChanged);
-    window.removeEventListener(
-      PROFILE_DECISIONS_COUNT_CHANGED_EVENT,
-      this.boundOnProfileDecisionsCountChanged
-    );
     this.stopStore();
+    if (typeof window !== 'undefined') {
+      window.removeEventListener(INBOX_SUMMARY_CHANGED_EVENT, this.boundOnSummaryChanged);
+      window.removeEventListener(FEATURE_FLAGS_CHANGED_EVENT, this.boundOnFeatureFlagsChanged);
+      window.removeEventListener(
+        PROFILE_DECISIONS_COUNT_CHANGED_EVENT,
+        this.boundOnProfileDecisionsCountChanged
+      );
+    }
+  }
+
+  private startStore(): void {
+    if (this.unmountPage) return;
+    this.unmountPage = inboxSummaryStore.mountPage(this.pageData?.user?.id);
+    this.syncFromStore();
+  }
+
+  private stopStore(): void {
+    if (this.unmountPage) {
+      this.unmountPage();
+      this.unmountPage = null;
+    }
+  }
+
+  private syncFromStore(): void {
+    this.summary = inboxSummaryStore.summary;
+    this.loading = inboxSummaryStore.loading;
+    this.error = inboxSummaryStore.error;
+    this.unavailable404 = inboxSummaryStore.unavailable404;
   }
 
   private syncOrProbeDecisionsAvailability(): void {
@@ -398,254 +550,73 @@ export class ScionPageProfileInbox extends LitElement {
     ).visibility;
   }
 
-  private startStore(): void {
-    dispatchPageTitle(this, 'Inbox', 'Profile');
-    const uid = this.pageData?.user?.id || stateManager.getCurrentUserId() || '';
-    if (uid) {
-      stateManager.setCurrentUserId(uid);
-    }
-    if (typeof EventSource !== 'undefined') {
-      stateManager.setScope(uid ? { type: 'profile', userId: uid } : { type: 'profile' });
-    }
-    this.unmountPage?.();
-    this.unmountPage = inboxSummaryStore.mountPage(uid || undefined);
-    this.syncFromStore();
+  private handleRefreshClick(): void {
+    inboxSummaryStore.requestRefresh({ immediate: true, force: true });
   }
 
-  private stopStore(): void {
-    this.unmountPage?.();
-    this.unmountPage = null;
-  }
-
-  private syncFromStore(): void {
-    this.summary = inboxSummaryStore.summary;
-    this.loading = inboxSummaryStore.loading;
-    this.error = inboxSummaryStore.error;
-    this.unavailable404 = inboxSummaryStore.unavailable404;
-  }
-
-  private setBusy(id: string, busy: boolean): void {
-    const next = new Set(this.busyIds);
-    if (busy) next.add(id);
-    else next.delete(id);
-    this.busyIds = next;
-  }
-
-  private async approveSecret(item: InboxApprovalPreview): Promise<void> {
-    if (this.busyIds.has(item.id)) return;
-    this.setBusy(item.id, true);
-    try {
-      const res = await apiFetch(`${PENDING_SECRETS_API}/${encodeURIComponent(item.id)}/approve`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({}),
-      });
-      if (!res.ok) {
-        let msg = `Could not approve ${item.key} (${res.status})`;
-        try {
-          const data = (await res.json()) as { error?: { message?: string } };
-          if (data.error?.message) msg = data.error.message;
-        } catch {
-          // Use status fallback.
-        }
-        showToast(msg, 'danger');
-        return;
-      }
-      this.confirmApproval = null;
-      inboxSummaryStore.optimisticRemoveApproval(item.id);
-      window.dispatchEvent(new CustomEvent(PENDING_SECRETS_CHANGED_EVENT, { detail: {} }));
-      showToast(`Approved secret ${item.key}`, 'success');
-    } catch {
-      showToast(`Could not approve ${item.key}`, 'danger');
-    } finally {
-      this.setBusy(item.id, false);
-    }
-  }
-
-  private async rejectSecret(item: InboxApprovalPreview): Promise<void> {
-    if (this.busyIds.has(item.id)) return;
-    this.setBusy(item.id, true);
-    try {
-      const res = await apiFetch(`${PENDING_SECRETS_API}/${encodeURIComponent(item.id)}/reject`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({}),
-      });
-      if (!res.ok) {
-        let msg = `Could not reject ${item.key} (${res.status})`;
-        try {
-          const data = (await res.json()) as { error?: { message?: string } };
-          if (data.error?.message) msg = data.error.message;
-        } catch {
-          // Use status fallback.
-        }
-        showToast(msg, 'danger');
-        return;
-      }
-      inboxSummaryStore.optimisticRemoveApproval(item.id);
-      window.dispatchEvent(new CustomEvent(PENDING_SECRETS_CHANGED_EVENT, { detail: {} }));
-      showToast(`Rejected secret ${item.key}`, 'neutral');
-    } catch {
-      showToast(`Could not reject ${item.key}`, 'danger');
-    } finally {
-      this.setBusy(item.id, false);
-    }
-  }
-
-  private renderApprovalsCard(
-    cat: InboxCategory<InboxApprovalPreview>
+  private renderCard(
+    card: InboxCardConfig,
+    cat: InboxCategory,
+    categories: InboxSummaryResponse['categories']
   ): TemplateResult | typeof nothing {
-    if (cat.state === 'disabled' || cat.state === 'unavailable') return nothing;
-    const countLabel = cat.capped ? `${cat.count}+` : String(cat.count);
+    if (cat.state === 'disabled') return nothing;
+
+    const countText = cat.capped ? `${cat.count}+` : String(cat.count);
+    const proseCategory = card.key === 'executions' ? 'agent_executions' : card.key;
+    const segments =
+      cat.state === 'ok'
+        ? formatInboxProseSegments(proseCategory, cat.count, cat.capped, cat.breakdown)
+        : 'nothing';
 
     return html`
-      <section class="inbox-card" data-inbox-card="approvals">
+      <section class="inbox-card" data-inbox-card=${card.key}>
         <header class="card-header">
           <div class="card-title-group">
-            <sl-icon name="shield-check"></sl-icon>
-            <h2 class="card-title">Approvals</h2>
-            ${cat.state === 'ok'
-              ? html`<sl-badge variant=${cat.count > 0 ? 'primary' : 'neutral'} pill data-card-count
-                  >${countLabel}</sl-badge
-                >`
-              : nothing}
+            <sl-icon name=${card.icon}></sl-icon>
+            <h2 class="card-title">${card.title}</h2>
           </div>
-          <a href=${cat.href || '/profile/secrets'} class="card-view-all" data-card-view-all>
-            View all
-            <sl-icon name="arrow-right"></sl-icon>
-          </a>
+          ${cat.state === 'ok' && cat.count > 0
+            ? html`<sl-badge variant="primary" pill data-card-count>${countText}</sl-badge>`
+            : nothing}
         </header>
         <div class="card-body">
-          ${cat.state === 'error'
-            ? html`
-                <div class="card-error" data-card-error>
-                  <span>Couldn't load</span>
-                  <sl-button
-                    size="small"
-                    variant="default"
-                    @click=${(): void => inboxSummaryStore.requestRefresh({ immediate: true })}
-                  >
-                    Retry
-                  </sl-button>
-                </div>
-              `
-            : cat.count === 0
-              ? html`<p class="card-empty" data-card-empty>Nothing waiting</p>`
-              : html`
-                  <ul class="preview-list">
-                    ${cat.previews.map((item) => this.renderApprovalRow(item))}
-                  </ul>
-                `}
+          <p class="card-descriptor" data-card-descriptor>${card.descriptor}</p>
+          ${cat.state === 'unavailable'
+            ? html`<p class="card-unavailable" data-card-unavailable>
+                Not available with this sign-in
+              </p>`
+            : cat.state === 'error'
+              ? html`
+                  <div class="card-error" data-card-error>
+                    <span>Couldn't load</span>
+                    <sl-button
+                      size="small"
+                      variant="default"
+                      @click=${(): void => this.handleRefreshClick()}
+                    >
+                      Retry
+                    </sl-button>
+                  </div>
+                `
+              : segments === 'nothing'
+                ? html`<p class="card-empty" data-card-empty>${INBOX_NOTHING_WAITING}</p>`
+                : html`<p class="card-prose" data-card-prose>
+                    ${segments.map((seg) => {
+                      const segHref = seg.link
+                        ? resolveInboxLinkHref(seg.link, cat, card, categories)
+                        : undefined;
+                      return segHref
+                        ? html`<a
+                            class="card-prose-link"
+                            href=${segHref}
+                            data-card-prose-link=${seg.link!}
+                            >${seg.text}</a
+                          >`
+                        : seg.text;
+                    })}
+                  </p>`}
         </div>
       </section>
-    `;
-  }
-
-  private renderApprovalRow(item: InboxApprovalPreview): TemplateResult {
-    const busy = this.busyIds.has(item.id);
-    const expiry = formatRelativeExpiry(item.expiresAt);
-    return html`
-      <li class="preview-row" data-approval-row=${item.id}>
-        <div class="preview-info">
-          <a href=${item.href || '/profile/secrets'} class="preview-key">${item.key}</a>
-          <div class="preview-meta">
-            ${item.agentSlug ? html`<span>by ${item.agentSlug}</span>` : nothing}
-            ${item.projectName ? html`<span>· ${item.projectName}</span>` : nothing}
-            ${item.injectionMode
-              ? html`<sl-badge variant="neutral">${item.injectionMode}</sl-badge>`
-              : nothing}
-            ${item.replacesExisting
-              ? html`<sl-badge variant="warning">Replaces existing</sl-badge>`
-              : nothing}
-            ${expiry ? html`<span>· ${expiry}</span>` : nothing}
-          </div>
-        </div>
-        <div class="preview-actions">
-          <sl-button
-            size="small"
-            variant="primary"
-            ?loading=${busy}
-            ?disabled=${busy}
-            data-approve-btn=${item.id}
-            @click=${(): void => {
-              this.confirmApproval = item;
-            }}
-          >
-            Approve
-          </sl-button>
-          <sl-button
-            size="small"
-            variant="default"
-            ?disabled=${busy}
-            data-reject-btn=${item.id}
-            @click=${(): void => void this.rejectSecret(item)}
-          >
-            Reject
-          </sl-button>
-        </div>
-      </li>
-    `;
-  }
-
-  private renderConfirmDialog(): TemplateResult {
-    const item = this.confirmApproval;
-    const busy = item ? this.busyIds.has(item.id) : false;
-    return html`
-      <sl-dialog
-        label="Approve pending secret"
-        ?open=${item !== null}
-        data-approve-confirm-dialog
-        @sl-request-close=${(e: Event): void => {
-          if (busy) {
-            e.preventDefault();
-            return;
-          }
-          this.confirmApproval = null;
-        }}
-      >
-        ${item
-          ? html`
-              <p>
-                Approve this user-scope secret? To inspect its value first, open
-                <a href="/profile/secrets">Profile → Secrets</a>.
-              </p>
-              <dl class="confirm-details">
-                <dt>Key</dt>
-                <dd><code>${item.key}</code></dd>
-                <dt>Agent</dt>
-                <dd>${item.agentSlug || 'Unknown'}</dd>
-                <dt>Project</dt>
-                <dd>${item.projectName || 'Unknown'}</dd>
-                <dt>Injection</dt>
-                <dd>${item.injectionMode || 'default'}</dd>
-                <dt>Inherited by child agents</dt>
-                <dd data-confirm-allow-progeny>${item.allowProgeny ? 'Yes' : 'No'}</dd>
-              </dl>
-            `
-          : nothing}
-        <div slot="footer" class="dialog-footer">
-          <sl-button
-            variant="default"
-            ?disabled=${busy}
-            @click=${(): void => {
-              this.confirmApproval = null;
-            }}
-          >
-            Cancel
-          </sl-button>
-          <sl-button
-            variant="primary"
-            ?loading=${busy}
-            ?disabled=${busy || !item}
-            data-confirm-approve-btn
-            @click=${(): void => {
-              if (item) void this.approveSecret(item);
-            }}
-          >
-            Approve secret
-          </sl-button>
-        </div>
-      </sl-dialog>
     `;
   }
 
@@ -656,13 +627,10 @@ export class ScionPageProfileInbox extends LitElement {
 
     const categories = this.summary?.categories;
     const enabledCategories = categories
-      ? [
-          categories.decisions,
-          categories.waiting,
-          categories.approvals,
-          categories.reviews,
-          categories.chat,
-        ].filter((c) => c && c.state !== 'disabled' && c.state !== 'unavailable')
+      ? INBOX_CARDS.map((card) => resolveCardCategory(card.key, categories)).filter(
+          (c): c is InboxCategory =>
+            Boolean(c && c.state !== 'disabled' && c.state !== 'unavailable')
+        )
       : [];
     const allCaughtUp =
       this.summary !== null &&
@@ -676,7 +644,7 @@ export class ScionPageProfileInbox extends LitElement {
           size="small"
           variant="default"
           ?loading=${this.loading}
-          @click=${(): void => inboxSummaryStore.requestRefresh({ immediate: true })}
+          @click=${(): void => this.handleRefreshClick()}
         >
           <sl-icon slot="prefix" name="arrow-clockwise"></sl-icon>
           Refresh
@@ -702,7 +670,7 @@ export class ScionPageProfileInbox extends LitElement {
                   size="small"
                   variant="default"
                   style="margin-left: 0.75rem;"
-                  @click=${(): void => inboxSummaryStore.requestRefresh({ immediate: true })}
+                  @click=${(): void => this.handleRefreshClick()}
                 >
                   Retry
                 </sl-button>
@@ -718,10 +686,14 @@ export class ScionPageProfileInbox extends LitElement {
                   `
                 : nothing}
               <div class="card-grid" data-inbox-grid>
-                ${categories?.approvals ? this.renderApprovalsCard(categories.approvals) : nothing}
+                ${categories
+                  ? INBOX_CARDS.map((card) => {
+                      const cat = resolveCardCategory(card.key, categories);
+                      return cat ? this.renderCard(card, cat, categories) : nothing;
+                    })
+                  : nothing}
               </div>
             `}
-      ${this.renderConfirmDialog()}
     `;
   }
 }

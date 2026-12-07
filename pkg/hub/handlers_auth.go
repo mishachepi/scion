@@ -51,15 +51,22 @@ type AuthLoginResponse struct {
 
 // UserResponse is the user info returned in auth responses.
 type UserResponse struct {
-	ID           string `json:"id"`
-	Email        string `json:"email"`
-	DisplayName  string `json:"displayName"`
-	Role         string `json:"role"`
-	AvatarURL    string `json:"avatarUrl,omitempty"`
-	ViewAsMember bool   `json:"viewAsMember,omitempty"`
+	ID            string `json:"id"`
+	Email         string `json:"email"`
+	DisplayName   string `json:"displayName"`
+	Role          string `json:"role"`
+	AvatarURL     string `json:"avatarUrl,omitempty"`
+	ViewAsMember  bool   `json:"viewAsMember,omitempty"`
+	PrincipalKind string `json:"principalKind,omitempty"`
 
 	// Preferences is populated only by handleAuthMe, from a live store read.
 	Preferences *store.UserPreferences `json:"preferences,omitempty"`
+
+	// CredentialKind and CredentialScope are populated only by handleAuthMe,
+	// describing the presenting credential as seen by the hub. They never
+	// carry secret material, token hashes, or token IDs.
+	CredentialKind  string `json:"credentialKind,omitempty"`
+	CredentialScope string `json:"credentialScope,omitempty"`
 }
 
 // AuthTokenRequest is the request body for /api/v1/auth/token.
@@ -575,7 +582,7 @@ func (s *Server) handleAuthRefresh(w http.ResponseWriter, r *http.Request) {
 	// Only an active account renews its tokens. An invited row (for
 	// example the same email re-invited after the token's user was
 	// removed) becomes active at first sign-in, not through refresh.
-	if user != nil && user.Status != store.UserStatusActive {
+	if user != nil && !userAccountActive(user) {
 		slog.Warn("Refresh rejected: user is not active", "email", claims.Email, "user_id", user.ID)
 		writeError(w, http.StatusUnauthorized, ErrCodeUnauthorized,
 			"invalid refresh token", nil)
@@ -627,6 +634,7 @@ func (s *Server) handleAuthRefresh(w http.ResponseWriter, r *http.Request) {
 							"email", claims.Email, "user_id", user.ID, "role", role, "error", err)
 					}
 				}
+				s.InvalidatePooledGroupCacheForUser(user.ID)
 				s.publishConduitAuthzChanged(conduitAuthzMatch{UserID: user.ID})
 			}
 		}
@@ -771,6 +779,10 @@ func (s *Server) handleAuthValidate(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// maxAuthLogoutBodyBytes bounds POST /api/v1/auth/logout, a public route
+// (RoutePublic) that accepts at most an optional refreshToken JSON object.
+const maxAuthLogoutBodyBytes int64 = 4 << 10
+
 // handleAuthLogout handles POST /api/v1/auth/logout.
 // In proxy mode, this is a no-op (the proxy owns the session).
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
@@ -781,7 +793,14 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req AuthLogoutRequest
-	_ = json.NewDecoder(r.Body).Decode(&req) // Empty body is fine for logout.
+	if r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, maxAuthLogoutBodyBytes)
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && isMaxBytesError(err) {
+			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds maximum size", nil)
+			return
+		}
+		// Empty or non-JSON body is fine for logout.
+	}
 
 	// TODO: In production, add the refresh token to a blacklist
 	// For now, just acknowledge the logout
@@ -804,17 +823,22 @@ func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 		Unauthorized(w)
 		return
 	}
-	if _, ok := selfReadCredential(r.Context(), identity, "user.self.profile"); !ok {
+	token, ok := selfReadCredential(r.Context(), identity, "user.self.profile")
+	if !ok {
 		refuseSelfReadCredential(w, r, identity, "user")
 		return
 	}
+	credKind, credScope := authMeCredentialMeta(r.Context(), identity, token)
 	// Check for agent identity first — agent tokens don't implement UserIdentity
 	// but should still be recognized as authenticated callers.
 	if agentIdent := GetAgentIdentityFromContext(r.Context()); agentIdent != nil {
 		writeJSON(w, http.StatusOK, UserResponse{
-			ID:          agentIdent.ID(),
-			DisplayName: "agent:" + agentIdent.ID(),
-			Role:        "agent",
+			ID:              agentIdent.ID(),
+			DisplayName:     "agent:" + agentIdent.ID(),
+			Role:            "agent",
+			PrincipalKind:   identity.Type(),
+			CredentialKind:  credKind,
+			CredentialScope: credScope,
 		})
 		return
 	}
@@ -826,13 +850,44 @@ func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, UserResponse{
-		ID:           user.ID(),
-		Email:        user.Email(),
-		DisplayName:  user.DisplayName(),
-		Role:         user.Role(),
-		ViewAsMember: authUserViewAsMember(user),
-		Preferences:  loadUserPreferences(r.Context(), s.store, user.ID()),
+		ID:              user.ID(),
+		Email:           user.Email(),
+		DisplayName:     user.DisplayName(),
+		Role:            user.Role(),
+		ViewAsMember:    authUserViewAsMember(user),
+		PrincipalKind:   identity.Type(),
+		Preferences:     loadUserPreferences(r.Context(), s.store, user.ID()),
+		CredentialKind:  credKind,
+		CredentialScope: credScope,
 	})
+}
+
+// authMeCredentialMeta derives the non-secret credential kind and scope for
+// GET /api/v1/auth/me from the authenticated request context and identity.
+func authMeCredentialMeta(ctx context.Context, identity Identity, token *ScopedUserIdentity) (kind, scope string) {
+	credKind := requestCredentialKind(ctx, identity)
+	kind = string(credKind)
+	switch credKind {
+	case CredentialKindInteractive, CredentialKindDev:
+		scope = string(BoundaryKindHub)
+	case CredentialKindUAT:
+		if token != nil {
+			b := token.Boundary()
+			if b.Valid() {
+				switch b.Kind {
+				case BoundaryKindHub:
+					scope = string(BoundaryKindHub)
+				case BoundaryKindProject:
+					scope = string(BoundaryKindProject) + ":" + b.ProjectID
+				}
+			}
+		}
+	case CredentialKindAgentJWT:
+		if agentIdent := GetAgentIdentityFromContext(ctx); agentIdent != nil && agentIdent.ProjectID() != "" {
+			scope = string(BoundaryKindProject) + ":" + agentIdent.ProjectID()
+		}
+	}
+	return kind, scope
 }
 
 // AdminStatusResponse is the response for GET /api/v1/auth/admin-status.
@@ -884,7 +939,7 @@ func (s *Server) handleAuthAdminStatus(w http.ResponseWriter, r *http.Request) {
 		// Resolve effective permissions from all system-scoped role bindings
 		// for this user. This handles both the built-in hub-admin role and
 		// any custom roles with partial permissions.
-		effective, err := s.authzService.getEffectivePermissions(
+		effective, err := s.authzService.GetEffectivePermissions(
 			r.Context(),
 			store.RoleBindingPrincipalUser, user.ID(),
 			store.RoleScopeSystem, "",
@@ -1804,7 +1859,11 @@ func (s *Server) signInPolicyDeps() signInPolicyDeps {
 		ensureSuperAdminBinding: s.ensureSuperAdminBinding,
 		deleteSuperAdminBinding: s.deleteSuperAdminBinding,
 		syncGrants: func(ctx context.Context, userID, role string) error {
-			return syncHubRoleGrants(ctx, s.store, userID, role, store.SystemReconcileCreatedBy)
+			err := syncHubRoleGrants(ctx, s.store, userID, role, store.SystemReconcileCreatedBy)
+			if err == nil {
+				s.InvalidatePooledGroupCacheForUser(userID)
+			}
+			return err
 		},
 		applyDefaultGrants: func(ctx context.Context, userID, role string) error {
 			return applyDefaultUserRoleGrants(ctx, s.store, userID, role, s.DefaultUserRole(), s.CustomDefaultRoleEnabled())
@@ -2070,6 +2129,16 @@ func (s *Server) handleInviteRedeem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Check authorized domains before reading the request body.
+	authorizedDomains := s.AuthorizedDomains()
+	if len(authorizedDomains) > 0 {
+		if !isEmailInDomains(strings.ToLower(user.Email()), authorizedDomains) {
+			writeError(w, http.StatusForbidden, "unauthorized_domain",
+				"your email domain is not authorized to join this hub", nil)
+			return
+		}
+	}
+
 	var req struct {
 		Code string `json:"code"`
 	}
@@ -2086,16 +2155,6 @@ func (s *Server) handleInviteRedeem(w http.ResponseWriter, r *http.Request) {
 	if s.inviteService == nil {
 		InternalError(w)
 		return
-	}
-
-	// Check authorized domains before allowing redemption
-	authorizedDomains := s.AuthorizedDomains()
-	if len(authorizedDomains) > 0 {
-		if !isEmailInDomains(strings.ToLower(user.Email()), authorizedDomains) {
-			writeError(w, http.StatusForbidden, "unauthorized_domain",
-				"your email domain is not authorized to join this hub", nil)
-			return
-		}
 	}
 
 	invite, err := s.inviteService.RedeemCode(r.Context(), req.Code, user.Email(), user.ID())
@@ -2239,7 +2298,7 @@ func scopeEligibilityNote(permissionID string, kind permissions.MintEligibilityK
 	if permissionID == "agent.port_access" {
 		return "checked on each target: your own agents and their descendants, plus agents in projects where your role grants agent.port_access (project owners and admins)"
 	}
-	return "checked on each target: your own agents and their descendants"
+	return "checked on each target: with built-in project roles, your own agents and their descendants (or any agent where a binding grants agent.attach)"
 }
 
 // dedupStrings returns ss with duplicates removed, order preserved.

@@ -305,10 +305,12 @@ func (r *DeliverRequest) validateCommon() error {
 	return nil
 }
 
-// Outcomes in a deliver-message answer (design v2.22 §1.3).
+// Outcomes in a deliver-message answer (design v2.22 §1.3, #9749 §3.3).
 const (
 	OutcomeDelivered          = "delivered"
+	OutcomeUnconfirmed        = "unconfirmed"
 	OutcomePartial            = "partial"
+	OutcomeNotReady           = "not_ready"
 	OutcomeInProgress         = "in_progress"
 	OutcomeBusy               = "busy"
 	OutcomeExpiredBeforePaste = "expired_before_paste"
@@ -333,20 +335,26 @@ const (
 	OutcomeBound = "bound"
 )
 
-// Reasons in a hub 503 not_reached answer (ptone/scion#7881).
+// Reasons in hub-originated DeliverResponse answers (ptone/scion#7881, #11062).
 const (
 	ReasonNoSession     = "no_session"
 	ReasonNotAdvertised = "not_advertised"
+	// ReasonHubRejected marks a hub-side 400 invalid answer (request
+	// validation or message-row lookup refused before the agent was called).
+	ReasonHubRejected = "hub_rejected"
 )
 
-// Stages, diagnostic only (design v2.22 §1.3, r3.1).
+// Stages, diagnostic only (design v2.22 §1.3, r3.1, #9749 §3.3).
 const (
 	StageTarget      = "target"
+	StageReady       = "ready"
+	StageLock        = "lock"
 	StageInterrupt   = "interrupt"
 	StageLoadBuffer  = "load_buffer"
 	StagePaste       = "paste"
 	StageSubmit      = "submit"
 	StageExtraSubmit = "extra_submit"
+	StageConfirm     = "confirm"
 )
 
 // DeliverResponse is every deliver-message answer body.
@@ -356,6 +364,10 @@ type DeliverResponse struct {
 	Stage    string `json:"stage,omitempty"`
 	Field    string `json:"field,omitempty"`
 	Replayed bool   `json:"replayed,omitempty"`
+	Held     bool   `json:"held,omitempty"`
+	Verified *bool  `json:"verified,omitempty"`
+	Verify   string `json:"verify,omitempty"`
+	Attempts int    `json:"attempts,omitempty"`
 }
 
 // DecodeDeliverResponse decodes an answer body. A body that does not decode

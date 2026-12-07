@@ -369,9 +369,16 @@ func TestGitHubAssociation_PreExistingUnauthorizedAssociationNoTokenAtMint(t *te
 	assert.Zero(t, repoCalls, "no creator token: GitHub is not even asked")
 	assert.Equal(t, githubAppErrAssociationUnauthorized, reloadProject(t, st, p.ID).GitHubAppStatus.ErrorCode)
 
-	// The skill path (direct mintGitHubAppToken caller) is refused too.
-	_, _, err = srv.resolveGitHubToken(ctx, p.ID)
-	require.Error(t, err)
+	// The skill path (unified githubCredential -> MintGitHubAppTokenForProject)
+	// is refused too: no App token is minted and it falls through anonymously with a Hint.
+	cred := srv.githubCredential(ctx, ghCredRequest{
+		Scope:   store.TemplateScopeProject,
+		ScopeID: p.ID,
+		Owner:   "acme",
+		Repo:    "widgets",
+	})
+	assert.Empty(t, cred.Token)
+	assert.NotEmpty(t, cred.Hint)
 	_, mints = gh.counts()
 	assert.Empty(t, mints)
 }
@@ -769,6 +776,10 @@ func (m *recordingSourceMinter) AuthorizeGitHubTokenSourceProject(_ context.Cont
 		return errGitHubTokenSourceDenied
 	}
 	return nil
+}
+
+func (m *recordingSourceMinter) IsGitHubAppConfigured() bool {
+	return true
 }
 
 // The dispatcher honours the token-source label only when the minter
@@ -1431,23 +1442,26 @@ func TestAuthorizeGitHubTokenSourceProject_AgentCreateOnSource(t *testing.T) {
 
 	agent := &store.Agent{ID: tid("src-gate-agent"), ProjectID: ownProject.ID}
 	for _, tc := range []struct {
-		name  string
-		user  *store.User
-		allow bool
+		name       string
+		user       *store.User
+		allow      bool
+		wantSubstr string
 	}{
-		{"creator on source allowed", creator, true},
-		{"reader on source denied", reader, false},
-		{"agent.create on own project only denied", ownOnly, false},
-		{"inactive user denied", inactive, false},
+		{"creator on source allowed", creator, true, ""},
+		{"reader on source denied", reader, false, "may not create agents"},
+		{"agent.create on own project only denied", ownOnly, false, "may not create agents"},
+		{"inactive user denied", inactive, false, "is not active"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			srv.authzService.sourceResolver = stubSourceResolver{user: tc.user}
-			t.Cleanup(func() { srv.authzService.sourceResolver = nil })
+			seedTestDelegationEdge(t, s, tid("gh-src-edge-"+tc.name), tc.user.ID, agent.ID, agent.ProjectID)
 			err := srv.AuthorizeGitHubTokenSourceProject(ctx, agent, source)
 			if tc.allow {
 				assert.NoError(t, err)
 			} else {
 				assert.ErrorIs(t, err, errGitHubTokenSourceDenied)
+				if tc.wantSubstr != "" {
+					assert.ErrorContains(t, err, tc.wantSubstr)
+				}
 			}
 		})
 	}
@@ -1519,6 +1533,7 @@ func TestGitHubTokenRefresh_ResolvesSourceLikeCreate(t *testing.T) {
 	}
 	member := newUser("refresh-src-member")
 	grantProjectRole(t, st, member.ID, source.ID, store.ProjectRoleMember)
+	grantProjectRole(t, st, member.ID, target.ID, store.ProjectRoleMember)
 	outsider := newUser("refresh-src-outsider")
 	grantProjectRole(t, st, outsider.ID, target.ID, store.ProjectRoleMember)
 
@@ -1556,8 +1571,7 @@ func TestGitHubTokenRefresh_ResolvesSourceLikeCreate(t *testing.T) {
 		return rec.Code, refreshToken, env["GITHUB_TOKEN"], len(after) - len(before)
 	}
 	useSourceUser := func(t *testing.T, u *store.User) {
-		srv.authzService.sourceResolver = stubSourceResolver{user: u}
-		t.Cleanup(func() { srv.authzService.sourceResolver = nil })
+		seedTestDelegationEdge(t, st, tid("gh-src-use-"+t.Name()), u.ID, agent.ID, agent.ProjectID)
 	}
 
 	t.Run("source user without agent create on the source", func(t *testing.T) {

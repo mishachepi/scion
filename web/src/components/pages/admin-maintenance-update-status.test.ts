@@ -25,6 +25,7 @@ vi.mock('../../utils/toast.js', () => ({ showToast: vi.fn() }));
 vi.mock('../../client/hub-restart.js', () => ({ waitForHubRestart: vi.fn() }));
 
 import { showToast } from '../../utils/toast.js';
+import { setPreferredTimeZone } from '../../utils/time.js';
 import { waitForHubRestart } from '../../client/hub-restart.js';
 
 type Json = Record<string, unknown>;
@@ -330,9 +331,9 @@ describe('Server Version & Updates', () => {
     expect(last!.querySelector('a.last-update-run')?.textContent).toBe('View run');
   });
 
-  it('shows release-mode operations only when mode is release', async () => {
+  it('hides source-only and duplicate update-binary operations when mode is release', async () => {
     el = await mount();
-    expect(cardTitles(el)).toEqual(['Update Binary', 'Operation A']);
+    expect(cardTitles(el)).toEqual(['Operation A']);
   });
 
   it('shows git-mode operations only when mode is git', async () => {
@@ -362,7 +363,9 @@ describe('Server Version & Updates', () => {
     el = await mount({
       status: () => {
         if (fail) return { unexpected: true };
-        return updateStatus();
+        return updateStatus({
+          mode: { effective: 'git', repoConfigured: false, repoBranch: 'main' },
+        });
       },
     });
     expect(versionSection(el).querySelector('sl-alert.update-status-error')).not.toBeNull();
@@ -370,7 +373,7 @@ describe('Server Version & Updates', () => {
     findButton(versionSection(el), 'Reload status')!.click();
     await settle(el);
     expect(versionSection(el).querySelector('sl-alert.update-status-error')).toBeNull();
-    expect(cardTitles(el)).toEqual(['Update Binary', 'Operation A']);
+    expect(cardTitles(el)).toEqual(['Rebuild from Git', 'Operation A']);
   });
 });
 
@@ -404,52 +407,6 @@ describe('Apply update', () => {
       '/api/v1/admin/maintenance/operations/update-binary/run'
     );
     expect(el.updateConfirmTarget).toBeNull();
-  });
-
-  async function runCard(e: Page): Promise<void> {
-    findButton(opCard(e, 'Update Binary')!, 'Run')!.click();
-    await settle(e);
-  }
-
-  it('resolves the card target to the checked tag before posting', async () => {
-    el = await mount({
-      checkUpdates: {
-        tier: 'binary',
-        update_available: true,
-        current_version: 'nightly-20261022',
-        latest_version: 'nightly-20261023',
-        channel: 'nightly',
-      },
-    });
-    await runCard(el);
-    expect(el.updateConfirmTarget).toBe('nightly-20261023');
-    confirmUpdate(el);
-    await settle(el);
-    expect(runBodies).toEqual([{ params: { target_version: 'nightly-20261023', pin: 'latest' } }]);
-  });
-
-  it('does not open the dialog when the check says the hub is up to date', async () => {
-    el = await mount({
-      checkUpdates: {
-        tier: 'binary',
-        update_available: false,
-        current_version: 'nightly-20261022',
-        latest_version: 'nightly-20261022',
-        channel: 'nightly',
-      },
-    });
-    await runCard(el);
-    expect(el.updateConfirmTarget).toBeNull();
-    expect(showToast).toHaveBeenCalledWith('Already up to date (nightly-20261022).', 'success');
-  });
-
-  it('falls back to latest:<channel> when the check gives no tag', async () => {
-    el = await mount({ checkUpdates: 500 });
-    await runCard(el);
-    expect(el.updateConfirmTarget).toBe('latest:nightly');
-    confirmUpdate(el);
-    await settle(el);
-    expect(runBodies).toEqual([{ params: { target_version: 'latest:nightly', pin: 'latest' } }]);
   });
 
   it('disables the confirm button when the installer is unsupported', async () => {
@@ -672,7 +629,7 @@ describe('Reconnect after an update restart', () => {
     expect(waitForHubRestart).toHaveBeenCalledTimes(1);
     expect(waitArgs()?.expectVersion).toBeUndefined();
     expect(versionSection(el!).querySelector('.update-status-error')).toBeNull();
-    expect(cardTitles(el!)).toEqual(['Update Binary']);
+    expect(cardTitles(el!)).toEqual([]);
   });
 
   it('follows a restarting run after a page reload when pendingUpdate names it', async () => {
@@ -686,9 +643,20 @@ describe('Reconnect after an update restart', () => {
   });
 
   it('shows a stale restarting run as in progress without waiting', async () => {
-    el = await mount({ operations: () => withRun('restarting') });
+    el = await mount({
+      status: updateStatus({
+        mode: { effective: 'git', repoConfigured: false, repoBranch: 'main' },
+      }),
+      operations: () => [
+        op('rebuild-server', 'Rebuild from Git', {
+          id: 'run-1',
+          status: 'restarting',
+          startedAt: '2026-10-24T00:00:00Z',
+        }),
+      ],
+    });
     expect(waitForHubRestart).not.toHaveBeenCalled();
-    const card = opCard(el, 'Update Binary');
+    const card = opCard(el, 'Rebuild from Git');
     expect(findButton(card!, 'Restarting...')).toBeDefined();
     expect(findButton(card!, 'Run')).toBeUndefined();
     expect(card!.querySelector('.status-badge.restarting')).not.toBeNull();
@@ -2313,5 +2281,145 @@ describe('expectedRestartVersion', () => {
     expect(expectedRestartVersion({ ...base, to: 'nightly-20261101' })).toBe('nightly-20261101');
     expect(expectedRestartVersion({ ...base, to: 'git-0123abcd4567', mode: 'git' })).toBeNull();
     expect(expectedRestartVersion({ ...base, to: '' })).toBeNull();
+  });
+});
+
+describe('update-available banner auto-update schedule', () => {
+  afterEach(() => {
+    setPreferredTimeZone('');
+  });
+
+  const NOTIFIED: Json = {
+    update_available: true,
+    update: {
+      version: 'nightly-20261023',
+      channel: 'nightly',
+      detected_at: '2026-10-23T00:00:00Z',
+    },
+  };
+
+  it('appends "Will install automatically at <nextRunAt>" when auto-update is active and omits it when inactive', async () => {
+    setPreferredTimeZone('America/New_York');
+    el = await mount({
+      status: updateStatus({
+        autoUpdate: {
+          enabled: true,
+          source: 'setting',
+          locked: false,
+          lockedReason: '',
+          active: true,
+          inactiveReason: '',
+          windowStartHourUtc: 4,
+          nextRunAt: '2099-11-25T04:17:00Z',
+        },
+      }),
+      updateAvailable: NOTIFIED,
+    });
+    const banner = root(el).querySelector('.update-available-banner:not(.unit-drift-banner)');
+    expect(banner).not.toBeNull();
+    const autoSpan = banner!.querySelector('.banner-auto-update');
+    expect(autoSpan).not.toBeNull();
+    expect(autoSpan!.textContent).toContain(
+      'Will install automatically at Nov 24, 23:17 (America/New_York)'
+    );
+    expect(autoSpan!.getAttribute('title')).toBe('Nov 25, 2099, 04:17 UTC');
+
+    // When the card emits auto-update-changed with active:false, the banner drops the schedule note.
+    const card = root(el).querySelector('scion-admin-maintenance-update-card')!;
+    card.dispatchEvent(
+      new CustomEvent('auto-update-changed', {
+        detail: {
+          enabled: false,
+          source: 'setting',
+          locked: false,
+          lockedReason: '',
+          active: false,
+          inactiveReason: '',
+          windowStartHourUtc: 4,
+          nextRunAt: null,
+        },
+        bubbles: true,
+        composed: true,
+      })
+    );
+    await settle(el);
+    expect(
+      root(el).querySelector('.update-available-banner:not(.unit-drift-banner) .banner-auto-update')
+    ).toBeNull();
+  });
+
+  it('omits the banner auto-install note when suppressedTag equals update.version', async () => {
+    el = await mount({
+      status: updateStatus({
+        autoUpdate: {
+          enabled: true,
+          source: 'setting',
+          locked: false,
+          lockedReason: '',
+          active: true,
+          inactiveReason: '',
+          windowStartHourUtc: 4,
+          nextRunAt: '2099-11-25T04:17:00Z',
+          suppressedTag: 'nightly-20261023',
+        },
+      }),
+      updateAvailable: NOTIFIED,
+    });
+    const banner = root(el).querySelector('.update-available-banner:not(.unit-drift-banner)');
+    expect(banner).not.toBeNull();
+    expect(banner!.querySelector('.banner-auto-update')).toBeNull();
+  });
+
+  it('shows the banner auto-install note when suppressedTag is a different, older tag', async () => {
+    setPreferredTimeZone('America/New_York');
+    el = await mount({
+      status: updateStatus({
+        autoUpdate: {
+          enabled: true,
+          source: 'setting',
+          locked: false,
+          lockedReason: '',
+          active: true,
+          inactiveReason: '',
+          windowStartHourUtc: 4,
+          nextRunAt: '2099-11-25T04:17:00Z',
+          suppressedTag: 'nightly-20261021',
+        },
+      }),
+      updateAvailable: NOTIFIED,
+    });
+    const autoSpan = root(el).querySelector(
+      '.update-available-banner:not(.unit-drift-banner) .banner-auto-update'
+    );
+    expect(autoSpan).not.toBeNull();
+    expect(autoSpan!.textContent).toContain(
+      'Will install automatically at Nov 24, 23:17 (America/New_York)'
+    );
+  });
+
+  it('renders "within the next few minutes" in the banner when nextRunAt is at or before now', async () => {
+    el = await mount({
+      status: updateStatus({
+        autoUpdate: {
+          enabled: true,
+          source: 'setting',
+          locked: false,
+          lockedReason: '',
+          active: true,
+          inactiveReason: '',
+          windowStartHourUtc: 4,
+          nextRunAt: '2020-01-01T04:17:00Z',
+        },
+      }),
+      updateAvailable: NOTIFIED,
+    });
+    const autoSpan = root(el).querySelector(
+      '.update-available-banner:not(.unit-drift-banner) .banner-auto-update'
+    );
+    expect(autoSpan).not.toBeNull();
+    expect(autoSpan!.textContent?.trim()).toBe(
+      'Will install automatically within the next few minutes'
+    );
+    expect(autoSpan!.getAttribute('title')).toBe('Jan 1, 2020, 04:17 UTC');
   });
 });

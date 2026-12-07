@@ -138,6 +138,10 @@ func (c *scheduledMessageLogCapture) String() string {
 	return c.buf.String()
 }
 
+// captureDefaultLog replaces slog.Default() with a capture handler for the
+// test and restores the previous default on cleanup. Call it before
+// constructing a Server (or anything else that snapshots slog.Default() via
+// logging.Subsystem, such as LogAuditLogger).
 func captureDefaultLog(t *testing.T) *scheduledMessageLogCapture {
 	t.Helper()
 	c := &scheduledMessageLogCapture{}
@@ -397,7 +401,7 @@ func TestScheduledMessageAuthority(t *testing.T) {
 		t.Run("branch-mode target without a relationship is denied by the agent message rule", func(t *testing.T) {
 			f := newSchedMsg(t, "smsg-r9-br")
 			sender := f.sessionAgent(t, "smsg-r9-br-sender")
-			f.target.MessageMode = store.MessageModeBranch
+			f.target.MessageMode = store.MessageModeDirect
 			require.NoError(t, f.store.UpdateAgent(ctx, f.target))
 			evt := withAgentRevision(t, f.srv, f.msgEvent(), sender.ID)
 			err := authorizeScheduledMessageFireFor(f.srv, evt, f.target)

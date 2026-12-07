@@ -47,12 +47,12 @@ func seedSearchDecision(t *testing.T, cs *CompositeStore, in searchSeed) (msgID,
 	msgID = uuid.New().String()
 	res, err := cs.CreateDecisionPrompt(context.Background(), &store.DecisionPromptInput{
 		Message: &store.Message{
-			ID:        msgID,
-			ProjectID: in.projectID,
-			Sender:    "agent:" + in.agentName,
-			SenderID:  in.agentID,
-			Recipient: "group:topic",
-			ThreadID:  in.chatKey,
+			ID:             msgID,
+			ProjectID:      in.projectID,
+			Sender:         "agent:" + in.agentName,
+			SenderID:       in.agentID,
+			Recipient:      "group:topic",
+			ConversationID: ensureTestConversationForChatKey(t, cs, in.projectID, in.chatKey),
 		},
 		AskerAgentID:   in.agentID,
 		AskerAgentName: in.agentName,
@@ -344,12 +344,12 @@ func TestDecisionSearch_MadeOtherTextAndPreviousOtherText(t *testing.T) {
 	promptMsgID := uuid.New().String()
 	promptRes, err := cs.CreateDecisionPrompt(ctx, &store.DecisionPromptInput{
 		Message: &store.Message{
-			ID:        promptMsgID,
-			ProjectID: projectID,
-			Sender:    "agent:release-bot",
-			SenderID:  botID,
-			Recipient: "group:topic",
-			ThreadID:  topic,
+			ID:             promptMsgID,
+			ProjectID:      projectID,
+			Sender:         "agent:release-bot",
+			SenderID:       botID,
+			Recipient:      "group:topic",
+			ConversationID: ensureTestConversationForChatKey(t, cs, projectID, topic),
 		},
 		AskerAgentID:   botID,
 		AskerAgentName: "release-bot",
@@ -367,7 +367,6 @@ func TestDecisionSearch_MadeOtherTextAndPreviousOtherText(t *testing.T) {
 	require.NoError(t, cs.CreateMessage(ctx, &store.Message{
 		ID:        srcMsgID,
 		ProjectID: projectID,
-		ThreadID:  topic,
 		Sender:    "user:" + aliceID,
 		SenderID:  aliceID,
 		Recipient: "group:topic",
@@ -386,7 +385,6 @@ func TestDecisionSearch_MadeOtherTextAndPreviousOtherText(t *testing.T) {
 		ResponseMessage: &store.Message{
 			ID:        uuid.New().String(),
 			ProjectID: projectID,
-			ThreadID:  topic,
 			Sender:    "agent:release-bot",
 			Recipient: "group:topic",
 			Msg:       "interpreted",
@@ -408,7 +406,6 @@ func TestDecisionSearch_MadeOtherTextAndPreviousOtherText(t *testing.T) {
 		ResponseMessage: &store.Message{
 			ID:        uuid.New().String(),
 			ProjectID: projectID,
-			ThreadID:  topic,
 			Sender:    "user:Alice",
 			Recipient: "agent:release-bot",
 			Msg:       "override",
@@ -442,12 +439,12 @@ func TestDecisionSearch_MadeOtherTextAndPreviousOtherText(t *testing.T) {
 	// Search by word in an unconfirmed interpreted entry's other_text still finds it.
 	unconfPrompt, err := cs.CreateDecisionPrompt(ctx, &store.DecisionPromptInput{
 		Message: &store.Message{
-			ID:        uuid.New().String(),
-			ProjectID: projectID,
-			Sender:    "agent:release-bot",
-			SenderID:  botID,
-			Recipient: "group:topic",
-			ThreadID:  topic,
+			ID:             uuid.New().String(),
+			ProjectID:      projectID,
+			Sender:         "agent:release-bot",
+			SenderID:       botID,
+			Recipient:      "group:topic",
+			ConversationID: ensureTestConversationForChatKey(t, cs, projectID, topic),
 		},
 		AskerAgentID:   botID,
 		AskerAgentName: "release-bot",
@@ -472,7 +469,6 @@ func TestDecisionSearch_MadeOtherTextAndPreviousOtherText(t *testing.T) {
 		ResponseMessage: &store.Message{
 			ID:        uuid.New().String(),
 			ProjectID: projectID,
-			ThreadID:  topic,
 			Sender:    "agent:release-bot",
 			Recipient: "group:topic",
 			Msg:       "interpreted unconfirmed",
@@ -490,4 +486,103 @@ func TestDecisionSearch_MadeOtherTextAndPreviousOtherText(t *testing.T) {
 	assert.Equal(t, "me-west1 fallback", interpEntries[0].Answer.OtherText)
 	assert.True(t, interpEntries[0].AwaitingConfirmation)
 	assert.Empty(t, interpEntries[0].PreviousOtherText)
+}
+
+func TestDecisionSearch_MadeCommentAndWildcardEscape(t *testing.T) {
+	cs := newTestCompositeStore(t)
+	ctx := context.Background()
+	projectID := backfillTestProject(t, cs, "decision-search-comment")
+
+	aliceID := uuid.New().String()
+	require.NoError(t, cs.CreateUser(ctx, &store.User{
+		ID:          aliceID,
+		Email:       "alice@example.com",
+		DisplayName: "Alice",
+		Status:      "active",
+		Created:     time.Now(),
+	}))
+
+	botID := uuid.New().String()
+	topic := uuid.New().String()
+	promptRes, err := cs.CreateDecisionPrompt(ctx, &store.DecisionPromptInput{
+		Message: &store.Message{
+			ID:             uuid.New().String(),
+			ProjectID:      projectID,
+			Sender:         "agent:release-bot",
+			SenderID:       botID,
+			Recipient:      "group:topic",
+			ConversationID: ensureTestConversationForChatKey(t, cs, projectID, topic),
+		},
+		AskerAgentID:   botID,
+		AskerAgentName: "release-bot",
+		Decisions: []messages.Decision{
+			{
+				Key:      "cmt-one",
+				Question: "Ship to staging?",
+				Choices:  []messages.Choice{{ID: "1", Label: "Yes"}, {ID: "2", Label: "No"}},
+			},
+			{
+				Key:      "cmt-none",
+				Question: "Tag release?",
+				Choices:  []messages.Choice{{ID: "1", Label: "Yes"}, {ID: "2", Label: "No"}},
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.Len(t, promptRes.Decisions, 2)
+
+	ansWith, _, err := cs.RecordAnswer(ctx, &store.RecordAnswerInput{
+		DecisionRowID:    promptRes.Decisions[0].RowID,
+		ChoiceID:         "1",
+		Comment:          "Skip 50% load_test until Friday",
+		AnsweredByUserID: aliceID,
+		AnsweredByName:   "Alice",
+		AnsweredByEmail:  "alice@example.com",
+		Provenance:       store.DecisionProvenanceDirect,
+		Outcome:          store.DecisionOutcomeAnswer,
+		Surface:          store.DecisionSurfaceNative,
+		ResponseMessage: &store.Message{
+			ID:        uuid.New().String(),
+			ProjectID: projectID,
+			Sender:    "user:Alice",
+			Recipient: "agent:release-bot",
+			Msg:       "answered with comment",
+		},
+	})
+	require.NoError(t, err)
+
+	_, _, err = cs.RecordAnswer(ctx, &store.RecordAnswerInput{
+		DecisionRowID:    promptRes.Decisions[1].RowID,
+		ChoiceID:         "1",
+		AnsweredByUserID: aliceID,
+		AnsweredByName:   "Alice",
+		AnsweredByEmail:  "alice@example.com",
+		Provenance:       store.DecisionProvenanceDirect,
+		Outcome:          store.DecisionOutcomeAnswer,
+		Surface:          store.DecisionSurfaceNative,
+		ResponseMessage: &store.Message{
+			ID:        uuid.New().String(),
+			ProjectID: projectID,
+			Sender:    "user:Alice",
+			Recipient: "agent:release-bot",
+			Msg:       "answered without comment",
+		},
+	})
+	require.NoError(t, err)
+
+	// Case-insensitive literal substring match on comment.
+	entries, _, err := cs.ListDecisionAnswers(ctx, []string{projectID}, []string{topic}, store.ProjectDecisionAnswerFilter{
+		Query: "50% LOAD_TEST",
+	}, "", 50)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	assert.Equal(t, ansWith.ID, entries[0].Answer.ID)
+	assert.Equal(t, "Skip 50% load_test until Friday", entries[0].Answer.Comment)
+
+	// Wildcard '%' must not match unrelated rows.
+	wildMiss, _, err := cs.ListDecisionAnswers(ctx, []string{projectID}, []string{topic}, store.ProjectDecisionAnswerFilter{
+		Query: "99%",
+	}, "", 50)
+	require.NoError(t, err)
+	assert.Empty(t, wildMiss)
 }

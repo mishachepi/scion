@@ -163,6 +163,35 @@ export function welcomeResultNote(result: WelcomeResult | null): string {
   }
 }
 
+export interface ImageStatusPill {
+  cssClass: 'done' | 'pulling' | 'error' | 'queued';
+  label: string;
+  needsPull: boolean;
+}
+
+/**
+ * Maps a harness image's status and source to the Step 5 pill presentation
+ * and whether the image still needs a pull.
+ */
+export function resolveImageStatusPill(
+  imageStatus: string | undefined,
+  source?: string
+): ImageStatusPill {
+  if (imageStatus === 'valid') {
+    if (source === 'local') {
+      return { cssClass: 'done', label: '✓ ready', needsPull: false };
+    }
+    return { cssClass: 'pulling', label: '↓ available', needsPull: true };
+  }
+  if (imageStatus === 'invalid' || imageStatus === 'missing') {
+    return { cssClass: 'error', label: '✗ not found', needsPull: true };
+  }
+  if (imageStatus === 'error') {
+    return { cssClass: 'error', label: '⚠ error', needsPull: true };
+  }
+  return { cssClass: 'queued', label: '? unknown', needsPull: true };
+}
+
 interface DiagnosticResult {
   name: string;
   status: 'pass' | 'warn' | 'fail';
@@ -172,6 +201,8 @@ interface DiagnosticResult {
 interface SystemCheckResponse {
   results: DiagnosticResult[];
   ready: boolean;
+  gitVersion?: string;
+  gitVersionOK?: boolean;
 }
 
 interface RuntimeResponse {
@@ -936,10 +967,34 @@ export class ScionPageOnboarding extends LitElement {
       const data = (await res.json()) as SystemCheckResponse;
       this.checkResults = data.results;
       this.checkReady = data.ready;
+      if (data.gitVersion !== undefined) {
+        this.gitVersion = data.gitVersion;
+      } else if (data.gitVersionOK !== undefined) {
+        this.gitVersion = '';
+      }
+      if (data.gitVersionOK !== undefined) {
+        this.gitVersionOK = data.gitVersionOK;
+      }
+      if (data.gitVersion !== undefined || data.gitVersionOK !== undefined) {
+        this.updateCachedOnboardingGitVersion(this.gitVersion, this.gitVersionOK);
+      }
     } catch {
       this.error = 'Failed to connect to the server.';
     } finally {
       this.stepLoading = false;
+    }
+  }
+
+  private updateCachedOnboardingGitVersion(gitVersion: string, gitVersionOK: boolean): void {
+    const stored = sessionStorage.getItem(ONBOARDING_STATUS_KEY);
+    if (!stored) return;
+    try {
+      const status = JSON.parse(stored) as OnboardingStatus;
+      status.gitVersion = gitVersion;
+      status.gitVersionOK = gitVersionOK;
+      sessionStorage.setItem(ONBOARDING_STATUS_KEY, JSON.stringify(status));
+    } catch {
+      /* ignore parse errors */
     }
   }
 
@@ -1168,7 +1223,7 @@ export class ScionPageOnboarding extends LitElement {
       const cs = this.imageCheckStatuses.get(hc.id);
       const status = cs?.imageStatus ?? hc.imageStatus ?? 'unknown';
       const source = cs?.source;
-      return !(status === 'valid' && source === 'local');
+      return resolveImageStatusPill(status, source).needsPull;
     });
     return html`
       <h2>AI Harnesses</h2>
@@ -1214,6 +1269,7 @@ export class ScionPageOnboarding extends LitElement {
                 const imageStatus = cs?.imageStatus ?? hc.imageStatus ?? 'unknown';
                 const source = cs?.source;
                 const checking = cs?.checking ?? false;
+                const pill = resolveImageStatusPill(imageStatus, source);
                 const imageName = hc.config?.image ?? '';
                 const displayName = hc.displayName || hc.name;
 
@@ -1243,15 +1299,7 @@ export class ScionPageOnboarding extends LitElement {
                       ? html`<span class="image-status pulling"
                           ><sl-spinner></sl-spinner> checking</span
                         >`
-                      : imageStatus === 'valid' && source === 'local'
-                        ? html`<span class="image-status done">✓ ready</span>`
-                        : imageStatus === 'valid' && source === 'registry'
-                          ? html`<span class="image-status pulling">↓ available</span>`
-                          : imageStatus === 'invalid'
-                            ? html`<span class="image-status error">✗ not found</span>`
-                            : imageStatus === 'error'
-                              ? html`<span class="image-status error">⚠ error</span>`
-                              : html`<span class="image-status queued">? unknown</span>`}
+                      : html`<span class="image-status ${pill.cssClass}">${pill.label}</span>`}
                   </div>
                 `;
               })}
@@ -1385,7 +1433,13 @@ export class ScionPageOnboarding extends LitElement {
   private async checkStaleImageStatuses(): Promise<void> {
     const staleConfigs = this.harnessConfigs.filter((hc) => {
       if (!hc.config?.image) return false;
+      if (this.imageCheckStatuses.get(hc.id)?.checking) return false;
       if (hc.imageStatus === 'unknown' || !hc.imageStatus) return true;
+      // Persisted harness-config rows omit image source (local vs registry),
+      // so re-check valid configs when source has not been resolved yet.
+      if (hc.imageStatus === 'valid' && !this.imageCheckStatuses.get(hc.id)?.source) {
+        return true;
+      }
       if (hc.imageStatusCheckedAt) {
         const checkedAt = new Date(hc.imageStatusCheckedAt).getTime();
         return Date.now() - checkedAt > 5 * 60 * 1000;
@@ -1633,7 +1687,7 @@ export class ScionPageOnboarding extends LitElement {
         const cs = this.imageCheckStatuses.get(hc.id);
         const status = cs?.imageStatus ?? hc.imageStatus ?? 'unknown';
         const source = cs?.source;
-        return !(status === 'valid' && source === 'local');
+        return resolveImageStatusPill(status, source).needsPull;
       })
       .map((hc) => hc.slug);
 
@@ -1773,6 +1827,7 @@ export class ScionPageOnboarding extends LitElement {
         return;
       }
       this.imageRegistry = this.registryInput.trim();
+      this.imageCheckStatuses = new Map();
       await this.checkBrokerAfterRegistrySave();
     } catch {
       this.error = 'Failed to connect to the server.';

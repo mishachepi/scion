@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/authz"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
@@ -221,7 +222,7 @@ func legacySAAssignmentFromEdge(ctx context.Context, s store.Store, agent *store
 		return nil, saBackfillSkipUnrecordedEdge, nil
 	}
 	if err := checkAssignmentSourcePrincipal(*row); err != nil {
-		if errors.Is(err, errSourceNotAllowed) {
+		if errors.Is(err, authz.ErrSourceNotAllowed) {
 			return nil, saBackfillSkipSourceNotAccepted, nil
 		}
 		return nil, saBackfillSkipSourceInconsistent, nil
@@ -246,7 +247,7 @@ func legacyBackfillSourceLive(ctx context.Context, s store.Store, kind, id strin
 		if err != nil {
 			return "", fmt.Errorf("source user lookup: %w", err)
 		}
-		if user.Status != store.UserStatusActive {
+		if !userAccountActive(user) {
 			return saBackfillSkipDelegatorInactive, nil
 		}
 		return "", nil

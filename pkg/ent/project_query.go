@@ -14,20 +14,26 @@ import (
 	"entgo.io/ent/dialect/sql/sqlgraph"
 	"entgo.io/ent/schema/field"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/agent"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/jiraprojectlink"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/predicate"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/project"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/projectappbinding"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/projectgitsshkey"
 	"github.com/google/uuid"
 )
 
 // ProjectQuery is the builder for querying Project entities.
 type ProjectQuery struct {
 	config
-	ctx        *QueryContext
-	order      []project.OrderOption
-	inters     []Interceptor
-	predicates []predicate.Project
-	withAgents *AgentQuery
-	modifiers  []func(*sql.Selector)
+	ctx            *QueryContext
+	order          []project.OrderOption
+	inters         []Interceptor
+	predicates     []predicate.Project
+	withAgents     *AgentQuery
+	withGitSSHKey  *ProjectGitSSHKeyQuery
+	withAppBinding *ProjectAppBindingQuery
+	withJiraLink   *JiraProjectLinkQuery
+	modifiers      []func(*sql.Selector)
 	// intermediate query (i.e. traversal path).
 	sql  *sql.Selector
 	path func(context.Context) (*sql.Selector, error)
@@ -79,6 +85,72 @@ func (_q *ProjectQuery) QueryAgents() *AgentQuery {
 			sqlgraph.From(project.Table, project.FieldID, selector),
 			sqlgraph.To(agent.Table, agent.FieldID),
 			sqlgraph.Edge(sqlgraph.O2M, false, project.AgentsTable, project.AgentsColumn),
+		)
+		fromU = sqlgraph.SetNeighbors(_q.driver.Dialect(), step)
+		return fromU, nil
+	}
+	return query
+}
+
+// QueryGitSSHKey chains the current query on the "git_ssh_key" edge.
+func (_q *ProjectQuery) QueryGitSSHKey() *ProjectGitSSHKeyQuery {
+	query := (&ProjectGitSSHKeyClient{config: _q.config}).Query()
+	query.path = func(ctx context.Context) (fromU *sql.Selector, err error) {
+		if err := _q.prepareQuery(ctx); err != nil {
+			return nil, err
+		}
+		selector := _q.sqlQuery(ctx)
+		if err := selector.Err(); err != nil {
+			return nil, err
+		}
+		step := sqlgraph.NewStep(
+			sqlgraph.From(project.Table, project.FieldID, selector),
+			sqlgraph.To(projectgitsshkey.Table, projectgitsshkey.FieldID),
+			sqlgraph.Edge(sqlgraph.O2O, false, project.GitSSHKeyTable, project.GitSSHKeyColumn),
+		)
+		fromU = sqlgraph.SetNeighbors(_q.driver.Dialect(), step)
+		return fromU, nil
+	}
+	return query
+}
+
+// QueryAppBinding chains the current query on the "app_binding" edge.
+func (_q *ProjectQuery) QueryAppBinding() *ProjectAppBindingQuery {
+	query := (&ProjectAppBindingClient{config: _q.config}).Query()
+	query.path = func(ctx context.Context) (fromU *sql.Selector, err error) {
+		if err := _q.prepareQuery(ctx); err != nil {
+			return nil, err
+		}
+		selector := _q.sqlQuery(ctx)
+		if err := selector.Err(); err != nil {
+			return nil, err
+		}
+		step := sqlgraph.NewStep(
+			sqlgraph.From(project.Table, project.FieldID, selector),
+			sqlgraph.To(projectappbinding.Table, projectappbinding.FieldID),
+			sqlgraph.Edge(sqlgraph.O2O, false, project.AppBindingTable, project.AppBindingColumn),
+		)
+		fromU = sqlgraph.SetNeighbors(_q.driver.Dialect(), step)
+		return fromU, nil
+	}
+	return query
+}
+
+// QueryJiraLink chains the current query on the "jira_link" edge.
+func (_q *ProjectQuery) QueryJiraLink() *JiraProjectLinkQuery {
+	query := (&JiraProjectLinkClient{config: _q.config}).Query()
+	query.path = func(ctx context.Context) (fromU *sql.Selector, err error) {
+		if err := _q.prepareQuery(ctx); err != nil {
+			return nil, err
+		}
+		selector := _q.sqlQuery(ctx)
+		if err := selector.Err(); err != nil {
+			return nil, err
+		}
+		step := sqlgraph.NewStep(
+			sqlgraph.From(project.Table, project.FieldID, selector),
+			sqlgraph.To(jiraprojectlink.Table, jiraprojectlink.FieldID),
+			sqlgraph.Edge(sqlgraph.O2O, false, project.JiraLinkTable, project.JiraLinkColumn),
 		)
 		fromU = sqlgraph.SetNeighbors(_q.driver.Dialect(), step)
 		return fromU, nil
@@ -273,12 +345,15 @@ func (_q *ProjectQuery) Clone() *ProjectQuery {
 		return nil
 	}
 	return &ProjectQuery{
-		config:     _q.config,
-		ctx:        _q.ctx.Clone(),
-		order:      append([]project.OrderOption{}, _q.order...),
-		inters:     append([]Interceptor{}, _q.inters...),
-		predicates: append([]predicate.Project{}, _q.predicates...),
-		withAgents: _q.withAgents.Clone(),
+		config:         _q.config,
+		ctx:            _q.ctx.Clone(),
+		order:          append([]project.OrderOption{}, _q.order...),
+		inters:         append([]Interceptor{}, _q.inters...),
+		predicates:     append([]predicate.Project{}, _q.predicates...),
+		withAgents:     _q.withAgents.Clone(),
+		withGitSSHKey:  _q.withGitSSHKey.Clone(),
+		withAppBinding: _q.withAppBinding.Clone(),
+		withJiraLink:   _q.withJiraLink.Clone(),
 		// clone intermediate query.
 		sql:  _q.sql.Clone(),
 		path: _q.path,
@@ -293,6 +368,39 @@ func (_q *ProjectQuery) WithAgents(opts ...func(*AgentQuery)) *ProjectQuery {
 		opt(query)
 	}
 	_q.withAgents = query
+	return _q
+}
+
+// WithGitSSHKey tells the query-builder to eager-load the nodes that are connected to
+// the "git_ssh_key" edge. The optional arguments are used to configure the query builder of the edge.
+func (_q *ProjectQuery) WithGitSSHKey(opts ...func(*ProjectGitSSHKeyQuery)) *ProjectQuery {
+	query := (&ProjectGitSSHKeyClient{config: _q.config}).Query()
+	for _, opt := range opts {
+		opt(query)
+	}
+	_q.withGitSSHKey = query
+	return _q
+}
+
+// WithAppBinding tells the query-builder to eager-load the nodes that are connected to
+// the "app_binding" edge. The optional arguments are used to configure the query builder of the edge.
+func (_q *ProjectQuery) WithAppBinding(opts ...func(*ProjectAppBindingQuery)) *ProjectQuery {
+	query := (&ProjectAppBindingClient{config: _q.config}).Query()
+	for _, opt := range opts {
+		opt(query)
+	}
+	_q.withAppBinding = query
+	return _q
+}
+
+// WithJiraLink tells the query-builder to eager-load the nodes that are connected to
+// the "jira_link" edge. The optional arguments are used to configure the query builder of the edge.
+func (_q *ProjectQuery) WithJiraLink(opts ...func(*JiraProjectLinkQuery)) *ProjectQuery {
+	query := (&JiraProjectLinkClient{config: _q.config}).Query()
+	for _, opt := range opts {
+		opt(query)
+	}
+	_q.withJiraLink = query
 	return _q
 }
 
@@ -374,8 +482,11 @@ func (_q *ProjectQuery) sqlAll(ctx context.Context, hooks ...queryHook) ([]*Proj
 	var (
 		nodes       = []*Project{}
 		_spec       = _q.querySpec()
-		loadedTypes = [1]bool{
+		loadedTypes = [4]bool{
 			_q.withAgents != nil,
+			_q.withGitSSHKey != nil,
+			_q.withAppBinding != nil,
+			_q.withJiraLink != nil,
 		}
 	)
 	_spec.ScanValues = func(columns []string) ([]any, error) {
@@ -406,6 +517,24 @@ func (_q *ProjectQuery) sqlAll(ctx context.Context, hooks ...queryHook) ([]*Proj
 			return nil, err
 		}
 	}
+	if query := _q.withGitSSHKey; query != nil {
+		if err := _q.loadGitSSHKey(ctx, query, nodes, nil,
+			func(n *Project, e *ProjectGitSSHKey) { n.Edges.GitSSHKey = e }); err != nil {
+			return nil, err
+		}
+	}
+	if query := _q.withAppBinding; query != nil {
+		if err := _q.loadAppBinding(ctx, query, nodes, nil,
+			func(n *Project, e *ProjectAppBinding) { n.Edges.AppBinding = e }); err != nil {
+			return nil, err
+		}
+	}
+	if query := _q.withJiraLink; query != nil {
+		if err := _q.loadJiraLink(ctx, query, nodes, nil,
+			func(n *Project, e *JiraProjectLink) { n.Edges.JiraLink = e }); err != nil {
+			return nil, err
+		}
+	}
 	return nodes, nil
 }
 
@@ -424,6 +553,87 @@ func (_q *ProjectQuery) loadAgents(ctx context.Context, query *AgentQuery, nodes
 	}
 	query.Where(predicate.Agent(func(s *sql.Selector) {
 		s.Where(sql.InValues(s.C(project.AgentsColumn), fks...))
+	}))
+	neighbors, err := query.All(ctx)
+	if err != nil {
+		return err
+	}
+	for _, n := range neighbors {
+		fk := n.ProjectID
+		node, ok := nodeids[fk]
+		if !ok {
+			return fmt.Errorf(`unexpected referenced foreign-key "project_id" returned %v for node %v`, fk, n.ID)
+		}
+		assign(node, n)
+	}
+	return nil
+}
+func (_q *ProjectQuery) loadGitSSHKey(ctx context.Context, query *ProjectGitSSHKeyQuery, nodes []*Project, init func(*Project), assign func(*Project, *ProjectGitSSHKey)) error {
+	fks := make([]driver.Value, 0, len(nodes))
+	nodeids := make(map[uuid.UUID]*Project)
+	for i := range nodes {
+		fks = append(fks, nodes[i].ID)
+		nodeids[nodes[i].ID] = nodes[i]
+	}
+	if len(query.ctx.Fields) > 0 {
+		query.ctx.AppendFieldOnce(projectgitsshkey.FieldProjectID)
+	}
+	query.Where(predicate.ProjectGitSSHKey(func(s *sql.Selector) {
+		s.Where(sql.InValues(s.C(project.GitSSHKeyColumn), fks...))
+	}))
+	neighbors, err := query.All(ctx)
+	if err != nil {
+		return err
+	}
+	for _, n := range neighbors {
+		fk := n.ProjectID
+		node, ok := nodeids[fk]
+		if !ok {
+			return fmt.Errorf(`unexpected referenced foreign-key "project_id" returned %v for node %v`, fk, n.ID)
+		}
+		assign(node, n)
+	}
+	return nil
+}
+func (_q *ProjectQuery) loadAppBinding(ctx context.Context, query *ProjectAppBindingQuery, nodes []*Project, init func(*Project), assign func(*Project, *ProjectAppBinding)) error {
+	fks := make([]driver.Value, 0, len(nodes))
+	nodeids := make(map[uuid.UUID]*Project)
+	for i := range nodes {
+		fks = append(fks, nodes[i].ID)
+		nodeids[nodes[i].ID] = nodes[i]
+	}
+	if len(query.ctx.Fields) > 0 {
+		query.ctx.AppendFieldOnce(projectappbinding.FieldProjectID)
+	}
+	query.Where(predicate.ProjectAppBinding(func(s *sql.Selector) {
+		s.Where(sql.InValues(s.C(project.AppBindingColumn), fks...))
+	}))
+	neighbors, err := query.All(ctx)
+	if err != nil {
+		return err
+	}
+	for _, n := range neighbors {
+		fk := n.ProjectID
+		node, ok := nodeids[fk]
+		if !ok {
+			return fmt.Errorf(`unexpected referenced foreign-key "project_id" returned %v for node %v`, fk, n.ID)
+		}
+		assign(node, n)
+	}
+	return nil
+}
+func (_q *ProjectQuery) loadJiraLink(ctx context.Context, query *JiraProjectLinkQuery, nodes []*Project, init func(*Project), assign func(*Project, *JiraProjectLink)) error {
+	fks := make([]driver.Value, 0, len(nodes))
+	nodeids := make(map[uuid.UUID]*Project)
+	for i := range nodes {
+		fks = append(fks, nodes[i].ID)
+		nodeids[nodes[i].ID] = nodes[i]
+	}
+	if len(query.ctx.Fields) > 0 {
+		query.ctx.AppendFieldOnce(jiraprojectlink.FieldProjectID)
+	}
+	query.Where(predicate.JiraProjectLink(func(s *sql.Selector) {
+		s.Where(sql.InValues(s.C(project.JiraLinkColumn), fks...))
 	}))
 	neighbors, err := query.All(ctx)
 	if err != nil {

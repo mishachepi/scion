@@ -89,7 +89,8 @@ func startOutcomeOf(err error) startOutcome {
 		errors.Is(err, ErrLaunchInvalidPhase),
 		errors.Is(err, errStartRunNotBegun), errors.Is(err, errPendingConfigFold),
 		errors.As(err, &tokenErr), isUnsupportedWorkspaceModeError(err),
-		isBrokerRuntimeUnavailable(err), isBrokerDraining(err), errors.Is(err, errStartClaimLost), errors.Is(err, store.ErrDeleteInProgress):
+		isBrokerRuntimeUnavailable(err), isBrokerDraining(err), errors.Is(err, errStartClaimLost),
+		errors.Is(err, store.ErrDeleteInProgress), errors.Is(err, store.ErrWorkspaceMigrationInProgress):
 		return startReleased
 	}
 	return startUnconfirmed
@@ -448,6 +449,10 @@ type StartOpts struct {
 	// with an active launch; the launch's end writes the outcome, settles
 	// the claim and keeps or releases the reservation.
 	OnLaunchAccepted func(ctx context.Context, agent *store.Agent)
+	// BudgetChecked skips the redundant checkTokenBudgetAdmission pass inside
+	// startAgentCore when the caller (e.g. handleAgentLifecycle start/restart)
+	// already ran it immediately beforehand.
+	BudgetChecked bool
 	// AfterStart, when set, runs after a successful dispatch while the claim
 	// is still held, in place of the default status write (phase from the
 	// broker response, or running; its container status; exit fields
@@ -507,6 +512,16 @@ func (s *Server) startAgentCore(ctx context.Context, agent *store.Agent, opts St
 		}
 		return err
 	}
+	// Raw-token budget & unmeasured-harness admission gate (Tokenomics P3.2 B1).
+	if !opts.BudgetChecked {
+		if err := s.checkTokenBudgetAdmission(ctx, agent, nil); err != nil {
+			opts.Dispatch.rollback(ctx)
+			if opts.Existing != nil {
+				opts.Existing.finish(startReleased)
+			}
+			return err
+		}
+	}
 	// Refuse to launch an agent whose create-time HomeFiles (e.g. a trigger's
 	// .scion/trigger-event.json) have not yet been delivered by its create
 	// dispatch. Prevents a concurrent manual start from starting the agent
@@ -524,10 +539,11 @@ func (s *Server) startAgentCore(ctx context.Context, agent *store.Agent, opts St
 	// the dispatch, while no launch is active.
 	rest := store.EffectiveRestingPhase(agent)
 	provisioned := rest == string(state.PhaseCreated) || rest == string(state.PhaseProvisioning)
-	resumedIdleFromRunID := ""
-	if opts.Resume && !opts.NewGeneration && opts.Kind != store.StartClaimRestart &&
-		((rest == string(state.PhaseSuspended) && agent.SuspendReason == string(state.SuspendReasonIdle)) || agent.IdleSuspendClaimActive) {
-		resumedIdleFromRunID = agent.RunID
+	resumedFromSuspended := opts.Resume && !opts.NewGeneration && opts.Kind != store.StartClaimRestart &&
+		(rest == string(state.PhaseSuspended) || agent.IdleSuspendClaimActive)
+	resumedFromRunID := ""
+	if resumedFromSuspended {
+		resumedFromRunID = agent.RunID
 	}
 	// Taken before the dispatch, which may record a new placement: a start
 	// replacing a previous run's ephemeral workspace warns about it
@@ -558,6 +574,20 @@ func (s *Server) startAgentCore(ctx context.Context, agent *store.Agent, opts St
 		if err := fence(); err != nil {
 			sd.rollback(ctx)
 			return false, err
+		}
+		// When the caller passed a pre-reserved capacity hold (e.g. a restart's
+		// start leg after its stop leg), re-verify no workspace migration claim
+		// is active and refresh workspace fields from the stored row in case a
+		// migration committed during the stop leg.
+		if opts.Dispatch != nil {
+			if err := s.checkWorkspaceMigrationClaim(ctx, agent.ProjectID); err != nil {
+				sd.rollback(ctx)
+				return false, err
+			}
+			if err := s.refreshAgentWorkspaceForDispatch(ctx, agent); err != nil {
+				sd.rollback(ctx)
+				return false, err
+			}
 		}
 		// Held config edits (ptone/scion#3976) are applied here, under the
 		// claim and after the fence, so the dispatch below sends them; a
@@ -590,6 +620,11 @@ func (s *Server) startAgentCore(ctx context.Context, agent *store.Agent, opts St
 			(sd.wroteStarting() || opts.Kind == store.StartClaimRestart) &&
 			s.asyncStartAllowed()
 		var res *StartDispatchResult
+		wakeForMessage := opts.Kind == store.StartClaimWake
+		var wakeReadyHoldTTL time.Duration
+		if wakeForMessage {
+			wakeReadyHoldTTL = s.messageReadyHoldTTL()
+		}
 		dispatch := func(c context.Context) error {
 			if async {
 				kind := store.LaunchKindStart
@@ -598,7 +633,19 @@ func (s *Server) startAgentCore(ctx context.Context, agent *store.Agent, opts St
 				}
 				var err error
 				res, err = od.DispatchAgentStartWithOptions(c, agent, opts.Task, opts.Resume, StartDispatchOptions{
-					Async: true, Kind: kind, PriorPhase: sd.restingPhase(),
+					Async:            true,
+					Kind:             kind,
+					PriorPhase:       sd.restingPhase(),
+					WakeForMessage:   wakeForMessage,
+					WakeReadyHoldTTL: wakeReadyHoldTTL,
+				})
+				return err
+			}
+			if wakeForMessage && hasOptions {
+				var err error
+				res, err = od.DispatchAgentStartWithOptions(c, agent, opts.Task, opts.Resume, StartDispatchOptions{
+					WakeForMessage:   true,
+					WakeReadyHoldTTL: wakeReadyHoldTTL,
 				})
 				return err
 			}
@@ -627,7 +674,9 @@ func (s *Server) startAgentCore(ctx context.Context, agent *store.Agent, opts St
 			// no started status, and hand the claim to the launch, whose
 			// end settles it.
 			sd.settle()
-			s.rebindIdleSuspendedHeldMessages(ctx, agent, resumedIdleFromRunID)
+			if resumedFromSuspended {
+				s.rebindSuspendedHeldMessages(ctx, agent, resumedFromRunID)
+			}
 			accepted = true
 			if opts.OnLaunchAccepted != nil {
 				opts.OnLaunchAccepted(ctx, agent)
@@ -642,13 +691,17 @@ func (s *Server) startAgentCore(ctx context.Context, agent *store.Agent, opts St
 			if err := opts.AfterStart(ctx, st); err != nil {
 				return false, err
 			}
-			s.rebindIdleSuspendedHeldMessages(ctx, agent, resumedIdleFromRunID)
+			if resumedFromSuspended {
+				s.rebindSuspendedHeldMessages(ctx, agent, resumedFromRunID)
+			}
 			return false, nil
 		}
 		if err := s.writeStartedStatus(ctx, agent, st.ClearRemnants); err != nil {
 			return false, err
 		}
-		s.rebindIdleSuspendedHeldMessages(ctx, agent, resumedIdleFromRunID)
+		if resumedFromSuspended {
+			s.rebindSuspendedHeldMessages(ctx, agent, resumedFromRunID)
+		}
 		return false, nil
 	})
 	if err != nil && !errors.Is(err, errStartedStatusWrite) {
@@ -659,10 +712,14 @@ func (s *Server) startAgentCore(ctx context.Context, agent *store.Agent, opts St
 		sd.rollback(ctx)
 	}
 	if err == nil || errors.Is(err, errStartedStatusWrite) {
+		if !accepted {
+			s.clearAgentProvisionFailed(ctx, agent)
+		}
 		s.addEphemeralWorkspaceStartWarning(ctx, agent, hadEphemeral)
 		s.noteStartPendingOutcome(ctx, agent, stillPending)
-		if !accepted && resumedIdleFromRunID != "" {
+		if !accepted && resumedFromSuspended {
 			s.maybeScheduleHeldMessageRedriveIfConnected(agent.ID)
+			s.maybeScheduleHeldMessageRedriveIfReady(ctx, agent.ID)
 		}
 	}
 	if supersedesQueuedStop && (err == nil || errors.Is(err, errStartedStatusWrite)) {
@@ -699,8 +756,8 @@ func (s *Server) startAgentCore(ctx context.Context, agent *store.Agent, opts St
 	return err
 }
 
-func (s *Server) rebindIdleSuspendedHeldMessages(ctx context.Context, agent *store.Agent, fromRunID string) {
-	if s == nil || s.store == nil || agent == nil || fromRunID == "" {
+func (s *Server) rebindSuspendedHeldMessages(ctx context.Context, agent *store.Agent, fromRunID string) {
+	if s == nil || s.store == nil || agent == nil {
 		return
 	}
 	finCtx, finCancel := finalizationContext(ctx)
@@ -715,11 +772,11 @@ func (s *Server) rebindIdleSuspendedHeldMessages(ctx context.Context, agent *sto
 			toRunID = fresh.RunID
 		}
 	}
-	if toRunID == "" || toRunID == fromRunID {
+	if toRunID == "" {
 		return
 	}
 	if _, err := s.store.RebindHeldMessagesLaunch(finCtx, agent.ID, fromRunID, toRunID); err != nil {
-		slog.Warn("message-hold: rebind held messages on idle resume failed",
+		slog.Warn("message-hold: rebind held messages on suspend resume failed",
 			"agent_id", agent.ID, "from_run_id", fromRunID, "to_run_id", toRunID, "error", err)
 	}
 }
@@ -1249,6 +1306,12 @@ func (s *Server) createUnderClaim(ctx context.Context, agent *store.Agent, dispa
 		if err := fence(); err != nil {
 			return false, err
 		}
+		if err := s.checkWorkspaceMigrationClaim(ctx, agent.ProjectID); err != nil {
+			return false, err
+		}
+		if err := s.refreshAgentWorkspaceForDispatch(ctx, agent); err != nil {
+			return false, err
+		}
 		var err error
 		created, err = dispatch(ctx)
 		return err == nil && created.AcceptedLaunch() != nil, err
@@ -1265,15 +1328,103 @@ func (s *Server) releaseSupersededClaim(ctx context.Context, agentID, claimID st
 	if claimID == "" || stopIntentAt.IsZero() || s == nil || s.store == nil {
 		return
 	}
+	var released bool
 	_ = runBestEffortCleanupStep(ctx, 10*time.Second, nil,
 		"release_superseded_claim", "Recovered panic releasing superseded start claim",
 		[]any{"agent_id", agentID, "claim_id", claimID},
 		func(rctx context.Context) error {
-			if released, err := s.store.ReleaseSupersededStart(rctx, agentID, claimID, stopIntentAt); err != nil {
+			var err error
+			released, err = s.store.ReleaseSupersededStart(rctx, agentID, claimID, stopIntentAt)
+			if err != nil {
 				slog.Warn("Releasing a start claim superseded by a stop failed; the reaper will settle it", "agent_id", agentID, "error", err)
 			} else if released {
 				slog.Info("Released a start claim superseded by a stop", "agent_id", agentID, "claim_id", claimID)
 			}
 			return nil
 		})
+	if released {
+		// Once the superseded start claim is gone, free any idle broker and
+		// project slots whose earlier conditional stop/suspend release was
+		// blocked by the still-held claim. Run each in its own best-effort
+		// step so a panic or timeout in one does not skip the other.
+		_ = runBestEffortCleanupStep(ctx, quotaReleaseTimeout, s.lifecycleLogger(),
+			"release_superseded_broker_slot", "recovered panic releasing quota reservation",
+			[]any{"limit", store.LimitMaxAgentsPerBroker, "agent_id", agentID, "claim_id", claimID},
+			func(rctx context.Context) error {
+				s.releaseSlotIfIdle(rctx, agentID)
+				return nil
+			})
+		_ = runBestEffortCleanupStep(ctx, quotaReleaseTimeout, s.lifecycleLogger(),
+			"release_superseded_project_slot", "recovered panic releasing quota reservation",
+			[]any{"limit", store.LimitMaxAgentsPerProject, "agent_id", agentID, "claim_id", claimID},
+			func(rctx context.Context) error {
+				s.releaseProjectSlotIfIdle(rctx, agentID)
+				return nil
+			})
+	}
+}
+
+// setAgentProvisionFailed updates AppliedConfig.ProvisionFailed on the
+// persisted agent row (and the in-memory copy) using a narrow
+// UpdateAgentConfig CAS loop so concurrent config or status writes are never
+// clobbered (ptone/scion#7546).
+func (s *Server) setAgentProvisionFailed(ctx context.Context, agent *store.Agent, failed bool) error {
+	if s == nil || s.store == nil || agent == nil || agent.ID == "" {
+		return nil
+	}
+	const maxAttempts = 4
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		fresh, err := s.store.GetAgent(ctx, agent.ID)
+		if err != nil {
+			return err
+		}
+		if !failed && (fresh.AppliedConfig == nil || !fresh.AppliedConfig.ProvisionFailed) {
+			if agent.AppliedConfig != nil {
+				agent.AppliedConfig.ProvisionFailed = false
+			}
+			return nil
+		}
+		if failed && fresh.AppliedConfig != nil && fresh.AppliedConfig.ProvisionFailed {
+			if agent.AppliedConfig == nil {
+				agent.AppliedConfig = &store.AgentAppliedConfig{}
+			}
+			agent.AppliedConfig.ProvisionFailed = true
+			return nil
+		}
+		if fresh.AppliedConfig == nil {
+			fresh.AppliedConfig = &store.AgentAppliedConfig{}
+		}
+		fresh.AppliedConfig.ProvisionFailed = failed
+		version, err := s.store.UpdateAgentConfig(ctx, fresh.ID, fresh.StateVersion, fresh.AppliedConfig, fresh.PendingConfig)
+		if err == nil {
+			if agent.AppliedConfig == nil {
+				agent.AppliedConfig = &store.AgentAppliedConfig{}
+			}
+			agent.AppliedConfig.ProvisionFailed = failed
+			if agent.StateVersion == fresh.StateVersion {
+				agent.StateVersion = version
+			}
+			return nil
+		}
+		lastErr = err
+		if !errors.Is(lastErr, store.ErrVersionConflict) {
+			break
+		}
+	}
+	return lastErr
+}
+
+// clearAgentProvisionFailed clears AppliedConfig.ProvisionFailed on the
+// persisted agent row (and the in-memory copy, if non-nil) once a later
+// provision or start succeeds (ptone/scion#7546). Best-effort: logs a warning
+// on store error or exhausted retries.
+func (s *Server) clearAgentProvisionFailed(ctx context.Context, agent *store.Agent) {
+	if agent == nil || agent.AppliedConfig == nil || !agent.AppliedConfig.ProvisionFailed {
+		return
+	}
+	if err := s.setAgentProvisionFailed(ctx, agent, false); err != nil {
+		slog.Warn("ProvisionFailed: failed to clear ProvisionFailed on agent",
+			"agent_id", agent.ID, "error", err)
+	}
 }

@@ -29,6 +29,7 @@ package txdiag
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"log/slog"
 	"sync"
@@ -42,6 +43,12 @@ const (
 	queueSize           = 64
 	drainDeadline       = time.Second
 	closeMargin         = 100 * time.Millisecond
+	// connHoldMinDuration is the floor below which connection-kind hold
+	// histogram records are skipped. Sub-millisecond SQLite checkouts fall
+	// into the lowest histogram bucket (<= 1 ms) and are the highest-volume
+	// record on the single-connection serialized path (IsValid). Transaction
+	// holds (KindTx) and WARN lines are always recorded exactly.
+	connHoldMinDuration = time.Millisecond
 )
 
 // Kinds of hold.
@@ -151,9 +158,10 @@ type Monitor struct {
 
 	sites *callsites
 
-	mu      sync.Mutex // guards limiter and dropped
+	mu      sync.Mutex // guards limiter, dropped, and dbs
 	limiter map[limKey]*limState
-	dropped int64 // records dropped since the last emitted line
+	dropped int64     // records dropped since the last emitted line
+	dbs     []*sql.DB // DBs registered via OpenDB; removed on Close
 
 	queue     chan record // never closed
 	done      chan struct{}
@@ -226,6 +234,7 @@ func (m *Monitor) recorder() Recorder {
 func (m *Monitor) Close() {
 	m.closeOnce.Do(func() {
 		m.closed.Store(true)
+		m.unregisterDBs()
 		close(m.done)
 		t := time.NewTimer(drainDeadline + closeMargin)
 		defer t.Stop()
@@ -417,11 +426,12 @@ func (m *Monitor) hold(kind, outcome string, pcs []uintptr, start time.Time, beg
 	d := m.now().Sub(start)
 	over := m.cfg.HoldWarnThreshold > 0 && d >= m.cfg.HoldWarnThreshold
 	rec := m.recorder()
-	if rec == nil && !over {
+	recordMetric := rec != nil && (kind != KindConn || d >= connHoldMinDuration)
+	if !recordMetric && !over {
 		return false // nothing to record: skip resolving the op
 	}
 	op := m.op(pcs)
-	if rec != nil {
+	if recordMetric {
 		rec.RecordTxHold(context.Background(), ms(d), op, kind, outcome)
 		if st.committed {
 			rec.RecordTxCommit(context.Background(), ms(st.commitTime), op, outcome)

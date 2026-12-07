@@ -26,24 +26,26 @@ import (
 
 // ---------- MessageKind ----------
 
-// MessageKind distinguishes text from lifecycle events.
+// MessageKind distinguishes text, lifecycle events, and chat reactions.
 type MessageKind string
 
 const (
-	KindText  MessageKind = "text"
-	KindEvent MessageKind = "event"
+	KindText     MessageKind = "text"
+	KindEvent    MessageKind = "event"
+	KindReaction MessageKind = "reaction"
 )
 
 // validMessageKinds enumerates all accepted MessageKind values.
 var validMessageKinds = map[MessageKind]bool{
-	KindText:  true,
-	KindEvent: true,
+	KindText:     true,
+	KindEvent:    true,
+	KindReaction: true,
 }
 
 // ValidateMessageKind returns an error if k is not a recognised kind.
 func ValidateMessageKind(k MessageKind) error {
 	if !validMessageKinds[k] {
-		return fmt.Errorf("invalid message kind %q: must be one of: text, event", k)
+		return fmt.Errorf("invalid message kind %q: must be one of: text, event, reaction", k)
 	}
 	return nil
 }
@@ -253,8 +255,12 @@ type EventScheduleRef struct {
 // Canonical integrity-verification labels for ExternalPayload.Verified (§8.1a, §8.3; Stage 3 §4.3).
 const (
 	ExternalVerifiedScionV1                   = "scion-v1"
+	ExternalVerifiedHubToken                  = "hub-token"
+	ExternalVerifiedGitHubV1                  = "github-v1"
+	ExternalVerifiedStripeV1                  = "stripe-v1"
 	ExternalVerifiedHMACSHA256Body            = "hmac-sha256-body"
 	ExternalVerifiedGitHubHMACSHA256Projected = "github-hmac-sha256+projected"
+	ExternalVerifiedJiraHMACSHA256            = "jira-hmac-sha256"
 	ExternalVerifiedUnverified                = "unverified"
 )
 
@@ -294,6 +300,22 @@ func NewExternalPayload(verified string, body []byte) *ExternalPayload {
 	return ext
 }
 
+// NewTruncatedExternalPayload constructs an ExternalPayload for an overflow
+// body stored out of line (§8): Truncated is always true, Bytes records the
+// full original payload size (N), and Text carries up to the first 16 KiB
+// (MaxExternalPayloadInlineBytes) cut on a valid UTF-8 rune boundary.
+func NewTruncatedExternalPayload(verified string, prefix []byte, totalBytes int) *ExternalPayload {
+	if totalBytes < len(prefix) {
+		totalBytes = len(prefix)
+	}
+	return &ExternalPayload{
+		Verified:  verified,
+		Truncated: true,
+		Bytes:     totalBytes,
+		Text:      truncateUTF8Bytes(prefix, MaxExternalPayloadInlineBytes),
+	}
+}
+
 func truncateUTF8Bytes(b []byte, maxBytes int) string {
 	if maxBytes <= 0 || len(b) == 0 {
 		return ""
@@ -331,16 +353,18 @@ type EventBody struct {
 	Reason  string    `json:"reason,omitempty"`  // for delivery.failed
 	URL     string    `json:"url,omitempty"`     // for port.exposed
 
-	// Additive Stage 1 / Stage 2 / Stage 3 trigger and schedule event fields (§8.3, S2 §5.4, Stage 3 §4.3):
-	EventID    string              `json:"event_id,omitempty"`
-	FireID     string              `json:"fire_id,omitempty"`
-	EventType  string              `json:"event_type,omitempty"`
-	Source     *EventSource        `json:"source,omitempty"`
-	Trigger    *EventTriggerRef    `json:"trigger,omitempty"`
-	Schedule   *EventScheduleRef   `json:"schedule,omitempty"`
-	Attributes map[string]string   `json:"attributes,omitempty"`
-	Lists      map[string][]string `json:"lists,omitempty"`
-	External   *ExternalPayload    `json:"external_payload,omitempty"`
+	// Additive Stage 1 / Stage 2 / Stage 3 trigger and schedule event fields (§8.3, S2 §5.4, §5.7, Stage 3 §4.3):
+	EventID       string              `json:"event_id,omitempty"`
+	FireID        string              `json:"fire_id,omitempty"`
+	EventType     string              `json:"event_type,omitempty"`
+	Source        *EventSource        `json:"source,omitempty"`
+	Trigger       *EventTriggerRef    `json:"trigger,omitempty"`
+	Schedule      *EventScheduleRef   `json:"schedule,omitempty"`
+	Attributes    map[string]string   `json:"attributes,omitempty"`
+	Lists         map[string][]string `json:"lists,omitempty"`
+	TemplatedVars []string            `json:"templated_vars,omitempty"`
+	External      *ExternalPayload    `json:"external_payload,omitempty"`
+	Facts         json.RawMessage     `json:"facts,omitempty"`
 }
 
 // Validate checks that the EventBody has a valid Type.
@@ -415,6 +439,13 @@ func (m *Message) validateStructural() error {
 		}
 		if m.Intent != nil {
 			return fmt.Errorf("event message must not have intent")
+		}
+	case KindReaction:
+		if m.Intent != nil {
+			return fmt.Errorf("reaction message must not have intent")
+		}
+		if m.Event != nil {
+			return fmt.Errorf("reaction message must not have event body")
 		}
 	}
 

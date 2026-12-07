@@ -26,6 +26,7 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/permissions"
+	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 	"github.com/google/uuid"
 )
 
@@ -82,6 +83,11 @@ type Agent struct {
 	// suspended phase; UpdateAgent never writes it, and any write of a phase
 	// other than suspended or starting clears it.
 	SuspendReason string `json:"suspendReason,omitempty"`
+
+	// SuspendPolicy controls whether the agent is exempt from automatic
+	// suspension ("auto" or "never"). Written only at create (CreateAgent)
+	// and by dedicated policy setters; UpdateAgent never writes it.
+	SuspendPolicy string `json:"suspendPolicy,omitempty"`
 
 	// Runtime configuration
 	Image           string        `json:"image,omitempty"`
@@ -154,7 +160,7 @@ type Agent struct {
 	// Ownership
 	CreatedBy   string `json:"createdBy,omitempty"`
 	OwnerID     string `json:"ownerId,omitempty"`
-	MessageMode string `json:"messageMode"` // none, lineage, branch, project, hub
+	MessageMode string `json:"messageMode"` // none, owner, direct, tree, project, hub
 
 	// Ancestry chain for transitive access control.
 	// Ordered list of ancestor IDs: [root, ..., parent].
@@ -285,11 +291,15 @@ type Agent struct {
 
 	// Idle auto-suspend delivery handshake (see idle_suspend.go).
 	// LastDeliveryAt is the store-clock time an inbound item was last handed
-	// to a running/starting agent; IdleSuspendClaimUntil is the lease expiry
-	// of an in-flight idle auto-suspend. Internal bookkeeping, untagged like
-	// the start_claim_* columns; UpdateAgent and CreateAgent never write them.
-	LastDeliveryAt        *time.Time `json:"-"`
-	IdleSuspendClaimUntil *time.Time `json:"-"`
+	// to a running/starting agent; LastAttachedAt is the store-clock time an
+	// attached terminal was last reported on a running/idle shell execution
+	// container; IdleSuspendClaimUntil is the lease expiry of an in-flight
+	// idle auto-suspend. Internal bookkeeping, untagged like the
+	// start_claim_* columns; UpdateAgent and CreateAgent never write them.
+	LastDeliveryAt         *time.Time `json:"-"`
+	LastAttachedAt         *time.Time `json:"-"`
+	IdleSuspendClaimUntil  *time.Time `json:"-"`
+	AutoSuspendClaimReason string     `json:"-"`
 	// IdleSuspendClaimActive is true when MarkAgentDelivery observed an
 	// unexpired IdleSuspendClaimUntil against the store clock (storeNow) on
 	// this snapshot. Populated by MarkAgentDelivery so hub callers do not
@@ -323,15 +333,17 @@ type Agent struct {
 	// UpdateAgent never writes them (they are absent from its Ent builder
 	// chain); the only writer is UpdateAgentDeletion. See deletion_view.go
 	// for the client-facing Deletion view and the predicates.
-	DeletionState     string     `json:"-"` // "" | "deleting" | "finalizing" | "failed"
-	DeletionClaim     int64      `json:"-"` // claim epoch, bumped on every successful claim
-	DeletionLeaseAt   *time.Time `json:"-"` // lease expiry; renewed by the live engine
-	DeletionStartedAt *time.Time `json:"-"`
-	DeletionFailedAt  *time.Time `json:"-"`
-	DeletionCode      string     `json:"-"`
-	DeletionError     string     `json:"-"`
-	DeletionPrior     string     `json:"-"` // JSON DeletionPriorState
-	DeletionRequest   string     `json:"-"` // JSON DeletionRequestInfo
+	DeletionState       string     `json:"-"` // "" | "deleting" | "finalizing" | "failed" | "held"
+	DeletionClaim       int64      `json:"-"` // claim epoch, bumped on every successful claim
+	DeletionLeaseAt     *time.Time `json:"-"` // lease expiry; renewed by the live engine
+	DeletionStartedAt   *time.Time `json:"-"`
+	DeletionFailedAt    *time.Time `json:"-"`
+	DeletionCode        string     `json:"-"`
+	DeletionError       string     `json:"-"`
+	DeletionPrior       string     `json:"-"` // JSON DeletionPriorState
+	DeletionRequest     string     `json:"-"` // JSON DeletionRequestInfo
+	DeletionRetryCount  int        `json:"-"` // per-agent held-delete retry attempt count
+	DeletionNextRetryAt *time.Time `json:"-"` // next backoff-scheduled retry time for held delete
 
 	// SoftDeleteOpID is the operation ID of the soft delete that set
 	// DeletedAt ("" when the agent is live or was soft-deleted before the
@@ -461,7 +473,11 @@ type AgentAppliedConfig struct {
 	Env           map[string]string `json:"env,omitempty"`
 	Model         string            `json:"model,omitempty"`
 	ThinkingLevel *int              `json:"thinkingLevel,omitempty"`
-	Profile       string            `json:"profile,omitempty"` // Settings profile for the runtime broker
+	// ModelThinkingLevel is the thinking level the model's size alias declares
+	// (harness config model_alias_thinking_levels), recorded when the hub
+	// resolved the alias. Nil for a concrete model or an alias with no level.
+	ModelThinkingLevel *int   `json:"modelThinkingLevel,omitempty"`
+	Profile            string `json:"profile,omitempty"` // Settings profile for the runtime broker
 	// RuntimeTarget is the broker runtime target (runtime name, plus cluster
 	// context and namespace for Kubernetes) whose listing reported the agent.
 	// Recorded from heartbeats once two consecutive reports name the same
@@ -481,6 +497,10 @@ type AgentAppliedConfig struct {
 	TemplateHash         string `json:"templateHash,omitempty"`         // Content hash for cache validation
 	TemplateSourceURL    string `json:"templateSourceUrl,omitempty"`    // Template source URL at agent create time
 	TemplateSourceCommit string `json:"templateSourceCommit,omitempty"` // Template source commit SHA at agent create time
+
+	// AppDigest is the Scion Application snapshot digest last dispatched to this
+	// agent on create/start/restart (ptone/scion#11027).
+	AppDigest string `json:"appDigest,omitempty"`
 
 	// RuntimeTargetCandidate is a target reported by one heartbeat that
 	// differs from RuntimeTarget. It becomes RuntimeTarget only when the next
@@ -632,6 +652,27 @@ type AgentAppliedConfig struct {
 	// (falls back to a heuristic reconstruction at reincarnate time).
 	CreateInputs *AgentCreateInputs `json:"createInputs,omitempty"`
 
+	// GatheredAsNeededKeys records the key names (never values) of as_needed
+	// env vars and environment secrets admitted by the agent's create or
+	// reincarnation two-pass env-gather (ptone/scion#10706). Each entry maps a
+	// stored key name (canonical or broker-accepted alternative) to the
+	// canonical key name the broker asked for, matching reprovisionGatheredEnv.
+	// Plain starts, resumes and restarts re-resolve those names live from Hub
+	// storage through delivery authorization, without widening admission to
+	// unrelated as_needed items. Replaced on reincarnation/reprovision. Never
+	// emitted in API responses (MarshalJSON clears it unconditionally).
+	GatheredAsNeededKeys map[string]string `json:"gatheredAsNeededKeys,omitempty"`
+
+	// ProvisionFailed records that a provision-only create's broker provision
+	// dispatch failed, leaving the agent in phase created with nothing
+	// provisioned on the broker (ptone/scion#7546). While set on a created
+	// agent, the edit classifier treats config edits as applying directly at
+	// the first start (which provisions from scratch) instead of holding
+	// provision-rendered keys for reincarnation. Cleared when a later
+	// provision or start succeeds. Never emitted in API responses (MarshalJSON
+	// clears it unconditionally).
+	ProvisionFailed bool `json:"provisionFailed,omitempty"`
+
 	// envResponseVisible gates whether MarshalJSON includes Env. It defaults
 	// to false (unexported, zero value), which is the "never emit Env by
 	// default" choke point: any code path that serializes an
@@ -677,6 +718,46 @@ type AgentAppliedConfig struct {
 // redactMCPServersForResponse and redactServicesForResponse), matching env:
 // the entries themselves stay in the response.
 //
+// GitHubTokenPreferenceInstallation is the AppliedConfig.GitHubTokenPreference
+// value that restricts an agent to Hub-minted GitHub App installation tokens.
+const GitHubTokenPreferenceInstallation = "installation"
+
+// isRedactedResponseEnvKey reports whether key must be withheld from API
+// response views of an agent's config env. GITHUB_TOKEN is always withheld;
+// for installation-only agents, the full api.IsBlockedInstallationGitHubEnvKey
+// set is withheld as well. Non-installation agents keep user-typed GH_* keys
+// visible so edit-page echoes do not drop them.
+func isRedactedResponseEnvKey(key string, installationOnly bool) bool {
+	if installationOnly {
+		return api.IsBlockedInstallationGitHubEnvKey(key)
+	}
+	return key == "GITHUB_TOKEN"
+}
+
+// stripBlockedInstallationGitHubEnv removes all
+// api.IsBlockedInstallationGitHubEnvKey entries from cfg.Env in place. Called
+// only on the freshly copied InlineConfig inside AgentAppliedConfig.ResponseView
+// for installation-only agents so redactInlineConfigForResponse and
+// redactCreateInputsForResponse keep their two-argument canAttach chain.
+func stripBlockedInstallationGitHubEnv(cfg *api.ScionConfig) {
+	if cfg == nil || len(cfg.Env) == 0 {
+		return
+	}
+	for k := range cfg.Env {
+		if api.IsBlockedInstallationGitHubEnvKey(k) {
+			delete(cfg.Env, k)
+		}
+	}
+	if len(cfg.Env) == 0 {
+		cfg.Env = nil
+	}
+}
+
+// ResponseView returns a copy of ac for an API response. canAttach must be
+// the caller's attach-equivalent access to the agent: without it Env is
+// omitted; with it GITHUB_TOKEN is stripped (and for installation-only agents,
+// all api.IsBlockedInstallationGitHubEnvKey keys are stripped).
+//
 // CreateInputs.InlineConfig gets the same treatment as InlineConfig, through
 // a deep copy of CreateInputs (see redactCreateInputsForResponse).
 //
@@ -689,8 +770,16 @@ func (ac *AgentAppliedConfig) ResponseView(canAttach bool) *AgentAppliedConfig {
 	}
 	view := *ac
 	view.envResponseVisible = canAttach
+	view.GatheredAsNeededKeys = nil
+	view.ProvisionFailed = false
 	view.InlineConfig = redactInlineConfigForResponse(ac.InlineConfig, canAttach)
 	view.CreateInputs = redactCreateInputsForResponse(ac.CreateInputs, canAttach)
+	if ac.GitHubTokenPreference == GitHubTokenPreferenceInstallation {
+		stripBlockedInstallationGitHubEnv(view.InlineConfig)
+		if view.CreateInputs != nil {
+			stripBlockedInstallationGitHubEnv(view.CreateInputs.InlineConfig)
+		}
+	}
 	return &view
 }
 
@@ -855,12 +944,15 @@ func redactTelemetryForResponse(cfg *api.TelemetryConfig, canAttach bool) *api.T
 func (ac AgentAppliedConfig) MarshalJSON() ([]byte, error) {
 	type Alias AgentAppliedConfig
 	out := Alias(ac)
+	out.GatheredAsNeededKeys = nil
+	out.ProvisionFailed = false
 	if !ac.envResponseVisible {
 		out.Env = nil
 	} else if len(out.Env) > 0 {
+		installationOnly := ac.GitHubTokenPreference == GitHubTokenPreferenceInstallation
 		filtered := make(map[string]string, len(out.Env))
 		for k, v := range out.Env {
-			if k == "GITHUB_TOKEN" {
+			if isRedactedResponseEnvKey(k, installationOnly) {
 				continue
 			}
 			filtered[k] = v
@@ -1018,6 +1110,12 @@ const AnnotationProjectAgentsGroup = "scion.io/project-agents-group"
 // agree); readers outside pkg/hub, such as the rebuild preflight, use this
 // one.
 const AnnotationProjectActiveProfile = "scion.io/active-profile"
+
+// AnnotationProjectTelemetryEnabled is the project annotation that holds the
+// project's telemetryEnabled setting and keys its entry in GET /settings/resolved.
+// pkg/hub keeps its own literal (projectSettingTelemetryEnabled) and pins that
+// the two agree; readers outside pkg/hub, such as the CLI preflight, use this one.
+const AnnotationProjectTelemetryEnabled = "scion.io/telemetry-enabled"
 
 // IsProjectMembersGroup reports whether g is a system project members group:
 // it belongs to a project and carries either members-group marker key with
@@ -1199,6 +1297,7 @@ type Project struct {
 	GitHubInstallationID *int64                  `json:"githubInstallationId,omitempty"`
 	GitHubPermissions    *GitHubTokenPermissions `json:"githubPermissions,omitempty"`
 	GitHubAppStatus      *GitHubAppProjectStatus `json:"githubAppStatus,omitempty"`
+	GitHubExtraRepos     []GitHubExtraRepo       `json:"githubExtraRepos,omitempty"`
 
 	// Git commit attribution (used when GitHub App generates commits)
 	GitIdentity *GitIdentityConfig `json:"gitIdentity,omitempty"`
@@ -1207,6 +1306,11 @@ type Project struct {
 	// Controls which external agents may deliver messages to this project's agents.
 	CrossProjectInbound         string `json:"crossProjectInbound,omitempty"`         // none, members, any
 	CrossProjectInboundRevision int64  `json:"crossProjectInboundRevision,omitempty"` // optimistic concurrency revision
+
+	// Optimistic concurrency revision for project settings (annotations).
+	// json:"-": exposed by the project settings endpoints as "revision", not
+	// on project resource payloads.
+	SettingsRevision int64 `json:"-"`
 
 	// Computed fields (not stored, populated on read)
 	AgentCount        int    `json:"agentCount,omitempty"`
@@ -1539,6 +1643,10 @@ type BrokerCapabilities struct {
 	// with a fresh workspace after confirming it has no files for the agent.
 	// The hub refuses a forced move onto a broker without it (412).
 	AgentMoveRecreate bool `json:"agentMoveRecreate,omitempty"`
+	// AgentMoveBundle indicates the broker implements the portable
+	// workspace+$HOME bundle move endpoints (precheck, export, import) and
+	// WorkspaceSource="move-bundle" provision (ptone/scion#8960).
+	AgentMoveBundle bool `json:"agentMoveBundle,omitempty"`
 	// AttachmentDelivery indicates the broker can receive attachment
 	// deliveries: it redeems the capabilities of a message request's
 	// attachments field and writes the files into the agent's home before
@@ -1550,6 +1658,27 @@ type BrokerCapabilities struct {
 	// starting the harness (ptone/scion#8058). The hub refuses to dispatch a
 	// create carrying non-empty HomeFiles to a broker without it.
 	HomeFiles bool `json:"homeFiles,omitempty"`
+	// GitHubTokenInstallationOnly indicates the broker honours the
+	// githubTokenInstallationOnly dispatch flag by refusing broker-side host
+	// env passthrough and config/bundle injection for blocked GitHub token
+	// keys (ptone/scion#8058). The hub refuses to dispatch installation-only
+	// agents to a broker without it.
+	GitHubTokenInstallationOnly bool `json:"githubTokenInstallationOnly,omitempty"`
+	// HubGHCredentialRef indicates the broker populates githubCredentialRef
+	// on Hub-resolved gh:// skills so it resolves GH_* project PATs locally
+	// when the Hub omits DownloadToken (ptone/scion#9549).
+	HubGHCredentialRef bool `json:"hubGhCredentialRef,omitempty"`
+	// AppSnapshots indicates the broker can realize immutable Scion Application
+	// snapshot mounts and SCION_APP_* environment variables (ptone/scion#11027).
+	// The hub refuses to dispatch an app-bound project's agent to a broker
+	// without it (412 app_broker_unsupported).
+	AppSnapshots bool `json:"appSnapshots,omitempty"`
+	// SCMSkillProviders lists the non-GitHub SCM providers whose skill refs
+	// this broker resolves directly via SCMSkillResolver (e.g. "gitlab",
+	// "azuredevops", "bitbucket"; ptone/scion#1421). When scm.multi_provider is
+	// enabled, the hub refuses dispatch of an agent with a matching skill ref
+	// to a broker that does not advertise the provider.
+	SCMSkillProviders []string `json:"scmSkillProviders,omitempty"`
 	// ReprovisionEmptyPerAgent indicates the broker's reprovision reuses an
 	// empty-per-agent agent's private workspace in place (same-broker
 	// `scion reincarnate`, miller79/scion#167). The hub refuses same-broker
@@ -1587,6 +1716,11 @@ type BrokerCapabilities struct {
 	// for such a broker does the hub accept a change of a count limit to
 	// Unlimited; an older broker would keep the inherited limit.
 	UnlimitedCountLimits bool `json:"unlimitedCountLimits,omitempty"`
+	// LimitCeilings indicates the broker enforces Hub-supplied LimitCeilings
+	// (config.ClampLimits) on create, start and restart and echoes effective
+	// limits back to the Hub (ptone/scion#9371). When Hub agent_limits
+	// ceilings are configured, the Hub refuses dispatch to brokers lacking it.
+	LimitCeilings bool `json:"limitCeilings,omitempty"`
 	// ClearedResourceSubfields indicates the broker applies the resources
 	// sub-field entries of cleared_fields (resources.requests.cpu and the
 	// like, api.ResourceSubPaths) at start, so a resources edit that drops
@@ -1613,6 +1747,17 @@ type BrokerCapabilities struct {
 	// workload_identity_pool configured rather than being too old to report
 	// one. Refreshed by every heartbeat.
 	WITargetsV1 bool `json:"wiTargetsV1,omitempty"`
+	// GitSSHKey indicates the broker supports receiving ProvisionGitSSH over
+	// dispatch and using it for host-side SSH git clones without host SSH
+	// fallback (design §3.9.3, ptone/scion#1421). The Hub refuses to dispatch
+	// an SSH-remote project whose key would be sent to a broker lacking it.
+	GitSSHKey bool `json:"gitSshKey,omitempty"`
+	// CaptureHold indicates the broker honours the captureHold delete query
+	// parameter (api.CaptureHoldQueryParam) by running pre-delete trajectory
+	// harvest and returning 409 capture_pending while retaining agent files
+	// when unshipped capture remains (ptone/scion#10610). The Hub refuses
+	// non-forced captureHold deletes to a broker lacking it.
+	CaptureHold bool `json:"captureHold,omitempty"`
 	// NodeImageRegistry is the broker's SCION_IMAGE_REGISTRY: the node env
 	// layer the hub resolves this broker's dispatches with
 	// (ptone/scion#3916). It is a node configuration value, not a feature
@@ -1787,6 +1932,10 @@ type Template struct {
 	SourceURL    string `json:"sourceUrl,omitempty"`
 	SourceCommit string `json:"sourceCommit,omitempty"`
 
+	// Application management (ptone/scion#11027)
+	ManagedBy string `json:"managedBy,omitempty"` // "app" when owned by a bound Scion Application; "" otherwise
+	AppSlug   string `json:"appSlug,omitempty"`   // Original app slug when renamed at install
+
 	// Timestamps
 	Created time.Time `json:"created"`
 	Updated time.Time `json:"updated"`
@@ -1871,10 +2020,15 @@ type HarnessConfig struct {
 	BuiltImage string `json:"builtImage,omitempty"`
 
 	// Ownership
-	OwnerID   string `json:"ownerId,omitempty"`
-	CreatedBy string `json:"createdBy,omitempty"`
-	UpdatedBy string `json:"updatedBy,omitempty"`
-	SourceURL string `json:"sourceUrl,omitempty"`
+	OwnerID      string `json:"ownerId,omitempty"`
+	CreatedBy    string `json:"createdBy,omitempty"`
+	UpdatedBy    string `json:"updatedBy,omitempty"`
+	SourceURL    string `json:"sourceUrl,omitempty"`
+	SourceCommit string `json:"sourceCommit,omitempty"`
+
+	// Application management (ptone/scion#11027)
+	ManagedBy string `json:"managedBy,omitempty"` // "app" when owned by a bound Scion Application; "" otherwise
+	AppSlug   string `json:"appSlug,omitempty"`   // Original app slug when renamed at install
 
 	// Timestamps
 	Created time.Time `json:"created"`
@@ -1890,18 +2044,20 @@ const HarnessConfigLayoutBlobs = TemplateLayoutBlobs
 
 // HarnessConfigData holds the harness-specific configuration details.
 type HarnessConfigData struct {
-	Harness          string                           `json:"harness,omitempty"`
-	Image            string                           `json:"image,omitempty"`
-	User             string                           `json:"user,omitempty"`
-	Model            string                           `json:"model,omitempty"`
-	Args             []string                         `json:"args,omitempty"`
-	Env              map[string]string                `json:"env,omitempty"`
-	AuthSelectedType string                           `json:"authSelectedType,omitempty"`
-	Secrets          []api.RequiredSecret             `json:"secrets,omitempty"`
-	ModelAliases     map[string]string                `json:"modelAliases,omitempty"`
-	NoAuthBehavior   string                           `json:"noAuthBehavior,omitempty"`
-	AuthMeta         *api.HarnessAuthMetadata         `json:"authMeta,omitempty"`
-	Capabilities     *api.HarnessAdvancedCapabilities `json:"capabilities,omitempty"`
+	Harness                  string                           `json:"harness,omitempty"`
+	Image                    string                           `json:"image,omitempty"`
+	User                     string                           `json:"user,omitempty"`
+	Model                    string                           `json:"model,omitempty"`
+	Args                     []string                         `json:"args,omitempty"`
+	Env                      map[string]string                `json:"env,omitempty"`
+	AuthSelectedType         string                           `json:"authSelectedType,omitempty"`
+	Secrets                  []api.RequiredSecret             `json:"secrets,omitempty"`
+	ModelAliases             map[string]string                `json:"modelAliases,omitempty"`
+	ModelAliasThinkingLevels map[string]int                   `json:"modelAliasThinkingLevels,omitempty"`
+	NoAuthBehavior           string                           `json:"noAuthBehavior,omitempty"`
+	AuthMeta                 *api.HarnessAuthMetadata         `json:"authMeta,omitempty"`
+	Capabilities             *api.HarnessAdvancedCapabilities `json:"capabilities,omitempty"`
+	Usage                    *api.HarnessUsageCapabilities    `json:"usage,omitempty"`
 }
 
 // HarnessConfigStatus constants
@@ -1985,10 +2141,17 @@ type User struct {
 	// changes. Nil for session and PAT issuance.
 	IssuerDelegationID *string `json:"-"`
 
-	// Timestamps
-	Created   time.Time `json:"created"`
-	LastLogin time.Time `json:"lastLogin,omitzero"`
-	LastSeen  time.Time `json:"lastSeen,omitzero"`
+	// SCIM 2.0 provisioning metadata. Store-internal: never serialized
+	// (like IssuerDelegationID). Only human rows carry them.
+	SCIMExternalID string `json:"-"`
+	SCIMManaged    bool   `json:"-"`
+
+	// Timestamps. Updated is the time of the latest store write; the store
+	// sets it and ignores a caller's value, and it is never serialized.
+	Created   time.Time  `json:"created"`
+	Updated   *time.Time `json:"-"`
+	LastLogin time.Time  `json:"lastLogin,omitzero"`
+	LastSeen  time.Time  `json:"lastSeen,omitzero"`
 }
 
 // IsTestFixture reports whether u is a hub-issued member-tier test fixture
@@ -2015,6 +2178,12 @@ func (u *User) IsHumanKind() bool {
 // IsFederated reports whether u is a federated account (kind federated).
 func (u *User) IsFederated() bool {
 	return u != nil && u.Kind == UserKindFederated
+}
+
+// IsFederatedWorkload reports whether u is a federated workload account
+// (kind federated with a workload marker in FederatedEmail).
+func (u *User) IsFederatedWorkload() bool {
+	return u.IsFederated() && u.FederatedEmail != nil && IsFederatedWorkloadMarker(*u.FederatedEmail)
 }
 
 // IsTestIdentity reports whether u is any hub-issued test identity: every
@@ -2437,20 +2606,83 @@ const (
 // choke point.
 const (
 	MessageModeNone    = "none"    // Sealed: no message-plane delivery except super-admin (D6)
-	MessageModeLineage = "lineage" // Ancestry users + project owners only; zero agent-to-agent edges (D4)
-	MessageModeBranch  = "branch"  // Ancestry users + project owners + direct parent/child agents (both must be branch mode)
-	MessageModeProject = "project" // Bidirectional with all agents and users in project (default; matches pre-mode behavior)
+	MessageModeOwner   = "owner"   // Owner (origin user) + project owners only; zero agent-to-agent edges
+	MessageModeDirect  = "direct"  // Direct plus owner: owner + direct parent/child agents (direct/tree)
+	MessageModeTree    = "tree"    // Tree plus owner: owner + agents in the same creation tree
+	MessageModeProject = "project" // Bidirectional with all agents and users in project (default)
 	MessageModeHub     = "hub"     // Project messaging plus permitted agents in other projects on this Hub
 )
 
-// IsValidMessageMode returns true if mode is one of the five valid message modes.
+var messageModes = []string{
+	MessageModeNone,
+	MessageModeOwner,
+	MessageModeDirect,
+	MessageModeTree,
+	MessageModeProject,
+	MessageModeHub,
+}
+
+// MessageModes returns a copy of all valid message modes in canonical order.
+func MessageModes() []string {
+	out := make([]string, len(messageModes))
+	copy(out, messageModes)
+	return out
+}
+
+// IsValidMessageMode returns true if mode is one of the six valid message modes.
 func IsValidMessageMode(mode string) bool {
 	switch mode {
-	case MessageModeNone, MessageModeLineage, MessageModeBranch, MessageModeProject, MessageModeHub:
+	case MessageModeNone, MessageModeOwner, MessageModeDirect, MessageModeTree, MessageModeProject, MessageModeHub:
 		return true
 	default:
 		return false
 	}
+}
+
+// IsNarrowMessageMode returns true if mode is one of the narrow modes
+// (owner, direct, tree) that admit only the origin owner on the user path
+// and do not auto-join group conversations.
+func IsNarrowMessageMode(mode string) bool {
+	switch mode {
+	case MessageModeOwner, MessageModeDirect, MessageModeTree:
+		return true
+	default:
+		return false
+	}
+}
+
+// Agent suspend policy values. Default is "auto".
+const (
+	SuspendPolicyAuto  = "auto"  // Default: eligible for idle and stalled auto-suspend
+	SuspendPolicyNever = "never" // Exempt from idle and stalled auto-suspend
+)
+
+// IsValidSuspendPolicy returns true if policy is a recognized suspend policy value.
+func IsValidSuspendPolicy(policy string) bool {
+	switch policy {
+	case SuspendPolicyAuto, SuspendPolicyNever:
+		return true
+	default:
+		return false
+	}
+}
+
+// RunningNeverSuspendCount is the per-(project, runtime broker) count of
+// non-deleted running agents with suspend_policy = "never", reported by the
+// scion.hub.never_suspend_agents gauge.
+type RunningNeverSuspendCount struct {
+	ProjectID       string
+	RuntimeBrokerID string
+	Count           int64
+}
+
+// NeverSuspendAgentSummary is the narrow row projection returned by
+// ListNeverSuspendAgents for admin quota usage views.
+type NeverSuspendAgentSummary struct {
+	ID        string
+	ProjectID string
+	CreatedBy string
+	Created   time.Time
 }
 
 // CrossProjectInbound policy values define which external agents may deliver
@@ -2659,6 +2891,11 @@ const (
 	// @mention). It is saved to the thread but no agent was given it, so it
 	// must not read as "dispatched". Terminal: nothing retries it.
 	MessageDispatchNoRecipient = "no_recipient"
+	// MessageDispatchNotApplicable marks a message row recorded in conversation
+	// history that was intentionally never meant for live agent delivery (for
+	// example a comment-free decision confirmation where the agent has already
+	// acted on the answer). Terminal: nothing dispatches, delivers, or fails it.
+	MessageDispatchNotApplicable = "not_applicable"
 	// MessageDispatchDelivering marks a row bound to one deliver-message
 	// flush over the recipient's conduit session (delivery_id), between
 	// the hub's bind and the agent's answer (design
@@ -2683,13 +2920,43 @@ const (
 	MessageNotReachedNoSession = "no_session"
 )
 
+// HoldQueueMode selects how PrepareOrHoldMessage queues behind an existing
+// agent_delivery_holds marker.
+type HoldQueueMode int
+
+const (
+	// HoldQueueModeAny (Conduit delivery path) queues behind any active hold
+	// marker (session or ready), preserving the ready kind when ready rows are
+	// held and otherwise recording a session hold (hold_kind IS NULL).
+	HoldQueueModeAny HoldQueueMode = iota
+	// HoldQueueModeReadyOnly (non-Conduit / exec delivery path) only queues
+	// behind a ready hold or an active zero-count redrive drain (never behind
+	// a session-only marker that exec redrive cannot claim), and always
+	// records hold_kind="ready".
+	HoldQueueModeReadyOnly
+)
+
 // PrepareOrHoldResult reports what PrepareOrHoldMessage recorded on a row
 // before broker dispatch.
 type PrepareOrHoldResult struct {
 	Held         bool
 	HoldUntil    *time.Time
 	HoldLaunchID string
+	HoldKind     string
 }
+
+// MessageHoldKind values stored in messages.hold_kind (ptone/scion#10319,
+// ptone/scion#8363, ptone/scion#9593). Empty (SQL NULL) represents the original
+// Conduit session hold; "ready" holds a message until the agent's harness
+// becomes ready (AcceptsInput); "suspended" queues a message for an
+// auto-suspending or suspended agent until it resumes and becomes ready.
+const (
+	MessageHoldKindSession                = ""
+	MessageHoldKindReady                  = "ready"
+	MessageHoldKindSuspended              = "suspended"
+	MessageHoldFailReasonReadyTimeout     = "agent did not become ready"
+	MessageHoldFailReasonSuspendedTimeout = "agent remained suspended past message queue TTL"
+)
 
 // HoldMessageParams carries the inputs for HoldMessageAwaitingSession's
 // atomic compare-and-set transition into awaiting_session.
@@ -2699,6 +2966,70 @@ type HoldMessageParams struct {
 	MaxProofAge time.Duration
 	HoldTTL     time.Duration
 	MaxHeld     int
+	// HoldKind selects the hold reason: "" (MessageHoldKindSession, default)
+	// requires a fresh no_session proof on a dispatched row; "ready"
+	// (MessageHoldKindReady) holds a pending or dispatched row awaiting
+	// harness readiness without requiring a Conduit no_session proof.
+	HoldKind string
+	// DeliveryOutcome, when non-empty, is persisted alongside the hold transition.
+	DeliveryOutcome string
+	// RebindLaunchID, when true (proof-free holds), refreshes hold_launch_id to
+	// the agent's current RunID even if an earlier RunID was stamped before a
+	// suspend/restart cycle (ptone/scion#9593).
+	RebindLaunchID bool
+}
+
+// DeliveryOutcome is the parsed JSON stored in messages.delivery_outcome
+// (design §3.3, §3.7).
+type DeliveryOutcome struct {
+	Outcome  string `json:"outcome,omitempty"`
+	Stage    string `json:"stage,omitempty"`
+	Verified *bool  `json:"verified,omitempty"`
+	Verify   string `json:"verify,omitempty"`
+	Attempts int    `json:"attempts,omitempty"`
+}
+
+// Derived coarse delivery status values (design §3.7, ptone/scion#10525).
+const (
+	DeliveryStatusAccepted      = "accepted"
+	DeliveryStatusDelivered     = "delivered"
+	DeliveryStatusUnconfirmed   = "unconfirmed"
+	DeliveryStatusFailed        = "failed"
+	DeliveryStatusDeferred      = "deferred"
+	DeliveryStatusNotApplicable = "not_applicable"
+)
+
+// DeriveDeliveryStatus maps a stored dispatch_state to the coarse
+// deliveryStatus vocabulary (design §3.7, ptone/scion#10525). Returns "" for
+// empty or unknown dispatch_state.
+func DeriveDeliveryStatus(dispatchState string) string {
+	switch dispatchState {
+	case MessageDispatchPending, MessageDispatchDispatched, MessageDispatchDelivering,
+		MessageDispatchAwaitingSession:
+		return DeliveryStatusAccepted
+	case MessageDispatchDelivered:
+		return DeliveryStatusDelivered
+	case MessageDispatchPartial:
+		return DeliveryStatusUnconfirmed
+	case MessageDispatchFailed, MessageDispatchNoRecipient:
+		return DeliveryStatusFailed
+	case MessageDispatchDeferred:
+		return DeliveryStatusDeferred
+	case MessageDispatchNotApplicable:
+		return DeliveryStatusNotApplicable
+	default:
+		return ""
+	}
+}
+
+// DeriveMessageDeliveryStatus is DeriveDeliveryStatus for a stored message of
+// msgType. A reaction history row has no recipient by construction
+// (no_recipient), so it carries no delivery status instead of "failed".
+func DeriveMessageDeliveryStatus(msgType, dispatchState string) string {
+	if msgType == messages.TypeReaction && dispatchState == MessageDispatchNoRecipient {
+		return ""
+	}
+	return DeriveDeliveryStatus(dispatchState)
 }
 
 // DeliveryOutcomeUnknownPartial is the delivery_outcome stored when a row
@@ -2839,6 +3170,10 @@ const (
 	// artifact and the granter asked for the user to be told
 	// (ptone/scion#5145). ResourceType is NotificationResourceArtifact.
 	NotificationKindArtifactGrant = "artifact_grant"
+	// NotificationKindArtifactReviewRequest: a user was asked to review an
+	// artifact, or a reviewer dismissed a review request (ptone/scion#9296).
+	// ResourceType is NotificationResourceArtifact.
+	NotificationKindArtifactReviewRequest = "artifact_review_request"
 	// NotificationKindArtifactReviewSummary: a review of a user's artifact
 	// was finalized by a reviewer other than the owner whom the finalize
 	// request admitted to submit it (ptone/scion#6853). The artifact's owner is the only recipient.
@@ -2863,6 +3198,16 @@ const (
 	// NotificationResourceDecisions and ResourceID stores the previous
 	// waiting count P as a decimal string ("0" when cleared).
 	NotificationKindDecisionsWaiting = "decisions_waiting"
+	// NotificationKindTriggerFireFailed: a trigger fire reached a failing
+	// outcome (failed, refused, expired, or opt-in skipped / project cap)
+	// and notified the definition's creator or delegating user (Stage 2 §10).
+	// ResourceType is NotificationResourceTrigger and ResourceID is the
+	// trigger UUID.
+	NotificationKindTriggerFireFailed = "trigger_fire_failed"
+	// NotificationKindBudgetThreshold: a raw-token usage budget crossed a soft
+	// (50%, 80%) or hard (100%) threshold. ResourceType is
+	// NotificationResourceBudget and ResourceID is the usage_budget_state UUID.
+	NotificationKindBudgetThreshold = "budget_threshold"
 )
 
 // Notification.ResourceType values.
@@ -2874,6 +3219,10 @@ const (
 	// NotificationResourceDecisions: ResourceID is the coalesced waiting
 	// decision count string for NotificationKindDecisionsWaiting.
 	NotificationResourceDecisions = "decisions"
+	// NotificationResourceTrigger: ResourceID is a trigger id.
+	NotificationResourceTrigger = "trigger"
+	// NotificationResourceBudget: ResourceID is a usage_budget_state UUID.
+	NotificationResourceBudget = "usage_budget"
 )
 
 // Notification.Status values of NotificationKindArtifactGrant rows.
@@ -2881,6 +3230,9 @@ const (
 	// NotificationStatusArtifactReviewRequested: the user was given review
 	// access and asked to review the artifact.
 	NotificationStatusArtifactReviewRequested = "ARTIFACT_REVIEW_REQUESTED"
+	// NotificationStatusArtifactReviewDismissed: the requested reviewer
+	// dismissed the review request (ptone/scion#9296).
+	NotificationStatusArtifactReviewDismissed = "ARTIFACT_REVIEW_DISMISSED"
 	// NotificationStatusArtifactShared: the user was given view, edit or
 	// manage access to the artifact.
 	NotificationStatusArtifactShared = "ARTIFACT_SHARED"
@@ -2898,6 +3250,17 @@ const NotificationStatusSecretPending = "SECRET_PENDING"
 // NotificationStatusDecisionsWaiting is the Status of a
 // NotificationKindDecisionsWaiting row.
 const NotificationStatusDecisionsWaiting = "DECISIONS_WAITING"
+
+// NotificationStatusTriggerFireFailed is the Status of a
+// NotificationKindTriggerFireFailed row (Stage 2 §10).
+const NotificationStatusTriggerFireFailed = "TRIGGER_FIRE_FAILED"
+
+// Notification.Status values of NotificationKindBudgetThreshold rows.
+const (
+	NotificationStatusBudgetWarn50    = "BUDGET_WARN_50"
+	NotificationStatusBudgetWarn80    = "BUDGET_WARN_80"
+	NotificationStatusBudgetExhausted = "BUDGET_EXHAUSTED"
+)
 
 // MatchesActivity returns true if the given activity matches any of the subscription's
 // trigger activities. Comparison is case-insensitive.
@@ -3097,6 +3460,10 @@ type EnvVar struct {
 
 	// Ownership
 	CreatedBy string `json:"createdBy,omitempty"`
+
+	// Application management (ptone/scion#11027)
+	ManagedBy string `json:"managedBy,omitempty"` // "app" when owned by a bound Scion Application; "" otherwise
+	AppSlug   string `json:"appSlug,omitempty"`   // Original app key when renamed at install
 }
 
 // Secret represents a secret stored in the Hub database.
@@ -3113,8 +3480,8 @@ type Secret struct {
 	SecretRef string `json:"secretRef,omitempty"` // External secret reference
 
 	// Type and Target
-	SecretType string `json:"type"`             // environment, variable, file (default: environment)
-	Target     string `json:"target,omitempty"` // Projection target: env var name, json key, or file path
+	SecretType string `json:"type"`             // environment, file, on_demand (default: environment)
+	Target     string `json:"target,omitempty"` // Projection target: env var name or file path (omitted for on_demand)
 
 	// Scope
 	Scope   string `json:"scope"`   // user, project, runtime_broker
@@ -3149,8 +3516,8 @@ type SecretMetaUpdate struct {
 // SecretType constants define how a secret is projected into the agent container.
 const (
 	SecretTypeEnvironment = "environment" // Injected as environment variable (default)
-	SecretTypeVariable    = "variable"    // Written to ~/.scion/secrets.json for programmatic access
 	SecretTypeFile        = "file"        // Written to a file at the specified Target path
+	SecretTypeOnDemand    = "on_demand"   // Never injected at start; read explicitly by agents via CLI/runtime API
 	SecretTypeInternal    = "internal"    // Hub-internal infrastructure key; never projected into agent environments
 )
 
@@ -3203,6 +3570,10 @@ type Group struct {
 	// Ownership
 	CreatedBy string `json:"createdBy,omitempty"`
 	OwnerID   string `json:"ownerId,omitempty"`
+
+	// SCIM 2.0 provisioning metadata. Store-internal: never serialized.
+	SCIMExternalID string `json:"-"`
+	SCIMManaged    bool   `json:"-"`
 
 	// Fixture is the creation-time test-identity provenance stamp. It is
 	// written only at create, from the hub's server-side resolution
@@ -3572,6 +3943,32 @@ func (t *UserAccessToken) ValidateBoundary() error {
 // UATPrefix is the token prefix that distinguishes UATs from other token types.
 const UATPrefix = "scion_pat_"
 
+// SCIM bearer token constants.
+const (
+	// SCIMTokenPrefix distinguishes SCIM provisioning bearer tokens from PATs
+	// and other credential kinds so UnifiedAuthMiddleware always isolates them.
+	SCIMTokenPrefix = "scion_scim_"
+	// SCIMTokenDefaultExpiry is the default SCIM token lifetime when omitted.
+	SCIMTokenDefaultExpiry = 90 * 24 * time.Hour
+)
+
+// SCIMToken represents a bearer token issued for SCIM 2.0 identity provisioning.
+// KeyHash holds the SHA-256 hex digest of the raw token and is tagged json:"-"
+// so it is never exposed in serialized responses.
+type SCIMToken struct {
+	ID        string     `json:"id"`
+	Name      string     `json:"name"`
+	Prefix    string     `json:"prefix"`
+	KeyHash   string     `json:"-"`
+	CreatedBy string     `json:"createdBy,omitempty"`
+	Created   time.Time  `json:"created"`
+	ExpiresAt *time.Time `json:"expiresAt,omitempty"`
+	LastUsed  *time.Time `json:"lastUsed,omitempty"`
+	Revoked   bool       `json:"revoked"`
+	RevokedAt *time.Time `json:"revokedAt,omitempty"`
+	RevokedBy string     `json:"revokedBy,omitempty"`
+}
+
 // UAT scope constants define the allowed capability scopes. Stale legacy
 // constants are retained for old stored-token metadata, but UATValidScopes below
 // is registry-derived and controls newly-created tokens.
@@ -3758,7 +4155,6 @@ type Message struct {
 	AgentID        string    `json:"agentId"` // The agent involved (sender or recipient)
 	GroupID        string    `json:"groupId,omitempty"`
 	Channel        string    `json:"channel,omitempty"`
-	ThreadID       string    `json:"threadId,omitempty"`
 	ConversationID string    `json:"conversationId,omitempty"`
 	CreatedAt      time.Time `json:"createdAt"`
 	// Cross-project provenance (Phase 2, D4).
@@ -3778,28 +4174,109 @@ type Message struct {
 	// DispatchState tracks cross-node delivery of the message to the broker:
 	// pending|dispatched|failed. The message row is its own durable dispatch
 	// intent (design §5.2/§6.1).
-	DispatchState         string     `json:"dispatchState,omitempty"`
-	DispatchedAt          *time.Time `json:"dispatchedAt,omitempty"`
-	DispatchFailureReason *string    `json:"dispatchFailureReason,omitempty"`
+	DispatchState         string           `json:"dispatchState,omitempty"`
+	DispatchedAt          *time.Time       `json:"dispatchedAt,omitempty"`
+	DeliveredAt           *time.Time       `json:"deliveredAt,omitempty"`
+	DeliveringAt          *time.Time       `json:"deliveringAt,omitempty"`
+	DeliveryOutcome       *DeliveryOutcome `json:"deliveryOutcome,omitempty"`
+	DeliveryStatus        string           `json:"deliveryStatus,omitempty"`
+	DispatchFailureReason *string          `json:"dispatchFailureReason,omitempty"`
 
-	// Hold-until-session re-drive fields (ptone/scion#7881). Internal store
-	// fields only — never serialized to API, history, or SSE responses.
+	// Hold-until-session re-drive fields (ptone/scion#7881, #10319). Internal
+	// store fields only — never serialized to API, history, or SSE responses.
 	HoldUntil        *time.Time `json:"-"`
 	HoldLaunchID     string     `json:"-"`
+	HoldKind         string     `json:"-"`
 	NotReached       string     `json:"-"`
 	NotReachedAt     *time.Time `json:"-"`
 	ScheduledEventID string     `json:"-"`
+	TriggerFireID    string     `json:"-"`
+	// ChatV2Origin records that the row was created by the chat-v2 send path
+	// (sendAgentRouted) so held-message redrive can translate @mentions without
+	// consulting ThreadID (ptone/scion#9633). Internal store field only.
+	ChatV2Origin bool `json:"-"`
+
+	// FanoutCopy marks TypeMention fan-out copies that share a conversation
+	// with their primary message so conversation listings can exclude
+	// duplicates while keeping sole-copy mention rows visible (ptone/scion#8303).
+	// Internal store field only — never serialized.
+	FanoutCopy bool `json:"-"`
+
+	// FanoutPrimaryID links a FanoutCopy=true row to its primary message ID so
+	// retention purges can promote a surviving copy (and reparent remaining
+	// siblings) instead of stranding hidden copies (ptone/scion#10862).
+	// Internal store field only — never serialized.
+	FanoutPrimaryID string `json:"-"`
 
 	// ConversationSeq is the commit-ordered per-conversation sequence number
 	// allocated in CreateMessage (ptone/scion#8136). Internal store field only;
 	// API responses expose opaque cursors instead.
 	ConversationSeq int64 `json:"-"`
 
+	// SkipConversationActivity tells CreateMessage to allocate conversation_seq
+	// without advancing conversations.last_activity_at or clearing archived_at
+	// (ptone/scion#1039). Internal store field only — never serialized.
+	SkipConversationActivity bool `json:"-"`
+
 	// DeferredAttachments is never stored. For a deferred message, the
 	// conversation messages route lists its attachments stored as
 	// artifacts here, to a reader only, so catch-up can say they were not
 	// delivered (ptone/scion#4596).
 	DeferredAttachments []DeferredAttachment `json:"deferredAttachments,omitempty"`
+
+	// Attachments lists the attachments of the message the caller may read,
+	// filled on read routes only. Never persisted (ptone/scion#9579, #3672).
+	Attachments []MessageAttachment `json:"attachments,omitempty"`
+
+	// Reactions summarises reactions on the message (ptone/scion#1039).
+	// Filled on read routes only. Never persisted.
+	Reactions *MessageReactions `json:"reactions,omitempty"`
+
+	// ReactionEvent describes a TypeReaction row (ptone/scion#1039).
+	// Filled on read routes only. Never persisted.
+	ReactionEvent *ReactionEventView `json:"reactionEvent,omitempty"`
+
+	// EditedAt is the timestamp when the message was last edited (from
+	// webchat_message_ext). Filled on canonical read routes only so callers
+	// (including agents comparing reactedAt with editedAt, design §3.1 D6)
+	// can tell whether a message was edited. Never persisted.
+	EditedAt *time.Time `json:"editedAt,omitempty"`
+}
+
+// MessageReactions summarises reactions on a message (ptone/scion#1039).
+type MessageReactions struct {
+	Rev   int64             `json:"rev"`
+	Items []ReactionSummary `json:"items"`
+}
+
+// ReactionSummary summarises one emoji's reactions on a message.
+type ReactionSummary struct {
+	Emoji  string              `json:"emoji"`
+	Name   string              `json:"name"`
+	Count  int                 `json:"count"`
+	Mine   bool                `json:"mine,omitempty"`
+	Actors []ReactionActorView `json:"actors"`
+}
+
+// ReactionActorView identifies one actor who reacted with a given emoji.
+type ReactionActorView struct {
+	Kind      string    `json:"kind"`
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	ReactedAt time.Time `json:"reactedAt"`
+}
+
+// ReactionEventView describes a hub-minted reaction history row.
+type ReactionEventView struct {
+	Op              string `json:"op"`
+	Emoji           string `json:"emoji"`
+	Name            string `json:"name"`
+	TargetMessageID string `json:"targetMessageId"`
+	TargetSender    string `json:"targetSender,omitempty"`
+	// TargetSenderName is the display name of a user target sender; empty for
+	// an agent sender (whose slug is its name) or an unresolvable user.
+	TargetSenderName string `json:"targetSenderName,omitempty"`
+	TargetExcerpt    string `json:"targetExcerpt,omitempty"`
 }
 
 // DeferredAttachment names one attachment of a deferred message: its
@@ -3807,6 +4284,19 @@ type Message struct {
 type DeferredAttachment struct {
 	Name string `json:"name"`
 	Size int64  `json:"size"`
+}
+
+// MessageAttachment describes one attachment of a message returned on
+// message and conversation read routes (ptone/scion#9579, #3672).
+type MessageAttachment struct {
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	Size        int64    `json:"size"`
+	ContentType string   `json:"contentType"`
+	SHA256      string   `json:"sha256,omitempty"`
+	Ref         string   `json:"ref,omitempty"`
+	Source      string   `json:"source,omitempty"`
+	PublishedAs []string `json:"publishedAs,omitempty"`
 }
 
 // MessageFilter defines query parameters for listing messages.
@@ -3828,24 +4318,26 @@ type MessageFilter struct {
 	// the sender_id UUID column), this matches the human-readable
 	// sender label. Useful for finding messages from agents that were
 	// persisted before SenderID was reliably populated.
-	Sender         string
-	OnlyUnread     bool      // Only unread messages
-	Type           string    // Filter by message type
-	ExcludeType    string    // Exclude a message type (e.g. mention fan-out copies)
-	Channel        string    // Filter by channel (e.g. "web", "discord")
-	ThreadID       string    // Filter by thread_id (wave-2 conversation key)
-	ConversationID string    // Filter by conversation_id (S4 conversation model)
-	Before         time.Time // Upper bound for created_at (exclusive)
-	After          time.Time // Lower bound for created_at (exclusive)
+	Sender       string
+	OnlyUnread   bool     // Only unread messages
+	Type         string   // Filter by message type
+	ExcludeTypes []string // Exclude message types (e.g. mention fan-out copies, reaction history rows)
+	// ExcludeFanoutCopies hides TypeMention fan-out copies that share a
+	// conversation with their primary message (fanout_copy = true), while
+	// keeping sole-copy mention rows visible (ptone/scion#8303).
+	ExcludeFanoutCopies bool
+	Channel             string    // Filter by channel (e.g. "web", "discord")
+	ConversationID      string    // Filter by conversation_id (S4 conversation model)
+	Before              time.Time // Upper bound for created_at (exclusive)
+	After               time.Time // Lower bound for created_at (exclusive)
 }
 
-// LatestMessageOptions narrows the per-key latest-message lookups
-// (LatestMessagesByThreadIDs, LatestMessagesByConversationIDs). Each field
-// has the meaning of the MessageFilter field of the same name; empty fields
-// do not filter.
+// LatestMessageOptions narrows the per-conversation latest-message lookup
+// (LatestMessagesByConversationIDs). Each field has the meaning of the
+// MessageFilter field of the same name; empty fields do not filter.
 type LatestMessageOptions struct {
-	Channel     string // Only messages on this channel
-	ExcludeType string // Ignore messages of this type
+	Channel      string   // Only messages on this channel
+	ExcludeTypes []string // Ignore messages of these types
 }
 
 // ConversationFeedFilter selects which messages in a conversation a feed query returns.
@@ -3926,12 +4418,35 @@ type MessageAddressee struct {
 	FailureReason *string `json:"failureReason,omitempty"`
 }
 
+// ArchivedFilter controls whether archived conversations are excluded,
+// included, or exclusively returned by list queries.
+type ArchivedFilter string
+
+const (
+	// ArchivedExclude omits archived conversations (the default when empty).
+	ArchivedExclude ArchivedFilter = "exclude"
+	// ArchivedInclude returns both active and archived conversations.
+	ArchivedInclude ArchivedFilter = "include"
+	// ArchivedOnly returns only archived conversations.
+	ArchivedOnly ArchivedFilter = "only"
+)
+
+// ArchivePredicate carries optional row-level conditions evaluated inside
+// SetConversationArchived's predicated UPDATE.
+type ArchivePredicate struct {
+	// InactiveBefore, when non-nil, requires last_activity_at < *InactiveBefore
+	// so bulk archive does not archive a conversation that became active
+	// concurrently.
+	InactiveBefore *time.Time
+}
+
 // ConversationFilter defines query parameters for listing conversations.
 type ConversationFilter struct {
 	ProjectID  string
 	Kind       string
 	Surface    string
 	DriftState string
+	Archived   ArchivedFilter // "" or "exclude" (default) | "include" | "only"
 }
 
 // =============================================================================
@@ -4029,6 +4544,7 @@ type ScheduledEvent struct {
 	FiredAt    *time.Time `json:"firedAt,omitempty"`
 	Error      string     `json:"error,omitempty"`
 	ScheduleID string     `json:"scheduleId,omitempty"` // FK to schedules.id for recurring schedule fires
+	Manual     bool       `json:"manual,omitempty"`     // True when triggered via "Run now" on a recurring schedule
 
 	// InitiatorAttribution is set at authoring time (one-shot create) or
 	// copied from the parent schedule at each recurrence (E.2b). See the
@@ -4066,12 +4582,13 @@ const (
 // the outcome group (FinishedAt, Outcome, ExitCode, DurationMS, OutputBytes)
 // is fixed at insert.
 type ScheduledExecRun struct {
-	EventID       string // non-empty for schedule-owned runs; empty for trigger-owned runs
-	FireID        string // non-empty for trigger-owned runs; empty for schedule-owned runs
-	ScheduleID    string // empty for a one-shot event or a trigger-owned run
-	OverlapKey    string // overlap scope ("schedule:<id>" or "trigger:<id>")
-	ProjectID     string
-	TargetAgentID string
+	EventID              string // non-empty for schedule-owned runs; empty for trigger-owned runs
+	FireID               string // non-empty for trigger-owned runs; empty for schedule-owned runs
+	ExpectedFireAttempts *int   `json:"-"` // optional attempt fence for trigger-owned firing->fired CAS (ptone/scion#10607)
+	ScheduleID           string // empty for a one-shot event or a trigger-owned run
+	OverlapKey           string // overlap scope ("schedule:<id>" or "trigger:<id>:<action_index>")
+	ProjectID            string
+	TargetAgentID        string
 
 	InitiatorPrincipalKind  string
 	InitiatorPrincipalID    string
@@ -4182,6 +4699,9 @@ type ScheduledExecRunFinish struct {
 	// firing or fired, along with trigger counters and subject-claim release.
 	FireStatus string
 	FireError  string
+	// ReleasedClaims, when non-nil, receives the number of active trigger
+	// subject claims released by FinishScheduledExecRun when the CAS wins.
+	ReleasedClaims *int
 }
 
 // ScheduledEventSort constants for ordering ListScheduledEvents results.
@@ -4296,6 +4816,8 @@ type ScheduleFilter struct {
 	// LastRunStatus, when set, keeps only schedules whose most recent run
 	// ended with this status (ScheduleRunSuccess, ScheduleRunError, or ScheduleRunSkipped).
 	LastRunStatus string
+	// CreatedBy, when set, keeps only schedules whose CreatedBy matches this ID.
+	CreatedBy string
 	// InitiatorAgentID, when set, keeps only rows whose current initiator
 	// principal is this agent with a recorded attribution (version 1 or
 	// later, credential kind neither empty nor legacy_unknown). It matches
@@ -4500,30 +5022,42 @@ type GitIdentityConfig struct {
 
 // MaintenanceOperation represents a registered maintenance operation or migration.
 type MaintenanceOperation struct {
-	ID          string     `json:"id"`
-	Key         string     `json:"key"`
-	Title       string     `json:"title"`
-	Description string     `json:"description"`
-	Category    string     `json:"category"` // "migration" or "operation"
-	Status      string     `json:"status"`   // pending, running, completed, failed
-	CreatedAt   time.Time  `json:"createdAt"`
-	StartedAt   *time.Time `json:"startedAt,omitempty"`
-	CompletedAt *time.Time `json:"completedAt,omitempty"`
-	StartedBy   string     `json:"startedBy,omitempty"`
-	Result      string     `json:"result,omitempty"`
-	Metadata    string     `json:"metadata,omitempty"`
+	ID                string     `json:"id"`
+	Key               string     `json:"key"`
+	Title             string     `json:"title"`
+	Description       string     `json:"description"`
+	Category          string     `json:"category"` // "migration" or "operation"
+	Status            string     `json:"status"`   // pending, running, completed, failed
+	CreatedAt         time.Time  `json:"createdAt"`
+	StartedAt         *time.Time `json:"startedAt,omitempty"`
+	CompletedAt       *time.Time `json:"completedAt,omitempty"`
+	StartedBy         string     `json:"startedBy,omitempty"`
+	ClaimedByInstance string     `json:"claimedByInstance,omitempty"`
+	Result            string     `json:"result,omitempty"`
+	Metadata          string     `json:"metadata,omitempty"`
 }
 
 // MaintenanceOperationRun represents a single execution of a repeatable operation.
 type MaintenanceOperationRun struct {
-	ID           string     `json:"id"`
-	OperationKey string     `json:"operationKey"`
-	Status       string     `json:"status"` // running, completed, failed
-	StartedAt    time.Time  `json:"startedAt"`
-	CompletedAt  *time.Time `json:"completedAt,omitempty"`
-	StartedBy    string     `json:"startedBy,omitempty"`
-	Result       string     `json:"result,omitempty"`
-	Log          string     `json:"log,omitempty"`
+	ID                string     `json:"id"`
+	OperationKey      string     `json:"operationKey"`
+	Status            string     `json:"status"` // running, completed, failed
+	StartedAt         time.Time  `json:"startedAt"`
+	CompletedAt       *time.Time `json:"completedAt,omitempty"`
+	StartedBy         string     `json:"startedBy,omitempty"`
+	ClaimedByInstance string     `json:"claimedByInstance,omitempty"`
+	Result            string     `json:"result,omitempty"`
+	Log               string     `json:"log,omitempty"`
+}
+
+// MaintenanceAbortResult summarizes a liveness-aware sweep of stalled running
+// maintenance operations and runs.
+type MaintenanceAbortResult struct {
+	Runs              int64
+	Migrations        int64
+	SkippedRuns       int64
+	SkippedMigrations int64
+	LiveOwners        []string
 }
 
 // Maintenance operation category constants.
@@ -4579,6 +5113,8 @@ type Skill struct {
 	OwnerID       string    `json:"ownerId,omitempty"`
 	CreatedBy     string    `json:"createdBy,omitempty"`
 	UpdatedBy     string    `json:"updatedBy,omitempty"`
+	ManagedBy     string    `json:"managedBy,omitempty"` // "app" when owned by a bound Scion Application; "" otherwise
+	AppSlug       string    `json:"appSlug,omitempty"`   // Original app slug when renamed at install
 	Created       time.Time `json:"created"`
 	Updated       time.Time `json:"updated"`
 }
@@ -4714,6 +5250,8 @@ type SkillInjection struct {
 	SortOrder    int       `json:"sortOrder"`
 	CreatedAt    time.Time `json:"createdAt"`
 	CreatedBy    string    `json:"createdBy,omitempty"`
+	ManagedBy    string    `json:"managedBy,omitempty"` // "app" when owned by a bound Scion Application; "" otherwise
+	AppSlug      string    `json:"appSlug,omitempty"`   // Original app slug when renamed at install
 }
 
 // ToSkillReference converts to the api.SkillReference wire type used by the provisioner.
@@ -4750,6 +5288,7 @@ type AgentSessionMetrics struct {
 	ToolCalls       map[string]any `json:"toolCalls,omitempty"`
 	Languages       []string       `json:"languages,omitempty"`
 	CreatedAt       time.Time      `json:"createdAt"`
+	ConvertedAt     *time.Time     `json:"convertedAt,omitempty"`
 }
 
 // AgentSessionMetricsAggregates holds SQL-level aggregation results for
@@ -5587,7 +6126,7 @@ type DecisionAuditRecord struct {
 	// E.2a additive fields (ptone/scion#2127, plan §3.2). All optional,
 	// default "".
 
-	// PermissionID is the exact canonical permission ID AuthzService.decide
+	// PermissionID is the exact canonical permission ID AuthzService.decideRequest
 	// was given and evaluated (AuthzRequest.Permission after the request's
 	// own permission resolution) — never independently re-derived from
 	// ResourceType/Permission here (ruling Q7). Left empty for decisions that
@@ -5788,9 +6327,37 @@ type EntitlementBinding struct {
 	ScopeType         string    `json:"scopeType"` // "system" or "project"
 	ScopeID           string    `json:"scopeId"`   // "" for system, project ID for project
 	Value             int64     `json:"value"`
+	TokenAction       *string   `json:"tokenAction,omitempty"` // NULL = "pause_new"; valid only for llm_tokens limits
 	CreatedBy         string    `json:"createdBy"`
 	CreatedAt         time.Time `json:"createdAt"`
 	UpdatedAt         time.Time `json:"updatedAt"`
+}
+
+// Token budget breach action values for EntitlementBinding.TokenAction
+// (Tokenomics design §4.4). NULL is equivalent to TokenActionPauseNew.
+const (
+	TokenActionPauseNew        = "pause_new"
+	TokenActionSuspendAndPause = "suspend_and_pause"
+	TokenActionNotifyOnly      = "notify_only"
+)
+
+// ValidTokenAction reports whether action is a recognized token budget breach action.
+func ValidTokenAction(action string) bool {
+	switch action {
+	case TokenActionPauseNew, TokenActionSuspendAndPause, TokenActionNotifyOnly:
+		return true
+	default:
+		return false
+	}
+}
+
+// EffectiveTokenAction returns the effective breach action for a nullable
+// TokenAction pointer, defaulting NULL or empty to TokenActionPauseNew.
+func EffectiveTokenAction(action *string) string {
+	if action == nil || *action == "" {
+		return TokenActionPauseNew
+	}
+	return *action
 }
 
 // UsageReservation tracks a single unit of quota consumption.
@@ -5833,8 +6400,13 @@ const (
 // System limit definition names
 const (
 	LimitMaxAgentsPerProject = "max_agents_per_project"
-	LimitMaxProjectsPerUser  = "max_projects_per_user"
-	LimitMaxMembersPerGroup  = "max_members_per_group"
+	// LimitMaxNeverSuspendAgentsPerProject caps non-deleted agents with
+	// suspend_policy = "never" (in any phase) per project. Seeded unlimited
+	// (0) like the other fairness quotas; enforced directly from agent rows
+	// rather than usage reservations.
+	LimitMaxNeverSuspendAgentsPerProject = "max_never_suspend_agents_per_project"
+	LimitMaxProjectsPerUser              = "max_projects_per_user"
+	LimitMaxMembersPerGroup              = "max_members_per_group"
 	// LimitMaxAgentsPerBroker is the per-runtime-broker ceiling on
 	// concurrently live agents (ptone/scion#1303). Unlike the other system
 	// limits, which are opt-in fairness quotas seeded unlimited and scoped to
@@ -5845,6 +6417,34 @@ const (
 	// them, regardless of which project or user created them. It is seeded
 	// with a non-zero default rather than 0/unlimited. See seedLimitDefinitions.
 	LimitMaxAgentsPerBroker = "max_agents_per_broker"
+
+	// Raw-token budget limit definitions (Tokenomics P3, §4.4).
+	// All use resource_type = "llm_tokens", unit = "tokens", DefaultValue = 0 (unlimited).
+	LimitResourceTypeLLMTokens = "llm_tokens"
+	LimitUnitTokens            = "tokens"
+
+	LimitLLMTokensPerProjectDay       = "llm_tokens_per_project_day"
+	LimitLLMTokensPerProjectMonth     = "llm_tokens_per_project_month"
+	LimitLLMTokensPerUserDay          = "llm_tokens_per_user_day"
+	LimitLLMTokensPerUserMonth        = "llm_tokens_per_user_month"
+	LimitLLMTokensPerUserProjectDay   = "llm_tokens_per_user_project_day"
+	LimitLLMTokensPerUserProjectMonth = "llm_tokens_per_user_project_month"
+	LimitLLMTokensPerGroupDay         = "llm_tokens_per_group_day"
+	LimitLLMTokensPerGroupMonth       = "llm_tokens_per_group_month"
+
+	// Estimated USD cost budget limit definitions (Tokenomics P9.2b, contract C4).
+	// All use resource_type = "llm_cost", unit = "usd_micros", DefaultValue = 0 (unlimited).
+	LimitResourceTypeLLMCost = "llm_cost"
+	LimitUnitUSDMicros       = "usd_micros"
+
+	LimitLLMCostUSDPerProjectDay       = "llm_cost_usd_per_project_day"
+	LimitLLMCostUSDPerProjectMonth     = "llm_cost_usd_per_project_month"
+	LimitLLMCostUSDPerUserDay          = "llm_cost_usd_per_user_day"
+	LimitLLMCostUSDPerUserMonth        = "llm_cost_usd_per_user_month"
+	LimitLLMCostUSDPerUserProjectDay   = "llm_cost_usd_per_user_project_day"
+	LimitLLMCostUSDPerUserProjectMonth = "llm_cost_usd_per_user_project_month"
+	LimitLLMCostUSDPerGroupDay         = "llm_cost_usd_per_group_day"
+	LimitLLMCostUSDPerGroupMonth       = "llm_cost_usd_per_group_month"
 )
 
 // =============================================================================
@@ -6005,6 +6605,71 @@ type AgentDelegatedCredential struct {
 	RevokedAt                 *time.Time
 	RevokeReason              string
 	LastSeenAt                *time.Time
+}
+
+// ManagedByApp is the managed_by marker for rows owned by a bound Scion Application.
+const ManagedByApp = "app"
+
+// AppSourceKind values for ProjectAppBinding.SourceKind.
+const (
+	AppSourceKindSCM    = "scm"
+	AppSourceKindUpload = "upload"
+	AppSourceKindLocal  = "local"
+)
+
+// AppApplyState values for ProjectAppBinding.ApplyState.
+const (
+	AppApplyStateOK       = "ok"
+	AppApplyStateApplying = "applying"
+	AppApplyStateFailed   = "failed"
+)
+
+// AppSnapshot records metadata for an immutable, content-addressed Scion
+// Application snapshot in Hub blob storage (ptone/scion#11027).
+type AppSnapshot struct {
+	Digest       string    `json:"digest"`
+	Name         string    `json:"name"`
+	Version      string    `json:"version,omitempty"`
+	MountName    string    `json:"mountName"`
+	TotalBytes   int64     `json:"totalBytes"`
+	FileCount    int       `json:"fileCount"`
+	HasBinaries  bool      `json:"hasBinaries"`
+	SourceURL    string    `json:"sourceUrl,omitempty"`
+	SourceCommit string    `json:"sourceCommit,omitempty"`
+	CreatedAt    time.Time `json:"createdAt"`
+}
+
+// AppBindingHistoryEntry records one previous snapshot in a project app binding's history.
+type AppBindingHistoryEntry struct {
+	Digest  string    `json:"digest"`
+	Commit  string    `json:"commit,omitempty"`
+	Ref     string    `json:"ref,omitempty"`
+	Version string    `json:"version,omitempty"`
+	At      time.Time `json:"at"`
+	By      string    `json:"by,omitempty"`
+}
+
+// ProjectAppBinding binds a project to one Scion Application at a pinned commit
+// and snapshot digest (ptone/scion#11027).
+type ProjectAppBinding struct {
+	ID             string                   `json:"id"`
+	ProjectID      string                   `json:"projectId"`
+	SourceKind     string                   `json:"sourceKind"`
+	SourceURL      string                   `json:"sourceUrl,omitempty"`
+	Ref            string                   `json:"ref,omitempty"`
+	Commit         string                   `json:"commit,omitempty"`
+	Digest         string                   `json:"digest"`
+	Name           string                   `json:"name"`
+	Version        string                   `json:"version,omitempty"`
+	MountName      string                   `json:"mountName"`
+	PathOnPATH     bool                     `json:"pathOnPath"`
+	DefaultsDigest string                   `json:"defaultsDigest,omitempty"`
+	ApplyState     string                   `json:"applyState"`
+	History        []AppBindingHistoryEntry `json:"history,omitempty"`
+	Revision       int64                    `json:"revision"`
+	CreatedAt      time.Time                `json:"createdAt"`
+	UpdatedAt      time.Time                `json:"updatedAt"`
+	UpdatedBy      string                   `json:"updatedBy,omitempty"`
 }
 
 // ErrAgentDelegationGrantInvalid is returned for an agent delegation grant

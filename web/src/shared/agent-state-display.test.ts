@@ -85,9 +85,22 @@ describe('provision-only status (ptone/scion#2929)', () => {
     const el = badge(po, { size: 'small' });
     expect(el.getAttribute('status')).toBe('created');
     expect(el.getAttribute('label')).toBe('created (not started)');
-    expect(el.getAttribute('tooltip')).toContain('scion start po-agent');
+    expect(el.getAttribute('tooltip')).toBe(
+      'Not started yet. Use Start, or run: scion start po-agent'
+    );
     expect(el.hasAttribute('title')).toBe(false);
     expect(el.getAttribute('size')).toBe('small');
+  });
+
+  it('qualifies the start hint with --project <slug> when projectSlug is present (ptone/scion#3083)', () => {
+    const el = badge({ ...po, projectSlug: 'my-proj' });
+    expect(el.getAttribute('tooltip')).toBe(
+      'Not started yet. Use Start, or run: scion start po-agent --project my-proj'
+    );
+    const blank = badge({ ...po, projectSlug: '   ' });
+    expect(blank.getAttribute('tooltip')).toBe(
+      'Not started yet. Use Start, or run: scion start po-agent'
+    );
   });
 
   it('renders other agents unchanged', () => {
@@ -113,6 +126,12 @@ describe('provision-only status (ptone/scion#2929)', () => {
     );
     expect(suspendedStatusLabel({ phase: 'suspended', activity: 'HARNESS_ERROR' })).toBe(
       'suspended · harness error'
+    );
+    expect(suspendedStatusLabel({ phase: 'suspended', activity: 'degenerate_output' })).toBe(
+      'suspended · degenerate output'
+    );
+    expect(suspendedStatusLabel({ phase: 'suspended', activity: 'DEGENERATE_OUTPUT' })).toBe(
+      'suspended · degenerate output'
     );
     expect(suspendedStatusLabel({ phase: 'suspended', activity: '' })).toBeUndefined();
     expect(suspendedStatusLabel({ phase: 'suspended', activity: 'blocked' })).toBeUndefined();
@@ -156,6 +175,25 @@ describe('harness_error status (ptone/scion#7858)', () => {
   it('is an error-coloured badge labelled harness error', () => {
     expect(ACTIVITY_DISPLAY.harness_error.variant).toBe('danger');
     expect(stateLabel('harness_error')).toBe('harness error');
+  });
+
+  it('renders quota_exhausted as a warning badge labelled quota exhausted with reason tooltip', () => {
+    expect(ACTIVITY_DISPLAY.quota_exhausted.variant).toBe('warning');
+    expect(stateLabel('quota_exhausted')).toBe('quota exhausted');
+    const el = badge({
+      name: 'a',
+      phase: 'running',
+      activity: 'quota_exhausted',
+      detail: { message: 'model API: RESOURCE_EXHAUSTED (code 429) (retry after 5m)' },
+    });
+    expect(el.getAttribute('status')).toBe('quota_exhausted');
+    expect(el.getAttribute('label')).toBe('quota exhausted');
+    expect(el.getAttribute('tooltip')).toBe(
+      'model API: RESOURCE_EXHAUSTED (code 429) (retry after 5m)'
+    );
+    expect(suspendedStatusLabel({ phase: 'suspended', activity: 'quota_exhausted' })).toBe(
+      'suspended · quota exhausted'
+    );
   });
 
   it('shows the reason as the badge tooltip', () => {

@@ -233,13 +233,13 @@ func (h *HubHandler) Handle(event *hooks.Event) error {
 		// StatusHandler has recorded harness_error locally unless it kept
 		// completed, limits_exceeded or crashed; the Hub follows it.
 		if isTurnEndError(event) {
-			if readLocalActivity() != string(state.ActivityHarnessError) {
-				log.Debug("Hub: Skipping harness_error (local status held)")
+			act, reason := turnEndError(event)
+			if readLocalActivity() != string(act) {
+				log.Debug("Hub: Skipping %s (local status held)", act)
 				return nil
 			}
-			reason := harnessErrorReason(event)
-			log.Debug("Hub: Reporting harness_error")
-			err = h.client.UpdateStatus(ctx, HarnessErrorStatusUpdate(reason))
+			log.Debug("Hub: Reporting %s", act)
+			err = h.client.UpdateStatus(ctx, HarnessFailureStatusUpdate(act, reason))
 			break
 		}
 		// A sub-agent's failed turn is not the parent's and changes
@@ -334,6 +334,23 @@ func (h *HubHandler) Handle(event *hooks.Event) error {
 		})
 
 	case hooks.EventSessionEnd:
+		// Ignore session-end events from non-primary sessions (auxiliary
+		// startup/helper sessions, sub-agents, or in-place clear/compact
+		// restarts). StatusHandler runs first in the same hook process and
+		// only transitions agent-info.json to phase=stopped for a confirmed
+		// primary session (or a session-id-less lifecycle hook); HubHandler
+		// follows that decision (ptone/scion#10502).
+		if isInPlaceSessionEnd(event) || isSubagentEvent(event) {
+			log.Debug("Hub: Skipping stopped (non-primary session end)")
+			return nil
+		}
+		if event.Data.SessionID != "" {
+			info := readLocalAgentInfo()
+			if len(info) > 0 && stringField(info, "phase") != string(state.PhaseStopped) {
+				log.Debug("Hub: Skipping stopped (non-primary session end)")
+				return nil
+			}
+		}
 		// Session ended
 		log.Debug("Hub: Reporting stopped (session end)")
 		as := state.AgentState{Phase: state.PhaseStopped}

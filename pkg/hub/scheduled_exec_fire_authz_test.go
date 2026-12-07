@@ -37,18 +37,22 @@ import (
 type schedExec struct {
 	*schedFire
 	target *store.Agent
+	logs   *scheduledMessageLogCapture
 }
 
 func newSchedExec(t *testing.T, name string) *schedExec {
 	t.Helper()
+	// Capture before constructing the Server so LogAuditLogger's snapshotted
+	// hub.audit subsystem logger writes into logs.
+	logs := captureDefaultLog(t)
 	f := newSchedFire(t, name)
 	enableExecSchedules(t, f.srv)
 	// Mint agent scopes from the agent's role, as production does (the
 	// test server's dev auth otherwise widens every role to full).
-	f.srv.authzService.mintDevAuthOverride = false
+	f.srv.setTestMintDevAuthOverride(false)
 	target := f.sessionAgent(t, name+"-target")
 	f.setRunning(t, target)
-	return &schedExec{schedFire: f, target: target}
+	return &schedExec{schedFire: f, target: target, logs: logs}
 }
 
 // setRunning marks agent running in the store.
@@ -59,6 +63,7 @@ func (f *schedFire) setRunning(t *testing.T, agent *store.Agent) {
 	require.NoError(t, err)
 	a.Phase = "running"
 	require.NoError(t, f.store.UpdateAgent(ctx, a))
+	require.NoError(t, f.store.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{Phase: "running"}))
 	*agent = *a
 }
 
@@ -97,7 +102,7 @@ func (f *schedExec) authorize(t *testing.T, evt store.ScheduledEvent) error {
 // audit record with a detailed reason, and that no run was admitted.
 func (f *schedExec) assertRefused(t *testing.T, evt store.ScheduledEvent) {
 	t.Helper()
-	logs := captureDefaultLog(t)
+	start := len(f.logs.String())
 	err := fireScheduledActionForTest(context.Background(), f.srv, scheduledEventTypeExec, evt)
 	require.Error(t, err)
 	assert.Equal(t, execReasonRefused, err.Error())
@@ -105,7 +110,7 @@ func (f *schedExec) assertRefused(t *testing.T, evt store.ScheduledEvent) {
 	assert.False(t, ok, "a refusal is a failure, not a skip")
 	_, gerr := f.store.GetScheduledExecRun(context.Background(), evt.ID)
 	assert.ErrorIs(t, gerr, store.ErrNotFound, "nothing admitted")
-	out := logs.String()
+	out := f.logs.String()[start:]
 	assert.Contains(t, out, "audit_action=schedule.exec.refused")
 	assert.Contains(t, out, "scheduled_event_id="+evt.ID)
 }
@@ -309,8 +314,15 @@ func TestScheduledExecFire_Preflight(t *testing.T) {
 			f := newSchedExec(t, "sexec-pre")
 			a, err := f.store.GetAgent(ctx, f.target.ID)
 			require.NoError(t, err)
+			origPhase := a.Phase
 			tc.mutate(a)
 			require.NoError(t, f.store.UpdateAgent(ctx, a))
+			if a.Phase != origPhase {
+				require.NoError(t, f.store.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{
+					Phase:   a.Phase,
+					Restore: true,
+				}))
+			}
 			evt := withSessionRevision(f.execEvent(f.target, "true"), f.creator.ID)
 			err = fireScheduledActionForTest(ctx, f.srv, scheduledEventTypeExec, evt)
 			reason, ok := asScheduledSkip(err)

@@ -281,8 +281,8 @@ func TestLifecycle_SettleReloadError_Answers200(t *testing.T) {
 	for _, action := range []string{api.AgentActionStart, api.AgentActionRestart} {
 		t.Run(action, func(t *testing.T) {
 			srv, s, agent, client := newLandedDeleteServer(t)
-			p := &failReloadStore{Store: s}
-			srv.store = p
+			p := newFailReloadStore(s)
+			srv.store = p.asStore()
 
 			rec := doRequest(t, srv, http.MethodPost, "/api/v1/agents/"+agent.ID+"/"+action, nil)
 			require.NotEmpty(t, client.lastStartExtras.RunID, "the start leg reached the broker")
@@ -305,6 +305,7 @@ func TestLifecycle_StopDeleteClaimAfterWrite_Answers200(t *testing.T) {
 	require.NoError(t, err)
 	a.Phase = string(state.PhaseRunning)
 	require.NoError(t, s.UpdateAgent(ctx, a))
+	require.NoError(t, s.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{Phase: string(state.PhaseRunning)}))
 	p := &stopClaimStore{Store: s, apply: func() {
 		claimForTest(t, s, agent.ID, store.DeletionStateDeleting, time.Minute)
 	}}

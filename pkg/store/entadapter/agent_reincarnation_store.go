@@ -349,6 +349,11 @@ func (s *AgentReincarnationStore) ListAgentReincarnationsPage(ctx context.Contex
 	return out, nil
 }
 
+// reincarnationSnapshotRaceHook, when non-nil, is called between the initial
+// Get and the conditional Update in UpdateAgentReincarnationSnapshots. Tests
+// use it to land a concurrent update in that exact window.
+var reincarnationSnapshotRaceHook func()
+
 // UpdateAgentReincarnationSnapshots is the state-guarded snapshot rewrite
 // described on store.AgentReincarnationStore. Snapshots go through
 // marshalAppliedConfigSnapshot, the same serialization path as every other
@@ -365,14 +370,21 @@ func (s *AgentReincarnationStore) UpdateAgentReincarnationSnapshots(ctx context.
 		}
 		return false, mapError(err)
 	}
+	if reincarnationSnapshotRaceHook != nil {
+		reincarnationSnapshotRaceHook()
+	}
 
 	builder := s.client.AgentReincarnation.Update().
 		Where(
 			agentreincarnation.IDEQ(uid),
 			agentreincarnation.StateEQ(agentreincarnation.State(expectState)),
+			agentreincarnation.UpdatedAtEQ(current.UpdatedAt),
 		).
 		// Pin updated_at to its stored value so ent's UpdateDefault does not
-		// move the lifecycle clock the replica-safe sweep reads.
+		// move the lifecycle clock the replica-safe sweep reads. The
+		// UpdatedAtEQ guard above ensures a concurrent update that moved
+		// updated_at between the read and this UPDATE is never rewound
+		// (ptone/scion#10606 D6).
 		SetUpdatedAt(current.UpdatedAt)
 	if cfg := marshalAppliedConfigSnapshot(r.PreviousAppliedConfig); cfg != "" {
 		builder.SetPreviousAppliedConfig(cfg)
@@ -406,4 +418,61 @@ func (s *AgentReincarnationStore) SetAgentReincarnationSourceCleanup(ctx context
 		return store.ErrNotFound
 	}
 	return nil
+}
+
+// LatestCompletedAgentReincarnationAt returns CompletedAt of the agent's most
+// recent reincarnation in state "completed", or (nil, nil) when it has none.
+func (s *AgentReincarnationStore) LatestCompletedAgentReincarnationAt(ctx context.Context, agentID string) (*time.Time, error) {
+	row, err := s.client.AgentReincarnation.Query().
+		Where(
+			agentreincarnation.AgentIDEQ(agentID),
+			agentreincarnation.StateEQ(agentreincarnation.StateCompleted),
+			agentreincarnation.CompletedAtNotNil(),
+		).
+		Order(ent.Desc(agentreincarnation.FieldCompletedAt)).
+		Select(agentreincarnation.FieldCompletedAt).
+		First(ctx)
+	if err != nil {
+		if ent.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, mapError(err)
+	}
+	if row.CompletedAt == nil {
+		return nil, nil
+	}
+	t := row.CompletedAt.UTC()
+	return &t, nil
+}
+
+// LatestCompletedAgentReincarnationsAt returns a map from agentID to the
+// newest CompletedAt among "completed" reincarnation rows for each agentID
+// in agentIDs that has one.
+func (s *AgentReincarnationStore) LatestCompletedAgentReincarnationsAt(ctx context.Context, agentIDs []string) (map[string]time.Time, error) {
+	out := make(map[string]time.Time)
+	if len(agentIDs) == 0 {
+		return out, nil
+	}
+	var rows []struct {
+		AgentID string `json:"agent_id"`
+		Latest  string `json:"latest"`
+	}
+	err := s.client.AgentReincarnation.Query().
+		Where(
+			agentreincarnation.AgentIDIn(agentIDs...),
+			agentreincarnation.StateEQ(agentreincarnation.StateCompleted),
+			agentreincarnation.CompletedAtNotNil(),
+		).
+		GroupBy(agentreincarnation.FieldAgentID).
+		Aggregate(ent.As(ent.Max(agentreincarnation.FieldCompletedAt), "latest")).
+		Scan(ctx, &rows)
+	if err != nil {
+		return nil, mapError(err)
+	}
+	for _, r := range rows {
+		if ts := parseAggregateTime(r.Latest); !ts.IsZero() {
+			out[r.AgentID] = ts.UTC()
+		}
+	}
+	return out, nil
 }

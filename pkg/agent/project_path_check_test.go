@@ -84,9 +84,9 @@ func requireNotInitialized(t *testing.T, err error, configured string, mustNotNa
 
 func checkPath(t *testing.T, projectPath string) error {
 	t.Helper()
-	projectDir, err := config.GetResolvedProjectDir(projectPath)
+	projectDir, err := resolveExplicitProjectDir(projectPath, "", false)
 	if err != nil {
-		t.Fatalf("resolve %s: %v", projectPath, err)
+		return err
 	}
 	return checkExplicitProjectPath(projectPath, projectDir, "", false)
 }
@@ -137,14 +137,16 @@ func TestCheckExplicitProjectPath(t *testing.T) {
 		}
 		requireNotInitialized(t, checkPath(t, bad), bad)
 	})
-	t.Run("valid marker is accepted", func(t *testing.T) {
+	t.Run("regular .scion file is refused", func(t *testing.T) {
 		marked := filepath.Join(base, "marked")
 		mkdirs(t, marked)
-		if err := config.WriteProjectMarker(filepath.Join(marked, config.DotScion), testProjectMarker); err != nil {
+		if err := os.WriteFile(filepath.Join(marked, config.DotScion), []byte("project-id: 550e8400-e29b-41d4-a716-446655440000\nproject-slug: marked\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if err := checkPath(t, marked); err != nil {
-			t.Fatalf("expected a valid marker to be accepted: %v", err)
+		err := checkPath(t, marked)
+		requireNotInitialized(t, err, marked)
+		if !errors.Is(err, config.ErrRetiredProjectMarker) {
+			t.Errorf("expected config.ErrRetiredProjectMarker in error chain, got %v", err)
 		}
 	})
 	t.Run("not checked without an explicit path, with a workspace or an own workspace", func(t *testing.T) {
@@ -244,20 +246,22 @@ func TestProvisionAgentExplicitProjectPath(t *testing.T) {
 			t.Fatalf("expected %s to hold only its marker, found %d entries", bad, len(entries))
 		}
 	})
-	t.Run("valid marker gives the agent its own project-configs workspace", func(t *testing.T) {
-		marked := filepath.Join(base, "marked")
-		mkdirs(t, marked)
-		if err := config.WriteProjectMarker(filepath.Join(marked, config.DotScion), testProjectMarker); err != nil {
+	t.Run("broker-workspaces record gives the agent its own project-configs workspace", func(t *testing.T) {
+		wsPath := filepath.Join(os.Getenv("HOME"), ".scion", "projects", testProjectMarker.ProjectSlug)
+		mkdirs(t, wsPath)
+		recPath, err := config.BrokerWorkspaceRecordPath(testProjectMarker.ProjectSlug)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := config.WriteWorkspaceRecord(recPath, testProjectMarker.ProjectID); err != nil {
 			t.Fatal(err)
 		}
 		external, err := testProjectMarker.ExternalProjectPath()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := config.InitProject(external, getTestHarnesses()); err != nil {
-			t.Fatalf("InitProject(%s): %v", external, err)
-		}
-		_, ws, cfg, err := ProvisionAgent(context.Background(), "marker-agent", "default", "", "", marked, "", "", "", "")
+		mkdirs(t, filepath.Join(external, "agents"), filepath.Join(external, "templates"))
+		_, ws, cfg, err := ProvisionAgent(context.Background(), "marker-agent", "default", "", "", wsPath, "", "", "", "")
 		if err != nil {
 			t.Fatalf("ProvisionAgent: %v", err)
 		}
@@ -266,7 +270,7 @@ func TestProvisionAgentExplicitProjectPath(t *testing.T) {
 		if !strings.HasPrefix(got, configs+string(filepath.Separator)) {
 			t.Fatalf("workspace source = %q, want the agent's own workspace under %q", got, configs)
 		}
-		for _, notAllowed := range []string{evalPath(t, marked), evalPath(t, filepath.Dir(marked))} {
+		for _, notAllowed := range []string{evalPath(t, wsPath), evalPath(t, filepath.Dir(wsPath))} {
 			if got == notAllowed {
 				t.Fatalf("workspace source = %q, which is the configured path or its parent", got)
 			}

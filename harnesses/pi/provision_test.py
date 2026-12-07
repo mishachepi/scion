@@ -111,6 +111,18 @@ class AuthTest(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(tmp, *AUTH)))
         self.assertEqual(out["PI_SKIP_VERSION_CHECK"], "1")
         self.assertEqual(out["PI_TELEMETRY"], "0")
+        self.assertEqual(out["SCION_USAGE_SOURCE"], "hooks")
+
+    def test_usage_source_hooks_declared_for_all_auth_modes(self) -> None:
+        body = json.dumps({"anthropic": {"type": "api_key", "key": SECRET}})
+        for label, kwargs in (
+            ("api-key", {"env_vars": ["ANTHROPIC_API_KEY"]}),
+            ("auth-file", {"auth_secret": body}),
+            ("no-auth", {}),
+        ):
+            with self.subTest(mode=label), tempfile.TemporaryDirectory() as tmp, env(tmp):
+                out = invoke(tmp, **kwargs)
+                self.assertEqual(out["SCION_USAGE_SOURCE"], "hooks")
 
     def test_env_json_never_contains_the_secret(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, env(tmp, ANTHROPIC_API_KEY=SECRET):
@@ -411,7 +423,7 @@ class FileModeTest(unittest.TestCase):
 
 
 class CaptureAuthTest(unittest.TestCase):
-    """Runs capture_auth.py with a fake sciontool that only logs its argv."""
+    """Runs capture_auth.py with a fake scion binary that only logs its argv."""
 
     FAKE = (
         "#!/bin/sh\n"
@@ -425,7 +437,7 @@ class CaptureAuthTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = os.path.join(tmp, "bin")
             os.makedirs(bin_dir)
-            fake = os.path.join(bin_dir, "sciontool")
+            fake = os.path.join(bin_dir, "scion")
             with open(fake, "w", encoding="utf-8") as f:
                 f.write(self.FAKE)
             os.chmod(fake, 0o755)
@@ -546,10 +558,44 @@ class StaticBundleTest(unittest.TestCase):
 
     def test_dockerfile_pins_version_and_ignores_scripts(self) -> None:
         d = self._read("Dockerfile")
-        self.assertRegex(d, r"ARG PI_VERSION=\d+\.\d+\.\d+\n")
-        self.assertIn("--ignore-scripts", d)
-        self.assertNotRegex(d, r"(?i)@latest|:latest|PI_VERSION=latest")
-        self.assertIn("@earendil-works/pi-coding-agent@${PI_VERSION}", d)
+        code = re.sub(
+            r"\\\n",
+            " ",
+            "\n".join(line for line in d.splitlines() if not re.match(r"^\s*#", line)),
+        )
+        decls = re.findall(r"(?im)^[ \t]*(?:ARG|ENV)\b[^\n]*\bPI_VERSION\b", code)
+        self.assertEqual(len(decls), 1, f"expected 1 ARG/ENV PI_VERSION declaration, got {decls}")
+        m = re.search(r"(?im)^[ \t]*ARG[ \t]+PI_VERSION=(\d+\.\d+\.\d+)\s*$", code)
+        self.assertIsNotNone(m)
+        pi_version = m.group(1)
+        self.assertRegex(code, r'\bif\s+\[\s*"\$\{PI_VERSION\}"\s*=\s*"\$\{locked_ver\}"\s*\]')
+        self.assertRegex(code, r"\bnpm ci\b[^;&|\n]*--ignore-scripts")
+        self.assertRegex(code, r"\bnpm install -g\b[^;&|\n]*--ignore-scripts")
+        self.assertNotRegex(code, r"(?i)@latest|:latest|PI_VERSION=latest")
+        self.assertIn("@earendil-works/pi-coding-agent@${PI_VERSION}", code)
+
+        pkg = json.loads(self._read("package.json"))
+        self.assertEqual(
+            pkg.get("dependencies", {}).get("@earendil-works/pi-coding-agent"),
+            pi_version,
+        )
+        lock = json.loads(self._read("package-lock.json"))
+        locked_pkg = lock.get("packages", {}).get(
+            "node_modules/@earendil-works/pi-coding-agent", {}
+        )
+        self.assertEqual(locked_pkg.get("version"), pi_version)
+        self.assertTrue(locked_pkg.get("integrity", "").startswith("sha512-"))
+        for path, entry in lock.get("packages", {}).items():
+            if not path:
+                continue
+            self.assertTrue(
+                entry.get("resolved", "").startswith("https://registry.npmjs.org/"),
+                f"{path} resolved URL must start with https://registry.npmjs.org/ in package-lock.json",
+            )
+            self.assertTrue(
+                entry.get("integrity", "").startswith("sha512-"),
+                f"{path} missing sha512- integrity hash in package-lock.json",
+            )
 
     def test_config_declares_pi_and_safe_env(self) -> None:
         c = self._read("config.yaml")

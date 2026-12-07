@@ -435,12 +435,17 @@ func TestTIWebIAP_TransportIdentityInvariant(t *testing.T) {
 		delete(checked, m)
 	}
 	exempt := map[string]string{
-		"seedDevUser": "seeds the config-fixed dev pseudo-user (DevUserID); no request input reaches it",
+		"seedDevUser":               "seeds the config-fixed dev pseudo-user (DevUserID); no request input reaches it",
+		"registerFederatedWorkload": "admin-only route (hub.config.update, federation.project_visitors) creating workload accounts only; no email input reaches CreateFederatedUser (FederatedEmail is the deterministic fed+wl-<hash>@<issuer>.invalid marker), and federationPrincipalRefusal rejects transport identities at token verification",
 		// internal/hubtestutil (scanned through guardScanSubdirs): only test
 		// code may import it (its no_hub_import_test.go).
 		"SystemRoleUserWithPermissions": "test-only fixture seeder (internal/hubtestutil): creates the user a test names in the test's own store; no request input reaches it",
 		"CreateTestUserWithRole":        "test-only fixture seeder (internal/hubtestutil): creates the user a test names in the test's own store; no request input reaches it",
 		"CreateTestUserWithProjectRole": "test-only fixture seeder (internal/hubtestutil): creates the user a test names in the test's own store; no request input reaches it",
+		// internal/hubstorefakes (scanned through guardScanSubdirs): only test
+		// code may import it (declared testsupport in hack/areadag/dag.txt).
+		"CreateUser":          "test-only store wrapper (internal/hubstorefakes.HookStore): forwards to embedded store.Store; no request input reaches it",
+		"CreateFederatedUser": "test-only store wrapper (internal/hubstorefakes.HookStore): forwards to embedded store.Store; no request input reaches it",
 	}
 	// Helpers whose callers carry the check, with every caller listed.
 	helperCallers := map[string][]string{
@@ -458,17 +463,25 @@ func TestTIWebIAP_TransportIdentityInvariant(t *testing.T) {
 		"handleAdminAllowListAdd": true, "handleAdminAllowListImport": true,
 		"createPendingUserTx": true, "provisionNewUser": true, "provisionUser": true, "handleTestLogin": true,
 		"seedDevUser": true, "proxyAuthMiddleware": true, "handleOAuthCallback": true,
-		"grantProjectVisitor": true, "linkPendingVisitor": true,
-		// Test-only fixture seeders in the test support package
-		// (internal/hubtestutil, scanned through guardScanSubdirs), not
-		// request-path user creators; exempt above.
+		"grantProjectVisitor": true, "linkPendingVisitor": true, "registerFederatedWorkload": true,
+		"HandleCreateUser": true,
+		// Test-only fixture seeders in the test support packages
+		// (internal/hubtestutil and internal/hubstorefakes, scanned through
+		// guardScanSubdirs), not request-path user creators; exempt above.
 		"SystemRoleUserWithPermissions": true, "CreateTestUserWithRole": true, "CreateTestUserWithProjectRole": true,
+		"CreateUser": true, "CreateFederatedUser": true,
 	}, creators, "every function that calls CreateUser, CreateFederatedUser or another checked Create*User method")
-	// The hubtestutil exemptions are keyed by function name, so each name
-	// may occur in the census only in files under internal/hubtestutil/: a
+	// The testsupport exemptions are keyed by function name, so each name may
+	// occur in the census only in files under its testsupport directory: a
 	// production function that reuses one of them must not inherit the
 	// exemption. The census key is the slash path guardScanEntry gives.
-	for _, name := range []string{"SystemRoleUserWithPermissions", "CreateTestUserWithRole", "CreateTestUserWithProjectRole"} {
+	for name, wantPrefix := range map[string]string{
+		"SystemRoleUserWithPermissions": "internal/hubtestutil/",
+		"CreateTestUserWithRole":        "internal/hubtestutil/",
+		"CreateTestUserWithProjectRole": "internal/hubtestutil/",
+		"CreateUser":                    "internal/hubstorefakes/",
+		"CreateFederatedUser":           "internal/hubstorefakes/",
+	} {
 		var files []string
 		for _, recvs := range census {
 			for _, calls := range recvs {
@@ -479,9 +492,9 @@ func TestTIWebIAP_TransportIdentityInvariant(t *testing.T) {
 				}
 			}
 		}
-		assert.NotEmpty(t, files, "%s: exempt as a hubtestutil seeder but absent from the census", name)
+		assert.NotEmpty(t, files, "%s: exempt as a %s helper but absent from the census", name, wantPrefix)
 		for _, f := range files {
-			assert.True(t, strings.HasPrefix(f, "internal/hubtestutil/"), "%s: exempt as a hubtestutil seeder but defined in %s", name, f)
+			assert.True(t, strings.HasPrefix(f, wantPrefix), "%s: exempt as a %s helper but defined in %s", name, wantPrefix, f)
 		}
 	}
 	for fn := range creators {
@@ -541,17 +554,29 @@ func TestTIWebIAP_TransportIdentityInvariant(t *testing.T) {
 	// GoogleIdentityResolver calls resolve users), and it refuses a
 	// transport identity before its first lookup.
 	assert.Equal(t, []string{
+		// AgentAuthorityResolver.Resolve (internal/authz), not a user or transport resolver.
+		"AgentAuthorityState NewAgentAuthorityResolver()",
 		"Exchange s.resolver",
 		// slog.Value.Resolve in the test log capture helper
 		// (internal/hubtestutil, scanned through guardScanSubdirs), not a
 		// user or transport resolver.
 		"RecordAttrs a.Value",
+		// The telemetry settings document's validation
+		// (opsettings.TelemetrySettings.Resolve), not a user or
+		// transport resolver.
+		"Snapshot ts",
 		// The conduit router (router.Resolve: whether the agent has a
 		// deliver-message or any session for its run), not a user or transport resolver.
 		"agentConduitDeliverSessionState rtr",
 		"agentHasConduitSession rtr",
 		"agentPTYPath rtr",
+		// The analytics export settings document's defaults and bounds check
+		// (opsettings.TelemetryAnalyticsExportSettings.Resolve), not a user or
+		// transport resolver.
+		"analyticsExportConfig ae",
 		"authenticateExternalBearer cfg.GoogleResolver",
+		// AgentAuthorityResolver.Resolve (internal/authz), not a user or transport resolver.
+		"authority r.res",
 		"brokerPTYPath rtr",
 		// The experiments registry (Registry.Resolve), not a user or
 		// transport resolver.
@@ -560,6 +585,13 @@ func TestTIWebIAP_TransportIdentityInvariant(t *testing.T) {
 		// (opsettings.ChatRetentionSettings.Resolve), not a user or
 		// transport resolver.
 		"handlePutChatRetention settings",
+		// The decision_retention settings document's bounds check
+		// (opsettings.DecisionRetentionSettings.Resolve), not a user or
+		// transport resolver.
+		"handlePutDecisionRetention settings",
+		// Admin resolution of a workspace migration in needs_attention
+		// (workspacemigrate.Service.Resolve), not a user or transport resolver.
+		"handleResolveProjectWorkspaceMigration s.workspaceMigrationService()",
 		// The conduit router (router.Resolve: which session would carry a
 		// page view stream), not a user or transport resolver.
 		"portViewConduitRoute rtr",
@@ -578,6 +610,16 @@ func TestTIWebIAP_TransportIdentityInvariant(t *testing.T) {
 		"resolveNFSSharedDir layout",
 		"resolveOutboundRouting messaging",
 		"resolveSecrets d.secretBackend",
+		// The project storage layout authority (pkg/projectfs), not a user or
+		// transport resolver.
+		"resolveWorkspaceMigrationPaths sdLayout",
+		// The rule_proposals settings document's defaults/bounds check
+		// (opsettings.RuleProposalsSettings.Resolve), not a user or
+		// transport resolver.
+		"ruleProposalsConfig doc",
+		// The conduit router (router.Resolve: whether the execution container
+		// session advertises exec routes and features), not a user or transport resolver.
+		"waitForConduitExecReady rtr",
 	}, tiPairs(census, "Resolve"), "every Resolve call (the GoogleIdentityResolver ones: Exchange, authenticateExternalBearer)")
 	assert.Equal(t, []string{
 		"Exchange s.validator",

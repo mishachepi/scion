@@ -50,9 +50,12 @@ func TestFormatForDelivery_Structured(t *testing.T) {
 
 	result := FormatForDelivery(msg)
 
-	// Should have the intro
-	if !strings.Contains(result, deliveryIntro) {
+	// Should have the intro pointing to the scion-messaging skill
+	if !strings.Contains(result, DeliveryIntro) {
 		t.Error("missing delivery intro")
+	}
+	if !strings.Contains(DeliveryIntro, "scion-messaging") {
+		t.Error("delivery intro should direct agents to the scion-messaging skill")
 	}
 
 	// Should have delimiters
@@ -276,7 +279,7 @@ func TestFormatForDelivery_SystemMessage(t *testing.T) {
 	result := FormatForDelivery(msg)
 
 	// Should have the intro and delimiters
-	if !strings.Contains(result, deliveryIntro) {
+	if !strings.Contains(result, DeliveryIntro) {
 		t.Error("missing delivery intro")
 	}
 	if !strings.Contains(result, beginDelimiter) {
@@ -372,7 +375,7 @@ func TestFormatForDelivery_ForwardsVisitorSenderKeys(t *testing.T) {
 	}
 }
 
-// The legacy renderer forwards the hub-set sender time zone.
+// The legacy renderer forwards the hub-set sender time zone and source.
 func TestFormatForDelivery_ForwardsSenderTimezone(t *testing.T) {
 	msg := &StructuredMessage{
 		Version:   Version,
@@ -381,10 +384,17 @@ func TestFormatForDelivery_ForwardsSenderTimezone(t *testing.T) {
 		Recipient: "agent:dev",
 		Msg:       "hi",
 		Type:      TypeInstruction,
-		Metadata:  map[string]string{MetadataSenderTimezone: "Europe/Berlin"},
+		Metadata: map[string]string{
+			MetadataSenderTimezone:       "Europe/Berlin",
+			MetadataSenderTimezoneSource: SenderTimezoneSourceAuto,
+		},
 	}
-	if result := FormatForDelivery(msg); !strings.Contains(result, `"sender_timezone": "Europe/Berlin"`) {
+	result := FormatForDelivery(msg)
+	if !strings.Contains(result, `"sender_timezone": "Europe/Berlin"`) {
 		t.Errorf("delivery lacks sender_timezone:\n%s", result)
+	}
+	if !strings.Contains(result, `"sender_timezone_source": "auto"`) {
+		t.Errorf("delivery lacks sender_timezone_source:\n%s", result)
 	}
 }
 
@@ -402,10 +412,48 @@ func TestFormatForDelivery_ForwardsDecisionOtherText(t *testing.T) {
 			MetadataChoiceID:           ChoiceIDOther,
 			MetadataDecisionProvenance: "direct",
 			MetadataDecisionOtherText:  "europe-west4",
+			MetadataDecisionComment:    "skip load test",
 		},
 	}
 	result := FormatForDelivery(msg)
 	if !strings.Contains(result, `"decision_other_text": "europe-west4"`) {
 		t.Errorf("delivery lacks decision_other_text:\n%s", result)
+	}
+	if !strings.Contains(result, `"decision_comment": "skip load test"`) {
+		t.Errorf("delivery lacks decision_comment:\n%s", result)
+	}
+}
+
+func TestFormatForDelivery_IncludesMessageIDWhenStoredMessageIDSet(t *testing.T) {
+	const msgID = "11111111-2222-3333-4444-555555555555"
+	msg := &StructuredMessage{
+		Version:         Version,
+		Timestamp:       "2026-12-01T10:00:00Z",
+		Sender:          "user:alice@example.com",
+		Recipient:       "agent:dev",
+		Msg:             "hello with id",
+		Type:            TypeInstruction,
+		StoredMessageID: msgID,
+	}
+
+	result := FormatForDelivery(msg)
+	if !strings.Contains(result, `"message_id": "`+msgID+`"`) {
+		t.Fatalf("expected FormatForDelivery to include message_id %q, got:\n%s", msgID, result)
+	}
+
+	// StoredMessageID stays json:"-" on StructuredMessage itself.
+	raw, err := json.Marshal(msg)
+	if err != nil {
+		t.Fatalf("marshal StructuredMessage: %v", err)
+	}
+	if strings.Contains(string(raw), msgID) {
+		t.Fatalf("StoredMessageID must remain json:\"-\" on StructuredMessage, got: %s", string(raw))
+	}
+
+	// Empty StoredMessageID omits message_id for backward compatibility.
+	msg.StoredMessageID = ""
+	noID := FormatForDelivery(msg)
+	if strings.Contains(noID, `"message_id"`) {
+		t.Fatalf("expected message_id omitted when StoredMessageID is empty, got:\n%s", noID)
 	}
 }

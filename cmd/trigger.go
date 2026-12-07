@@ -41,23 +41,35 @@ import (
 const maxTriggerWhereFileBytes = 64 * 1024
 
 var (
-	triggerName           string
-	triggerDescription    string
-	triggerWebhookRef     string
-	triggerGitHubSource   bool
-	triggerMatchTypes     []string
-	triggerWhereRules     []string
-	triggerWhereFile      string
-	triggerAction         string
-	triggerAgent          string
-	triggerMessage        string
-	triggerInterrupt      bool
-	triggerWake           bool
-	triggerPlain          bool
-	triggerDispatch       dispatchAgentFlagValues
-	triggerSubjectExpr    string
-	triggerOnSubject      string
-	triggerCoalesceWindow string
+	triggerName              string
+	triggerDescription       string
+	triggerWebhookRef        string
+	triggerGitHubSource      bool
+	triggerChatRef           string
+	triggerIncludeAgentMsgs  bool
+	triggerMatchTypes        []string
+	triggerWhereRules        []string
+	triggerWhereFile         string
+	triggerAction            string
+	triggerAgent             string
+	triggerMessage           string
+	triggerInterrupt         bool
+	triggerWake              bool
+	triggerPlain             bool
+	triggerOffline           string
+	triggerQueueTTL          string
+	triggerDispatch          dispatchAgentFlagValues
+	triggerComment           string
+	triggerReplyInThread     bool
+	createActionCollector    triggerActionGroupCollector
+	triggerSubjectExpr       string
+	triggerOnSubject         string
+	triggerCoalesceWindow    string
+	triggerMaxFiresPerMinute int
+	triggerMaxConcurrent     int
+	triggerNotifyUser        bool
+	triggerNotifyAgent       string
+	triggerNotifyOn          []string
 
 	triggerListSource  string
 	triggerListWebhook string
@@ -66,12 +78,10 @@ var (
 	triggerHistoryLimit   int
 	triggerHistoryCursor  string
 	triggerHistoryVerbose bool
-
-	triggerOutputJSON bool
 )
 
 func isTriggerJSONOutput() bool {
-	return isJSONOutput() || triggerOutputJSON
+	return isJSONOutput()
 }
 
 func outputTriggerJSON(v any) error {
@@ -100,7 +110,7 @@ var triggerCmd = &cobra.Command{
 var triggerCreateCmd = &cobra.Command{
 	Use:   "create",
 	Short: "Create an event trigger",
-	Long: `Create an event trigger attached to a webhook endpoint (--webhook) or the project's GitHub App source (--github). Requires --name, either --webhook or --github, --agent, and --message (--github also requires at least one --type).
+	Long: `Create an event trigger attached to a webhook endpoint (--webhook), the project's GitHub App source (--github), or a bound chat conversation (--chat). Requires --name, one of --webhook, --github, or --chat, and an action such as --agent and --message (--github also requires at least one --type).
 
 Ordered Match Rules & CEL Guidance:
   --where [<dialect>:]<expr> is repeatable (1-8 elements, <= 4096 bytes each;
@@ -147,7 +157,13 @@ Examples:
     --agent lead --message "Inspect production release event"
 
   # Deliver a message to agent "lead" on GitHub issue/PR comments
-  scion trigger create --name gh-ping --github --type github.issue_comment.created --agent lead --message "Check incoming GitHub comment" --wake`,
+  scion trigger create --name gh-ping --github --type github.issue_comment.created --agent lead --message "Check incoming GitHub comment" --wake
+
+  # Route matching messages from a bound chat conversation to agent "lead"
+  scion trigger create --name ops-router --chat <conversation-id> \
+    --where 'event.message.body.matches("(?i)deploy\\s+prod")' \
+    --subject 'event.subject' --on-subject reuse \
+    --agent lead --message "Check matching chat message" --wake`,
 	RunE: runTriggerCreate,
 }
 
@@ -490,70 +506,197 @@ func resolveTriggerIDOrName(ctx context.Context, hubCtx *HubContext, projectID, 
 	}
 }
 
+func parseTriggerNotifyOutcomes(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		for _, part := range strings.Split(item, ",") {
+			v := strings.TrimSpace(part)
+			if v == "" {
+				continue
+			}
+			switch v {
+			case "failed", "refused", "expired", "skipped":
+				if !seen[v] {
+					seen[v] = true
+					out = append(out, v)
+				}
+			default:
+				return nil, newUsageError("invalid --notify-on value %q (supported: failed, refused, expired, skipped)", triggerTerminalText(v, false))
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil, newUsageError("--notify-on must contain at least one outcome (failed, refused, expired, skipped)")
+	}
+	return out, nil
+}
+
 func buildCreateTriggerRequest() (*hubclient.CreateTriggerRequest, error) {
-	req, _, err := buildCreateTriggerRequestWithAllow(false)
+	req, _, err := buildCreateTriggerRequestWithFlags(false, false, false, false)
 	return req, err
 }
 
 func buildCreateTriggerRequestWithAllow(allowExplicit bool) (*hubclient.CreateTriggerRequest, []string, error) {
+	return buildCreateTriggerRequestWithFlags(allowExplicit, false, false, false)
+}
+
+func buildCreateTriggerRequestWithFlags(allowExplicit, actionExplicit, commentExplicit, ackCommentExplicit bool) (*hubclient.CreateTriggerRequest, []string, error) {
+	return buildCreateTriggerRequestWithAllFlags(allowExplicit, actionExplicit, commentExplicit, ackCommentExplicit, false)
+}
+
+func buildCreateTriggerRequestWithAllFlags(allowExplicit, actionExplicit, commentExplicit, ackCommentExplicit, notifyUserExplicit bool) (*hubclient.CreateTriggerRequest, []string, error) {
 	name := strings.TrimSpace(triggerName)
 	if name == "" {
 		return nil, nil, newUsageError("--name is required")
 	}
 	webhookRef := strings.TrimSpace(triggerWebhookRef)
-	if triggerGitHubSource && webhookRef != "" {
-		return nil, nil, newUsageError("--github and --webhook are mutually exclusive")
+	chatRef := strings.TrimPrefix(strings.TrimSpace(triggerChatRef), "conv:")
+	sourceCount := 0
+	if webhookRef != "" {
+		sourceCount++
 	}
-	if !triggerGitHubSource && webhookRef == "" {
-		return nil, nil, newUsageError("either --webhook or --github is required")
+	if triggerGitHubSource {
+		sourceCount++
+	}
+	if chatRef != "" {
+		sourceCount++
+	}
+	if sourceCount > 1 {
+		return nil, nil, newUsageError("--webhook, --github, and --chat are mutually exclusive")
+	}
+	if sourceCount == 0 {
+		return nil, nil, newUsageError("one of --webhook, --github, or --chat is required")
 	}
 	if triggerGitHubSource && len(triggerMatchTypes) == 0 {
 		return nil, nil, newUsageError("--type is required when --github is set")
 	}
 
-	actionKind, err := normalizeTriggerActionKind(triggerAction)
-	if err != nil {
-		return nil, nil, err
-	}
-
 	var (
 		action           hubclient.TriggerActionSpec
+		actions          []hubclient.TriggerActionSpec
 		derivedUntrusted []string
 	)
-	switch actionKind {
-	case "message":
-		if badFlag, ok := hasDispatchAgentFlagValues(&triggerDispatch); ok {
-			return nil, nil, newUsageError("%s cannot be used with --action message", badFlag)
+	if createActionCollector.isMulti() {
+		var gErr error
+		actions, derivedUntrusted, gErr = buildActionSpecsFromGroups(createActionCollector.groups, triggerGitHubSource)
+		if gErr != nil {
+			return nil, nil, gErr
 		}
-		if allowExplicit {
-			return nil, nil, newUsageError("--allow cannot be used with --action message")
+	} else {
+		commentSet := commentExplicit || triggerComment != ""
+		ackCommentSet := ackCommentExplicit || triggerDispatch.ackComment != ""
+		if triggerReplyInThread && !commentSet {
+			return nil, nil, newUsageError("--reply-in-thread requires --comment")
 		}
-		agentRef := strings.TrimSpace(triggerAgent)
-		if agentRef == "" {
-			return nil, nil, newUsageError("--agent is required")
+
+		rawAction := strings.TrimSpace(triggerAction)
+		if commentSet {
+			if actionExplicit && rawAction != "github.comment" {
+				return nil, nil, newUsageError("--comment cannot be used with --action %s", triggerTerminalText(rawAction, false))
+			}
+			rawAction = "github.comment"
 		}
-		if strings.TrimSpace(triggerMessage) == "" {
-			return nil, nil, newUsageError("--message is required")
-		}
-		action = hubclient.TriggerActionSpec{
-			Type:      "message",
-			Message:   triggerMessage,
-			Interrupt: triggerInterrupt,
-			Wake:      triggerWake,
-			Plain:     triggerPlain,
-		}
-		if uuid.Validate(agentRef) == nil {
-			action.AgentID = agentRef
-		} else {
-			action.AgentName = agentRef
-		}
-	case "dispatch_agent":
-		if badFlag, ok := hasMessageFlagValues(triggerAgent, triggerMessage, triggerInterrupt, triggerWake, triggerPlain); ok {
-			return nil, nil, newUsageError("%s cannot be used with --action dispatch-agent", badFlag)
-		}
-		action, derivedUntrusted, err = buildDispatchAgentActionSpec(&triggerDispatch, allowExplicit)
+
+		actionKind, err := normalizeTriggerActionKind(rawAction)
 		if err != nil {
 			return nil, nil, err
+		}
+
+		if actionKind == "github.comment" && !triggerGitHubSource {
+			return nil, nil, newUsageError("--comment requires --github")
+		}
+		if ackCommentSet && !triggerGitHubSource {
+			return nil, nil, newUsageError("--ack-comment requires --github")
+		}
+
+		switch actionKind {
+		case "message":
+			if badFlag, ok := hasDispatchAgentFlagValues(&triggerDispatch); ok {
+				return nil, nil, newUsageError("%s cannot be used with --action message", badFlag)
+			}
+			if ackCommentExplicit {
+				return nil, nil, newUsageError("--ack-comment cannot be used with --action message")
+			}
+			agentRef := strings.TrimSpace(triggerAgent)
+			if agentRef == "" {
+				return nil, nil, newUsageError("--agent is required")
+			}
+			if strings.TrimSpace(triggerMessage) == "" {
+				return nil, nil, newUsageError("--message is required")
+			}
+			offline := strings.TrimSpace(triggerOffline)
+			if offline != "" && offline != "skip" && offline != "queue" {
+				return nil, nil, newUsageError("invalid --offline %q (supported: skip, queue)", triggerTerminalText(offline, false))
+			}
+			var queueTTLSeconds int
+			if rawTTL := strings.TrimSpace(triggerQueueTTL); rawTTL != "" {
+				if offline != "queue" {
+					return nil, nil, newUsageError("--queue-ttl requires --offline queue")
+				}
+				secs, tErr := parseTriggerQueueTTL(rawTTL)
+				if tErr != nil {
+					return nil, nil, tErr
+				}
+				queueTTLSeconds = secs
+			}
+			action = hubclient.TriggerActionSpec{
+				Type:            "message",
+				Message:         triggerMessage,
+				Interrupt:       triggerInterrupt,
+				Wake:            triggerWake,
+				Plain:           triggerPlain,
+				Offline:         offline,
+				QueueTTLSeconds: queueTTLSeconds,
+			}
+			if allowExplicit || len(triggerDispatch.allow) > 0 {
+				action.UntrustedVars = append([]string(nil), triggerDispatch.allow...)
+			}
+			if uuid.Validate(agentRef) == nil {
+				action.AgentID = agentRef
+			} else {
+				action.AgentName = agentRef
+			}
+		case "dispatch_agent":
+			if badFlag, ok := hasMessageFlagValues(triggerAgent, triggerMessage, triggerInterrupt, triggerWake, triggerPlain); ok {
+				return nil, nil, newUsageError("%s cannot be used with --action dispatch-agent", badFlag)
+			}
+			if strings.TrimSpace(triggerOffline) != "" {
+				return nil, nil, newUsageError("--offline cannot be used with --action dispatch-agent")
+			}
+			if strings.TrimSpace(triggerQueueTTL) != "" {
+				return nil, nil, newUsageError("--queue-ttl cannot be used with --action dispatch-agent")
+			}
+			if ackCommentExplicit && strings.TrimSpace(triggerDispatch.ackComment) == "" {
+				return nil, nil, newUsageError("--ack-comment cannot be empty")
+			}
+			action, derivedUntrusted, err = buildDispatchAgentActionSpec(&triggerDispatch, allowExplicit)
+			if err != nil {
+				return nil, nil, err
+			}
+		case "github.comment":
+			if badFlag, ok := hasMessageFlagValues(triggerAgent, triggerMessage, triggerInterrupt, triggerWake, triggerPlain); ok {
+				return nil, nil, newUsageError("%s cannot be used with --action github.comment", badFlag)
+			}
+			if strings.TrimSpace(triggerOffline) != "" {
+				return nil, nil, newUsageError("--offline cannot be used with --action github.comment")
+			}
+			if strings.TrimSpace(triggerQueueTTL) != "" {
+				return nil, nil, newUsageError("--queue-ttl cannot be used with --action github.comment")
+			}
+			if badFlag, ok := hasDispatchAgentFlagValues(&triggerDispatch); ok {
+				return nil, nil, newUsageError("%s cannot be used with --action github.comment", badFlag)
+			}
+			if ackCommentExplicit {
+				return nil, nil, newUsageError("--ack-comment cannot be used with --action github.comment")
+			}
+			action, derivedUntrusted, err = buildGitHubCommentActionSpec(triggerComment, triggerReplyInThread, triggerDispatch.allow, allowExplicit)
+			if err != nil {
+				return nil, nil, err
+			}
 		}
 	}
 
@@ -566,6 +709,11 @@ func buildCreateTriggerRequestWithAllow(allowExplicit bool) (*hubclient.CreateTr
 			Kind: "github",
 			ID:   "",
 		}
+	} else if chatRef != "" {
+		source = hubclient.TriggerSourceSpec{
+			Kind: "chat",
+			ID:   chatRef,
+		}
 	}
 
 	req := &hubclient.CreateTriggerRequest{
@@ -573,6 +721,7 @@ func buildCreateTriggerRequestWithAllow(allowExplicit bool) (*hubclient.CreateTr
 		Description: triggerDescription,
 		Source:      source,
 		Action:      action,
+		Actions:     actions,
 	}
 
 	whereFile := strings.TrimSpace(triggerWhereFile)
@@ -596,9 +745,13 @@ func buildCreateTriggerRequestWithAllow(allowExplicit bool) (*hubclient.CreateTr
 		hasMatchRules = true
 	}
 
-	if len(triggerMatchTypes) > 0 || hasMatchRules {
+	matchTypes := append([]string(nil), triggerMatchTypes...)
+	if chatRef != "" && len(matchTypes) == 0 {
+		matchTypes = []string{"chat.message.text"}
+	}
+	if len(matchTypes) > 0 || hasMatchRules {
 		req.Match = &hubclient.TriggerMatchSpec{
-			Types: append([]string(nil), triggerMatchTypes...),
+			Types: matchTypes,
 			Rules: matchRules,
 		}
 	}
@@ -609,13 +762,50 @@ func buildCreateTriggerRequestWithAllow(allowExplicit bool) (*hubclient.CreateTr
 			CoalesceWindow: triggerCoalesceWindow,
 		}
 	}
+	if triggerMaxFiresPerMinute < 0 {
+		return nil, nil, newUsageError("--max-per-minute must be non-negative")
+	}
+	if triggerMaxConcurrent < 0 {
+		return nil, nil, newUsageError("--max-concurrent must be non-negative")
+	}
+	req.MaxFiresPerMinute = triggerMaxFiresPerMinute
+	req.MaxConcurrentDispatches = triggerMaxConcurrent
+	req.IncludeAgentMessages = triggerIncludeAgentMsgs
+
+	notifyAgentRef := strings.TrimSpace(triggerNotifyAgent)
+	if notifyUserExplicit || notifyAgentRef != "" || len(triggerNotifyOn) > 0 {
+		outcomes, nErr := parseTriggerNotifyOutcomes(triggerNotifyOn)
+		if nErr != nil {
+			return nil, nil, nErr
+		}
+		ns := &hubclient.TriggerNotifySpec{
+			OnOutcomes: outcomes,
+		}
+		if notifyUserExplicit {
+			v := triggerNotifyUser
+			ns.UserNotice = &v
+		}
+		if notifyAgentRef != "" {
+			if uuid.Validate(notifyAgentRef) == nil {
+				ns.AgentID = notifyAgentRef
+			} else {
+				ns.AgentName = notifyAgentRef
+			}
+		}
+		req.Notify = ns
+	}
 
 	return req, derivedUntrusted, nil
 }
 
 func runTriggerCreate(cmd *cobra.Command, args []string) error {
+	defer createActionCollector.reset()
 	allowExplicit := cmd != nil && cmd.Flags().Changed("allow")
-	req, derivedUntrusted, err := buildCreateTriggerRequestWithAllow(allowExplicit)
+	actionExplicit := cmd != nil && cmd.Flags().Changed("action")
+	commentExplicit := cmd != nil && cmd.Flags().Changed("comment")
+	ackCommentExplicit := cmd != nil && cmd.Flags().Changed("ack-comment")
+	notifyUserExplicit := cmd != nil && cmd.Flags().Changed("notify-user")
+	req, _, err := buildCreateTriggerRequestWithAllFlags(allowExplicit, actionExplicit, commentExplicit, ackCommentExplicit, notifyUserExplicit)
 	if err != nil {
 		return err
 	}
@@ -626,10 +816,11 @@ func runTriggerCreate(cmd *cobra.Command, args []string) error {
 	}
 	defer cancel()
 
-	printDerivedUntrustedVars(derivedUntrusted)
-
 	created, err := hubCtx.Client.Triggers(projectID).Create(ctx, req)
 	if err != nil {
+		if handled, hErr := handleTriggerProposalSubmitted(err); handled {
+			return hErr
+		}
 		return wrapTriggerHubError(hubCtx, fmt.Errorf("failed to create trigger: %w", formatTriggerAPIError(err)))
 	}
 
@@ -656,7 +847,7 @@ func runTriggerCreate(cmd *cobra.Command, args []string) error {
 	if created.Subject.CoalesceWindow != "" {
 		fmt.Printf("  Coalesce: %s\n", triggerTerminalText(created.Subject.CoalesceWindow, false))
 	}
-	printTriggerActionSummary(created.Action)
+	printTriggerActionsSummary(effectiveTriggerActions(created))
 	fmt.Printf("  Status:  %s\n", triggerStatusLabel(created.Status, created.StatusReason))
 	return nil
 }
@@ -714,13 +905,26 @@ func runTriggerList(cmd *cobra.Command, args []string) error {
 		if len(shortID) > 8 {
 			shortID = shortID[:8]
 		}
-		agentLabel := tr.Action.AgentName
-		if tr.Action.Type == "dispatch_agent" {
-			agentLabel = "dispatch:" + tr.Action.Template
-		} else if agentLabel == "" {
-			agentLabel = tr.Action.AgentID
-			if len(agentLabel) > 8 {
-				agentLabel = agentLabel[:8]
+		actions := effectiveTriggerActions(&tr)
+		agentLabel := "-"
+		if len(actions) > 0 {
+			first := actions[0]
+			switch first.Type {
+			case "dispatch_agent":
+				agentLabel = "dispatch:" + first.Template
+			case "github.comment":
+				agentLabel = "github.comment"
+			default:
+				agentLabel = first.AgentName
+				if agentLabel == "" {
+					agentLabel = first.AgentID
+					if len(agentLabel) > 8 {
+						agentLabel = agentLabel[:8]
+					}
+				}
+			}
+			if len(actions) > 1 {
+				agentLabel = fmt.Sprintf("%s (+%d)", agentLabel, len(actions)-1)
 			}
 		}
 		lastFire := "-"
@@ -758,6 +962,9 @@ func runTriggerDelete(cmd *cobra.Command, args []string) error {
 	}
 
 	if err := hubCtx.Client.Triggers(projectID).Delete(ctx, fullID); err != nil {
+		if handled, hErr := handleTriggerProposalSubmitted(err); handled {
+			return hErr
+		}
 		return wrapTriggerHubError(hubCtx, fmt.Errorf("failed to delete trigger: %w", err))
 	}
 
@@ -781,6 +988,9 @@ func runTriggerPause(cmd *cobra.Command, args []string) error {
 	}
 
 	if _, err := hubCtx.Client.Triggers(projectID).Pause(ctx, fullID); err != nil {
+		if handled, hErr := handleTriggerProposalSubmitted(err); handled {
+			return hErr
+		}
 		return wrapTriggerHubError(hubCtx, fmt.Errorf("failed to pause trigger: %w", err))
 	}
 
@@ -804,6 +1014,9 @@ func runTriggerResume(cmd *cobra.Command, args []string) error {
 	}
 
 	if _, err := hubCtx.Client.Triggers(projectID).Resume(ctx, fullID); err != nil {
+		if handled, hErr := handleTriggerProposalSubmitted(err); handled {
+			return hErr
+		}
 		return wrapTriggerHubError(hubCtx, fmt.Errorf("failed to resume trigger: %w", formatTriggerAPIError(err)))
 	}
 
@@ -856,7 +1069,7 @@ func runTriggerHistory(cmd *cobra.Command, args []string) error {
 
 	fmt.Printf("FIRE HISTORY (%d of %d fires)\n", len(resp.Fires), resp.TotalCount)
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	_, _ = fmt.Fprintln(w, "ID\tEVENT\tSTATUS\tMATCHED\tDIALECT\tSUBJECT\tSTARTED\tFINISHED\tERROR")
+	_, _ = fmt.Fprintln(w, "ID\tEVENT\tACTION\tSTATUS\tMATCHED\tDIALECT\tSUBJECT\tSTARTED\tFINISHED\tWAIT UNTIL\tERROR")
 	for _, fire := range resp.Fires {
 		shortID := fire.ID
 		if len(shortID) > 8 {
@@ -865,6 +1078,10 @@ func runTriggerHistory(cmd *cobra.Command, args []string) error {
 		shortEvent := fire.EventID
 		if len(shortEvent) > 8 {
 			shortEvent = shortEvent[:8]
+		}
+		actionCol := fmt.Sprintf("#%d", fire.ActionIndex)
+		if fire.ActionType != "" {
+			actionCol = fmt.Sprintf("#%d:%s", fire.ActionIndex, fire.ActionType)
 		}
 		matchedThrough := fire.MatchedThrough
 		if matchedThrough == "" {
@@ -883,19 +1100,25 @@ func runTriggerHistory(cmd *cobra.Command, args []string) error {
 		if fire.FinishedAt != nil {
 			finished = clitime.Ago(*fire.FinishedAt)
 		}
+		waitUntil := "-"
+		if fire.WaitUntil != nil {
+			waitUntil = fire.WaitUntil.UTC().Format(time.RFC3339)
+		}
 		errMsg := fire.Error
 		if errMsg == "" {
 			errMsg = "-"
 		}
-		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 			triggerTerminalText(shortID, false),
 			triggerTerminalText(shortEvent, false),
+			triggerTerminalText(actionCol, false),
 			triggerTerminalText(fire.Status, false),
 			triggerTerminalText(matchedThrough, false),
 			triggerTerminalText(decidedDialect, false),
 			triggerTerminalText(subj, false),
 			started,
 			finished,
+			waitUntil,
 			triggerTerminalText(errMsg, false),
 		)
 	}
@@ -933,6 +1156,18 @@ func runTriggerHistory(cmd *cobra.Command, args []string) error {
 				fmt.Printf("  budget_remaining_ms: %d\n", *fire.RuleTrace.BudgetRemainingMs)
 			}
 		}
+	}
+
+	for _, fire := range resp.Fires {
+		if len(bytes.TrimSpace(fire.Facts)) == 0 {
+			continue
+		}
+		shortID := fire.ID
+		if len(shortID) > 8 {
+			shortID = shortID[:8]
+		}
+		fmt.Printf("\nFacts (%s):\n", triggerTerminalText(shortID, false))
+		fmt.Println(formatTriggerEventPayload(fire.Facts, "  "))
 	}
 
 	if resp.NextCursor != "" {
@@ -1050,7 +1285,6 @@ func triggerStatusLabel(status, reason string) string {
 
 func init() {
 	rootCmd.AddCommand(triggerCmd)
-	triggerCmd.PersistentFlags().BoolVar(&triggerOutputJSON, "json", false, "Output in JSON format")
 
 	triggerCmd.AddCommand(triggerCreateCmd)
 	triggerCmd.AddCommand(triggerGetCmd)
@@ -1063,26 +1297,37 @@ func init() {
 	triggerCmd.AddCommand(triggerWebhookCmd)
 	triggerCmd.AddCommand(triggerPresetCmd)
 	triggerCmd.AddCommand(triggerGitHubCmd)
+	triggerCmd.AddCommand(triggerJiraCmd)
 
 	triggerCreateCmd.Flags().StringVar(&triggerName, "name", "", "Trigger name (required)")
 	triggerCreateCmd.Flags().StringVar(&triggerDescription, "description", "", "Optional trigger description")
-	triggerCreateCmd.Flags().StringVar(&triggerWebhookRef, "webhook", "", "Webhook endpoint ID or name (mutually exclusive with --github)")
-	triggerCreateCmd.Flags().BoolVar(&triggerGitHubSource, "github", false, "Attach to the project's GitHub App source (mutually exclusive with --webhook)")
-	triggerCreateCmd.Flags().StringSliceVar(&triggerMatchTypes, "type", nil, "Event type pattern to match (repeatable; default webhook.received for --webhook; required for --github)")
+	triggerCreateCmd.Flags().StringVar(&triggerWebhookRef, "webhook", "", "Webhook endpoint ID or name (mutually exclusive with --github and --chat)")
+	triggerCreateCmd.Flags().BoolVar(&triggerGitHubSource, "github", false, "Attach to the project's GitHub App source (mutually exclusive with --webhook and --chat)")
+	triggerCreateCmd.Flags().StringVar(&triggerChatRef, "chat", "", "Bound conversation UUID (or conv:<uuid>) to watch for chat trigger events (mutually exclusive with --webhook and --github; never binds implicitly)")
+	triggerCreateCmd.Flags().BoolVar(&triggerIncludeAgentMsgs, "include-agent-messages", false, "Opt in to matching agent-sent messages for --chat triggers (default false)")
+	triggerCreateCmd.Flags().StringSliceVar(&triggerMatchTypes, "type", nil, "Event type pattern to match (repeatable; default webhook.received for --webhook, chat.message.text for --chat; required for --github)")
 	triggerCreateCmd.Flags().StringArrayVar(&triggerWhereRules, "where", nil, "Ordered match rule [<dialect>:]<expr> (repeatable, 1-8 rules, <= 4096B each; put cheap CEL guards first; run matches() on event.attributes.<k> or one event.payload.<field>, not whole payload)")
 	triggerCreateCmd.Flags().StringVar(&triggerWhereFile, "where-file", "", "Path to JSON file containing an ordered array of {dialect, expr} match rules")
-	triggerCreateCmd.Flags().StringVar(&triggerAction, "action", "message", "Action kind (message or dispatch-agent)")
-	triggerCreateCmd.Flags().StringVar(&triggerAgent, "agent", "", "Target agent name or ID (required for --action message)")
-	triggerCreateCmd.Flags().StringVar(&triggerMessage, "message", "", "Message delivered to the target agent (required for --action message)")
-	triggerCreateCmd.Flags().BoolVar(&triggerInterrupt, "interrupt", false, "Interrupt the target agent")
-	triggerCreateCmd.Flags().BoolVar(&triggerWake, "wake", false, "Resume the target agent if suspended when the trigger fires")
-	triggerCreateCmd.Flags().BoolVar(&triggerPlain, "plain", false, "Deliver message text without sender prefix")
-	bindDispatchAgentFlags(triggerCreateCmd.Flags(), &triggerDispatch)
+	bindGroupedTriggerActionFlags(
+		triggerCreateCmd.Flags(),
+		&createActionCollector,
+		&triggerAction, "message",
+		&triggerAgent, &triggerMessage,
+		&triggerInterrupt, &triggerWake, &triggerPlain,
+		&triggerOffline, &triggerQueueTTL,
+		&triggerDispatch,
+		&triggerComment, &triggerReplyInThread,
+	)
 	triggerCreateCmd.Flags().StringVar(&triggerSubjectExpr, "subject", "", "Optional CEL expression deriving the concurrency subject (string, <= 1024B)")
 	triggerCreateCmd.Flags().StringVar(&triggerOnSubject, "on-subject", "", "Subject concurrency policy (new, skip, or reuse; default new)")
 	triggerCreateCmd.Flags().StringVar(&triggerCoalesceWindow, "coalesce", "", "Coalescing window duration (0s disables, max 10m, e.g. 30s)")
+	triggerCreateCmd.Flags().IntVar(&triggerMaxFiresPerMinute, "max-per-minute", 0, "Maximum fires per minute for this trigger (0 = unlimited; max 600)")
+	triggerCreateCmd.Flags().IntVar(&triggerMaxConcurrent, "max-concurrent", 0, "Maximum concurrent live agents for dispatch-agent triggers (0 = default 5; max 50)")
+	triggerCreateCmd.Flags().BoolVar(&triggerNotifyUser, "notify-user", true, "Notify the trigger creator on failure (use --notify-user=false to disable)")
+	triggerCreateCmd.Flags().StringVar(&triggerNotifyAgent, "notify-agent", "", "Agent ID or name to message on trigger failure")
+	triggerCreateCmd.Flags().StringSliceVar(&triggerNotifyOn, "notify-on", nil, "Comma-separated outcomes to notify on (failed,refused,expired[,skipped])")
 
-	triggerListCmd.Flags().StringVar(&triggerListSource, "source", "", "Filter by source kind (webhook or github)")
+	triggerListCmd.Flags().StringVar(&triggerListSource, "source", "", "Filter by source kind (webhook, github, or chat)")
 	triggerListCmd.Flags().StringVar(&triggerListWebhook, "webhook", "", "Filter by webhook endpoint ID or name")
 	triggerListCmd.Flags().StringVar(&triggerListStatus, "status", "", "Filter by status (active or paused)")
 

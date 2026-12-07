@@ -157,6 +157,40 @@ func TestTemplateReimport(t *testing.T) {
 	if resp.Count != 1 || len(resp.Templates) != 1 || resp.Templates[0] != "my-template" {
 		t.Errorf("unexpected response %+v", resp)
 	}
+	if resp.NotRefreshed() {
+		t.Errorf("normal reimport must not report NotRefreshed()")
+	}
+}
+
+func TestTemplateReimport_NotRefreshed(t *testing.T) {
+	const sha = "1111111111111111111111111111111111111111"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(ReimportTemplateResponse{
+			Templates:         []string{},
+			Count:             0,
+			Status:            ReimportStatusNotRefreshed,
+			Reason:            "not refreshed, keeping 1111111 (GitHub rate limit exceeded; retry later)",
+			KeptCommit:        sha,
+			RetryAfterSeconds: 45,
+		})
+	}))
+	defer server.Close()
+
+	client, err := New(server.URL)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	resp, err := client.Templates().Reimport(context.Background(), "tmpl-1", "")
+	if err != nil {
+		t.Fatalf("Reimport: %v", err)
+	}
+	if !resp.NotRefreshed() {
+		t.Fatalf("expected NotRefreshed() == true, got %+v", resp)
+	}
+	if resp.KeptCommit != sha || resp.RetryAfterSeconds != 45 || resp.Count != 0 {
+		t.Errorf("unexpected response %+v", resp)
+	}
 }
 
 func TestTemplateReimport_ErrorStatus(t *testing.T) {
@@ -190,11 +224,62 @@ func TestTemplate_SourceURLRoundTrip(t *testing.T) {
 // (ptone/scion#4223); a legacy "config" member is ignored.
 func TestTemplate_AgentConfigDecodes(t *testing.T) {
 	var tmpl Template
-	data := `{"id":"t1","name":"t","agentConfig":{"model":"opus","message_mode":"lineage"},"config":{"model":"row"}}`
+	data := `{"id":"t1","name":"t","agentConfig":{"model":"opus","message_mode":"owner"},"config":{"model":"row"}}`
 	if err := json.Unmarshal([]byte(data), &tmpl); err != nil {
 		t.Fatalf("Unmarshal failed: %v", err)
 	}
-	if tmpl.AgentConfig == nil || tmpl.AgentConfig.Model != "opus" || tmpl.AgentConfig.MessageMode != "lineage" {
-		t.Errorf("AgentConfig = %+v, want model opus, message_mode lineage", tmpl.AgentConfig)
+	if tmpl.AgentConfig == nil || tmpl.AgentConfig.Model != "opus" || tmpl.AgentConfig.MessageMode != "owner" {
+		t.Errorf("AgentConfig = %+v, want model opus, message_mode owner", tmpl.AgentConfig)
+	}
+}
+
+func TestTemplateService_WithTemplateAgentID(t *testing.T) {
+	var gotQueries []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotQueries = append(gotQueries, r.URL.Path+"?"+r.URL.RawQuery)
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/templates/tmpl-1":
+			_ = json.NewEncoder(w).Encode(Template{ID: "tmpl-1", Name: "user-tpl"})
+		case "/api/v1/templates/tmpl-1/download":
+			_ = json.NewEncoder(w).Encode(DownloadResponse{Files: []DownloadURLInfo{{Path: "scion-agent.yaml", URL: "https://example.invalid/f"}}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	client, err := New(server.URL)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	ctxWithAgent := WithTemplateAgentID(context.Background(), "agent-uuid-123")
+	if _, err := client.Templates().Get(ctxWithAgent, "tmpl-1"); err != nil {
+		t.Fatalf("Get with agentId: %v", err)
+	}
+	if _, err := client.Templates().RequestDownloadURLs(ctxWithAgent, "tmpl-1"); err != nil {
+		t.Fatalf("RequestDownloadURLs with agentId: %v", err)
+	}
+	if _, err := client.Templates().Get(context.Background(), "tmpl-1"); err != nil {
+		t.Fatalf("Get without agentId: %v", err)
+	}
+	if _, err := client.Templates().RequestDownloadURLs(WithTemplateAgentID(context.Background(), ""), "tmpl-1"); err != nil {
+		t.Fatalf("RequestDownloadURLs with empty agentId: %v", err)
+	}
+
+	want := []string{
+		"/api/v1/templates/tmpl-1?agentId=agent-uuid-123",
+		"/api/v1/templates/tmpl-1/download?agentId=agent-uuid-123",
+		"/api/v1/templates/tmpl-1?",
+		"/api/v1/templates/tmpl-1/download?",
+	}
+	if len(gotQueries) != len(want) {
+		t.Fatalf("got %d requests %v, want %v", len(gotQueries), gotQueries, want)
+	}
+	for i := range want {
+		if gotQueries[i] != want[i] {
+			t.Errorf("request[%d] = %q, want %q", i, gotQueries[i], want[i])
+		}
 	}
 }

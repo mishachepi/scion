@@ -26,6 +26,8 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/artifacts"
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
+	"github.com/GoogleCloudPlatform/scion/pkg/messagepolicy"
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 	"github.com/GoogleCloudPlatform/scion/pkg/messaging"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
@@ -77,7 +79,7 @@ type AgentDMInput struct {
 
 	// Plain requests that the target agent's runtime receive the message
 	// body verbatim, submitted normally (Enter), with no envelope.
-	// Deprecated client flag (`scion message --plain`), still functional.
+	// Hub-set delivery option (from trigger/scheduled payloads and AgentDM).
 	Plain bool
 
 	// Type is the message type (e.g. "input-needed", "instruction").
@@ -114,7 +116,7 @@ type AgentDMInput struct {
 	Metadata map[string]string
 
 	// ConversationID is the resolved conversation UUID. May be empty when
-	// conversation resolution was skipped or failed with write-deny OFF.
+	// conversation resolution was skipped.
 	ConversationID string
 
 	// ConvResult holds the full conversation metadata when resolution
@@ -188,6 +190,19 @@ type AgentDMInput struct {
 	// HTTP adapter can log its acceptance record ("message received for
 	// delivery") only after validation succeeds (ptone/scion#4650).
 	OnAdmitted func()
+
+	// Unexported copy-provenance and pre-effect mention fields (M3 Slice B).
+	// copyIntent is the sole mode discriminator: set to true ONLY by
+	// deliverAgentMentionCopy (enforced by TestCopyIntent_ASTGuard).
+	copyIntent                bool
+	copyFanoutCopy            bool
+	copyAdmission             *derivedAdmission
+	copyBoundAttachmentCount  int
+	copyParentMessageID       string
+	mentionExplicit           []string
+	mentionParentConv         *messaging.ConversationResult
+	mentionParentConvVerified bool
+	mentionHumanMembers       []chatMemberEntry
 }
 
 // AgentDMOutcome enumerates the possible delivery result states.
@@ -236,6 +251,15 @@ type AgentDMResult struct {
 	// Outcome is the delivery result state.
 	Outcome AgentDMOutcome
 
+	// Held is true when the message was persisted and placed in an
+	// awaiting_session hold (for example hold_kind=ready after a wake
+	// readiness timeout; ptone/scion#10319, or hold_kind=suspended when
+	// queued for a suspended agent; ptone/scion#8363).
+	Held bool
+
+	// HoldKind records the hold kind when Held is true (e.g. "suspended", "ready").
+	HoldKind string
+
 	// MessageID is the persisted message's UUID. Empty when Outcome is
 	// AgentDMFailed (no persistence occurred).
 	MessageID string
@@ -267,6 +291,12 @@ type AgentDMResult struct {
 	// BoundAttachments are the artifact attachments bound to the message
 	// (ptone/scion#4596): the references of AttachRefs that bound.
 	BoundAttachments []AttachmentRef
+
+	// Unexported pre-resolved mention plan and derived copy admission handed
+	// back to E3a/E3b adapters so delivery consumes the exact set planned by
+	// the origin gate without re-resolving (M3 Slice B, Contract §6).
+	copyPlan      *resolvedMentionPlan
+	copyAdmission *derivedAdmission
 }
 
 // AgentDMError is a typed error from the shared DM operation. It carries
@@ -302,7 +332,23 @@ func (e *AgentDMError) Error() string { return e.Message }
 //
 // Returns (*AgentDMResult, nil) on success or ambiguous delivery, or
 // (nil, *AgentDMError) on pre-flight failure.
-func (s *Server) ExecuteAgentDM(ctx context.Context, input *AgentDMInput) (*AgentDMResult, *AgentDMError) {
+func (s *Server) ExecuteAgentDM(ctx context.Context, input *AgentDMInput) (dmRes *AgentDMResult, dmErr *AgentDMError) {
+	var (
+		dmPolicyRes h2PolicyOutcome
+		dmCopyPlan  *resolvedMentionPlan
+	)
+	defer func() {
+		if dmPolicyRes.copyAdmission != nil {
+			if dmRes != nil && dmErr == nil {
+				dmRes.copyPlan = dmCopyPlan
+				dmRes.copyAdmission = dmPolicyRes.copyAdmission
+			} else {
+				dmPolicyRes.copyAdmission.Close()
+			}
+		} else if dmRes != nil && dmErr == nil && dmCopyPlan != nil {
+			dmRes.copyPlan = dmCopyPlan
+		}
+	}()
 	// ── Phase 0: Input validation ───────────────────────────────────────
 	// Guard against nil pointer dereferences from malformed caller input.
 	if input == nil || input.SenderAgent == nil || input.TargetAgent == nil || input.SenderIdentity == nil {
@@ -312,7 +358,7 @@ func (s *Server) ExecuteAgentDM(ctx context.Context, input *AgentDMInput) (*Agen
 			HTTPStatus: http.StatusBadRequest,
 		}
 	}
-	if isReservedSchedulerChannel(input.Channel) {
+	if isReservedSystemChannel(input.Channel) {
 		dmErr := &AgentDMError{
 			Code:       ErrCodeValidationError,
 			Message:    fmt.Sprintf("channel %q is reserved for internal use", input.Channel),
@@ -422,6 +468,79 @@ func (s *Server) ExecuteAgentDM(ctx context.Context, input *AgentDMInput) (*Agen
 		return nil, dmErr
 	}
 
+	// 5b. Message policy gate (origin mode) or derived admission verify (copy
+	// mode) — M3 Slice B (Contract §§5B, 6, 8). Placed strictly after rate,
+	// authz, foreign attachment rejection, and dispatch pre-check, and strictly
+	// before migration and Phase 1b. Independent of wake/auto-suspend internals.
+	if input.copyIntent {
+		if s.experimentEnabled(experiments.MessagePolicies) {
+			if admErr := s.verifyCopyAdmissionAtDelivery(ctx, input); admErr != nil {
+				return nil, &AgentDMError{
+					Code:       ErrCodeMessageDenied,
+					Message:    admErr.Error(),
+					HTTPStatus: http.StatusForbidden,
+				}
+			}
+		}
+	} else {
+		dmCopyPlan = s.resolveMentionCopyTargets(ctx, agentMentionFanoutInput{
+			Sender:                  input.SenderAgent,
+			SenderIdent:             input.SenderIdentity,
+			Primary:                 input.TargetAgent,
+			Msg:                     input.Msg,
+			Type:                    input.Type,
+			Explicit:                input.mentionExplicit,
+			ParentConv:              input.mentionParentConv,
+			ParentConvVerified:      input.mentionParentConvVerified,
+			ParentInlineAttachments: input.Attachments,
+			Channel:                 input.Channel,
+			HumanMembers:            input.mentionHumanMembers,
+			HasPendingAttachments:   len(input.AttachRefs) > 0,
+		})
+		if s.experimentEnabled(experiments.MessagePolicies) {
+			convKind := "direct"
+			if input.ConvResult != nil && input.ConvResult.Kind == "group" {
+				convKind = "group"
+			}
+			originSnap := h2FactSnapshot{
+				surface:         messagepolicy.SurfaceAgentDM,
+				projectID:       input.SenderAgent.ProjectID,
+				senderID:        input.SenderAgent.ID,
+				senderSlug:      input.SenderAgent.Slug,
+				recipientKind:   "agent",
+				recipientID:     input.TargetAgent.ID,
+				recipientSlug:   input.TargetAgent.Slug,
+				msgType:         input.Type,
+				introBody:       input.Msg,
+				msgBody:         input.Msg,
+				urgent:          input.Urgent,
+				attachmentCount: len(input.Attachments) + len(input.AttachRefs),
+				convKind:        convKind,
+				convID:          input.ConversationID,
+			}
+			var copyTargets []resolvedCopyTarget
+			if dmCopyPlan != nil {
+				copyTargets = dmCopyPlan.AuthorizedOrdered
+			}
+			var rej *originPolicyRejection
+			dmPolicyRes, rej = s.evaluateOriginMessagePolicies(ctx, originPolicyEvalInput{
+				sender:                 input.SenderAgent,
+				senderIdent:            input.SenderIdentity,
+				requireActorCrossCheck: true,
+				originSnap:             originSnap,
+				copyTargets:            copyTargets,
+				copyBody:               input.Msg,
+				copyAttachmentCount:    len(input.AttachRefs) + len(input.Attachments),
+				copyUrgent:             false,
+				preloadedHumans:        input.mentionHumanMembers,
+				humansLoaded:           input.mentionHumanMembers != nil,
+			})
+			if rej != nil {
+				return nil, rej.toAgentDMError()
+			}
+		}
+	}
+
 	// Migration gate (design agent-reincarnate §3.7, Amendment A25 2a.2):
 	// while the target is mid-`scion reincarnate`, the message is persisted
 	// below (visible on catch-up) but never dispatched — the old container
@@ -453,6 +572,8 @@ func (s *Server) ExecuteAgentDM(ctx context.Context, input *AgentDMInput) (*Agen
 	// buffered dispatch, which a starting agent receives once up.
 	autoWake := false
 	wakeQueued := false
+	wakeStillInitializing := false
+	holdSuspended := false
 	if isShellAgent(input.TargetAgent) {
 		return nil, shellAgentNotMessageableError(input.TargetAgent)
 	}
@@ -463,7 +584,7 @@ func (s *Server) ExecuteAgentDM(ctx context.Context, input *AgentDMInput) (*Agen
 			mode = s.autoWakeModeOf(input.TargetAgent)
 		}
 		isFanoutMention := input.SkipPhaseGate && input.Type == messages.TypeMention
-		claimActive := input.TargetAgent.IdleSuspendClaimActive
+		claimActive := s.isHubAutoSuspending(input.TargetAgent)
 		autoWake = mode == autoWakeResume || (mode == autoWakeAwait && (!isFanoutMention || claimActive))
 		switch {
 		case holdErr != nil:
@@ -481,37 +602,66 @@ func (s *Server) ExecuteAgentDM(ctx context.Context, input *AgentDMInput) (*Agen
 					return nil, denial
 				}
 			}
+			if ctx.Err() != nil {
+				return nil, requestEndedRefusal().dmError()
+			}
 			if input.BeforeWake != nil {
 				input.BeforeWake()
 			}
+			// Detach from client cancellation once the wake starts so a
+			// sender that disconnects or times out during a slow resume does
+			// not abort persistence and delivery after the agent wakes
+			// (ptone/scion#9757). Any tighter caller deadline is preserved.
+			var cancelWakeSend context.CancelFunc
+			ctx, cancelWakeSend = detachDMWakeSend(ctx)
+			defer cancelWakeSend()
+			endWakeDelivery := s.beginWakeDelivery(input.TargetAgent.ID)
+			defer endWakeDelivery()
 			if autoWake {
 				// The hub's own wakes (other new work for this agent) are
 				// routine and the sender cannot know about them: wait for
 				// a start already in progress and deliver to it, instead
 				// of keeping the message deferred (wakeOrAwaitStart).
-				dmErr, awaitErr := s.wakeOrAwaitStart(ctx, input.TargetAgent)
+				stillInit, dmErr, awaitErr := s.wakeOrAwaitStart(ctx, input.TargetAgent)
 				if dmErr != nil {
 					return nil, dmErr
 				}
 				if awaitErr != nil {
 					return nil, startInProgressDMError(input.TargetAgent, awaitErr)
 				}
+				if stillInit {
+					wakeStillInitializing = true
+				}
 				break
 			}
-			wakeResult, wakeErr := s.wakeAgentForDM(ctx, input.TargetAgent)
+			wakeResult, wakeErr := s.wakeAgentForDMAuthorized(ctx, input.TargetAgent, s.explicitWakeAuthorize(ctx, input.SenderIdentity))
 			if wakeErr != nil {
+				if wakeErr.Code == ErrCodeForbidden {
+					LogDMAdmission(DMAuditEntryForDenial(input, wakeErr.Code, wakeErr.Message))
+				}
 				return nil, wakeErr
 			}
 			if wakeResult != nil && wakeResult.Outcome == WakeDeferred {
 				// Another start is in progress: keep the message, deferred.
 				deferred = true
 			}
+			if wakeResult != nil && wakeResult.StillInitializing {
+				wakeStillInitializing = true
+			}
 		case !input.SkipPhaseGate || input.Type != messages.TypeMention:
 			// SkipPhaseGate applies only to mention deliveries — a non-mention
 			// send always gets the phase gate, regardless of the flag, so a
 			// caller cannot use it to bypass phase checks for a primary send.
-			if phaseErr := s.validateAgentDeliverable(input.TargetAgent); phaseErr != nil {
+			if !input.Wake && s.canQueueForSuspendedAgent(ctx, input.TargetAgent) {
+				holdSuspended = true
+			} else if phaseErr := s.validateAgentDeliverable(input.TargetAgent); phaseErr != nil {
 				return nil, phaseErr
+			}
+		default:
+			// Fan-out mention to a non-auto-waking suspended agent: queue for
+			// resume rather than attempting live broker dispatch (ptone/scion#8363).
+			if !input.Wake && s.canQueueForSuspendedAgent(ctx, input.TargetAgent) {
+				holdSuspended = true
 			}
 		}
 	}
@@ -529,8 +679,13 @@ func (s *Server) ExecuteAgentDM(ctx context.Context, input *AgentDMInput) (*Agen
 		return nil, shuttingDownDMError("")
 	}
 
-	// 6. Attachment ingestion.
-	attachmentRefs, attachmentWarnings := s.ingestAgentAttachments(ctx, input.ProjectID, input.SenderAgent.ID, input.Attachments)
+	// 6. Attachment ingestion. Mention copies carry the parent's inline
+	// attachment paths without re-ingesting them into the web chat store.
+	var attachmentRefs []AttachmentRef
+	var attachmentWarnings []AttachmentWarning
+	if !input.copyIntent {
+		attachmentRefs, attachmentWarnings = s.ingestAgentAttachments(ctx, input.ProjectID, input.SenderAgent.ID, input.Attachments)
+	}
 
 	// 7. Build store message.
 	// DispatchState is set to "pending" — the message row is its own
@@ -546,23 +701,28 @@ func (s *Server) ExecuteAgentDM(ctx context.Context, input *AgentDMInput) (*Agen
 		initialDispatchState = store.MessageDispatchDeferred
 	}
 
+	var fanoutPrimaryID string
+	if input.copyFanoutCopy && input.copyParentMessageID != "" {
+		fanoutPrimaryID = input.copyParentMessageID
+	}
 	storeMsg := &store.Message{
-		ID:             msgID,
-		ProjectID:      input.ProjectID,
-		Sender:         "agent:" + input.SenderAgent.Slug,
-		SenderID:       input.SenderAgent.ID,
-		Recipient:      "agent:" + input.TargetAgent.Slug,
-		RecipientID:    input.TargetAgent.ID,
-		Msg:            input.Msg,
-		Type:           input.Type,
-		Urgent:         input.Urgent,
-		AgentID:        input.SenderAgent.ID,
-		Channel:        input.Channel,
-		ThreadID:       input.ThreadID,
-		ConversationID: input.ConversationID,
-		GroupID:        input.GroupID,
-		CreatedAt:      now,
-		DispatchState:  initialDispatchState,
+		ID:              msgID,
+		ProjectID:       input.ProjectID,
+		Sender:          "agent:" + input.SenderAgent.Slug,
+		SenderID:        input.SenderAgent.ID,
+		Recipient:       "agent:" + input.TargetAgent.Slug,
+		RecipientID:     input.TargetAgent.ID,
+		Msg:             input.Msg,
+		Type:            input.Type,
+		Urgent:          input.Urgent,
+		AgentID:         input.SenderAgent.ID,
+		Channel:         input.Channel,
+		ConversationID:  input.ConversationID,
+		GroupID:         input.GroupID,
+		CreatedAt:       now,
+		DispatchState:   initialDispatchState,
+		FanoutCopy:      input.copyFanoutCopy,
+		FanoutPrimaryID: fanoutPrimaryID,
 	}
 
 	// 7a. Stamp server-derived provenance (#1690).
@@ -584,7 +744,6 @@ func (s *Server) ExecuteAgentDM(ctx context.Context, input *AgentDMInput) (*Agen
 		Urgent:               storeMsg.Urgent,
 		Attachments:          input.Attachments,
 		Channel:              input.Channel,
-		ThreadID:             input.ThreadID,
 		Metadata:             input.Metadata,
 		ConversationID:       input.ConversationID,
 		ConversationAsserted: input.Asserted,
@@ -620,7 +779,63 @@ func (s *Server) ExecuteAgentDM(ctx context.Context, input *AgentDMInput) (*Agen
 		s.messageLog.Error("agent DM: failed to persist message", "error", err)
 		return nil, persistFailedDMError()
 	}
+	if input.copyIntent {
+		if input.copyParentMessageID != "" {
+			via := "mention"
+			if input.Metadata != nil && input.Metadata["mention_position"] == "default_agent" {
+				via = "default-agent"
+			}
+			s.recordMessageRecipient(ctx, input.copyParentMessageID, input.TargetAgent.ID, via)
+		}
+	} else {
+		s.recordMessageRecipient(ctx, storeMsg.ID, input.TargetAgent.ID, "direct")
+	}
 	s.logMessageEnteredPending(pendingPathAgentDM, storeMsg)
+	s.recordAdmittedH2PolicyDecisions(ctx, &dmPolicyRes, msgID)
+
+	// R4-2: post-persist & post-policy [D5] chat trigger emission for agent
+	// mention copy units (copyIntent=true). Direct agent DMs (copyIntent=false)
+	// target direct conversations (not bindable per A1.1) and never emit.
+	if input.copyIntent && storeMsg.ConversationID != "" && input.ProjectID != "" {
+		via := "body-mention"
+		if input.Metadata != nil && input.Metadata["mention_position"] == "default_agent" {
+			via = "default-agent"
+		}
+		s.emitChatTriggerEvent(ctx, chatTriggerEmitInput{
+			ProjectID:       input.ProjectID,
+			ConversationID:  storeMsg.ConversationID,
+			MessageID:       storeMsg.ID,
+			CreatedAt:       storeMsg.CreatedAt,
+			MessageType:     storeMsg.Type,
+			Body:            storeMsg.Msg, // [D2]: persisted Msg
+			Urgent:          storeMsg.Urgent,
+			AttachmentCount: len(input.Attachments),
+			ArtifactCount:   len(input.Deliveries),
+			SenderKind:      "agent", // arch-go-v1 pin (d): agent copies stay OriginAgent even when Delegated
+			SenderID:        input.SenderAgent.ID,
+			SenderSlug:      input.SenderAgent.Slug,
+			SenderName:      input.SenderAgent.Name,
+			SenderProjectID: input.SenderAgent.ProjectID,
+			SenderAgent:     input.SenderAgent,
+			RecipientKind:   "agent",
+			RecipientID:     input.TargetAgent.ID,
+			RecipientAgent:  input.TargetAgent, // arch-go-v1: ExecuteAgentDM copies set RecipientEnd
+			Delegated:       isDelegatedAgentIdentity(input.SenderIdentity),
+			DeliverySurface: "mention_delivery",
+			DeliveryVia:     via,
+			Copy:            true,
+			FanoutCopy:      storeMsg.FanoutCopy,
+			DedupKey:        storeMsg.FanoutPrimaryID,
+		})
+	}
+
+	// 8. (cont.) Link ingested legacy attachments to the persisted message
+	// before publishing SSE, matching the outbound and broker paths
+	// (ptone/scion#3672).
+	s.mu.RLock()
+	wcs := s.webChatStore
+	s.mu.RUnlock()
+	linkAttachmentRefs(ctx, wcs, msgID, attachmentRefs, s.messageLog)
 
 	// 8. (cont.) Record the admitted artifact references for the web chat.
 	recordedRefs := s.recordMessageArtifacts(ctx, msgID, artifactRefs)
@@ -629,8 +844,11 @@ func (s *Server) ExecuteAgentDM(ctx context.Context, input *AgentDMInput) (*Agen
 	// to the stored message (ptone/scion#4596), before the SSE publish and
 	// the delivery render, and list what the dispatch delivers: the bound
 	// attachments, or for a copy the primary's.
-	boundAttachments := s.bindChatAttachments(ctx, artifacts.PrincipalKindAgent, input.SenderAgent.ID, msgID,
+	boundAttachments, bindWarnings := s.bindChatAttachments(ctx, artifacts.PrincipalKindAgent, input.SenderAgent.ID, msgID,
 		s.bindProject(ctx, storeMsg, input.AttachRefs), input.AttachRefs)
+	if len(bindWarnings) > 0 {
+		attachmentWarnings = append(attachmentWarnings, bindWarnings...)
+	}
 	if len(input.AttachRefs) > 0 {
 		structuredMsg.AttachmentDeliveries = attachmentDeliveries(msgID, boundAttachments)
 	} else {
@@ -677,16 +895,16 @@ func (s *Server) ExecuteAgentDM(ctx context.Context, input *AgentDMInput) (*Agen
 	// target once, before any render; the dispatcher issues their
 	// capabilities from the plan (ptone/scion#4596).
 	s.applyAttachmentPlan(ctx, input.TargetAgent, structuredMsg)
-	if s.writeDenyEnabled() {
-		structuredMsg.DeliveryText = messaging.RenderDeliveryText(messaging.RenderDeliveryInput{
-			MessageID:  storeMsg.ID,
-			ConvResult: input.ConvResult,
-			Msg:        structuredMsg,
-			CreatedAt:  storeMsg.CreatedAt,
-			IsMention:  input.Type == messages.TypeMention,
-			Plan:       structuredMsg.AttachmentPlan,
-		})
-	}
+	firstDelivery := isFirstDeliveryForAgent(ctx, s.store, input.TargetAgent, storeMsg.ID)
+	structuredMsg.DeliveryText = messaging.RenderDeliveryText(messaging.RenderDeliveryInput{
+		MessageID:     storeMsg.ID,
+		ConvResult:    input.ConvResult,
+		Msg:           structuredMsg,
+		CreatedAt:     storeMsg.CreatedAt,
+		IsMention:     input.Type == messages.TypeMention,
+		Plan:          structuredMsg.AttachmentPlan,
+		FirstDelivery: firstDelivery,
+	})
 
 	// 11. Dispatch to target agent runtime (#1689).
 	// Migration gate: skip dispatch entirely for a migrating target — the
@@ -733,16 +951,15 @@ func (s *Server) ExecuteAgentDM(ctx context.Context, input *AgentDMInput) (*Agen
 			FetchByID:            false, // P1/P2: literal false (design §8.1, §10 P1/P2).
 		}, pol)
 		if off.Offloaded {
-			if s.writeDenyEnabled() {
-				deliverMsg.DeliveryText = messaging.RenderDeliveryText(messaging.RenderDeliveryInput{
-					MessageID:  storeMsg.ID,
-					ConvResult: input.ConvResult,
-					Msg:        deliverMsg,
-					CreatedAt:  storeMsg.CreatedAt,
-					IsMention:  input.Type == messages.TypeMention,
-					Plan:       deliverMsg.AttachmentPlan,
-				})
-			}
+			deliverMsg.DeliveryText = messaging.RenderDeliveryText(messaging.RenderDeliveryInput{
+				MessageID:     storeMsg.ID,
+				ConvResult:    input.ConvResult,
+				Msg:           deliverMsg,
+				CreatedAt:     storeMsg.CreatedAt,
+				IsMention:     input.Type == messages.TypeMention,
+				Plan:          deliverMsg.AttachmentPlan,
+				FirstDelivery: firstDelivery,
+			})
 			dispatchMsg = deliverMsg
 		}
 	}
@@ -778,40 +995,98 @@ func (s *Server) ExecuteAgentDM(ctx context.Context, input *AgentDMInput) (*Agen
 	// the dispatch, so only a deadline can leave a row ambiguous.
 	dctx, dcancel := dispatchContext(ctx, agentDMDispatchTimeout)
 	defer dcancel()
+	// The request was admitted before shutdown and its row is already
+	// persisted; allow this in-flight dispatch to finish during HTTP drain
+	// rather than failing at dispatchShutdownGate.
+	dctx = withShutdownDrainDispatch(dctx)
 	var dispatchErr error
 	var held bool
-	if isManagedAgentRuntime(input.TargetAgent.Runtime) {
-		// D4: managed runtimes stay unconverted — a managed agent may not
-		// have the scion CLI to fetch with. Unchanged: input.Msg, full body.
-		dispatchErr = s.managedAgentMessage(dctx, input.TargetAgent, input.Msg, input.Urgent || input.Interrupt)
-	} else if dispatcher := s.GetDispatcher(); dispatcher != nil && input.TargetAgent.RuntimeBrokerID != "" {
-		var retryOpts []dispatchRetryOption
-		if !isFanoutMention {
-			retryOpts = append(retryOpts, withSyncAutoWakeHook(func(_ context.Context, target *store.Agent) (context.Context, context.CancelFunc, error) {
-				if input.BeforeWake != nil {
-					input.BeforeWake()
-				}
-				wctx, wcancel := dispatchContext(ctx, scheduledWakeBudget)
-				defer wcancel()
-				if err := s.syncAutoWakeForDM(wctx, target); err != nil {
-					return nil, nil, err
-				}
-				freshCtx, freshCancel := dispatchContext(ctx, agentDMDispatchTimeout)
-				freshCtx = withDispatchMessageID(freshCtx, msgID)
-				if err := s.refreshHoldLaunchAfterWake(freshCtx, target, msgID, storeMsg); err != nil {
-					freshCancel()
-					return nil, nil, err
-				}
-				return freshCtx, freshCancel, nil
-			}))
+	if holdSuspended {
+		held, dispatchErr = s.holdMessageAwaitingResume(dctx, input.TargetAgent, msgID, storeMsg)
+	} else if wakeStillInitializing {
+		held, dispatchErr = s.holdMessageAwaitingReady(dctx, input.TargetAgent, msgID, storeMsg)
+	}
+	if !held && dispatchErr == nil {
+		if isManagedAgentRuntime(input.TargetAgent.Runtime) {
+			// D4: managed runtimes stay unconverted — a managed agent may not
+			// have the scion CLI to fetch with. Unchanged: input.Msg, full body.
+			dispatchErr = s.managedAgentMessage(dctx, input.TargetAgent, input.Msg, input.Urgent || input.Interrupt)
+		} else if dispatcher := s.GetDispatcher(); dispatcher != nil && input.TargetAgent.RuntimeBrokerID != "" {
+			var retryOpts []dispatchRetryOption
+			if !isFanoutMention {
+				retryOpts = append(retryOpts, withSyncAutoWakeHook(func(_ context.Context, target *store.Agent) (context.Context, context.CancelFunc, error) {
+					if input.BeforeWake != nil {
+						input.BeforeWake()
+					}
+					wctx, wcancel := dispatchContext(ctx, scheduledWakeBudget)
+					defer wcancel()
+					endWakeDelivery := s.beginWakeDelivery(target.ID)
+					if err := s.syncWakeForDM(wctx, target, input.Wake, input.SenderIdentity); err != nil {
+						if errors.Is(err, errWakeStillInitializing) && msgID != "" {
+							holdCtx, holdCancel := dispatchContext(ctx, agentDMDispatchTimeout)
+							heldAfterWake, holdErr := s.holdMessageAwaitingReady(holdCtx, target, msgID, storeMsg)
+							holdCancel()
+							if holdErr != nil {
+								endWakeDelivery()
+								return nil, nil, holdErr
+							}
+							if heldAfterWake {
+								endWakeDelivery()
+								return nil, nil, errHeldAfterAutoWake
+							}
+						} else {
+							endWakeDelivery()
+							return nil, nil, err
+						}
+					}
+					freshCtx, freshCancel := dispatchContext(ctx, agentDMDispatchTimeout)
+					freshCtx = withDispatchMessageID(freshCtx, msgID)
+					if err := s.refreshHoldLaunchAfterWake(freshCtx, target, msgID, storeMsg); err != nil {
+						freshCancel()
+						endWakeDelivery()
+						return nil, nil, err
+					}
+					return freshCtx, func() {
+						freshCancel()
+						endWakeDelivery()
+					}, nil
+				}))
+			}
+			held, dispatchErr = s.holdOrDispatch(dctx, input.TargetAgent, msgID, storeMsg, func() error {
+				return dispatchWithBrokerRetry(withDispatchMessageID(dctx, msgID), s.deliveryMarker(), nil, dispatcher, input.TargetAgent, dispatchMsg.Msg, input.Urgent || input.Interrupt, dispatchMsg, retryOpts...)
+			})
 		}
-		held, dispatchErr = s.holdOrDispatch(dctx, input.TargetAgent, msgID, storeMsg, func() error {
-			return dispatchWithBrokerRetry(withDispatchMessageID(dctx, msgID), s.deliveryMarker(), nil, dispatcher, input.TargetAgent, dispatchMsg.Msg, input.Urgent || input.Interrupt, dispatchMsg, retryOpts...)
-		})
 	}
 
 	// 12. Finalize dispatch state (#1689).
+	// Race recovery (ptone/scion#8363): if a live dispatch raced with a
+	// concurrent suspend (broker answered agent_not_running or delivery gate
+	// reported errAgentIdleSuspending) and the target is now suspended without
+	// auto-wake or explicit --wake, queue the persisted row for resume instead
+	// of marking it failed.
+	if dispatchErr != nil && !holdSuspended && !input.Wake && msgID != "" {
+		var raceIdleErr *errAgentIdleSuspending
+		if isBrokerAgentNotFound(dispatchErr) || errors.As(dispatchErr, &raceIdleErr) {
+			if fresh, gerr := s.store.GetAgent(dctx, input.TargetAgent.ID); gerr == nil && fresh != nil &&
+				!s.shouldQueueAutoWake(fresh) && s.canQueueForSuspendedAgent(dctx, fresh) {
+				heldRace, holdErr := s.holdMessageAwaitingResume(dctx, fresh, msgID, storeMsg)
+				if holdErr != nil {
+					dispatchErr = holdErr
+				} else if heldRace {
+					held = true
+					dispatchErr = nil
+				}
+			}
+		}
+	}
 	if dispatchErr != nil {
+		if errors.Is(dispatchErr, store.ErrMessageHoldCapReached) {
+			qErr := s.agentSuspendedQueueFullError(input.TargetAgent)
+			s.finishAttachmentAddressee(dctx, input.AttachmentAddressee, errors.New(qErr.Message))
+			_ = s.markFailed(ctx, msgID, qErr.Message)
+			LogDMDispatchOutcome(input.SenderAgent, input.TargetAgent, msgID, DispatchFailed, errors.New(qErr.Message))
+			return nil, qErr
+		}
 		var idleErr *errAgentIdleSuspending
 		if isFanoutMention && errors.As(dispatchErr, &idleErr) &&
 			s.shouldQueueAutoWake(input.TargetAgent) &&
@@ -953,6 +1228,8 @@ func (s *Server) ExecuteAgentDM(ctx context.Context, input *AgentDMInput) (*Agen
 	// Return accepted result.
 	return &AgentDMResult{
 		Outcome:            AgentDMAccepted,
+		Held:               held,
+		HoldKind:           storeMsg.HoldKind,
 		MessageID:          msgID,
 		Recipient:          storeMsg.Recipient,
 		RecipientID:        storeMsg.RecipientID,
@@ -995,7 +1272,7 @@ func (s *Server) publishAgentDMObserver(ctx context.Context, input *AgentDMInput
 func (s *Server) agentDMAutoWakeItem(input *AgentDMInput, storeMsg *store.Message, structuredMsg, dispatchMsg *messages.StructuredMessage) autoWakeItem {
 	msgID := storeMsg.ID
 	return autoWakeItem{
-		deliver: func(ctx context.Context, woken *store.Agent) {
+		deliver: func(ctx context.Context, woken *store.Agent, stillInitializing bool) {
 			// Re-check that the persisted row is still in dispatch_state='pending'
 			// before dispatching (ptone/scion#7405): if a long serial auto-wake
 			// queue kept this item in flight past stuckMessageExpireTTL (or the
@@ -1031,17 +1308,22 @@ func (s *Server) agentDMAutoWakeItem(input *AgentDMInput, storeMsg *store.Messag
 			defer cancel()
 			var err error
 			var held bool
-			if isManagedAgentRuntime(woken.Runtime) {
-				err = s.managedAgentMessage(dctx, woken, input.Msg, input.Urgent || input.Interrupt)
-			} else if dispatcher := s.GetDispatcher(); dispatcher != nil && woken.RuntimeBrokerID != "" {
-				held, err = s.holdOrDispatch(dctx, woken, msgID, nil, func() error {
-					return dispatchWithBrokerRetry(withDispatchMessageID(dctx, msgID), s.deliveryMarker(), nil, dispatcher, woken, dispatchMsg.Msg, input.Urgent || input.Interrupt, dispatchMsg)
-				})
-			} else {
-				// No pre-check ran this late (the sync path's
-				// checkDispatchAvailability did, before the wake): nothing
-				// can be dispatched, so it is a definite failure.
-				err = errors.New("dispatch not available")
+			if stillInitializing && msgID != "" && !isManagedAgentRuntime(woken.Runtime) {
+				held, err = s.holdMessageAwaitingReady(dctx, woken, msgID, nil)
+			}
+			if !held && err == nil {
+				if isManagedAgentRuntime(woken.Runtime) {
+					err = s.managedAgentMessage(dctx, woken, input.Msg, input.Urgent || input.Interrupt)
+				} else if dispatcher := s.GetDispatcher(); dispatcher != nil && woken.RuntimeBrokerID != "" {
+					held, err = s.holdOrDispatch(dctx, woken, msgID, nil, func() error {
+						return dispatchWithBrokerRetry(withDispatchMessageID(dctx, msgID), s.deliveryMarker(), nil, dispatcher, woken, dispatchMsg.Msg, input.Urgent || input.Interrupt, dispatchMsg)
+					})
+				} else {
+					// No pre-check ran this late (the sync path's
+					// checkDispatchAvailability did, before the wake): nothing
+					// can be dispatched, so it is a definite failure.
+					err = errors.New("dispatch not available")
+				}
 			}
 			// The settle writes run on a short detached context, so a wake
 			// cut short at shutdown still records its outcome.
@@ -1109,11 +1391,12 @@ func (s *Server) agentDMAutoWakeItem(input *AgentDMInput, storeMsg *store.Messag
 
 // wakeResumeDenial applies the rule that resuming a suspended agent to
 // deliver a message requires the lifecycle permission that starting the
-// agent requires (agentLifecycleAllowed). It returns a 403 error when target
-// is suspended and identity lacks that permission, and nil otherwise. A
-// target in any other phase needs no resume, so the rule does not apply.
+// agent requires (agentLifecycleAllowed). It returns a 403 error when target's
+// effective resting phase is suspended or a hub auto-suspend is in flight and
+// identity lacks that permission, and nil otherwise.
 func (s *Server) wakeResumeDenial(ctx context.Context, identity Identity, target *store.Agent) *AgentDMError {
-	if state.Phase(target.Phase) != state.PhaseSuspended {
+	if state.Phase(store.EffectiveRestingPhase(target)) != state.PhaseSuspended &&
+		!s.isHubAutoSuspending(target) {
 		return nil
 	}
 	if s.agentLifecycleAllowed(ctx, identity, target) {

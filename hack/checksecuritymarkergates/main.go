@@ -47,7 +47,6 @@ type parsedFile struct {
 func main() {
 	hamPath := "pkg/hub/handlers_agent_messaging.go"
 	hcvPath := "pkg/hub/handlers_chat_v2.go"
-	mbPath := "pkg/hub/messagebroker.go"
 	hbiPath := "pkg/hub/handlers_broker_inbound.go"
 	hbirPath := "pkg/hub/handlers_broker_inbound_routed.go"
 	hbiaPath := "pkg/hub/handlers_broker_inbound_attachments.go"
@@ -57,7 +56,7 @@ func main() {
 	actMsgPath := "pkg/hub/action_message.go"
 
 	// File-existence precheck (exit 2).
-	for _, f := range []string{hamPath, hcvPath, mbPath, hbiPath, hbirPath, hbiaPath, bisPath, notifPath, serverPath, actMsgPath} {
+	for _, f := range []string{hamPath, hcvPath, hbiPath, hbirPath, hbiaPath, bisPath, notifPath, serverPath, actMsgPath} {
 		if _, err := os.Stat(f); err != nil {
 			fmt.Fprintf(os.Stderr, "ABORT: guarded file not found or not readable: %s\n", f)
 			fmt.Fprintf(os.Stderr, "  Nothing was analysed. This is an environment/rename issue, not a guard failure.\n")
@@ -79,7 +78,6 @@ func main() {
 
 	ham := mustParse(hamPath)
 	hcv := mustParse(hcvPath)
-	mb := mustParse(mbPath)
 	hbi := mustParse(hbiPath)
 	hbir := mustParse(hbirPath)
 	hbia := mustParse(hbiaPath)
@@ -102,10 +100,6 @@ func main() {
 	assertRequired(
 		"authenticatedSender in handleGroupMessage (B5 — per-agent and per-user DM resolution)",
 		ham, hamPath, "handleGroupMessage", "authenticatedSender", 2)
-
-	assertRequired(
-		"authenticatedSender in handleProjectBroadcast (B5 — broadcast self-skip)",
-		ham, hamPath, "handleProjectBroadcast", "authenticatedSender", 1)
 
 	assertFuncDef(
 		"authenticatedSender function definition (B5 — must exist)",
@@ -136,15 +130,6 @@ func main() {
 		"validateDefaultAgent doc comments",
 		hcv, hcvPath, "validateDefaultAgent", 3)
 
-	// --- authorizeAgentMessage in handlers_agent_messaging.go ---
-	// #1371 replaced ActionAttach-based authorization with authorizeAgentMessage,
-	// which provides equivalent-or-stronger protection (mode filtering + ancestry).
-
-	// REQUIRED: 1 call in handleProjectBroadcast (per-recipient pre-filter)
-	assertRequired(
-		"authorizeAgentMessage in handleProjectBroadcast (#1371 — project broadcast authorization)",
-		ham, hamPath, "handleProjectBroadcast", "authorizeAgentMessage", 1)
-
 	// --- authorizeAgentMessage in handlers_chat_v2.go ---
 	// #1371 replaced ActionAttach authorize/CheckAccess with authorizeAgentMessage
 	// on both primary and mention paths.
@@ -154,50 +139,28 @@ func main() {
 		"authorizeAgentMessage in sendAgentRouted (#1371 — agent message authorization)",
 		hcv, hcvPath, "sendAgentRouted", "authorizeAgentMessage", 2)
 
-	// --- COMPOSITE GATE: handleProjectBroadcast ---
-	// This single function carries authenticatedSender (B5) AND authorizeAgentMessage (#1371).
-	// messaging-v2 reverts BOTH. A regression here costs sender-identity derivation
-	// and project authorization simultaneously.
+	// --- CheckDMParticipantKey in handlers_agent_messaging.go ---
 
-	compositeAuth := countIdentsInFunc(ham, "handleProjectBroadcast", "authenticatedSender")
-	compositeAuthzMsg := countIdentsInFunc(ham, "handleProjectBroadcast", "authorizeAgentMessage")
-
-	if compositeAuth < 1 || compositeAuthzMsg < 1 {
-		fmt.Fprintf(os.Stderr, "FAIL [COMPOSITE] handleProjectBroadcast must contain BOTH authenticatedSender AND authorizeAgentMessage\n")
-		fmt.Fprintf(os.Stderr, "  authenticatedSender: found x%d (need ≥1)\n", compositeAuth)
-		fmt.Fprintf(os.Stderr, "  authorizeAgentMessage: found x%d (need ≥1)\n", compositeAuthzMsg)
-		fmt.Fprintf(os.Stderr, "  This function is the highest-value anchor: a single regression costs\n")
-		fmt.Fprintf(os.Stderr, "  sender-identity derivation AND project authorization simultaneously.\n")
-		rc = 1
-	}
-
-	// --- Broadcasted forcing in handlers_agent_messaging.go ---
-
-	// REQUIRED: Broadcasted = true server-side forcing in handleProjectBroadcast.
-	// Without this, a client setting Broadcasted=false walks the message through
-	// the DM path with a spoofed sender, bypassing broadcast authorization.
+	// REQUIRED: direct conversation ownership verification (DEF-49/P5d/P5e).
+	// CheckDMParticipantKey validates that a direct conversation's DM key
+	// matches the authenticated sender. (The legacy req.ThreadID parseDMKeyIDs
+	// branch in resolveOutboundRouting was removed in P5e after P5d rejected
+	// wire thread_id via rejectLegacyMessageFields.)
 	assertRequired(
-		"Broadcasted in handleProjectBroadcast (B5 — server-side broadcast forcing)",
-		ham, hamPath, "handleProjectBroadcast", "Broadcasted", 1)
-
-	// --- parseDMKeyIDs in handlers_agent_messaging.go ---
-
-	// REQUIRED: DM key ownership verification (#1322).
-	// parseDMKeyIDs validates that the DM thread_id matches the resolved sender
-	// and agent. Without it, a user can claim a DM key belonging to another
-	// user's conversation.
-	//
-	// Since b72fac7f (refactor #1497), parseDMKeyIDs lives in
-	// resolveOutboundRouting, which handleAgentOutboundMessage delegates to.
-	// The call is conditional: it only runs when the thread_id is a DM key
-	// and a recipientID has already been resolved (non-conv-ref path).
-	assertRequired(
-		"parseDMKeyIDs in resolveOutboundRouting (#1322 — DM key ownership)",
-		ham, hamPath, "resolveOutboundRouting", "parseDMKeyIDs", 1)
+		"CheckDMParticipantKey in resolveOutboundRouting (DEF-49/P5e — direct conversation ownership)",
+		ham, hamPath, "resolveOutboundRouting", "CheckDMParticipantKey", 1)
 
 	assertRequired(
-		"parseDMKeyIDs in handleAgentMessage (#1322 — DM key ownership)",
-		ham, hamPath, "handleAgentMessage", "parseDMKeyIDs", 1)
+		"CheckDMParticipantKey in handleAgentMessage (DEF-49/P5d — direct conversation authorization)",
+		ham, hamPath, "handleAgentMessage", "CheckDMParticipantKey", 1)
+
+	assertRequired(
+		"rejectLegacyMessageFields in handleAgentMessage (P5d — typed 400 legacy_message_field)",
+		ham, hamPath, "handleAgentMessage", "rejectLegacyMessageFields", 1)
+
+	assertRequired(
+		"rejectLegacyMessageFields in handleAgentOutboundMessage (P5d — typed 400 legacy_message_field)",
+		ham, hamPath, "handleAgentOutboundMessage", "rejectLegacyMessageFields", 1)
 
 	// --- parseDMKeyIDs and isDMParticipant definitions in handlers_chat_v2.go ---
 
@@ -208,18 +171,6 @@ func main() {
 	assertFuncDef(
 		"isDMParticipant function definition (#1322 — kind-label tightening, must exist)",
 		hcv, hcvPath, "isDMParticipant", 1)
-
-	// --- SenderID in messagebroker.go ---
-
-	// REQUIRED: 3 uses in fanOutToProject (B5/R1 — broadcast self-skip by ID)
-	assertRequired(
-		"SenderID in fanOutToProject (B5/R1 — broadcast self-skip by canonical ID)",
-		mb, mbPath, "fanOutToProject", "SenderID", 3)
-
-	// REQUIRED: 3 uses in fanOutGlobal (B5/R1 — global self-skip by ID)
-	assertRequired(
-		"SenderID in fanOutGlobal (B5/R1 — global broadcast self-skip by canonical ID)",
-		mb, mbPath, "fanOutGlobal", "SenderID", 3)
 
 	// --- handlers_broker_inbound.go ---
 	// Parallel entry point to handlers_agent_messaging.go. Same B5 and #1371
@@ -284,11 +235,16 @@ func main() {
 		"authorizeBrokerAttachmentRequest in handleBrokerAttachmentsUpload (B5 — attachment sender authorization delegation)",
 		hbia, hbiaPath, "handleBrokerAttachmentsUpload", "authorizeBrokerAttachmentRequest", 1)
 
-	// REQUIRED: parseDMKeyIDs x1 in handleBrokerInbound
-	// Validates DM thread_id matches the resolved sender and agent.
+	// REQUIRED: validateAndBindBrokerInboundSurface x1 in handleBrokerInbound
+	// and handleBrokerInboundRouted.
+	// Binds inbound surface/channel to the authenticated plugin identity and
+	// refuses native/missing surfaces (P5d).
 	assertRequired(
-		"parseDMKeyIDs in handleBrokerInbound (B5 — DM key ownership verification)",
-		hbi, hbiPath, "handleBrokerInbound", "parseDMKeyIDs", 1)
+		"validateAndBindBrokerInboundSurface in handleBrokerInbound (P5d — inbound surface binding)",
+		hbi, hbiPath, "handleBrokerInbound", "validateAndBindBrokerInboundSurface", 1)
+	assertRequired(
+		"validateAndBindBrokerInboundSurface in handleBrokerInboundRouted (P5d — inbound surface binding)",
+		hbir, hbirPath, "handleBrokerInboundRouted", "validateAndBindBrokerInboundSurface", 1)
 
 	// =========================================================================
 	// SECTION 2: Validation choke-point gates (DEF-50)
@@ -302,34 +258,34 @@ func main() {
 	// are the first mechanical enforcement that actually runs.
 	// =========================================================================
 
-	// --- ValidateLegacyMessage in send-path functions ---
-	// Every primary send path must call ValidateLegacyMessage for shape/content
+	// --- ValidateStructured in send-path functions ---
+	// Every primary send path must call ValidateStructured for shape/content
 	// validation before dispatch (Audit M2).
 
-	// Since b72fac7f (refactor #1497), ValidateLegacyMessage on the outbound
+	// Since b72fac7f (refactor #1497), ValidateStructured on the outbound
 	// path lives in resolveOutboundRouting, which handleAgentOutboundMessage
 	// delegates to. The call runs unconditionally within the helper, after
 	// S1-S2 resolution and before conversation resolution.
 	assertRequired(
-		"ValidateLegacyMessage in resolveOutboundRouting (DEF-50 — outbound message validation)",
-		ham, hamPath, "resolveOutboundRouting", "ValidateLegacyMessage", 1)
+		"ValidateStructured in resolveOutboundRouting (DEF-50 — outbound message validation)",
+		ham, hamPath, "resolveOutboundRouting", "ValidateStructured", 1)
 
 	assertRequired(
-		"ValidateLegacyMessage in handleAgentMessage (DEF-50 — agent message validation)",
-		ham, hamPath, "handleAgentMessage", "ValidateLegacyMessage", 1)
+		"ValidateStructured in handleAgentMessage (DEF-50 — agent message validation)",
+		ham, hamPath, "handleAgentMessage", "ValidateStructured", 1)
 
 	assertRequired(
-		"ValidateLegacyMessage in sendAgentRouted (DEF-50 — chat v2 message validation)",
-		hcv, hcvPath, "sendAgentRouted", "ValidateLegacyMessage", 1)
+		"ValidateStructured in sendAgentRouted (DEF-50 — chat v2 message validation)",
+		hcv, hcvPath, "sendAgentRouted", "ValidateStructured", 1)
 
 	assertRequired(
-		"ValidateLegacyMessage in handleBrokerInbound (DEF-50 — broker inbound validation)",
-		hbi, hbiPath, "handleBrokerInbound", "ValidateLegacyMessage", 1)
+		"ValidateStructured in handleBrokerInbound (DEF-50 — broker inbound validation)",
+		hbi, hbiPath, "handleBrokerInbound", "ValidateStructured", 1)
 
-	// INFORMATIONAL: comment mentions of ValidateLegacyMessage
+	// INFORMATIONAL: comment mentions of ValidateStructured
 	assertInformational(
-		"ValidateLegacyMessage doc comments in handlers_agent_messaging.go",
-		ham, hamPath, "ValidateLegacyMessage", 1)
+		"ValidateStructured doc comments in handlers_agent_messaging.go",
+		ham, hamPath, "ValidateStructured", 1)
 
 	// --- ValidateAttributed in send-path functions ---
 	// DEF-41: post-attribution validation. Checks ConversationID after
@@ -378,7 +334,7 @@ func main() {
 
 	// REQUIRED: handleAgentOutboundMessage must delegate to resolveOutboundRouting.
 	// Since b72fac7f (refactor #1497), the three security checks (parseDMKeyIDs,
-	// ValidateLegacyMessage, ValidateAttributed) live in resolveOutboundRouting.
+	// ValidateStructured, ValidateAttributed) live in resolveOutboundRouting.
 	// This gate ensures the delegation call itself remains in the handler —
 	// removing it would silently bypass all three checks.
 	assertRequired(
@@ -394,19 +350,15 @@ func main() {
 	// exemption would.
 	//
 	// messagebroker.go is excluded: its dispatch paths are downstream of
-	// handler-level authorization. fanOutGlobal (E1) is exempt because its
-	// admin-only authorization rests on the architectural property that only
-	// admin paths publish to TopicGlobalBroadcast — something the checker
-	// cannot see. That exemption is recorded, not asserted.
+	// handler-level authorization.
 	//
 	// Dispatch sinks: dispatchWithBrokerRetry, PublishUserMessage,
-	// PublishBroadcast, managedAgentMessage.
+	// managedAgentMessage.
 	// =========================================================================
 
 	dispatchSinks := []string{
 		"dispatchWithBrokerRetry",
 		"PublishUserMessage",
-		"PublishBroadcast",
 		"managedAgentMessage",
 	}
 
@@ -416,7 +368,6 @@ func main() {
 	dispatchGated := map[string]string{
 		"handleAgentOutboundMessage": "self-auth gate (Section 3): GetAgentIdentityFromContext",
 		"handleAgentMessage":         "caller-side gate (Section 5): all callers must contain authorizeAgentMessage",
-		"broadcastDirect":            "caller-side gate (Section 5): all callers must contain authorizeAgentMessage",
 		"sendHumanToHuman":           "caller-side gate (Section 5): user-to-user path, callers must contain isDMParticipant",
 	}
 
@@ -462,8 +413,6 @@ func main() {
 	//
 	// handleAgentMessage: callers are handleAgentAction (handlers_agents_core.go)
 	//   and the project-scoped action router (handlers_projects_core.go).
-	// broadcastDirect: called from handleProjectBroadcast, which pre-filters
-	//   recipients through authorizeAgentMessage.
 	// sendHumanToHuman: user-to-user path (no target agent), called from
 	//   handleConversationSend which verifies isDMParticipant.
 	//
@@ -487,12 +436,6 @@ func main() {
 			requiredSymbol: "authorizeAgentMessage",
 			desc:           "message authorization",
 			minCallers:     2,
-		},
-		{
-			callee:         "broadcastDirect",
-			requiredSymbol: "authorizeAgentMessage",
-			desc:           "broadcast authorization",
-			minCallers:     1,
 		},
 		{
 			callee:         "sendHumanToHuman",
@@ -533,7 +476,7 @@ func main() {
 	// SECTION 6: Exempt emitter enforcement (DEF-37)
 	//
 	// Server-generated message constructors (NewMention, NewNotification,
-	// NewSystemMessage) bypass ValidateLegacyMessage by design — they
+	// NewSystemMessage) bypass ValidateStructured by design — they
 	// construct messages from server-internal state, not untrusted input.
 	// See pkg/messaging/VALIDATION_EXEMPTIONS.md.
 	//
@@ -541,7 +484,7 @@ func main() {
 	// new function that constructs server messages without validation must
 	// add it to the exempt list here, which changes the checker and is
 	// reviewable. Functions that contain BOTH a constructor AND
-	// ValidateLegacyMessage (e.g. sendAgentRouted) pass naturally.
+	// ValidateStructured (e.g. sendAgentRouted) pass naturally.
 	// =========================================================================
 
 	exemptConstructors := []string{
@@ -551,7 +494,7 @@ func main() {
 	}
 
 	// Exempt emitters: functions that construct server messages without
-	// ValidateLegacyMessage. Each entry documents WHY the bypass is safe.
+	// ValidateStructured. Each entry documents WHY the bypass is safe.
 	exemptEmitters := map[string]string{
 		"processMentions":           "derivative of validated primary message (mention fan-out)",
 		"dispatchToAgent":           "server-internal lifecycle signal (notification dispatch)",
@@ -593,8 +536,8 @@ func main() {
 			}
 
 			// Function uses a server-generated message constructor.
-			// If it also calls ValidateLegacyMessage, it passes naturally.
-			if countIdentsInFunc(pf.file, funcName, "ValidateLegacyMessage") > 0 {
+			// If it also calls ValidateStructured, it passes naturally.
+			if countIdentsInFunc(pf.file, funcName, "ValidateStructured") > 0 {
 				continue
 			}
 
@@ -605,10 +548,10 @@ func main() {
 					"NOTICE [DEF-37 EXEMPT] %s in %s: %s",
 					funcName, filepath.Base(pf.path), reason))
 			} else {
-				fmt.Fprintf(os.Stderr, "FAIL [DEF-37] %s in %s uses a server-generated message constructor without ValidateLegacyMessage\n",
+				fmt.Fprintf(os.Stderr, "FAIL [DEF-37] %s in %s uses a server-generated message constructor without ValidateStructured\n",
 					funcName, filepath.Base(pf.path))
 				fmt.Fprintf(os.Stderr, "  Constructor found but function is not in the exempt emitter list.\n")
-				fmt.Fprintf(os.Stderr, "  Either add ValidateLegacyMessage to the function, or add an exempt\n")
+				fmt.Fprintf(os.Stderr, "  Either add ValidateStructured to the function, or add an exempt\n")
 				fmt.Fprintf(os.Stderr, "  emitter entry in this checker with a justification for the bypass.\n")
 				fmt.Fprintf(os.Stderr, "  See pkg/messaging/VALIDATION_EXEMPTIONS.md.\n")
 				rc = 1

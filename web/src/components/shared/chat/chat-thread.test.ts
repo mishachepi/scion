@@ -64,8 +64,19 @@ vi.mock('../../../client/main.js', async () => ({
   },
 }));
 
+// Starred messages are always on; answer star routes outside the shared
+// apiFetch mock so the debounced /api/v1/chat/stars/state fetch never
+// consumes a mockResolvedValueOnce queued for another call. Starred-message
+// behavior is covered by chat-thread-stars.test.ts and its siblings.
 vi.mock('../../../client/api.js', () => ({
-  apiFetch: (...args: unknown[]) => apiFetch(...args) as unknown,
+  apiFetch: (...args: unknown[]) =>
+    String(args[0]).startsWith('/api/v1/chat/stars')
+      ? Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({ starredMessageIds: [] }),
+        })
+      : (apiFetch(...args) as unknown),
   extractApiError: (res: unknown, fallback: string) => extractApiErrorMock(res, fallback),
 }));
 
@@ -128,20 +139,6 @@ function emitChatMessage(data: Record<string, unknown>): void {
 function historyCalls(): number {
   return apiFetch.mock.calls.filter((c) => String(c[0]).includes('/messages?')).length;
 }
-
-// Starred messages are on by default (DEFAULT_ON_FLAGS). This file tests the
-// thread without them: pin the experiment off, so the star-state request that
-// a history load schedules (a 50 ms debounce through the mocked apiFetch)
-// can never take a response a test queued for another call. The star paths
-// are tested in chat-thread-stars.test.ts and its siblings.
-beforeEach(() => {
-  (window as unknown as { __SCION_FEATURES__?: Record<string, boolean> }).__SCION_FEATURES__ = {
-    'web.chat_starred_messages': false,
-  };
-});
-afterEach(() => {
-  delete (window as unknown as { __SCION_FEATURES__?: unknown }).__SCION_FEATURES__;
-});
 
 describe('scion-chat-thread route-to-agent indicator', () => {
   beforeEach(() => {
@@ -365,7 +362,6 @@ describe('scion-chat-thread agent recipient reconciliation', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'Please help',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           mentions: [],
@@ -463,7 +459,6 @@ describe('scion-chat-thread reply send payload (nc-reply-recipient)', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'thanks!',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           mentions: [],
@@ -513,7 +508,6 @@ describe('scion-chat-thread interrupt send payload', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'stop and look at this',
-          plain: false,
           interrupt,
           onSuccess: vi.fn(),
           mentions: [],
@@ -606,7 +600,6 @@ describe('scion-chat-thread wake on send', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'please pick this up',
-          plain: false,
           interrupt: false,
           mentions: [],
           attachmentIds: [],
@@ -1075,7 +1068,6 @@ describe('scion-chat-thread wake on send', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'hi @a @b',
-          plain: false,
           interrupt: false,
           mentions: ['a', 'b', 'a'],
           attachmentIds: [],
@@ -1184,7 +1176,6 @@ describe('scion-chat-thread wake on send', () => {
         new CustomEvent<ChatSendDetail>('chat-send', {
           detail: {
             text: 'replying',
-            plain: false,
             interrupt: false,
             mentions: [],
             attachmentIds: [],
@@ -1404,7 +1395,6 @@ describe('scion-chat-thread dispatch state from send response', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'hello',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           mentions: [],
@@ -1439,7 +1429,6 @@ describe('scion-chat-thread dispatch state from send response', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'hello',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           mentions: [],
@@ -1477,7 +1466,6 @@ describe('scion-chat-thread dispatch state from send response', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'hello',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           mentions: [],
@@ -1556,7 +1544,6 @@ describe('scion-chat-thread dispatch state from send response', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'hello',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           mentions: [],
@@ -1735,6 +1722,522 @@ describe('scion-chat-thread dispatch state from send response', () => {
 
     internals.mergeMessages([{ ...base, dispatchState: 'waking' }]);
     expect(internals.messageMap.get(base.id)?.dispatchState).toBe('dispatched');
+
+    internals.mergeMessages([{ ...base, dispatchState: 'resuming' }]);
+    expect(internals.messageMap.get(base.id)?.dispatchState).toBe('dispatched');
+  });
+
+  // ptone/scion#9015 (PR 2): auto-resume progress transitions
+  it('sets optimistic dispatchState=resuming for idle/stalled-suspended target agent, transitions via send-progress SSE to pending -> dispatched -> delivered', async () => {
+    const el = await mount();
+    el.currentUserId = 'user-me';
+    el.defaultAgent = 'coder';
+    el.agentMembers = [
+      {
+        id: 'agent-coder',
+        kind: 'agent',
+        displayName: 'Coder',
+        slug: 'coder',
+        phase: 'suspended',
+        suspendReason: 'idle',
+      },
+    ];
+    const internals = el as unknown as {
+      messageMap: Map<string, Message>;
+      _pendingIdempotencyKeys: Set<string>;
+      handleChatSendV2(e: CustomEvent<ChatSendDetail>): Promise<void>;
+    };
+
+    let resolveSend!: (response: Response) => void;
+    apiFetch.mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveSend = resolve;
+        })
+    );
+    apiFetch.mockResolvedValue(emptyHistory());
+
+    const sendPromise = internals.handleChatSendV2(
+      new CustomEvent<ChatSendDetail>('chat-send', {
+        detail: {
+          text: 'wake up please',
+          interrupt: false,
+          onSuccess: vi.fn(),
+          mentions: [],
+          attachmentIds: [],
+        },
+      })
+    );
+
+    const idemKey = Array.from(internals._pendingIdempotencyKeys)[0];
+    expect(idemKey).toBeTruthy();
+    expect(internals.messageMap.get(idemKey!)?.dispatchState).toBe('resuming');
+
+    // Server emits stage=sending once wake completes before broker dispatch.
+    fakeStateManager.dispatchEvent(
+      new CustomEvent('chat-send-progress', {
+        detail: {
+          data: {
+            conversationKey: el.conversationKey,
+            idempotencyKey: idemKey,
+            stage: 'sending',
+          },
+        },
+      })
+    );
+    expect(internals.messageMap.get(idemKey!)?.dispatchState).toBe('pending');
+
+    // Server publishes dispatched after broker accepts, and HTTP 201 returns.
+    resolveSend({
+      ok: true,
+      status: 201,
+      json: () => Promise.resolve({ id: 'msg-auto-resume-1', dispatchState: 'dispatched' }),
+    } as unknown as Response);
+    await sendPromise;
+    expect(internals.messageMap.get('msg-auto-resume-1')?.dispatchState).toBe('dispatched');
+
+    // Broker later confirms delivery via SSE.
+    fakeStateManager.dispatchEvent(
+      new CustomEvent('chat-message-received', {
+        detail: {
+          data: {
+            id: 'msg-auto-resume-1',
+            threadId: el.conversationKey,
+            senderId: 'user-me',
+            sender: 'user:me@example.com',
+            msg: 'wake up please',
+            type: 'chat',
+            dispatchState: 'delivered',
+            createdAt: '2026-01-01T00:00:01Z',
+          },
+        },
+      })
+    );
+    expect(internals.messageMap.get('msg-auto-resume-1')?.dispatchState).toBe('delivered');
+  });
+
+  it('does not set optimistic resuming for user-suspended or running agents, but handles SSE resuming->sending when agentMembers was stale', async () => {
+    for (const member of [
+      {
+        id: 'agent-coder',
+        kind: 'agent' as const,
+        displayName: 'Coder',
+        slug: 'coder',
+        phase: 'suspended',
+        suspendReason: 'user',
+      },
+      {
+        id: 'agent-coder',
+        kind: 'agent' as const,
+        displayName: 'Coder',
+        slug: 'coder',
+        phase: 'running',
+      },
+    ]) {
+      const el = await mount();
+      el.currentUserId = 'user-me';
+      el.defaultAgent = 'coder';
+      el.agentMembers = [member];
+      const internals = el as unknown as {
+        messageMap: Map<string, Message>;
+        _pendingIdempotencyKeys: Set<string>;
+        handleChatSendV2(e: CustomEvent<ChatSendDetail>): Promise<void>;
+      };
+
+      let resolveSend!: (response: Response) => void;
+      apiFetch.mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveSend = resolve;
+          })
+      );
+      apiFetch.mockResolvedValue(emptyHistory());
+
+      const sendPromise = internals.handleChatSendV2(
+        new CustomEvent<ChatSendDetail>('chat-send', {
+          detail: {
+            text: 'hello',
+            interrupt: false,
+            onSuccess: vi.fn(),
+            mentions: [],
+            attachmentIds: [],
+          },
+        })
+      );
+
+      const idemKey = Array.from(internals._pendingIdempotencyKeys)[0]!;
+      expect(internals.messageMap.get(idemKey)?.dispatchState).toBe('pending');
+
+      if (member.phase === 'running') {
+        // Simulate stale client agentMembers or mid-dispatch syncAutoWakeHook:
+        // server emits resuming then sending.
+        fakeStateManager.dispatchEvent(
+          new CustomEvent('chat-send-progress', {
+            detail: {
+              data: {
+                conversationKey: el.conversationKey,
+                idempotencyKey: idemKey,
+                stage: 'resuming',
+              },
+            },
+          })
+        );
+        expect(internals.messageMap.get(idemKey)?.dispatchState).toBe('resuming');
+
+        fakeStateManager.dispatchEvent(
+          new CustomEvent('chat-send-progress', {
+            detail: {
+              data: {
+                conversationKey: el.conversationKey,
+                idempotencyKey: idemKey,
+                stage: 'sending',
+              },
+            },
+          })
+        );
+        expect(internals.messageMap.get(idemKey)?.dispatchState).toBe('pending');
+      }
+
+      resolveSend({
+        ok: true,
+        status: 201,
+        json: () =>
+          Promise.resolve({ id: 'msg-stale-' + member.phase, dispatchState: 'dispatched' }),
+      } as unknown as Response);
+      await sendPromise;
+      expect(internals.messageMap.get('msg-stale-' + member.phase)?.dispatchState).toBe(
+        'dispatched'
+      );
+    }
+  });
+
+  it('ignores chat-send-progress for other conversations or unknown keys, and handles old-hub fallback without send-progress', async () => {
+    const el = await mount();
+    el.currentUserId = 'user-me';
+    el.defaultAgent = 'coder';
+    el.agentMembers = [
+      {
+        id: 'agent-coder',
+        kind: 'agent',
+        displayName: 'Coder',
+        slug: 'coder',
+        phase: 'suspended',
+        suspendReason: 'stalled',
+      },
+    ];
+    const internals = el as unknown as {
+      messageMap: Map<string, Message>;
+      _pendingIdempotencyKeys: Set<string>;
+      handleChatSendV2(e: CustomEvent<ChatSendDetail>): Promise<void>;
+    };
+
+    let resolveSend!: (response: Response) => void;
+    apiFetch.mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveSend = resolve;
+        })
+    );
+    apiFetch.mockResolvedValue(emptyHistory());
+
+    const sendPromise = internals.handleChatSendV2(
+      new CustomEvent<ChatSendDetail>('chat-send', {
+        detail: {
+          text: 'old hub send',
+          interrupt: false,
+          onSuccess: vi.fn(),
+          mentions: [],
+          attachmentIds: [],
+        },
+      })
+    );
+
+    const idemKey = Array.from(internals._pendingIdempotencyKeys)[0]!;
+    expect(internals.messageMap.get(idemKey)?.dispatchState).toBe('resuming');
+
+    // Different conversation key -> ignored.
+    fakeStateManager.dispatchEvent(
+      new CustomEvent('chat-send-progress', {
+        detail: {
+          data: {
+            conversationKey: 'other-topic',
+            idempotencyKey: idemKey,
+            stage: 'sending',
+          },
+        },
+      })
+    );
+    expect(internals.messageMap.get(idemKey)?.dispatchState).toBe('resuming');
+
+    // Unknown idempotency key -> ignored.
+    fakeStateManager.dispatchEvent(
+      new CustomEvent('chat-send-progress', {
+        detail: {
+          data: {
+            conversationKey: el.conversationKey,
+            idempotencyKey: 'unknown-key',
+            stage: 'sending',
+          },
+        },
+      })
+    );
+    expect(internals.messageMap.get(idemKey)?.dispatchState).toBe('resuming');
+
+    // Old hub never emits send-progress; HTTP 201 still transitions cleanly to dispatched.
+    resolveSend({
+      ok: true,
+      status: 201,
+      json: () => Promise.resolve({ id: 'msg-old-hub-1', dispatchState: 'dispatched' }),
+    } as unknown as Response);
+    await sendPromise;
+    expect(internals.messageMap.get('msg-old-hub-1')?.dispatchState).toBe('dispatched');
+  });
+
+  // ptone/scion#9015 (M2): the hub publishes a pre-dispatch `pending` echo at
+  // persist time so co-members and the sender's other tabs see the message
+  // promptly. The sender's own tab must ignore that `pending` self-echo while
+  // its optimistic bubble is still in flight so mid-dispatch `send-progress`
+  // events still reach it, then replace it when the settled echo arrives.
+  it('keeps sender optimistic bubble on pending self-echo through resuming/sending until settled echo arrives', async () => {
+    const el = await mount();
+    el.currentUserId = 'user-me';
+    el.agentMembers = [
+      {
+        id: 'agent-running-m2',
+        name: 'coder',
+        slug: 'coder',
+        phase: 'running',
+      },
+    ];
+    el.defaultAgent = 'agent-running-m2';
+    await el.updateComplete;
+
+    let resolveSend!: (r: Response) => void;
+    apiFetch.mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveSend = resolve;
+        })
+    );
+    apiFetch.mockResolvedValue(emptyHistory());
+
+    const internals = el as unknown as {
+      messageMap: Map<string, Message>;
+      _pendingIdempotencyKeys: Set<string>;
+      handleChatSendV2(e: CustomEvent<ChatSendDetail>): Promise<void>;
+    };
+
+    const sendPromise = internals.handleChatSendV2(
+      new CustomEvent<ChatSendDetail>('chat-send', {
+        detail: {
+          text: 'hello mid-dispatch',
+          interrupt: false,
+          onSuccess: vi.fn(),
+          mentions: [],
+          attachmentIds: [],
+        },
+      })
+    );
+
+    const idemKey = Array.from(internals._pendingIdempotencyKeys)[0]!;
+    expect(idemKey).toBeTruthy();
+    expect(internals.messageMap.get(idemKey)?.dispatchState).toBe('pending');
+
+    // Pre-dispatch `pending` self-echo arrives at persist time: sender's own tab
+    // must keep its optimistic bubble keyed by idempotencyKey and not duplicate.
+    fakeStateManager.dispatchEvent(
+      new CustomEvent('chat-message-received', {
+        detail: {
+          data: {
+            id: 'msg-m2-own-1',
+            threadId: el.conversationKey,
+            sender: 'user:me@example.com',
+            senderId: 'user-me',
+            recipient: 'agent:coder',
+            msg: 'hello mid-dispatch',
+            type: 'chat',
+            dispatchState: 'pending',
+            createdAt: new Date().toISOString(),
+          },
+        },
+      })
+    );
+    expect(internals._pendingIdempotencyKeys.has(idemKey)).toBe(true);
+    expect(internals.messageMap.has(idemKey)).toBe(true);
+    expect(internals.messageMap.has('msg-m2-own-1')).toBe(false);
+
+    // Mid-dispatch auto-resume progress events still reach the optimistic bubble.
+    fakeStateManager.dispatchEvent(
+      new CustomEvent('chat-send-progress', {
+        detail: {
+          data: {
+            conversationKey: el.conversationKey,
+            idempotencyKey: idemKey,
+            stage: 'resuming',
+          },
+        },
+      })
+    );
+    expect(internals.messageMap.get(idemKey)?.dispatchState).toBe('resuming');
+
+    fakeStateManager.dispatchEvent(
+      new CustomEvent('chat-send-progress', {
+        detail: {
+          data: {
+            conversationKey: el.conversationKey,
+            idempotencyKey: idemKey,
+            stage: 'sending',
+          },
+        },
+      })
+    );
+    expect(internals.messageMap.get(idemKey)?.dispatchState).toBe('pending');
+
+    // Settled SSE echo replaces the optimistic bubble with the server message.
+    fakeStateManager.dispatchEvent(
+      new CustomEvent('chat-message-received', {
+        detail: {
+          data: {
+            id: 'msg-m2-own-1',
+            threadId: el.conversationKey,
+            sender: 'user:me@example.com',
+            senderId: 'user-me',
+            recipient: 'agent:coder',
+            msg: 'hello mid-dispatch',
+            type: 'chat',
+            dispatchState: 'dispatched',
+            createdAt: new Date().toISOString(),
+          },
+        },
+      })
+    );
+    expect(internals._pendingIdempotencyKeys.has(idemKey)).toBe(false);
+    expect(internals.messageMap.has(idemKey)).toBe(false);
+    expect(internals.messageMap.get('msg-m2-own-1')?.dispatchState).toBe('dispatched');
+
+    resolveSend({
+      ok: true,
+      status: 201,
+      json: () => Promise.resolve({ id: 'msg-m2-own-1', dispatchState: 'dispatched' }),
+    } as unknown as Response);
+    await sendPromise;
+    expect(internals.messageMap.get('msg-m2-own-1')?.dispatchState).toBe('dispatched');
+  });
+
+  // ptone/scion#9015 (M2): the sender's OTHER tab (no pending idempotency key)
+  // and an old-web style subscriber that ingests `pending` under the real ID
+  // both see the message immediately at persist time and transition cleanly to
+  // the settled state (never stuck on Sending).
+  it('shows pending immediately on sender other tab and transitions to settled state (dispatched/delivered/failed)', async () => {
+    const el = await mount();
+    el.currentUserId = 'user-me';
+    await el.updateComplete;
+
+    const internals = el as unknown as {
+      messageMap: Map<string, Message>;
+      _pendingIdempotencyKeys: Set<string>;
+    };
+    expect(internals._pendingIdempotencyKeys.size).toBe(0);
+
+    // Other tab receives pre-dispatch `pending` echo immediately.
+    fakeStateManager.dispatchEvent(
+      new CustomEvent('chat-message-received', {
+        detail: {
+          data: {
+            id: 'msg-m2-other-tab-1',
+            threadId: el.conversationKey,
+            sender: 'user:me@example.com',
+            senderId: 'user-me',
+            recipient: 'agent:coder',
+            msg: 'from tab A',
+            type: 'chat',
+            dispatchState: 'pending',
+            createdAt: new Date().toISOString(),
+          },
+        },
+      })
+    );
+    expect(internals.messageMap.get('msg-m2-other-tab-1')?.dispatchState).toBe('pending');
+
+    // Settled `dispatched` echo advances it to Accepted (never stuck on Sending).
+    fakeStateManager.dispatchEvent(
+      new CustomEvent('chat-message-received', {
+        detail: {
+          data: {
+            id: 'msg-m2-other-tab-1',
+            threadId: el.conversationKey,
+            sender: 'user:me@example.com',
+            senderId: 'user-me',
+            recipient: 'agent:coder',
+            msg: 'from tab A',
+            type: 'chat',
+            dispatchState: 'dispatched',
+            createdAt: new Date().toISOString(),
+          },
+        },
+      })
+    );
+    expect(internals.messageMap.get('msg-m2-other-tab-1')?.dispatchState).toBe('dispatched');
+
+    // Broker confirmation advances it to Delivered.
+    fakeStateManager.dispatchEvent(
+      new CustomEvent('chat-message-received', {
+        detail: {
+          data: {
+            id: 'msg-m2-other-tab-1',
+            threadId: el.conversationKey,
+            sender: 'user:me@example.com',
+            senderId: 'user-me',
+            recipient: 'agent:coder',
+            msg: 'from tab A',
+            type: 'chat',
+            dispatchState: 'delivered',
+            createdAt: new Date().toISOString(),
+          },
+        },
+      })
+    );
+    expect(internals.messageMap.get('msg-m2-other-tab-1')?.dispatchState).toBe('delivered');
+
+    // Failed settled echo also transitions cleanly from pending -> failed.
+    fakeStateManager.dispatchEvent(
+      new CustomEvent('chat-message-received', {
+        detail: {
+          data: {
+            id: 'msg-m2-other-tab-fail',
+            threadId: el.conversationKey,
+            sender: 'user:me@example.com',
+            senderId: 'user-me',
+            recipient: 'agent:coder',
+            msg: 'fails on broker',
+            type: 'chat',
+            dispatchState: 'pending',
+            createdAt: new Date().toISOString(),
+          },
+        },
+      })
+    );
+    expect(internals.messageMap.get('msg-m2-other-tab-fail')?.dispatchState).toBe('pending');
+
+    fakeStateManager.dispatchEvent(
+      new CustomEvent('chat-message-received', {
+        detail: {
+          data: {
+            id: 'msg-m2-other-tab-fail',
+            threadId: el.conversationKey,
+            sender: 'user:me@example.com',
+            senderId: 'user-me',
+            recipient: 'agent:coder',
+            msg: 'fails on broker',
+            type: 'chat',
+            dispatchState: 'failed',
+            dispatchFailureReason: 'broker offline',
+            createdAt: new Date().toISOString(),
+          },
+        },
+      })
+    );
+    expect(internals.messageMap.get('msg-m2-other-tab-fail')?.dispatchState).toBe('failed');
   });
 
   // ptone/scion#9015 (sec1 L2): if a synchronous dispatch timed out after the
@@ -1823,7 +2326,6 @@ describe('scion-chat-thread dispatch state from send response', () => {
         new CustomEvent<ChatSendDetail>('chat-send', {
           detail: {
             text: 'hello',
-            plain: false,
             interrupt: false,
             onSuccess: vi.fn(),
             mentions: [],
@@ -1887,7 +2389,6 @@ describe('scion-chat-thread dispatch state from send response', () => {
         new CustomEvent<ChatSendDetail>('chat-send', {
           detail: {
             text: 'hello',
-            plain: false,
             interrupt: false,
             onSuccess: vi.fn(),
             mentions: [],
@@ -1949,7 +2450,6 @@ describe('scion-chat-thread dispatch state from send response', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'hello',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           mentions: [],
@@ -2020,7 +2520,6 @@ describe('scion-chat-thread dispatch state from send response', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'thanks',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           mentions: [],
@@ -2164,7 +2663,6 @@ describe('scion-chat-thread dispatch state from send response', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'approved',
-          plain: false,
           interrupt: false,
           replyToId: 'orig-agent-msg',
           onSuccess: vi.fn(),
@@ -2185,7 +2683,6 @@ describe('scion-chat-thread dispatch state from send response', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'approved',
-          plain: false,
           interrupt: false,
           replyToId: 'orig-agent-msg',
           onSuccess: vi.fn(),
@@ -2219,7 +2716,6 @@ describe('scion-chat-thread dispatch state from send response', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'hello',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           onError: vi.fn(),
@@ -2264,7 +2760,6 @@ describe('scion-chat-thread dispatch state from send response', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'answer',
-          plain: false,
           interrupt: false,
           replyToId: 'reply-target-msg',
           onSuccess: vi.fn(),
@@ -2371,7 +2866,6 @@ describe('scion-chat-thread stale send and the sending state', () => {
         new CustomEvent<ChatSendDetail>('chat-send', {
           detail: {
             text,
-            plain: false,
             interrupt: false,
             onSuccess: vi.fn(),
             onError: vi.fn(),
@@ -2680,7 +3174,6 @@ describe('scion-chat-thread read watermark', () => {
         new CustomEvent<ChatSendDetail>('chat-send', {
           detail: {
             text: 'hello',
-            plain: false,
             interrupt: false,
             onSuccess: vi.fn(),
             mentions: [],
@@ -2963,7 +3456,6 @@ describe('scion-chat-thread mark-unread auto-advance suppression', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'hello',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           mentions: [],
@@ -5752,6 +6244,39 @@ describe('scion-chat-thread touch tap-to-open context menu', () => {
     expect(el.shadowRoot?.querySelector('.context-menu')).toBeNull();
   });
 
+  it('ignores taps and contextmenu events originating inside an sl-dialog overlay', async () => {
+    mockHoverCapability(true);
+    const { el, bubble } = await mountWithMessage();
+
+    const dialog = document.createElement('sl-dialog');
+    const checkbox = document.createElement('sl-checkbox');
+    dialog.appendChild(checkbox);
+    bubble.shadowRoot!.querySelector('.bubble')!.appendChild(dialog);
+
+    const clickEv = new MouseEvent('click', {
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+      clientX: 10,
+      clientY: 20,
+    });
+    checkbox.dispatchEvent(clickEv);
+    expect(clickEv.defaultPrevented).toBe(false);
+
+    const ctxEv = new MouseEvent('contextmenu', {
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+      clientX: 10,
+      clientY: 20,
+    });
+    dialog.dispatchEvent(ctxEv);
+    expect(ctxEv.defaultPrevented).toBe(false);
+    await el.updateComplete;
+
+    expect(el.shadowRoot?.querySelector('.context-menu')).toBeNull();
+  });
+
   it('shows actions for a newly tapped message and hides the previous one', async () => {
     mockHoverCapability(true);
     apiFetch.mockReset();
@@ -6644,6 +7169,162 @@ describe('scion-chat-thread deliveryStateFor visibility (O1, p2a-r3 review)', ()
   });
 });
 
+describe('scion-chat-thread no_recipient notice deduplication (ptone/scion#10880)', () => {
+  type ThreadMessageInternals = {
+    messages: Message[];
+  };
+
+  const BASE_MS = Date.parse('2026-06-01T10:00:00.000Z');
+
+  function makeThreadMessage(
+    id: string,
+    minuteOffset: number,
+    overrides: Partial<Message> = {}
+  ): Message {
+    return {
+      id,
+      projectId: 'proj-1',
+      sender: 'user:alice@example.com',
+      senderId: 'user-alice',
+      recipient: '',
+      recipientId: '',
+      msg: `message ${id}`,
+      type: 'chat',
+      agentId: '',
+      createdAt: new Date(BASE_MS + minuteOffset * 60 * 1000).toISOString(),
+      dispatchState: 'no_recipient',
+      ...overrides,
+    };
+  }
+
+  async function mountThread(
+    conversationKey: string,
+    currentUserId: string,
+    messages: Message[]
+  ): Promise<ScionChatThread> {
+    const el = document.createElement('scion-chat-thread') as ScionChatThread;
+    el.conversationKey = conversationKey;
+    el.currentUserId = currentUserId;
+    (el as unknown as ThreadMessageInternals).messages = messages;
+    document.body.appendChild(el);
+    await el.updateComplete;
+    return el;
+  }
+
+  function renderedMessages(el: ScionChatThread): Array<
+    HTMLElement & {
+      messageId: string;
+      dispatchState: string;
+      suppressNoRecipientNotice: boolean;
+    }
+  > {
+    return Array.from(el.shadowRoot?.querySelectorAll('scion-chat-message') ?? []) as Array<
+      HTMLElement & {
+        messageId: string;
+        dispatchState: string;
+        suppressNoRecipientNotice: boolean;
+      }
+    >;
+  }
+
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    localStorage.clear();
+    document.body.innerHTML = '';
+  });
+
+  it('shows the inline notice on the first unmentioned message and suppresses subsequent ones within 30 minutes', async () => {
+    const m1 = makeThreadMessage('m1', 0);
+    const el = await mountThread('thread-1', 'user-alice', [m1]);
+
+    let rows = renderedMessages(el);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].dispatchState).toBe('no_recipient');
+    expect(rows[0].suppressNoRecipientNotice).toBe(false);
+
+    // Second unmentioned message 5 minutes later: still no_recipient, but inline notice suppressed.
+    const m2 = makeThreadMessage('m2', 5);
+    (el as unknown as ThreadMessageInternals).messages = [m1, m2];
+    await el.updateComplete;
+
+    rows = renderedMessages(el);
+    expect(rows).toHaveLength(2);
+    expect(rows[1].messageId).toBe('m2');
+    expect(rows[1].dispatchState).toBe('no_recipient');
+    expect(rows[1].suppressNoRecipientNotice).toBe(true);
+  });
+
+  it('shows the inline notice again after the 30-minute window expires', async () => {
+    const m1 = makeThreadMessage('m1', 0);
+    const m2 = makeThreadMessage('m2', 10);
+    const m3 = makeThreadMessage('m3', 31);
+    const el = await mountThread('thread-2', 'user-alice', [m1, m2, m3]);
+
+    const rows = renderedMessages(el);
+    const last = rows[rows.length - 1];
+    expect(last.messageId).toBe('m3');
+    expect(last.dispatchState).toBe('no_recipient');
+    expect(last.suppressNoRecipientNotice).toBe(false);
+  });
+
+  it('resets the suppression window when the user mentions an agent', async () => {
+    const m1 = makeThreadMessage('m1', 0);
+    const m2 = makeThreadMessage('m2', 4, {
+      dispatchState: 'dispatched',
+      recipient: 'agent:coder',
+    });
+    const m3 = makeThreadMessage('m3', 7);
+    const el = await mountThread('thread-3', 'user-alice', [m1, m2, m3]);
+
+    const rows = renderedMessages(el);
+    const last = rows[rows.length - 1];
+    expect(last.messageId).toBe('m3');
+    expect(last.dispatchState).toBe('no_recipient');
+    expect(last.suppressNoRecipientNotice).toBe(false);
+  });
+
+  it('scopes suppression independently per user and per conversation', async () => {
+    const alice1 = makeThreadMessage('a1', 0, { senderId: 'user-alice' });
+    const bob1 = makeThreadMessage('b1', 2, {
+      sender: 'user:bob@example.com',
+      senderId: 'user-bob',
+    });
+
+    // Alice sees full notice in thread-a, persisting her window.
+    await mountThread('thread-a', 'user-alice', [alice1]);
+
+    // Bob's first unmentioned message in the same thread still shows the full notice.
+    const bobEl = await mountThread('thread-a', 'user-bob', [alice1, bob1]);
+    const bobRows = renderedMessages(bobEl);
+    expect(bobRows[1].dispatchState).toBe('no_recipient');
+    expect(bobRows[1].suppressNoRecipientNotice).toBe(false);
+
+    // Alice's first unmentioned message in a different thread also shows the full notice.
+    const aliceOtherThread = makeThreadMessage('a-other', 3, { senderId: 'user-alice' });
+    const otherEl = await mountThread('thread-b', 'user-alice', [aliceOtherThread]);
+    const otherRows = renderedMessages(otherEl);
+    expect(otherRows[0].dispatchState).toBe('no_recipient');
+    expect(otherRows[0].suppressNoRecipientNotice).toBe(false);
+  });
+
+  it('preserves suppression across reload when the opening message is paginated out', async () => {
+    const m1 = makeThreadMessage('m1', 0);
+    const el1 = await mountThread('thread-reload', 'user-alice', [m1]);
+    expect(renderedMessages(el1)[0].suppressNoRecipientNotice).toBe(false);
+    el1.remove();
+
+    // Simulate reload where m1 is no longer in the loaded message page, only m2 (10m later).
+    const m2 = makeThreadMessage('m2', 10);
+    const el2 = await mountThread('thread-reload', 'user-alice', [m2]);
+    const rows = renderedMessages(el2);
+    expect(rows[0].dispatchState).toBe('no_recipient');
+    expect(rows[0].suppressNoRecipientNotice).toBe(true);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Recent-files capture hooks
 // ---------------------------------------------------------------------------
@@ -6685,7 +7366,6 @@ describe('scion-chat-thread recent-files capture', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'see /workspace/a.md',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           mentions: [],
@@ -6736,7 +7416,6 @@ describe('scion-chat-thread recent-files capture', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'see /workspace/a.md',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           mentions: [],
@@ -6789,7 +7468,6 @@ describe('scion-chat-thread recent-files capture', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'see /workspace/a.md',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           mentions: [],
@@ -6835,7 +7513,6 @@ describe('scion-chat-thread recent-files capture', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'hello',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           mentions: [],
@@ -6865,7 +7542,6 @@ describe('scion-chat-thread recent-files capture', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'hello',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           onError: vi.fn(),
@@ -6890,7 +7566,6 @@ describe('scion-chat-thread recent-files capture', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'hello',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           onError: vi.fn(),
@@ -8065,386 +8740,6 @@ describe('scion-chat-thread reply focuses the composer', () => {
   });
 });
 
-describe('scion-chat-thread /stop slash command', () => {
-  beforeEach(() => {
-    apiFetch.mockReset();
-    apiFetch.mockResolvedValue(emptyHistory());
-  });
-
-  afterEach(() => {
-    document.body.innerHTML = '';
-    fakeStateManager.clearAgents();
-  });
-
-  /**
-   * Regression test for ptone/scion#2482: `/stop <agent>` must stop the
-   * agent, not delete it. It must hit the project-scoped stop endpoint the
-   * hub actually resolves slugs against (handleProjectAgentAction,
-   * pkg/hub/handlers_projects_core.go), not the unscoped
-   * `/api/v1/agents/{id}/stop` route, which only resolves UUIDs and always
-   * 404s for a slug.
-   */
-  it('sends POST to the project-scoped stop endpoint, not DELETE', async () => {
-    const el = await mount();
-    el.projectId = 'proj-1';
-    const internals = el as unknown as {
-      handleSlashStop(args: string): Promise<void>;
-    };
-
-    apiFetch.mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({}) });
-
-    await internals.handleSlashStop('my-agent');
-
-    expect(apiFetch).toHaveBeenCalledWith(
-      '/api/v1/projects/proj-1/agents/my-agent/stop',
-      expect.objectContaining({ method: 'POST' })
-    );
-    expect(apiFetch).not.toHaveBeenCalledWith(
-      expect.stringMatching(/^\/api\/v1\/agents\/my-agent$/),
-      expect.objectContaining({ method: 'DELETE' })
-    );
-  });
-
-  it('shows "Failed to stop agent" on a non-2xx response', async () => {
-    const el = await mount();
-    el.projectId = 'proj-1';
-    const internals = el as unknown as {
-      handleSlashStop(args: string): Promise<void>;
-    };
-
-    apiFetch.mockResolvedValueOnce({
-      ok: false,
-      status: 404,
-      json: () =>
-        Promise.resolve({
-          error: { code: 'agent_not_found', message: 'Agent "my-agent" not found in project' },
-        }),
-    });
-
-    await internals.handleSlashStop('my-agent');
-
-    await vi.waitFor(() => {
-      const lines = Array.from(el.shadowRoot?.querySelectorAll('scion-chat-system-line') ?? []);
-      const messages = lines.map((l) => l.getAttribute('message'));
-      expect(messages.some((m) => m?.includes('Failed to stop agent'))).toBe(true);
-    });
-  });
-
-  it('shows a local message and makes no request when there is no project context', async () => {
-    const el = await mount();
-    el.projectId = '';
-    const internals = el as unknown as {
-      handleSlashStop(args: string): Promise<void>;
-    };
-
-    await internals.handleSlashStop('my-agent');
-
-    // Scoped to POST/DELETE rather than just the no-request case, so this
-    // would also catch a DELETE regression (the on-mount mark-as-read fetch
-    // is a POST too, but it's debounced 1s behind a setTimeout — see
-    // maybeAdvanceReadWatermark — so it never fires within this synchronous
-    // assertion window).
-    expect(apiFetch).not.toHaveBeenCalledWith(
-      expect.anything(),
-      expect.objectContaining({ method: expect.stringMatching(/^(POST|DELETE)$/) })
-    );
-    await vi.waitFor(() => {
-      const lines = Array.from(el.shadowRoot?.querySelectorAll('scion-chat-system-line') ?? []);
-      const messages = lines.map((l) => l.getAttribute('message'));
-      expect(messages).toContain('No project context available.');
-    });
-  });
-
-  /**
-   * In a chat-page DM, `projectId` is only `inheritedProjectId()` — the
-   * previously viewed project, not one the DM belongs to (see
-   * `resolvePathLinkProjectId`). `/stop <slug>` must resolve against the DM
-   * peer agent's own project instead, the same fallback
-   * `resolvePathLinkProjectId` already uses for path links.
-   */
-  it('in a DM, targets the peer agent project, not the inherited thread projectId', async () => {
-    fakeStateManager.setAgent('coder', 'proj-peer');
-    const el = document.createElement('scion-chat-thread') as ScionChatThread;
-    el.conversationKey = 'dm:agent:coder:user:u1';
-    el.isDM = true;
-    // The previously viewed project — must never be used for a DM's /stop.
-    el.projectId = 'proj-inherited';
-    document.body.appendChild(el);
-    await el.updateComplete;
-    await vi.waitFor(() => expect(apiFetch).toHaveBeenCalled());
-    apiFetch.mockReset();
-    apiFetch.mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({}) });
-    const internals = el as unknown as {
-      handleSlashStop(args: string): Promise<void>;
-    };
-
-    await internals.handleSlashStop('my-agent');
-
-    expect(apiFetch).toHaveBeenCalledWith(
-      '/api/v1/projects/proj-peer/agents/my-agent/stop',
-      expect.objectContaining({ method: 'POST' })
-    );
-    expect(apiFetch).not.toHaveBeenCalledWith(
-      expect.stringContaining('proj-inherited'),
-      expect.anything()
-    );
-  });
-
-  it('in a DM with no peer project, sends no stop request and shows the local message', async () => {
-    const el = document.createElement('scion-chat-thread') as ScionChatThread;
-    el.conversationKey = 'dm:agent:unknown-agent:user:u1';
-    el.isDM = true;
-    // Non-empty, to prove this is never used as a fallback in a DM.
-    el.projectId = 'proj-inherited';
-    document.body.appendChild(el);
-    await el.updateComplete;
-    await vi.waitFor(() => expect(apiFetch).toHaveBeenCalled());
-    apiFetch.mockReset();
-    apiFetch.mockResolvedValue(emptyHistory());
-    const internals = el as unknown as {
-      handleSlashStop(args: string): Promise<void>;
-    };
-
-    await internals.handleSlashStop('my-agent');
-
-    expect(apiFetch).not.toHaveBeenCalledWith(
-      expect.anything(),
-      expect.objectContaining({ method: expect.stringMatching(/^(POST|DELETE)$/) })
-    );
-    await vi.waitFor(() => {
-      const lines = Array.from(el.shadowRoot?.querySelectorAll('scion-chat-system-line') ?? []);
-      const messages = lines.map((l) => l.getAttribute('message'));
-      expect(messages).toContain('No project context available.');
-    });
-  });
-});
-
-describe('scion-chat-thread /status slash command', () => {
-  beforeEach(() => {
-    apiFetch.mockReset();
-    apiFetch.mockResolvedValue(emptyHistory());
-  });
-
-  afterEach(() => {
-    document.body.innerHTML = '';
-    fakeStateManager.clearAgents();
-  });
-
-  type StatusInternals = { handleSlashStatus(): Promise<void> };
-
-  function agentsPage(agents: Array<{ slug: string; phase: string }>, nextCursor?: string) {
-    return {
-      ok: true,
-      status: 200,
-      json: () => Promise.resolve(nextCursor ? { agents, nextCursor } : { agents }),
-    };
-  }
-
-  function systemMessages(el: ScionChatThread): Array<string | null> {
-    return Array.from(el.shadowRoot?.querySelectorAll('scion-chat-system-line') ?? []).map((l) =>
-      l.getAttribute('message')
-    );
-  }
-
-  function agentListCalls(): string[] {
-    return apiFetch.mock.calls
-      .map((c) => String(c[0]))
-      .filter((u) => u.startsWith('/api/v1/agents?'));
-  }
-
-  /**
-   * The GET /api/v1/agents list handler filters on `projectId` and returns
-   * `{ agents, nextCursor }`. A `project=` param is ignored, and a client
-   * reading `items` never sees any agents.
-   */
-  it('queries by projectId and renders the agents from the response', async () => {
-    const el = await mount();
-    el.projectId = 'proj-1';
-    apiFetch.mockResolvedValueOnce(
-      agentsPage([
-        { slug: 'coder', phase: 'running' },
-        { slug: 'reviewer', phase: 'stopped' },
-      ])
-    );
-
-    await (el as unknown as StatusInternals).handleSlashStatus();
-
-    expect(agentListCalls()).toEqual(['/api/v1/agents?projectId=proj-1']);
-    await vi.waitFor(() => {
-      expect(systemMessages(el)).toContain(
-        'Project agents:\n  coder: running\n  reviewer: stopped'
-      );
-    });
-  });
-
-  /**
-   * The server caps each page (500 at the store) and returns `nextCursor`
-   * when more remain. The cursor is bound to the request filter, so each
-   * follow-up page must repeat the same `projectId`.
-   */
-  it('follows nextCursor across pages, repeating the projectId filter', async () => {
-    const el = await mount();
-    el.projectId = 'proj-1';
-    apiFetch
-      .mockResolvedValueOnce(agentsPage([{ slug: 'a1', phase: 'running' }], 'c1'))
-      .mockResolvedValueOnce(agentsPage([], 'c2'))
-      .mockResolvedValueOnce(agentsPage([{ slug: 'a2', phase: 'stopped' }]));
-
-    await (el as unknown as StatusInternals).handleSlashStatus();
-
-    expect(agentListCalls()).toEqual([
-      '/api/v1/agents?projectId=proj-1',
-      '/api/v1/agents?projectId=proj-1&cursor=c1',
-      '/api/v1/agents?projectId=proj-1&cursor=c2',
-    ]);
-    await vi.waitFor(() => {
-      expect(systemMessages(el)).toContain('Project agents:\n  a1: running\n  a2: stopped');
-    });
-  });
-
-  it('stops with a failure message when the server repeats a cursor', async () => {
-    const el = await mount();
-    el.projectId = 'proj-1';
-    apiFetch
-      .mockResolvedValueOnce(agentsPage([{ slug: 'a1', phase: 'running' }], 'c1'))
-      .mockResolvedValueOnce(agentsPage([{ slug: 'a2', phase: 'running' }], 'c1'));
-
-    await (el as unknown as StatusInternals).handleSlashStatus();
-
-    expect(agentListCalls()).toHaveLength(2);
-    await vi.waitFor(() => {
-      expect(systemMessages(el)).toContain('Failed to fetch project status.');
-    });
-  });
-
-  /**
-   * Mirrors the component's MAX_STATUS_AGENT_PAGES bound in chat-thread.ts
-   * (the server has no page limit). A server that keeps minting new cursors
-   * must not be followed forever: the walk stops at the bound and the
-   * listing ends with a truncation note.
-   */
-  const MAX_STATUS_AGENT_PAGES = 20;
-
-  it('stops at the page bound and notes truncation when cursors never end', async () => {
-    const el = await mount();
-    el.projectId = 'proj-1';
-    let page = 0;
-    apiFetch.mockImplementation((url: string) => {
-      if (!String(url).startsWith('/api/v1/agents?')) return Promise.resolve(emptyHistory());
-      page++;
-      // Stop minting cursors well past the bound so an unbounded walk
-      // fails the call-count assertion instead of hanging the test.
-      const next = page < MAX_STATUS_AGENT_PAGES + 5 ? `c${page}` : undefined;
-      return Promise.resolve(agentsPage([{ slug: `a${page}`, phase: 'running' }], next));
-    });
-
-    await (el as unknown as StatusInternals).handleSlashStatus();
-
-    expect(agentListCalls()).toHaveLength(MAX_STATUS_AGENT_PAGES);
-    const expected = Array.from(
-      { length: MAX_STATUS_AGENT_PAGES },
-      (_, i) => `  a${i + 1}: running`
-    );
-    expected.push('  … (list truncated)');
-    await vi.waitFor(() => {
-      expect(systemMessages(el)).toContain(`Project agents:\n${expected.join('\n')}`);
-    });
-  });
-
-  it('does not note truncation when the last page has no nextCursor', async () => {
-    const el = await mount();
-    el.projectId = 'proj-1';
-    apiFetch
-      .mockResolvedValueOnce(agentsPage([{ slug: 'a1', phase: 'running' }], 'c1'))
-      .mockResolvedValueOnce(agentsPage([{ slug: 'a2', phase: 'running' }]));
-
-    await (el as unknown as StatusInternals).handleSlashStatus();
-
-    await vi.waitFor(() => {
-      expect(systemMessages(el)).toContain('Project agents:\n  a1: running\n  a2: running');
-    });
-    expect(systemMessages(el).some((m) => m?.includes('list truncated'))).toBe(false);
-  });
-
-  it('fails without showing earlier pages when a follow-up page errors', async () => {
-    const el = await mount();
-    el.projectId = 'proj-1';
-    apiFetch
-      .mockResolvedValueOnce(agentsPage([{ slug: 'a1', phase: 'running' }], 'c1'))
-      .mockResolvedValueOnce({ ok: false, status: 500, json: () => Promise.resolve({}) })
-      .mockResolvedValueOnce(agentsPage([{ slug: 'a2', phase: 'running' }]));
-
-    await (el as unknown as StatusInternals).handleSlashStatus();
-
-    expect(agentListCalls()).toEqual([
-      '/api/v1/agents?projectId=proj-1',
-      '/api/v1/agents?projectId=proj-1&cursor=c1',
-    ]);
-    await vi.waitFor(() => {
-      expect(systemMessages(el)).toContain('Failed to fetch project status.');
-    });
-    expect(systemMessages(el).some((m) => m?.startsWith('Project agents:'))).toBe(false);
-  });
-
-  /**
-   * In a chat-page DM, `projectId` is only the inherited project (whatever
-   * the user viewed before opening the DM). Like /stop, /status must list
-   * the DM peer agent's own project instead.
-   */
-  it('in a DM, lists the peer agent project, not the inherited projectId', async () => {
-    fakeStateManager.setAgent('coder', 'proj-peer');
-    const el = document.createElement('scion-chat-thread') as ScionChatThread;
-    el.conversationKey = 'dm:agent:coder:user:u1';
-    el.isDM = true;
-    // The previously viewed project; a DM's /status must never use it.
-    el.projectId = 'proj-inherited';
-    document.body.appendChild(el);
-    await el.updateComplete;
-    await vi.waitFor(() => expect(apiFetch).toHaveBeenCalled());
-    apiFetch.mockReset();
-    apiFetch.mockResolvedValueOnce(agentsPage([{ slug: 'coder', phase: 'running' }]));
-
-    await (el as unknown as StatusInternals).handleSlashStatus();
-
-    expect(agentListCalls()).toEqual(['/api/v1/agents?projectId=proj-peer']);
-    await vi.waitFor(() => {
-      expect(systemMessages(el)).toContain('Project agents:\n  coder: running');
-    });
-  });
-
-  it('in a DM with no peer project, sends no list request', async () => {
-    const el = document.createElement('scion-chat-thread') as ScionChatThread;
-    el.conversationKey = 'dm:agent:unknown-agent:user:u1';
-    el.isDM = true;
-    // Non-empty, to prove it is never used as a fallback in a DM.
-    el.projectId = 'proj-inherited';
-    document.body.appendChild(el);
-    await el.updateComplete;
-    await vi.waitFor(() => expect(apiFetch).toHaveBeenCalled());
-    apiFetch.mockReset();
-    apiFetch.mockResolvedValue(emptyHistory());
-
-    await (el as unknown as StatusInternals).handleSlashStatus();
-
-    expect(agentListCalls()).toEqual([]);
-    await vi.waitFor(() => {
-      expect(systemMessages(el)).toContain('No project context available.');
-    });
-  });
-
-  it('shows the empty-project message when the response has no agents', async () => {
-    const el = await mount();
-    el.projectId = 'proj-1';
-    apiFetch.mockResolvedValueOnce(agentsPage([]));
-
-    await (el as unknown as StatusInternals).handleSlashStatus();
-
-    await vi.waitFor(() => {
-      expect(systemMessages(el)).toContain('No agents found in this project.');
-    });
-  });
-});
-
 describe('scion-chat-thread gcs-link-click', () => {
   type GcsInternals = {
     filePreview: {
@@ -8484,7 +8779,7 @@ describe('scion-chat-thread gcs-link-click', () => {
   });
 });
 
-describe('scion-chat-thread /spawn slash command', () => {
+describe('scion-chat-thread slash-prefixed messages', () => {
   beforeEach(() => {
     apiFetch.mockReset();
     apiFetch.mockResolvedValue(emptyHistory());
@@ -8495,186 +8790,66 @@ describe('scion-chat-thread /spawn slash command', () => {
     fakeStateManager.clearAgents();
   });
 
-  type SpawnInternals = { handleSlashSpawn(args: string): Promise<void> };
+  type SendInternals = {
+    handleChatSendV2(
+      e: CustomEvent<{ text: string; onSuccess: () => void; onError?: (msg: string) => void }>
+    ): Promise<void>;
+  };
 
-  function systemMessages(el: ScionChatThread): Array<string | null> {
-    return Array.from(el.shadowRoot?.querySelectorAll('scion-chat-system-line') ?? []).map((l) =>
-      l.getAttribute('message')
-    );
-  }
-
-  function createCalls(): Array<Record<string, unknown>> {
+  function sentMessageBodies(): Array<Record<string, unknown>> {
     return apiFetch.mock.calls
-      .filter((c) => c[0] === '/api/v1/agents' && c[1]?.method === 'POST')
+      .filter((c) => String(c[0]).includes('/messages') && c[1]?.method === 'POST')
       .map((c) => JSON.parse(String(c[1].body)) as Record<string, unknown>);
   }
 
-  function created(agent: { slug: string; name: string }) {
-    return { ok: true, status: 201, json: () => Promise.resolve({ agent }) };
-  }
-
-  /**
-   * The hub's CreateAgentRequest (pkg/hub/handlers_agents_core.go) decodes
-   * `projectId` and `name`, and rejects the request when either is empty.
-   * A `project_id` key is silently ignored by the decoder.
-   */
-  it('posts name, projectId and template in the shape the hub decodes', async () => {
+  it('sends /default text as an ordinary message instead of intercepting it', async () => {
     const el = await mount();
     el.projectId = 'proj-1';
-    apiFetch.mockResolvedValueOnce(created({ slug: 'my-coder', name: 'my-coder' }));
-
-    await (el as unknown as SpawnInternals).handleSlashSpawn('coder my-coder');
-
-    expect(createCalls()).toEqual([{ name: 'my-coder', projectId: 'proj-1', template: 'coder' }]);
-    await vi.waitFor(() => {
-      expect(systemMessages(el)).toContain('Agent "my-coder" spawned successfully.');
+    const defaultChanges: string[] = [];
+    el.addEventListener('default-agent-changed', (e) => {
+      defaultChanges.push((e as CustomEvent<{ defaultAgent: string }>).detail.defaultAgent);
     });
-  });
-
-  it('defaults the name to the template plus a short random suffix', async () => {
-    const el = await mount();
-    el.projectId = 'proj-1';
-    apiFetch.mockResolvedValueOnce(created({ slug: 'coder-ab12', name: 'coder-ab12' }));
-
-    await (el as unknown as SpawnInternals).handleSlashSpawn('coder');
-
-    const calls = createCalls();
-    expect(calls).toHaveLength(1);
-    expect(calls[0]?.projectId).toBe('proj-1');
-    expect(calls[0]?.template).toBe('coder');
-    expect(String(calls[0]?.name)).toMatch(/^coder-[a-z0-9]{4}$/);
-  });
-
-  /**
-   * The hub rejects names over 63 runes. A long template is truncated so
-   * the default name fits, without leaving a hyphen before the suffix. A
-   * short base36 float still yields a 4-character suffix.
-   */
-  it('truncates a long template so the default name fits 63 runes', async () => {
-    const el = await mount();
-    el.projectId = 'proj-1';
-    apiFetch.mockResolvedValueOnce(created({ slug: 'x', name: 'x' }));
-    const random = vi.spyOn(Math, 'random').mockReturnValue(0.5);
-    const template = `${'a'.repeat(57)}-${'b'.repeat(12)}`;
-
-    try {
-      await (el as unknown as SpawnInternals).handleSlashSpawn(template);
-    } finally {
-      random.mockRestore();
-    }
-
-    const calls = createCalls();
-    expect(calls).toHaveLength(1);
-    expect(calls[0]?.template).toBe(template);
-    expect(calls[0]?.name).toBe(`${'a'.repeat(57)}-i000`);
-  });
-
-  /**
-   * The suffix is exactly four base36 characters at the extremes of
-   * Math.random: a tiny value pads with leading zeros, a value just
-   * below 1 maps to the largest suffix.
-   */
-  it.each([
-    [1e-10, '0000'],
-    [0, '0000'],
-    [1 - Number.EPSILON, 'zzzz'],
-  ])('keeps a 4-char base36 suffix when Math.random is %s', async (value, suffix) => {
-    const el = await mount();
-    el.projectId = 'proj-1';
-    apiFetch.mockResolvedValueOnce(created({ slug: 'x', name: 'x' }));
-    const random = vi.spyOn(Math, 'random').mockReturnValue(value);
-
-    try {
-      await (el as unknown as SpawnInternals).handleSlashSpawn('coder');
-    } finally {
-      random.mockRestore();
-    }
-
-    const name = String(createCalls()[0]?.name);
-    expect(name).toMatch(/^coder-[0-9a-z]{4}$/);
-    expect(name).toBe(`coder-${suffix}`);
-  });
-
-  /** The hub returns `{ agent }`; the reported name is the agent's slug. */
-  it('reports the slug from the wrapped agent in the response', async () => {
-    const el = await mount();
-    el.projectId = 'proj-1';
-    apiFetch.mockResolvedValueOnce(created({ slug: 'hub-slug', name: 'Hub Slug' }));
-
-    await (el as unknown as SpawnInternals).handleSlashSpawn('coder Hub-Slug');
-
-    await vi.waitFor(() => {
-      expect(systemMessages(el)).toContain('Agent "hub-slug" spawned successfully.');
+    apiFetch.mockResolvedValueOnce({
+      ok: true,
+      status: 201,
+      json: () => Promise.resolve({ id: 'msg-1', createdAt: '2026-01-01T00:00:00Z' }),
     });
+
+    const onSuccess = vi.fn();
+    await (el as unknown as SendInternals).handleChatSendV2(
+      new CustomEvent('chat-send', { detail: { text: '/default coder', onSuccess } })
+    );
+
+    expect(sentMessageBodies()).toEqual([expect.objectContaining({ content: '/default coder' })]);
+    expect(apiFetch).not.toHaveBeenCalledWith(
+      expect.stringContaining('/api/v1/chat/topics/'),
+      expect.objectContaining({ method: 'PATCH' })
+    );
+    expect(defaultChanges).toEqual([]);
+    expect(onSuccess).toHaveBeenCalledOnce();
   });
 
-  it('shows usage and sends nothing for missing or extra arguments', async () => {
+  it('sends /status text as an ordinary message with no local system line', async () => {
     const el = await mount();
     el.projectId = 'proj-1';
-
-    await (el as unknown as SpawnInternals).handleSlashSpawn('  ');
-    await (el as unknown as SpawnInternals).handleSlashSpawn('coder a b');
-
-    expect(createCalls()).toEqual([]);
-    await vi.waitFor(() => {
-      expect(
-        systemMessages(el).filter((m) => m === 'Usage: /spawn <template> [name]')
-      ).toHaveLength(2);
+    apiFetch.mockResolvedValueOnce({
+      ok: true,
+      status: 201,
+      json: () => Promise.resolve({ id: 'msg-2', createdAt: '2026-01-01T00:00:00Z' }),
     });
-  });
 
-  it('shows a failure message and no success on a non-2xx response', async () => {
-    const el = await mount();
-    el.projectId = 'proj-1';
-    apiFetch.mockResolvedValueOnce({ ok: false, status: 409, json: () => Promise.resolve({}) });
+    const onSuccess = vi.fn();
+    await (el as unknown as SendInternals).handleChatSendV2(
+      new CustomEvent('chat-send', { detail: { text: '/status', onSuccess } })
+    );
 
-    await (el as unknown as SpawnInternals).handleSlashSpawn('coder x');
-
-    await vi.waitFor(() => {
-      expect(systemMessages(el).some((m) => m?.startsWith('Failed to spawn agent'))).toBe(true);
-    });
-    expect(systemMessages(el).some((m) => m?.includes('spawned successfully'))).toBe(false);
-  });
-
-  /**
-   * In a chat-page DM, `projectId` is only the inherited project (whatever
-   * the user viewed before opening the DM). Like /stop, /spawn must create
-   * the agent in the DM peer agent's own project instead.
-   */
-  it('in a DM, spawns into the peer agent project, not the inherited projectId', async () => {
-    fakeStateManager.setAgent('coder', 'proj-peer');
-    const el = document.createElement('scion-chat-thread') as ScionChatThread;
-    el.conversationKey = 'dm:agent:coder:user:u1';
-    el.isDM = true;
-    el.projectId = 'proj-inherited';
-    document.body.appendChild(el);
-    await el.updateComplete;
-    await vi.waitFor(() => expect(apiFetch).toHaveBeenCalled());
-    apiFetch.mockReset();
-    apiFetch.mockResolvedValueOnce(created({ slug: 'helper', name: 'helper' }));
-
-    await (el as unknown as SpawnInternals).handleSlashSpawn('coder helper');
-
-    expect(createCalls()).toEqual([{ name: 'helper', projectId: 'proj-peer', template: 'coder' }]);
-  });
-
-  it('in a DM with no peer project, sends nothing and shows the local message', async () => {
-    const el = document.createElement('scion-chat-thread') as ScionChatThread;
-    el.conversationKey = 'dm:agent:unknown-agent:user:u1';
-    el.isDM = true;
-    el.projectId = 'proj-inherited';
-    document.body.appendChild(el);
-    await el.updateComplete;
-    await vi.waitFor(() => expect(apiFetch).toHaveBeenCalled());
-    apiFetch.mockReset();
-    apiFetch.mockResolvedValue(emptyHistory());
-
-    await (el as unknown as SpawnInternals).handleSlashSpawn('coder helper');
-
-    expect(createCalls()).toEqual([]);
-    await vi.waitFor(() => {
-      expect(systemMessages(el)).toContain('No project context available.');
-    });
+    expect(sentMessageBodies()).toEqual([expect.objectContaining({ content: '/status' })]);
+    expect(apiFetch).not.toHaveBeenCalledWith(
+      expect.stringContaining('/api/v1/agents'),
+      expect.anything()
+    );
+    expect(el.shadowRoot?.querySelectorAll('scion-chat-system-line').length ?? 0).toBe(0);
+    expect(onSuccess).toHaveBeenCalledOnce();
   });
 });
 
@@ -9276,7 +9451,6 @@ describe('scion-chat-thread work finishing after a conversation switch', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'hi',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           onError: vi.fn(),
@@ -10161,7 +10335,6 @@ describe('scion-chat-thread default agent stored by ID', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'Please help',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           mentions: [],
@@ -10188,7 +10361,6 @@ describe('scion-chat-thread default agent stored by ID', () => {
       new CustomEvent<ChatSendDetail>('chat-send', {
         detail: {
           text: 'Please help',
-          plain: false,
           interrupt: false,
           onSuccess: vi.fn(),
           mentions: [],
@@ -10536,6 +10708,7 @@ describe('scion-chat-thread stopStream listener cleanup', () => {
         'chat-read-state-updated',
         'chat-message-edited',
         'chat-message-deleted',
+        'chat-message-reactions',
       ])
     );
     expect(unsubSpy).toHaveBeenCalledTimes(1);
@@ -10543,5 +10716,324 @@ describe('scion-chat-thread stopStream listener cleanup', () => {
       (el as unknown as { _unsubscribeDecisionUpdated: (() => void) | null })
         ._unsubscribeDecisionUpdated
     ).toBeNull();
+  });
+});
+
+describe('scion-chat-thread P5d wire cleanup', () => {
+  it('routes SSE UserMessageEvent on threadId without copying threadId onto Message', async () => {
+    apiFetch.mockResolvedValue(emptyHistory());
+    const el = await mount();
+
+    // Unrelated threadId is ignored.
+    fakeStateManager.dispatchEvent(
+      new CustomEvent('chat-message-received', {
+        detail: {
+          data: {
+            id: 'msg-other',
+            threadId: 'other-conv-key',
+            msg: 'ignore me',
+            sender: 'user:bob',
+            senderId: 'u-bob',
+            type: 'chat',
+            createdAt: '2026-11-29T10:00:00Z',
+          },
+        },
+      })
+    );
+    await el.updateComplete;
+
+    // Matching threadId is routed into this conversation, but Message carries no threadId field.
+    fakeStateManager.dispatchEvent(
+      new CustomEvent('chat-message-received', {
+        detail: {
+          data: {
+            id: 'msg-match',
+            threadId: CONVERSATION_KEY,
+            msg: 'routed by projection key',
+            sender: 'user:alice',
+            senderId: 'u-alice',
+            type: 'chat',
+            createdAt: '2026-11-29T10:01:00Z',
+          },
+        },
+      })
+    );
+    await el.updateComplete;
+
+    const messages = (el as unknown as { messages: Record<string, unknown>[] }).messages;
+    expect(messages.map((m) => m.id)).toEqual(['msg-match']);
+    expect('threadId' in messages[0]!).toBe(false);
+  });
+
+  it('sends legacy agentId message body without plain field', async () => {
+    apiFetch.mockResolvedValue(new Response('{}', { status: 200 }));
+    const el = document.createElement('scion-chat-thread') as ScionChatThread;
+    el.agentId = 'agent-legacy-1';
+    document.body.appendChild(el);
+    await el.updateComplete;
+    apiFetch.mockClear();
+
+    const internals = el as unknown as {
+      handleChatSend(e: CustomEvent<ChatSendDetail>): Promise<void>;
+    };
+    const onSuccess = vi.fn();
+    await internals.handleChatSend(
+      new CustomEvent<ChatSendDetail>('chat-send', {
+        detail: {
+          text: 'hello legacy',
+          interrupt: false,
+          mentions: [],
+          attachmentIds: [],
+          onSuccess,
+        },
+      })
+    );
+
+    expect(apiFetch).toHaveBeenCalledTimes(1);
+    const [url, init] = apiFetch.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('/api/v1/agents/agent-legacy-1/message');
+    const body = JSON.parse(init.body as string) as {
+      structured_message: Record<string, unknown>;
+      interrupt: boolean;
+    };
+    expect(body).toMatchObject({
+      structured_message: { msg: 'hello legacy' },
+      interrupt: false,
+    });
+    expect(body.structured_message).toEqual({ msg: 'hello legacy' });
+    expect('plain' in body.structured_message).toBe(false);
+    expect(onSuccess).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('scion-chat-thread live reactions & reconnect', () => {
+  const jsonResponse = (body: unknown): Response =>
+    new Response(JSON.stringify(body), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+
+  beforeEach(() => {
+    apiFetch.mockReset();
+  });
+
+  afterEach(() => {
+    document.body.innerHTML = '';
+    delete (window as unknown as { __SCION_FEATURES__?: Record<string, boolean> })
+      .__SCION_FEATURES__;
+  });
+
+  it('applies live chat-message-reactions SSE events (add, mine resolution, clear) and ignores stale revs', async () => {
+    (window as unknown as { __SCION_FEATURES__?: Record<string, boolean> }).__SCION_FEATURES__ = {
+      'web.chat_reactions': true,
+    };
+    const msg = {
+      id: 'msg-react-1',
+      conversationId: 'conv-uuid-react',
+      projectId: 'proj-1',
+      sender: 'user:alice@test.com',
+      senderId: 'user-alice',
+      recipient: `thread:${CONVERSATION_KEY}`,
+      msg: 'ship it',
+      type: 'chat',
+      createdAt: '2026-12-01T10:00:00Z',
+    };
+    apiFetch.mockImplementation((url: string) => {
+      if (url.includes('/messages?')) {
+        return Promise.resolve(
+          jsonResponse({
+            messages: [msg],
+            canPost: true,
+            _capabilities: { actions: ['read', 'post', 'react'] },
+          })
+        );
+      }
+      return Promise.resolve(jsonResponse({}));
+    });
+    const el = await mount();
+    el.currentUserId = 'user-alice';
+    await el.updateComplete;
+    const reactionsStore = (el as unknown as { reactionsStore: { get(id: string): unknown } })
+      .reactionsStore;
+
+    // Live add from Bob at rev 1.
+    fakeStateManager.dispatchEvent(
+      new CustomEvent('chat-message-reactions', {
+        detail: {
+          data: {
+            conversationKey: CONVERSATION_KEY,
+            conversationId: 'conv-uuid-react',
+            messageId: 'msg-react-1',
+            rev: 1,
+            op: 'add',
+            emoji: '👍',
+            actor: { kind: 'user', id: 'user-bob', name: 'Bob' },
+            reactions: {
+              rev: 1,
+              items: [
+                {
+                  emoji: '👍',
+                  name: '+1',
+                  count: 1,
+                  actors: [
+                    {
+                      kind: 'user',
+                      id: 'user-bob',
+                      name: 'Bob',
+                      reactedAt: '2026-12-01T10:00:01Z',
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        },
+      })
+    );
+    await el.updateComplete;
+    const atRev1 = reactionsStore.get('msg-react-1');
+    expect(atRev1).toMatchObject({
+      rev: 1,
+      items: [{ emoji: '👍', count: 1, mine: false }],
+    });
+
+    // Same-rev replay preserves object identity.
+    fakeStateManager.dispatchEvent(
+      new CustomEvent('chat-message-reactions', {
+        detail: {
+          data: {
+            conversationKey: CONVERSATION_KEY,
+            messageId: 'msg-react-1',
+            rev: 1,
+            op: 'add',
+            emoji: '👍',
+            actor: { kind: 'user', id: 'user-bob', name: 'Bob' },
+            reactions: { rev: 1, items: [] },
+          },
+        },
+      })
+    );
+    expect(reactionsStore.get('msg-react-1')).toBe(atRev1);
+
+    // Self reacts from another tab at rev 2 -> mine becomes true.
+    fakeStateManager.dispatchEvent(
+      new CustomEvent('chat-message-reactions', {
+        detail: {
+          data: {
+            conversationKey: CONVERSATION_KEY,
+            messageId: 'msg-react-1',
+            rev: 2,
+            op: 'add',
+            emoji: '👍',
+            actor: { kind: 'user', id: 'user-alice', name: 'Alice' },
+            reactions: {
+              rev: 2,
+              items: [
+                {
+                  emoji: '👍',
+                  name: '+1',
+                  count: 2,
+                  actors: [
+                    {
+                      kind: 'user',
+                      id: 'user-bob',
+                      name: 'Bob',
+                      reactedAt: '2026-12-01T10:00:01Z',
+                    },
+                    {
+                      kind: 'user',
+                      id: 'user-alice',
+                      name: 'Alice',
+                      reactedAt: '2026-12-01T10:00:02Z',
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        },
+      })
+    );
+    expect(reactionsStore.get('msg-react-1')).toMatchObject({
+      rev: 2,
+      items: [{ emoji: '👍', count: 2, mine: true }],
+    });
+
+    // Soft-delete op=clear at rev 3 clears chips live.
+    fakeStateManager.dispatchEvent(
+      new CustomEvent('chat-message-reactions', {
+        detail: {
+          data: {
+            conversationKey: CONVERSATION_KEY,
+            messageId: 'msg-react-1',
+            rev: 3,
+            op: 'clear',
+            reactions: { rev: 3, items: [] },
+          },
+        },
+      })
+    );
+    expect(reactionsStore.get('msg-react-1')).toEqual({ rev: 3, items: [] });
+  });
+
+  it('re-seeds reactions on SSE reconnect, including the empty {rev, items: []} case', async () => {
+    (window as unknown as { __SCION_FEATURES__?: Record<string, boolean> }).__SCION_FEATURES__ = {
+      'web.chat_reactions': true,
+    };
+    const msg = {
+      id: 'msg-reconn-1',
+      conversationId: 'conv-uuid-reconn',
+      projectId: 'proj-1',
+      sender: 'user:alice@test.com',
+      senderId: 'user-alice',
+      recipient: `thread:${CONVERSATION_KEY}`,
+      msg: 'hello reconnect',
+      type: 'chat',
+      createdAt: '2026-12-01T10:00:00Z',
+      reactions: {
+        rev: 1,
+        items: [
+          {
+            emoji: '👍',
+            name: '+1',
+            count: 1,
+            mine: false,
+            actors: [
+              { kind: 'user', id: 'user-bob', name: 'Bob', reactedAt: '2026-12-01T10:00:01Z' },
+            ],
+          },
+        ],
+      },
+    };
+    let historyFetchCount = 0;
+    apiFetch.mockImplementation((url: string) => {
+      if (url.includes('/messages?')) {
+        historyFetchCount += 1;
+        if (historyFetchCount === 1) {
+          return Promise.resolve(jsonResponse({ messages: [msg] }));
+        }
+        return Promise.resolve(
+          jsonResponse({ messages: [{ ...msg, reactions: { rev: 2, items: [] } }] })
+        );
+      }
+      return Promise.resolve(jsonResponse({}));
+    });
+    const el = await mount();
+    el.currentUserId = 'user-alice';
+    await el.updateComplete;
+    const reactionsStore = (el as unknown as { reactionsStore: { get(id: string): unknown } })
+      .reactionsStore;
+    expect(reactionsStore.get('msg-reconn-1')).toMatchObject({
+      rev: 1,
+      items: [{ emoji: '👍', count: 1 }],
+    });
+
+    // Simulate initial SSE connect (marks _sawSseConnect = true), then a
+    // reconnect whose history fetch returns { rev: 2, items: [] }.
+    fakeStateManager.dispatchEvent(new CustomEvent('connected'));
+    fakeStateManager.dispatchEvent(new CustomEvent('connected'));
+    await vi.waitFor(() => {
+      expect(reactionsStore.get('msg-reconn-1')).toEqual({ rev: 2, items: [] });
+    });
   });
 });

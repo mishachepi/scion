@@ -30,6 +30,7 @@ import (
 	"testing"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
+	"github.com/GoogleCloudPlatform/scion/pkg/util/logging/loglevel"
 	yamlv3 "gopkg.in/yaml.v3"
 )
 
@@ -45,6 +46,7 @@ server:
 
 func putFileModeStartupBlock(t *testing.T, stored, body string) (*httptest.ResponseRecorder, string) {
 	t.Helper()
+	isolateLogLevelState(t)
 	tmpHome := t.TempDir()
 	t.Setenv("HOME", tmpHome)
 	settingsPath := filepath.Join(tmpHome, ".scion", "settings.yaml")
@@ -354,5 +356,81 @@ server:
 	}
 	if got := readFileModeYAMLAt(t, settingsPath, "server", "hub", "conduit"); got != nil {
 		t.Errorf("conduit = %v, want cleared", got)
+	}
+}
+
+func TestFileMode_PutServerConfig_ConduitDeliverRuntimes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"apple alias", `{"server":{"broker":{"conduit_deliver_runtimes":["apple"]}}}`},
+		{"wrong case Docker", `{"server":{"broker":{"conduit_deliver_runtimes":["Docker"]}}}`},
+		{"empty entry", `{"server":{"broker":{"conduit_deliver_runtimes":[""]}}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rr, settingsPath := putFileModeStartupBlock(t, fileModeStartupBlockSettingsYAML, tc.body)
+			if rr.Code != http.StatusUnprocessableEntity {
+				t.Fatalf("expected 422, got %d: %s", rr.Code, rr.Body.String())
+			}
+			b := decodeFileModeStartupBlockError(t, rr)
+			if b.Error.Code != ErrCodeValidationError {
+				t.Errorf("code = %q, want %q", b.Error.Code, ErrCodeValidationError)
+			}
+			if b.Error.Details["field"] != "server.broker.conduit_deliver_runtimes" {
+				t.Errorf("details.field = %v, want server.broker.conduit_deliver_runtimes", b.Error.Details["field"])
+			}
+			if after := readFileModeString(t, settingsPath); after != fileModeStartupBlockSettingsYAML {
+				t.Errorf("settings.yaml changed after rejected PUT:\n%s", after)
+			}
+		})
+	}
+
+	t.Run("valid list saved", func(t *testing.T) {
+		rr, _ := putFileModeStartupBlock(t, fileModeStartupBlockSettingsYAML, `{"server":{"broker":{"conduit_deliver_runtimes":["cloudrun","podman"]}}}`)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+		}
+		gc, err := config.LoadGlobalConfig("")
+		if err != nil {
+			t.Fatalf("LoadGlobalConfig after valid PUT failed: %v", err)
+		}
+		if !reflect.DeepEqual(gc.RuntimeBroker.ConduitDeliverRuntimes, []string{"cloudrun", "podman"}) {
+			t.Errorf("loaded ConduitDeliverRuntimes = %#v, want [cloudrun podman]", gc.RuntimeBroker.ConduitDeliverRuntimes)
+		}
+	})
+
+	t.Run("explicit empty list saved", func(t *testing.T) {
+		rr, _ := putFileModeStartupBlock(t, fileModeStartupBlockSettingsYAML, `{"server":{"broker":{"conduit_deliver_runtimes":[]}}}`)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+		}
+		gc, err := config.LoadGlobalConfig("")
+		if err != nil {
+			t.Fatalf("LoadGlobalConfig after empty PUT failed: %v", err)
+		}
+		if gc.RuntimeBroker.ConduitDeliverRuntimes == nil || len(gc.RuntimeBroker.ConduitDeliverRuntimes) != 0 {
+			t.Errorf("loaded ConduitDeliverRuntimes = %#v, want non-nil empty slice", gc.RuntimeBroker.ConduitDeliverRuntimes)
+		}
+	})
+}
+
+// putFileModeStartupBlock triggers reloadSettings(), which applies
+// server.log_level to the process-wide loglevel state. Verify that the helper
+// restores the previous level when the test ends so later tests do not inherit
+// debug logging (ptone/scion#6855).
+func TestPutFileModeStartupBlock_RestoresLogLevel(t *testing.T) {
+	isolateLogLevelState(t)
+	t.Run("set debug", func(t *testing.T) {
+		rr, _ := putFileModeStartupBlock(t, fileModeStartupBlockSettingsYAML, `{"server":{"log_level":"debug"}}`)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+		}
+		if !loglevel.DebugEnabled(webLogSubsystem) {
+			t.Fatal("expected web log level to be debug inside subtest")
+		}
+	})
+	if loglevel.DebugEnabled(webLogSubsystem) {
+		t.Fatalf("putFileModeStartupBlock leaked web debug log level after subtest ended (effective=%v)", loglevel.Effective(webLogSubsystem))
 	}
 }

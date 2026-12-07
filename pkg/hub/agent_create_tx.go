@@ -44,6 +44,8 @@ const (
 // required part. It is a programming error and maps to 500.
 var errAgentCreateWriteInvalid = errors.New("agent create write is incomplete")
 
+const mutationTypeAgentSuspendPolicySet = "agent.suspend_policy.set"
+
 // agentCreateWrite is everything an agent create persists before dispatch.
 // Ceiling and Provenance are supplied by the caller and copied onto Edge;
 // commitAgentCreate never derives them.
@@ -67,16 +69,6 @@ type agentCreateWrite struct {
 	// OnCommitTx, when non-nil, runs inside the same transaction as the agent
 	// row and create audit write (after Audit is written, before commit).
 	OnCommitTx func(ctx context.Context, tx store.Store) error
-}
-
-// agentAssignedServiceAccountID returns the service account ID of agent's
-// assign-mode GCP identity, or "" when the agent has none.
-func agentAssignedServiceAccountID(agent *store.Agent) string {
-	if agent == nil || agent.AppliedConfig == nil || agent.AppliedConfig.GCPIdentity == nil ||
-		agent.AppliedConfig.GCPIdentity.MetadataMode != store.GCPMetadataModeAssign {
-		return ""
-	}
-	return agent.AppliedConfig.GCPIdentity.ServiceAccountID
 }
 
 // agentHasAssignModeIdentity reports whether agent's applied GCP identity is
@@ -164,58 +156,114 @@ func (s *Server) commitAgentCreate(ctx context.Context, w agentCreateWrite) erro
 		CreatorType: w.Edge.DelegatorType, CreatorID: w.Edge.DelegatorID,
 	})
 
-	return s.store.WithTx(ctx, func(tx store.Store) error {
-		if err := lockAgentGuardUserTx(ctx, tx, w.Agent); err != nil {
-			return err
-		}
-		agent := w.Agent
-		// The creation-time provenance stamp is resolved here, in the
-		// create transaction, from the edge's delegator: the principal the
-		// create runs as (the request's user or agent, or the scheduled
-		// fire's revision principal). It overwrites anything the model
-		// carried. A delegator whose provenance cannot be resolved fails
-		// the create before any row is written.
-		creator := fixturePrincipal{Kind: w.Edge.DelegatorType, ID: w.Edge.DelegatorID}
-		if err := stampAgent(ctx, tx, agent, creator); err != nil {
-			return err
-		}
-		if err := tx.CreateAgent(ctx, agent); err != nil {
-			return err
-		}
-		// The caller sets Name to the slug, so IdentityKeysFor collapses to
-		// the single {slug} row, the same function rename and restore use.
-		if err := tx.ReplaceAgentIdentityKeys(ctx, agent.ID, agent.ProjectID, api.IdentityKeysFor(w.Slug, agent.Name)); err != nil {
-			return err
-		}
-		w.Edge.DelegateID = agent.ID
-		if err := tx.CreateDelegationEdge(ctx, w.Edge); err != nil {
-			return err
-		}
-		if assignment != nil {
-			assignment.AgentID = agent.ID
-			assignment.ProjectID = agent.ProjectID
-			if err := tx.ReplaceAgentServiceAccountAssignment(ctx, assignment); err != nil {
-				return fmt.Errorf("agent create service-account assignment: %w", err)
-			}
-		}
-		w.Audit.TargetType = "agent"
-		w.Audit.TargetID = agent.ID
-		if err := tx.CreateMutationAudit(ctx, w.Audit); err != nil {
-			return fmt.Errorf("agent create audit: %w", err)
-		}
-		if w.Subscription != nil {
-			w.Subscription.AgentID = agent.ID
-			if err := tx.CreateNotificationSubscription(ctx, w.Subscription); err != nil {
-				return fmt.Errorf("agent create notification subscription: %w", err)
-			}
-		}
-		if w.OnCommitTx != nil {
-			if err := w.OnCommitTx(ctx, tx); err != nil {
+	runTx := func(effectiveLimit int64) error {
+		return s.store.WithTx(ctx, func(tx store.Store) error {
+			if err := lockAgentGuardUserTx(ctx, tx, w.Agent); err != nil {
 				return err
 			}
-		}
-		return nil
-	})
+			if effectiveLimit > 0 {
+				if err := checkNeverSuspendQuotaInTx(ctx, tx, w.Agent.ProjectID, effectiveLimit); err != nil {
+					return err
+				}
+			}
+			agent := w.Agent
+			// The creation-time provenance stamp is resolved here, in the
+			// create transaction, from the edge's delegator: the principal the
+			// create runs as (the request's user or agent, or the scheduled
+			// fire's revision principal). It overwrites anything the model
+			// carried. A delegator whose provenance cannot be resolved fails
+			// the create before any row is written.
+			creator := fixturePrincipal{Kind: w.Edge.DelegatorType, ID: w.Edge.DelegatorID}
+			if err := stampAgent(ctx, tx, agent, creator); err != nil {
+				return err
+			}
+			// Lock the project row (FOR UPDATE on Postgres) so this create
+			// serializes against CommitProjectWorkspaceMigration, then verify
+			// the project's sharing mode still matches the mode AppliedConfig
+			// was resolved for.
+			if agent.ProjectID != "" {
+				lockedProj, projErr := tx.GetProjectForUpdate(ctx, agent.ProjectID)
+				if projErr != nil && !errors.Is(projErr, store.ErrNotFound) {
+					return projErr
+				}
+				if lockedProj != nil {
+					if err := checkWorkspaceMigrationClaimInStore(ctx, tx, agent.ProjectID); err != nil {
+						return err
+					}
+					if agent.AppliedConfig != nil {
+						resolvedForShared := agent.AppliedConfig.Workspace != "" && agent.AppliedConfig.GitClone == nil
+						resolvedForClone := agent.AppliedConfig.GitClone != nil
+						if resolvedForShared && !mountsHubProjectWorkspace(lockedProj) {
+							return fmt.Errorf("project workspace mode changed during agent create: %w", store.ErrVersionConflict)
+						}
+						if resolvedForClone && mountsHubProjectWorkspace(lockedProj) {
+							return fmt.Errorf("project workspace mode changed during agent create: %w", store.ErrVersionConflict)
+						}
+					}
+				}
+			}
+			if err := tx.CreateAgent(ctx, agent); err != nil {
+				return err
+			}
+			// §4 start double-check: after inserting the new agent row, verify
+			// no active workspace migration claim holds the project.
+			if err := checkWorkspaceMigrationClaimInStore(ctx, tx, agent.ProjectID); err != nil {
+				return err
+			}
+			// The caller sets Name to the slug, so IdentityKeysFor collapses to
+			// the single {slug} row, the same function rename and restore use.
+			if err := tx.ReplaceAgentIdentityKeys(ctx, agent.ID, agent.ProjectID, api.IdentityKeysFor(w.Slug, agent.Name)); err != nil {
+				return err
+			}
+			w.Edge.DelegateID = agent.ID
+			if err := tx.CreateDelegationEdge(ctx, w.Edge); err != nil {
+				return err
+			}
+			if assignment != nil {
+				assignment.AgentID = agent.ID
+				assignment.ProjectID = agent.ProjectID
+				if err := tx.ReplaceAgentServiceAccountAssignment(ctx, assignment); err != nil {
+					return fmt.Errorf("agent create service-account assignment: %w", err)
+				}
+			}
+			w.Audit.TargetType = "agent"
+			w.Audit.TargetID = agent.ID
+			if err := tx.CreateMutationAudit(ctx, w.Audit); err != nil {
+				return fmt.Errorf("agent create audit: %w", err)
+			}
+			if agent.SuspendPolicy == store.SuspendPolicyNever {
+				policyAudit := &store.MutationAuditRecord{
+					MutationType:  mutationTypeAgentSuspendPolicySet,
+					TargetType:    "agent",
+					TargetID:      agent.ID,
+					BeforeSummary: store.SuspendPolicyAuto,
+					AfterSummary:  store.SuspendPolicyNever,
+					Timestamp:     w.Audit.Timestamp,
+				}
+				auditActorFromContext(ctx).ApplyActor(policyAudit)
+				applyHubActorFallback(policyAudit)
+				if err := tx.CreateMutationAudit(ctx, policyAudit); err != nil {
+					return fmt.Errorf("agent create suspend policy audit: %w", err)
+				}
+			}
+			if w.Subscription != nil {
+				w.Subscription.AgentID = agent.ID
+				if err := tx.CreateNotificationSubscription(ctx, w.Subscription); err != nil {
+					return fmt.Errorf("agent create notification subscription: %w", err)
+				}
+			}
+			if w.OnCommitTx != nil {
+				if err := w.OnCommitTx(ctx, tx); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	}
+	if w.Agent.SuspendPolicy == store.SuspendPolicyNever {
+		return s.withNeverSuspendQuotaLock(ctx, projectQuotaSubject(w.Agent), w.Agent.ProjectID, runTx)
+	}
+	return runTx(0)
 }
 
 // Stages of a committed create at which a failure rolls it back. Each

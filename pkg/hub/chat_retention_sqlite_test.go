@@ -109,7 +109,7 @@ func (f *chatRetentionHubFixture) message(sd chatRetentionSeed) string {
 	}
 	m := &store.Message{
 		ID: api.NewUUID(), ProjectID: f.project.ID, Sender: "user:alice@test.com", SenderID: f.alice.ID,
-		Recipient: sd.recipient, Msg: "hello", Type: "chat", Channel: sd.channel, ThreadID: sd.thread,
+		Recipient: sd.recipient, Msg: "hello", Type: "chat", Channel: sd.channel,
 		ConversationID: sd.conv, DispatchState: sd.state, CreatedAt: sd.created,
 	}
 	require.NoError(f.t, f.s.CreateMessage(f.ctx, m))
@@ -131,6 +131,12 @@ func (f *chatRetentionHubFixture) dependents(id string) {
 	f.exec(`INSERT INTO webchat_mention (user_id, conversation_key, message_id) VALUES (?, ?, ?)`, f.alice.ID, "topic:x", id)
 	f.exec(`INSERT INTO webchat_message_star (user_id, message_id, conversation_key, project_id, starred_at) VALUES (?, ?, ?, ?, ?)`,
 		f.alice.ID, id, "topic:x", f.project.ID, time.Now().UTC().Format(time.RFC3339))
+	f.exec(`INSERT INTO webchat_message_reaction (message_id, emoji, actor_kind, actor_id, actor_ref, conversation_key, conversation_id, project_id, reacted_at) VALUES (?, '👍', 'user', ?, 'user:alice', 'topic:x', 'conv:x', ?, ?)`,
+		id, f.alice.ID, f.project.ID, time.Now().UTC().Format(time.RFC3339))
+	f.exec(`INSERT INTO webchat_message_reaction_rev (message_id, rev) VALUES (?, 1)`, id)
+	f.exec(`INSERT INTO webchat_reaction_event (message_id, event_id, target_message_id, emoji, op, actor_kind, actor_id) VALUES (?, ?, ?, '👍', 'add', 'user', ?)`,
+		id, id, id, f.alice.ID)
+	f.exec(`INSERT INTO webchat_message_recipient (message_id, agent_id, via) VALUES (?, 'agent-1', 'primary')`, id)
 	att := api.NewUUID()
 	f.exec(`INSERT INTO webchat_attachment (id, project_id, filename, mime_type, size, uploaded_by, created_at) VALUES (?, ?, 'a.txt', 'text/plain', 1, ?, ?)`,
 		att, f.project.ID, f.alice.ID, time.Now().UTC().Format(time.RFC3339))
@@ -154,14 +160,22 @@ func chatRetentionCount(t *testing.T, db *sql.DB, query string, args ...any) int
 func chatRetentionOrphans(t *testing.T, db *sql.DB) map[string]int {
 	t.Helper()
 	out := map[string]int{}
-	for _, table := range []string{"message_addressees", "webchat_message_ext", "webchat_mention", "webchat_message_attachment", "webchat_message_star"} {
+	for _, table := range []string{
+		"message_addressees", "webchat_message_ext", "webchat_mention", "webchat_message_attachment",
+		"webchat_message_star", "webchat_message_reaction", "webchat_message_reaction_rev",
+		"webchat_reaction_event", "webchat_message_recipient",
+	} {
 		out[table] = chatRetentionCount(t, db, `SELECT COUNT(*) FROM `+table+` d WHERE NOT EXISTS (SELECT 1 FROM messages m WHERE m.id = d.message_id)`)
 	}
 	return out
 }
 
 func chatRetentionNoOrphans() map[string]int {
-	return map[string]int{"message_addressees": 0, "webchat_message_ext": 0, "webchat_mention": 0, "webchat_message_attachment": 0, "webchat_message_star": 0}
+	return map[string]int{
+		"message_addressees": 0, "webchat_message_ext": 0, "webchat_mention": 0, "webchat_message_attachment": 0,
+		"webchat_message_star": 0, "webchat_message_reaction": 0, "webchat_message_reaction_rev": 0,
+		"webchat_reaction_event": 0, "webchat_message_recipient": 0,
+	}
 }
 
 func (f *chatRetentionHubFixture) exists(id string) bool {
@@ -219,7 +233,7 @@ func TestChatRetention_SweepSQLite(t *testing.T) {
 	assert.Equal(t, store.ChatRetentionStatusOK, run.Status)
 	assert.Equal(t, 30, run.Policy.MessagesRetentionDays)
 	assert.Equal(t, store.ChatRetentionCounts{
-		Main: 5, Addressees: 5, Mentions: 5, Stars: 5, Ext: 5, Attachments: 5, UnlinkedAttachments: 5,
+		Main: 5, Addressees: 5, Mentions: 5, Stars: 5, Reactions: 5, ReactionRevs: 5, ReactionEvents: 5, MessageRecipients: 5, Ext: 5, Attachments: 5, UnlinkedAttachments: 5,
 	}, run.Counts[f.project.ID])
 
 	// The stored run row holds no message ID and no content.
@@ -439,8 +453,8 @@ func TestChatRetention_AcceptanceSQLite(t *testing.T) {
 	eligible := 0
 	tx, err := db.BeginTx(ctx, nil)
 	require.NoError(t, err)
-	insMsg, err := tx.PrepareContext(ctx, `INSERT INTO messages (id, project_id, sender, recipient, msg, type, urgent, broadcasted, read, dispatch_state, channel, thread_id, conversation_id, created)
-VALUES (?, ?, 'user:alice', 'agent:bot', 'retention harness', 'chat', false, false, false, ?, ?, ?, ?, ?)`)
+	insMsg, err := tx.PrepareContext(ctx, `INSERT INTO messages (id, project_id, sender, recipient, msg, type, urgent, broadcasted, read, dispatch_state, channel, conversation_id, created)
+VALUES (?, ?, 'user:alice', 'agent:bot', 'retention harness', 'chat', false, false, false, ?, ?, ?, ?)`)
 	require.NoError(t, err)
 	insAddr, err := tx.PrepareContext(ctx, `INSERT INTO message_addressees (id, message_id, principal_kind, principal_id, via, delivery_state) VALUES (?, ?, 'agent', 'bot', 'direct', 'delivered')`)
 	require.NoError(t, err)
@@ -471,17 +485,17 @@ VALUES (?, ?, 'user:alice', 'agent:bot', 'retention harness', 'chat', false, fal
 		case i%101 == 0:
 			state = store.MessageDispatchFailed
 		}
-		var channel, thread, conv any
+		var channel, conv any
 		switch i % 10 {
 		case 0, 1, 2, 3: // DMs
-			channel, conv, thread = "web", dmConvs[i%len(dmConvs)], "dm:user:a:agent:b"
+			channel, conv = "web", dmConvs[i%len(dmConvs)]
 		case 4, 5, 6: // topics
-			channel, conv, thread = "web", topicConvs[i%len(topicConvs)], "topic"
+			channel, conv = "web", topicConvs[i%len(topicConvs)]
 		case 7, 8: // agent-to-agent, no conversation
 		default: // another channel
 			channel = "discord"
 		}
-		_, err := insMsg.ExecContext(ctx, id, project, state, channel, thread, conv, created)
+		_, err := insMsg.ExecContext(ctx, id, project, state, channel, conv, created)
 		require.NoError(t, err)
 		_, err = insAddr.ExecContext(ctx, uuid.NewString(), id)
 		require.NoError(t, err)
@@ -516,7 +530,7 @@ VALUES (?, ?, 'user:alice', 'agent:bot', 'retention harness', 'chat', false, fal
 	// may not land on the cutoff (it depends on the row count); this one
 	// always does, and is asserted on its own below.
 	tieID := uuid.NewString()
-	_, err = insMsg.ExecContext(ctx, tieID, projects[0], store.MessageDispatchDispatched, "web", "topic", topicConvs[0], cutoff)
+	_, err = insMsg.ExecContext(ctx, tieID, projects[0], store.MessageDispatchDispatched, "web", topicConvs[0], cutoff)
 	require.NoError(t, err)
 	require.NoError(t, tx.Commit())
 	seedTime := time.Since(seedStart)

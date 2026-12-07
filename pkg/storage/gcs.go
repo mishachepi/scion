@@ -16,11 +16,15 @@ package storage
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"path"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,6 +32,8 @@ import (
 	"google.golang.org/api/googleapi"
 	"google.golang.org/api/iterator"
 	"google.golang.org/api/option"
+
+	"github.com/GoogleCloudPlatform/scion/pkg/gcp/gcperrors"
 )
 
 // GCSStorage implements Storage using Google Cloud Storage.
@@ -105,6 +111,24 @@ func (s *GCSStorage) GenerateSignedURL(ctx context.Context, objectPath string, o
 		signOpts.ContentType = opts.ContentType
 	}
 
+	var contentLengthRangeHeader string
+	if opts.Method == "PUT" && opts.ContentLengthRange != nil {
+		if opts.ContentLengthRange.Min < 0 || opts.ContentLengthRange.Max < opts.ContentLengthRange.Min {
+			return nil, fmt.Errorf("invalid content length range [%d,%d]", opts.ContentLengthRange.Min, opts.ContentLengthRange.Max)
+		}
+		contentLengthRangeHeader = fmt.Sprintf("%d,%d", opts.ContentLengthRange.Min, opts.ContentLengthRange.Max)
+		signOpts.Headers = append(signOpts.Headers, "x-goog-content-length-range:"+contentLengthRangeHeader)
+	}
+
+	var ifGenerationMatchHeader string
+	if opts.Method == "PUT" && opts.IfGenerationMatch != nil {
+		if *opts.IfGenerationMatch < 0 {
+			return nil, fmt.Errorf("invalid if-generation-match %d", *opts.IfGenerationMatch)
+		}
+		ifGenerationMatchHeader = strconv.FormatInt(*opts.IfGenerationMatch, 10)
+		signOpts.Headers = append(signOpts.Headers, "x-goog-if-generation-match:"+ifGenerationMatchHeader)
+	}
+
 	// Response header overrides (GET only), carried as signed query
 	// parameters so the object store applies them to its response.
 	if opts.Method == "GET" || opts.Method == "" {
@@ -123,7 +147,7 @@ func (s *GCSStorage) GenerateSignedURL(ctx context.Context, objectPath string, o
 	// Generate the signed URL
 	signed, err := s.bucket.SignedURL(objectPath, signOpts)
 	if err != nil {
-		return nil, fmt.Errorf("failed to generate signed URL: %w", err)
+		return nil, wrapGCSSignURLError(err)
 	}
 
 	result := &SignedURL{
@@ -133,9 +157,16 @@ func (s *GCSStorage) GenerateSignedURL(ctx context.Context, objectPath string, o
 	}
 
 	// Add required headers for uploads
-	if opts.Method == "PUT" && opts.ContentType != "" {
-		result.Headers = map[string]string{
-			"Content-Type": opts.ContentType,
+	if opts.Method == "PUT" && (opts.ContentType != "" || contentLengthRangeHeader != "" || ifGenerationMatchHeader != "") {
+		result.Headers = make(map[string]string)
+		if opts.ContentType != "" {
+			result.Headers["Content-Type"] = opts.ContentType
+		}
+		if contentLengthRangeHeader != "" {
+			result.Headers["x-goog-content-length-range"] = contentLengthRangeHeader
+		}
+		if ifGenerationMatchHeader != "" {
+			result.Headers["x-goog-if-generation-match"] = ifGenerationMatchHeader
 		}
 	}
 
@@ -150,6 +181,16 @@ func (s *GCSStorage) Upload(ctx context.Context, objectPath string, reader io.Re
 
 	objectPath = strings.TrimPrefix(objectPath, "/")
 	obj := s.bucket.Object(objectPath)
+	if opts.IfGenerationMatch != nil {
+		if *opts.IfGenerationMatch < 0 {
+			return nil, fmt.Errorf("invalid if-generation-match %d", *opts.IfGenerationMatch)
+		}
+		if *opts.IfGenerationMatch == 0 {
+			obj = obj.If(storage.Conditions{DoesNotExist: true})
+		} else {
+			obj = obj.If(storage.Conditions{GenerationMatch: *opts.IfGenerationMatch})
+		}
+	}
 	// Cancelling ctx aborts the upload (and stops a pending retry); see
 	// the copy-error path for why a failed copy also uses CloseWithError.
 	ctx, cancel := context.WithCancel(ctx)
@@ -202,19 +243,32 @@ func (s *GCSStorage) Upload(ctx context.Context, objectPath string, reader io.Re
 		// return before the upload goroutine finishes.
 		_ = writer.CloseWithError(err) //nolint:staticcheck // see above
 		cancel()
-		_ = writer.Close()
-		return nil, fmt.Errorf("failed to upload data: %w", err)
+		closeErr := writer.Close()
+		if isGCSPreconditionFailed(err) || isGCSPreconditionFailed(closeErr) {
+			return nil, ErrPreconditionFailed
+		}
+		return nil, gcperrors.WrapHubPermissionDenied("upload data", err)
 	}
 
 	// Close and finalize
 	if err := writer.Close(); err != nil {
-		return nil, fmt.Errorf("failed to finalize upload: %w", err)
+		if isGCSPreconditionFailed(err) {
+			return nil, ErrPreconditionFailed
+		}
+		return nil, gcperrors.WrapHubPermissionDenied("finalize upload", err)
 	}
 
-	// Get object attributes
-	attrs, err := obj.Attrs(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get object attributes: %w", err)
+	// Read attributes from the writer rather than calling obj.Attrs(ctx):
+	// obj may carry a write precondition (e.g. DoesNotExist / GenerationMatch)
+	// that no longer holds once the write has committed, causing GCS to reject
+	// a conditioned metadata GET with 412.
+	attrs := writer.Attrs()
+	if attrs == nil {
+		var err error
+		attrs, err = s.bucket.Object(objectPath).Attrs(ctx)
+		if err != nil {
+			return nil, gcperrors.WrapHubPermissionDenied("get object attributes", err)
+		}
 	}
 
 	return &Object{
@@ -260,7 +314,7 @@ func (s *GCSStorage) Download(ctx context.Context, objectPath string) (io.ReadCl
 		if errors.Is(err, storage.ErrObjectNotExist) {
 			return nil, nil, ErrNotFound
 		}
-		return nil, nil, fmt.Errorf("failed to get object attributes: %w", err)
+		return nil, nil, gcperrors.WrapHubPermissionDenied("get object attributes", err)
 	}
 
 	// Read the generation the attributes describe, so a concurrent
@@ -270,7 +324,7 @@ func (s *GCSStorage) Download(ctx context.Context, objectPath string) (io.ReadCl
 		if errors.Is(err, storage.ErrObjectNotExist) {
 			return nil, nil, ErrNotFound
 		}
-		return nil, nil, fmt.Errorf("failed to create reader: %w", err)
+		return nil, nil, gcperrors.WrapHubPermissionDenied("create reader", err)
 	}
 
 	return reader, &Object{
@@ -297,7 +351,7 @@ func (s *GCSStorage) Delete(ctx context.Context, objectPath string) error {
 		if errors.Is(err, storage.ErrObjectNotExist) {
 			return ErrNotFound
 		}
-		return fmt.Errorf("failed to delete object: %w", err)
+		return gcperrors.WrapHubPermissionDenied("delete object", err)
 	}
 
 	return nil
@@ -317,7 +371,7 @@ func (s *GCSStorage) DeleteIfGeneration(ctx context.Context, objectPath string, 
 		if errors.As(err, &apiErr) && apiErr.Code == http.StatusPreconditionFailed {
 			return ErrPreconditionFailed
 		}
-		return fmt.Errorf("failed to delete object: %w", err)
+		return gcperrors.WrapHubPermissionDenied("delete object", err)
 	}
 	return nil
 }
@@ -373,6 +427,16 @@ func (s *GCSStorage) List(ctx context.Context, opts ListOptions) (*ListResult, e
 	}
 
 	it := s.bucket.Objects(ctx, query)
+	if opts.MaxResults > 0 {
+		// Fetch one extra item beyond MaxResults for the NextOffset peek,
+		// capped at GCS's 1000-item API page limit so callers using
+		// MaxResults <= 999 stay within a single RPC per logical page.
+		maxSize := opts.MaxResults + 1
+		if maxSize > 1000 {
+			maxSize = 1000
+		}
+		it.PageInfo().MaxSize = maxSize
+	}
 
 	result := &ListResult{}
 	count := 0
@@ -382,7 +446,11 @@ func (s *GCSStorage) List(ctx context.Context, opts ListOptions) (*ListResult, e
 			// Get next item to check if there are more
 			attrs, err := it.Next()
 			if err == nil {
-				result.NextOffset = attrs.Name
+				if attrs.Prefix != "" {
+					result.NextOffset = attrs.Prefix
+				} else {
+					result.NextOffset = attrs.Name
+				}
 			}
 			break
 		}
@@ -392,12 +460,13 @@ func (s *GCSStorage) List(ctx context.Context, opts ListOptions) (*ListResult, e
 			break
 		}
 		if err != nil {
-			return nil, fmt.Errorf("failed to list objects: %w", err)
+			return nil, gcperrors.WrapHubPermissionDenied("list objects", err)
 		}
 
 		// Handle prefixes (directories)
 		if attrs.Prefix != "" {
 			result.Prefixes = append(result.Prefixes, attrs.Prefix)
+			count++
 			continue
 		}
 
@@ -430,7 +499,7 @@ func (s *GCSStorage) Exists(ctx context.Context, objectPath string) (bool, error
 		if errors.Is(err, storage.ErrObjectNotExist) {
 			return false, nil
 		}
-		return false, fmt.Errorf("failed to check object existence: %w", err)
+		return false, gcperrors.WrapHubPermissionDenied("check object existence", err)
 	}
 
 	return true, nil
@@ -449,7 +518,7 @@ func (s *GCSStorage) GetObject(ctx context.Context, objectPath string) (*Object,
 		if errors.Is(err, storage.ErrObjectNotExist) {
 			return nil, ErrNotFound
 		}
-		return nil, fmt.Errorf("failed to get object attributes: %w", err)
+		return nil, gcperrors.WrapHubPermissionDenied("get object attributes", err)
 	}
 
 	return &Object{
@@ -480,7 +549,7 @@ func (s *GCSStorage) Copy(ctx context.Context, srcPath, dstPath string) (*Object
 		if errors.Is(err, storage.ErrObjectNotExist) {
 			return nil, ErrNotFound
 		}
-		return nil, fmt.Errorf("failed to copy object: %w", err)
+		return nil, gcperrors.WrapHubPermissionDenied("copy object", err)
 	}
 
 	return &Object{
@@ -494,6 +563,136 @@ func (s *GCSStorage) Copy(ctx context.Context, srcPath, dstPath string) (*Object
 	}, nil
 }
 
+// gcsMaxComposeSources is the GCS API limit on source objects per Compose call.
+const gcsMaxComposeSources = 32
+
+// Compose implements Composer using GCS object composition. When len(srcs)
+// exceeds GCS's 32-source limit, Compose runs a tree compose using temporary
+// intermediate objects and deletes all intermediates before returning.
+func (s *GCSStorage) Compose(ctx context.Context, dst string, srcs []string, opts UploadOptions) (*Object, error) {
+	dstClean := strings.TrimPrefix(dst, "/")
+	if dstClean == "" || len(srcs) == 0 {
+		return nil, ErrInvalidPath
+	}
+	current := make([]string, len(srcs))
+	for i, src := range srcs {
+		srcClean := strings.TrimPrefix(src, "/")
+		if srcClean == "" {
+			return nil, ErrInvalidPath
+		}
+		current[i] = srcClean
+	}
+
+	if len(current) <= gcsMaxComposeSources {
+		attrs, err := s.composeBatch(ctx, dstClean, current, &opts)
+		if err != nil {
+			return nil, err
+		}
+		return gcsAttrsToObject(dstClean, attrs), nil
+	}
+
+	var randBuf [8]byte
+	if _, err := rand.Read(randBuf[:]); err != nil {
+		return nil, fmt.Errorf("failed to generate compose token: %w", err)
+	}
+	runID := hex.EncodeToString(randBuf[:])
+
+	// Place intermediates alongside the first source (e.g. under
+	// uploads-staging/{hub}/{sid}/) so a crash before cleanup is still caught
+	// by both the session sweeper and the staging bucket lifecycle rule.
+	interDir := path.Dir(current[0])
+	if interDir == "." || interDir == "/" {
+		interDir = path.Dir(dstClean)
+	}
+
+	var intermediates []string
+	defer func() {
+		if len(intermediates) == 0 {
+			return
+		}
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		for _, name := range intermediates {
+			_ = s.bucket.Object(name).Delete(cleanCtx)
+		}
+	}()
+
+	for level := 0; len(current) > gcsMaxComposeSources; level++ {
+		next := make([]string, 0, (len(current)+gcsMaxComposeSources-1)/gcsMaxComposeSources)
+		for batchIdx, start := 0, 0; start < len(current); batchIdx, start = batchIdx+1, start+gcsMaxComposeSources {
+			end := start + gcsMaxComposeSources
+			if end > len(current) {
+				end = len(current)
+			}
+			batch := current[start:end]
+			if len(batch) == 1 {
+				next = append(next, batch[0])
+				continue
+			}
+			leaf := fmt.Sprintf(".compose-%s-l%d-b%d", runID, level, batchIdx)
+			interName := leaf
+			if interDir != "" && interDir != "." && interDir != "/" {
+				interName = interDir + "/" + leaf
+			}
+			intermediates = append(intermediates, interName)
+			if _, err := s.composeBatch(ctx, interName, batch, nil); err != nil {
+				return nil, err
+			}
+			next = append(next, interName)
+		}
+		current = next
+	}
+
+	attrs, err := s.composeBatch(ctx, dstClean, current, &opts)
+	if err != nil {
+		return nil, err
+	}
+	return gcsAttrsToObject(dstClean, attrs), nil
+}
+
+func (s *GCSStorage) composeBatch(ctx context.Context, dstPath string, srcs []string, opts *UploadOptions) (*storage.ObjectAttrs, error) {
+	handles := make([]*storage.ObjectHandle, len(srcs))
+	for i, src := range srcs {
+		handles[i] = s.bucket.Object(src)
+	}
+	c := s.bucket.Object(dstPath).ComposerFrom(handles...)
+	if opts != nil {
+		if opts.ContentType != "" {
+			c.ContentType = opts.ContentType
+		}
+		if opts.CacheControl != "" {
+			c.CacheControl = opts.CacheControl
+		}
+		if opts.ContentDisposition != "" {
+			c.ContentDisposition = opts.ContentDisposition
+		}
+		if len(opts.Metadata) > 0 {
+			c.Metadata = opts.Metadata
+		}
+	}
+	attrs, err := c.Run(ctx)
+	if err != nil {
+		if errors.Is(err, storage.ErrObjectNotExist) {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("failed to compose objects into %s: %w", dstPath, err)
+	}
+	return attrs, nil
+}
+
+func gcsAttrsToObject(name string, attrs *storage.ObjectAttrs) *Object {
+	return &Object{
+		Name:        name,
+		Size:        attrs.Size,
+		ContentType: attrs.ContentType,
+		ETag:        attrs.Etag,
+		Created:     attrs.Created,
+		Updated:     attrs.Updated,
+		Metadata:    attrs.Metadata,
+		Generation:  attrs.Generation,
+	}
+}
+
 // Close releases any resources held by the storage client.
 func (s *GCSStorage) Close() error {
 	return s.client.Close()
@@ -504,5 +703,33 @@ func isNotExist(err error) bool {
 	return errors.Is(err, storage.ErrObjectNotExist)
 }
 
-// Ensure GCSStorage implements Storage interface.
-var _ Storage = (*GCSStorage)(nil)
+// isGCSPreconditionFailed reports whether err wraps a GCS HTTP 412
+// Precondition Failed response.
+func isGCSPreconditionFailed(err error) bool {
+	var apiErr *googleapi.Error
+	return errors.As(err, &apiErr) && apiErr.Code == http.StatusPreconditionFailed
+}
+
+// wrapGCSSignURLError formats a GCS signed-URL error with an actionable hint
+// when IAM SignBlob fails due to a missing GCE VM access scope or missing
+// iam.serviceAccounts.signBlob permission.
+func wrapGCSSignURLError(err error) error {
+	msg := err.Error()
+	lower := strings.ToLower(msg)
+	switch {
+	case strings.Contains(msg, "ACCESS_TOKEN_SCOPE_INSUFFICIENT") ||
+		strings.Contains(lower, "insufficient authentication scopes"):
+		return fmt.Errorf("failed to generate signed URL (VM access scope lacks IAM credentials; on GCE VMs without a key file, grant the cloud-platform or https://www.googleapis.com/auth/iam scope): %w", err)
+	case strings.Contains(msg, "iam.serviceAccounts.signBlob") ||
+		(strings.Contains(lower, "signblob") && strings.Contains(msg, "PERMISSION_DENIED")):
+		return fmt.Errorf("failed to generate signed URL (Hub service account lacks iam.serviceAccounts.signBlob on itself; grant a custom role with iam.serviceAccounts.signBlob or roles/iam.serviceAccountTokenCreator on the service account to itself): %w", err)
+	default:
+		return fmt.Errorf("failed to generate signed URL: %w", err)
+	}
+}
+
+// Ensure GCSStorage implements Storage and Composer interfaces.
+var (
+	_ Storage  = (*GCSStorage)(nil)
+	_ Composer = (*GCSStorage)(nil)
+)

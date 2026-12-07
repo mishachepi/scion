@@ -63,10 +63,6 @@ type MessageBrokerProxy struct {
 	// the thread's members on their user subjects (see
 	// Server.fanOutThreadMessageToMembersAsync).
 	memberFanout func(ctx context.Context, msg *store.Message, attachments []AttachmentRef, artifactRefs []artifacts.MessageRef, opts ...ChatEventOption)
-	// writeDenyEnabled returns whether the G2 write-deny switch is on.
-	// When nil or returning false, conversation resolution failures are non-fatal
-	// (B10 contract). When returning true, they deny the write (G2 contract).
-	writeDenyEnabled func() bool
 
 	// messageAuthorizer, when non-nil, is called by deliverToAgent to
 	// reauthorize cross-project messages at delivery/retry time (Phase 2, D5).
@@ -84,6 +80,10 @@ type MessageBrokerProxy struct {
 	// stored, before its SSE event is published.
 	recordHumanMentions func(ctx context.Context, conversationKey, messageID string, userIDs []string)
 
+	// recordMessageRecipient, when non-nil, records agent routing recipients
+	// in webchat_message_recipient for reaction push scoping (ptone/scion#1039).
+	recordMessageRecipient func(ctx context.Context, messageID, agentID, via string)
+
 	// holdOrDispatch, when non-nil, runs the server's awaiting_session hold
 	// gate before dispatching a persisted broker message (ptone/scion#7881).
 	holdOrDispatch func(ctx context.Context, agent *store.Agent, messageID string, storeMsg *store.Message, dispatchFn func() error) (bool, error)
@@ -97,16 +97,19 @@ type MessageBrokerProxy struct {
 	mu                  sync.Mutex
 	subscriptions       map[string][]eventbus.Subscription // projectID -> active subscriptions
 	pluginSubscriptions map[string]eventbus.Subscription   // pattern -> plugin-initiated subscription
-	globalSubscription  eventbus.Subscription              // global broadcast subscription; Stop removes it
 	subscribedTopics    map[string]bool                    // dedup guard for project-level subscriptions
 	runningSeen         map[string]bool                    // agent IDs whose running status already ensured subscriptions
 	stopped             bool                               // set by Stop; no subscription is registered afterwards
-	// userSubLocks holds one mutex per user-message topic (guarded by mu;
-	// entries are never removed, so the map is bounded by project count).
-	// A topic's mutex is held across its first Subscribe, so a caller that
-	// is told "subscribed" knows Subscribe has returned, while first
-	// subscriptions for other projects proceed independently
-	// (ptone/scion#1906).
+	// pluginSubMu serializes RequestSubscription and CancelSubscription across
+	// bus Subscribe/Unsubscribe calls so concurrent duplicate requests never
+	// double-subscribe and unsubscribe a pattern-keyed plugin spoke. Never
+	// taken by delivery paths or Stop (lock order: pluginSubMu before mu).
+	pluginSubMu sync.Mutex
+	// userSubLocks holds one mutex per broker topic (guarded by mu; entries are
+	// never removed). A topic's mutex is held across its first Subscribe, so a
+	// caller that is told "subscribed" knows Subscribe has returned, concurrent
+	// callers never double-subscribe, and first subscriptions for other topics
+	// proceed independently (ptone/scion#1906, ptone/scion#10603).
 	userSubLocks map[string]*sync.Mutex
 	stopCh       chan struct{}
 	stopOnce     sync.Once
@@ -163,9 +166,6 @@ func (p *MessageBrokerProxy) Start() {
 		}
 	}()
 
-	// Subscribe to global broadcasts
-	p.subscribeGlobalBroadcast()
-
 	// Bootstrap subscriptions for projects that already have running agents.
 	// Without this, messages published before the next agent.created lifecycle
 	// event would be silently dropped by the broker.
@@ -211,28 +211,29 @@ func (p *MessageBrokerProxy) Stop() {
 		close(p.stopCh)
 		p.wg.Wait()
 
-		// Unsubscribe all broker subscriptions
+		// Snapshot and clear all broker subscriptions under p.mu, then
+		// unsubscribe outside the lock. Each in-process Unsubscribe waits for
+		// its subscriber queue to drain, and an in-flight delivery can take
+		// p.mu (e.g. via idleSuspendGateActive), which would deadlock if p.mu
+		// were held across Unsubscribe.
 		p.mu.Lock()
+		var toUnsubscribe []eventbus.Subscription
 		for projectID, subs := range p.subscriptions {
-			for _, sub := range subs {
-				_ = sub.Unsubscribe()
-			}
+			toUnsubscribe = append(toUnsubscribe, subs...)
 			delete(p.subscriptions, projectID)
 		}
 		for pattern, sub := range p.pluginSubscriptions {
-			_ = sub.Unsubscribe()
+			toUnsubscribe = append(toUnsubscribe, sub)
 			delete(p.pluginSubscriptions, pattern)
 		}
-		globalSub := p.globalSubscription
-		p.globalSubscription = nil
 		p.subscribedTopics = make(map[string]bool)
 		p.runningSeen = make(map[string]bool)
 		p.mu.Unlock()
 
-		// Unsubscribe waits for an in-flight broadcast handler, so it runs
-		// without p.mu held.
-		if globalSub != nil {
-			_ = globalSub.Unsubscribe()
+		for _, sub := range toUnsubscribe {
+			if sub != nil {
+				_ = sub.Unsubscribe()
+			}
 		}
 
 		p.log.Info("Message broker proxy stopped")
@@ -244,13 +245,20 @@ func (p *MessageBrokerProxy) Stop() {
 // broker's Publish method. Plugin-initiated subscriptions coexist with
 // proxy-managed subscriptions; duplicate patterns are no-ops.
 func (p *MessageBrokerProxy) RequestSubscription(pattern string) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.pluginSubMu.Lock()
+	defer p.pluginSubMu.Unlock()
 
+	p.mu.Lock()
+	if p.stopped {
+		p.mu.Unlock()
+		return eventbus.ErrEventBusClosed
+	}
 	if _, exists := p.pluginSubscriptions[pattern]; exists {
+		p.mu.Unlock()
 		p.log.Debug("Plugin subscription already exists", "pattern", pattern)
 		return nil
 	}
+	p.mu.Unlock()
 
 	// With FanOutBroker, all plugin spokes receive Publish() calls directly
 	// for every message. Re-publishing via p.bus.Publish() here would
@@ -261,29 +269,334 @@ func (p *MessageBrokerProxy) RequestSubscription(pattern string) error {
 		return fmt.Errorf("failed to subscribe for plugin pattern %q: %w", pattern, err)
 	}
 
+	p.mu.Lock()
+	if p.stopped {
+		p.mu.Unlock()
+		_ = sub.Unsubscribe()
+		return eventbus.ErrEventBusClosed
+	}
 	p.pluginSubscriptions[pattern] = sub
+	p.mu.Unlock()
+
 	p.log.Info("Plugin-initiated subscription created", "pattern", pattern)
 	return nil
 }
 
 // CancelSubscription handles a plugin's request to cancel a previously
-// requested subscription.
+// requested subscription. If Unsubscribe fails, the entry is restored (unless
+// Stop has already run) so a retry or Stop can still clean it up.
 func (p *MessageBrokerProxy) CancelSubscription(pattern string) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.pluginSubMu.Lock()
+	defer p.pluginSubMu.Unlock()
 
+	p.mu.Lock()
 	sub, exists := p.pluginSubscriptions[pattern]
 	if !exists {
+		p.mu.Unlock()
 		return nil
 	}
+	delete(p.pluginSubscriptions, pattern)
+	p.mu.Unlock()
 
 	if err := sub.Unsubscribe(); err != nil {
+		p.mu.Lock()
+		if !p.stopped {
+			p.pluginSubscriptions[pattern] = sub
+		}
+		p.mu.Unlock()
 		return fmt.Errorf("failed to unsubscribe plugin pattern %q: %w", pattern, err)
 	}
 
-	delete(p.pluginSubscriptions, pattern)
 	p.log.Info("Plugin-initiated subscription cancelled", "pattern", pattern)
 	return nil
+}
+
+// translateConversationForBroker translates a stored conversation row into the
+// surface-native Conversation attached to outbound broker messages (Phase 11 / P5).
+//
+// Hub-derived internal keys ("thread:<project>:<ref>", "dm:...") are never
+// emitted as Conversation.ExternalRef:
+//   - Conversations on an external surface whose ExternalRef has the canonical
+//     "thread:<project>:<ref>" form emit the translated surface-native <ref>
+//     along with Surface, ParentRef, DisplayName, and Kind.
+//   - Native conversations, direct/dm:* conversations, and any ref that cannot
+//     be translated safely emit {Surface: "native", Kind, DisplayName} with
+//     empty ExternalRef and ParentRef so Conversation is always present when
+//     ConversationID resolves and hub keys never cross the wire.
+func translateConversationForBroker(conv *store.Conversation) *messages.Conversation {
+	if conv == nil {
+		return nil
+	}
+	nativeFallback := func() *messages.Conversation {
+		return &messages.Conversation{
+			Surface:     "native",
+			DisplayName: conv.DisplayName,
+			Kind:        conv.Kind,
+		}
+	}
+	if conv.Surface == "" || conv.Surface == "native" {
+		// TODO(#9690): remove once scion-chat-app moves to broker-authenticated inbound.
+		// Google Chat thread conversations created via user-authenticated
+		// /agents/{id}/message with thread_ref are stored with Surface:"native",
+		// Kind:"group", ExternalRef:"thread:<project>:spaces/.../threads/...".
+		// Emit Surface:"gchat" with the stripped surface-native thread name so
+		// scion-chat-app posts in the right Google Chat thread while other
+		// plugins ignore gchat-surface copies and hub keys never cross the wire.
+		if nativeRef, ok := isNativeGoogleChatThreadConversation(conv); ok {
+			return &messages.Conversation{
+				Surface:     "gchat",
+				ExternalRef: nativeRef,
+				DisplayName: conv.DisplayName,
+				Kind:        conv.Kind,
+			}
+		}
+		return nativeFallback()
+	}
+	if conv.Kind == "direct" || strings.HasPrefix(conv.ExternalRef, "dm:") {
+		return nativeFallback()
+	}
+	if conv.ExternalRef == "" {
+		return nativeFallback()
+	}
+	extRef := conv.ExternalRef
+	if strings.HasPrefix(extRef, "thread:") {
+		_, nativeRef, err := messaging.ParseThreadConversationExternalRef(extRef)
+		if err != nil || nativeRef == "" {
+			return nativeFallback()
+		}
+		extRef = nativeRef
+	}
+	return &messages.Conversation{
+		Surface:     conv.Surface,
+		ExternalRef: extRef,
+		ParentRef:   conv.ParentRef,
+		DisplayName: conv.DisplayName,
+		Kind:        conv.Kind,
+	}
+}
+
+// deriveBrokerInboundThreadKey maps a plugin-supplied surface-native
+// external_ref onto the canonical "thread:<projectID>:<externalRef>" key
+// derived by the outbound thread path (messaging.DeriveConversationKey), so
+// inbound and outbound messages on the same external thread share one
+// conversation row. Already-canonical "thread:" refs are returned as-is;
+// "dm:" refs are rejected because 1:1 DMs resolve via Phase 5 instead.
+func deriveBrokerInboundThreadKey(projectID, externalRef string) (string, error) {
+	if strings.HasPrefix(externalRef, "thread:") {
+		return externalRef, nil
+	}
+	key, kind, _, err := messaging.DeriveConversationKey(messaging.KeyInputs{
+		ThreadID:  externalRef,
+		ProjectID: projectID,
+	})
+	if err != nil {
+		return "", err
+	}
+	if kind != "group" {
+		return "", fmt.Errorf("external_ref %q resolved to %q conversation, expected group thread", externalRef, kind)
+	}
+	return key, nil
+}
+
+// resolveBrokerInboundConversation resolves or creates a Phase 11 external
+// thread conversation under the canonical key thread:<projectID>:<externalRef>.
+//
+// Pre-P4 continuity (read-only fallback):
+//  1. If a conversation already exists under the new key (surface, newKey),
+//     the new key wins.
+//  2. Otherwise, check read-only whether a pre-P4 Phase-5 row exists under
+//     legacy keys derived from legacyThreadID/legacyChannel (Slack
+//     thread:<p>:<ts>, Teams thread:<p>:<replyToId> and stripped parent
+//     thread:<p>:<parentRef>, Telegram forum thread:<p>:<topic>). If found and
+//     owned by projectID (and not deleted), reuse it without creating any row.
+//  3. When neither exists (or when the new key exists), resolve-or-create
+//     under the new key.
+func (s *Server) resolveBrokerInboundConversation(
+	ctx context.Context,
+	log *slog.Logger,
+	projectID, surface, externalRef, parentRef, displayName, defaultAgentID string,
+	legacyChannel, legacyRef, legacyThreadID string,
+) (*messaging.ConversationResult, error) {
+	newKey, keyErr := deriveBrokerInboundThreadKey(projectID, externalRef)
+	if keyErr != nil {
+		return nil, keyErr
+	}
+
+	// Step 1 & 2: Check whether the new key already exists. Only when it does
+	// NOT exist do we attempt a read-only lookup for pre-P4 Phase-5 rows.
+	existingNew, lookupErr := s.store.GetConversationByExternalRef(ctx, surface, newKey)
+	if lookupErr != nil && !errors.Is(lookupErr, store.ErrNotFound) {
+		return nil, lookupErr
+	}
+	if errors.Is(lookupErr, store.ErrNotFound) || existingNew == nil {
+		if legacyConv, err := s.lookupLegacyPhase5Conversation(ctx, log, projectID, surface, externalRef, parentRef, newKey, legacyChannel, legacyRef, legacyThreadID); err != nil {
+			return nil, err
+		} else if legacyConv != nil {
+			return &messaging.ConversationResult{
+				ConversationID: legacyConv.ID,
+				ExternalRef:    legacyConv.ExternalRef,
+				Kind:           legacyConv.Kind,
+				Surface:        legacyConv.Surface,
+				DisplayName:    legacyConv.DisplayName,
+			}, nil
+		}
+	}
+
+	// Step 3: Resolve or create under the canonical new key.
+	var keyOpts []messaging.ConversationByKeyOption
+	keyOpts = append(keyOpts, messaging.WithSurface(surface))
+	if parentRef != "" {
+		keyOpts = append(keyOpts, messaging.WithParentRef(parentRef))
+	}
+	if displayName != "" {
+		keyOpts = append(keyOpts, messaging.WithDisplayName(displayName))
+	}
+	if defaultAgentID != "" {
+		aid := defaultAgentID
+		keyOpts = append(keyOpts, messaging.WithDefaultAgentID(&aid))
+	}
+	s.mu.RLock()
+	wcs := s.webChatStore
+	s.mu.RUnlock()
+	if wcs != nil {
+		keyOpts = append(keyOpts, messaging.WithKeyTopicLookup(wcs))
+	}
+	return messaging.ResolveOrCreateConversationByKey(
+		ctx, s.store, log, newKey, "group", &projectID, keyOpts...)
+}
+
+// isContainerScopedLegacyThreadID reports whether legacyThreadID identifies
+// the parent container (channel/chat) rather than a specific thread. Reusing a
+// container-scoped pre-P4 row for a post-upgrade thread or root post would
+// fold distinct threads into one channel-wide conversation (e.g. a Teams root
+// post whose legacy ThreadID is the stripped channel ID, or a Slack/Telegram
+// legacy key equal to the channel/chat ID).
+func isContainerScopedLegacyThreadID(externalRef, parentRef, legacyThreadID string) bool {
+	if legacyThreadID == "" {
+		return false
+	}
+	if parentRef != "" && legacyThreadID == parentRef {
+		return true
+	}
+	if idx := strings.Index(externalRef, ";messageid="); idx > 0 {
+		if legacyThreadID == externalRef[:idx] {
+			return true
+		}
+	}
+	if idx := strings.IndexByte(externalRef, ':'); idx > 0 {
+		if legacyThreadID == externalRef[:idx] {
+			return true
+		}
+	}
+	return false
+}
+
+// lookupLegacyPhase5Conversation performs a strictly read-only lookup for a
+// pre-P4 Phase-5 conversation row. It reads legacyRef (top-level legacy_ref)
+// first, falling back to legacyThreadID (message.thread_id) only when
+// legacyRef is empty. It never creates a row and skips container-scoped legacy
+// keys (where the chosen legacy key equals parentRef or the container portion
+// of externalRef).
+func (s *Server) lookupLegacyPhase5Conversation(
+	ctx context.Context,
+	log *slog.Logger,
+	projectID, surface, externalRef, parentRef, newKey, legacyChannel, legacyRef, legacyThreadID string,
+) (*store.Conversation, error) {
+	effectiveLegacyRef := legacyRef
+	if effectiveLegacyRef == "" {
+		effectiveLegacyRef = legacyThreadID
+	}
+	if isContainerScopedLegacyThreadID(externalRef, parentRef, effectiveLegacyRef) {
+		return nil, nil
+	}
+	type candidate struct {
+		surface string
+		key     string
+	}
+	var candidates []candidate
+	seen := map[candidate]bool{}
+	addCandidate := func(surf, threadID string) {
+		if surf == "" || threadID == "" || strings.HasPrefix(threadID, "dm:") {
+			return
+		}
+		key, err := messaging.ThreadConversationExternalRef(projectID, threadID)
+		if err != nil || key == newKey {
+			return
+		}
+		c := candidate{surface: surf, key: key}
+		if !seen[c] {
+			seen[c] = true
+			candidates = append(candidates, c)
+		}
+	}
+
+	legacySurface := surface
+	if legacyChannel != "" {
+		if mapped := s.channelToSurface(legacyChannel, log); mapped != "" {
+			legacySurface = mapped
+		}
+	}
+	if effectiveLegacyRef != "" {
+		addCandidate(legacySurface, effectiveLegacyRef)
+		if legacySurface != surface {
+			addCandidate(surface, effectiveLegacyRef)
+		}
+	}
+
+	for _, c := range candidates {
+		conv, err := s.store.GetConversationByExternalRef(ctx, c.surface, c.key)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if conv == nil || conv.DeletedAt != nil {
+			continue
+		}
+		if conv.ProjectID != nil && *conv.ProjectID == projectID {
+			return conv, nil
+		}
+	}
+	return nil, nil
+}
+
+// enrichConversation populates msg.Conversation from the conversations table
+// when msg.ConversationID resolves. It always overwrites any pre-existing
+// Conversation from the authoritative store row (translating external thread
+// keys to surface-native refs, or emitting {Surface: "native", Kind, DisplayName}
+// with empty refs for native/direct/untranslatable rows), clears any pre-set
+// Conversation when ConversationID is empty or the lookup fails, returns a
+// shallow copy so callers' structs are never mutated, and preserves
+// ConversationID and legacy fields untouched for older plugin binaries.
+func (p *MessageBrokerProxy) enrichConversation(ctx context.Context, msg *messages.StructuredMessage) *messages.StructuredMessage {
+	if msg == nil {
+		return nil
+	}
+	if msg.ConversationID == "" || p.store == nil {
+		if msg.Conversation == nil {
+			return msg
+		}
+		cp := *msg
+		cp.Conversation = nil
+		return &cp
+	}
+	conv, err := p.store.GetConversation(ctx, msg.ConversationID)
+	if err != nil {
+		if !errors.Is(err, store.ErrNotFound) && p.log != nil {
+			p.log.Warn("failed to load conversation for broker publish",
+				"conversation_id", msg.ConversationID, "error", err)
+		}
+		if msg.Conversation == nil {
+			return msg
+		}
+		cp := *msg
+		cp.Conversation = nil
+		return &cp
+	}
+	cp := *msg
+	cp.Conversation = translateConversationForBroker(conv)
+	return &cp
 }
 
 // PublishMessage publishes a message to the appropriate broker topic based on
@@ -291,15 +604,7 @@ func (p *MessageBrokerProxy) CancelSubscription(pattern string) error {
 // messages through the broker instead of direct dispatch.
 func (p *MessageBrokerProxy) PublishMessage(ctx context.Context, projectID string, msg *messages.StructuredMessage) error {
 	topic := eventbus.TopicAgentMessages(projectID, recipientSlug(msg.Recipient))
-	return p.bus.Publish(ctx, topic, msg)
-}
-
-// PublishBroadcast publishes a broadcast message to the project or global broadcast topic.
-func (p *MessageBrokerProxy) PublishBroadcast(ctx context.Context, projectID string, msg *messages.StructuredMessage) error {
-	if projectID == "" {
-		return p.bus.Publish(ctx, eventbus.TopicGlobalBroadcast(), msg)
-	}
-	return p.bus.Publish(ctx, eventbus.TopicProjectBroadcast(projectID), msg)
+	return p.bus.Publish(ctx, topic, p.enrichConversation(ctx, msg))
 }
 
 // PublishUserMessage publishes a message to the user-targeted broker topic.
@@ -308,7 +613,7 @@ func (p *MessageBrokerProxy) PublishBroadcast(ctx context.Context, projectID str
 // here to avoid double-delivery.
 func (p *MessageBrokerProxy) PublishUserMessage(ctx context.Context, projectID, userID string, msg *messages.StructuredMessage) error {
 	topic := eventbus.TopicUserMessages(projectID, userID)
-	return p.bus.Publish(ctx, topic, msg)
+	return p.bus.Publish(ctx, topic, p.enrichConversation(ctx, msg))
 }
 
 // PublishToGroup fans out a message to a parsed set of recipients, delegating
@@ -350,8 +655,7 @@ func (p *MessageBrokerProxy) EnsureProjectSubscriptions(ctx context.Context, pro
 		p.subscribeAgent(projectID, agent.Slug)
 	}
 
-	// Also subscribe to project broadcast and user messages
-	p.subscribeProjectBroadcast(projectID)
+	// Also subscribe to user messages
 	p.subscribeProjectUserMessages(projectID)
 
 	return nil
@@ -370,7 +674,6 @@ func (p *MessageBrokerProxy) handleLifecycleEvent(evt Event) {
 			return
 		}
 		p.subscribeAgent(created.ProjectID, created.Slug)
-		p.subscribeProjectBroadcast(created.ProjectID)
 		p.subscribeProjectUserMessages(created.ProjectID)
 
 	case containsSuffix(evt.Subject, ".agent.status"):
@@ -468,28 +771,91 @@ func (p *MessageBrokerProxy) ensureSubscriptionsForRunningAgent(projectID, agent
 		return
 	}
 
-	p.subscribeAgent(projectID, agent.Slug)
-	p.subscribeProjectBroadcast(projectID)
-	p.subscribeProjectUserMessages(projectID)
+	agentOK := p.subscribeAgent(projectID, agent.Slug)
+	userOK := p.subscribeProjectUserMessages(projectID)
+	if !agentOK || !userOK {
+		return
+	}
 
 	p.mu.Lock()
-	p.runningSeen[agentID] = true
+	if !p.stopped {
+		p.runningSeen[agentID] = true
+	}
 	p.mu.Unlock()
 }
 
-// subscribeAgent creates a broker subscription for an individual agent's message topic.
-func (p *MessageBrokerProxy) subscribeAgent(projectID, agentSlug string) {
-	topic := eventbus.TopicAgentMessages(projectID, agentSlug)
-
+// subscribeTopic subscribes topic on p.bus if it is not already subscribed,
+// serializing concurrent callers for the same topic via a per-topic mutex so
+// no caller observes the topic as subscribed before bus.Subscribe completes
+// and concurrent callers never double-subscribe (ptone/scion#1906,
+// ptone/scion#10603).
+//
+// It returns (true, newlySubscribed, nil) when the subscription is active on
+// return, (false, false, nil) when the proxy is stopped, and (false, false, err)
+// when bus.Subscribe fails (leaving subscribedTopics[topic] unset so a later
+// call retries).
+func (p *MessageBrokerProxy) subscribeTopic(projectID, topic string, handler eventbus.EventHandler) (subscribed bool, newlySubscribed bool, err error) {
+	// Fast path, without the topic lock: the flag is only set after
+	// Subscribe has returned, so an already-subscribed topic never waits
+	// behind another caller's (possibly slow, plugin-backed) Subscribe.
 	p.mu.Lock()
-	if p.stopped || p.subscribedTopics[topic] {
+	if p.stopped {
 		p.mu.Unlock()
-		return
+		return false, false, nil
 	}
-	p.subscribedTopics[topic] = true
+	if p.subscribedTopics[topic] {
+		p.mu.Unlock()
+		return true, false, nil
+	}
+	topicMu := p.userSubLocks[topic]
+	if topicMu == nil {
+		topicMu = &sync.Mutex{}
+		p.userSubLocks[topic] = topicMu
+	}
 	p.mu.Unlock()
 
-	sub, err := p.bus.Subscribe(topic, func(_ context.Context, t string, msg *messages.StructuredMessage) {
+	// Serialize callers for this topic across Subscribe: a concurrent
+	// caller (e.g. the lifecycle goroutine and EnsureProjectSubscriptions or
+	// the notifier reacting to the same status event) must not see the topic
+	// as subscribed before it is, and must not double-subscribe. Re-check
+	// under the lock: another caller may have finished.
+	topicMu.Lock()
+	defer topicMu.Unlock()
+
+	p.mu.Lock()
+	if p.stopped {
+		p.mu.Unlock()
+		return false, false, nil
+	}
+	if p.subscribedTopics[topic] {
+		p.mu.Unlock()
+		return true, false, nil
+	}
+	p.mu.Unlock()
+
+	sub, err := p.bus.Subscribe(topic, handler)
+	if err != nil {
+		return false, false, err
+	}
+
+	p.mu.Lock()
+	if p.stopped {
+		p.mu.Unlock()
+		_ = sub.Unsubscribe()
+		return false, false, nil
+	}
+	p.subscribedTopics[topic] = true
+	p.subscriptions[projectID] = append(p.subscriptions[projectID], sub)
+	p.mu.Unlock()
+
+	return true, true, nil
+}
+
+// subscribeAgent creates a broker subscription for an individual agent's message topic.
+func (p *MessageBrokerProxy) subscribeAgent(projectID, agentSlug string) bool {
+	topic := eventbus.TopicAgentMessages(projectID, agentSlug)
+
+	ok, added, err := p.subscribeTopic(projectID, topic, func(_ context.Context, t string, msg *messages.StructuredMessage) {
 		ctx, cancel := context.WithTimeout(context.Background(), brokerCallbackTimeout)
 		defer cancel()
 		p.deliverToAgent(ctx, projectID, agentSlug, msg)
@@ -497,55 +863,12 @@ func (p *MessageBrokerProxy) subscribeAgent(projectID, agentSlug string) {
 	if err != nil {
 		p.log.Error("Failed to subscribe for agent messages",
 			"projectID", projectID, "agentSlug", agentSlug, "error", err)
-		return
+		return false
 	}
-
-	p.mu.Lock()
-	if p.stopped {
-		p.mu.Unlock()
-		_ = sub.Unsubscribe()
-		return
+	if added {
+		p.log.Debug("Subscribed to agent messages", "topic", topic, "agentSlug", agentSlug)
 	}
-	p.subscriptions[projectID] = append(p.subscriptions[projectID], sub)
-	p.mu.Unlock()
-
-	p.log.Debug("Subscribed to agent messages", "topic", topic, "agentSlug", agentSlug)
-}
-
-// subscribeProjectBroadcast creates a broker subscription for project-wide broadcasts
-// that fans out to all running agents in the project.
-func (p *MessageBrokerProxy) subscribeProjectBroadcast(projectID string) {
-	topic := eventbus.TopicProjectBroadcast(projectID)
-
-	p.mu.Lock()
-	if p.stopped || p.subscribedTopics[topic] {
-		p.mu.Unlock()
-		return
-	}
-	p.subscribedTopics[topic] = true
-	p.mu.Unlock()
-
-	sub, err := p.bus.Subscribe(topic, func(_ context.Context, t string, msg *messages.StructuredMessage) {
-		ctx, cancel := context.WithTimeout(context.Background(), brokerCallbackTimeout)
-		defer cancel()
-		p.fanOutToProject(ctx, projectID, msg)
-	})
-	if err != nil {
-		p.log.Error("Failed to subscribe for project broadcast",
-			"projectID", projectID, "error", err)
-		return
-	}
-
-	p.mu.Lock()
-	if p.stopped {
-		p.mu.Unlock()
-		_ = sub.Unsubscribe()
-		return
-	}
-	p.subscriptions[projectID] = append(p.subscriptions[projectID], sub)
-	p.mu.Unlock()
-
-	p.log.Debug("Subscribed to project broadcast", "topic", topic)
+	return ok
 }
 
 // subscribeProjectUserMessages creates a broker subscription for all user-targeted
@@ -567,44 +890,7 @@ func (p *MessageBrokerProxy) subscribeProjectUserMessages(projectID string) bool
 		return false
 	}
 
-	// Fast path, without the topic lock: the flag is only set after
-	// Subscribe has returned, so an already-subscribed topic never waits
-	// behind another caller's (possibly slow, plugin-backed) Subscribe.
-	p.mu.Lock()
-	if p.stopped {
-		p.mu.Unlock()
-		return false
-	}
-	if p.subscribedTopics[topic] {
-		p.mu.Unlock()
-		return true
-	}
-	topicMu := p.userSubLocks[topic]
-	if topicMu == nil {
-		topicMu = &sync.Mutex{}
-		p.userSubLocks[topic] = topicMu
-	}
-	p.mu.Unlock()
-
-	// Serialize callers for this topic across Subscribe: a concurrent
-	// caller (e.g. the lifecycle goroutine and the notifier reacting to
-	// the same status event) must not see the topic as subscribed before
-	// it is. Re-check under the lock: another caller may have finished.
-	topicMu.Lock()
-	defer topicMu.Unlock()
-
-	p.mu.Lock()
-	if p.stopped {
-		p.mu.Unlock()
-		return false
-	}
-	if p.subscribedTopics[topic] {
-		p.mu.Unlock()
-		return true
-	}
-	p.mu.Unlock()
-
-	sub, err := p.bus.Subscribe(topic, func(hctx context.Context, t string, msg *messages.StructuredMessage) {
+	ok, added, err := p.subscribeTopic(projectID, topic, func(hctx context.Context, t string, msg *messages.StructuredMessage) {
 		ctx, cancel := context.WithTimeout(context.Background(), brokerCallbackTimeout)
 		defer cancel()
 		// Carry only the notification ID and already-recorded marker from the
@@ -620,19 +906,10 @@ func (p *MessageBrokerProxy) subscribeProjectUserMessages(projectID string) bool
 			"projectID", projectID, "error", err)
 		return false
 	}
-
-	p.mu.Lock()
-	if p.stopped {
-		p.mu.Unlock()
-		_ = sub.Unsubscribe()
-		return false
+	if added {
+		p.log.Debug("Subscribed to project user messages", "topic", topic)
 	}
-	p.subscribedTopics[topic] = true
-	p.subscriptions[projectID] = append(p.subscriptions[projectID], sub)
-	p.mu.Unlock()
-
-	p.log.Debug("Subscribed to project user messages", "topic", topic)
-	return true
+	return ok
 }
 
 // notificationIDKey carries a notification ID from the notifier's publish
@@ -656,8 +933,8 @@ func notificationIDFromContext(ctx context.Context) string {
 }
 
 // userRecordLoggedKey marks an in-process user-message publish whose message
-// record was already written by the caller (e.g. createInboxMessage in the
-// federated G2 write-deny corner), so deliverToUser's early-return defer does
+// record was already written by the caller (e.g. createInboxMessage for a
+// non-UUID federated subscriber), so deliverToUser's early-return defer does
 // not write a duplicate record.
 type userRecordLoggedKey struct{}
 
@@ -674,18 +951,14 @@ func userRecordLoggedFromContext(ctx context.Context) bool {
 }
 
 // canPersistUserDM reports whether deliverToUser can persist a DM addressed
-// to recipientID. Under G2 write-deny a DM row needs a resolved conversation,
-// and DM conversation keys only accept canonical UUIDs
-// (messages.DMConversationKey), so a federated or otherwise non-canonical
-// principal cannot be persisted there. deliverToUser applies it only when
-// both principal kinds are determined (it persists undetermined-kind DMs
-// without a conversation); notifications always have determined kinds
-// (agent:<slug> to user:<id>). Shared with the notifier's persistsViaInbox
-// so the two cannot drift.
-func canPersistUserDM(recipientID string, writeDeny bool) bool {
-	if !writeDeny {
-		return true
-	}
+// to recipientID. A DM row needs a resolved conversation, and DM conversation
+// keys only accept canonical UUIDs (messages.DMConversationKey), so a
+// federated or otherwise non-canonical principal cannot be persisted there.
+// deliverToUser applies it only when both principal kinds are determined (it
+// persists undetermined-kind DMs without a conversation); notifications always
+// have determined kinds (agent:<slug> to user:<id>). Shared with the notifier's
+// persistsViaInbox so the two cannot drift.
+func canPersistUserDM(recipientID string) bool {
 	u, err := uuid.Parse(recipientID)
 	return err == nil && u.String() == recipientID
 }
@@ -740,7 +1013,6 @@ func (p *MessageBrokerProxy) deliverToUser(ctx context.Context, projectID, topic
 		Broadcasted: msg.Broadcasted,
 		AgentID:     agentID,
 		Channel:     msg.Channel,
-		ThreadID:    msg.ThreadID,
 		// This delivery *is* the dispatch; Ent defaults dispatch_state to
 		// "pending" if left unset (nc-promote-busy).
 		DispatchState: store.MessageDispatchDispatched,
@@ -804,13 +1076,14 @@ func (p *MessageBrokerProxy) deliverToUser(ctx context.Context, projectID, topic
 	}
 
 	if len(msg.MentionedUserIDs) > 0 {
+		mentionChatKey := nativeChatKeyFromConversation(ctx, p.store, storeMsg.ConversationID)
 		if p.recordHumanMentions != nil {
-			p.recordHumanMentions(ctx, storeMsg.ThreadID, storeMsg.ID, msg.MentionedUserIDs)
-		} else if p.webChatStore != nil && storeMsg.ThreadID != "" &&
-			!strings.HasPrefix(storeMsg.ThreadID, "dm:") && !strings.HasPrefix(storeMsg.ThreadID, "agent:") {
-			if err := p.webChatStore.RecordMentions(ctx, storeMsg.ThreadID, storeMsg.ID, msg.MentionedUserIDs); err != nil {
+			p.recordHumanMentions(ctx, mentionChatKey, storeMsg.ID, msg.MentionedUserIDs)
+		} else if p.webChatStore != nil && mentionChatKey != "" &&
+			!strings.HasPrefix(mentionChatKey, "dm:") && !strings.HasPrefix(mentionChatKey, "agent:") {
+			if err := p.webChatStore.RecordMentions(ctx, mentionChatKey, storeMsg.ID, msg.MentionedUserIDs); err != nil {
 				p.log.Warn("chat: failed to record mentions",
-					"conversation_key", storeMsg.ThreadID, "message_id", storeMsg.ID, "error", err)
+					"conversation_key", mentionChatKey, "message_id", storeMsg.ID, "error", err)
 			}
 		}
 	}
@@ -827,6 +1100,32 @@ func (p *MessageBrokerProxy) deliverToUser(ctx context.Context, projectID, topic
 	recorded = true
 }
 
+// nativeChatKeyFromConversation resolves the native webchat key ("dm:..." for
+// direct conversations, topic UUID for native project topic groups) from a
+// stored conversation ID. Returns "" when missing or non-native.
+func nativeChatKeyFromConversation(ctx context.Context, convStore store.ConversationStore, conversationID string) string {
+	if convStore == nil || conversationID == "" {
+		return ""
+	}
+	conv, err := convStore.GetConversation(ctx, conversationID)
+	if err != nil || conv == nil {
+		return ""
+	}
+	if conv.Surface != "" && conv.Surface != "native" {
+		return ""
+	}
+	if conv.Kind == "direct" {
+		if strings.HasPrefix(conv.ExternalRef, "dm:") {
+			return conv.ExternalRef
+		}
+		return ""
+	}
+	if _, topicID, err := messaging.ParseThreadConversationExternalRef(conv.ExternalRef); err == nil && topicID != "" {
+		return topicID
+	}
+	return ""
+}
+
 // afterUserMessagePersisted runs the watermark steps of a stored user
 // message, with its stored id, before its SSE event is published: the DM or
 // topic watermark, then the cross-channel DM watermark. deliverToUser runs
@@ -834,52 +1133,83 @@ func (p *MessageBrokerProxy) deliverToUser(ctx context.Context, projectID, topic
 // (ptone/scion#4596, decision D2), so a client that refetches the rail on
 // the event already sees the new last_message_id.
 func (p *MessageBrokerProxy) afterUserMessagePersisted(ctx context.Context, storeMsg *store.Message) {
-	// Stamp the DM watermark with the store-assigned message ID. The web
-	// channel spoke already registered the participant rows and bumped
-	// last_activity_at, but it runs before the ID exists — without this the
-	// unread indicator (last_message_id != last_read_message_id) never fires
-	// for agent replies.
-	if p.webChatStore != nil && storeMsg.ThreadID != "" {
-		switch {
-		case strings.HasPrefix(storeMsg.ThreadID, "dm:"):
-			registerDMParticipants(ctx, p.webChatStore, storeMsg.ThreadID)
-			if err := p.webChatStore.TouchDMActivity(ctx, storeMsg.ThreadID, storeMsg.ID); err != nil {
-				p.log.Error("Failed to stamp DM watermark",
-					"thread_id", storeMsg.ThreadID, "error", err)
+	stampUserMessageWatermarks(ctx, p.webChatStore, p.store, storeMsg, p.log)
+}
+
+// stampUserMessageWatermarks updates the webchat topic or DM watermarks
+// (last_message_id and last_activity_at) for a stored user message before its
+// SSE event is published. Shared by MessageBrokerProxy.afterUserMessagePersisted,
+// handleAgentOutboundMessage's storeOutboundRow (deliveryUserDirect and the
+// !persisting broker fallback), and NotificationDispatcher.createInboxMessage
+// so unread badges and rail state update even when the message broker is
+// disabled (ptone/scion#9641).
+func stampUserMessageWatermarks(ctx context.Context, wcs WebChatStore, convStore store.ConversationStore, storeMsg *store.Message, log *slog.Logger) {
+	if wcs == nil || storeMsg == nil {
+		return
+	}
+	if log == nil {
+		log = slog.Default()
+	}
+
+	var (
+		chatKey  string
+		convKind string
+	)
+	if convStore != nil && storeMsg.ConversationID != "" {
+		if conv, err := convStore.GetConversation(ctx, storeMsg.ConversationID); err == nil && conv != nil {
+			convKind = conv.Kind
+			if conv.Surface == "" || conv.Surface == "native" {
+				if conv.Kind == "direct" {
+					if strings.HasPrefix(conv.ExternalRef, "dm:") {
+						chatKey = conv.ExternalRef
+					}
+				} else if _, topicID, pErr := messaging.ParseThreadConversationExternalRef(conv.ExternalRef); pErr == nil && topicID != "" {
+					chatKey = topicID
+				}
 			}
-		case !strings.HasPrefix(storeMsg.ThreadID, "agent:"):
-			// Space topic. Same reasoning as DMs: the topic's unread dot is
-			// driven by last_message_id, and the spoke stamped only the
-			// activity timestamp.
-			if err := p.webChatStore.TouchTopicActivity(ctx, storeMsg.ThreadID, storeMsg.ID); err != nil {
-				p.log.Error("Failed to stamp topic watermark",
-					"thread_id", storeMsg.ThreadID, "error", err)
+		}
+	}
+
+	// Stamp the DM or topic watermark with the store-assigned message ID.
+	if chatKey != "" {
+		switch {
+		case strings.HasPrefix(chatKey, "dm:"):
+			if storeMsg.Type != messages.TypeMention {
+				registerDMParticipants(ctx, wcs, chatKey)
+				if err := wcs.TouchDMActivity(ctx, chatKey, storeMsg.ID); err != nil {
+					log.Error("Failed to stamp DM watermark",
+						"conversation_key", chatKey, "conversation_id", storeMsg.ConversationID, "error", err)
+				}
+			}
+		case !strings.HasPrefix(chatKey, "agent:"):
+			if err := wcs.TouchTopicActivity(ctx, chatKey, storeMsg.ID); err != nil {
+				log.Error("Failed to stamp topic watermark",
+					"conversation_key", chatKey, "conversation_id", storeMsg.ConversationID, "error", err)
 			}
 		}
 	}
 
 	// Cross-channel DM fix: when a message arrives from a non-web channel
-	// (e.g. Discord), its ThreadID is not a DM key, so TouchDMActivity above
-	// is never called. Build the canonical DM key from the sender and
-	// recipient and touch it explicitly so the web chat's unread indicator
-	// tracks per-conversation, not per-channel.
+	// (e.g. Discord), its conversation is non-native so chatKey above is empty.
+	// Build the canonical DM key from the sender and recipient and touch it
+	// explicitly so the web chat's unread indicator tracks per-conversation,
+	// not per-channel.
 	//
-	// Guard: skip @mention fan-out copies. When a user is @mentioned in a
-	// space thread, the routed copy also has SenderID + RecipientID set, but
-	// it is NOT a DM — touching DM activity for it would create phantom
-	// unread indicators for conversations that don't exist.
-	if p.webChatStore != nil && storeMsg.SenderID != "" && storeMsg.RecipientID != "" &&
-		!strings.HasPrefix(storeMsg.ThreadID, "dm:") &&
+	// Guard: skip @mention fan-out copies and non-direct conversations so we
+	// never create phantom unread indicators for group conversations.
+	if storeMsg.SenderID != "" && storeMsg.RecipientID != "" &&
+		!strings.HasPrefix(chatKey, "dm:") &&
+		(convKind == "" || convKind == "direct") &&
 		storeMsg.Type != messages.TypeMention {
 		senderKind, sOK := messages.PrincipalKindFromAddress(storeMsg.Sender)
 		recipientKind, rOK := messages.PrincipalKindFromAddress(storeMsg.Recipient)
 		if sOK && rOK {
 			dmKey, err := messages.DMConversationKey(senderKind, storeMsg.SenderID, recipientKind, storeMsg.RecipientID)
 			if err == nil {
-				registerDMParticipants(ctx, p.webChatStore, dmKey)
-				if touchErr := p.webChatStore.TouchDMActivity(ctx, dmKey, storeMsg.ID); touchErr != nil {
-					p.log.Error("Failed to stamp cross-channel DM watermark",
-						"dm_key", dmKey, "thread_id", storeMsg.ThreadID, "error", touchErr)
+				registerDMParticipants(ctx, wcs, dmKey)
+				if touchErr := wcs.TouchDMActivity(ctx, dmKey, storeMsg.ID); touchErr != nil {
+					log.Error("Failed to stamp cross-channel DM watermark",
+						"dm_key", dmKey, "conversation_id", storeMsg.ConversationID, "error", touchErr)
 				}
 			}
 		}
@@ -913,7 +1243,7 @@ func (p *MessageBrokerProxy) logUserMessageDelivered(projectID, topic string, st
 // storeMsg.ConversationID, logs the routing classification and runs the
 // DEF-3 consistency check. Broadcasts are skipped: they are ephemeral and
 // belong to no conversation. It reports false when the message must not be
-// stored (a resolution failure while write-deny is on). deliverToUser and a
+// stored (conversation resolution failed). deliverToUser and a
 // sending handler that stores the message itself (ptone/scion#4596,
 // decision D2) share it.
 func (p *MessageBrokerProxy) resolveUserMessageConversation(ctx context.Context, projectID string, storeMsg *store.Message, msg *messages.StructuredMessage) bool {
@@ -941,28 +1271,6 @@ func (p *MessageBrokerProxy) resolveUserMessageConversation(ctx context.Context,
 		convResult = &messaging.ConversationResult{
 			ConversationID: msg.ConversationID,
 		}
-	} else if msg.ThreadID != "" {
-		var threadOpts []messaging.ThreadConversationOption
-		if p.webChatStore != nil {
-			threadOpts = append(threadOpts, messaging.WithTopicLookup(p.webChatStore))
-		}
-		if surface := messaging.ChannelToSurface(msg.Channel, p.log); surface != "native" {
-			threadOpts = append(threadOpts, messaging.WithThreadSurface(surface))
-		}
-		// A25.6 F1/F3: msg.ThreadID may carry a dm: prefix, in which case
-		// this resolves as kind=="direct"; register both principals so
-		// the conversation is discoverable via `conversation list`.
-		threadOpts = append(threadOpts, messaging.WithThreadParticipants(p.store))
-		var convErr error
-		convResult, convErr = messaging.ResolveOrCreateThreadConversation(ctx, p.store, p.log, msg.ThreadID, projectID, threadOpts...)
-		if convErr != nil {
-			if p.writeDenyEnabled != nil && p.writeDenyEnabled() {
-				messaging.WriteDenialMetrics.Inc("mb.user.thread")
-				p.log.Error("conversation resolution failed, message not persisted", "error", convErr)
-				return false
-			}
-			p.log.Warn("conversation resolution failed (write-deny OFF, continuing)", "error", convErr)
-		}
 	} else if msg.SenderID != "" && msg.RecipientID != "" {
 		senderKind, sOK := messages.PrincipalKindFromAddress(msg.Sender)
 		recipientKind, rOK := messages.PrincipalKindFromAddress(msg.Recipient)
@@ -970,29 +1278,33 @@ func (p *MessageBrokerProxy) resolveUserMessageConversation(ctx context.Context,
 			// Only here, where DM key derivation would fail anyway: the
 			// undetermined-kind branch below persists without a
 			// conversation, as before.
-			if !canPersistUserDM(msg.RecipientID, p.writeDenyEnabled != nil && p.writeDenyEnabled()) {
+			if !canPersistUserDM(msg.RecipientID) {
 				messaging.WriteDenialMetrics.Inc("mb.user.dm")
-				p.log.Error("DM recipient is not a canonical UUID under write-deny, message not persisted",
+				p.log.Error("DM recipient is not a canonical UUID, message not persisted",
 					"notification_id", notificationIDFromContext(ctx))
 				return false
 			}
 			var convErr error
 			convResult, convErr = messaging.ResolveOrCreateDMConversation(ctx, p.store, p.store, p.log, senderKind, msg.SenderID, recipientKind, msg.RecipientID)
 			if convErr != nil {
-				if p.writeDenyEnabled != nil && p.writeDenyEnabled() {
-					messaging.WriteDenialMetrics.Inc("mb.user.dm")
-					p.log.Error("conversation resolution failed, message not persisted", "error", convErr)
-					return false
-				}
-				p.log.Warn("conversation resolution failed (write-deny OFF, continuing)", "error", convErr)
+				messaging.WriteDenialMetrics.Inc("mb.user.dm")
+				p.log.Error("conversation resolution failed, message not persisted", "error", convErr)
+				return false
 			}
 		} else {
-			p.log.Warn("skipping DM conversation resolution: principal kind undetermined",
+			p.log.Warn("cannot resolve DM conversation: principal kind undetermined",
 				"sender", msg.Sender, "sender_ok", sOK, "recipient", msg.Recipient, "recipient_ok", rOK)
 		}
 	}
 	if convResult != nil && storeMsg.ConversationID == "" {
 		storeMsg.ConversationID = convResult.ConversationID
+	}
+	if msg.Channel == "web" && storeMsg.ConversationID == "" {
+		messaging.WriteDenialMetrics.Inc("mb.user.unresolved")
+		p.log.Error("native web message conversation could not be resolved, message not persisted",
+			"sender", msg.Sender, "sender_id", msg.SenderID,
+			"recipient", msg.Recipient, "recipient_id", msg.RecipientID)
+		return false
 	}
 	// DEF-141: Classification is a three-way decision on provenance,
 	// separated from the honouring block above. Honouring is gated on
@@ -1014,7 +1326,7 @@ func (p *MessageBrokerProxy) resolveUserMessageConversation(ctx context.Context,
 
 	default:
 		// No pre-resolved conversation — compare old-model vs new-model routing.
-		oldRouting := messaging.OldRoutingFromMessage(msg.SenderID, msg.RecipientID, msg.ThreadID)
+		oldRouting := messaging.OldRoutingFromMessage(msg.SenderID, msg.RecipientID, "")
 		convID := ""
 		actualRef := ""
 		if convResult != nil {
@@ -1034,7 +1346,7 @@ func (p *MessageBrokerProxy) resolveUserMessageConversation(ctx context.Context,
 	// the delivery path with its own deadline.
 	messaging.GoConsistencyCheck(messaging.ConsistencyInput{
 		Store: p.store, Log: p.log, MessageID: storeMsg.ID, ConversationID: storeMsg.ConversationID,
-		ThreadID: msg.ThreadID, SenderID: msg.SenderID, RecipientID: msg.RecipientID,
+		SenderID: msg.SenderID, RecipientID: msg.RecipientID,
 	}, func(ctx context.Context, in messaging.ConsistencyInput) {
 		if consistent := messaging.CheckConversationConsistency(ctx, in.Store, in.MessageID, in.ConversationID, in.ThreadID, in.SenderID, in.RecipientID, in.Log); !consistent {
 			in.Log.Warn("DEF-3: conversation consistency mismatch (user message from broker)",
@@ -1042,33 +1354,6 @@ func (p *MessageBrokerProxy) resolveUserMessageConversation(ctx context.Context,
 		}
 	})
 	return true
-}
-
-// subscribeGlobalBroadcast creates a broker subscription for global broadcasts.
-func (p *MessageBrokerProxy) subscribeGlobalBroadcast() {
-	topic := eventbus.TopicGlobalBroadcast()
-
-	sub, err := p.bus.Subscribe(topic, func(_ context.Context, t string, msg *messages.StructuredMessage) {
-		ctx, cancel := context.WithTimeout(context.Background(), brokerCallbackTimeout)
-		defer cancel()
-		p.fanOutGlobal(ctx, msg)
-	})
-	if err != nil {
-		p.log.Error("Failed to subscribe for global broadcast", "error", err)
-		return
-	}
-	// Keep the subscription so Stop can remove it. Dropping it left the
-	// bus's dispatch goroutine, and the proxy it references, alive after
-	// Stop.
-	p.mu.Lock()
-	stopped := p.stopped
-	if !stopped {
-		p.globalSubscription = sub
-	}
-	p.mu.Unlock()
-	if stopped {
-		_ = sub.Unsubscribe()
-	}
 }
 
 // deliverToAgent dispatches a message to a specific agent via the existing
@@ -1241,50 +1526,36 @@ func (p *MessageBrokerProxy) deliverToAgent(ctx context.Context, projectID, agen
 	// rendering can read it after persistence.
 	var convResult *messaging.ConversationResult
 	if !msg.Broadcasted {
-		if msg.ThreadID != "" {
-			var threadOpts []messaging.ThreadConversationOption
-			if p.webChatStore != nil {
-				threadOpts = append(threadOpts, messaging.WithTopicLookup(p.webChatStore))
-			}
-			if surface := messaging.ChannelToSurface(msg.Channel, p.log); surface != "native" {
-				threadOpts = append(threadOpts, messaging.WithThreadSurface(surface))
-			}
-			// A25.6 F1/F3: msg.ThreadID may carry a dm: prefix, in which case
-			// this resolves as kind=="direct"; register both principals so
-			// the conversation is discoverable via `conversation list`.
-			threadOpts = append(threadOpts, messaging.WithThreadParticipants(p.store))
-			var convErr error
-			convResult, convErr = messaging.ResolveOrCreateThreadConversation(ctx, p.store, p.log, msg.ThreadID, projectID, threadOpts...)
-			if convErr != nil {
-				if p.writeDenyEnabled != nil && p.writeDenyEnabled() {
-					messaging.WriteDenialMetrics.Inc("mb.agent.thread")
-					p.log.Error("conversation resolution failed, message not persisted", "error", convErr)
-					return
-				}
-				p.log.Warn("conversation resolution failed (write-deny OFF, continuing)", "error", convErr)
-			}
+		if msg.ConversationID != "" {
+			storeMsg.ConversationID = msg.ConversationID
+			convResult = &messaging.ConversationResult{ConversationID: msg.ConversationID}
 		} else if msg.SenderID != "" && agent.ID != "" {
 			if senderKind, ok := messages.PrincipalKindFromAddress(msg.Sender); ok {
 				var convErr error
 				convResult, convErr = messaging.ResolveOrCreateDMConversation(ctx, p.store, p.store, p.log, senderKind, msg.SenderID, "agent", agent.ID)
 				if convErr != nil {
-					if p.writeDenyEnabled != nil && p.writeDenyEnabled() {
-						messaging.WriteDenialMetrics.Inc("mb.agent.dm")
-						p.log.Error("conversation resolution failed, message not persisted", "error", convErr)
-						return
-					}
-					p.log.Warn("conversation resolution failed (write-deny OFF, continuing)", "error", convErr)
+					messaging.WriteDenialMetrics.Inc("mb.agent.dm")
+					p.log.Error("conversation resolution failed, message not persisted", "error", convErr)
+					return
 				}
-			} else {
-				p.log.Warn("skipping DM conversation resolution: sender kind undetermined",
+			} else if msg.Type != messages.TypeSystem {
+				messaging.WriteDenialMetrics.Inc("mb.agent.dm")
+				p.log.Error("cannot resolve DM conversation: sender kind undetermined, message not persisted",
 					"sender", msg.Sender, "sender_id", msg.SenderID)
+				return
 			}
 		}
-		if convResult != nil {
+		if convResult != nil && storeMsg.ConversationID == "" {
 			storeMsg.ConversationID = convResult.ConversationID
 		}
+		if msg.Channel == "web" && storeMsg.ConversationID == "" {
+			messaging.WriteDenialMetrics.Inc("mb.agent.unresolved")
+			p.log.Error("native web message conversation could not be resolved, message not persisted",
+				"sender", msg.Sender, "sender_id", msg.SenderID, "agent_id", agent.ID)
+			return
+		}
 		// Always log divergence — even when convResult is nil, that is a divergence signal.
-		oldRouting := messaging.OldRoutingFromMessage(msg.SenderID, agent.ID, msg.ThreadID)
+		oldRouting := messaging.OldRoutingFromMessage(msg.SenderID, agent.ID, "")
 		convID := ""
 		actualRef := ""
 		if convResult != nil {
@@ -1303,7 +1574,7 @@ func (p *MessageBrokerProxy) deliverToAgent(ctx context.Context, projectID, agen
 		// off the delivery path with its own deadline.
 		messaging.GoConsistencyCheck(messaging.ConsistencyInput{
 			Store: p.store, Log: p.log, MessageID: storeMsg.ID, ConversationID: convID,
-			ThreadID: msg.ThreadID, SenderID: msg.SenderID, RecipientID: agent.ID,
+			SenderID: msg.SenderID, RecipientID: agent.ID,
 		}, func(ctx context.Context, in messaging.ConsistencyInput) {
 			if consistent := messaging.CheckConversationConsistency(ctx, in.Store, in.MessageID, in.ConversationID, in.ThreadID, in.SenderID, in.RecipientID, in.Log); !consistent {
 				in.Log.Warn("DEF-3: conversation consistency mismatch (agent message from broker)",
@@ -1315,19 +1586,19 @@ func (p *MessageBrokerProxy) deliverToAgent(ctx context.Context, projectID, agen
 		p.log.Error("Failed to persist broker message to store", "agentSlug", agentSlug, "error", err)
 		return
 	}
-
-	// Phase 9b(ii): render the delivery envelope from the persisted message
-	// row and conversation result when the envelope switch is ON. The broker
-	// delivers DeliveryText verbatim; when empty, it falls back to
-	// FormatForDelivery (legacy path).
-	if p.writeDenyEnabled != nil && p.writeDenyEnabled() {
-		msg.DeliveryText = messaging.RenderDeliveryText(messaging.RenderDeliveryInput{
-			MessageID:  storeMsg.ID,
-			ConvResult: convResult,
-			Msg:        msg,
-			CreatedAt:  storeMsg.CreatedAt,
-		})
+	if p.recordMessageRecipient != nil && storeMsg.ConversationID != "" {
+		p.recordMessageRecipient(ctx, storeMsg.ID, agent.ID, "direct")
 	}
+
+	// Render the delivery envelope from the persisted message row and
+	// conversation result. The broker delivers DeliveryText verbatim.
+	msg.DeliveryText = messaging.RenderDeliveryText(messaging.RenderDeliveryInput{
+		MessageID:     storeMsg.ID,
+		ConvResult:    convResult,
+		Msg:           msg,
+		CreatedAt:     storeMsg.CreatedAt,
+		FirstDelivery: isFirstDeliveryForAgent(ctx, p.store, agent, storeMsg.ID),
+	})
 
 	// The hub's message record, written before the gate and the dispatch
 	// outcome (see logMessageRecord). It is logged from a copy so the
@@ -1396,85 +1667,6 @@ func (p *MessageBrokerProxy) holdOrDispatchMessage(ctx context.Context, agent *s
 	return false, dispatchFn()
 }
 
-// fanOutToProject dispatches a broadcast message to all running agents in a project.
-func (p *MessageBrokerProxy) fanOutToProject(ctx context.Context, projectID string, msg *messages.StructuredMessage) {
-	result, err := p.store.ListAgents(ctx, store.AgentFilter{
-		ProjectID: projectID,
-		Phase:     "running",
-	}, store.ListOptions{})
-	if err != nil {
-		p.log.Error("Failed to list agents for project broadcast fan-out",
-			"projectID", projectID, "error", err)
-		return
-	}
-
-	p.log.Debug("Broadcasting to project agents", "project_id", projectID, "count", len(result.Items))
-
-	// R3b: warn when a broadcast carries an agent-prefixed Sender but no
-	// SenderID. Without SenderID the self-skip cannot fire and the sender
-	// will silently receive its own broadcast. Do not guess from the slug —
-	// that is the bug B5/R1 removed. Just make it loud so it is caught in
-	// logs rather than silently regressing.
-	// The Broadcasted flag is not checked: these functions are only reached
-	// from broadcast subscriptions, and omitting the flag is exactly the
-	// class of publisher error R3b guards against.
-	if strings.HasPrefix(msg.Sender, "agent:") && msg.SenderID == "" {
-		p.log.Warn("Broadcast has agent Sender but empty SenderID — self-skip not possible",
-			"sender", msg.Sender, "projectID", projectID)
-	}
-
-	for _, agent := range result.Items {
-		// B5/R1: skip the sender by ID, not by the display-label Sender field.
-		// Sender is a display label that may be in UUID form after the B5
-		// auth-derivation override; SenderID is the canonical identity.
-		if msg.SenderID != "" && msg.SenderID == agent.ID {
-			continue
-		}
-		// Broadcast fan-out silently skips shell execution containers (§3.4 S5).
-		if isShellAgent(&agent) {
-			continue
-		}
-		agentMsg := *msg // copy to set per-agent recipient
-		agentMsg.Recipient = "agent:" + agent.Slug
-		agentMsg.RecipientID = agent.ID
-		p.deliverToAgent(ctx, projectID, agent.Slug, &agentMsg)
-	}
-}
-
-// fanOutGlobal dispatches a global broadcast to all running agents across all projects.
-func (p *MessageBrokerProxy) fanOutGlobal(ctx context.Context, msg *messages.StructuredMessage) {
-	result, err := p.store.ListAgents(ctx, store.AgentFilter{
-		Phase: "running",
-	}, store.ListOptions{})
-	if err != nil {
-		p.log.Error("Failed to list agents for global broadcast fan-out", "error", err)
-		return
-	}
-
-	p.log.Debug("Global broadcast to all agents", "count", len(result.Items))
-
-	// R3b: same warning as fanOutToProject — see comment there.
-	if strings.HasPrefix(msg.Sender, "agent:") && msg.SenderID == "" {
-		p.log.Warn("Global broadcast has agent Sender but empty SenderID — self-skip not possible",
-			"sender", msg.Sender)
-	}
-
-	for _, agent := range result.Items {
-		// B5/R1: skip the sender by ID, not by the display-label Sender field.
-		if msg.SenderID != "" && msg.SenderID == agent.ID {
-			continue
-		}
-		// Global broadcast fan-out silently skips shell execution containers (§3.4 S5).
-		if isShellAgent(&agent) {
-			continue
-		}
-		agentMsg := *msg
-		agentMsg.Recipient = "agent:" + agent.Slug
-		agentMsg.RecipientID = agent.ID
-		p.deliverToAgent(ctx, agent.ProjectID, agent.Slug, &agentMsg)
-	}
-}
-
 // ListChannels returns the named bus channels when using a FanOutEventBus,
 // or nil for single-bus configurations. Used by the message-channels API.
 func (p *MessageBrokerProxy) ListChannels() []eventbus.BusChannel {
@@ -1482,6 +1674,71 @@ func (p *MessageBrokerProxy) ListChannels() []eventbus.BusChannel {
 		return fb.BusChannels()
 	}
 	return nil
+}
+
+// declaredSurface returns the valid declared surface for a registered channel
+// (matching by RoutingKey first, then by spoke Name), or "" if none is declared.
+// When a spoke owns channel as its RoutingKey, that spoke is authoritative even
+// if it has no declared surface — we never fall through to a different spoke's
+// Name.
+func (p *MessageBrokerProxy) declaredSurface(channel string) string {
+	if p == nil || channel == "" {
+		return ""
+	}
+	channels := p.ListChannels()
+	for _, ch := range channels {
+		if ch.RoutingKey() == channel {
+			if ch.Surface != "" && messaging.IsValidSurface(ch.Surface) {
+				return ch.Surface
+			}
+			return ""
+		}
+	}
+	for _, ch := range channels {
+		if ch.Surface != "" && ch.Name == channel && messaging.IsValidSurface(ch.Surface) {
+			return ch.Surface
+		}
+	}
+	return ""
+}
+
+// ChannelToSurface maps channel to a conversation surface, consulting any
+// explicitly declared surface on the registered broker plugin before falling
+// back to messaging.ChannelToSurface.
+func (p *MessageBrokerProxy) ChannelToSurface(channel string, log *slog.Logger) string {
+	if s := p.declaredSurface(channel); s != "" {
+		return s
+	}
+	return messaging.ChannelToSurface(channel, log)
+}
+
+// ChannelToSurfaceStrict maps channel to a conversation surface without falling
+// back to "native" for unknown channels, consulting any explicitly declared
+// surface on the registered broker plugin before falling back to
+// messaging.ChannelToSurfaceStrict.
+func (p *MessageBrokerProxy) ChannelToSurfaceStrict(channel string) (string, error) {
+	if s := p.declaredSurface(channel); s != "" {
+		return s, nil
+	}
+	return messaging.ChannelToSurfaceStrict(channel)
+}
+
+// channelToSurface resolves a channel name to its conversation surface,
+// preferring any surface declared at broker plugin registration.
+func (s *Server) channelToSurface(channel string, log *slog.Logger) string {
+	if bp := s.GetMessageBrokerProxy(); bp != nil {
+		return bp.ChannelToSurface(channel, log)
+	}
+	return messaging.ChannelToSurface(channel, log)
+}
+
+// channelToSurfaceStrict resolves a channel name to its conversation surface
+// strictly, preferring any surface declared at broker plugin registration.
+func (s *Server) channelToSurfaceStrict(channel string) (string, error) {
+	if bp := s.GetMessageBrokerProxy(); bp != nil {
+		return bp.ChannelToSurfaceStrict(channel)
+	}
+	return messaging.ChannelToSurfaceStrict(channel)
 }
 
 // recipientSlug extracts the slug from a recipient identity string.

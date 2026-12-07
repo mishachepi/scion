@@ -49,7 +49,7 @@ func TestDeliverToUser_SkipsPublishOnPersistFailure(t *testing.T) {
 	b := eventbus.NewInProcessEventBus(slog.Default())
 	defer func() { _ = b.Close() }()
 
-	failStore := &createMessageFailStore{Store: realStore}
+	failStore := newCreateMessageFailStore(realStore)
 	proxy := NewMessageBrokerProxy(b, failStore, spy, func() AgentDispatcher { return nil }, slog.Default())
 
 	msg := messages.NewInstruction("agent:agent-a", "user:bob", "hello")
@@ -116,7 +116,7 @@ func TestHandleAgentMessage_SkipsPublishOnPersistFailure(t *testing.T) {
 
 	spy := &spyEventPublisher{}
 	srv.events = spy
-	srv.store = &createMessageFailStore{Store: s}
+	srv.store = newCreateMessageFailStore(s)
 
 	structuredMsg := &messages.StructuredMessage{
 		Sender:    "user:tester",
@@ -169,7 +169,7 @@ func TestHandleAgentMessage_ResponseStatusNotDeliveredOnPersistFailure(t *testin
 
 	spy := &spyEventPublisher{}
 	srv.events = spy
-	srv.store = &createMessageFailStore{Store: s}
+	srv.store = newCreateMessageFailStore(s)
 
 	structuredMsg := &messages.StructuredMessage{
 		Sender:    "user:tester",
@@ -314,7 +314,7 @@ func TestHandleGroupMessage_SkipsPublishOnPersistFailure(t *testing.T) {
 
 	spy := &spyEventPublisher{}
 	srv.events = spy
-	srv.store = &createMessageFailStore{Store: s}
+	srv.store = newCreateMessageFailStore(s)
 
 	// Message to group[agent:target,user:groupuser@example.com]
 	structuredMsg := &messages.StructuredMessage{
@@ -467,7 +467,7 @@ func TestProcessMentions_SkipsPublishOnPersistFailure(t *testing.T) {
 
 	spy := &spyEventPublisher{}
 	srv.events = spy
-	srv.store = &createMessageFailStore{Store: s}
+	srv.store = newCreateMessageFailStore(s)
 
 	originalMsg := &messages.StructuredMessage{
 		Sender:    "user:tester",
@@ -484,7 +484,7 @@ func TestProcessMentions_SkipsPublishOnPersistFailure(t *testing.T) {
 	ctx = contextWithIdentity(ctx,
 		NewAuthenticatedUser(tid("user-tester"), "tester@example.com", "Tester", "admin", "web"))
 
-	results := srv.processMentions(ctx, []string{"mentioned"}, primary, originalMsg, "", "")
+	results := srv.processMentions(ctx, []string{"mentioned"}, primary, originalMsg, "")
 
 	// The mention should still produce a result (dispatch may fail, but that's OK).
 	t.Logf("mention results: %+v", results)
@@ -552,7 +552,7 @@ func TestProcessMentions_PublishesOnPersistSuccess(t *testing.T) {
 	ctx = contextWithIdentity(ctx,
 		NewAuthenticatedUser(tid("user-tester"), "tester@example.com", "Tester", "admin", "web"))
 
-	results := srv.processMentions(ctx, []string{"mentioned2"}, primary, originalMsg, "", "")
+	results := srv.processMentions(ctx, []string{"mentioned2"}, primary, originalMsg, "")
 	t.Logf("mention ok results: %+v", results)
 
 	// The publish MUST have fired because CreateMessage succeeded.
@@ -581,14 +581,9 @@ func TestDeliverToUser_NoDMNotificationRow(t *testing.T) {
 
 	agentID := tid("agent-a")
 	userID := tid("user-bob")
-	dmKey, dmErr := messages.DMConversationKey("user", userID, "agent", agentID)
-	if dmErr != nil {
-		t.Fatalf("DMConversationKey: %v", dmErr)
-	}
 	msg := messages.NewInstruction("agent:agent-a", "user:bob", "hello")
 	msg.SenderID = agentID
 	msg.RecipientID = userID
-	msg.ThreadID = dmKey
 
 	proxy.deliverToUser(context.Background(), projectID, "user."+userID+".message", msg)
 

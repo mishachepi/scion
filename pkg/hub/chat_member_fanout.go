@@ -18,10 +18,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
+	"sync"
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/artifacts"
+	"github.com/GoogleCloudPlatform/scion/pkg/messaging"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
@@ -81,7 +82,7 @@ func (s *Server) fanOutThreadMessageToMembersAsync(ctx context.Context, msg *sto
 		defer func() {
 			if rec := recover(); rec != nil {
 				s.messageLog.Error("chat member fan-out: panic",
-					"thread", msg.ThreadID, "panic", fmt.Sprint(rec))
+					"conversation_id", msg.ConversationID, "panic_type", fmt.Sprintf("%T", rec))
 			}
 		}()
 		ctx, cancel := context.WithTimeout(ctx, s.chatMemberFanout.withDefaults().timeout)
@@ -111,7 +112,7 @@ func (s *Server) recordThreadMembersThenFanOutAsync(ctx context.Context, m threa
 		defer func() {
 			if rec := recover(); rec != nil {
 				s.messageLog.Error("thread membership and fan-out: panic",
-					"thread", m.ThreadKey, "panic", fmt.Sprint(rec))
+					"thread", m.ThreadKey, "panic_type", fmt.Sprintf("%T", rec))
 			}
 		}()
 		if record {
@@ -127,12 +128,82 @@ func (s *Server) recordThreadMembersThenFanOutAsync(ctx context.Context, m threa
 	}()
 }
 
-// isWebThreadMessage reports whether msg is a web chat message in a project
-// topic thread: the messages PublishUserMessage sends on
-// project.<id>.chat.message.
+// recordThreadMembersThenFanOutStagedAsync records m's thread membership,
+// fans out pendingMsg to the thread's members, and then waits for the caller
+// to deliver the settled message snapshot via the returned settle callback
+// before fanning out the settled copy—all sequentially in one background
+// goroutine.
+//
+// Running membership recording, pending fan-out, and settled fan-out in one
+// ordered job guarantees that a fast dispatch cannot list participants before
+// a newly mentioned human or the sender is recorded, nor publish the settled
+// copy before the pending copy. Each fan-out pass re-lists and re-authorizes
+// every recipient through fanOutThreadMessageToMembers.
+//
+// The returned settle callback is safe to call more than once (subsequent
+// calls are no-ops) and never blocks the caller. Callers must ensure settle
+// is always invoked (e.g. via defer with nil on abnormal exit) so the
+// background goroutine cannot leak.
+func (s *Server) recordThreadMembersThenFanOutStagedAsync(
+	ctx context.Context,
+	m threadMembership,
+	pendingMsg *store.Message,
+	attachments []AttachmentRef,
+	artifactRefs []artifacts.MessageRef,
+) func(settled *store.Message) {
+	record := m.writable()
+	fanOut := isWebThreadMessage(pendingMsg)
+	if !record && !fanOut {
+		return nil
+	}
+	ctx = context.WithoutCancel(ctx)
+	if !fanOut {
+		s.recordThreadMembersAsync(ctx, m)
+		return nil
+	}
+	pendingMsg, attachments, artifactRefs = snapshotThreadMessage(pendingMsg, attachments, artifactRefs)
+	settledCh := make(chan *store.Message, 1)
+	go func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				s.messageLog.Error("thread membership and staged fan-out: panic",
+					"thread", m.ThreadKey, "panic_type", fmt.Sprintf("%T", rec))
+			}
+		}()
+		if record {
+			memberCtx, cancel := context.WithTimeout(ctx, threadMembershipTimeout)
+			s.recordThreadMembers(memberCtx, m)
+			cancel()
+		}
+		timeout := s.chatMemberFanout.withDefaults().timeout
+		pendingCtx, cancelPending := context.WithTimeout(ctx, timeout)
+		s.fanOutThreadMessageToMembers(pendingCtx, pendingMsg, attachments, artifactRefs)
+		cancelPending()
+
+		settledMsg, ok := <-settledCh
+		if !ok || settledMsg == nil {
+			return
+		}
+		settledCtx, cancelSettled := context.WithTimeout(ctx, timeout)
+		s.fanOutThreadMessageToMembers(settledCtx, settledMsg, attachments, artifactRefs)
+		cancelSettled()
+	}()
+	var once sync.Once
+	return func(settled *store.Message) {
+		once.Do(func() {
+			if settled != nil {
+				cp := *settled
+				settledCh <- &cp
+			}
+			close(settledCh)
+		})
+	}
+}
+
+// isWebThreadMessage reports whether msg is a web chat message with a
+// project and conversation that may belong to a project topic thread.
 func isWebThreadMessage(msg *store.Message) bool {
-	return msg != nil && msg.Channel == "web" && msg.ProjectID != "" && msg.ThreadID != "" &&
-		!strings.HasPrefix(msg.ThreadID, "dm:") && !strings.HasPrefix(msg.ThreadID, "agent:")
+	return msg != nil && msg.Channel == "web" && msg.ProjectID != "" && msg.ConversationID != ""
 }
 
 // fanOutThreadMessageToMembers publishes a thread message on
@@ -157,37 +228,38 @@ func (s *Server) fanOutThreadMessageToMembers(ctx context.Context, msg *store.Me
 		return
 	}
 
-	// GetTopic excludes soft-deleted topics.
-	topic, err := wcs.GetTopic(ctx, msg.ThreadID)
-	if err != nil || topic == nil {
-		if err != nil && !errors.Is(err, store.ErrNotFound) {
-			s.messageLog.Warn("chat member fan-out: topic lookup failed",
-				"thread", msg.ThreadID, "error", err)
-		}
-		return
-	}
-	if topic.DeletedAt != nil || topic.ProjectID != msg.ProjectID || topic.ConversationID == "" {
-		return
-	}
-	if msg.ConversationID != "" && msg.ConversationID != topic.ConversationID {
-		return
-	}
-	conv, err := s.store.GetConversation(ctx, topic.ConversationID)
+	conv, err := s.store.GetConversation(ctx, msg.ConversationID)
 	if err != nil || conv == nil {
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			s.messageLog.Warn("chat member fan-out: conversation lookup failed",
-				"thread", msg.ThreadID, "error", err)
+				"conversation", msg.ConversationID, "error", err)
 		}
 		return
 	}
 	if conv.Kind != "group" || conv.ProjectID == nil || *conv.ProjectID != msg.ProjectID || conv.DeletedAt != nil {
 		return
 	}
+	_, topicID, parseErr := messaging.ParseThreadConversationExternalRef(conv.ExternalRef)
+	if parseErr != nil || topicID == "" {
+		return
+	}
+	// GetTopic excludes soft-deleted topics.
+	topic, err := wcs.GetTopic(ctx, topicID)
+	if err != nil || topic == nil {
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			s.messageLog.Warn("chat member fan-out: topic lookup failed",
+				"topic", topicID, "error", err)
+		}
+		return
+	}
+	if topic.DeletedAt != nil || topic.ProjectID != msg.ProjectID || topic.ConversationID != conv.ID {
+		return
+	}
 
 	participants, err := s.store.ListParticipants(ctx, conv.ID)
 	if err != nil {
 		s.messageLog.Warn("chat member fan-out: participant lookup failed",
-			"thread", msg.ThreadID, "error", err)
+			"conversation_id", msg.ConversationID, "error", err)
 		return
 	}
 	if len(participants) == 0 {
@@ -196,7 +268,7 @@ func (s *Server) fanOutThreadMessageToMembers(ctx context.Context, msg *store.Me
 	project, err := s.store.GetProject(ctx, msg.ProjectID)
 	if err != nil || project == nil {
 		s.messageLog.Warn("chat member fan-out: project lookup failed",
-			"thread", msg.ThreadID, "error", err)
+			"conversation_id", msg.ConversationID, "error", err)
 		return
 	}
 	resource := projectResource(project)
@@ -213,7 +285,7 @@ func (s *Server) fanOutThreadMessageToMembers(ctx context.Context, msg *store.Me
 		// say so rather than silently skipping the remaining members.
 		if err := ctx.Err(); err != nil {
 			s.messageLog.Warn("chat member fan-out: ran out of time; publishing to members found so far",
-				"thread", msg.ThreadID, "recipients", len(recipients), "error", err)
+				"conversation_id", msg.ConversationID, "recipients", len(recipients), "error", err)
 			break
 		}
 		u, err := s.store.GetUser(ctx, p.PrincipalID)
@@ -226,7 +298,7 @@ func (s *Server) fanOutThreadMessageToMembers(ctx context.Context, msg *store.Me
 		}
 		if len(recipients) >= bound {
 			s.messageLog.Warn("chat member fan-out: members over bound; truncating",
-				"thread", msg.ThreadID, "bound", bound)
+				"conversation_id", msg.ConversationID, "bound", bound)
 			break
 		}
 		recipients = append(recipients, u.ID)

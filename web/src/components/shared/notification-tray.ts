@@ -70,6 +70,15 @@ export const ARTIFACT_REVIEW_SUMMARY_KIND = 'artifact_review_summary';
 export const ARTIFACT_REVIEW_SUBMITTED_STATUS = 'ARTIFACT_REVIEW_SUBMITTED';
 
 /**
+ * Artifact review-request lifecycle notifications (ptone/scion#9296, #9306):
+ * a reviewer is asked to review an artifact, or a reviewer dismisses a request
+ * with an optional note shown as the excerpt.
+ */
+export const ARTIFACT_REVIEW_REQUEST_KIND = 'artifact_review_request';
+export const ARTIFACT_REVIEW_REQUESTED_STATUS = 'ARTIFACT_REVIEW_REQUESTED';
+export const ARTIFACT_REVIEW_DISMISSED_STATUS = 'ARTIFACT_REVIEW_DISMISSED';
+
+/**
  * An agent saved a user secret for the user; it waits for the user's
  * approval in Profile > Secrets. The row carries text only, never a value.
  */
@@ -78,6 +87,54 @@ export const SECRET_PENDING_STATUS = 'SECRET_PENDING';
 
 /** The path where the user decides on pending secrets. */
 const PROFILE_SECRETS_PATH = '/profile/secrets';
+
+/** Dispatched on `window` when another surface (e.g. Inbox) acks a notification. */
+export const NOTIFICATION_ACKED_EVENT = 'scion:notification-acked';
+
+/**
+ * Title for an ARTIFACT_REVIEW_SUBMITTED notification, parsed from the hub's
+ * fixed message wording ("Review (v<N>) of your artifact ..." or
+ * "... (v<N> of your artifact):"). Shared by the in-tray row and browser popup.
+ */
+export function reviewSubmittedTitle(message: string): string {
+  const match =
+    /^Review \(v(\d+)\) of your artifact /.exec(message) ??
+    /\(v(\d+) of your artifact\):$/.exec(message);
+  return match ? `Review submitted on v${match[1]}` : 'Review submitted';
+}
+
+function reviewNotificationTitle(
+  status:
+    | typeof ARTIFACT_REVIEW_SUBMITTED_STATUS
+    | typeof ARTIFACT_REVIEW_REQUESTED_STATUS
+    | typeof ARTIFACT_REVIEW_DISMISSED_STATUS,
+  message: string
+): string {
+  switch (status) {
+    case ARTIFACT_REVIEW_SUBMITTED_STATUS:
+      return reviewSubmittedTitle(message);
+    case ARTIFACT_REVIEW_REQUESTED_STATUS:
+      return 'Review requested';
+    case ARTIFACT_REVIEW_DISMISSED_STATUS:
+      return 'Review request dismissed';
+  }
+}
+
+/**
+ * Optional title line shown above the message in a notification tray item.
+ * Returns null for statuses that render only their message body.
+ */
+export function notificationItemTitle(n: Notification, isDecisions: boolean): string | null {
+  if (isDecisions) return 'Decisions waiting';
+  switch (n.status) {
+    case ARTIFACT_REVIEW_SUBMITTED_STATUS:
+    case ARTIFACT_REVIEW_REQUESTED_STATUS:
+    case ARTIFACT_REVIEW_DISMISSED_STATUS:
+      return reviewNotificationTitle(n.status, n.message);
+    default:
+      return null;
+  }
+}
 
 /** The Profile > Secrets path for a pending secret row, or null for any other row. */
 export function pendingSecretLink(n: Notification): string | null {
@@ -139,15 +196,19 @@ const EXCERPT_BREAKS = /[\t\n\v\f\r\u0085\u2028\u2029]+/g;
 /** Control and format characters, removed from the excerpt. */
 const EXCERPT_UNSAFE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
 
+function isArtifactExcerptKind(kind: string | undefined): boolean {
+  return kind === ARTIFACT_REVIEW_SUMMARY_KIND || kind === ARTIFACT_REVIEW_REQUEST_KIND;
+}
+
 /**
- * The excerpt of a review summary row, or '' for any other row: no other
- * kind shows one. The hub already cleans it; line breaks become spaces,
- * control and format characters are removed and runs of spaces collapse
+ * The excerpt of a review summary or review-request row, or '' for any other
+ * row: no other kind shows one. The hub already cleans it; line breaks become
+ * spaces, control and format characters are removed and runs of spaces collapse
  * here again, so a row from anywhere else still shows as one line of plain
  * text.
  */
 export function reviewSummaryExcerpt(n: Notification): string {
-  if (n.kind !== ARTIFACT_REVIEW_SUMMARY_KIND || typeof n.excerpt !== 'string') return '';
+  if (!isArtifactExcerptKind(n.kind) || typeof n.excerpt !== 'string') return '';
   return n.excerpt
     .replace(EXCERPT_BREAKS, ' ')
     .replace(EXCERPT_UNSAFE, '')
@@ -156,16 +217,16 @@ export function reviewSummaryExcerpt(n: Notification): string {
 }
 
 /**
- * The artifact page path of a review summary row, built from its project and
- * resource fields alone (both canonical UUIDs, the project not the nil
- * UUID), or null. The message and excerpt are never read. It is the path
+ * The artifact page path of a review summary or review-request row, built from
+ * its project and resource fields alone (both canonical UUIDs, the project not
+ * the nil UUID), or null. The message and excerpt are never read. It is the path
  * artifactPagePath (client/artifacts.ts) builds, written out here so the
  * tray does not load the artifacts client. An artifact not homed in a
  * project (the hub writes the nil UUID) deliberately gets no link; the CLI
  * still prints its scion://artifact/ reference.
  */
 export function reviewSummaryLink(n: Notification): string | null {
-  if (n.kind !== ARTIFACT_REVIEW_SUMMARY_KIND || n.resourceType !== 'artifact') return null;
+  if (!isArtifactExcerptKind(n.kind) || n.resourceType !== 'artifact') return null;
   const artifactId = n.resourceId ?? '';
   const projectId = n.projectId ?? '';
   if (
@@ -278,6 +339,8 @@ export class ScionNotificationTray extends LitElement {
   private boundOnPushPreference = (): void => this.syncPushState();
   private boundOnFeatureFlagsChanged = (): void => this.onFeatureFlagsChanged();
   private boundOnInboxSummaryChanged = (): void => this.syncInboxState();
+  private boundOnInboxChanged = (e: Event): void => this.onInboxChanged(e);
+  private boundOnNotificationAcked = (e: Event): void => this.onNotificationAcked(e);
 
   /** IDs already seen — used to detect genuinely new notifications. */
   private seenIds = new Set<string>();
@@ -343,6 +406,7 @@ export class ScionNotificationTray extends LitElement {
     window.addEventListener(PUSH_PREFERENCE_EVENT, this.boundOnPushPreference);
     window.addEventListener(FEATURE_FLAGS_CHANGED_EVENT, this.boundOnFeatureFlagsChanged);
     window.addEventListener(INBOX_SUMMARY_CHANGED_EVENT, this.boundOnInboxSummaryChanged);
+    window.addEventListener(NOTIFICATION_ACKED_EVENT, this.boundOnNotificationAcked);
     this.syncUser();
     this.syncInboxState();
   }
@@ -356,6 +420,7 @@ export class ScionNotificationTray extends LitElement {
     window.removeEventListener(PUSH_PREFERENCE_EVENT, this.boundOnPushPreference);
     window.removeEventListener(FEATURE_FLAGS_CHANGED_EVENT, this.boundOnFeatureFlagsChanged);
     window.removeEventListener(INBOX_SUMMARY_CHANGED_EVENT, this.boundOnInboxSummaryChanged);
+    window.removeEventListener(NOTIFICATION_ACKED_EVENT, this.boundOnNotificationAcked);
     document.removeEventListener('click', this.boundOnClickOutside, true);
   }
 
@@ -578,16 +643,36 @@ export class ScionNotificationTray extends LitElement {
 
   private listenForNotifications(): void {
     stateManager.addEventListener('notification-created', this.boundOnNotification);
+    stateManager.addEventListener('inbox-changed', this.boundOnInboxChanged);
     stateManager.addEventListener('disconnected', this.boundOnSseDisconnected);
     stateManager.addEventListener('connected', this.boundOnSseConnected);
   }
 
   private stopListeningForNotifications(): void {
     stateManager.removeEventListener('notification-created', this.boundOnNotification);
+    stateManager.removeEventListener('inbox-changed', this.boundOnInboxChanged);
     stateManager.removeEventListener('disconnected', this.boundOnSseDisconnected);
     stateManager.removeEventListener('connected', this.boundOnSseConnected);
     this.sseUnhealthy = false;
     this.eventFetch.cancel();
+  }
+
+  private onInboxChanged(e: Event): void {
+    const detail = (e as CustomEvent<{ category?: string }> | undefined)?.detail;
+    if (detail?.category === 'notifications') {
+      this.eventFetch.schedule(e.timeStamp > 0 ? e.timeStamp : undefined);
+    }
+  }
+
+  private onNotificationAcked(e: Event): void {
+    const id = (e as CustomEvent<{ id?: string }> | undefined)?.detail?.id;
+    if (!id) return;
+    this.upsertedAtSeq.delete(id);
+    this.ackedAtSeq.set(id, this.fetchSeq);
+    this.seenIds.delete(id);
+    if (this.notifications.some((x) => x.id === id)) {
+      this.notifications = this.notifications.filter((x) => x.id !== id);
+    }
   }
 
   private onSseDisconnected(): void {
@@ -756,7 +841,7 @@ export class ScionNotificationTray extends LitElement {
     }
 
     const decisions = isDecisionsWaiting(n);
-    const title = decisions ? 'Decisions waiting' : this.browserNotificationTitle(n.status);
+    const title = decisions ? 'Decisions waiting' : this.browserNotificationTitle(n);
     // The Notification API shows the body as plain text.
     const excerpt = reviewSummaryExcerpt(n);
     new window.Notification(title, {
@@ -766,8 +851,8 @@ export class ScionNotificationTray extends LitElement {
     });
   }
 
-  private browserNotificationTitle(status: string): string {
-    switch (status) {
+  private browserNotificationTitle(n: Notification): string {
+    switch (n.status) {
       case 'COMPLETED':
         return 'Agent Completed';
       case 'WAITING_FOR_INPUT':
@@ -777,7 +862,9 @@ export class ScionNotificationTray extends LitElement {
       case SCHEDULE_BLOCKED_STATUS:
         return 'Schedule Blocked';
       case ARTIFACT_REVIEW_SUBMITTED_STATUS:
-        return 'Review Submitted';
+      case ARTIFACT_REVIEW_REQUESTED_STATUS:
+      case ARTIFACT_REVIEW_DISMISSED_STATUS:
+        return reviewNotificationTitle(n.status, n.message);
       case SECRET_PENDING_STATUS:
         return 'Secret Awaiting Approval';
       case DECISIONS_WAITING_STATUS:
@@ -860,6 +947,10 @@ export class ScionNotificationTray extends LitElement {
         return 'shield-lock';
       case DECISIONS_WAITING_STATUS:
         return 'signpost-split';
+      case ARTIFACT_REVIEW_REQUESTED_STATUS:
+        return 'person-check';
+      case ARTIFACT_REVIEW_DISMISSED_STATUS:
+        return 'x-circle';
       default:
         return 'info-circle-fill';
     }
@@ -1427,6 +1518,7 @@ export class ScionNotificationTray extends LitElement {
     const secretsLink = pendingSecretLink(n);
     const decisionsLink = decisionsWaitingLink(n);
     const isDecisions = decisionsLink !== null;
+    const itemTitle = notificationItemTitle(n, isDecisions);
     const iconStatus = isDecisions ? DECISIONS_WAITING_STATUS : n.status;
     return html`
       <div class="notif-item ${isDecisions ? 'pinned' : ''}">
@@ -1434,7 +1526,7 @@ export class ScionNotificationTray extends LitElement {
           <sl-icon name=${this.statusIcon(iconStatus)}></sl-icon>
         </div>
         <div class="notif-body">
-          ${isDecisions ? html`<div class="notif-title">Decisions waiting</div>` : nothing}
+          ${itemTitle ? html`<div class="notif-title">${itemTitle}</div>` : nothing}
           <div class="notif-message">${n.message}</div>
           <sl-tooltip content=${n.message} hoist>
             <span class="truncation-badge" style="display:none">...</span>

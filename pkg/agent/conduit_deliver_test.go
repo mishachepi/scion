@@ -29,6 +29,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/agent/tmuxdeliver"
 	"github.com/GoogleCloudPlatform/scion/pkg/agentcontrol"
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/runtime"
@@ -175,7 +176,7 @@ func TestConduitDelivery_ExistingPathUnlessRouted(t *testing.T) {
 			m := newConduitTestManager(t, false, shippedSpec, &execs)
 			return m, &fakeDeliverer{}, &execs, deliveryRequest{agentID: "test-agent", message: "x", messageIDs: []string{"m"}}
 		},
-		"docker runtime": func(t *testing.T) (*AgentManager, *fakeDeliverer, *[]string, deliveryRequest) {
+		"runtime not in conduit deliver set": func(t *testing.T) (*AgentManager, *fakeDeliverer, *[]string, deliveryRequest) {
 			var execs []string
 			m := newConduitTestManager(t, true, shippedSpec, &execs)
 			conduitDeliverRuntimes = map[string]bool{"cloudrun": true}
@@ -763,25 +764,28 @@ func TestConduitDelivery_InterruptWaitsBehindFlush(t *testing.T) {
 		if isFirst {
 			close(entered)
 			<-release
+			// Record completion while the delivery lock is still held so
+			// scheduler preemption after unlock cannot reorder the slice.
+			mu.Lock()
+			order = append(order, "flush")
+			mu.Unlock()
+			return
 		}
+		mu.Lock()
+		order = append(order, "interrupt")
+		mu.Unlock()
 	}
 	m.SetConduitDeliverer(d)
 	flushDone := make(chan struct{})
 	go func() {
 		defer close(flushDone)
 		_ = m.deliver(context.Background(), deliveryRequest{agentID: "test-agent", message: "buffered", messageIDs: []string{"m-1"}, readyWanted: true})
-		mu.Lock()
-		order = append(order, "flush")
-		mu.Unlock()
 	}()
 	<-entered
 	intDone := make(chan struct{})
 	go func() {
 		defer close(intDone)
 		_ = m.Message(WithDeliveryMessageID(context.Background(), "m-2"), "test-agent", "", "stop", true)
-		mu.Lock()
-		order = append(order, "interrupt")
-		mu.Unlock()
 	}()
 	time.Sleep(100 * time.Millisecond)
 	if d.calls() != 1 {
@@ -790,7 +794,7 @@ func TestConduitDelivery_InterruptWaitsBehindFlush(t *testing.T) {
 	close(release)
 	<-flushDone
 	<-intDone
-	if d.calls() != 2 || order[0] != "flush" || d.reqs[1].Op != agentcontrol.OpInterruptPaste {
+	if d.calls() != 2 || !slices.Equal(order, []string{"flush", "interrupt"}) || d.reqs[0].Op != agentcontrol.OpPaste || d.reqs[1].Op != agentcontrol.OpInterruptPaste {
 		t.Fatalf("calls %d order %v", d.calls(), order)
 	}
 }
@@ -1645,4 +1649,218 @@ func TestAgentManager_Message_SuccessHandlerWiring(t *testing.T) {
 			t.Fatalf("conduit calls = %d, want 2 (sub-flush 0 fallback + sub-flush 1 fallback)", d.calls())
 		}
 	})
+}
+
+// namedMockRuntime wraps runtime.MockRuntime with a configurable Name() for
+// testing per-runtime conduit delivery gating.
+type namedMockRuntime struct {
+	*runtime.MockRuntime
+	name string
+}
+
+func (r *namedMockRuntime) Name() string { return r.name }
+
+func newNamedConduitTestManager(t *testing.T, rtName string, labelled bool, execs *[]string) *AgentManager {
+	t.Helper()
+	origBackoff := conduitRetryBackoff
+	conduitRetryBackoff = time.Millisecond
+	t.Cleanup(func() { conduitRetryBackoff = origBackoff })
+	labels := map[string]string{"scion.name": "test-agent"}
+	if labelled {
+		labels[LabelConduitDeliver] = "true"
+	}
+	var mu sync.Mutex
+	base := &runtime.MockRuntime{
+		ListFunc: func(context.Context, map[string]string) ([]api.AgentInfo, error) {
+			return []api.AgentInfo{{ID: "hub-agent-1", ContainerID: "c-1", Name: "test-agent", Labels: labels}}, nil
+		},
+		ExecFunc: func(_ context.Context, _ string, cmd []string) (string, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			*execs = append(*execs, strings.Join(cmd, " "))
+			return "", nil
+		},
+		ExecWithStdinFunc: func(_ context.Context, _ string, cmd []string, _ io.Reader) (string, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			*execs = append(*execs, strings.Join(cmd, " "))
+			return "", nil
+		},
+	}
+	return &AgentManager{
+		Runtime:    &namedMockRuntime{MockRuntime: base, name: rtName},
+		newHarness: func(string) api.Harness { return &deliveryTestHarness{spec: shippedSpec} },
+	}
+}
+
+// TestConduitDelivery_RuntimeGating verifies server.broker.conduit_deliver_runtimes
+// routing on AgentManager: default {cloudrun, kubernetes, docker}, explicit
+// overrides ([cloudrun], [podman]), and explicit empty ([]).
+func TestConduitDelivery_RuntimeGating(t *testing.T) {
+	cases := []struct {
+		name        string
+		configured  []string // nil = unset (default)
+		runtimeName string
+		wantConduit bool
+	}{
+		{"unset/cloudrun", nil, "cloudrun", true},
+		{"unset/kubernetes", nil, "kubernetes", true},
+		{"unset/docker", nil, "docker", true},
+		{"unset/podman", nil, "podman", false},
+		{"unset/container (apple)", nil, "container", false},
+		{"cloudrun-only/cloudrun", []string{"cloudrun"}, "cloudrun", true},
+		{"cloudrun-only/kubernetes", []string{"cloudrun"}, "kubernetes", false},
+		{"cloudrun-only/docker", []string{"cloudrun"}, "docker", false},
+		{"podman-only/podman", []string{"podman"}, "podman", true},
+		{"podman-only/docker", []string{"podman"}, "docker", false},
+		{"podman-only/kubernetes", []string{"podman"}, "kubernetes", false},
+		{"empty/cloudrun", []string{}, "cloudrun", false},
+		{"empty/kubernetes", []string{}, "kubernetes", false},
+		{"empty/docker", []string{}, "docker", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var execs []string
+			m := newNamedConduitTestManager(t, tc.runtimeName, true, &execs)
+			if tc.configured != nil {
+				m.SetConduitDeliverRuntimes(tc.configured)
+			}
+			d := &fakeDeliverer{answers: []fakeAnswer{answer(200, agentcontrol.OutcomeDelivered)}}
+			m.SetConduitDeliverer(d)
+
+			err := m.deliver(context.Background(), deliveryRequest{
+				agentID:    "test-agent",
+				message:    "hello",
+				messageIDs: []string{"m-1"},
+			})
+			if err != nil {
+				t.Fatalf("deliver: %v", err)
+			}
+			if tc.wantConduit {
+				if d.calls() != 1 || len(execs) != 0 {
+					t.Fatalf("want conduit delivery (1 call, 0 execs); got calls=%d execs=%v", d.calls(), execs)
+				}
+			} else {
+				if d.calls() != 0 || !execDelivered(execs) {
+					t.Fatalf("want exec delivery (0 calls, load-buffer exec); got calls=%d execs=%v", d.calls(), execs)
+				}
+			}
+		})
+	}
+}
+
+// TestConduitDelivery_DockerSessionNotUpFallsBackToExec verifies that a
+// labelled Docker agent whose conduit session is not up (hub returns 503
+// not_reached / no_session) retries and falls back to exec before paste.
+func TestConduitDelivery_DockerSessionNotUpFallsBackToExec(t *testing.T) {
+	var execs []string
+	m := newNamedConduitTestManager(t, "docker", true, &execs)
+	d := &fakeDeliverer{answers: []fakeAnswer{{
+		status: http.StatusServiceUnavailable,
+		resp: agentcontrol.DeliverResponse{
+			Outcome: "not_reached",
+			Reason:  agentcontrol.ReasonNoSession,
+		},
+	}}}
+	m.SetConduitDeliverer(d)
+
+	err := m.deliver(context.Background(), deliveryRequest{
+		agentID:    "test-agent",
+		message:    "hello docker",
+		messageIDs: []string{"m-docker-1"},
+	})
+	if err != nil {
+		t.Fatalf("deliver: %v", err)
+	}
+	if d.calls() != conduitNotReachedAttempts {
+		t.Fatalf("conduit calls = %d, want %d retries before exec fallback", d.calls(), conduitNotReachedAttempts)
+	}
+	if !execDelivered(execs) {
+		t.Fatalf("expected exec fallback (load-buffer), got execs=%v", execs)
+	}
+}
+
+func TestClassifyConduitAnswer_UnconfirmedAndNotReady(t *testing.T) {
+	t.Run("200 unconfirmed ends cleanly without failure report", func(t *testing.T) {
+		outcome, err := classifyConduitAnswer(http.StatusOK, agentcontrol.DeliverResponse{
+			Outcome:  agentcontrol.OutcomeUnconfirmed,
+			Stage:    agentcontrol.StageConfirm,
+			Attempts: 2,
+		}, nil)
+		if outcome != conduitDone || err != nil {
+			t.Fatalf("got (%v, %v), want (conduitDone, nil)", outcome, err)
+		}
+	})
+
+	t.Run("422 not_ready stops without retry or exec fallback", func(t *testing.T) {
+		outcome, err := classifyConduitAnswer(http.StatusUnprocessableEntity, agentcontrol.DeliverResponse{
+			Outcome: agentcontrol.OutcomeNotReady,
+			Stage:   agentcontrol.StageReady,
+		}, nil)
+		if outcome != conduitDone || err == nil {
+			t.Fatalf("got (%v, %v), want (conduitDone, error)", outcome, err)
+		}
+		if !errors.Is(err, ErrHarnessNotReady) || !errors.Is(err, ErrAwaitingSession) {
+			t.Fatalf("err = %v, want wrapping ErrHarnessNotReady and ErrAwaitingSession", err)
+		}
+	})
+
+	t.Run("422 not_ready with held=true suppresses duplicate failure report", func(t *testing.T) {
+		outcome, err := classifyConduitAnswer(http.StatusUnprocessableEntity, agentcontrol.DeliverResponse{
+			Outcome: agentcontrol.OutcomeNotReady,
+			Stage:   agentcontrol.StageReady,
+			Held:    true,
+		}, nil)
+		if outcome != conduitDone || !errors.Is(err, errDeliveryHeldByHub) {
+			t.Fatalf("got (%v, %v), want (conduitDone, errDeliveryHeldByHub)", outcome, err)
+		}
+	})
+
+	t.Run("400 bad request distinguishes hub validation from agent refusal", func(t *testing.T) {
+		outcome, err := classifyConduitAnswer(http.StatusBadRequest, agentcontrol.DeliverResponse{
+			Outcome: agentcontrol.OutcomeInvalid,
+			Reason:  agentcontrol.ReasonHubRejected,
+			Field:   agentcontrol.FieldMessageIDs,
+		}, nil)
+		if outcome != conduitDone || err == nil {
+			t.Fatalf("hub 400: got (%v, %v), want (conduitDone, error)", outcome, err)
+		}
+		if !strings.Contains(err.Error(), "delivery refused by the hub: invalid message_ids") {
+			t.Fatalf("hub 400 err = %q, want hub refusal attribution", err.Error())
+		}
+		if strings.Contains(err.Error(), "refused by the agent") {
+			t.Fatalf("hub 400 err = %q must not blame the agent", err.Error())
+		}
+
+		outcome, err = classifyConduitAnswer(http.StatusBadRequest, agentcontrol.DeliverResponse{
+			Outcome: agentcontrol.OutcomeInvalid,
+			Field:   agentcontrol.FieldMessageIDs,
+		}, nil)
+		if outcome != conduitDone || err == nil {
+			t.Fatalf("agent 400: got (%v, %v), want (conduitDone, error)", outcome, err)
+		}
+		if !strings.Contains(err.Error(), "delivery refused by the agent: invalid message_ids") {
+			t.Fatalf("agent 400 err = %q, want agent refusal attribution", err.Error())
+		}
+	})
+}
+
+func TestConduitDeliverRequest_DeduplicatesMessageIDs(t *testing.T) {
+	req := conduitDeliverRequest("d-dedup-1", []string{"m-1", "m-2", "m-1", "m-3", "m-2"}, tmuxdeliver.Request{
+		Op:         tmuxdeliver.OpPaste,
+		Text:       "hello",
+		SubmitKeys: []string{"Enter"},
+	}, nil)
+	want := []string{"m-1", "m-2", "m-3"}
+	if len(req.MessageIDs) != len(want) {
+		t.Fatalf("MessageIDs = %v, want %v", req.MessageIDs, want)
+	}
+	for i := range want {
+		if req.MessageIDs[i] != want[i] {
+			t.Fatalf("MessageIDs[%d] = %q, want %q (full: %v)", i, req.MessageIDs[i], want[i], req.MessageIDs)
+		}
+	}
+	if err := req.ValidateFromBroker(); err != nil {
+		t.Fatalf("ValidateFromBroker failed after dedup: %v", err)
+	}
 }

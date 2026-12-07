@@ -23,6 +23,7 @@
 import { describe, it, expect, vi, beforeAll, afterEach } from 'vitest';
 import { registrySchemaResponse } from './__fixtures__/settings-registry.js';
 import { START_TIMINGS } from './admin-server-config.js';
+import './admin-operations-settings.js';
 
 function makeConfig(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
@@ -76,7 +77,8 @@ let element: PageElement | null = null;
 
 async function createPage(config: Record<string, unknown>): Promise<PageElement & Internals> {
   vi.stubGlobal('fetch', vi.fn(fetchHandler(config)));
-  const el = document.createElement('scion-page-admin-server-config') as PageElement & Internals;
+  const el = document.createElement('scion-page-admin-operations-settings') as PageElement &
+    Internals;
   document.body.appendChild(el);
   element = el;
   await vi.waitFor(() => {
@@ -195,19 +197,14 @@ describe('Server Config agent start timing', () => {
     expect(hub.start_max_duration).toBe('');
   });
 
-  it('an env-set start key shows the env badge', async () => {
+  it('start timing fields stay editable (Layer-1)', async () => {
     const el = await createPage(
       makeConfig({
         settings_tier: 'db',
         layer0_editable: false,
-        env_overrides: ['server.hub.start_max_duration'],
-        env_values: { 'server.hub.start_max_duration': { value: '20m', in_effect: false } },
       })
     );
-    expect(
-      norm(timingField(el, 'start_max_duration').querySelector('.env-badge')?.textContent)
-    ).toBe('Environment value superseded by the saved setting');
-    // Control: the other fields carry no badge.
-    expect(timingField(el, 'start_claim_lease_ttl').querySelector('.env-badge')).toBeNull();
+    expect(timingField(el, 'start_max_duration').querySelector('sl-input')).not.toBeNull();
+    expect(timingField(el, 'start_max_duration').querySelector('.env-badge')).toBeNull();
   });
 });

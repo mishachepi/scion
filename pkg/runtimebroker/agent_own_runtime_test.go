@@ -188,6 +188,7 @@ func newOwnRTFixtureWith(t *testing.T, opts ownRTOptions) *ownRTFixture {
 	if err := os.WriteFile(filepath.Join(projectDir, "settings.yaml"), []byte(settings), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	writeMinimalAgentConfig(t, projectDir, ownRTAgent, "default")
 	agentHome := config.GetAgentHomePath(projectDir, ownRTAgent)
 	if err := os.MkdirAll(agentHome, 0o755); err != nil {
 		t.Fatal(err)
@@ -632,6 +633,7 @@ func TestDeleteAgent_DockerOwnRuntime_ContainerIDUnchanged(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(projectDir, "settings.yaml"), []byte(settings), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	writeMinimalAgentConfig(t, projectDir, ownRTAgent, "default")
 	agentHome := config.GetAgentHomePath(projectDir, ownRTAgent)
 	if err := os.MkdirAll(agentHome, 0o755); err != nil {
 		t.Fatal(err)
@@ -812,6 +814,37 @@ func TestRestartAgent_OwnRuntimeNoMatch_StopsInPreviousRuntime(t *testing.T) {
 	}
 	if n := runs.Load(); n != 1 {
 		t.Fatalf("starts in the new runtime = %d, want 1", n)
+	}
+}
+
+func TestRestartAgent_OwnRuntimeNoMatch_StopRunMismatchReportsCurrentRun(t *testing.T) {
+	srv, mgr, remapRuntime := newTestServerForSavedProfileRemap(t, "test-agent-1", "other")
+	mgr.agents[0].ContainerID = "old-container"
+	mgr.agents[0].RunID = "run-old"
+	mgr.stopErr = runtime.ErrRunMismatch
+	var runs atomic.Int32
+	remapRuntime.RunFunc = func(ctx context.Context, cfg runtime.RunConfig) (string, error) {
+		runs.Add(1)
+		return "new-id", nil
+	}
+
+	body := strings.NewReader(`{"runId":"run-new","previousRunId":"run-old"}`)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/agents/test-agent-1/restart?runId=run-new", body)
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, req)
+
+	if w.Code != http.StatusConflict {
+		t.Fatalf("restart status = %d, body %s; want 409", w.Code, w.Body.String())
+	}
+	if runs.Load() != 0 {
+		t.Fatalf("starts in the new runtime = %d, want 0", runs.Load())
+	}
+	var errResp ErrorResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &errResp); err != nil {
+		t.Fatalf("unmarshal error response: %v (body=%q)", err, w.Body.String())
+	}
+	if got, _ := errResp.Error.Details[api.BrokerErrorDetailCurrentRunID].(string); got != "run-old" {
+		t.Fatalf("details[%q] = %q, want %q (body=%s)", api.BrokerErrorDetailCurrentRunID, got, "run-old", w.Body.String())
 	}
 }
 

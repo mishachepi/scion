@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/artifacts"
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 	"github.com/GoogleCloudPlatform/scion/pkg/messaging"
 	"github.com/GoogleCloudPlatform/scion/pkg/secret"
@@ -358,20 +359,9 @@ func (d *attachmentDelivery) Plan(ctx context.Context, recipient *store.Agent, d
 			e.State = messages.AttachmentDeliverable
 			e.InboxPath = attachmentInboxPath(del.MessageID, name)
 		}
-		applyProjection(&e)
 		plan = append(plan, e)
 	}
 	return plan
-}
-
-// applyProjection copies the delivery's scratchpad projection
-// (ptone/scion#5830) onto plan entry e, which the envelope lists after the
-// inbox path; a withheld recipient is told nothing about the attachment.
-func applyProjection(e *messages.AttachmentPlanEntry) {
-	if e.State == messages.AttachmentWithheld {
-		return
-	}
-	e.ProjectedPath, e.ProjectedMount = e.Delivery.ProjectedPath, e.Delivery.ProjectedMount
 }
 
 // Issue returns the wire attachments of plan for one dispatch attempt to
@@ -426,10 +416,10 @@ func (d *attachmentDelivery) Issue(ctx context.Context, recipient *store.Agent, 
 // applyAttachmentPlan plans the deliveries of msg, the per-recipient message
 // dispatched to recipient, and stores the plan on it for the render site and
 // the dispatcher. It never changes msg otherwise: when the hub renders no
-// delivery text (the envelope switch is off), the dispatcher applies the
-// plan to the copy it sends (legacyAttachmentCopy), so copies made from msg
-// for other recipients never carry this recipient's paths. It is called
-// once per dispatched message, before any render.
+// delivery text (e.g. the message row was not persisted), the dispatcher
+// applies the plan to the copy it sends (legacyAttachmentCopy), so copies
+// made from msg for other recipients never carry this recipient's paths. It
+// is called once per dispatched message, before any render.
 func (s *Server) applyAttachmentPlan(ctx context.Context, recipient *store.Agent, msg *messages.StructuredMessage) {
 	if msg == nil || len(msg.AttachmentDeliveries) == 0 || msg.AttachmentPlan != nil {
 		return
@@ -539,6 +529,65 @@ func dispatchAttachmentsFromContext(ctx context.Context) []messages.WireAttachme
 	}
 	wire, _ := ctx.Value(dispatchAttachmentsKey{}).([]messages.WireAttachment)
 	return wire
+}
+
+// noteMessageAttachments populates Attachments (and DeferredAttachments for
+// deferred messages) on each message of items when the caller of ctx reads
+// them under the shared read decision (ptone/scion#9579). Only artifact-backed
+// attachments are listed (D5). A non-reader gets neither field.
+func (s *Server) noteMessageAttachments(ctx context.Context, items []store.Message) {
+	if len(items) == 0 || !s.attachmentArtifactsReady() {
+		return
+	}
+	ids := make([]string, len(items))
+	for i := range items {
+		ids[i] = items[i].ID
+	}
+	svc := s.attachmentService()
+	found, err := svc.MessageAttachments(ctx, ids)
+	if err != nil {
+		s.messageLog.Error("Failed to list message attachments", "error", err)
+		return
+	}
+	ctx = withStandingMemo(ctx)
+	var attIDs []string
+	for i := range items {
+		if ctx.Err() != nil {
+			break
+		}
+		list := found[items[i].ID]
+		if len(list) == 0 || !svc.MayReadAttachments(ctx, items[i].ID, list[0].MessageProjectID) {
+			continue
+		}
+		deferred := items[i].DispatchState == store.MessageDispatchDeferred
+		for _, a := range list {
+			items[i].Attachments = append(items[i].Attachments, store.MessageAttachment{
+				ID:          a.ID,
+				Name:        a.Name,
+				Size:        a.Size,
+				ContentType: a.MediaType,
+				SHA256:      a.SHA256,
+				Ref:         artifacts.FormatAttachmentRef(a.ID),
+			})
+			attIDs = append(attIDs, a.ID)
+			if deferred {
+				items[i].DeferredAttachments = append(items[i].DeferredAttachments,
+					store.DeferredAttachment{Name: reduceAttachmentName(a.Name), Size: a.Size})
+			}
+		}
+	}
+	if len(attIDs) > 0 && s.experimentEnabled(experiments.Artifacts) {
+		published := svc.PublishedFromAttachments(ctx, attIDs)
+		if len(published) > 0 {
+			for i := range items {
+				for j := range items[i].Attachments {
+					if refs := published[items[i].Attachments[j].ID]; len(refs) > 0 {
+						items[i].Attachments[j].PublishedAs = refs
+					}
+				}
+			}
+		}
+	}
 }
 
 // noteDeferredAttachments lists, on each deferred message of items, its

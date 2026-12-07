@@ -19,7 +19,9 @@ import (
 	"net/http"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/hostedguard"
+	scionrt "github.com/GoogleCloudPlatform/scion/pkg/runtime"
 )
 
 // checkHostedRequestConfig refuses member-written config in a create or
@@ -92,4 +94,47 @@ func hostedConfigRefusalFrom(err error) (*hostedguard.RefusalError, bool) {
 // what wraps it can name broker paths.
 func writeHostedConfigRefusalDetails(w http.ResponseWriter, re *hostedguard.RefusalError, details map[string]interface{}) {
 	writeError(w, http.StatusBadRequest, hostedguard.ErrorCode, re.Error(), details)
+}
+
+// workspaceNotPermittedFrom reports whether err is (or wraps) a typed
+// workspace_not_permitted LaunchFailure raised on a hosted broker.
+func workspaceNotPermittedFrom(err error) bool {
+	var lf *scionrt.LaunchFailure
+	return errors.As(err, &lf) && lf.Code == api.LaunchCodeWorkspaceNotPermitted
+}
+
+// writeWorkspaceNotPermitted writes a hosted explicit-workspace refusal as a
+// 400 with the workspace_not_permitted code and fixed public text (never
+// leaking broker host paths).
+func writeWorkspaceNotPermitted(w http.ResponseWriter, details map[string]interface{}) {
+	writeError(w, http.StatusBadRequest, api.LaunchCodeWorkspaceNotPermitted, launchFailureText[api.LaunchCodeWorkspaceNotPermitted], details)
+}
+
+// templatePreflightErrorFrom reports whether err is (or wraps) a
+// *config.TemplatePreflightError raised inside Manager.Preflight, Provision,
+// or Start (for example a template carrying a removed top-level 'harness'
+// field or invalid volumes/services/mcp_servers/clone_depth/message_mode).
+func templatePreflightErrorFrom(err error) (*config.TemplatePreflightError, bool) {
+	var tpe *config.TemplatePreflightError
+	if errors.As(err, &tpe) {
+		return tpe, true
+	}
+	return nil, false
+}
+
+// writeTemplatePreflightError writes a template preflight refusal as a 422
+// template_error naming the offending template config field, never leaking
+// broker filesystem paths.
+func writeTemplatePreflightError(w http.ResponseWriter, op string, tpe *config.TemplatePreflightError, details map[string]interface{}) {
+	out := make(map[string]interface{}, len(details)+1)
+	for k, v := range details {
+		out[k] = v
+	}
+	if tpe.Field != "" {
+		out["field"] = tpe.Field
+	}
+	if len(out) == 0 {
+		out = nil
+	}
+	writeError(w, http.StatusUnprocessableEntity, ErrCodeTemplateError, failedOpText(op)+": "+tpe.PublicMessage(), out)
 }

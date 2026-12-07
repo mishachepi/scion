@@ -71,15 +71,26 @@ def env_vars(**values: str | None):
 # Mirrors harnesses/antigravity/config.yaml's model_aliases exactly (G4/am-dev
 # scope rule: tests exercise the real pins, they do not restate or alter them).
 ANTIGRAVITY_MODEL_ALIASES = {
-    "small": "Gemini 3.1 Flash Lite",
-    "medium": "Gemini 3.8 Flash (Medium)",
-    "large": "Gemini 4 Argon (Medium)",
-    "extra-large": "Gemini 4 Argon (High)",
+    "small": "gemini-4-hydrogen",
+    "medium": "gemini-4-hydrogen",
+    "large": "gemini-4-neon",
+    "extra-large": "gemini-4-neon",
 }
 
+_DEFAULT_ALIASES = object()
 
-def make_ctx(home: str, *, model: str | None = None) -> Any:
-    harness_config: dict[str, Any] = {"model_aliases": dict(ANTIGRAVITY_MODEL_ALIASES)}
+
+def make_ctx(
+    home: str,
+    *,
+    model: str | None = None,
+    model_aliases: Any = _DEFAULT_ALIASES,
+) -> Any:
+    harness_config: dict[str, Any] = {}
+    if model_aliases is _DEFAULT_ALIASES:
+        harness_config["model_aliases"] = dict(ANTIGRAVITY_MODEL_ALIASES)
+    elif model_aliases is not None:
+        harness_config["model_aliases"] = model_aliases
     if model is not None:
         harness_config["model"] = model
     manifest = {
@@ -140,10 +151,8 @@ class AntigravityProvisionTest(unittest.TestCase):
     # calls-only.
 
     def test_api_key_auth_declares_hooks_usage_source(self) -> None:
-        # Clear ambient GOOGLE_CLOUD_* vars: env_fallback=True on the
-        # vertex-ai method means a real value leaking in from the test
-        # runner's own environment would otherwise outrank api-key
-        # (methods are tried in declaration order, vertex-ai first).
+        # Without SCION_USAGE_SOURCES_SUPPORTED (older sciontool binary),
+        # provision.py keeps backward compatibility by declaring "hooks".
         with tempfile.TemporaryDirectory() as tmp:
             with unittest.mock.patch.dict(
                 os.environ,
@@ -153,6 +162,7 @@ class AntigravityProvisionTest(unittest.TestCase):
                     "GOOGLE_CLOUD_LOCATION": "",
                     "GOOGLE_CLOUD_REGION": "",
                     "AGY_TOKEN": "",
+                    "SCION_USAGE_SOURCES_SUPPORTED": "",
                 },
             ):
                 env = _invoke(tmp, env_vars=["GEMINI_API_KEY"])
@@ -160,10 +170,18 @@ class AntigravityProvisionTest(unittest.TestCase):
 
     def test_vertex_ai_auth_also_declares_hooks_usage_source(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            with unittest.mock.patch.object(provision, "_get_agy_version", return_value=(1, 2, 12)):
+            with unittest.mock.patch.object(
+                provision,
+                "_probe_agy_version",
+                return_value=provision._AgyVersionProbe((1, 2, 12), "ok", ""),
+            ):
                 with unittest.mock.patch.dict(
                     os.environ,
-                    {"GOOGLE_CLOUD_PROJECT": "proj-1", "GOOGLE_CLOUD_REGION": "us-central1"},
+                    {
+                        "GOOGLE_CLOUD_PROJECT": "proj-1",
+                        "GOOGLE_CLOUD_REGION": "us-central1",
+                        "SCION_USAGE_SOURCES_SUPPORTED": "",
+                    },
                 ):
                     env = _invoke(
                         tmp,
@@ -174,12 +192,36 @@ class AntigravityProvisionTest(unittest.TestCase):
         self.assertEqual(env.get("AGY_ADC_AUTH"), "true")
 
     def test_no_auth_still_declares_hooks_usage_source(self) -> None:
-        # explicit "none" is a valid mode for antigravity (file-only or
-        # no-auth setups) -- the usage source is a property of the harness's
-        # hook wiring, not of whether auth resolved to something usable.
         with tempfile.TemporaryDirectory() as tmp:
-            env = _invoke(tmp, env_vars=[], explicit_type="none")
+            with unittest.mock.patch.dict(os.environ, {"SCION_USAGE_SOURCES_SUPPORTED": ""}):
+                env = _invoke(tmp, env_vars=[], explicit_type="none")
         self.assertEqual(env["SCION_USAGE_SOURCE"], "hooks")
+
+    def test_declares_sqlite_native_when_sciontool_supports_it(self) -> None:
+        # When sciontool advertises sqlite_native in SCION_USAGE_SOURCES_SUPPORTED,
+        # provision.py flips SCION_USAGE_SOURCE to sqlite_native across auth modes.
+        with tempfile.TemporaryDirectory() as tmp:
+            with unittest.mock.patch.dict(
+                os.environ,
+                {
+                    "GEMINI_API_KEY": "test-key",
+                    "GOOGLE_CLOUD_PROJECT": "",
+                    "GOOGLE_CLOUD_LOCATION": "",
+                    "GOOGLE_CLOUD_REGION": "",
+                    "AGY_TOKEN": "",
+                    "SCION_USAGE_SOURCES_SUPPORTED": "native,hooks,sqlite_native",
+                },
+            ):
+                env = _invoke(tmp, env_vars=["GEMINI_API_KEY"])
+        self.assertEqual(env["SCION_USAGE_SOURCE"], "sqlite_native")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with unittest.mock.patch.dict(
+                os.environ,
+                {"SCION_USAGE_SOURCES_SUPPORTED": "native,hooks,sqlite_native"},
+            ):
+                env = _invoke(tmp, env_vars=[], explicit_type="none")
+        self.assertEqual(env["SCION_USAGE_SOURCE"], "sqlite_native")
 
 
 class VertexLocationPrecedenceTest(unittest.TestCase):
@@ -254,128 +296,132 @@ class ExplicitOAuthTokenTest(unittest.TestCase):
 
 
 class ModelResolutionTest(unittest.TestCase):
-    """Covers ptone/scion#2453: provision.py used to read harness_config.model
-    raw (never resolving a tier like "medium" through config.yaml's
-    model_aliases) and ignored SCION_MODEL, the broker-resolved value,
-    entirely. _resolve_model restores the same precedence claude/provision.py
-    uses: SCION_MODEL (via scion_harness.resolve_model) first, then
-    harness_config.model (via scion_harness.normalize_model_alias, not raw),
-    then AGY_MODEL, then FLASH_MODEL. None of FLASH_MODEL, the AGY_MODEL
-    fallback, or config.yaml's model_aliases values change here.
+    """Covers model resolution precedence in _resolve_model (ptone/scion#2453,
+    ptone/scion#9153, ptone/scion#9679):
+      1. SCION_MODEL (via scion_harness.resolve_model)
+      2. harness_config.model (via scion_harness.normalize_model_alias, not raw)
+      3. harness_config.model_aliases["medium"] (default tier from config.yaml)
+      4. FLASH_MODEL (last-resort fallback when model_aliases lacks "medium")
     """
 
     def test_scion_model_tier_resolves_through_config_model_aliases(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, temporary_home(tmp):
             ctx = make_ctx(tmp)
-            with env_vars(SCION_MODEL="medium", AGY_MODEL=None):
+            with env_vars(SCION_MODEL="medium"):
                 model = provision._resolve_model(ctx)
-        self.assertEqual(model, "Gemini 3.8 Flash (Medium)")
+        self.assertEqual(model, "gemini-4-hydrogen")
 
     def test_scion_model_concrete_id_case_preserved(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, temporary_home(tmp):
             ctx = make_ctx(tmp)
-            with env_vars(SCION_MODEL="Gemini-Custom-Preview", AGY_MODEL=None):
+            with env_vars(SCION_MODEL="Gemini-Custom-Preview"):
                 model = provision._resolve_model(ctx)
         self.assertEqual(model, "Gemini-Custom-Preview")
 
     def test_scion_model_unset_uses_harness_config_model_tier(self) -> None:
         # harness_config.model carries a raw tier (e.g. from an older
         # template) -- it must be resolved through model_aliases exactly like
-        # SCION_MODEL would be, not passed through to settings.json raw.
+        # SCION_MODEL would be, not passed through raw.
         with tempfile.TemporaryDirectory() as tmp, temporary_home(tmp):
             ctx = make_ctx(tmp, model="large")
-            with env_vars(SCION_MODEL=None, AGY_MODEL=None):
+            with env_vars(SCION_MODEL=None):
                 model = provision._resolve_model(ctx)
-        self.assertEqual(model, "Gemini 4 Argon (Medium)")
+        self.assertEqual(model, "gemini-4-neon")
 
     def test_scion_model_unset_uses_harness_config_model_extra_large(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, temporary_home(tmp):
             ctx = make_ctx(tmp, model="extra-large")
-            with env_vars(SCION_MODEL=None, AGY_MODEL=None):
+            with env_vars(SCION_MODEL=None):
                 model = provision._resolve_model(ctx)
-        self.assertEqual(model, "Gemini 4 Argon (High)")
+        self.assertEqual(model, "gemini-4-neon")
 
     def test_scion_model_unset_uses_harness_config_model_xl_shorthand(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, temporary_home(tmp):
             ctx = make_ctx(tmp, model="xl")
-            with env_vars(SCION_MODEL=None, AGY_MODEL=None):
+            with env_vars(SCION_MODEL=None):
                 model = provision._resolve_model(ctx)
-        self.assertEqual(model, "Gemini 4 Argon (High)")
+        self.assertEqual(model, "gemini-4-neon")
 
-    def test_agy_model_env_fallback(self) -> None:
+    def test_agy_model_env_is_ignored(self) -> None:
+        # AGY_MODEL support was removed (ptone/scion#9679): it must be ignored
+        # both when harness_config.model is set and when it is omitted.
+        for label, cfg_model in (("with_config_model", "medium"), ("without_config_model", None)):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp, temporary_home(tmp):
+                ctx = make_ctx(tmp, model=cfg_model)
+                with env_vars(SCION_MODEL=None, AGY_MODEL="agy-operator-model"):
+                    model = provision._resolve_model(ctx)
+                self.assertEqual(model, ANTIGRAVITY_MODEL_ALIASES["medium"])
+
+    def test_medium_alias_fallback_when_nothing_requested(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, temporary_home(tmp):
             ctx = make_ctx(tmp)
-            with env_vars(SCION_MODEL=None, AGY_MODEL="agy-operator-model"):
+            with env_vars(SCION_MODEL=None):
                 model = provision._resolve_model(ctx)
-        self.assertEqual(model, "agy-operator-model")
+        self.assertEqual(model, ANTIGRAVITY_MODEL_ALIASES["medium"])
+        self.assertNotEqual(model, provision.FLASH_MODEL)
 
-    def test_flash_model_fallback_when_nothing_requested(self) -> None:
+    def test_changing_medium_alias_changes_default(self) -> None:
+        custom_aliases = dict(ANTIGRAVITY_MODEL_ALIASES, medium="gemini-next-medium")
         with tempfile.TemporaryDirectory() as tmp, temporary_home(tmp):
-            ctx = make_ctx(tmp)
-            with env_vars(SCION_MODEL=None, AGY_MODEL=None):
+            ctx = make_ctx(tmp, model_aliases=custom_aliases)
+            with env_vars(SCION_MODEL=None):
                 model = provision._resolve_model(ctx)
-        self.assertEqual(model, provision.FLASH_MODEL)
+        self.assertEqual(model, "gemini-next-medium")
+
+    def test_flash_model_last_resort_when_medium_alias_missing_or_blank(self) -> None:
+        cases = (
+            ("missing_table", None),
+            ("empty_table", {}),
+            ("no_medium_key", {"large": "gemini-4-neon-medium"}),
+            ("blank_medium", {"medium": "   "}),
+            ("non_dict_aliases", "not-a-dict"),
+        )
+        for label, aliases in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp, temporary_home(tmp):
+                    ctx = make_ctx(tmp, model_aliases=aliases)
+                    with env_vars(SCION_MODEL=None):
+                        model = provision._resolve_model(ctx)
+                self.assertEqual(model, provision.FLASH_MODEL)
 
     # --- Precedence ordering (review round 1, R1) -----------------------
     # Each test below pins one step of the precedence chain by setting both
     # the winning source and the next lower one, so a mutant that swaps two
-    # steps' check order fails here. Verified by hand, each swap kills
-    # exactly the one test that sets both of the swapped sources: swapping
-    # the SCION_MODEL/harness_config.model checks in _resolve_model breaks
-    # only test_scion_model_wins_over_harness_config_model (review round 3,
-    # N1 — test_harness_config_model_wins_over_agy_model leaves SCION_MODEL
-    # unset, so that swap doesn't affect it); separately, swapping the
-    # harness_config.model/AGY_MODEL checks breaks only
-    # test_harness_config_model_wins_over_agy_model.
+    # steps' check order fails here.
 
     def test_scion_model_wins_over_harness_config_model(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, temporary_home(tmp):
             ctx = make_ctx(tmp, model="large")
-            with env_vars(SCION_MODEL="medium", AGY_MODEL=None):
+            with env_vars(SCION_MODEL="medium"):
                 model = provision._resolve_model(ctx)
-        self.assertEqual(model, "Gemini 3.8 Flash (Medium)")
-
-    def test_harness_config_model_wins_over_agy_model(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp, temporary_home(tmp):
-            ctx = make_ctx(tmp, model="large")
-            with env_vars(SCION_MODEL=None, AGY_MODEL="agy-operator-model"):
-                model = provision._resolve_model(ctx)
-        self.assertEqual(model, "Gemini 4 Argon (Medium)")
-
-    def test_agy_model_wins_over_flash_model(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp, temporary_home(tmp):
-            ctx = make_ctx(tmp)
-            with env_vars(SCION_MODEL=None, AGY_MODEL="agy-operator-model"):
-                model = provision._resolve_model(ctx)
-        self.assertEqual(model, "agy-operator-model")
-        self.assertNotEqual(model, provision.FLASH_MODEL)
+        self.assertEqual(model, "gemini-4-hydrogen")
 
     def test_blank_scion_model_falls_through_to_harness_config_model(self) -> None:
         # Whitespace-only SCION_MODEL must be treated as unset, not as a
         # (non-matching) concrete model that would block the fallback chain.
         with tempfile.TemporaryDirectory() as tmp, temporary_home(tmp):
             ctx = make_ctx(tmp, model="small")
-            with env_vars(SCION_MODEL="  ", AGY_MODEL=None):
+            with env_vars(SCION_MODEL="  "):
                 model = provision._resolve_model(ctx)
-        self.assertEqual(model, "Gemini 3.1 Flash Lite")
+        self.assertEqual(model, "gemini-4-hydrogen")
 
     def test_harness_config_model_concrete_id_case_preserved(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, temporary_home(tmp):
             ctx = make_ctx(tmp, model="Gemini-Custom-Preview")
-            with env_vars(SCION_MODEL=None, AGY_MODEL=None):
+            with env_vars(SCION_MODEL=None):
                 model = provision._resolve_model(ctx)
         self.assertEqual(model, "Gemini-Custom-Preview")
 
 
 class SettingsJsonReprovisionTest(unittest.TestCase):
-    """Covers ptone/scion#2453: _prestage_onboarding used to write the model
-    key into settings.json only on first creation, so re-provisioning an
-    already-provisioned home left a stale model and never touched
-    modelProvider either. Both must now refresh on every provision while
-    preserving unrelated keys already present in the file.
+    """Covers settings.json pre-staging and re-provisioning (ptone/scion#2453,
+    ptone/scion#9679): onboarding defaults and api-key modelProvider are
+    maintained while unrelated keys are preserved, and _prestage_onboarding
+    does NOT write model IDs into settings.json's "model" field (agy 1.5.18
+    matches display labels only in settings.json; models reach agy via --model).
     """
 
-    def test_existing_settings_model_key_updated_other_keys_preserved(self) -> None:
+    def test_existing_settings_preserves_other_keys_and_does_not_write_model_id(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cli_dir = os.path.join(tmp, ".gemini", "antigravity-cli")
             os.makedirs(cli_dir, exist_ok=True)
@@ -384,7 +430,6 @@ class SettingsJsonReprovisionTest(unittest.TestCase):
                 json.dump(
                     {
                         "colorScheme": "light",
-                        "model": "Gemini 3.1 Pro (Low)",
                         "customUserSetting": "keep-me",
                     },
                     f,
@@ -393,13 +438,13 @@ class SettingsJsonReprovisionTest(unittest.TestCase):
             provision._prestage_onboarding(
                 tmp,
                 workspace=os.path.join(tmp, "workspace"),
-                model="Gemini 3.8 Flash (Medium)",
+                model="gemini-4-hydrogen-medium",
             )
 
             with open(settings_path, "r", encoding="utf-8") as f:
                 settings = json.load(f)
 
-        self.assertEqual(settings["model"], "Gemini 3.8 Flash (Medium)")
+        self.assertNotIn("model", settings)
         self.assertEqual(settings["customUserSetting"], "keep-me")
         self.assertEqual(settings["colorScheme"], "light")
 
@@ -413,18 +458,19 @@ class SettingsJsonReprovisionTest(unittest.TestCase):
             os.makedirs(cli_dir, exist_ok=True)
             settings_path = os.path.join(cli_dir, "settings.json")
             with open(settings_path, "w", encoding="utf-8") as f:
-                json.dump({"colorScheme": "light", "model": "old-model"}, f)
+                json.dump({"colorScheme": "light"}, f)
 
             provision._prestage_onboarding(
                 tmp,
                 workspace=os.path.join(tmp, "workspace"),
-                model="new-model",
+                model="gemini-4-hydrogen-medium",
             )
 
             with open(settings_path, "r", encoding="utf-8") as f:
                 settings = json.load(f)
 
         self.assertEqual(settings["colorScheme"], "light")
+        self.assertNotIn("model", settings)
 
     def test_existing_settings_missing_onboarding_complete_is_backfilled(self) -> None:
         # Upstream Gemini review comment: a valid existing settings.json that
@@ -437,12 +483,12 @@ class SettingsJsonReprovisionTest(unittest.TestCase):
             os.makedirs(cli_dir, exist_ok=True)
             settings_path = os.path.join(cli_dir, "settings.json")
             with open(settings_path, "w", encoding="utf-8") as f:
-                json.dump({"model": "old-model", "customUserSetting": "keep-me"}, f)
+                json.dump({"customUserSetting": "keep-me"}, f)
 
             provision._prestage_onboarding(
                 tmp,
                 workspace=os.path.join(tmp, "workspace"),
-                model="new-model",
+                model="gemini-4-hydrogen-medium",
             )
 
             with open(settings_path, "r", encoding="utf-8") as f:
@@ -450,6 +496,81 @@ class SettingsJsonReprovisionTest(unittest.TestCase):
 
         self.assertIs(settings["onboardingComplete"], True)
         self.assertEqual(settings["customUserSetting"], "keep-me")
+        self.assertNotIn("model", settings)
+
+    def test_fresh_settings_disables_feedback_survey_and_preserves_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = os.path.join(tmp, "workspace")
+            provision._prestage_onboarding(
+                tmp,
+                workspace=workspace,
+                model="gemini-4-hydrogen-medium",
+            )
+            settings_path = os.path.join(
+                tmp, ".gemini", "antigravity-cli", "settings.json"
+            )
+            with open(settings_path, "r", encoding="utf-8") as f:
+                settings = json.load(f)
+
+        self.assertIs(settings["showFeedbackSurvey"], False)
+        self.assertEqual(settings["colorScheme"], "dark")
+        self.assertIs(settings["onboardingComplete"], True)
+        self.assertEqual(settings["trustedWorkspaces"], [workspace])
+
+    def test_existing_settings_missing_feedback_survey_is_backfilled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cli_dir = os.path.join(tmp, ".gemini", "antigravity-cli")
+            os.makedirs(cli_dir, exist_ok=True)
+            settings_path = os.path.join(cli_dir, "settings.json")
+            with open(settings_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "colorScheme": "light",
+                        "onboardingComplete": True,
+                        "customUserSetting": "keep-me",
+                    },
+                    f,
+                )
+
+            provision._prestage_onboarding(
+                tmp,
+                workspace=os.path.join(tmp, "workspace"),
+                model="gemini-4-hydrogen-medium",
+            )
+
+            with open(settings_path, "r", encoding="utf-8") as f:
+                settings = json.load(f)
+
+        self.assertIs(settings["showFeedbackSurvey"], False)
+        self.assertEqual(settings["colorScheme"], "light")
+        self.assertEqual(settings["customUserSetting"], "keep-me")
+
+    def test_existing_settings_user_set_feedback_survey_preserved(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cli_dir = os.path.join(tmp, ".gemini", "antigravity-cli")
+            os.makedirs(cli_dir, exist_ok=True)
+            settings_path = os.path.join(cli_dir, "settings.json")
+            with open(settings_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "colorScheme": "light",
+                        "onboardingComplete": True,
+                        "showFeedbackSurvey": True,
+                    },
+                    f,
+                )
+
+            provision._prestage_onboarding(
+                tmp,
+                workspace=os.path.join(tmp, "workspace"),
+                model="gemini-4-hydrogen-medium",
+            )
+
+            with open(settings_path, "r", encoding="utf-8") as f:
+                settings = json.load(f)
+
+        self.assertIs(settings["showFeedbackSurvey"], True)
+        self.assertEqual(settings["colorScheme"], "light")
 
     def test_existing_settings_workspace_appended_to_trusted_workspaces(self) -> None:
         # Upstream Gemini review comment: the current workspace must be
@@ -462,12 +583,12 @@ class SettingsJsonReprovisionTest(unittest.TestCase):
             settings_path = os.path.join(cli_dir, "settings.json")
             with open(settings_path, "w", encoding="utf-8") as f:
                 json.dump(
-                    {"model": "old-model", "trustedWorkspaces": ["/some/other/workspace"]},
+                    {"trustedWorkspaces": ["/some/other/workspace"]},
                     f,
                 )
 
             workspace = os.path.join(tmp, "workspace")
-            provision._prestage_onboarding(tmp, workspace=workspace, model="new-model")
+            provision._prestage_onboarding(tmp, workspace=workspace, model="gemini-4-hydrogen-medium")
 
             with open(settings_path, "r", encoding="utf-8") as f:
                 settings = json.load(f)
@@ -475,6 +596,7 @@ class SettingsJsonReprovisionTest(unittest.TestCase):
         self.assertEqual(
             settings["trustedWorkspaces"], ["/some/other/workspace", workspace]
         )
+        self.assertNotIn("model", settings)
 
     def test_existing_settings_model_provider_still_set_for_api_key_auth(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -482,19 +604,19 @@ class SettingsJsonReprovisionTest(unittest.TestCase):
             os.makedirs(cli_dir, exist_ok=True)
             settings_path = os.path.join(cli_dir, "settings.json")
             with open(settings_path, "w", encoding="utf-8") as f:
-                json.dump({"model": "old-model"}, f)
+                json.dump({}, f)
 
             provision._prestage_onboarding(
                 tmp,
                 workspace=os.path.join(tmp, "workspace"),
-                model="new-model",
+                model="gemini-4-hydrogen-medium",
                 auth_method="api-key",
             )
 
             with open(settings_path, "r", encoding="utf-8") as f:
                 settings = json.load(f)
 
-        self.assertEqual(settings["model"], "new-model")
+        self.assertNotIn("model", settings)
         self.assertEqual(settings["modelProvider"], "gemini")
 
     def test_existing_settings_model_provider_absent_for_non_api_key_auth(self) -> None:
@@ -507,19 +629,19 @@ class SettingsJsonReprovisionTest(unittest.TestCase):
             os.makedirs(cli_dir, exist_ok=True)
             settings_path = os.path.join(cli_dir, "settings.json")
             with open(settings_path, "w", encoding="utf-8") as f:
-                json.dump({"model": "old-model"}, f)
+                json.dump({}, f)
 
             provision._prestage_onboarding(
                 tmp,
                 workspace=os.path.join(tmp, "workspace"),
-                model="new-model",
+                model="gemini-4-hydrogen-medium",
                 auth_method="vertex-ai",
             )
 
             with open(settings_path, "r", encoding="utf-8") as f:
                 settings = json.load(f)
 
-        self.assertEqual(settings["model"], "new-model")
+        self.assertNotIn("model", settings)
         self.assertNotIn("modelProvider", settings)
 
     def test_malformed_existing_settings_model_provider_absent_for_non_api_key_auth(self) -> None:
@@ -536,14 +658,14 @@ class SettingsJsonReprovisionTest(unittest.TestCase):
             provision._prestage_onboarding(
                 tmp,
                 workspace=os.path.join(tmp, "workspace"),
-                model="new-model",
+                model="gemini-4-hydrogen-medium",
                 auth_method="vertex-ai",
             )
 
             with open(settings_path, "r", encoding="utf-8") as f:
                 settings = json.load(f)
 
-        self.assertEqual(settings["model"], "new-model")
+        self.assertNotIn("model", settings)
         self.assertNotIn("modelProvider", settings)
 
     def test_non_utf8_existing_settings_falls_back_to_fresh_defaults(self) -> None:
@@ -563,14 +685,14 @@ class SettingsJsonReprovisionTest(unittest.TestCase):
             provision._prestage_onboarding(
                 tmp,
                 workspace=workspace,
-                model="new-model",
+                model="gemini-4-hydrogen-medium",
                 auth_method="vertex-ai",
             )
 
             with open(settings_path, "r", encoding="utf-8") as f:
                 settings = json.load(f)
 
-        self.assertEqual(settings["model"], "new-model")
+        self.assertNotIn("model", settings)
         self.assertNotIn("modelProvider", settings)
         self.assertIs(settings["onboardingComplete"], True)
         self.assertEqual(settings["trustedWorkspaces"], [workspace])
@@ -582,7 +704,7 @@ class SettingsJsonReprovisionTest(unittest.TestCase):
         # exists to pre-stage so a headless agent skips AGY's interactive
         # onboarding/trust prompts. It should fall back to the same fresh
         # defaults the first-creation path writes, same as if the file never
-        # existed, with model (and modelProvider for api-key) applied on top.
+        # existed, with modelProvider for api-key applied on top.
         with tempfile.TemporaryDirectory() as tmp:
             cli_dir = os.path.join(tmp, ".gemini", "antigravity-cli")
             os.makedirs(cli_dir, exist_ok=True)
@@ -594,54 +716,391 @@ class SettingsJsonReprovisionTest(unittest.TestCase):
             provision._prestage_onboarding(
                 tmp,
                 workspace=workspace,
-                model="Gemini 3.8 Flash (Medium)",
+                model="gemini-4-hydrogen-medium",
                 auth_method="api-key",
             )
 
             with open(settings_path, "r", encoding="utf-8") as f:
                 settings = json.load(f)
 
-        self.assertEqual(settings["model"], "Gemini 3.8 Flash (Medium)")
+        self.assertNotIn("model", settings)
         self.assertEqual(settings["modelProvider"], "gemini")
         self.assertIs(settings["onboardingComplete"], True)
         self.assertEqual(settings["trustedWorkspaces"], [workspace])
 
-
-class ProvisionModelWiringTest(unittest.TestCase):
-    """Review round 4, O1: every model test above calls _resolve_model or
-    _prestage_onboarding directly, so none pins the provision() call site
-    that actually had the #2453 bug (harness_config.get("model") passed raw,
-    SCION_MODEL never read). Drive the real provision() entry point via the
-    existing _invoke harness and assert the resolved model lands in
-    settings.json. Verified by hand: reverting the provision() call site to
-    main's raw expression (ctx.harness_config.get("model") or
-    os.environ.get("AGY_MODEL", "") or FLASH_MODEL) makes this test fail
-    while the rest of the suite (which exercises _resolve_model and
-    _prestage_onboarding directly, not through provision()) still passes.
-    """
-
-    def test_scion_model_tier_lands_in_settings_json_via_provision(self) -> None:
-        # Deliberately "large", not "medium": FLASH_MODEL's literal value is
-        # "Gemini 3.8 Flash (Medium)", the same string the "medium" alias
-        # resolves to, so a mutant that falls all the way back to FLASH_MODEL
-        # would coincidentally match and go undetected. "large" resolves to
-        # "Gemini 4 Argon (Medium)", which differs from FLASH_MODEL, so the
-        # wiring mutant (reverting this call site to main's raw expression)
-        # is actually caught here -- confirmed by hand.
+    def test_existing_settings_stale_gemini_model_provider_removed_on_vertex_ai_reprovision(self) -> None:
+        # ptone/scion#10702: an agent first provisioned under api-key has
+        # modelProvider="gemini" in settings.json; reprovisioning under
+        # vertex-ai (or any non-api-key auth) must drop that stale key while
+        # preserving other existing keys.
         with tempfile.TemporaryDirectory() as tmp:
-            with env_vars(SCION_MODEL="large", AGY_MODEL=None):
-                _invoke(
-                    tmp,
-                    env_vars=[],
-                    explicit_type="none",
-                    harness_config={"model_aliases": dict(ANTIGRAVITY_MODEL_ALIASES)},
+            cli_dir = os.path.join(tmp, ".gemini", "antigravity-cli")
+            os.makedirs(cli_dir, exist_ok=True)
+            settings_path = os.path.join(cli_dir, "settings.json")
+            workspace = os.path.join(tmp, "workspace")
+            with open(settings_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "colorScheme": "light",
+                        "onboardingComplete": True,
+                        "trustedWorkspaces": [workspace],
+                        "modelProvider": "gemini",
+                        "customUserSetting": "keep-me",
+                    },
+                    f,
                 )
 
-            settings_path = os.path.join(tmp, ".gemini", "antigravity-cli", "settings.json")
+            provision._prestage_onboarding(
+                tmp,
+                workspace=workspace,
+                auth_method="vertex-ai",
+            )
+
             with open(settings_path, "r", encoding="utf-8") as f:
                 settings = json.load(f)
 
-        self.assertEqual(settings["model"], "Gemini 4 Argon (Medium)")
+        self.assertNotIn("modelProvider", settings)
+        self.assertEqual(settings["colorScheme"], "light")
+        self.assertEqual(settings["customUserSetting"], "keep-me")
+        self.assertIs(settings["onboardingComplete"], True)
+        self.assertEqual(settings["trustedWorkspaces"], [workspace])
+
+    def test_existing_settings_non_gemini_model_provider_preserved_on_non_api_key_reprovision(self) -> None:
+        # ptone/scion#10702: only the api-key-provisioned "gemini" value is
+        # removed; an explicit/unknown modelProvider value is left untouched.
+        with tempfile.TemporaryDirectory() as tmp:
+            cli_dir = os.path.join(tmp, ".gemini", "antigravity-cli")
+            os.makedirs(cli_dir, exist_ok=True)
+            settings_path = os.path.join(cli_dir, "settings.json")
+            workspace = os.path.join(tmp, "workspace")
+            with open(settings_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "colorScheme": "dark",
+                        "onboardingComplete": True,
+                        "trustedWorkspaces": [workspace],
+                        "modelProvider": "custom-provider",
+                    },
+                    f,
+                )
+
+            provision._prestage_onboarding(
+                tmp,
+                workspace=workspace,
+                auth_method="vertex-ai",
+            )
+
+            with open(settings_path, "r", encoding="utf-8") as f:
+                settings = json.load(f)
+
+        self.assertEqual(settings["modelProvider"], "custom-provider")
+
+    def test_provision_api_key_then_reprovision_vertex_ai_drops_stale_model_provider(self) -> None:
+        # ptone/scion#10702: end-to-end provision() across an api-key ->
+        # vertex-ai (ADC) resume on the same agent home.
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = os.path.join(
+                tmp, ".gemini", "antigravity-cli", "settings.json"
+            )
+            with unittest.mock.patch.dict(
+                os.environ,
+                {
+                    "GEMINI_API_KEY": "test-key",
+                    "GOOGLE_API_KEY": "",
+                    "GOOGLE_CLOUD_PROJECT": "",
+                    "GOOGLE_CLOUD_LOCATION": "",
+                    "GOOGLE_CLOUD_REGION": "",
+                    "AGY_TOKEN": "",
+                },
+            ):
+                _invoke(tmp, env_vars=["GEMINI_API_KEY"])
+
+            with open(settings_path, "r", encoding="utf-8") as f:
+                first_settings = json.load(f)
+            self.assertEqual(first_settings["modelProvider"], "gemini")
+
+            first_settings["customUserSetting"] = "keep-me"
+            with open(settings_path, "w", encoding="utf-8") as f:
+                json.dump(first_settings, f)
+
+            with unittest.mock.patch.object(
+                provision,
+                "_probe_agy_version",
+                return_value=provision._AgyVersionProbe((1, 2, 12), "ok", ""),
+            ):
+                with unittest.mock.patch.dict(
+                    os.environ,
+                    {
+                        "GEMINI_API_KEY": "",
+                        "GOOGLE_API_KEY": "",
+                        "GOOGLE_CLOUD_PROJECT": "proj-1",
+                        "GOOGLE_CLOUD_REGION": "us-central1",
+                        "GOOGLE_CLOUD_LOCATION": "",
+                        "AGY_TOKEN": "",
+                    },
+                ):
+                    env = _invoke(
+                        tmp,
+                        env_vars=["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_REGION"],
+                    )
+
+            with open(settings_path, "r", encoding="utf-8") as f:
+                resumed_settings = json.load(f)
+
+        self.assertEqual(env.get("AGY_ADC_AUTH"), "true")
+        self.assertNotIn("modelProvider", resumed_settings)
+        self.assertEqual(resumed_settings["customUserSetting"], "keep-me")
+        self.assertIs(resumed_settings["onboardingComplete"], True)
+
+
+def _load_shipped_config() -> dict[str, Any]:
+    """Load model and model_aliases from the shipped harnesses/antigravity/config.yaml."""
+    config_path = os.path.join(os.path.dirname(__file__), "config.yaml")
+    cfg: dict[str, Any] = {}
+    in_aliases = False
+    aliases: dict[str, str] = {}
+    with open(config_path, "r", encoding="utf-8") as f:
+        for raw_line in f:
+            line = raw_line.split("#", 1)[0].rstrip()
+            if not line.strip():
+                continue
+            if not line[0].isspace():
+                in_aliases = False
+                key, sep, val = line.partition(":")
+                if not sep:
+                    continue
+                key = key.strip()
+                val = val.strip().strip('"').strip("'")
+                if key == "model" and val:
+                    cfg["model"] = val
+                elif key == "model_aliases":
+                    in_aliases = True
+            elif in_aliases:
+                key, sep, val = line.strip().partition(":")
+                if sep:
+                    aliases[key.strip()] = val.strip().strip('"').strip("'")
+    if aliases:
+        cfg["model_aliases"] = aliases
+    return cfg
+
+
+class ProvisionModelWiringTest(unittest.TestCase):
+    """Covers ptone/scion#2453, #9153, and #9679: drive the real provision()
+    entry point via _invoke and execute the generated agy-wrapper.sh against a
+    stub agy binary so we verify both:
+      1. The resolved model reaches agy via --model on argv when omitted by the
+         caller (default, SCION_MODEL), while an explicit --model passed on
+         argv wins without duplication, and legacy AGY_MODEL is ignored.
+      2. settings.json is never given a model ID in its "model" key (which agy
+         1.5.18 matches against display labels only).
+    """
+
+    def _run_wrapper(
+        self,
+        tmp: str,
+        wrapper_args: list[str],
+        *,
+        scion_model: str | None = None,
+        extra_env: dict[str, str] | None = None,
+        harness_config: dict[str, Any] | None = None,
+    ) -> tuple[list[str], dict[str, Any]]:
+        """Provision with vertex-ai (ADC, skips dbus/keyring) and execute
+        agy-wrapper.sh with stubbed agy, returning (agy_argv, settings_json)."""
+        if harness_config is None:
+            harness_config = _load_shipped_config()
+        provision_env: dict[str, str | None] = {
+            "SCION_MODEL": scion_model,
+            "GOOGLE_CLOUD_PROJECT": "test-proj",
+            "GOOGLE_CLOUD_LOCATION": "global",
+            "GOOGLE_CLOUD_REGION": None,
+        }
+        if extra_env:
+            provision_env.update(extra_env)
+        with env_vars(**provision_env), unittest.mock.patch.object(
+            provision,
+            "_probe_agy_version",
+            return_value=provision._AgyVersionProbe((1, 5, 18), "ok", ""),
+        ):
+            _invoke(
+                tmp,
+                env_vars=["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION"],
+                explicit_type="vertex-ai",
+                harness_config=harness_config,
+            )
+
+        wrapper_path = os.path.join(tmp, ".scion", "harness", "agy-wrapper.sh")
+        check = subprocess.run(["bash", "-n", wrapper_path], capture_output=True, text=True)
+        self.assertEqual(check.returncode, 0, f"bash -n failed: {check.stderr}")
+
+        stub_bin = os.path.join(tmp, "stub-bin")
+        os.makedirs(stub_bin, exist_ok=True)
+        argv_out = os.path.join(tmp, "agy-argv.json")
+        stub_agy = os.path.join(stub_bin, "agy")
+        with open(stub_agy, "w", encoding="utf-8") as f:
+            f.write(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                f"with open({argv_out!r}, 'w', encoding='utf-8') as out:\n"
+                "    json.dump(sys.argv[1:], out)\n"
+            )
+        os.chmod(stub_agy, 0o755)
+
+        run_env = {
+            "PATH": stub_bin + os.pathsep + os.environ.get("PATH", ""),
+            "HOME": tmp,
+            "GOOGLE_CLOUD_PROJECT": "test-proj",
+            "GOOGLE_CLOUD_LOCATION": "global",
+        }
+        if extra_env:
+            run_env.update(extra_env)
+        res = subprocess.run(
+            [wrapper_path, *wrapper_args],
+            env=run_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, f"wrapper failed: {res.stderr}")
+        with open(argv_out, "r", encoding="utf-8") as f:
+            agy_argv = json.load(f)
+        settings_path = os.path.join(tmp, ".gemini", "antigravity-cli", "settings.json")
+        with open(settings_path, "r", encoding="utf-8") as f:
+            settings = json.load(f)
+        return agy_argv, settings
+
+    def test_unset_model_passes_default_medium_alias_on_argv_and_not_settings_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            argv, settings = self._run_wrapper(tmp, ["-prompt-interactive", "hello"])
+        self.assertNotIn("model", settings)
+        self.assertEqual(argv.count("--model"), 1)
+        idx = argv.index("--model")
+        self.assertEqual(argv[idx + 1], ANTIGRAVITY_MODEL_ALIASES["medium"])
+        self.assertNotEqual(argv[idx + 1], provision.FLASH_MODEL)
+        self.assertEqual(argv[-2:], ["-prompt-interactive", "hello"])
+
+    def test_scion_model_tier_reaches_agy_via_wrapper_and_not_settings_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            argv, settings = self._run_wrapper(tmp, [], scion_model="large")
+        self.assertNotIn("model", settings)
+        self.assertEqual(argv.count("--model"), 1)
+        idx = argv.index("--model")
+        self.assertEqual(argv[idx + 1], "gemini-4-neon")
+
+    def test_explicit_caller_model_flag_wins_without_duplication(self) -> None:
+        for flag_args in (
+            ["--model", "user-model", "-prompt-interactive", "hi"],
+            ["--model=user-model", "-prompt-interactive", "hi"],
+            ["-model", "user-model", "-prompt-interactive", "hi"],
+            ["-model=user-model", "-prompt-interactive", "hi"],
+        ):
+            with self.subTest(flag_args=flag_args), tempfile.TemporaryDirectory() as tmp:
+                argv, settings = self._run_wrapper(tmp, flag_args)
+                self.assertNotIn("model", settings)
+                self.assertNotIn(ANTIGRAVITY_MODEL_ALIASES["medium"], argv)
+                self.assertEqual(argv[1:], flag_args)
+
+    def test_model_flag_after_double_dash_still_injects_default(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            argv, _ = self._run_wrapper(tmp, ["--", "--model", "not-a-flag"])
+        self.assertEqual(argv[1:3], ["--model", ANTIGRAVITY_MODEL_ALIASES["medium"]])
+        self.assertEqual(argv[3:], ["--", "--model", "not-a-flag"])
+
+    def test_task_text_matching_model_flag_still_injects_default(self) -> None:
+        for task_args in (
+            ["-prompt-interactive", "--model"],
+            ["-prompt-interactive", "--model=not-a-flag"],
+            ["--prompt-interactive", "-model"],
+        ):
+            with self.subTest(task_args=task_args), tempfile.TemporaryDirectory() as tmp:
+                argv, _ = self._run_wrapper(tmp, task_args)
+                self.assertEqual(argv[1:3], ["--model", ANTIGRAVITY_MODEL_ALIASES["medium"]])
+                self.assertEqual(argv[3:], task_args)
+
+    def test_resume_without_model_flag_receives_default_model(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            argv, _ = self._run_wrapper(tmp, ["-continue"])
+        self.assertEqual(argv[1:3], ["--model", ANTIGRAVITY_MODEL_ALIASES["medium"]])
+        self.assertIn("-continue", argv)
+
+    def test_model_aliases_fixture_matches_config_yaml(self) -> None:
+        """Guard against drift between ANTIGRAVITY_MODEL_ALIASES and config.yaml (ptone/scion#5198)."""
+        shipped = _load_shipped_config()
+        self.assertEqual(
+            ANTIGRAVITY_MODEL_ALIASES,
+            shipped.get("model_aliases"),
+            "ANTIGRAVITY_MODEL_ALIASES in provision_test.py must match harnesses/antigravity/config.yaml",
+        )
+
+    def test_shipped_config_precedence_and_ignores_agy_model(self) -> None:
+        """Runs against the real shipped harnesses/antigravity/config.yaml:
+        asserts config.yaml declares model: medium, verifies precedence
+        explicit --model (all four flag forms) > template model > harness
+        default medium, and confirms AGY_MODEL in the environment is ignored.
+        """
+        shipped = _load_shipped_config()
+        self.assertEqual(
+            shipped.get("model"),
+            "medium",
+            "shipped harnesses/antigravity/config.yaml must declare model: medium",
+        )
+        expected_default = shipped["model_aliases"]["medium"]
+        expected_template = shipped["model_aliases"]["large"]
+        ignored_env = {"AGY_MODEL": "agy-operator-model"}
+
+        # 1. Harness default wins when no explicit flag or template model is set,
+        #    and AGY_MODEL is ignored (both with shipped config and when model is
+        #    omitted from harness_config).
+        shipped_no_model = {"model_aliases": dict(shipped["model_aliases"])}
+        for label, cfg in (("shipped", shipped), ("without_model_key", shipped_no_model)):
+            with self.subTest(case=f"default_{label}"), tempfile.TemporaryDirectory() as tmp:
+                argv, settings = self._run_wrapper(
+                    tmp,
+                    ["-prompt-interactive", "hello"],
+                    extra_env=ignored_env,
+                    harness_config=cfg,
+                )
+                self.assertNotIn("model", settings)
+                self.assertEqual(argv[1:3], ["--model", expected_default])
+                self.assertNotIn("agy-operator-model", argv)
+
+        # 2. Template model (SCION_MODEL) beats harness default and AGY_MODEL.
+        with self.subTest(case="template_over_default"), tempfile.TemporaryDirectory() as tmp:
+            argv, settings = self._run_wrapper(
+                tmp,
+                ["-prompt-interactive", "hello"],
+                scion_model="large",
+                extra_env=ignored_env,
+                harness_config=shipped,
+            )
+            self.assertNotIn("model", settings)
+            self.assertEqual(argv[1:3], ["--model", expected_template])
+            self.assertNotIn("agy-operator-model", argv)
+
+        # 3. Explicit --model (all four flag forms) beats template model,
+        #    harness default, and AGY_MODEL without duplication.
+        for flag_args in (
+            ["--model", "explicit-model", "-prompt-interactive", "hi"],
+            ["--model=explicit-model", "-prompt-interactive", "hi"],
+            ["-model", "explicit-model", "-prompt-interactive", "hi"],
+            ["-model=explicit-model", "-prompt-interactive", "hi"],
+        ):
+            with self.subTest(case="explicit", flag_args=flag_args), tempfile.TemporaryDirectory() as tmp:
+                argv, settings = self._run_wrapper(
+                    tmp,
+                    flag_args,
+                    scion_model="large",
+                    extra_env=ignored_env,
+                    harness_config=shipped,
+                )
+                self.assertNotIn("model", settings)
+                self.assertEqual(argv[1:], flag_args)
+                self.assertNotIn(expected_default, argv)
+                self.assertNotIn(expected_template, argv)
+                self.assertNotIn("agy-operator-model", argv)
+
+    def test_model_with_spaces_is_shell_quoted_as_single_argv_token(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            argv, _ = self._run_wrapper(tmp, [], scion_model="Gemini 4 Hydrogen (Medium)")
+        self.assertEqual(argv[1:3], ["--model", "Gemini 4 Hydrogen (Medium)"])
 
 
 
@@ -652,7 +1111,8 @@ ANTIGRAVITY_THINKING = {
     "levels": [
         {"max": 25, "value": "low"},
         {"max": 50, "value": "medium"},
-        {"max": 100, "value": "high"},
+        {"max": 75, "value": "high"},
+        {"max": 100, "value": "xhigh"},
     ],
 }
 
@@ -684,7 +1144,7 @@ class ProvisionThinkingWiringTest(unittest.TestCase):
             real_warn(ctx, message)
 
         with tempfile.TemporaryDirectory() as tmp:
-            with env_vars(SCION_THINKING_LEVEL=raw, SCION_MODEL=None, AGY_MODEL=None), \
+            with env_vars(SCION_THINKING_LEVEL=raw, SCION_MODEL=None), \
                     unittest.mock.patch.object(scion_harness.ProvisionContext, "warn", capture):
                 _invoke(
                     tmp,
@@ -705,16 +1165,23 @@ class ProvisionThinkingWiringTest(unittest.TestCase):
             ("50", "medium"),
             ("51", "high"),
             ("60", "high"),  # medium under the old 50/75 cut points
-            ("100", "high"),
-            ("150", "high"),
+            ("75", "high"),
+            ("76", "xhigh"),
+            ("100", "xhigh"),
+            ("150", "xhigh"),
             ("-5", "low"),  # silently dropped by the old .isdigit() check
         )
         for raw, tier in cases:
             with self.subTest(raw=raw):
                 wrapper, warnings = self._wrapper(raw)
-                self.assertIn(f"--effort {tier} ", wrapper)
                 self.assertEqual(wrapper.count("--effort"), 1)
                 self.assertEqual(warnings, [])
+                if tier != "xhigh":
+                    self.assertIn(f"--effort {tier} ", wrapper)
+                else:
+                    # xhigh is resolved per-model at runtime in agy-wrapper.sh.
+                    self.assertIn("--effort ", wrapper)
+                    self.assertIn("xhigh", wrapper)
 
     def test_effort_tier_is_shell_quoted(self) -> None:
         """Tier values come from config.yaml (any non-empty string), so a
@@ -767,6 +1234,745 @@ class ProvisionThinkingWiringTest(unittest.TestCase):
                     any("not a valid integer" in w for w in warnings),
                     f"expected an invalid-level warning, got: {warnings}",
                 )
+
+
+class ProvisionModelEffortConflictTest(unittest.TestCase):
+    """Covers ptone/scion#10674 (Option a, precedence P1): when
+    SCION_THINKING_LEVEL resolves to a tier (`--effort <tier>`), any trailing
+    effort suffix (`-low`, `-medium`, `-high`, `-xhigh`, `-max`) on `--model`
+    is stripped in both the provisioner fallback and the wrapper's caller argv
+    rewriting so agy never sees a conflicting `--model` + `--effort` pair.
+    When SCION_THINKING_LEVEL is unset, suffixed model IDs are preserved."""
+
+    def _run_wrapper_with_thinking(
+        self,
+        tmp: str,
+        wrapper_args: list[str],
+        *,
+        scion_model: str | None = None,
+        thinking_level: str | None = None,
+        harness_config: dict[str, Any] | None = None,
+    ) -> list[str]:
+        if harness_config is None:
+            harness_config = _load_shipped_config()
+            harness_config["thinking"] = ANTIGRAVITY_THINKING
+        provision_env: dict[str, str | None] = {
+            "SCION_MODEL": scion_model,
+            "SCION_THINKING_LEVEL": thinking_level,
+            "GOOGLE_CLOUD_PROJECT": "test-proj",
+            "GOOGLE_CLOUD_LOCATION": "global",
+            "GOOGLE_CLOUD_REGION": None,
+        }
+        with env_vars(**provision_env), unittest.mock.patch.object(
+            provision,
+            "_probe_agy_version",
+            return_value=provision._AgyVersionProbe((1, 5, 22), "ok", ""),
+        ):
+            _invoke(
+                tmp,
+                env_vars=["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION"],
+                explicit_type="vertex-ai",
+                harness_config=harness_config,
+            )
+
+        wrapper_path = os.path.join(tmp, ".scion", "harness", "agy-wrapper.sh")
+        check = subprocess.run(["bash", "-n", wrapper_path], capture_output=True, text=True)
+        self.assertEqual(check.returncode, 0, f"bash -n failed: {check.stderr}")
+
+        stub_bin = os.path.join(tmp, "stub-bin")
+        os.makedirs(stub_bin, exist_ok=True)
+        argv_out = os.path.join(tmp, "agy-argv.json")
+        stub_agy = os.path.join(stub_bin, "agy")
+        with open(stub_agy, "w", encoding="utf-8") as f:
+            f.write(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                f"with open({argv_out!r}, 'w', encoding='utf-8') as out:\n"
+                "    json.dump(sys.argv[1:], out)\n"
+            )
+        os.chmod(stub_agy, 0o755)
+
+        run_env = {
+            "PATH": stub_bin + os.pathsep + os.environ.get("PATH", ""),
+            "HOME": tmp,
+            "GOOGLE_CLOUD_PROJECT": "test-proj",
+            "GOOGLE_CLOUD_LOCATION": "global",
+        }
+        res = subprocess.run(
+            [wrapper_path, *wrapper_args],
+            env=run_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, f"wrapper failed: {res.stderr}")
+        with open(argv_out, "r", encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_strip_effort_suffix_helper(self) -> None:
+        cases = (
+            ("gemini-4-neon-low", "gemini-4-neon"),
+            ("gemini-4-neon-medium", "gemini-4-neon"),
+            ("gemini-4-neon-high", "gemini-4-neon"),
+            ("gemini-4-neon-xhigh", "gemini-4-neon"),
+            ("gemini-4-neon-max", "gemini-4-neon"),
+            ("gemini-4-neon", "gemini-4-neon"),
+            ("gemini-3.1-pro", "gemini-3.1-pro"),
+            ("my-custom-model-v2", "my-custom-model-v2"),
+            ("-low", "-low"),
+            ("-medium", "-medium"),
+            ("", ""),
+        )
+        for raw, want in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(provision._strip_effort_suffix(raw), want)
+
+    def test_broker_supplied_model_flag_stripped_across_all_forms_and_suffixes(self) -> None:
+        cases = (
+            (["--model", "gemini-4-neon-medium", "-prompt-interactive", "hi"], ["--model", "gemini-4-neon", "-prompt-interactive", "hi"]),
+            (["--model=gemini-4-neon-medium", "-prompt-interactive", "hi"], ["--model=gemini-4-neon", "-prompt-interactive", "hi"]),
+            (["-model", "gemini-4-neon-high", "-prompt-interactive", "hi"], ["-model", "gemini-4-neon", "-prompt-interactive", "hi"]),
+            (["-model=gemini-4-neon-xhigh", "-prompt-interactive", "hi"], ["-model=gemini-4-neon", "-prompt-interactive", "hi"]),
+            (["--model", "gemini-4-hydrogen-low", "-prompt-interactive", "hi"], ["--model", "gemini-4-hydrogen", "-prompt-interactive", "hi"]),
+            (["--model=custom-model-max", "-prompt-interactive", "hi"], ["--model=custom-model", "-prompt-interactive", "hi"]),
+        )
+        for wrapper_args, want_tail in cases:
+            with self.subTest(wrapper_args=wrapper_args), tempfile.TemporaryDirectory() as tmp:
+                argv = self._run_wrapper_with_thinking(
+                    tmp,
+                    wrapper_args,
+                    scion_model="large",
+                    thinking_level="10",
+                )
+                self.assertEqual(
+                    argv,
+                    ["--dangerously-skip-permissions", "--effort", "low", *want_tail],
+                )
+
+    def test_fallback_model_args_stripped_when_caller_omits_model_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            argv = self._run_wrapper_with_thinking(
+                tmp,
+                ["-prompt-interactive", "hello"],
+                scion_model="large",
+                thinking_level="10",
+            )
+        self.assertEqual(
+            argv,
+            [
+                "--dangerously-skip-permissions",
+                "--effort",
+                "low",
+                "--model",
+                "gemini-4-neon",
+                "-prompt-interactive",
+                "hello",
+            ],
+        )
+
+    def test_fallback_model_args_empty_wrapper_argv_with_thinking_level(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            argv = self._run_wrapper_with_thinking(
+                tmp,
+                [],
+                scion_model="extra-large",
+                thinking_level="50",
+            )
+        self.assertEqual(
+            argv,
+            [
+                "--dangerously-skip-permissions",
+                "--effort",
+                "medium",
+                "--model",
+                "gemini-4-neon",
+            ],
+        )
+
+    def test_unset_thinking_level_preserves_suffixed_models(self) -> None:
+        # Broker-supplied suffixed model preserved intact when SCION_THINKING_LEVEL is unset.
+        for model_id in ("gemini-4-neon-medium", "gemini-4-hydrogen-low", "gemini-4-neon-high"):
+            with self.subTest(path="broker", model_id=model_id), tempfile.TemporaryDirectory() as tmp:
+                argv = self._run_wrapper_with_thinking(
+                    tmp,
+                    ["--model", model_id, "-prompt-interactive", "hi"],
+                    thinking_level=None,
+                )
+                self.assertEqual(
+                    argv,
+                    ["--dangerously-skip-permissions", "--model", model_id, "-prompt-interactive", "hi"],
+                )
+
+        # Fallback _model_args preserved intact when SCION_THINKING_LEVEL is unset.
+        for alias, want_id in ANTIGRAVITY_MODEL_ALIASES.items():
+            with self.subTest(path="fallback", alias=alias), tempfile.TemporaryDirectory() as tmp:
+                argv = self._run_wrapper_with_thinking(
+                    tmp,
+                    ["-prompt-interactive", "hi"],
+                    scion_model=alias,
+                    thinking_level=None,
+                )
+                self.assertEqual(
+                    argv,
+                    ["--dangerously-skip-permissions", "--model", want_id, "-prompt-interactive", "hi"],
+                )
+
+    def test_unsuffixed_and_non_effort_hyphenated_models_unchanged(self) -> None:
+        for model_id in ("gemini-4-neon", "gemini-3.1-pro", "my-custom-model-v2", "-low"):
+            with self.subTest(model_id=model_id), tempfile.TemporaryDirectory() as tmp:
+                argv = self._run_wrapper_with_thinking(
+                    tmp,
+                    ["--model", model_id, "-prompt-interactive", "hi"],
+                    thinking_level="10",
+                )
+                self.assertEqual(
+                    argv,
+                    [
+                        "--dangerously-skip-permissions",
+                        "--effort",
+                        "low",
+                        "--model",
+                        model_id,
+                        "-prompt-interactive",
+                        "hi",
+                    ],
+                )
+
+    def test_double_dash_and_prompt_interactive_args_untouched(self) -> None:
+        with self.subTest(case="double_dash"), tempfile.TemporaryDirectory() as tmp:
+            argv = self._run_wrapper_with_thinking(
+                tmp,
+                ["--", "--model", "foo-medium", "--model=bar-high"],
+                scion_model="large",
+                thinking_level="10",
+            )
+            self.assertEqual(
+                argv,
+                [
+                    "--dangerously-skip-permissions",
+                    "--effort",
+                    "low",
+                    "--model",
+                    "gemini-4-neon",
+                    "--",
+                    "--model",
+                    "foo-medium",
+                    "--model=bar-high",
+                ],
+            )
+
+        for prompt_args in (
+            ["-prompt-interactive", "--model foo-medium"],
+            ["-prompt-interactive", "--model=foo-medium"],
+            ["--prompt-interactive", "-model=foo-high"],
+            ["--model", "gemini-4-neon-medium", "-prompt-interactive", "--model foo-high"],
+        ):
+            with self.subTest(case="prompt_interactive", prompt_args=prompt_args), tempfile.TemporaryDirectory() as tmp:
+                argv = self._run_wrapper_with_thinking(
+                    tmp,
+                    prompt_args,
+                    scion_model="large",
+                    thinking_level="10",
+                )
+                if prompt_args[0] == "--model":
+                    self.assertEqual(
+                        argv,
+                        [
+                            "--dangerously-skip-permissions",
+                            "--effort",
+                            "low",
+                            "--model",
+                            "gemini-4-neon",
+                            "-prompt-interactive",
+                            "--model foo-high",
+                        ],
+                    )
+                else:
+                    self.assertEqual(
+                        argv,
+                        [
+                            "--dangerously-skip-permissions",
+                            "--effort",
+                            "low",
+                            "--model",
+                            "gemini-4-neon",
+                            *prompt_args,
+                        ],
+                    )
+
+    def test_wrapper_rewrites_caller_model_even_when_fallback_model_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            provision._generate_wrapper_script(
+                tmp, has_token=False, is_enterprise=False, is_adc=True,
+                model="", thinking_tier="low",
+            )
+            wrapper_path = os.path.join(tmp, ".scion", "harness", "agy-wrapper.sh")
+            check = subprocess.run(["bash", "-n", wrapper_path], capture_output=True, text=True)
+            self.assertEqual(check.returncode, 0, f"bash -n failed: {check.stderr}")
+
+            stub_bin = os.path.join(tmp, "stub-bin")
+            os.makedirs(stub_bin, exist_ok=True)
+            argv_out = os.path.join(tmp, "agy-argv.json")
+            stub_agy = os.path.join(stub_bin, "agy")
+            with open(stub_agy, "w", encoding="utf-8") as f:
+                f.write(
+                    "#!/usr/bin/env python3\n"
+                    "import json, sys\n"
+                    f"with open({argv_out!r}, 'w', encoding='utf-8') as out:\n"
+                    "    json.dump(sys.argv[1:], out)\n"
+                )
+            os.chmod(stub_agy, 0o755)
+            res = subprocess.run(
+                [wrapper_path, "--model", "gemini-4-neon-medium", "-prompt-interactive", "hi"],
+                env={"PATH": stub_bin + os.pathsep + os.environ.get("PATH", ""), "HOME": tmp},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, f"wrapper failed: {res.stderr}")
+            with open(argv_out, "r", encoding="utf-8") as f:
+                argv = json.load(f)
+        self.assertEqual(
+            argv,
+            ["--dangerously-skip-permissions", "--effort", "low", "--model", "gemini-4-neon", "-prompt-interactive", "hi"],
+        )
+
+
+class ProvisionXhighModelSupportTest(unittest.TestCase):
+    """Covers ptone/scion#10713: `agy --effort xhigh` is only sent for model
+    families that accept it (gemini-4-neon, gemini-4-hydrogen); unsupported
+    and unknown models fall back to `high`, while other effort levels are
+    unchanged."""
+
+    def _run_wrapper_with_thinking(
+        self,
+        tmp: str,
+        wrapper_args: list[str],
+        *,
+        scion_model: str | None = None,
+        thinking_level: str | None = None,
+        harness_config: dict[str, Any] | None = None,
+    ) -> list[str]:
+        if harness_config is None:
+            harness_config = _load_shipped_config()
+            harness_config["thinking"] = ANTIGRAVITY_THINKING
+        provision_env: dict[str, str | None] = {
+            "SCION_MODEL": scion_model,
+            "SCION_THINKING_LEVEL": thinking_level,
+            "GOOGLE_CLOUD_PROJECT": "test-proj",
+            "GOOGLE_CLOUD_LOCATION": "global",
+            "GOOGLE_CLOUD_REGION": None,
+        }
+        with env_vars(**provision_env), unittest.mock.patch.object(
+            provision,
+            "_probe_agy_version",
+            return_value=provision._AgyVersionProbe((1, 5, 22), "ok", ""),
+        ):
+            _invoke(
+                tmp,
+                env_vars=["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION"],
+                explicit_type="vertex-ai",
+                harness_config=harness_config,
+            )
+
+        wrapper_path = os.path.join(tmp, ".scion", "harness", "agy-wrapper.sh")
+        check = subprocess.run(["bash", "-n", wrapper_path], capture_output=True, text=True)
+        self.assertEqual(check.returncode, 0, f"bash -n failed: {check.stderr}")
+
+        stub_bin = os.path.join(tmp, "stub-bin")
+        os.makedirs(stub_bin, exist_ok=True)
+        argv_out = os.path.join(tmp, "agy-argv.json")
+        stub_agy = os.path.join(stub_bin, "agy")
+        with open(stub_agy, "w", encoding="utf-8") as f:
+            f.write(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                f"with open({argv_out!r}, 'w', encoding='utf-8') as out:\n"
+                "    json.dump(sys.argv[1:], out)\n"
+            )
+        os.chmod(stub_agy, 0o755)
+
+        run_env = {
+            "PATH": stub_bin + os.pathsep + os.environ.get("PATH", ""),
+            "HOME": tmp,
+            "GOOGLE_CLOUD_PROJECT": "test-proj",
+            "GOOGLE_CLOUD_LOCATION": "global",
+        }
+        res = subprocess.run(
+            [wrapper_path, *wrapper_args],
+            env=run_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, f"wrapper failed: {res.stderr}")
+        with open(argv_out, "r", encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_supports_xhigh_table(self) -> None:
+        cases = (
+            ("gemini-4-neon", True),
+            ("gemini-4-hydrogen", True),
+            ("gemini-4-neon-medium", True),
+            ("gemini-4-neon-xhigh", True),
+            ("gemini-4-hydrogen-low", True),
+            ("gemini-4-neon-preview", True),
+            ("gemini-4-hydrogen-001", True),
+            ("Gemini-4-Neon", True),
+            ("GEMINI-4-HYDROGEN", True),
+            ("  gemini-4-neon  ", True),
+            ("gemini-4-carbon", False),
+            ("gemini-3.1-pro", False),
+            ("gemini-3.8-flash", False),
+            ("Gemini 3.8 Flash (Medium)", False),
+            ("claude-sonnet-4", False),
+            ("unknown-model", False),
+            ("gemini-4-neon2", False),
+            ("gemini-4-hydrogen2", False),
+            ("my-gemini-4-neon", False),
+            ("", False),
+            ("   ", False),
+        )
+        for model, want in cases:
+            with self.subTest(model=model):
+                self.assertEqual(provision._supports_xhigh(model), want)
+
+    def test_resolve_effort_for_model_table(self) -> None:
+        cases = (
+            ("xhigh", "gemini-4-neon", "xhigh"),
+            ("xhigh", "gemini-4-hydrogen", "xhigh"),
+            ("xhigh", "gemini-4-neon-preview", "xhigh"),
+            ("xhigh", "gemini-3.1-pro", "high"),
+            ("xhigh", "gemini-4-carbon", "high"),
+            ("xhigh", "unknown-model", "high"),
+            ("xhigh", "", "high"),
+            ("high", "gemini-4-neon", "high"),
+            ("high", "gemini-3.1-pro", "high"),
+            ("medium", "gemini-3.1-pro", "medium"),
+            ("low", "unknown-model", "low"),
+            ("high max", "unknown-model", "high max"),
+            (None, "gemini-3.1-pro", None),
+        )
+        for tier, model, want in cases:
+            with self.subTest(tier=tier, model=model):
+                self.assertEqual(provision._resolve_effort_for_model(tier, model), want)
+
+    def test_provision_and_wrapper_effort_by_model_and_level(self) -> None:
+        cases = (
+            # Supported models via aliases and concrete IDs -> xhigh at 76/100/150
+            ("alias_small_100", "small", "100", "xhigh", "gemini-4-hydrogen"),
+            ("alias_medium_100", "medium", "100", "xhigh", "gemini-4-hydrogen"),
+            ("alias_large_100", "large", "100", "xhigh", "gemini-4-neon"),
+            ("alias_xl_76", "extra-large", "76", "xhigh", "gemini-4-neon"),
+            ("alias_xl_150", "extra-large", "150", "xhigh", "gemini-4-neon"),
+            ("concrete_neon_100", "gemini-4-neon", "100", "xhigh", "gemini-4-neon"),
+            ("concrete_hydrogen_100", "gemini-4-hydrogen", "100", "xhigh", "gemini-4-hydrogen"),
+            ("concrete_neon_preview_100", "gemini-4-neon-preview", "100", "xhigh", "gemini-4-neon-preview"),
+            ("concrete_neon_mixed_case_100", "Gemini-4-Neon", "100", "xhigh", "Gemini-4-Neon"),
+            ("concrete_neon_suffixed_100", "gemini-4-neon-medium", "100", "xhigh", "gemini-4-neon"),
+            # Unsupported and unknown models -> fall back to high at 76/100
+            ("unsupported_31pro_100", "gemini-3.1-pro", "100", "high", "gemini-3.1-pro"),
+            ("unsupported_carbon_76", "gemini-4-carbon", "76", "high", "gemini-4-carbon"),
+            ("unknown_model_100", "unknown-future-model", "100", "high", "unknown-future-model"),
+            ("unknown_prefix_lookalike_100", "gemini-4-neon2", "100", "high", "gemini-4-neon2"),
+            # Other effort tiers unchanged for supported, unsupported, and unknown models
+            ("supported_75_high", "large", "75", "high", "gemini-4-neon"),
+            ("unsupported_75_high", "gemini-3.1-pro", "75", "high", "gemini-3.1-pro"),
+            ("unsupported_50_medium", "gemini-3.1-pro", "50", "medium", "gemini-3.1-pro"),
+            ("unknown_25_low", "unknown-future-model", "25", "low", "unknown-future-model"),
+        )
+        for label, scion_model, level, want_effort, want_model in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                argv = self._run_wrapper_with_thinking(
+                    tmp,
+                    ["-prompt-interactive", "hi"],
+                    scion_model=scion_model,
+                    thinking_level=level,
+                )
+                self.assertEqual(
+                    argv,
+                    [
+                        "--dangerously-skip-permissions",
+                        "--effort",
+                        want_effort,
+                        "--model",
+                        want_model,
+                        "-prompt-interactive",
+                        "hi",
+                    ],
+                )
+
+    def test_runtime_caller_model_flag_controls_xhigh_fallback(self) -> None:
+        cases = (
+            # Supported default provisioned, caller overrides with unsupported model (all 4 forms)
+            ("override_unsupported_long", "large", ["--model", "gemini-3.1-pro", "-prompt-interactive", "hi"], "high", ["--model", "gemini-3.1-pro", "-prompt-interactive", "hi"]),
+            ("override_unsupported_long_eq", "large", ["--model=gemini-3.1-pro", "-prompt-interactive", "hi"], "high", ["--model=gemini-3.1-pro", "-prompt-interactive", "hi"]),
+            ("override_unsupported_short", "large", ["-model", "gemini-4-carbon", "-prompt-interactive", "hi"], "high", ["-model", "gemini-4-carbon", "-prompt-interactive", "hi"]),
+            ("override_unsupported_short_eq", "large", ["-model=unknown-model", "-prompt-interactive", "hi"], "high", ["-model=unknown-model", "-prompt-interactive", "hi"]),
+            # Unsupported model provisioned, caller overrides with supported model
+            ("override_supported_from_unsupported", "gemini-3.1-pro", ["--model", "gemini-4-neon", "-prompt-interactive", "hi"], "xhigh", ["--model", "gemini-4-neon", "-prompt-interactive", "hi"]),
+            ("override_supported_suffixed", "gemini-3.1-pro", ["--model=gemini-4-hydrogen-medium", "-prompt-interactive", "hi"], "xhigh", ["--model=gemini-4-hydrogen", "-prompt-interactive", "hi"]),
+            ("override_supported_mixed_case", "gemini-3.1-pro", ["--model", "Gemini-4-Neon", "-prompt-interactive", "hi"], "xhigh", ["--model", "Gemini-4-Neon", "-prompt-interactive", "hi"]),
+            ("override_lookalike_unsupported", "large", ["--model", "gemini-4-neon2", "-prompt-interactive", "hi"], "high", ["--model", "gemini-4-neon2", "-prompt-interactive", "hi"]),
+        )
+        for label, scion_model, wrapper_args, want_effort, want_tail in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                argv = self._run_wrapper_with_thinking(
+                    tmp,
+                    wrapper_args,
+                    scion_model=scion_model,
+                    thinking_level="100",
+                )
+                self.assertEqual(
+                    argv,
+                    ["--dangerously-skip-permissions", "--effort", want_effort, *want_tail],
+                )
+
+    def test_empty_fallback_model_with_xhigh_falls_back_to_high(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            provision._generate_wrapper_script(
+                tmp, has_token=False, is_enterprise=False, is_adc=True,
+                model="", thinking_tier="xhigh",
+            )
+            wrapper_path = os.path.join(tmp, ".scion", "harness", "agy-wrapper.sh")
+            check = subprocess.run(["bash", "-n", wrapper_path], capture_output=True, text=True)
+            self.assertEqual(check.returncode, 0, f"bash -n failed: {check.stderr}")
+
+            stub_bin = os.path.join(tmp, "stub-bin")
+            os.makedirs(stub_bin, exist_ok=True)
+            argv_out = os.path.join(tmp, "agy-argv.json")
+            stub_agy = os.path.join(stub_bin, "agy")
+            with open(stub_agy, "w", encoding="utf-8") as f:
+                f.write(
+                    "#!/usr/bin/env python3\n"
+                    "import json, sys\n"
+                    f"with open({argv_out!r}, 'w', encoding='utf-8') as out:\n"
+                    "    json.dump(sys.argv[1:], out)\n"
+                )
+            os.chmod(stub_agy, 0o755)
+            res = subprocess.run(
+                [wrapper_path, "-prompt-interactive", "hi"],
+                env={"PATH": stub_bin + os.pathsep + os.environ.get("PATH", ""), "HOME": tmp},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, f"wrapper failed: {res.stderr}")
+            with open(argv_out, "r", encoding="utf-8") as f:
+                argv = json.load(f)
+        self.assertEqual(
+            argv,
+            ["--dangerously-skip-permissions", "--effort", "high", "-prompt-interactive", "hi"],
+        )
+
+    def test_provision_logs_xhigh_fallback_for_unsupported_model(self) -> None:
+        infos: list[str] = []
+        real_info = scion_harness.ProvisionContext.info
+
+        def capture(ctx: Any, message: str) -> None:
+            infos.append(message)
+            real_info(ctx, message)
+
+        harness_config = _load_shipped_config()
+        harness_config["thinking"] = ANTIGRAVITY_THINKING
+        with tempfile.TemporaryDirectory() as tmp, \
+                env_vars(SCION_MODEL="gemini-3.1-pro", SCION_THINKING_LEVEL="100"), \
+                unittest.mock.patch.object(scion_harness.ProvisionContext, "info", capture):
+            _invoke(tmp, env_vars=[], explicit_type="none", harness_config=harness_config)
+        self.assertTrue(
+            any("does not support effort=xhigh" in m and "high" in m for m in infos),
+            f"expected xhigh fallback info log, got: {infos}",
+        )
+        self.assertTrue(
+            any("model=gemini-3.1-pro tier=high" in m for m in infos),
+            f"expected effective tier=high info log, got: {infos}",
+        )
+
+
+class AgyVersionProbeTest(unittest.TestCase):
+    """Covers ptone/scion#3569 / GoogleCloudPlatform/scion#6130: agy version
+    probe timeout, failure classification, stderr logging, and vertex-ai gate
+    messages."""
+
+    VERTEX_ENV = {
+        "GOOGLE_CLOUD_PROJECT": "proj-1",
+        "GOOGLE_CLOUD_LOCATION": "global",
+        "GOOGLE_CLOUD_REGION": "",
+        "SCION_USAGE_SOURCES_SUPPORTED": "",
+    }
+
+    def _invoke_vertex_ai(self, home: str) -> dict[str, Any]:
+        with unittest.mock.patch.dict(os.environ, self.VERTEX_ENV):
+            return _invoke(
+                home,
+                env_vars=["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION"],
+                explicit_type="vertex-ai",
+            )
+
+    def test_probe_timeout_fits_within_provisioner_budget(self) -> None:
+        self.assertGreater(provision.AGY_VERSION_PROBE_TIMEOUT, 5)
+        self.assertLess(provision.AGY_VERSION_PROBE_TIMEOUT, 30)
+
+    def test_probe_success_parses_semver_and_uses_configured_timeout(self) -> None:
+        for stdout, expected in (
+            ("1.5.16\n", (1, 5, 16)),
+            ("agy 1.1.10\n", (1, 1, 10)),
+            ("v2.0.3-beta.1\n", (2, 0, 3)),
+        ):
+            with self.subTest(stdout=stdout):
+                proc = subprocess.CompletedProcess(["agy", "--version"], 0, stdout, "")
+                with unittest.mock.patch.object(provision.subprocess, "run", return_value=proc) as run_mock:
+                    result = provision._probe_agy_version()
+                self.assertEqual(result.version, expected)
+                self.assertEqual(result.status, "ok")
+                self.assertEqual(run_mock.call_args.kwargs["timeout"], provision.AGY_VERSION_PROBE_TIMEOUT)
+                self.assertEqual(run_mock.call_args.kwargs["stdin"], subprocess.DEVNULL)
+
+    def test_probe_timeout_classified_and_logged_to_stderr(self) -> None:
+        exc = subprocess.TimeoutExpired(["agy", "--version"], provision.AGY_VERSION_PROBE_TIMEOUT)
+        stderr = unittest.mock.MagicMock()
+        captured: list[str] = []
+        stderr.write.side_effect = captured.append
+        with unittest.mock.patch.object(provision.subprocess, "run", side_effect=exc), \
+                unittest.mock.patch.object(provision.sys, "stderr", stderr):
+            result = provision._probe_agy_version()
+        self.assertIsNone(result.version)
+        self.assertEqual(result.status, "timeout")
+        self.assertIn(f"timed out after {provision.AGY_VERSION_PROBE_TIMEOUT:g}s", result.detail)
+        logged = "".join(captured)
+        self.assertIn("TimeoutExpired", logged)
+        self.assertIn(f"timed out after {provision.AGY_VERSION_PROBE_TIMEOUT:g}s", logged)
+
+    def test_probe_file_not_found_classified_as_not_installed_and_logged(self) -> None:
+        exc = FileNotFoundError(2, "No such file or directory", "agy")
+        stderr = unittest.mock.MagicMock()
+        captured: list[str] = []
+        stderr.write.side_effect = captured.append
+        with unittest.mock.patch.object(provision.subprocess, "run", side_effect=exc), \
+                unittest.mock.patch.object(provision.sys, "stderr", stderr):
+            result = provision._probe_agy_version()
+        self.assertIsNone(result.version)
+        self.assertEqual(result.status, "not_installed")
+        self.assertIn("not found", result.detail.lower())
+        logged = "".join(captured)
+        self.assertIn("FileNotFoundError", logged)
+
+    def test_probe_nonzero_exit_classified_as_not_installed_and_logged(self) -> None:
+        proc = subprocess.CompletedProcess(["agy", "--version"], 127, "", "agy: command not found\n")
+        stderr = unittest.mock.MagicMock()
+        captured: list[str] = []
+        stderr.write.side_effect = captured.append
+        with unittest.mock.patch.object(provision.subprocess, "run", return_value=proc), \
+                unittest.mock.patch.object(provision.sys, "stderr", stderr):
+            result = provision._probe_agy_version()
+        self.assertIsNone(result.version)
+        self.assertEqual(result.status, "not_installed")
+        self.assertIn("127", result.detail)
+        logged = "".join(captured)
+        self.assertIn("127", logged)
+
+    def test_probe_unparseable_output_classified_and_logged(self) -> None:
+        for stdout in ("not-a-version\n", ""):
+            with self.subTest(stdout=stdout):
+                proc = subprocess.CompletedProcess(["agy", "--version"], 0, stdout, "")
+                stderr = unittest.mock.MagicMock()
+                captured: list[str] = []
+                stderr.write.side_effect = captured.append
+                with unittest.mock.patch.object(provision.subprocess, "run", return_value=proc), \
+                        unittest.mock.patch.object(provision.sys, "stderr", stderr):
+                    result = provision._probe_agy_version()
+                self.assertIsNone(result.version)
+                self.assertEqual(result.status, "unparseable")
+                logged = "".join(captured)
+                self.assertTrue(logged.strip(), "expected unparseable probe failure to log to stderr")
+
+    def test_probe_non_utf8_output_classified_as_unparseable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stub_agy = os.path.join(tmp, "agy")
+            with open(stub_agy, "w", encoding="utf-8") as f:
+                f.write("#!/usr/bin/env python3\nimport sys\nsys.stdout.buffer.write(b'\\xff\\xfe\\x80\\n')\n")
+            os.chmod(stub_agy, 0o755)
+            stderr = unittest.mock.MagicMock()
+            captured: list[str] = []
+            stderr.write.side_effect = captured.append
+            with unittest.mock.patch.dict(os.environ, {"PATH": tmp + os.pathsep + os.environ.get("PATH", "")}), \
+                    unittest.mock.patch.object(provision.sys, "stderr", stderr):
+                result = provision._probe_agy_version()
+        self.assertIsNone(result.version)
+        self.assertEqual(result.status, "unparseable")
+        self.assertIn("unparseable", result.detail.lower())
+        self.assertTrue("".join(captured).strip())
+
+    def test_vertex_ai_gate_fails_closed_on_timeout_with_clear_message(self) -> None:
+        exc = subprocess.TimeoutExpired(["agy", "--version"], provision.AGY_VERSION_PROBE_TIMEOUT)
+        with tempfile.TemporaryDirectory() as tmp, \
+                unittest.mock.patch.object(provision.subprocess, "run", side_effect=exc):
+            with self.assertRaises(scion_harness.ProvisionError) as cm:
+                self._invoke_vertex_ai(tmp)
+        msg = str(cm.exception)
+        self.assertIn(f"timed out after {provision.AGY_VERSION_PROBE_TIMEOUT:g}s", msg)
+        self.assertNotIn("found unknown", msg)
+
+    def test_vertex_ai_gate_fail_open_policy_toggle_allows_timeout(self) -> None:
+        exc = subprocess.TimeoutExpired(["agy", "--version"], provision.AGY_VERSION_PROBE_TIMEOUT)
+        with tempfile.TemporaryDirectory() as tmp, \
+                unittest.mock.patch.object(provision, "AGY_VERSION_FAIL_CLOSED_ON_TIMEOUT", False), \
+                unittest.mock.patch.object(provision.subprocess, "run", side_effect=exc):
+            env = self._invoke_vertex_ai(tmp)
+        self.assertEqual(env.get("AGY_ADC_AUTH"), "true")
+
+    def test_vertex_ai_gate_fail_open_toggle_still_rejects_non_timeout_failures(self) -> None:
+        cases = (
+            ("not_installed", {"side_effect": FileNotFoundError(2, "No such file or directory", "agy")}),
+            ("unparseable", {"return_value": subprocess.CompletedProcess(["agy", "--version"], 0, "dev-build\n", "")}),
+        )
+        for label, run_kwargs in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp, \
+                    unittest.mock.patch.object(provision, "AGY_VERSION_FAIL_CLOSED_ON_TIMEOUT", False), \
+                    unittest.mock.patch.object(provision.subprocess, "run", **run_kwargs):
+                with self.assertRaises(scion_harness.ProvisionError):
+                    self._invoke_vertex_ai(tmp)
+
+    def test_vertex_ai_gate_reports_not_installed(self) -> None:
+        exc = FileNotFoundError(2, "No such file or directory", "agy")
+        with tempfile.TemporaryDirectory() as tmp, \
+                unittest.mock.patch.object(provision.subprocess, "run", side_effect=exc):
+            with self.assertRaises(scion_harness.ProvisionError) as cm:
+                self._invoke_vertex_ai(tmp)
+        msg = str(cm.exception)
+        self.assertIn("not found", msg.lower())
+        self.assertNotIn("found unknown", msg)
+
+    def test_vertex_ai_gate_reports_nonzero_exit(self) -> None:
+        proc = subprocess.CompletedProcess(["agy", "--version"], 2, "", "exec error\n")
+        with tempfile.TemporaryDirectory() as tmp, \
+                unittest.mock.patch.object(provision.subprocess, "run", return_value=proc):
+            with self.assertRaises(scion_harness.ProvisionError) as cm:
+                self._invoke_vertex_ai(tmp)
+        msg = str(cm.exception)
+        self.assertIn("exit code 2", msg)
+        self.assertNotIn("found unknown", msg)
+
+    def test_vertex_ai_gate_reports_unparseable_version(self) -> None:
+        proc = subprocess.CompletedProcess(["agy", "--version"], 0, "dev-build\n", "")
+        with tempfile.TemporaryDirectory() as tmp, \
+                unittest.mock.patch.object(provision.subprocess, "run", return_value=proc):
+            with self.assertRaises(scion_harness.ProvisionError) as cm:
+                self._invoke_vertex_ai(tmp)
+        msg = str(cm.exception)
+        self.assertIn("unparseable", msg.lower())
+        self.assertIn("dev-build", msg)
+        self.assertNotIn("found unknown", msg)
+
+    def test_vertex_ai_gate_rejects_old_version_and_accepts_supported_version(self) -> None:
+        old_proc = subprocess.CompletedProcess(["agy", "--version"], 0, "1.1.9\n", "")
+        with tempfile.TemporaryDirectory() as tmp, \
+                unittest.mock.patch.object(provision.subprocess, "run", return_value=old_proc):
+            with self.assertRaises(scion_harness.ProvisionError) as cm:
+                self._invoke_vertex_ai(tmp)
+        self.assertIn("found 1.1.9", str(cm.exception))
+
+        ok_proc = subprocess.CompletedProcess(["agy", "--version"], 0, "1.5.16\n", "")
+        with tempfile.TemporaryDirectory() as tmp, \
+                unittest.mock.patch.object(provision.subprocess, "run", return_value=ok_proc):
+            env = self._invoke_vertex_ai(tmp)
+        self.assertEqual(env.get("AGY_ADC_AUTH"), "true")
 
 
 if __name__ == "__main__":
@@ -829,3 +2035,54 @@ class WrapperSecretsDirTest(unittest.TestCase):
                         }):
                     _invoke(tmp, env_vars=[], explicit_type="none")
                 self.assertEqual(seen["secrets_dir"], want)
+
+
+class WrapperPathAndMissingBinaryTest(unittest.TestCase):
+    """Verify configured wrapper path exists after provisioning and missing agy fails clearly."""
+
+    def test_configured_command_path_exists_after_provisioning(self) -> None:
+        config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.yaml")
+        with open(config_path, encoding="utf-8") as f:
+            config_text = f.read()
+        self.assertIn('base: ["/home/scion/.scion/harness/agy-wrapper.sh"]', config_text)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                unittest.mock.patch.dict(os.environ, {
+                    "GEMINI_API_KEY": "test-key",
+                    "SCION_HARNESS_SECRETS_DIR": "",
+                    "SCION_HARNESS_OUTPUTS_DIR": "",
+                }):
+            _invoke(tmp, env_vars=["GEMINI_API_KEY"], explicit_type="api-key")
+            wrapper = os.path.join(tmp, ".scion", "harness", "agy-wrapper.sh")
+            self.assertTrue(os.path.isfile(wrapper), f"expected wrapper at {wrapper}")
+            self.assertTrue(os.access(wrapper, os.X_OK), f"expected wrapper to be executable: {wrapper}")
+            check = subprocess.run(["bash", "-n", wrapper], capture_output=True, text=True)
+            self.assertEqual(check.returncode, 0, check.stderr)
+
+    def test_missing_agy_binary_fails_with_clear_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            provision._generate_wrapper_script(tmp, has_token=False, is_enterprise=False, is_adc=True)
+            wrapper = os.path.join(tmp, ".scion", "harness", "agy-wrapper.sh")
+            with open(wrapper, encoding="utf-8") as f:
+                script = f.read()
+            # Point the fallback path at a nonexistent location so this test
+            # exercises the missing-binary branch even on images where
+            # /usr/local/bin/agy is installed.
+            missing_fallback = os.path.join(tmp, "no-such-dir", "agy")
+            patched = script.replace("/usr/local/bin/agy", missing_fallback)
+            patched_path = os.path.join(tmp, "agy-wrapper-missing.sh")
+            with open(patched_path, "w", encoding="utf-8") as f:
+                f.write(patched)
+            os.chmod(patched_path, 0o755)
+
+            empty_bin = os.path.join(tmp, "empty-bin")
+            os.makedirs(empty_bin, exist_ok=True)
+            res = subprocess.run(
+                ["/bin/bash", patched_path],
+                env={"HOME": tmp, "PATH": empty_bin},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 1, f"expected exit 1 (not 127), got {res.returncode}: {res.stderr}")
+            self.assertIn("missing harness binary: agy", res.stderr)
+            self.assertIn(missing_fallback, res.stderr)

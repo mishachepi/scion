@@ -308,7 +308,7 @@ func TestSenderAgentProject_CoversDelegatedSenders(t *testing.T) {
 	f := newADTFixture(t, "adt-sender-project")
 	cred := f.delegated(t, f.adtIssueGrant(t, map[string]string{"kind": "hub"}, "agent:read").ID)
 	st := adtLoadedState(t, f, cred.Token)
-	withState := contextWithDelegatedState(contextWithIdentity(context.Background(), st.identity), st)
+	withState := ContextWithDelegatedState(contextWithIdentity(context.Background(), st.Identity()), st)
 
 	got, ok := senderAgentProject(withState)
 	assert.True(t, ok)
@@ -456,7 +456,7 @@ func TestAgentDelegatedMessage_SuperAdminIssuerPiercesNoMode(t *testing.T) {
 	require.Len(t, calls, 1)
 	assert.Equal(t, "agent:"+adminAgent.Slug, calls[0].StructuredMessage.Sender)
 
-	for _, mode := range []string{store.MessageModeNone, store.MessageModeLineage, store.MessageModeBranch} {
+	for _, mode := range []string{store.MessageModeNone, store.MessageModeOwner, store.MessageModeDirect} {
 		t.Run(mode, func(t *testing.T) {
 			f.mutateAgent(t, f.agentB.ID, func(a *store.Agent) { a.MessageMode = mode })
 			defer func() {
@@ -596,19 +596,19 @@ func TestAgentDelegatedMessage_OnlyTheRouteTarget(t *testing.T) {
 	decisions := f.captureDecisions(t)
 	cred := f.delegated(t, f.adtIssueGrant(t, map[string]string{"kind": "hub"}, "agent:message").ID)
 	st := adtLoadedState(t, f, cred.Token)
-	entry, ok := agentDelegationAdmissionFor(http.MethodPost, delegatedRouteID(AgentRouteActionMessage))
+	entry, ok := agentDelegationAdmissionFor(http.MethodPost, DelegatedRouteID(AgentRouteActionMessage))
 	require.True(t, ok)
 	b, err := f.store.GetAgent(context.Background(), f.agentB.ID)
 	require.NoError(t, err)
-	ctx := withStandingMemo(contextWithDelegatedTarget(
-		contextWithDelegatedAdmission(contextWithDelegatedState(context.Background(), st), entry),
-		delegatedRouteTarget{Type: "agent", ID: b.ID}))
+	ctx := withStandingMemo(ContextWithDelegatedTarget(
+		ContextWithDelegatedAdmission(ContextWithDelegatedState(context.Background(), st), entry),
+		DelegatedRouteTarget{Type: "agent", ID: b.ID}))
 
 	decisions.reset()
-	allowed, _, _ := f.srv.authorizeAgentMessage(ctx, st.identity, f.agentC, false)
+	allowed, _, _ := f.srv.authorizeAgentMessage(ctx, st.Identity(), f.agentC, false)
 	assert.False(t, allowed, "another agent is not the route target")
 	assert.Empty(t, decisions.delegated(), "no decision runs for another target")
-	allowed, reason, _ := f.srv.authorizeAgentMessage(ctx, st.identity, b, false)
+	allowed, reason, _ := f.srv.authorizeAgentMessage(ctx, st.Identity(), b, false)
 	assert.True(t, allowed, reason)
 	assert.Len(t, decisions.delegated(), 1, "one decision for the route target")
 
@@ -627,28 +627,28 @@ func TestAgentDelegatedMessage_OnlyTheRouteTarget(t *testing.T) {
 	}{
 		{"same project, hub", f.agentA.ProjectID, store.MessageModeHub, true, ""},
 		{"same project, project", f.agentA.ProjectID, store.MessageModeProject, true, ""},
-		{"same project, empty", f.agentA.ProjectID, "", false, ""},
-		{"same project, lineage", f.agentA.ProjectID, store.MessageModeLineage, false, ""},
+		{"same project, empty", f.agentA.ProjectID, "", false, MessageDenialCode(ReasonModeIncompatible)},
+		{"same project, owner", f.agentA.ProjectID, store.MessageModeOwner, false, MessageDenialCode(ReasonModeIncompatible)},
 		{"same project, none", f.agentA.ProjectID, store.MessageModeNone, false, ""},
-		{"other project, lineage", b.ProjectID, store.MessageModeLineage, false, MessageDenialCrossProjectTargetMode},
+		{"other project, owner", b.ProjectID, store.MessageModeOwner, false, MessageDenialCrossProjectTargetMode},
 		{"other project, hub", b.ProjectID, store.MessageModeHub, true, ""},
 	} {
 		moded := *b
 		moded.ProjectID = tc.project
 		moded.MessageMode = tc.mode
-		allowed, reason, d := f.srv.authorizeAgentMessage(ctx, st.identity, &moded, false)
+		allowed, reason, d := f.srv.authorizeAgentMessage(ctx, st.Identity(), &moded, false)
 		assert.Equal(t, tc.allow, allowed, "%s: %s", tc.name, reason)
 		require.NotNil(t, d, tc.name)
 		assert.Equal(t, tc.code, d.Code, tc.name)
 	}
 
 	// The agent read entry does not admit a send.
-	readEntry, ok := agentDelegationAdmissionFor(http.MethodGet, delegatedRouteID(AgentRouteRoot))
+	readEntry, ok := agentDelegationAdmissionFor(http.MethodGet, DelegatedRouteID(AgentRouteRoot))
 	require.True(t, ok)
-	rctx := withStandingMemo(contextWithDelegatedTarget(
-		contextWithDelegatedAdmission(contextWithDelegatedState(context.Background(), st), readEntry),
-		delegatedRouteTarget{Type: "agent", ID: b.ID}))
-	allowed, _, _ = f.srv.authorizeAgentMessage(rctx, st.identity, b, false)
+	rctx := withStandingMemo(ContextWithDelegatedTarget(
+		ContextWithDelegatedAdmission(ContextWithDelegatedState(context.Background(), st), readEntry),
+		DelegatedRouteTarget{Type: "agent", ID: b.ID}))
+	allowed, _, _ = f.srv.authorizeAgentMessage(rctx, st.Identity(), b, false)
 	assert.False(t, allowed)
 
 	// Route target matching on the project form.
@@ -656,20 +656,20 @@ func TestAgentDelegatedMessage_OnlyTheRouteTarget(t *testing.T) {
 	other.ProjectID = f.proj.ID
 	for _, tc := range []struct {
 		name   string
-		target delegatedRouteTarget
+		target DelegatedRouteTarget
 		agent  *store.Agent
 		want   bool
 	}{
-		{"by-ID route, the ID", delegatedRouteTarget{Type: "agent", ID: b.ID}, b, true},
-		{"by-ID route, the slug", delegatedRouteTarget{Type: "agent", ID: b.Slug}, b, false},
-		{"project route, the slug", delegatedRouteTarget{Type: "agent", ID: b.Slug, ProjectID: b.ProjectID}, b, true},
-		{"project route, the ID", delegatedRouteTarget{Type: "agent", ID: b.ID, ProjectID: b.ProjectID}, b, true},
-		{"project route, another project", delegatedRouteTarget{Type: "agent", ID: b.Slug, ProjectID: f.proj.ID}, b, false},
-		{"project route, agent moved", delegatedRouteTarget{Type: "agent", ID: b.ID, ProjectID: b.ProjectID}, &other, false},
-		{"project target type", delegatedRouteTarget{Type: "project", ID: b.ID}, b, false},
-		{"nil agent", delegatedRouteTarget{Type: "agent", ID: b.ID}, nil, false},
+		{"by-ID route, the ID", DelegatedRouteTarget{Type: "agent", ID: b.ID}, b, true},
+		{"by-ID route, the slug", DelegatedRouteTarget{Type: "agent", ID: b.Slug}, b, false},
+		{"project route, the slug", DelegatedRouteTarget{Type: "agent", ID: b.Slug, ProjectID: b.ProjectID}, b, true},
+		{"project route, the ID", DelegatedRouteTarget{Type: "agent", ID: b.ID, ProjectID: b.ProjectID}, b, true},
+		{"project route, another project", DelegatedRouteTarget{Type: "agent", ID: b.Slug, ProjectID: f.proj.ID}, b, false},
+		{"project route, agent moved", DelegatedRouteTarget{Type: "agent", ID: b.ID, ProjectID: b.ProjectID}, &other, false},
+		{"project target type", DelegatedRouteTarget{Type: "project", ID: b.ID}, b, false},
+		{"nil agent", DelegatedRouteTarget{Type: "agent", ID: b.ID}, nil, false},
 	} {
-		assert.Equal(t, tc.want, tc.target.namesAgent(tc.agent), tc.name)
+		assert.Equal(t, tc.want, tc.target.NamesAgent(tc.agent), tc.name)
 	}
 }
 
@@ -1007,7 +1007,7 @@ func TestAgentDelegatedAttach_OrdinaryAgentTokenGainsNothing(t *testing.T) {
 func TestAgentDelegatedAttach_ConduitPathRefusedBeforeUpgrade(t *testing.T) {
 	f := newPTYConduitFixture(t)
 	ctx := context.Background()
-	delegated := &DelegatedAgentIdentity{agentID: tid("conduit-delegated-agent")}
+	delegated := newTestDelegatedAgentIdentity(tid("conduit-delegated-agent"), "", "", "")
 	f.startPTYAgent(t, f.public.URL)
 
 	f.setBrokerRow(t, attachCaps(false), "")
@@ -1114,4 +1114,48 @@ func TestAgentDelegatedAttach_ConduitPathRefusedThroughTheHandler(t *testing.T) 
 	_ = wsResp.Body.Close()
 	assert.Equal(t, http.StatusServiceUnavailable, wsResp.StatusCode)
 	assert.Empty(t, f.spawned, "no terminal was spawned on the agent")
+}
+
+// TestRevalidateDelegatedHeldMessage_IssuerAccountStatus pins
+// revalidateDelegatedHeldMessage's account-status check: an active issuer
+// passes revalidation while any non-active status (suspended, invited) denies.
+func TestRevalidateDelegatedHeldMessage_IssuerAccountStatus(t *testing.T) {
+	f := newADTFixture(t, "adt-redrive-status")
+	ctx := context.Background()
+	f.adtMessageWorld(t)
+	grant := f.adtIssueGrant(t, map[string]string{"kind": "hub"}, "agent:message")
+
+	row := &store.Message{
+		Sender:            "agent:" + f.agentA.Slug,
+		SenderID:          f.agentA.ID,
+		AuthorizingUserID: f.alice.ID,
+		DelegationGrantID: grant.ID,
+	}
+
+	target, err := f.store.GetAgent(ctx, f.agentB.ID)
+	require.NoError(t, err)
+
+	ok, err := f.srv.revalidateDelegatedHeldMessage(ctx, row, target)
+	require.NoError(t, err)
+	assert.True(t, ok, "active issuer should pass delegated held-message revalidation")
+
+	for _, status := range []string{store.UserStatusSuspended, store.UserStatusInvited} {
+		u, err := f.store.GetUser(ctx, f.alice.ID)
+		require.NoError(t, err)
+		u.Status = status
+		require.NoError(t, f.store.UpdateUser(ctx, u))
+
+		ok, err = f.srv.revalidateDelegatedHeldMessage(ctx, row, target)
+		require.NoError(t, err)
+		assert.False(t, ok, "non-active issuer status %q should fail revalidation", status)
+	}
+
+	u, err := f.store.GetUser(ctx, f.alice.ID)
+	require.NoError(t, err)
+	u.Status = store.UserStatusActive
+	require.NoError(t, f.store.UpdateUser(ctx, u))
+
+	ok, err = f.srv.revalidateDelegatedHeldMessage(ctx, row, target)
+	require.NoError(t, err)
+	assert.True(t, ok, "restored active issuer should pass revalidation again")
 }

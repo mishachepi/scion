@@ -12,7 +12,8 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"runtime/debug"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -24,6 +25,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/hub"
 	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/log"
 	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/telemetry"
+	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/trajectory"
 	"github.com/GoogleCloudPlatform/scion/pkg/telemetrycontract"
 	"go.opentelemetry.io/otel"
 	otellog "go.opentelemetry.io/otel/log"
@@ -151,7 +153,7 @@ func recoverHookPanic() {
 	if r == nil {
 		return
 	}
-	log.Error("Hook panicked: %v\n%s", r, debug.Stack())
+	log.Error("Hook panicked: panic_type=%T", r)
 	hookExit(1)
 }
 
@@ -324,6 +326,7 @@ func processHookData(data []byte) error {
 	// stop it. Local file write only; never fails or delays the hook.
 	processor.AddHandler(func(ev *hooks.Event) error {
 		markHarnessReadyFn(ev)
+		recordPromptEventFn(ev)
 		return nil
 	})
 	// Turn-start marker and pending model/tool error, read by sciontool
@@ -357,6 +360,25 @@ func processHookData(data []byte) error {
 	// which fails the tool call. Telemetry must never delay the answer.
 	if err := writeHookResponse(hookStdout, mappingDialect, rawData); err != nil {
 		return err
+	}
+
+	// Wake the live Antigravity SQLite tailer in sciontool init immediately
+	// after PostInvocation (model-end) without delaying the hook response.
+	if strings.EqualFold(event.Name, hooks.EventModelEnd) &&
+		os.Getenv("SCION_USAGE_SOURCE") == telemetrycontract.UsageSourceSQLiteNative {
+		telemetry.NotifyAgySQLiteWake(hookHomeDir())
+	}
+
+	// Wake the Track 2 trajectory shipper in sciontool init on Claude
+	// SessionEnd (immediate) and Stop (debounced ~15s) without blocking the
+	// hook on state.lock or Hub network I/O.
+	if event.Dialect == "claude" {
+		switch {
+		case strings.EqualFold(event.Name, hooks.EventSessionEnd):
+			trajectory.NotifyWake(hookHomeDir(), trajectory.WakeSessionEnd)
+		case strings.EqualFold(event.Name, hooks.EventAgentEnd):
+			trajectory.NotifyWake(hookHomeDir(), trajectory.WakeModelEnd)
+		}
 	}
 
 	runHookTelemetry(hubBudget, event, hubClient)
@@ -449,6 +471,10 @@ func runHookTelemetry(hubBudget context.Context, event *hooks.Event, hubClient *
 
 	telemetryHandler := handlers.NewTelemetryHandler(tp, lp, redactor, mp)
 	telemetryHandler.Analytics = hookUsageAnalytics(cfg)
+	telemetryHandler.MuseTurnUsageStateRequired = true
+	if home := hookHomeDir(); home != "" {
+		telemetryHandler.MuseTurnUsageStatePath = filepath.Join(home, ".scion", "muse-turn-usage.json")
+	}
 	wireSessionMetrics(hubBudget, telemetryHandler, hubClient, hookHomeDir())
 	if err := telemetryHandler.Handle(event); err != nil {
 		log.Debug("Hook telemetry handler: %v", err)
@@ -521,21 +547,24 @@ const sessionMetricsReportTimeout = 5 * time.Second
 // hook's shared Hub budget). Nothing is wired when the Hub client is not
 // configured or no home directory is known.
 //
-// When the usage source is native (SCION_USAGE_SOURCE=native), session-end
-// does not send: the report is held so that usage the harness exports after
-// session-end is added to it first, and sciontool init (or a later hook
-// process) sends it (handlers.FileSessionState.HoldReports).
+// When the usage source holds session reports (SCION_USAGE_SOURCE=native or
+// sqlite_native), session-end does not send immediately: the report is held so
+// that usage exported or tailed after session-end is added to it first, and
+// sciontool init (or a later hook process) sends it
+// (handlers.FileSessionState.HoldReports).
 func wireSessionMetrics(parent context.Context, h *handlers.TelemetryHandler, client *hub.Client, home string) {
 	if h == nil || client == nil || !client.IsConfigured() || home == "" {
 		return
 	}
 	store := handlers.NewFileSessionState(home)
-	store.HoldReports = !telemetry.HookUsageFeedsSessionMetrics()
+	store.HoldReports = telemetry.HoldsSessionReports()
 	h.SessionState = store
 	h.OnSessionEnd = func(summary telemetry.SessionSummary) {
 		ctx, cancel := context.WithTimeout(parent, sessionMetricsReportTimeout)
 		defer cancel()
-		if err := client.ReportMetrics(ctx, hub.SummaryToMetricsPayload(summary)); err != nil {
+		payload := hub.SummaryToMetricsPayload(summary)
+		payload.UsageEventsEnabled = telemetry.IsHubOutboxActive(home)
+		if err := client.ReportMetrics(ctx, payload); err != nil {
 			log.Error("Failed to report session metrics to hub: %v", err)
 			return
 		}
@@ -554,14 +583,18 @@ func hookHomeDir() string {
 
 // hookUsageAnalytics returns the hook-path agent.usage producer, or nil when
 // analytics is disabled: hook usage not selected (SCION_USAGE_SOURCE is not
-// "hooks") or no GCP exporter configured. It does no I/O.
+// "hooks") or neither GCP exporter nor Hub usage ingest is active. It does no
+// I/O until the first usage event is recorded, at which point it writes to
+// every active sink's outbox (GCP and/or Hub, discovering Hub activation from
+// disk).
 func hookUsageAnalytics(cfg *telemetry.Config) *telemetry.UsageAnalytics {
-	if os.Getenv("SCION_USAGE_SOURCE") != telemetrycontract.UsageSourceHooks || !telemetry.AnalyticsEnabledForHooks(cfg) {
+	src := os.Getenv("SCION_USAGE_SOURCE")
+	if (src != telemetrycontract.UsageSourceHooks && src != telemetrycontract.UsageSourceSQLiteNative) || !telemetry.AnalyticsEnabledForHooks(cfg) {
 		return nil
 	}
 	// Opened lazily: only a model-end event pays for the open and flock.
-	// The directory is the agent home's (the hook runs as the agent user,
-	// HOME=<agent home>), the same one init resolves for the pipeline.
-	dir := telemetry.AnalyticsOutboxDirFor(hookHomeDir())
-	return telemetry.NewLazyUsageAnalytics(dir, nil, telemetrycontract.UsageSourceHooks)
+	// The directory is under the agent home (the hook runs as the agent user,
+	// HOME=<agent home>), the same home init resolves for the pipeline.
+	gcpEnabled := cfg != nil && cfg.IsCloudConfigured() && cfg.IsGCP()
+	return telemetry.NewLazyHookUsageAnalyticsForSource(hookHomeDir(), gcpEnabled, nil, src)
 }

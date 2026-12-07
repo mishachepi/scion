@@ -43,16 +43,22 @@ import type { TemplateResult } from 'lit';
 import { customElement, property, state, query } from 'lit/decorators.js';
 
 import type { PageData, Agent, Project, DeletionInfo } from '../../shared/types.js';
+import { agentMemberBadgeStatus, suspendedStatusLabel } from '../../shared/agent-state-display.js';
+import { DialogKeyboardController, keyboardSafeDialogStyles } from '../shared/dialog-keyboard.js';
+import '../shared/status-badge.js';
 import { apiFetch, parseApiError } from '../../client/api.js';
 import { navigateTo, pushRoute, replaceRoute, stateManager } from '../../client/main.js';
-import { browserPath, stripBasePath } from '../../client/navigation.js';
+import { browserPath, replaceSearch, stripBasePath } from '../../client/navigation.js';
 import { agentIndexOf, agentStore } from '../../client/agent-store.js';
 import {
+  RAIL_FILTER_STORAGE_KEY,
   dmPeerFromKey,
+  hydrateRailFilterFromSearch,
   isChatConversationPath,
   messageFilterFromSearch,
   searchWithMessageFilter,
   type ChatMessageFilter,
+  type ChatUrlRailFilter,
 } from '../../client/chat-routes.js';
 import type { AgentListSnapshot } from '../../client/agent-store.js';
 import type { SeedEpochToken } from '../../client/state.js';
@@ -120,16 +126,25 @@ import type { ScionQuickPalette } from '../shared/palette/quick-palette.js';
 import '../shared/chat/chat-thread.js';
 import '../shared/chat/chat-starred-list.js';
 import type { StarredMessageOpenDetail } from '../shared/chat/chat-starred-list.js';
-import {
-  conversationSupportsStars,
-  fetchStarDetail,
-  starredMessagesEnabled,
-} from '../../client/chat-stars.js';
+import '../shared/chat/chat-open-decisions.js';
+import type { OpenDecisionOpenDetail } from '../shared/chat/chat-open-decisions.js';
+import { conversationLifecycleEnabled, decisionsEnabled } from '../../utils/feature-flags.js';
+import { conversationSupportsStars, fetchStarDetail } from '../../client/chat-stars.js';
 import { showToast } from '../../utils/toast.js';
+import {
+  CONVERSATION_DELETED_TOAST,
+  lookupDMConversationMeta,
+  unarchiveConversation,
+} from '../../client/chat-conversation-lifecycle.js';
 import type {
-  MessageFilterChangeDetail,
-  PeerAgentResolvedDetail,
-  StarOpenDetail,
+  BulkCleanupCompletedDetail,
+  BulkCleanupDeletingDetail,
+} from '../shared/chat/chat-bulk-cleanup-dialog.js';
+import {
+  isHiddenMessageType,
+  type MessageFilterChangeDetail,
+  type PeerAgentResolvedDetail,
+  type StarOpenDetail,
 } from '../shared/chat/chat-thread.js';
 import { ChatPanelHistory, type ChatPanel } from './chat-panel-history.js';
 import '../shared/chat/chat-action-sheet.js';
@@ -144,11 +159,51 @@ import {
   takeChatScrollAnchor,
   type ChatScrollAnchor,
 } from '../shared/chat/chat-scroll-anchor.js';
+import { syncSingleSelectMenuChecked, type SlCheckboxMenuItem } from '../../utils/menu-checkbox.js';
 
 /**
- * The comfy density token values. Defined once and interpolated into both
- * the comfy-density selector and the mobile override (which forces comfy
- * regardless of the density setting), so the two can never drift apart.
+ * Layout density options persisted under `scion.chat.density`.
+ * When no explicit preference is saved (`null`), desktop uses dense tokens
+ * and mobile (`max-width: 768px`) uses the +15% mobile default scale.
+ */
+type ChatDensity = 'dense' | 'comfy' | 'expanded';
+
+const CHAT_DENSITY_STORAGE_KEY = 'scion.chat.density';
+
+const CHAT_DENSITY_OPTIONS: ReadonlyArray<{
+  value: ChatDensity;
+  label: string;
+  icon: string;
+}> = [
+  { value: 'dense', label: 'Dense', icon: 'arrows-angle-contract' },
+  { value: 'comfy', label: 'Comfortable', icon: 'arrows-angle-expand' },
+  { value: 'expanded', label: 'Expanded', icon: 'arrows-fullscreen' },
+];
+
+/**
+ * Dense layout density token values (the compact desktop default).
+ * Defined once so both `:host` (desktop default) and `:host([data-density='dense'])`
+ * (explicit override, including on mobile) stay in lockstep.
+ */
+const denseDensityTokens = css`
+  --chat-fs-2xs: 0.5625rem;
+  --chat-fs-xs: 0.625rem;
+  --chat-fs-sm: 0.6875rem;
+  --chat-fs-base: 0.75rem;
+  --chat-fs-md: 0.8125rem;
+  --chat-fs-lg: 0.875rem;
+  --chat-fs-xl: 0.9375rem;
+  --chat-fs-2xl: 1rem;
+  --chat-fs-3xl: 1.125rem;
+  --chat-fs-4xl: 1.25rem;
+  --chat-fs-5xl: 1.5rem;
+  --chat-fs-6xl: 2rem;
+  --chat-fs-7xl: 2.5rem;
+  --chat-lh-tight: 1.25rem;
+`;
+
+/**
+ * Comfortable layout density token values (~+20-25% over dense).
  */
 const comfyDensityTokens = css`
   --chat-fs-2xs: 0.6875rem;
@@ -165,6 +220,47 @@ const comfyDensityTokens = css`
   --chat-fs-6xl: 2.5rem;
   --chat-fs-7xl: 3.125rem;
   --chat-lh-tight: 1.5rem;
+`;
+
+/**
+ * Mobile default scale (~+15% over comfortable). Applied on narrow viewports
+ * (`max-width: 768px`) when the user has not explicitly picked a density.
+ */
+const mobileDefaultDensityTokens = css`
+  --chat-fs-2xs: 0.8125rem;
+  --chat-fs-xs: 0.875rem;
+  --chat-fs-sm: 1rem;
+  --chat-fs-base: 1.0625rem;
+  --chat-fs-md: 1.15625rem;
+  --chat-fs-lg: 1.21875rem;
+  --chat-fs-xl: 1.3125rem;
+  --chat-fs-2xl: 1.4375rem;
+  --chat-fs-3xl: 1.5625rem;
+  --chat-fs-4xl: 1.75rem;
+  --chat-fs-5xl: 2.15625rem;
+  --chat-fs-6xl: 2.875rem;
+  --chat-fs-7xl: 3.5625rem;
+  --chat-lh-tight: 1.75rem;
+`;
+
+/**
+ * Expanded layout density token values (~+25% over comfortable).
+ */
+const expandedDensityTokens = css`
+  --chat-fs-2xs: 0.875rem;
+  --chat-fs-xs: 0.9375rem;
+  --chat-fs-sm: 1.0625rem;
+  --chat-fs-base: 1.1875rem;
+  --chat-fs-md: 1.25rem;
+  --chat-fs-lg: 1.3125rem;
+  --chat-fs-xl: 1.4375rem;
+  --chat-fs-2xl: 1.5625rem;
+  --chat-fs-3xl: 1.75rem;
+  --chat-fs-4xl: 1.875rem;
+  --chat-fs-5xl: 2.375rem;
+  --chat-fs-6xl: 3.125rem;
+  --chat-fs-7xl: 3.9375rem;
+  --chat-lh-tight: 1.875rem;
 `;
 
 // Lazy-load the space rail only when v2 is active
@@ -436,6 +532,8 @@ interface HeaderMoreAction extends ActionSheetItem {
 
 interface V2ConversationState {
   conversationKey: string;
+  conversationId?: string;
+  archivedAt?: string;
   projectId: string;
   projectSlug: string;
   threadName: string;
@@ -444,6 +542,13 @@ interface V2ConversationState {
   peerName: string;
   peerId: string;
   peerKind: 'user' | 'agent';
+  /**
+   * The DM peer agent's own project ID, resolved from the agent record or
+   * `peer-agent-resolved`. Kept separate from `projectId`, which for a DM is
+   * the space project inherited from the previously open view (for uploads and
+   * the members sidebar) and may belong to a different project than the peer.
+   */
+  peerProjectId?: string;
   /**
    * Muted state of this conversation for the current user. Resolved from the
    * DM list; a DM that does not exist yet is unmuted.
@@ -516,12 +621,19 @@ function isTapPointer(type: string | undefined): boolean {
 
 @customElement('scion-page-chat')
 export class ScionPageChat extends LitElement {
+  readonly _dialogKeyboard = new DialogKeyboardController(this);
+
   @property({ type: Object })
   pageData: PageData | null = null;
 
-  /** Layout density: 'dense' is the compact default, 'comfy' bumps font sizes ~20-25%. */
+  /**
+   * Explicit layout density choice (`'dense'`, `'comfy'`, or `'expanded'`).
+   * `null` when unset so desktop defaults to dense and mobile defaults to the
+   * +15% mobile scale; setting an explicit value reflects `data-density` and
+   * overrides both desktop and mobile defaults.
+   */
   @property({ type: String, attribute: 'data-density', reflect: true })
-  private density: 'dense' | 'comfy' = 'dense';
+  private density: ChatDensity | null = null;
 
   /**
    * The rail reload after chat messages: trailing, so a burst costs one
@@ -790,6 +902,10 @@ export class ScionPageChat extends LitElement {
    */
   private _hubMembersGeneration = 0;
   private _onDMPromoted = this.handleDMPromoted.bind(this);
+  private _onDMLifecycle = this.handleDMLifecycle.bind(this);
+  @state() private unarchivingConversation = false;
+  /** Conversation keys currently being deleted by this tab (suppresses own SSE delete toast). */
+  private _pendingLocalDeletes = new Set<string>();
   /** Bound keydown handler for Cmd/Ctrl+K quick switcher. */
   private _onKeydown = this._handleGlobalKeydown.bind(this);
   /** Bound handler for the palette footer buttons' open-request event. */
@@ -886,7 +1002,7 @@ export class ScionPageChat extends LitElement {
    * overwrite that fresh one out from under the next close.
    */
   private _paletteOpenEpoch = 0;
-  /** Per-group palette load state for Agents, Threads and People. */
+  /** Per-group palette load state for Threads, Agents and People. */
   @state()
   private v2PaletteGroups: Partial<Record<PaletteGroup, GroupState>> = {
     agents: { status: 'loading', candidates: [] },
@@ -1183,27 +1299,15 @@ export class ScionPageChat extends LitElement {
 
   static override styles = css`
     ${touchMenuItemStyles}
+    ${keyboardSafeDialogStyles}
 
     :host {
       display: flex;
       height: 100%;
       overflow: hidden;
 
-      /* Layout density: dense (default) — current sizes */
-      --chat-fs-2xs: 0.5625rem;
-      --chat-fs-xs: 0.625rem;
-      --chat-fs-sm: 0.6875rem;
-      --chat-fs-base: 0.75rem;
-      --chat-fs-md: 0.8125rem;
-      --chat-fs-lg: 0.875rem;
-      --chat-fs-xl: 0.9375rem;
-      --chat-fs-2xl: 1rem;
-      --chat-fs-3xl: 1.125rem;
-      --chat-fs-4xl: 1.25rem;
-      --chat-fs-5xl: 1.5rem;
-      --chat-fs-6xl: 2rem;
-      --chat-fs-7xl: 2.5rem;
-      --chat-lh-tight: 1.25rem;
+      /* Layout density: dense (desktop default when no explicit density is set) */
+      ${denseDensityTokens}
     }
 
     /* The quick palette follows this page's density. */
@@ -1214,19 +1318,25 @@ export class ScionPageChat extends LitElement {
       --palette-fs-xl: var(--chat-fs-xl);
     }
 
+    /* Mobile default scale (~+15% over comfortable) when no explicit density is
+       chosen. Placed before the [data-density] rules (which also have higher
+       specificity) so an explicit user choice overrides mobile default cleanly. */
+    @media (max-width: 768px) {
+      :host {
+        ${mobileDefaultDensityTokens}
+      }
+    }
+
+    :host([data-density='dense']) {
+      ${denseDensityTokens}
+    }
+
     :host([data-density='comfy']) {
       ${comfyDensityTokens}
     }
 
-    /* Mobile always gets the comfy token set, regardless of the density
-       setting, and the toggle below is hidden there. Shares its values
-       with the comfy block above via comfyDensityTokens, so it is
-       harmless that the comfy attribute selector otherwise outranks this
-       plain :host rule. */
-    @media (max-width: 768px) {
-      :host {
-        ${comfyDensityTokens}
-      }
+    :host([data-density='expanded']) {
+      ${expandedDensityTokens}
     }
 
     /* ---- Shared layout ---- */
@@ -1494,17 +1604,6 @@ export class ScionPageChat extends LitElement {
       display: none;
     }
 
-    .v2-members-header {
-      display: flex;
-      align-items: center;
-      gap: 0.25rem;
-      padding: 0.75rem;
-      border-bottom: 1px solid var(--scion-border, #e2e8f0);
-      font-size: var(--chat-fs-md);
-      font-weight: 600;
-      color: var(--scion-text, #1e293b);
-    }
-
     .v2-thread-header {
       display: flex;
       align-items: center;
@@ -1522,6 +1621,9 @@ export class ScionPageChat extends LitElement {
     }
 
     .v2-thread-header .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 0.25rem;
       margin-left: auto;
       flex: 0 0 auto;
     }
@@ -1542,7 +1644,6 @@ export class ScionPageChat extends LitElement {
       min-width: 0;
     }
 
-    .conv-crumb,
     .conv-name {
       display: flex;
       align-items: center;
@@ -1551,16 +1652,78 @@ export class ScionPageChat extends LitElement {
       max-width: 100%;
     }
 
-    .conv-crumb {
-      flex-shrink: 4;
-      font-size: var(--chat-fs-md);
-      font-weight: 500;
-      color: var(--scion-text-muted, #64748b);
+    /* Right-hand agent context (agent status badge + project/agent breadcrumb),
+       rendered immediately left of the terminal icon for both agent DMs and
+       group conversations with a default agent. Shrinks well before the
+       conversation title so the title stays readable at narrow widths. */
+    .conv-agent-context {
+      display: flex;
+      align-items: center;
+      gap: 0.375rem;
+      margin-left: auto;
+      flex: 0 2 auto;
+      min-width: 0;
+      overflow: hidden;
     }
 
-    .conv-crumb sl-icon {
+    .conv-agent-context + .header-actions {
+      margin-left: 0;
+    }
+
+    .conv-agent-status {
+      flex: none;
+    }
+
+    .conv-agent-breadcrumb {
+      display: flex;
+      align-items: center;
+      gap: 0.25rem;
+      min-width: 0;
+      font-size: var(--chat-fs-md);
+      font-weight: 500;
+      color: var(--scion-text-muted);
+    }
+
+    .conv-crumb,
+    .conv-agent-crumb {
+      display: flex;
+      align-items: center;
+      gap: 0.25rem;
+      min-width: 0;
+      flex: 0 1 auto;
+    }
+
+    a.conv-crumb,
+    a.conv-agent-crumb {
+      color: inherit;
+      text-decoration: none;
+      border-radius: var(--scion-radius-sm);
+    }
+
+    a.conv-crumb:hover,
+    a.conv-crumb:focus-visible,
+    a.conv-agent-crumb:hover,
+    a.conv-agent-crumb:focus-visible {
+      color: var(--scion-primary);
+    }
+
+    a.conv-crumb:focus-visible,
+    a.conv-agent-crumb:focus-visible {
+      outline: 2px solid var(--scion-primary);
+      outline-offset: -1px;
+    }
+
+    .conv-crumb sl-icon,
+    .conv-agent-crumb sl-icon {
       flex: none;
       font-size: var(--chat-fs-base);
+    }
+
+    .conv-crumb-sep {
+      flex: none;
+      color: var(--scion-text-muted);
+      opacity: 0.6;
+      user-select: none;
     }
 
     .conv-text {
@@ -1578,6 +1741,11 @@ export class ScionPageChat extends LitElement {
       display: none;
     }
 
+    .v2-thread-header.compact {
+      flex-wrap: wrap;
+      row-gap: 0.125rem;
+    }
+
     .v2-thread-header.compact .header-secondary {
       display: none;
     }
@@ -1586,19 +1754,18 @@ export class ScionPageChat extends LitElement {
       display: inline-flex;
     }
 
-    /* The breadcrumb and the name stack rather than sit side by side, so
-       each gets the row's full width before it truncates. The crumb comes
-       first by default; on phones the name is shown first (see the mobile
-       rules below). */
     .v2-thread-header.compact .conv-title {
-      flex-direction: column;
-      align-items: flex-start;
-      gap: 0;
+      flex: 1 1 0;
     }
 
-    .v2-thread-header.compact .conv-crumb {
+    .v2-thread-header.compact .conv-agent-context {
+      order: 2;
+      flex: 1 0 100%;
+      margin-left: 0;
+    }
+
+    .v2-thread-header.compact .conv-agent-breadcrumb {
       font-size: var(--chat-fs-xs);
-      line-height: 1.3;
     }
 
     .v2-thread-header.compact .conv-name {
@@ -1623,19 +1790,13 @@ export class ScionPageChat extends LitElement {
         display: inline-flex;
       }
 
-      /* Full 44px visible box: the members header has nothing else
-         competing for width, unlike the thread header's back/members
-         buttons, which share a crowded row and only get the ::before
-         hit-area treatment below. */
-      .v2-members-header .mobile-back::part(base) {
+      /* Full 44px visible box: the members header only carries back, title,
+         and sort, unlike the thread header's back/members buttons, which
+         share a crowded row and only get the ::before hit-area treatment
+         below. */
+      .v2-members .mobile-back::part(base) {
         width: 44px;
         height: 44px;
-      }
-
-      /* The density toggle has no effect on mobile: tokens are forced to
-         comfy above regardless of the density setting. */
-      .density-toggle {
-        display: none;
       }
 
       /* Thread-header icon buttons: the hit area grows via an invisible,
@@ -1656,48 +1817,8 @@ export class ScionPageChat extends LitElement {
         inset: -6px -2px;
       }
 
-      /*
-       * Phone conversation header, compact row: the conversation name leads
-       * and the project crumb follows it on the next line, indented into the
-       * name's text column past the avatar via a two-column subgrid. This is
-       * visual layout only (the crumb stays first in the DOM; neither is
-       * focusable). Nothing else in the header changes per state or with the
-       * keyboard: padding, gap, borders, button boxes, hit areas, font sizes
-       * and line heights are the baseline ones. The fold (isCompactHeaderWidth,
-       * from the ResizeObserver's content-box width) and the header's height
-       * under the thread's composer sizing (composer-room.ts) therefore see
-       * the same geometry as before.
-       */
-      .v2-thread-header.compact .conv-title {
-        display: grid;
-        grid-template-columns: auto minmax(0, 1fr);
-        column-gap: 0.375rem;
-      }
-
-      .v2-thread-header.compact .conv-name {
-        order: -1;
-        display: grid;
-        grid-column: 1 / -1;
-        grid-template-columns: subgrid;
-      }
-
-      .v2-thread-header.compact .conv-crumb {
-        grid-column: 2;
-      }
-
       .desktop-members {
         display: none;
-      }
-
-      /* Fit the promote dialog to the frame, which the open keyboard
-         shrinks below the layout viewport the dialog is positioned in. */
-      .promote-dialog::part(base) {
-        bottom: auto;
-        height: var(--scion-app-height, 100dvh);
-      }
-
-      .promote-dialog::part(panel) {
-        max-height: calc(100% - 1rem);
       }
 
       .empty-state .subtitle.desktop-only {
@@ -1914,14 +2035,23 @@ export class ScionPageChat extends LitElement {
     }
   }
 
-  /** Toggle between dense and comfortable layout density. */
-  private toggleDensity(): void {
-    this.density = this.density === 'dense' ? 'comfy' : 'dense';
+  /** Set and persist the layout density preference. */
+  private setDensity(next: ChatDensity): void {
+    this.density = next;
     try {
-      localStorage.setItem('scion.chat.density', this.density);
+      localStorage.setItem(CHAT_DENSITY_STORAGE_KEY, next);
     } catch {
       // localStorage unavailable (private browsing, iframe sandbox)
     }
+  }
+
+  /**
+   * The active density option to mark checked in menus.
+   * On desktop, unset defaults to `'dense'`; on mobile, unset uses the +15%
+   * mobile default scale so none of the three explicit tiers is marked active.
+   */
+  private checkedDensity(): ChatDensity | null {
+    return this.density ?? (this.isMobileLayout ? null : 'dense');
   }
 
   override connectedCallback(): void {
@@ -1942,8 +2072,10 @@ export class ScionPageChat extends LitElement {
     this.restoreMembersWidth();
     // Restore persisted layout density preference.
     try {
-      const savedDensity = localStorage.getItem('scion.chat.density');
-      if (savedDensity === 'comfy') this.density = 'comfy';
+      const savedDensity = localStorage.getItem(CHAT_DENSITY_STORAGE_KEY);
+      if (savedDensity === 'dense' || savedDensity === 'comfy' || savedDensity === 'expanded') {
+        this.density = savedDensity;
+      }
     } catch {
       // localStorage unavailable (private browsing, iframe sandbox)
     }
@@ -1980,6 +2112,16 @@ export class ScionPageChat extends LitElement {
   private _noteDMListChange(at: number = chatLoadClock()): void {
     this._dmListChangedAt = Math.max(this._dmListChangedAt, at);
     this._freshDMsLoad = null;
+  }
+
+  /**
+   * Note a DM list change and schedule a coalesced `/chat/dms` reload via
+   * `_dmDotsRefresh` (leading + trailing throttle) so bursts of read-state,
+   * lifecycle, or message events cannot trigger a tight refetch loop.
+   */
+  private _scheduleDMListRefresh(at: number = chatLoadClock()): void {
+    this._noteDMListChange(at);
+    this._dmDotsRefresh.schedule(at);
   }
 
   /**
@@ -2087,6 +2229,7 @@ export class ScionPageChat extends LitElement {
     stateManager.removeEventListener('agent-created', this._onAgentCreated);
     stateManager.removeEventListener('scope-changed', this._onScopeChanged);
     stateManager.removeEventListener('chat-dm-promoted', this._onDMPromoted);
+    stateManager.removeEventListener('chat-dm-lifecycle', this._onDMLifecycle);
     stateManager.removeEventListener('chat-read-state-updated', this._onOwnReadStateSSE);
     this.removeEventListener('rail-loaded', this._onRailLoaded);
     this.removeEventListener('read-state-updated', this._onReadStateUpdated);
@@ -2184,6 +2327,16 @@ export class ScionPageChat extends LitElement {
     }
     if (changedProperties.has('pageData') && this.pageData) {
       this.parseV2Route();
+    }
+    if (this._pendingUrlRailFilter && this.v2SpaceRailLoaded) {
+      const rail = this.shadowRoot?.querySelector('scion-chat-space-rail') as
+        | (HTMLElement & { applyUrlFilter?: (f: ChatUrlRailFilter) => void })
+        | null;
+      if (rail?.applyUrlFilter) {
+        const pending = this._pendingUrlRailFilter;
+        this._pendingUrlRailFilter = null;
+        rail.applyUrlFilter(pending);
+      }
     }
     // A message arriving in the conversation already on screen should not
     // also pop a desktop notification about it. Reported from updated()
@@ -2314,6 +2467,7 @@ export class ScionPageChat extends LitElement {
     stateManager.addEventListener('agent-created', this._onAgentCreated);
     stateManager.addEventListener('scope-changed', this._onScopeChanged);
     stateManager.addEventListener('chat-dm-promoted', this._onDMPromoted);
+    stateManager.addEventListener('chat-dm-lifecycle', this._onDMLifecycle);
     stateManager.addEventListener('chat-read-state-updated', this._onOwnReadStateSSE);
 
     // Listen for rail-loaded to set up the SSE scope with space IDs
@@ -2482,12 +2636,14 @@ export class ScionPageChat extends LitElement {
     }
 
     const userId = this.pageData?.user?.id || '';
-    if (detail.spaceIds.length > 0 && userId) {
+    if (userId) {
       stateManager.setScope({
         type: 'chat',
         spaceIds: detail.spaceIds,
         userId,
       });
+    }
+    if (detail.spaceIds.length > 0 && userId) {
       // Start presence heartbeat
       this._presenceProjectIds = detail.spaceIds;
       this.startPresenceHeartbeat();
@@ -2547,12 +2703,45 @@ export class ScionPageChat extends LitElement {
     return this.isConnected && !!match && decodeURIComponent(match[1]) === peerId;
   }
 
+  private _pendingUrlRailFilter: ChatUrlRailFilter | null = null;
+
+  /**
+   * Hydrate the rail filter from `?filter=unread|mentions|starred` on any chat
+   * route, persist it to localStorage, and strip `filter` from the URL via
+   * `replaceSearch` (design §7.1, §14.4). Invalid values are ignored and stripped.
+   */
+  private hydrateRailFilterFromUrl(): void {
+    hydrateRailFilterFromSearch({
+      search: window.location.search,
+      replaceSearch,
+      persistFilter: (filter) => {
+        try {
+          localStorage.setItem(RAIL_FILTER_STORAGE_KEY, filter);
+        } catch {
+          // Ignore storage errors.
+        }
+      },
+      applyFilter: (filter) => {
+        const rail = this.shadowRoot?.querySelector('scion-chat-space-rail') as
+          | (HTMLElement & { applyUrlFilter?: (f: ChatUrlRailFilter) => void })
+          | null;
+        if (rail?.applyUrlFilter) {
+          rail.applyUrlFilter(filter);
+          this._pendingUrlRailFilter = null;
+        } else {
+          this._pendingUrlRailFilter = filter;
+        }
+      },
+    });
+  }
+
   private parseV2Route(): void {
     // Always use the browser URL as the source of truth. pushState
     // navigations (handleThreadSelect, handleMemberClick) update the
     // browser URL without updating pageData, so pageData.path can be
     // stale when this is called from handleRailLoaded after a reload.
     const path = window.location.pathname;
+    this.hydrateRailFilterFromUrl();
     this.syncMessageFilterFromUrl();
 
     // Match legacy /chat/space/{projectId}/thread/{topicId} (backward compat)
@@ -2670,6 +2859,7 @@ export class ScionPageChat extends LitElement {
           peerName: known?.displayName || '',
           peerId: peer?.peerId || '',
           peerKind: peer?.peerKind || 'user',
+          ...(known?.projectId ? { peerProjectId: known.projectId } : {}),
           ...(!inherited && !projectId && peer?.peerKind === 'agent'
             ? { takesPeerProject: true }
             : {}),
@@ -2677,6 +2867,7 @@ export class ScionPageChat extends LitElement {
         dispatchPageTitle(this, known?.displayName || 'DM', 'Chat');
         if (!inherited && projectId) void this.loadV2Members(projectId);
         void this.resolveDMPeerInfo(segment);
+        void this.resolveOpenDMArchivedState(segment, this._userNavSeq);
         if (!known && peer?.peerKind === 'user') {
           void this.resolveUserPeerName(segment, peer.peerId);
         }
@@ -2730,6 +2921,7 @@ export class ScionPageChat extends LitElement {
           } else if (peerKind === 'user') {
             void this.resolveUserPeerName(dmKey, segment);
           }
+          void this.resolveOpenDMArchivedState(dmKey, this._userNavSeq);
         } else {
           // User ID not available — resolve via API
           void this.resolveDMByPeerId(segment, peerKind, '', { fromRoute: true });
@@ -3164,8 +3356,8 @@ export class ScionPageChat extends LitElement {
         this.v2UnreadFromIds = this.v2UnreadFromIds.filter((id) => id !== peerId);
       }
       this._localDMReadAt.set(key, Date.now());
-      this._noteDMListChange();
-      void this.loadUnreadDMPeers();
+      const eventAt = e.timeStamp > 0 ? e.timeStamp : chatLoadClock();
+      this._scheduleDMListRefresh(eventAt);
       return;
     }
 
@@ -3219,8 +3411,7 @@ export class ScionPageChat extends LitElement {
           return;
         }
         const eventAt = e.timeStamp > 0 ? e.timeStamp : chatLoadClock();
-        this._noteDMListChange(eventAt);
-        void this.loadUnreadDMPeers();
+        this._scheduleDMListRefresh(eventAt);
       }
       return;
     }
@@ -3277,8 +3468,7 @@ export class ScionPageChat extends LitElement {
         dm.peerId === peerId ? { ...dm, hasUnread: true } : dm
       );
     }
-    this._noteDMListChange();
-    void this.loadUnreadDMPeers();
+    this._scheduleDMListRefresh();
     if (this.v2UnreadFromIds.includes(peerId) || info?.muted) return;
     this.v2UnreadFromIds = [...this.v2UnreadFromIds, peerId];
   }
@@ -3334,6 +3524,34 @@ export class ScionPageChat extends LitElement {
       this._dmDotsRefresh.schedule(eventAt);
     }
 
+    // Auto-unarchive (design §3.6): no separate event is published when a new
+    // message arrives in an archived conversation — clear archived state locally
+    // and move it back to active in the rail. Hidden message types (such as
+    // `mention` fan-out copies) are never rendered in web chat and must not
+    // unarchive an archived conversation until a visible message arrives.
+    const msgType = typeof eventData?.type === 'string' ? eventData.type : undefined;
+    const msgKey =
+      (typeof eventData?.conversationKey === 'string' && eventData.conversationKey) ||
+      (typeof eventData?.threadId === 'string' && eventData.threadId) ||
+      (typeof eventData?.topicId === 'string' && eventData.topicId) ||
+      '';
+    if (msgKey && !isHiddenMessageType(msgType)) {
+      if (this.v2Conversation?.conversationKey === msgKey && this.v2Conversation.archivedAt) {
+        const { archivedAt: _dropped, ...rest } = this.v2Conversation;
+        this.v2Conversation = rest;
+      }
+      const rail = this.shadowRoot?.querySelector('scion-chat-space-rail') as
+        | import('../shared/chat/chat-space-rail.js').ScionChatSpaceRail
+        | null;
+      if (typeof rail?.isArchivedKey === 'function' && rail.isArchivedKey(msgKey)) {
+        rail.handleIncomingMessageAutoUnarchive?.(msgKey);
+        if (msgKey.startsWith('dm:')) {
+          this._noteDMListChange(eventAt);
+          this._dmDotsRefresh.schedule(eventAt);
+        }
+      }
+    }
+
     // Reload the rail (trailing and capped, see _railReload).
     this._railReload.schedule(eventAt);
   }
@@ -3346,7 +3564,48 @@ export class ScionPageChat extends LitElement {
     const action = eventData?.action as string | undefined;
     const topic = eventData?.topic as Record<string, unknown> | undefined;
     const topicId = (topic?.id as string) || '';
+    const projectId = (eventData?.projectId as string) || (topic?.projectId as string) || '';
     const newDefault = (topic?.defaultAgent as string) ?? '';
+    const rail = this.shadowRoot?.querySelector('scion-chat-space-rail') as
+      | import('../shared/chat/chat-space-rail.js').ScionChatSpaceRail
+      | null;
+
+    if (action === 'deleted') {
+      if (conversationLifecycleEnabled()) {
+        if (projectId && topicId) {
+          rail?.handleTopicLifecycleEvent?.(projectId, 'deleted', topic);
+        }
+        if (topicId && this.v2Conversation?.conversationKey === topicId) {
+          const isLocal = this._pendingLocalDeletes.has(topicId);
+          this.handleResetView({ replace: true });
+          if (!isLocal) showToast(CONVERSATION_DELETED_TOAST, 'warning');
+        }
+      }
+      if (rail) void rail.reload?.();
+      return;
+    }
+
+    if ((action === 'archived' || action === 'unarchived') && conversationLifecycleEnabled()) {
+      if (projectId && topicId) {
+        rail?.handleTopicLifecycleEvent?.(projectId, action, topic);
+      }
+      if (topicId && this.v2Conversation?.conversationKey === topicId) {
+        if (action === 'archived') {
+          const archivedAt =
+            (typeof topic?.archivedAt === 'string' && topic.archivedAt) || new Date().toISOString();
+          const conversationId =
+            (typeof topic?.conversationId === 'string' && topic.conversationId) ||
+            this.v2Conversation.conversationId;
+          const next: V2ConversationState = { ...this.v2Conversation, archivedAt };
+          if (conversationId) next.conversationId = conversationId;
+          this.v2Conversation = next;
+        } else {
+          const { archivedAt: _dropped, ...rest } = this.v2Conversation;
+          this.v2Conversation = rest;
+        }
+      }
+      return;
+    }
 
     // If this is the currently-viewed conversation, update defaultAgent directly
     // (and sync the rail's cached thread entry) and skip the rail reload to avoid
@@ -3359,26 +3618,309 @@ export class ScionPageChat extends LitElement {
           defaultAgent: newDefault,
         };
       }
-      const rail = this.shadowRoot?.querySelector('scion-chat-space-rail') as
-        | import('../shared/chat/chat-space-rail.js').ScionChatSpaceRail
-        | null;
       rail?.updateThreadDefaultAgent(this.v2Conversation.projectId, topicId, newDefault);
       return;
     }
 
     // Skip reload for topics this client just created — already handled
     // optimistically by the rail's submitCreateThread.
-    const rail = this.shadowRoot?.querySelector('scion-chat-space-rail') as
-      | import('../shared/chat/chat-space-rail.js').ScionChatSpaceRail
-      | null;
     if (action === 'created' && topicId && rail?._recentlyCreatedTopicIds?.has(topicId)) {
       rail._recentlyCreatedTopicIds.delete(topicId);
       return;
     }
 
-    // For other topic changes (rename, delete, etc.), reload rail
+    // For other topic changes (rename, etc.), reload rail
     if (rail) void rail.reload();
   }
+
+  /**
+   * Handle a `chat.dm.lifecycle` SSE event (`deleted`, `archived`, `unarchived`).
+   */
+  private handleDMLifecycle(e: Event): void {
+    this._markPaletteGroupsDirty('people');
+    this._markAgentDmsStale();
+    const eventAt = e.timeStamp > 0 ? e.timeStamp : chatLoadClock();
+    this._noteDMListChange(eventAt);
+
+    const detail = (e as CustomEvent).detail as Record<string, unknown> | undefined;
+    const eventData = (detail?.data ?? detail) as Record<string, unknown> | undefined;
+    const conversationKey = (eventData?.conversationKey as string) || '';
+    const conversationId = (eventData?.conversationId as string) || '';
+    const action = (eventData?.action as string) || '';
+    if (!conversationKey || !action) return;
+
+    if (action === 'deleted' || action === 'archived') {
+      this.v2DMList = this.v2DMList.filter((d) => d.conversationKey !== conversationKey);
+    }
+    this._dmDotsRefresh.schedule(eventAt);
+
+    const rail = this.shadowRoot?.querySelector('scion-chat-space-rail') as
+      | import('../shared/chat/chat-space-rail.js').ScionChatSpaceRail
+      | null;
+    rail?.handleDMLifecycleEvent?.({ conversationKey, conversationId, action });
+
+    if (this.v2Conversation?.conversationKey === conversationKey) {
+      if (action === 'deleted') {
+        const isLocal = this._pendingLocalDeletes.has(conversationKey);
+        this.handleResetView({ replace: true });
+        if (!isLocal) showToast(CONVERSATION_DELETED_TOAST, 'warning');
+      } else if (action === 'archived') {
+        const next: V2ConversationState = {
+          ...this.v2Conversation,
+          archivedAt: new Date().toISOString(),
+        };
+        if (conversationId) next.conversationId = conversationId;
+        this.v2Conversation = next;
+      } else if (action === 'unarchived') {
+        const { archivedAt: _dropped, ...rest } = this.v2Conversation;
+        this.v2Conversation = rest;
+      }
+    }
+  }
+
+  private handleRailConversationDeleting = (e: CustomEvent<{ conversationKey?: string }>): void => {
+    const key = e.detail?.conversationKey;
+    if (key) this._pendingLocalDeletes.add(key);
+  };
+
+  private handleRailConversationDeleteSettled = (
+    e: CustomEvent<{ conversationKey?: string }>
+  ): void => {
+    const key = e.detail?.conversationKey;
+    if (key) this._pendingLocalDeletes.delete(key);
+  };
+
+  private handleBulkCleanupDeleting = (e: CustomEvent<BulkCleanupDeletingDetail>): void => {
+    for (const key of e.detail?.keys ?? []) {
+      if (key) this._pendingLocalDeletes.add(key);
+    }
+  };
+
+  private handleBulkCleanupDeleteSettled = (e: CustomEvent<BulkCleanupDeletingDetail>): void => {
+    for (const key of e.detail?.keys ?? []) {
+      if (key) this._pendingLocalDeletes.delete(key);
+    }
+  };
+
+  private handleBulkCleanupCompleted = (e: CustomEvent<BulkCleanupCompletedDetail>): void => {
+    const { items, mode } = e.detail;
+    const mutated = items.filter((i) => i.status === 'deleted' || i.status === 'archived');
+    if (mutated.length === 0) return;
+
+    if (mode === 'direct') {
+      this._markPaletteGroupsDirty('people');
+      this._markAgentDmsStale();
+      const removedKeys = new Set(mutated.map((i) => i.key));
+      this.v2DMList = this.v2DMList.filter((d) => !removedKeys.has(d.conversationKey));
+      this._scheduleDMListRefresh();
+    } else {
+      this._markPaletteGroupsDirty('threads');
+    }
+
+    const openKey = this.v2Conversation?.conversationKey;
+    if (!openKey) return;
+    const openMatch = mutated.find((i) => i.key === openKey);
+    if (!openMatch) return;
+    if (openMatch.status === 'deleted') {
+      this.handleResetView({ replace: true });
+    } else if (openMatch.status === 'archived') {
+      const next: V2ConversationState = {
+        ...this.v2Conversation!,
+        archivedAt: openMatch.archivedAt || new Date().toISOString(),
+      };
+      if (openMatch.conversationId) next.conversationId = openMatch.conversationId;
+      this.v2Conversation = next;
+    }
+  };
+
+  private handleRailConversationDeleted = (
+    e: CustomEvent<{ conversationKey?: string; isDM?: boolean }>
+  ): void => {
+    const key = e.detail?.conversationKey;
+    if (!key) return;
+    if (e.detail?.isDM) {
+      this._markPaletteGroupsDirty('people');
+      this._markAgentDmsStale();
+      this.v2DMList = this.v2DMList.filter((d) => d.conversationKey !== key);
+      this._scheduleDMListRefresh();
+    } else {
+      this._markPaletteGroupsDirty('threads');
+    }
+    if (this.v2Conversation?.conversationKey === key) {
+      this.handleResetView({ replace: true });
+    }
+  };
+
+  private handleRailConversationArchived = (
+    e: CustomEvent<{
+      conversationKey?: string;
+      conversationId?: string;
+      archivedAt?: string;
+      isDM?: boolean;
+    }>
+  ): void => {
+    const key = e.detail?.conversationKey;
+    if (!key) return;
+    if (e.detail?.isDM) {
+      this.v2DMList = this.v2DMList.filter((d) => d.conversationKey !== key);
+      this._scheduleDMListRefresh();
+    }
+    if (this.v2Conversation?.conversationKey === key) {
+      const next: V2ConversationState = {
+        ...this.v2Conversation,
+        archivedAt: e.detail?.archivedAt || new Date().toISOString(),
+      };
+      if (e.detail?.conversationId) next.conversationId = e.detail.conversationId;
+      this.v2Conversation = next;
+    }
+  };
+
+  private handleRailConversationUnarchived = (
+    e: CustomEvent<{ conversationKey?: string; isDM?: boolean }>
+  ): void => {
+    const key = e.detail?.conversationKey;
+    if (!key) return;
+    if (e.detail?.isDM) {
+      this._scheduleDMListRefresh();
+    }
+    if (this.v2Conversation?.conversationKey === key && this.v2Conversation.archivedAt) {
+      const { archivedAt: _dropped, ...rest } = this.v2Conversation;
+      this.v2Conversation = rest;
+    }
+  };
+
+  private handleRailDMReadStateChanged = (
+    e: CustomEvent<{ conversationKey?: string; hasUnread?: boolean }>
+  ): void => {
+    const key = e.detail?.conversationKey;
+    if (!key || typeof e.detail?.hasUnread !== 'boolean') return;
+    this._noteDMListChange();
+    this.v2DMList = this.v2DMList.map((d) =>
+      d.conversationKey === key ? { ...d, hasUnread: e.detail.hasUnread === true } : d
+    );
+  };
+
+  /**
+   * Resolve `conversationId` and `archivedAt` for an open DM when opened from
+   * a path that does not carry archive metadata (deep link, Starred rail,
+   * members sidebar, quick switcher, notification).
+   */
+  private async resolveOpenDMArchivedState(conversationKey: string, navSeq: number): Promise<void> {
+    if (!conversationLifecycleEnabled() || !conversationKey) return;
+    const rail = this.shadowRoot?.querySelector('scion-chat-space-rail') as
+      | import('../shared/chat/chat-space-rail.js').ScionChatSpaceRail
+      | null;
+    const archivedDMs =
+      typeof rail?.getArchivedDMs === 'function' ? rail.getArchivedDMs() : undefined;
+    const archivedDMsLoaded =
+      typeof rail?.hasLoadedArchivedDMs === 'function' ? rail.hasLoadedArchivedDMs() : false;
+    const meta = await lookupDMConversationMeta(conversationKey, {
+      activeDMs: this.v2DMList,
+      ...(archivedDMs ? { archivedDMs } : {}),
+      archivedDMsLoaded,
+    });
+    if (!meta) return;
+    if (this._userNavSeq !== navSeq || this.v2Conversation?.conversationKey !== conversationKey) {
+      return;
+    }
+    const conv = this.v2Conversation;
+    const nextConvId = meta.conversationId || conv.conversationId;
+    const nextArchivedAt = meta.archivedAt;
+    if (nextConvId === conv.conversationId && nextArchivedAt === conv.archivedAt) return;
+    const next: V2ConversationState = { ...conv };
+    if (nextConvId) next.conversationId = nextConvId;
+    if (nextArchivedAt) next.archivedAt = nextArchivedAt;
+    else delete next.archivedAt;
+    this.v2Conversation = next;
+  }
+
+  private handleBannerUnarchive = async (): Promise<void> => {
+    const conv = this.v2Conversation;
+    if (!conv || !conv.archivedAt || this.unarchivingConversation) return;
+    let convId = conv.conversationId;
+    if (!convId && !conv.isDM) {
+      try {
+        const res = await apiFetch(
+          `/api/v1/chat/topics/${encodeURIComponent(conv.conversationKey)}`,
+          { cache: 'no-store' }
+        );
+        if (res.ok) {
+          const data = (await res.json()) as { conversationId?: string };
+          convId = data.conversationId;
+        }
+      } catch {
+        // handled below
+      }
+    } else if (!convId && conv.isDM) {
+      const rail = this.shadowRoot?.querySelector('scion-chat-space-rail') as
+        | import('../shared/chat/chat-space-rail.js').ScionChatSpaceRail
+        | null;
+      const archivedDMs =
+        typeof rail?.getArchivedDMs === 'function' ? rail.getArchivedDMs() : undefined;
+      const archivedDMsLoaded =
+        typeof rail?.hasLoadedArchivedDMs === 'function' ? rail.hasLoadedArchivedDMs() : false;
+      const meta = await lookupDMConversationMeta(conv.conversationKey, {
+        activeDMs: this.v2DMList,
+        ...(archivedDMs ? { archivedDMs } : {}),
+        archivedDMsLoaded,
+        requireConversationId: true,
+      });
+      convId = meta?.conversationId;
+    }
+    if (!convId) {
+      showToast('Could not unarchive conversation.', 'danger');
+      return;
+    }
+    this.unarchivingConversation = true;
+    try {
+      const result = await unarchiveConversation(convId);
+      if (!result.ok) {
+        showToast(result.errorMessage || 'Failed to unarchive conversation', 'danger');
+        return;
+      }
+      if (this.v2Conversation?.conversationKey === conv.conversationKey) {
+        const { archivedAt: _dropped, ...rest } = this.v2Conversation;
+        this.v2Conversation = rest;
+      }
+      const rail = this.shadowRoot?.querySelector('scion-chat-space-rail') as
+        | import('../shared/chat/chat-space-rail.js').ScionChatSpaceRail
+        | null;
+      rail?.markConversationUnarchived(
+        conv.conversationKey,
+        conv.isDM ? undefined : conv.projectId
+      );
+      if (conv.isDM) {
+        this._scheduleDMListRefresh();
+      } else if (rail) {
+        void rail.reload();
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to unarchive conversation', 'danger');
+    } finally {
+      this.unarchivingConversation = false;
+    }
+  };
+
+  private handleThreadMessageSent = (e: CustomEvent<{ conversationKey?: string }>): void => {
+    const key = e.detail?.conversationKey;
+    if (!key) return;
+    if (this.v2Conversation?.conversationKey === key && this.v2Conversation.archivedAt) {
+      const { archivedAt: _dropped, ...rest } = this.v2Conversation;
+      this.v2Conversation = rest;
+      const rail = this.shadowRoot?.querySelector('scion-chat-space-rail') as
+        | import('../shared/chat/chat-space-rail.js').ScionChatSpaceRail
+        | null;
+      rail?.markConversationUnarchived(
+        key,
+        this.v2Conversation.isDM ? undefined : this.v2Conversation.projectId
+      );
+      if (this.v2Conversation.isDM) {
+        this._scheduleDMListRefresh();
+      } else if (rail) {
+        void rail.reload();
+      }
+    }
+  };
 
   /**
    * Handle a `chat.thread_group` SSE event: hand the group snapshot to the
@@ -3507,18 +4049,20 @@ export class ScionPageChat extends LitElement {
     this.navigateToThread(
       e.detail as {
         conversationKey: string;
+        conversationId?: string;
         projectId: string;
         projectSlug?: string;
         threadName: string;
         defaultAgent?: string;
+        archivedAt?: string;
         messageFilter?: 'starred';
       }
     );
   }
 
-  /** The center filter a rail selection asks for (only while the experiment is on). */
+  /** The center filter a rail selection asks for. */
   private railSelectionFilter(requested: 'starred' | undefined): ChatMessageFilter {
-    return requested === 'starred' && starredMessagesEnabled() ? 'starred' : '';
+    return requested === 'starred' ? 'starred' : '';
   }
 
   /**
@@ -3552,10 +4096,12 @@ export class ScionPageChat extends LitElement {
    */
   private navigateToThread(detail: {
     conversationKey: string;
+    conversationId?: string;
     projectId: string;
     projectSlug?: string;
     threadName: string;
     defaultAgent?: string;
+    archivedAt?: string;
     messageFilter?: 'starred';
   }): void {
     ++this._userNavSeq;
@@ -3572,7 +4118,7 @@ export class ScionPageChat extends LitElement {
 
     // Set up conversation state directly (avoid page recreation from navigateTo
     // which destroys and recreates the page element, causing visible flicker).
-    this.v2Conversation = {
+    const nextConv: V2ConversationState = {
       conversationKey: detail.conversationKey,
       projectId: detail.projectId,
       projectSlug: slug,
@@ -3583,6 +4129,9 @@ export class ScionPageChat extends LitElement {
       peerId: '',
       peerKind: 'user',
     };
+    if (detail.conversationId) nextConv.conversationId = detail.conversationId;
+    if (detail.archivedAt) nextConv.archivedAt = detail.archivedAt;
+    this.v2Conversation = nextConv;
     this.mobilePanel = 'center';
 
     // Update the URL in place to avoid page recreation flicker
@@ -3603,14 +4152,19 @@ export class ScionPageChat extends LitElement {
   }
 
   /** Reset to the global /chat view (no conversation selected). */
-  private handleResetView(): void {
+  private handleResetView(opts?: Event | { replace?: boolean }): void {
     ++this._userNavSeq;
     this.v2Conversation = null;
     this.v2MembersExpanded = true; // Always show tray in base view
     // No conversation to show — put the mobile view back on the rail.
     this.mobilePanel = 'left';
-    // Navigate to bare /chat
-    this.pushChatPath('/chat');
+    // Navigate to bare /chat (replace on deletion so Back does not return to a dead URL)
+    if (opts && 'replace' in opts && opts.replace) {
+      this.clearRouteOpenPanel();
+      void replaceRoute('/chat');
+    } else {
+      this.pushChatPath('/chat');
+    }
     dispatchPageTitle(this, '', 'Chat');
     // Reload hub-level members for the sidebar. A reset while the hub view
     // is already shown (a click on the rail's empty area) is the same view.
@@ -3651,15 +4205,24 @@ export class ScionPageChat extends LitElement {
         cache: 'no-store',
       });
       if (!res.ok) return;
-      const data = (await res.json()) as { name?: string; defaultAgent?: string };
+      const data = (await res.json()) as {
+        name?: string;
+        defaultAgent?: string;
+        conversationId?: string;
+        archivedAt?: string;
+      };
       const conv = this.v2Conversation;
       // The user may have moved on while the request was in flight.
       if (!conv || conv.conversationKey !== conversationKey) return;
-      this.v2Conversation = {
+      const updated: V2ConversationState = {
         ...conv,
         threadName: data.name || conv.threadName,
         defaultAgent: data.defaultAgent ?? '',
       };
+      if (data.conversationId) updated.conversationId = data.conversationId;
+      if (data.archivedAt) updated.archivedAt = data.archivedAt;
+      else delete updated.archivedAt;
+      this.v2Conversation = updated;
       if (data.name) {
         dispatchPageTitle(this, `#${data.name}`, 'Chat');
       }
@@ -3816,6 +4379,7 @@ export class ScionPageChat extends LitElement {
           this.mobilePanel = opts?.fromRoute ? this.takeRouteOpenPanel('center') : 'center';
           pushIfOpenedByUser(dm.conversationKey);
           dispatchPageTitle(this, peerName, 'Chat');
+          void this.resolveOpenDMArchivedState(dm.conversationKey, this._userNavSeq);
           return;
         }
       }
@@ -4678,7 +5242,7 @@ export class ScionPageChat extends LitElement {
     });
   }
 
-  /** Open a DM picked from the rail's Unread DMs list. */
+  /** Open a DM picked from the rail's Unread DMs or Archived DMs list. */
   private handleRailDMSelect(e: CustomEvent<DMSelectDetail>): void {
     const detail = e.detail;
     if (!detail?.peerId) return;
@@ -4687,7 +5251,10 @@ export class ScionPageChat extends LitElement {
       this.openStarredDM(detail, filter);
       return;
     }
-    this.openDM(detail.peerId, detail.peerKind, detail.displayName);
+    this.openDM(detail.peerId, detail.peerKind, detail.displayName, {
+      ...(detail.conversationId ? { conversationId: detail.conversationId } : {}),
+      ...(detail.archivedAt ? { archivedAt: detail.archivedAt } : {}),
+    });
   }
 
   /**
@@ -4696,6 +5263,7 @@ export class ScionPageChat extends LitElement {
    */
   private openStarredDM(detail: DMSelectDetail, filter: ChatMessageFilter): void {
     ++this._userNavSeq;
+    const known = detail.peerKind === 'agent' ? this.knownDMPeer(detail.peerId, 'agent') : null;
     this.v2Conversation = {
       conversationKey: detail.conversationKey,
       projectId: this.inheritedProjectId(),
@@ -4706,6 +5274,7 @@ export class ScionPageChat extends LitElement {
       peerName: detail.displayName,
       peerId: detail.peerId,
       peerKind: detail.peerKind,
+      ...(known?.projectId ? { peerProjectId: known.projectId } : {}),
     };
     this.mobilePanel = 'center';
     this.pushChatPath(
@@ -4713,6 +5282,7 @@ export class ScionPageChat extends LitElement {
     );
     this.centerMessageFilter = filter;
     dispatchPageTitle(this, detail.displayName, 'Chat');
+    void this.resolveOpenDMArchivedState(detail.conversationKey, this._userNavSeq);
   }
 
   /** Handle member click from the members sidebar to open a DM. */
@@ -5009,11 +5579,17 @@ export class ScionPageChat extends LitElement {
   }
 
   /** Open the DM conversation with a member in the centre panel. */
-  private openDM(memberId: string, memberKind: 'user' | 'agent', displayName: string): void {
+  private openDM(
+    memberId: string,
+    memberKind: 'user' | 'agent',
+    displayName: string,
+    meta?: { conversationId?: string; archivedAt?: string }
+  ): void {
     ++this._userNavSeq;
     const dmKey = this.buildDMKey(memberId, memberKind);
     if (dmKey) {
-      this.v2Conversation = {
+      const known = memberKind === 'agent' ? this.knownDMPeer(memberId, 'agent') : null;
+      const next: V2ConversationState = {
         conversationKey: dmKey,
         projectId: this.inheritedProjectId(),
         projectSlug: '',
@@ -5023,12 +5599,19 @@ export class ScionPageChat extends LitElement {
         peerName: displayName,
         peerId: memberId,
         peerKind: memberKind,
+        ...(known?.projectId ? { peerProjectId: known.projectId } : {}),
       };
+      if (meta?.conversationId) next.conversationId = meta.conversationId;
+      if (meta?.archivedAt) next.archivedAt = meta.archivedAt;
+      this.v2Conversation = next;
       this.mobilePanel = 'center';
 
       this.pushDMPath(dmKey);
 
       dispatchPageTitle(this, displayName, 'Chat');
+      if (!meta?.archivedAt) {
+        void this.resolveOpenDMArchivedState(dmKey, this._userNavSeq);
+      }
       return;
     }
 
@@ -5179,12 +5762,16 @@ export class ScionPageChat extends LitElement {
     const named = conv.peerName !== (conv.peerId || detail.agentId) ? conv.peerName : '';
     const peerName = named || detail.name || conv.peerName;
     const takeProject = !!conv.takesPeerProject && !!detail.projectId;
-    if (peerName === conv.peerName && !takeProject) return;
+    const nextPeerProjectId = detail.projectId || conv.peerProjectId || '';
+    const peerProjectChanged =
+      !!nextPeerProjectId && nextPeerProjectId !== (conv.peerProjectId || '');
+    if (peerName === conv.peerName && !takeProject && !peerProjectChanged) return;
     this.v2Conversation = {
       ...conv,
       peerName,
       peerId: conv.peerId || detail.agentId,
       peerKind: 'agent',
+      ...(nextPeerProjectId ? { peerProjectId: nextPeerProjectId } : {}),
       ...(takeProject ? { projectId: detail.projectId, takesPeerProject: false } : {}),
     };
     if (peerName !== conv.peerName) dispatchPageTitle(this, peerName, 'Chat');
@@ -6621,7 +7208,7 @@ export class ScionPageChat extends LitElement {
         ? html`
             <scion-quick-palette
               label="Quick switcher"
-              placeholder="Search agents, threads, people, documents…"
+              placeholder="Search threads, agents, people, documents…"
               .open=${this.v2PaletteOpen}
               .groups=${this.v2PaletteGroups}
               .typeahead=${this._paletteTypeahead}
@@ -6686,10 +7273,6 @@ export class ScionPageChat extends LitElement {
             @pointerdown=${this.startMembersResize}
             @keydown=${this.onMembersResizeKey}
           ></button>
-          <div class="v2-members-header">
-            ${this.renderMobileBackButton('center')}
-            <span>Members</span>
-          </div>
           <scion-chat-members
             .humans=${this.v2HumanMembers}
             .humansTruncated=${this.v2HumansTruncated}
@@ -6706,25 +7289,34 @@ export class ScionPageChat extends LitElement {
             @member-click=${this.handleMemberClick}
             @member-marked-unread=${this.handleMemberMarkedUnread}
             @member-search=${this._handleMemberSearch}
-          ></scion-chat-members>
+          >
+            ${this.renderMobileBackButton('center', 'header-prefix')}
+          </scion-chat-members>
           ${this.isMobileLayout ? this.renderPaletteFooter() : nothing}
         </div>
       </div>
     `;
   }
 
-  /** Look up the project slug for an agent DM peer. */
-  private getAgentProjectSlug(peerId: string): string {
-    // First, check if the agent member has a projectId and resolve its slug
-    const agent = this.v2AgentMembers.find((a) => a.id === peerId);
-    if (agent?.projectId) {
-      const slug = this._projectIdToSlug.get(agent.projectId);
+  /** Look up the project slug for an agent (DM peer or thread default agent). */
+  private getAgentProjectSlug(
+    peerId: string,
+    conv: V2ConversationState | null = this.v2Conversation
+  ): string {
+    const projectId = this.getAgentProjectId(peerId, conv);
+    if (projectId) {
+      const slug = this._projectIdToSlug.get(projectId);
       if (slug) return slug;
     }
 
-    // Fallback: derive from the current conversation
-    if (this.v2Conversation?.projectId) {
-      return this._projectIdToSlug.get(this.v2Conversation.projectId) || '';
+    // For a DM, never fall back to the inherited conversation's project or a
+    // single-project guess — show nothing until the peer's own project is known.
+    if (conv?.isDM) {
+      return '';
+    }
+
+    if (conv?.projectSlug) {
+      return conv.projectSlug;
     }
     // Fallback: check if we have a single project
     if (this._projectIdToSlug.size === 1) {
@@ -6733,11 +7325,30 @@ export class ScionPageChat extends LitElement {
     return '';
   }
 
-  /** Look up the project ID for an agent DM peer. */
-  private getAgentProjectId(peerId: string): string {
-    const agent = this.v2AgentMembers.find((a) => a.id === peerId);
-    if (agent?.projectId) return agent.projectId;
-    return this.v2Conversation?.projectId || '';
+  /** Look up the project ID for an agent (DM peer or thread default agent). */
+  private getAgentProjectId(
+    peerId: string,
+    conv: V2ConversationState | null = this.v2Conversation
+  ): string {
+    if (peerId) {
+      const agent = this.v2AgentMembers.find((a) => a.id === peerId);
+      if (agent?.projectId) return agent.projectId;
+      const liveAgent = stateManager.getAgent(peerId);
+      if (liveAgent?.projectId) return liveAgent.projectId;
+      const hub = agentStore.peek(HUB_AGENTS_QUERY);
+      const hubAgent = hub ? agentIndexOf(hub).get(peerId) : undefined;
+      if (hubAgent?.projectId) return hubAgent.projectId;
+      if (conv?.isDM && conv.peerKind === 'agent' && conv.peerId === peerId && conv.peerProjectId) {
+        return conv.peerProjectId;
+      }
+    }
+    // For a DM, `conv.projectId` is the inherited space/sidebar project (which
+    // may belong to the previously open conversation), so never fall back to it
+    // when the peer agent's own project has not resolved yet.
+    if (conv && !conv.isDM) {
+      return conv.projectId || '';
+    }
+    return '';
   }
 
   /**
@@ -6782,9 +7393,12 @@ export class ScionPageChat extends LitElement {
    * the thread header (when the thread has a default agent). Graph link is
    * omitted when the agent's project can't be resolved.
    */
-  private renderAgentToolbarButtons(agentId: string): TemplateResult | typeof nothing {
+  private renderAgentToolbarButtons(
+    agentId: string,
+    conv: V2ConversationState | null = this.v2Conversation
+  ): TemplateResult | typeof nothing {
     if (!agentId) return nothing;
-    const projectId = this.getAgentProjectId(agentId);
+    const projectId = this.getAgentProjectId(agentId, conv);
     return html`
       <sl-tooltip content="Open terminal">
         <sl-icon-button
@@ -6866,15 +7480,18 @@ export class ScionPageChat extends LitElement {
    */
   private _handlePaletteFooterClick(e: Event): void {
     const btn = e.currentTarget as HTMLElement;
-    // A click is a PointerEvent with its own pointerType in current engines
-    // ('' for one raised by Enter or Space). Only a click that is not one
-    // falls back to the latest pointerdown, and only if it came from a
-    // pointer (detail 0 marks a keyboard click).
+    // A click is a PointerEvent in current engines, but WebKit/iOS Safari
+    // dispatches the compatibility click after a touch tap with
+    // pointerType === 'mouse' (and detail === 1), while older engines use a
+    // MouseEvent with no pointerType. Treat the click as a tap if either the
+    // click itself reports touch/pen, or it is a pointer click (detail > 0)
+    // paired with a touch/pen pointerdown on this button. A subsequent mouse
+    // click overwrites _paletteFooterPointerType on its own pointerdown, and
+    // a keyboard click has detail === 0.
     const clickType = (e as Partial<PointerEvent>).pointerType;
     const byTouch =
-      clickType !== undefined
-        ? isTapPointer(clickType)
-        : (e as MouseEvent).detail > 0 && isTapPointer(this._paletteFooterPointerType);
+      isTapPointer(clickType) ||
+      ((e as MouseEvent).detail > 0 && isTapPointer(this._paletteFooterPointerType));
     this._paletteFooterPointerType = '';
     btn.focus({ preventScroll: true });
     this._paletteOpenByTouch = byTouch;
@@ -6912,6 +7529,15 @@ export class ScionPageChat extends LitElement {
           @dm-select=${this.handleRailDMSelect}
           @reset-view=${this.handleResetView}
           @rail-filter-change=${this.handleRailFilterChange}
+          @conversation-deleting=${this.handleRailConversationDeleting}
+          @conversation-delete-settled=${this.handleRailConversationDeleteSettled}
+          @conversation-deleted=${this.handleRailConversationDeleted}
+          @conversation-archived=${this.handleRailConversationArchived}
+          @conversation-unarchived=${this.handleRailConversationUnarchived}
+          @conversation-read-state-changed=${this.handleRailDMReadStateChanged}
+          @bulk-cleanup-deleting=${this.handleBulkCleanupDeleting}
+          @bulk-cleanup-delete-settled=${this.handleBulkCleanupDeleteSettled}
+          @bulk-cleanup-completed=${this.handleBulkCleanupCompleted}
         ></scion-chat-space-rail>
       `;
     }
@@ -6929,9 +7555,10 @@ export class ScionPageChat extends LitElement {
    * The conversation header steps back to the rail; the members header
    * steps back to the conversation.
    */
-  private renderMobileBackButton(target: 'left' | 'center' = 'left') {
+  private renderMobileBackButton(target: 'left' | 'center' = 'left', slot?: string) {
     return html`
       <sl-icon-button
+        slot=${slot ?? nothing}
         class="mobile-back"
         name="chevron-left"
         label="Back"
@@ -7030,15 +7657,93 @@ export class ScionPageChat extends LitElement {
     }
   }
 
+  /**
+   * Render the right-hand agent context cluster (agent status badge +
+   * project/agent breadcrumb links) immediately left of the terminal icon.
+   * Shared by agent DMs and group conversations with a default agent; omitted
+   * for user DMs and group conversations without a default agent.
+   */
+  private renderHeaderAgentContext(conv: V2ConversationState): TemplateResult | typeof nothing {
+    let agent: ChatAgentMember | undefined;
+    let agentId: string;
+    let agentName: string;
+    let projectId: string;
+    let projectSlug: string;
+
+    if (conv.isDM && conv.peerKind === 'agent') {
+      agentId = conv.peerId || '';
+      agent = agentId ? this.v2AgentMembers.find((a) => a.id === agentId) : undefined;
+      agentName = conv.peerName;
+      projectId = this.getAgentProjectId(agentId, conv);
+      projectSlug = agentId ? this.getAgentProjectSlug(agentId, conv) : '';
+      if (!agentName && !projectSlug) return nothing;
+    } else if (!conv.isDM && conv.defaultAgent) {
+      agent = this.findDefaultAgentMember(conv.defaultAgent);
+      agentId = agent?.id || '';
+      agentName = this.resolveDefaultAgentName(conv.defaultAgent);
+      projectId = this.getAgentProjectId(agentId, conv);
+      projectSlug = this.getAgentProjectSlug(agentId, conv);
+    } else {
+      return nothing;
+    }
+
+    const lowerActivity = (agent?.activity || '').toLowerCase();
+    const badgeStatus = agentMemberBadgeStatus(agent);
+    const suspendedLabel = agent
+      ? suspendedStatusLabel({
+          phase: agent.phase,
+          activity: lowerActivity || undefined,
+          suspendReason: agent.suspendReason,
+        })
+      : undefined;
+
+    const projectHref = projectId ? `/projects/${encodeURIComponent(projectId)}` : '';
+    const agentHref = agentId ? `/agents/${encodeURIComponent(agentId)}` : '';
+
+    return html`
+      <div class="conv-agent-context">
+        ${badgeStatus
+          ? html`<scion-status-badge
+              class="conv-agent-status"
+              status=${badgeStatus}
+              label=${suspendedLabel ?? ''}
+              size="small"
+            ></scion-status-badge>`
+          : nothing}
+        <nav class="conv-agent-breadcrumb" aria-label="Breadcrumb">
+          ${projectSlug
+            ? projectHref
+              ? html`<a class="conv-crumb" href=${projectHref} title=${projectSlug}>
+                  <sl-icon name="folder" aria-hidden="true"></sl-icon>
+                  <span class="conv-text">${projectSlug}</span>
+                </a>`
+              : html`<span class="conv-crumb" title=${projectSlug}>
+                  <sl-icon name="folder" aria-hidden="true"></sl-icon>
+                  <span class="conv-text">${projectSlug}</span>
+                </span>`
+            : nothing}
+          ${projectSlug && agentName
+            ? html`<span class="conv-crumb-sep" aria-hidden="true">/</span>`
+            : nothing}
+          ${agentName
+            ? agentHref
+              ? html`<a class="conv-agent-crumb" href=${agentHref} title=${agentName}>
+                  <sl-icon name="robot" aria-hidden="true"></sl-icon>
+                  <span class="conv-text">${agentName}</span>
+                </a>`
+              : html`<span class="conv-agent-crumb" title=${agentName}>
+                  <sl-icon name="robot" aria-hidden="true"></sl-icon>
+                  <span class="conv-text">${agentName}</span>
+                </span>`
+            : nothing}
+        </nav>
+      </div>
+    `;
+  }
+
   private renderV2Conversation() {
     if (!this.v2Conversation) return nothing;
     const conv = this.v2Conversation;
-
-    // Look up the project slug for agent DMs
-    const agentProjectSlug =
-      conv.isDM && conv.peerKind === 'agent' && conv.peerId
-        ? this.getAgentProjectSlug(conv.peerId)
-        : '';
 
     // The header renders for every open conversation, not only once the name
     // has resolved: on a deep link or reload the name arrives from the topic
@@ -7049,19 +7754,13 @@ export class ScionPageChat extends LitElement {
         ${this.renderMobileBackButton()}
         ${conv.isDM
           ? html`<div class="conv-title">
-              ${conv.peerKind === 'agent' && agentProjectSlug
-                ? html`<span class="conv-crumb" title=${agentProjectSlug}>
-                    <sl-icon name="folder"></sl-icon>
-                    <span class="conv-text">${agentProjectSlug}</span>
-                  </span>`
-                : nothing}
               <span class="conv-name" title=${conv.peerName}>
-                ${conv.peerKind === 'agent'
-                  ? html`<span style="font-size: var(--chat-fs-lg)">🤖</span>`
-                  : html`<sl-icon
+                ${conv.peerKind === 'user'
+                  ? html`<sl-icon
                       name="person"
                       style="font-size: var(--chat-fs-lg); color: var(--scion-text-muted)"
-                    ></sl-icon>`}
+                    ></sl-icon>`
+                  : nothing}
                 <span class="conv-text">${conv.peerName}</span>
               </span>
             </div>`
@@ -7074,36 +7773,72 @@ export class ScionPageChat extends LitElement {
                     </span>
                   </div>`
                 : nothing}
-              ${conv.defaultAgent
-                ? html`
-                    <sl-tooltip
-                      content="Default agent: ${this.resolveDefaultAgentName(conv.defaultAgent)}"
-                    >
-                      <span>🤖</span>
-                    </sl-tooltip>
-                  `
-                : nothing}
             `}
-        <div
-          class="header-actions"
-          style="display: flex; align-items: center; gap: 0.25rem; margin-left: auto;"
-        >
+        ${this.renderHeaderAgentContext(conv)}
+        <div class="header-actions">
           <span class="header-secondary">
             ${conv.isDM && conv.peerKind === 'agent' && conv.peerId
-              ? this.renderAgentToolbarButtons(conv.peerId)
+              ? this.renderAgentToolbarButtons(conv.peerId, conv)
               : nothing}
             ${!conv.isDM && conv.defaultAgent
-              ? this.renderAgentToolbarButtons(this.resolveDefaultAgentId(conv.defaultAgent))
+              ? this.renderAgentToolbarButtons(this.resolveDefaultAgentId(conv.defaultAgent), conv)
               : nothing}
-            <sl-tooltip
-              class="density-toggle"
-              content=${this.density === 'dense' ? 'Comfortable view' : 'Dense view'}
-            >
-              <sl-icon-button
-                name=${this.density === 'dense' ? 'arrows-angle-expand' : 'arrows-angle-contract'}
-                label="Toggle density"
-                @click=${() => this.toggleDensity()}
-              ></sl-icon-button>
+            <sl-tooltip class="density-toggle" content="Display density">
+              <sl-dropdown
+                placement="bottom-end"
+                @sl-show=${(e: Event): void => {
+                  if (e.target !== e.currentTarget) return;
+                  const parent = (e.currentTarget as HTMLElement).parentElement;
+                  if (parent?.localName === 'sl-tooltip') {
+                    const tip = parent as HTMLElement & {
+                      disabled: boolean;
+                      hide?: () => Promise<void>;
+                    };
+                    tip.disabled = true;
+                    void tip.hide?.();
+                  }
+                }}
+                @sl-hide=${(e: Event): void => {
+                  if (e.target !== e.currentTarget) return;
+                  const parent = (e.currentTarget as HTMLElement).parentElement;
+                  if (parent?.localName === 'sl-tooltip') {
+                    const tip = parent as HTMLElement & {
+                      disabled: boolean;
+                      open: boolean;
+                    };
+                    tip.disabled = false;
+                    tip.open = false;
+                  }
+                }}
+              >
+                <sl-icon-button
+                  slot="trigger"
+                  name="arrows-angle-expand"
+                  label="Display density"
+                ></sl-icon-button>
+                <sl-menu
+                  @sl-select=${(e: CustomEvent<{ item?: SlCheckboxMenuItem }>): void => {
+                    const item = e.detail?.item;
+                    const value = item?.getAttribute('value');
+                    if (value === 'dense' || value === 'comfy' || value === 'expanded') {
+                      this.setDensity(value);
+                      syncSingleSelectMenuChecked(item, this.checkedDensity() === value);
+                    }
+                  }}
+                >
+                  ${CHAT_DENSITY_OPTIONS.map(
+                    (opt) => html`
+                      <sl-menu-item
+                        type="checkbox"
+                        value=${opt.value}
+                        ?checked=${this.checkedDensity() === opt.value}
+                      >
+                        ${opt.label}
+                      </sl-menu-item>
+                    `
+                  )}
+                </sl-menu>
+              </sl-dropdown>
             </sl-tooltip>
             ${conv.isDM && conv.peerKind === 'agent'
               ? html`
@@ -7137,26 +7872,63 @@ export class ScionPageChat extends LitElement {
                   </sl-dropdown>
                 `
               : nothing}
-            <sl-dropdown>
-              <sl-tooltip content="Export conversation" slot="trigger">
-                <sl-icon-button name="download" label="Export conversation"></sl-icon-button>
-              </sl-tooltip>
-              <sl-menu>
-                <sl-menu-item @click=${() => this.exportMarkdown()}>
-                  <sl-icon slot="prefix" name="filetype-md"></sl-icon>
-                  Download as Markdown
-                </sl-menu-item>
-                <sl-menu-item @click=${() => this.exportPrint()}>
-                  <sl-icon slot="prefix" name="printer"></sl-icon>
-                  Print / Save as PDF
-                </sl-menu-item>
-                <sl-menu-item @click=${() => void this.exportClipboard()}>
-                  <sl-icon slot="prefix" name="clipboard"></sl-icon>
-                  Copy to clipboard
-                </sl-menu-item>
-              </sl-menu>
-            </sl-dropdown>
+            <sl-tooltip content="Export conversation">
+              <sl-dropdown
+                placement="bottom-end"
+                @sl-show=${(e: Event): void => {
+                  if (e.target !== e.currentTarget) return;
+                  const parent = (e.currentTarget as HTMLElement).parentElement;
+                  if (parent?.localName === 'sl-tooltip') {
+                    const tip = parent as HTMLElement & {
+                      disabled: boolean;
+                      hide?: () => Promise<void>;
+                    };
+                    tip.disabled = true;
+                    void tip.hide?.();
+                  }
+                }}
+                @sl-hide=${(e: Event): void => {
+                  if (e.target !== e.currentTarget) return;
+                  const parent = (e.currentTarget as HTMLElement).parentElement;
+                  if (parent?.localName === 'sl-tooltip') {
+                    const tip = parent as HTMLElement & {
+                      disabled: boolean;
+                      open: boolean;
+                    };
+                    tip.disabled = false;
+                    tip.open = false;
+                  }
+                }}
+              >
+                <sl-icon-button
+                  slot="trigger"
+                  name="download"
+                  label="Export conversation"
+                ></sl-icon-button>
+                <sl-menu>
+                  <sl-menu-item @click=${() => this.exportMarkdown()}>
+                    <sl-icon slot="prefix" name="filetype-md"></sl-icon>
+                    Download as Markdown
+                  </sl-menu-item>
+                  <sl-menu-item @click=${() => this.exportPrint()}>
+                    <sl-icon slot="prefix" name="printer"></sl-icon>
+                    Print / Save as PDF
+                  </sl-menu-item>
+                  <sl-menu-item @click=${() => void this.exportClipboard()}>
+                    <sl-icon slot="prefix" name="clipboard"></sl-icon>
+                    Copy to clipboard
+                  </sl-menu-item>
+                </sl-menu>
+              </sl-dropdown>
+            </sl-tooltip>
           </span>
+          ${this.headerShowsOpenDecisions(conv)
+            ? html`<scion-chat-open-decisions
+                conversationKey=${conv.conversationKey}
+                projectSlug=${conv.projectSlug || conv.projectId}
+                @open-decision-open=${this.handleOpenDecisionOpen}
+              ></scion-chat-open-decisions>`
+            : nothing}
           ${this.headerShowsStars(conv)
             ? html`<scion-chat-starred-list
                 conversationKey=${conv.conversationKey}
@@ -7191,6 +7963,7 @@ export class ScionPageChat extends LitElement {
             <scion-chat-thread
               conversationKey=${conv.conversationKey}
               projectId=${conv.projectId}
+              projectName=${conv.projectSlug || ''}
               threadName=${conv.threadName}
               .defaultAgent=${conv.defaultAgent}
               ?isDM=${conv.isDM}
@@ -7202,6 +7975,10 @@ export class ScionPageChat extends LitElement {
               .agents=${this.getAgentsFromMembers()}
               .restoreScrollAnchor=${this.scrollRestoreFor(conv.conversationKey)}
               .messageFilter=${this.centerMessageFilter}
+              ?archived=${Boolean(conv.archivedAt)}
+              ?unarchiving=${this.unarchivingConversation}
+              @unarchive-conversation=${this.handleBannerUnarchive}
+              @chat-message-sent=${this.handleThreadMessageSent}
               @chat-message-filter-change=${this.handleMessageFilterChange}
               @chat-star-open=${this.handleStarOpen}
               @scroll-restore-consumed=${this.handleScrollRestoreConsumed}
@@ -7224,13 +8001,44 @@ export class ScionPageChat extends LitElement {
   }
 
   /**
-   * Whether the header shows the starred-messages button: the experiment is
-   * on and the conversation supports stars (threads and both DM kinds). It
-   * sits in the always-visible action area, not the secondary span.
+   * Whether the header shows the open-decisions button: `web.decisions` is on
+   * and the conversation can hold decisions (topics and agent DMs; never
+   * user-to-user DMs). Always visible when shown, just before the star.
+   */
+  private headerShowsOpenDecisions(conv: V2ConversationState): boolean {
+    if (!decisionsEnabled() || !conv.conversationKey) return false;
+    return !conv.isDM || conv.peerKind === 'agent';
+  }
+
+  /**
+   * Whether the header shows the starred-messages button: the conversation
+   * supports stars (threads and both DM kinds). It sits in the
+   * always-visible action area, not the secondary span.
    */
   private headerShowsStars(conv: V2ConversationState): boolean {
-    return starredMessagesEnabled() && conversationSupportsStars(conv.conversationKey);
+    return conversationSupportsStars(conv.conversationKey);
   }
+
+  /**
+   * Jumps to `messageId` in the currently open conversation, exiting search
+   * and the starred-only filter if active. Shared by the starred-messages list
+   * and the open-decisions list.
+   */
+  private async jumpToMessage(messageId: string): Promise<void> {
+    this.v2SearchActive = false;
+    await this.updateComplete;
+    const thread = this.threadElement();
+    if (this.centerMessageFilter) thread?.openInFullContext(messageId);
+    else void thread?.scrollToMessageById(messageId, true, true);
+  }
+
+  /** An open-decisions header entry was chosen: jump to its prompt message. */
+  private handleOpenDecisionOpen = (e: CustomEvent<OpenDecisionOpenDetail>): void => {
+    const messageId = e.detail?.messageId;
+    if (!messageId) return;
+    ++this.starJumpSeq;
+    void this.jumpToMessage(messageId);
+  };
 
   /** Bumped by every header star jump; a newer jump supersedes older ones. */
   private starJumpSeq = 0;
@@ -7288,12 +8096,7 @@ export class ScionPageChat extends LitElement {
     }
     this.v2SearchActive = false;
     if (item.conversationKey === this.v2Conversation?.conversationKey) {
-      await this.updateComplete;
-      // A header entry always opens the message in the full conversation,
-      // also from the starred-only center.
-      const thread = this.threadElement();
-      if (this.centerMessageFilter) thread?.openInFullContext(item.messageId);
-      else void thread?.scrollToMessageById(item.messageId, true, true);
+      await this.jumpToMessage(item.messageId);
       return;
     }
     navigateTo(item.permalink);
@@ -7311,32 +8114,25 @@ export class ScionPageChat extends LitElement {
 
   /**
    * The center message filter the current URL asks for, if it may apply:
-   * only on a conversation route and only while the experiment is on.
+   * only on a conversation route.
    */
   private urlMessageFilter(): ChatMessageFilter {
     const requested = messageFilterFromSearch(window.location.search);
     if (!requested) return '';
     const path = stripBasePath(window.location.pathname);
-    return isChatConversationPath(path) && starredMessagesEnabled() ? requested : '';
+    return isChatConversationPath(path) ? requested : '';
   }
 
   /**
    * Take the center message filter from the URL. A filter on a route that
-   * is not one conversation, or while the experiment is off, is dropped
-   * from the URL in place, so it is never carried on to another route;
-   * while the experiment is off a notice says the full history is shown.
+   * is not one conversation is dropped from the URL in place, so it is
+   * never carried on to another route.
    */
   private syncMessageFilterFromUrl(): void {
     const filter = this.urlMessageFilter();
     if (this.centerMessageFilter !== filter) this.centerMessageFilter = filter;
     if (filter || !messageFilterFromSearch(window.location.search)) return;
     const path = stripBasePath(window.location.pathname);
-    // On a conversation route the filter was dropped because the
-    // experiment is off: say so, so the full history is not taken for the
-    // starred messages, before the URL changes.
-    if (isChatConversationPath(path)) {
-      showToast('Starred messages are not available. Showing all messages.', 'warning');
-    }
     const search = searchWithMessageFilter(window.location.search, '');
     window.history.replaceState(
       window.history.state,
@@ -7356,7 +8152,7 @@ export class ScionPageChat extends LitElement {
     const detail = (e as CustomEvent<MessageFilterChangeDetail>).detail;
     const path = stripBasePath(window.location.pathname);
     if (!detail || !isChatConversationPath(path)) return;
-    const filter = detail.filter === 'starred' && starredMessagesEnabled() ? 'starred' : '';
+    const filter = detail.filter === 'starred' ? 'starred' : '';
     const search = searchWithMessageFilter(window.location.search, filter);
     const hash = detail.messageId ? `#msg-${encodeURIComponent(detail.messageId)}` : '';
     ++this._userNavSeq;
@@ -7395,10 +8191,10 @@ export class ScionPageChat extends LitElement {
         : !conv.isDM && conv.defaultAgent
           ? this.resolveDefaultAgentId(conv.defaultAgent)
           : '';
-    let count = 3; // export, search, members
+    let count = 4; // density, export, search, members
+    if (this.headerShowsOpenDecisions(conv)) count += 1; // open decisions
     if (this.headerShowsStars(conv)) count += 1; // starred messages
-    if (agentId) count += this.getAgentProjectId(agentId) ? 2 : 1; // terminal, graph
-    if (!this.isMobileLayout) count += 1; // density
+    if (agentId) count += this.getAgentProjectId(agentId, conv) ? 2 : 1; // terminal, graph
     if (conv.isDM && conv.peerKind === 'agent') count += 1; // promote
     if (conv.isDM) count += 1; // mute
     if (conv.projectId) count += 1; // options
@@ -7440,7 +8236,7 @@ export class ScionPageChat extends LitElement {
         run: () => openTerminal(agentId),
         href: terminalHref(agentId),
       });
-      const agentProjectId = this.getAgentProjectId(agentId);
+      const agentProjectId = this.getAgentProjectId(agentId, conv);
       if (agentProjectId) {
         actions.push({
           id: 'graph',
@@ -7451,13 +8247,15 @@ export class ScionPageChat extends LitElement {
         });
       }
     }
-    // Density has no effect in the mobile layout (see the media rule).
-    if (!this.isMobileLayout) {
+    const activeDensity = this.checkedDensity();
+    for (const opt of CHAT_DENSITY_OPTIONS) {
+      const checked = activeDensity === opt.value;
       actions.push({
-        id: 'density',
-        label: this.density === 'dense' ? 'Comfortable view' : 'Dense view',
-        icon: this.density === 'dense' ? 'arrows-angle-expand' : 'arrows-angle-contract',
-        run: () => this.toggleDensity(),
+        id: `density-${opt.value}`,
+        label: `Density: ${opt.label}`,
+        icon: checked ? 'check-lg' : opt.icon,
+        checked,
+        run: () => this.setDensity(opt.value),
       });
     }
     if (conv.isDM && conv.peerKind === 'agent') {
@@ -7590,22 +8388,43 @@ export class ScionPageChat extends LitElement {
           label="More actions"
         ></sl-icon-button>
         <sl-menu
-          @sl-select=${(e: CustomEvent<{ item?: HTMLElement }>): void => {
-            const id = e.detail?.item?.getAttribute('value');
-            if (id) this.runHeaderMoreAction(id);
+          @sl-select=${(e: CustomEvent<{ item?: SlCheckboxMenuItem }>): void => {
+            const item = e.detail?.item;
+            const id = item?.getAttribute('value');
+            if (id) {
+              this.runHeaderMoreAction(id);
+              if (item?.getAttribute('type') === 'checkbox') {
+                const updated = this.v2Conversation
+                  ? this.headerMoreActions(this.v2Conversation).find((a) => a.id === id)
+                  : undefined;
+                syncSingleSelectMenuChecked(item, updated?.checked === true);
+              }
+            }
           }}
         >
-          ${this.headerMoreActions(conv).map(
-            (a) => html`
-              <sl-menu-item
-                value=${a.id}
-                @click=${(e: MouseEvent): void => this.openHeaderMoreInNewTab(e, a.href)}
-                @auxclick=${(e: MouseEvent): void => this.openHeaderMoreInNewTab(e, a.href)}
-              >
-                <sl-icon slot="prefix" name=${a.icon}></sl-icon>
-                ${a.label}
-              </sl-menu-item>
-            `
+          ${this.headerMoreActions(conv).map((a) =>
+            a.checked !== undefined
+              ? html`
+                  <sl-menu-item
+                    type="checkbox"
+                    ?checked=${a.checked}
+                    value=${a.id}
+                    @click=${(e: MouseEvent): void => this.openHeaderMoreInNewTab(e, a.href)}
+                    @auxclick=${(e: MouseEvent): void => this.openHeaderMoreInNewTab(e, a.href)}
+                  >
+                    ${a.label}
+                  </sl-menu-item>
+                `
+              : html`
+                  <sl-menu-item
+                    value=${a.id}
+                    @click=${(e: MouseEvent): void => this.openHeaderMoreInNewTab(e, a.href)}
+                    @auxclick=${(e: MouseEvent): void => this.openHeaderMoreInNewTab(e, a.href)}
+                  >
+                    <sl-icon slot="prefix" name=${a.icon}></sl-icon>
+                    ${a.label}
+                  </sl-menu-item>
+                `
           )}
         </sl-menu>
       </sl-dropdown>

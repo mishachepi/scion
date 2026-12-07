@@ -34,9 +34,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var (
-	tokenOutputJSON bool
-)
+var ()
 
 // hubTokenCmd is the parent command for user access token operations.
 var hubTokenCmd = &cobra.Command{
@@ -240,11 +238,13 @@ Boundary (--boundary):
 
 Scopes are restrictions, not grants: selecting a scope limits what the
 token may ever do, but access to any specific target is still checked on
-every request against your current authority there. For agent:attach,
-that means your own agents and their descendants. For agent:port_access,
-it also includes agents in projects where your role grants
-agent.port_access (project owners and admins). Either is checked per
-agent, not enumerated when you select the scope. Run
+every request against your current authority there. With the built-in
+project roles, agent:attach reaches only your own agents and their
+descendants (though a system-scope super-admin binding or a custom
+project role granting agent.attach also authorizes it). For
+agent:port_access, it also includes agents in projects where your role
+grants agent.port_access (project owners and admins). Either is checked
+per agent, not enumerated when you select the scope. Run
 "scion hub token scopes --project <project>" (or "--boundary hub") to see
 which scopes you may currently select and why.
 
@@ -372,9 +372,6 @@ func init() {
 
 	hubTokenCreateCmd.Flags().StringArrayVar(&tokenCreateScopes, "scopes", nil, "Scope to grant (required, repeatable; also accepts a comma-separated list)")
 	hubTokenCreateCmd.Flags().StringVar(&tokenCreateExpires, "expires", "", "Expiry: "+expiryAcceptedForms+" (default: 90d)")
-	// --json was checked in runTokenCreate but never registered here, so it
-	// silently fell back to text output. Register it explicitly.
-	hubTokenCreateCmd.Flags().BoolVar(&tokenOutputJSON, "json", false, "Output in JSON format")
 	// E.1 descriptive credential metadata: optional, bounded, immutable
 	// after issuance (there is no update command). Requires a hub connection,
 	// like the rest of `scion hub token`.
@@ -384,14 +381,12 @@ func init() {
 	_ = hubTokenCreateCmd.MarkFlagRequired("name")
 	_ = hubTokenCreateCmd.MarkFlagRequired("scopes")
 
-	hubTokenListCmd.Flags().BoolVar(&tokenOutputJSON, "json", false, "Output in JSON format")
 	hubTokenListCmd.Flags().StringVar(&tokenListProject, "project", "", "Show only project tokens of this project (name or ID); never matches hub tokens")
 	hubTokenListCmd.Flags().StringVar(&tokenListBoundary, "boundary", "", "Show only tokens of this boundary: project or hub")
 	hubTokenListCmd.Flags().BoolVar(&tokenListWide, "wide", false, "Also show each token's purpose")
 
 	hubTokenScopesCmd.Flags().StringVar(&tokenScopesProject, "project", "", "Project name or ID to compute mint eligibility for (project boundary)")
 	hubTokenScopesCmd.Flags().StringVar(&tokenScopesBoundary, "boundary", "", "Boundary to compute mint eligibility for: project (needs --project) or hub (no --project)")
-	hubTokenScopesCmd.Flags().BoolVar(&tokenOutputJSON, "json", false, "Output in JSON format")
 }
 
 // Token boundary kinds accepted by --boundary.
@@ -497,7 +492,7 @@ func runTokenCreate(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to create token: %w", err)
 	}
 
-	if tokenOutputJSON {
+	if isJSONOutput() {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		return enc.Encode(resp)
@@ -558,7 +553,7 @@ func runTokenList(cmd *cobra.Command, args []string) error {
 
 	items := filterTokens(resp.Items, tokenListBoundary, projectID)
 
-	if tokenOutputJSON {
+	if isJSONOutput() {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		return enc.Encode(map[string]interface{}{"items": items})
@@ -750,7 +745,7 @@ func runTokenScopes(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to list scopes: %w", err)
 	}
 
-	if tokenOutputJSON {
+	if isJSONOutput() {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		return enc.Encode(resp)

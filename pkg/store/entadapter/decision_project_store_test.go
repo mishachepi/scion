@@ -54,12 +54,12 @@ func TestProjectDecisionStore_OpenPromptsAndReadableChatKeys(t *testing.T) {
 	setMsgID := uuid.New().String()
 	setRes, err := cs.CreateDecisionPrompt(ctx, &store.DecisionPromptInput{
 		Message: &store.Message{
-			ID:        setMsgID,
-			ProjectID: projectID,
-			Sender:    "agent:release-bot",
-			SenderID:  agent1,
-			Recipient: "group:topic",
-			ThreadID:  topicRelease,
+			ID:             setMsgID,
+			ProjectID:      projectID,
+			Sender:         "agent:release-bot",
+			SenderID:       agent1,
+			Recipient:      "group:topic",
+			ConversationID: ensureTestConversationForChatKey(t, cs, projectID, topicRelease),
 		},
 		AskerAgentID:   agent1,
 		AskerAgentName: "release-bot",
@@ -76,7 +76,6 @@ func TestProjectDecisionStore_OpenPromptsAndReadableChatKeys(t *testing.T) {
 		Sender:    "user:alice@example.com",
 		SenderID:  aliceID,
 		Recipient: "group:topic",
-		ThreadID:  topicRelease,
 		Msg:       "yes to RC",
 	}))
 	_, err = cs.RecordInterpretedAnswers(ctx, &store.RecordInterpretedInput{
@@ -90,13 +89,13 @@ func TestProjectDecisionStore_OpenPromptsAndReadableChatKeys(t *testing.T) {
 			{Key: "D1", ChoiceID: "yes"},
 		},
 		ResponseMessage: &store.Message{
-			ID:        uuid.New().String(),
-			ProjectID: projectID,
-			Sender:    "agent:release-bot",
-			SenderID:  agent1,
-			Recipient: "group:topic",
-			ThreadID:  topicRelease,
-			Msg:       "Interpreted D1=Yes",
+			ID:             uuid.New().String(),
+			ProjectID:      projectID,
+			Sender:         "agent:release-bot",
+			SenderID:       agent1,
+			Recipient:      "group:topic",
+			ConversationID: ensureTestConversationForChatKey(t, cs, projectID, topicRelease),
+			Msg:            "Interpreted D1=Yes",
 		},
 	})
 	require.NoError(t, err)
@@ -193,7 +192,6 @@ func TestProjectDecisionStore_AnswersPaginationFiltersAndFacets(t *testing.T) {
 		Sender:    "user:alice@example.com",
 		SenderID:  aliceID,
 		Recipient: "group:topic",
-		ThreadID:  topicRelease,
 		Msg:       "looks good, yes",
 	}))
 	interpRes, err := cs.RecordInterpretedAnswers(ctx, &store.RecordInterpretedInput{
@@ -205,12 +203,12 @@ func TestProjectDecisionStore_AnswersPaginationFiltersAndFacets(t *testing.T) {
 		Surface:              store.DecisionSurfaceSlack,
 		Answers:              []store.InterpretedAnswerPair{{Key: "D9", ChoiceID: "yes"}},
 		ResponseMessage: &store.Message{
-			ID:        uuid.New().String(),
-			ProjectID: projectID,
-			Sender:    "agent:release-bot",
-			Recipient: "group:topic",
-			ThreadID:  topicRelease,
-			Msg:       "Interpreted Yes",
+			ID:             uuid.New().String(),
+			ProjectID:      projectID,
+			Sender:         "agent:release-bot",
+			Recipient:      "group:topic",
+			ConversationID: ensureTestConversationForChatKey(t, cs, projectID, topicRelease),
+			Msg:            "Interpreted Yes",
 		},
 	})
 	require.NoError(t, err)
@@ -230,7 +228,6 @@ func TestProjectDecisionStore_AnswersPaginationFiltersAndFacets(t *testing.T) {
 			ProjectID: projectID,
 			Sender:    "user:alice@example.com",
 			Recipient: "agent:release-bot",
-			ThreadID:  topicRelease,
 			Msg:       "Actually No",
 		},
 	})
@@ -251,7 +248,6 @@ func TestProjectDecisionStore_AnswersPaginationFiltersAndFacets(t *testing.T) {
 			ProjectID: projectID,
 			Sender:    "user:bob@example.com",
 			Recipient: "agent:release-bot",
-			ThreadID:  topicRelease,
 			Msg:       "Yes",
 		},
 	})
@@ -266,7 +262,6 @@ func TestProjectDecisionStore_AnswersPaginationFiltersAndFacets(t *testing.T) {
 		Sender:    "user:alice@example.com",
 		SenderID:  aliceID,
 		Recipient: "group:topic",
-		ThreadID:  topicRelease,
 		Msg:       "D11 is no",
 	}))
 	unconfInterpRes, err := cs.RecordInterpretedAnswers(ctx, &store.RecordInterpretedInput{
@@ -278,12 +273,12 @@ func TestProjectDecisionStore_AnswersPaginationFiltersAndFacets(t *testing.T) {
 		Surface:              store.DecisionSurfaceSlack,
 		Answers:              []store.InterpretedAnswerPair{{Key: "D11", ChoiceID: "no"}},
 		ResponseMessage: &store.Message{
-			ID:        uuid.New().String(),
-			ProjectID: projectID,
-			Sender:    "agent:release-bot",
-			Recipient: "group:topic",
-			ThreadID:  topicRelease,
-			Msg:       "Interpreted D11 No",
+			ID:             uuid.New().String(),
+			ProjectID:      projectID,
+			Sender:         "agent:release-bot",
+			Recipient:      "group:topic",
+			ConversationID: ensureTestConversationForChatKey(t, cs, projectID, topicRelease),
+			Msg:            "Interpreted D11 No",
 		},
 	})
 	require.NoError(t, err)
@@ -303,7 +298,6 @@ func TestProjectDecisionStore_AnswersPaginationFiltersAndFacets(t *testing.T) {
 			ProjectID: projectID,
 			Sender:    "user:alice@example.com",
 			Recipient: "agent:secret-bot",
-			ThreadID:  dmAlice,
 			Msg:       "Yes",
 		},
 	})
@@ -468,13 +462,13 @@ func TestProjectDecisionStore_MadeFoldConfirmDismissReplaceAndFacets(t *testing.
 		msgID := uuid.New().String()
 		res, err := cs.CreateDecisionPrompt(ctx, &store.DecisionPromptInput{
 			Message: &store.Message{
-				ID:        msgID,
-				ProjectID: projectID,
-				Sender:    "agent:fold-bot",
-				SenderID:  agentID,
-				Recipient: "group:topic",
-				ThreadID:  topic,
-				CreatedAt: base.Add(-10 * time.Minute),
+				ID:             msgID,
+				ProjectID:      projectID,
+				Sender:         "agent:fold-bot",
+				SenderID:       agentID,
+				Recipient:      "group:topic",
+				ConversationID: ensureTestConversationForChatKey(t, cs, projectID, topic),
+				CreatedAt:      base.Add(-10 * time.Minute),
 			},
 			AskerAgentID:   agentID,
 			AskerAgentName: "fold-bot",
@@ -501,7 +495,7 @@ func TestProjectDecisionStore_MadeFoldConfirmDismissReplaceAndFacets(t *testing.
 		replyID := uuid.New().String()
 		require.NoError(t, cs.CreateMessage(ctx, &store.Message{
 			ID: replyID, ProjectID: projectID, Sender: "user:" + userID, SenderID: userID,
-			Recipient: "group:topic", ThreadID: topic, Msg: choiceID, CreatedAt: base.Add(-8 * time.Minute),
+			Recipient: "group:topic", Msg: choiceID, CreatedAt: base.Add(-8 * time.Minute),
 		}))
 		res, err := cs.RecordInterpretedAnswers(ctx, &store.RecordInterpretedInput{
 			InterpretedByAgentID: agentID,
@@ -512,7 +506,7 @@ func TestProjectDecisionStore_MadeFoldConfirmDismissReplaceAndFacets(t *testing.
 			Answers:              []store.InterpretedAnswerPair{{Key: key, ChoiceID: choiceID}},
 			ResponseMessage: &store.Message{
 				ID: uuid.New().String(), ProjectID: projectID, Sender: "agent:fold-bot", SenderID: agentID,
-				Recipient: "group:topic", ThreadID: topic, Msg: "interpreted", CreatedAt: base.Add(-7 * time.Minute),
+				Recipient: "group:topic", Msg: "interpreted", CreatedAt: base.Add(-7 * time.Minute),
 			},
 		})
 		require.NoError(t, err)
@@ -563,7 +557,7 @@ func TestProjectDecisionStore_MadeFoldConfirmDismissReplaceAndFacets(t *testing.
 		Surface:   store.DecisionSurfaceDecisionsPage,
 		Now:       func() time.Time { return base },
 		ResponseMessage: &store.Message{
-			ID: uuid.New().String(), ProjectID: projectID, Sender: "user:bob", Recipient: "agent:fold-bot", ThreadID: topic, Msg: "dismissed",
+			ID: uuid.New().String(), ProjectID: projectID, Sender: "user:bob", Recipient: "agent:fold-bot", Msg: "dismissed",
 		},
 	})
 	require.NoError(t, err)
@@ -591,7 +585,9 @@ func TestProjectDecisionStore_MadeFoldConfirmDismissReplaceAndFacets(t *testing.
 	require.NoError(t, err)
 
 	// (f) Facet exclusion check: Charlie only appears on a superseded agent_interpreted row
-	// whose direct sibling had its user cleared (simulating user deletion or divergence on the direct row).
+	// whose direct sibling had its user cleared (simulating an older-binary/diverged direct row).
+	// Also mark the direct row facet_indexed=false so the fallback probe runs first, then
+	// verify the summary-backed path matches after re-indexing.
 	_, facetRowID := seedPrompt("K-FACET", "Facet check?", "pg", false)
 	_ = recordInterpreted("K-FACET", "pg", charlieID, "Charlie")
 	facetDirectAns, _, err := cs.RecordAnswer(ctx, &store.RecordAnswerInput{
@@ -608,7 +604,7 @@ func TestProjectDecisionStore_MadeFoldConfirmDismissReplaceAndFacets(t *testing.
 	})
 	require.NoError(t, err)
 	_, err = cs.DB().ExecContext(ctx,
-		rebindForDialect(cs.Dialect(), "UPDATE decision_answers SET answered_by_user_id = NULL WHERE id = ?"),
+		rebindForDialect(cs.Dialect(), "UPDATE decision_answers SET answered_by_user_id = NULL, facet_indexed = false WHERE id = ?"),
 		facetDirectAns.ID)
 	require.NoError(t, err)
 
@@ -689,14 +685,31 @@ func TestProjectDecisionStore_MadeFoldConfirmDismissReplaceAndFacets(t *testing.
 	require.NoError(t, err)
 	assert.ElementsMatch(t, []string{unconfInterp.ID, replV1Interp.ID}, answerIDs(interpFiltered))
 
-	// ListDecisionFacets excludes superseded interpreted rows from answerers facet (Charlie is absent).
-	_, facetAnswerers, _, err := cs.ListDecisionFacets(ctx, []string{projectID}, []string{topic})
-	require.NoError(t, err)
-	answererIDs := make([]string, 0, len(facetAnswerers))
-	for _, a := range facetAnswerers {
-		answererIDs = append(answererIDs, a.ID)
+	// ListDecisionFacets excludes superseded interpreted rows from answerers facet (Charlie is absent)
+	// on both the legacy fallback path (while facet_indexed=false) and the summary-backed path.
+	assertAnswerersExcludeCharlie := func(t *testing.T, label string) {
+		t.Helper()
+		_, facetAnswerers, _, err := cs.ListDecisionFacets(ctx, []string{projectID}, []string{topic})
+		require.NoError(t, err, label)
+		answererIDs := make([]string, 0, len(facetAnswerers))
+		for _, a := range facetAnswerers {
+			answererIDs = append(answererIDs, a.ID)
+		}
+		assert.ElementsMatch(t, []string{aliceID, bobID}, answererIDs, label)
 	}
-	assert.ElementsMatch(t, []string{aliceID, bobID}, answererIDs)
+	assertAnswerersExcludeCharlie(t, "legacy fallback path")
+
+	// Rebuild summary from scratch via the facet indexer so the summary-backed
+	// path is exercised with the exact same DB state (superseded interpreted row
+	// still naming Charlie, direct sibling with NULL user).
+	_, err = cs.DB().ExecContext(ctx, "DELETE FROM decision_facet_entries")
+	require.NoError(t, err)
+	_, err = cs.DB().ExecContext(ctx, "UPDATE decisions SET facet_indexed = false")
+	require.NoError(t, err)
+	_, err = cs.DB().ExecContext(ctx, "UPDATE decision_answers SET facet_indexed = false")
+	require.NoError(t, err)
+	drainDecisionIndex(t, ctx, cs, 50)
+	assertAnswerersExcludeCharlie(t, "summary-backed path")
 }
 
 func TestProjectDecisionStore_MadeFoldOtherTextSearchAndPreviousOtherText(t *testing.T) {
@@ -714,13 +727,13 @@ func TestProjectDecisionStore_MadeFoldOtherTextSearchAndPreviousOtherText(t *tes
 	base := time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)
 	promptRes, err := cs.CreateDecisionPrompt(ctx, &store.DecisionPromptInput{
 		Message: &store.Message{
-			ID:        uuid.New().String(),
-			ProjectID: projectID,
-			Sender:    "agent:fold-bot",
-			SenderID:  agentID,
-			Recipient: "group:topic",
-			ThreadID:  topic,
-			CreatedAt: base.Add(-10 * time.Minute),
+			ID:             uuid.New().String(),
+			ProjectID:      projectID,
+			Sender:         "agent:fold-bot",
+			SenderID:       agentID,
+			Recipient:      "group:topic",
+			ConversationID: ensureTestConversationForChatKey(t, cs, projectID, topic),
+			CreatedAt:      base.Add(-10 * time.Minute),
 		},
 		AskerAgentID:   agentID,
 		AskerAgentName: "fold-bot",
@@ -737,7 +750,7 @@ func TestProjectDecisionStore_MadeFoldOtherTextSearchAndPreviousOtherText(t *tes
 	srcMsgID := uuid.New().String()
 	require.NoError(t, cs.CreateMessage(ctx, &store.Message{
 		ID: srcMsgID, ProjectID: projectID, Sender: "user:alice", SenderID: aliceID,
-		Recipient: "group:topic", ThreadID: topic, Msg: "use canary-only-unique", CreatedAt: base.Add(-5 * time.Minute),
+		Recipient: "group:topic", Msg: "use canary-only-unique", CreatedAt: base.Add(-5 * time.Minute),
 	}))
 	interpRes, err := cs.RecordInterpretedAnswers(ctx, &store.RecordInterpretedInput{
 		InterpretedByAgentID: agentID,

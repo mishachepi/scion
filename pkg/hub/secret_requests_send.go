@@ -64,6 +64,13 @@ func (s *Server) validateAgentSecretWriteConstraints(w http.ResponseWriter, ctx 
 			return false
 		}
 	}
+	if secretType == store.SecretTypeOnDemand && target != "" && target != key {
+		ValidationError(w, "target is not supported for on_demand secrets", map[string]interface{}{
+			"field": "target",
+			"value": target,
+		})
+		return false
+	}
 	if secretType == store.SecretTypeFile {
 		if err := messages.ValidateSecretRequestFileTarget(target); err != nil {
 			ValidationError(w, err.Error(), map[string]interface{}{
@@ -73,10 +80,16 @@ func (s *Server) validateAgentSecretWriteConstraints(w http.ResponseWriter, ctx 
 			return false
 		}
 	}
+	if !s.validateReservedTelemetrySecret(w, store.ScopeAgent, key, secretType, effectiveTarget) {
+		return false
+	}
 	if rejectSystemOneReservedSecretWrite(w, key) {
 		return false
 	}
 	if rejectWebhookEndpointReservedSecretWrite(w, key) {
+		return false
+	}
+	if rejectJiraReservedSecretWrite(w, key) {
 		return false
 	}
 	if s.refuseInternalSecretMutation(w, ctx, key, store.ScopeAgent, agentID) {
@@ -101,7 +114,7 @@ func (s *Server) prepareSecretRequestSend(w http.ResponseWriter, ctx context.Con
 			map[string]interface{}{"experiment": experiments.AgentSecrets})
 		return nil, false
 	}
-	if req.Decisions != nil || req.DecisionsUpdate || req.Choices != nil || req.ChoicesUpdate {
+	if req.Decisions != nil || req.DecisionsUpdate {
 		ValidationError(w, "cannot combine secret_requests with decisions in the same message",
 			map[string]interface{}{"field": "secret_requests"})
 		return nil, false
@@ -262,22 +275,14 @@ func (s *Server) publishReplacedSecretRequests(ctx context.Context, res *store.S
 	if res == nil {
 		return
 	}
+	hinted := make(map[string]struct{})
 	for _, cr := range res.Requests {
 		if cr.Replaced == nil || cr.Replaced.ID == "" {
 			continue
 		}
 		old := cr.Replaced
-		chatKey := old.ChatKey
-		if chatKey == "" {
-			if prompt, err := s.store.GetMessage(ctx, old.MessageID); err == nil && prompt != nil {
-				chatKey = prompt.ThreadID
-			}
-		}
-		if chatKey == "" {
-			continue
-		}
-		view := secretRequestView(old, cr.Row)
-		s.publishActionUpdated(msgaction.KindSecretRequest, old.ProjectID, old.MessageID, chatKey, view)
+		chatKey := s.publishSecretRequestRowUpdated(ctx, old, cr.Row)
+		s.publishSecretRequestsDMHintsOnce(ctx, hinted, old.MessageID, chatKey)
 	}
 }
 
@@ -339,6 +344,28 @@ func (s *Server) emitSecretRequestSendAudit(ctx context.Context, res *store.Secr
 				ActorID:       old.AgentID,
 				Details:       oldDetails,
 				Timestamp:     row.CreatedAt,
+			})
+		} else if cr.Replaced != nil && cr.ReplacedExpired && cr.Replaced.Status == store.SecretRequestStatusExpired {
+			old := cr.Replaced
+			oldDetails := map[string]string{
+				"secret_type": old.SecretType,
+			}
+			if old.Target != "" {
+				oldDetails["target"] = old.Target
+			}
+			s.emitMessageActionEvent(ctx, &MessageActionEvent{
+				Kind:      msgaction.KindSecretRequest,
+				EventType: MessageActionEventExpired,
+				RowID:     old.ID,
+				MessageID: old.MessageID,
+				ProjectID: old.ProjectID,
+				AgentID:   old.AgentID,
+				AgentName: old.AgentName,
+				Key:       old.Key,
+				Version:   old.Version,
+				ActorKind: MessageActionActorHub,
+				Details:   oldDetails,
+				Timestamp: row.CreatedAt,
 			})
 		}
 	}

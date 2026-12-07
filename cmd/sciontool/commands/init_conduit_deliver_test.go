@@ -75,16 +75,21 @@ func TestConduitDeliverOptions(t *testing.T) {
 	hasTmux := func(string) (string, error) { return "/usr/bin/tmux", nil }
 	noTmux := func(string) (string, error) { return "", errors.New("not found") }
 	u := conduit.PTYUser{UID: 1000, GID: 1000, Username: "scion"}
-	if conduitDeliverOptions(withFlag, hasTmux, scionTmux, u) == nil {
+	got := conduitDeliverOptions(withFlag, hasTmux, scionTmux, u, "/home/scion")
+	if got == nil {
 		t.Fatal("not registered with flag, tmux and the scion session")
 	}
-	if conduitDeliverOptions(noFlag, hasTmux, scionTmux, u) != nil {
+	if got.AgentInfoPath != "/home/scion/agent-info.json" || got.FileOwnerUID != 1000 || got.FileOwnerGID != 1000 {
+		t.Fatalf("DeliverOptions identity = {AgentInfoPath:%q UID:%d GID:%d}, want /home/scion/agent-info.json 1000:1000",
+			got.AgentInfoPath, got.FileOwnerUID, got.FileOwnerGID)
+	}
+	if conduitDeliverOptions(noFlag, hasTmux, scionTmux, u, "/home/scion") != nil {
 		t.Fatal("registered without the launch flag")
 	}
-	if conduitDeliverOptions(withFlag, noTmux, scionTmux, u) != nil {
+	if conduitDeliverOptions(withFlag, noTmux, scionTmux, u, "/home/scion") != nil {
 		t.Fatal("registered without tmux")
 	}
-	if conduitDeliverOptions(withFlag, hasTmux, []string{"claude"}, u) != nil {
+	if conduitDeliverOptions(withFlag, hasTmux, []string{"claude"}, u, "/home/scion") != nil {
 		t.Fatal("registered without the scion tmux session")
 	}
 }
@@ -159,7 +164,7 @@ func TestPortForwardingConduitDeliver(t *testing.T) {
 	}
 	rr.mu.Lock()
 	defer rr.mu.Unlock()
-	if len(rr.calls) != 4 || rr.calls[2][1] != "paste-buffer" {
+	if len(rr.calls) != 5 || rr.calls[3][1] != "paste-buffer" {
 		t.Fatalf("calls = %v", rr.calls)
 	}
 }

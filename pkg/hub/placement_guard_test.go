@@ -44,8 +44,10 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/conduit/grant"
 	"github.com/GoogleCloudPlatform/scion/pkg/conduit/router"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/hubstorefakes"
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/transfer/bundle"
 )
 
 // --- helpers -----------------------------------------------------------------
@@ -143,9 +145,35 @@ func (c *countingBrokerClient) ExecuteKeys(context.Context, string, string, stri
 	return agentkeys.BrokerResult{}, errCountingClient
 }
 
+func (c *countingBrokerClient) PrecheckMoveBundle(context.Context, string, string, string, string, *api.MoveBundlePrecheckRequest) (*api.MoveBundlePrecheckResponse, error) {
+	c.record("PrecheckMoveBundle")
+	return nil, errCountingClient
+}
+
+func (c *countingBrokerClient) StartMoveBundleExport(context.Context, string, string, string, string, *api.MoveBundleExportRequest) (*api.MoveBundleJobStatus, error) {
+	c.record("StartMoveBundleExport")
+	return nil, errCountingClient
+}
+
+func (c *countingBrokerClient) GetMoveBundleExportStatus(context.Context, string, string, string, string, string) (*api.MoveBundleJobStatus, error) {
+	c.record("GetMoveBundleExportStatus")
+	return nil, errCountingClient
+}
+
+func (c *countingBrokerClient) StartMoveBundleImport(context.Context, string, string, string, string, *api.MoveBundleImportRequest) (*api.MoveBundleJobStatus, error) {
+	c.record("StartMoveBundleImport")
+	return nil, errCountingClient
+}
+
+func (c *countingBrokerClient) GetMoveBundleImportStatus(context.Context, string, string, string, string, string) (*api.MoveBundleJobStatus, error) {
+	c.record("GetMoveBundleImportStatus")
+	return nil, errCountingClient
+}
+
 var (
 	_ RuntimeBrokerClient    = (*countingBrokerClient)(nil)
 	_ agentkeys.BrokerClient = (*countingBrokerClient)(nil)
+	_ moveBundleBrokerClient = (*countingBrokerClient)(nil)
 )
 
 // agentOverrideStore answers GetAgent for one agent ID with a copy of
@@ -174,27 +202,24 @@ func (s *agentOverrideStore) GetAgent(ctx context.Context, id string) (*store.Ag
 	return s.Store.GetAgent(ctx, id)
 }
 
-// brokerReadErrStore fails GetRuntimeBroker with err: always when fault is
+// newBrokerReadErrStore fails GetRuntimeBroker with err: always when fault is
 // nil, otherwise only while fault is armed (installed through the store
 // fault switch, so the server's store is never reassigned).
-type brokerReadErrStore struct {
-	store.Store
-	err   error
-	fault *storeFaultSwitch
-}
-
-func (s *brokerReadErrStore) GetRuntimeBroker(ctx context.Context, id string) (*store.RuntimeBroker, error) {
-	if s.fault.Active() {
-		return nil, s.err
+func newBrokerReadErrStore(inner store.Store, err error, fault *storeFaultSwitch) store.Store {
+	return &hubstorefakes.HookStore{
+		Store: inner,
+		Fault: fault,
+		OnGetRuntimeBroker: func(_ context.Context, _ string) (*store.RuntimeBroker, error) {
+			return nil, err
+		},
 	}
-	return s.Store.GetRuntimeBroker(ctx, id)
 }
 
 // brokerReadFaultWrap is a flatHubOpts.storeWrap (and installStoreFault
 // wrapper) that fails every Runtime Broker row read with err once armed.
 func brokerReadFaultWrap(err error) func(inner store.Store, fault *storeFaultSwitch) store.Store {
 	return func(inner store.Store, fault *storeFaultSwitch) store.Store {
-		return &brokerReadErrStore{Store: inner, err: err, fault: fault}
+		return newBrokerReadErrStore(inner, err, fault)
 	}
 }
 
@@ -338,7 +363,7 @@ func TestRequirePinnedPlacement_States(t *testing.T) {
 
 	t.Run("store error is returned, not a refusal", func(t *testing.T) {
 		boom := errors.New("injected broker read failure")
-		st := &brokerReadErrStore{Store: f.s, err: boom}
+		st := newBrokerReadErrStore(f.s, boom, nil)
 		for _, a := range []*store.Agent{
 			{ID: "a", RuntimeBrokerID: f.flat.ID},
 			{ID: "b", RuntimeBrokerID: f.flat.ID, PinnedRuntimeBrokerID: f.flat.ID, PinnedRuntimeTargetID: f.flat.RuntimeTarget.ID, PinnedRuntimeTargetType: "docker"},
@@ -430,6 +455,10 @@ var placementGuardClassification = map[string]placementGuardOp{
 	"DispatchAgentStop": {call: func(ctx context.Context, d *HTTPAgentDispatcher, a *store.Agent) error {
 		return d.DispatchAgentStop(ctx, a)
 	}},
+	"DispatchAgentSuspend": {call: func(ctx context.Context, d *HTTPAgentDispatcher, a *store.Agent) error {
+		_, err := d.DispatchAgentSuspend(ctx, a)
+		return err
+	}},
 	"DispatchAgentRestart": {guardFirst: true, call: func(ctx context.Context, d *HTTPAgentDispatcher, a *store.Agent) error {
 		return d.DispatchAgentRestart(ctx, a)
 	}},
@@ -473,6 +502,29 @@ var placementGuardClassification = map[string]placementGuardOp{
 	"DispatchAgentDeleteRecreated": {call: func(ctx context.Context, d *HTTPAgentDispatcher, a *store.Agent) error {
 		return d.DispatchAgentDeleteRecreated(ctx, a, "reincarnation-1")
 	}},
+	"DispatchAgentProvisionForBundleMove": {call: func(ctx context.Context, d *HTTPAgentDispatcher, a *store.Agent) error {
+		return d.DispatchAgentProvisionForBundleMove(ctx, a, "reincarnation-1")
+	}},
+	"DispatchMoveBundlePrecheck": {call: func(ctx context.Context, d *HTTPAgentDispatcher, a *store.Agent) error {
+		_, err := d.DispatchMoveBundlePrecheck(ctx, a, api.DefaultMoveBundleLimits(), nil)
+		return err
+	}},
+	"DispatchMoveBundleExport": {call: func(ctx context.Context, d *HTTPAgentDispatcher, a *store.Agent) error {
+		_, err := d.DispatchMoveBundleExport(ctx, a, "reincarnation-1", api.DefaultMoveBundleLimits(), nil)
+		return err
+	}},
+	"DispatchMoveBundleExportStatus": {call: func(ctx context.Context, d *HTTPAgentDispatcher, a *store.Agent) error {
+		_, err := d.DispatchMoveBundleExportStatus(ctx, a, "reincarnation-1")
+		return err
+	}},
+	"DispatchMoveBundleImport": {call: func(ctx context.Context, d *HTTPAgentDispatcher, a *store.Agent) error {
+		_, err := d.DispatchMoveBundleImport(ctx, a, "reincarnation-1", bundle.Manifest{}, "sha256:0", api.MoveBundleLimits{})
+		return err
+	}},
+	"DispatchMoveBundleImportStatus": {call: func(ctx context.Context, d *HTTPAgentDispatcher, a *store.Agent) error {
+		_, err := d.DispatchMoveBundleImportStatus(ctx, a, "reincarnation-1")
+		return err
+	}},
 }
 
 // classifiedDispatcherInterfaces are the interfaces whose every method
@@ -482,6 +534,7 @@ func classifiedDispatcherInterfaces() []reflect.Type {
 		reflect.TypeOf((*AgentDispatcher)(nil)).Elem(),
 		reflect.TypeOf((*agentkeys.Dispatcher)(nil)).Elem(),
 		reflect.TypeOf((*agentMoveDispatcher)(nil)).Elem(),
+		reflect.TypeOf((*agentSuspendDispatcher)(nil)).Elem(),
 		reflect.TypeOf((*startOptionsDispatcher)(nil)).Elem(),
 	}
 }
@@ -514,7 +567,7 @@ func TestPlacementGuard_EveryBrokerReachingOp(t *testing.T) {
 
 	// Runtime Broker rows of this test, both advertising AgentMove so the
 	// move legs reach their guard.
-	caps := &store.BrokerCapabilities{Reprovision: true, Sync: true, AgentMove: true}
+	caps := &store.BrokerCapabilities{Reprovision: true, Sync: true, AgentMove: true, AgentMoveBundle: true}
 	legacy := &store.RuntimeBroker{ID: tid("guard-legacy"), Name: "guard-legacy", Slug: "guard-legacy",
 		Status: store.BrokerStatusOnline, Endpoint: "http://guard-legacy.invalid", Capabilities: caps}
 	require.NoError(t, f.s.CreateRuntimeBroker(ctx, legacy))

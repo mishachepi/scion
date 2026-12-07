@@ -24,7 +24,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
-// Where an agent's authority state (agent_authority_state.go) is shown:
+// Where an agent's authority state (authz_agent_authority_state.go) is shown:
 //   - the single-agent GET always includes it;
 //   - the agent list endpoints include it in the full view only when the
 //     request carries include=authority, so a list without it makes no
@@ -75,7 +75,7 @@ func (s *Server) newAgentAuthorityReader(identity Identity) *agentAuthorityReade
 // authority returns agent's authority state as this reader may see it,
 // or nil when it cannot be computed (logged; the response omits it).
 func (r *agentAuthorityReader) authority(ctx context.Context, agent *store.Agent) *api.AgentAuthority {
-	out, err := r.res.resolve(ctx, agent)
+	out, err := r.res.Resolve(ctx, agent)
 	if err != nil {
 		logAuthzCheckFault(ctx, nil, "agent_authority_state",
 			"agent authority state could not be computed", err, "agent_id", agent.ID)
@@ -114,7 +114,7 @@ func (r *agentAuthorityReader) principalVisible(ctx context.Context, agent *stor
 			return v
 		}
 		resource := Resource{Type: "agent", ID: p.ID, ParentType: "project", ParentID: agent.ProjectID}
-		if principal, err := r.res.getAgent(ctx, p.ID); err == nil {
+		if principal, err := r.res.GetAgent(ctx, p.ID); err == nil {
 			resource = agentStatusReadResource(principal)
 		}
 		v := r.s.authzService.CheckAccess(ctx, r.identity, resource, ActionRead).Allowed

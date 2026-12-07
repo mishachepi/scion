@@ -122,6 +122,18 @@ describe('launch labels', () => {
     expect(launchCodeLabel('volume_mount_failed')).toBe('an agent volume could not be mounted');
     expect(launchCodeLabel('volume_unhealthy')).toBe('an agent volume is mounted but not usable');
     expect(launchCodeLabel('launch_timeout')).toBe('the launch timed out');
+    expect(launchCodeLabel('budget_exhausted')).toBe('the usage budget has been exhausted');
+    expect(launchCodeLabel('budget_unmeasured')).toBe(
+      "usage is not measured or priced under this project's policy"
+    );
+    expect(launchCodeLabel('budget_exhausted')).not.toMatch(/token/i);
+    expect(launchCodeLabel('budget_unmeasured')).not.toMatch(/token/i);
+    expect(launchCodeLabel('retired_project_layout')).toBe(
+      'the project directory on this broker uses a retired layout; run scion doctor on the broker host'
+    );
+    expect(launchCodeLabel('private_state_permissions')).toBe(
+      'broker state directories are group or world writable; run scion doctor on the broker host'
+    );
   });
 
   it('shows a step or code without a label with "_" as a space', () => {
@@ -145,12 +157,15 @@ describe('launch labels', () => {
   });
 
   it.each([
-    ['create', 'Launching', 'Agent create did not complete'],
-    ['start', 'Starting', 'Agent start did not complete'],
-    ['restart', 'Restarting', 'Agent restart did not complete'],
-    ['', 'Launching', 'Agent create did not complete'],
-  ])('titles a %s launch', (kind, inFlight, failed) => {
-    expect(launchKindTitle(kind)).toBe(inFlight);
-    expect(launchFailedTitle(kind)).toBe(failed);
+    ['create', undefined, 'Launching', 'Agent create did not complete'],
+    ['start', undefined, 'Starting', 'Agent start did not complete'],
+    ['start', 'stopped', 'Starting', 'Agent start did not complete'],
+    ['start', 'created', 'Starting', 'Agent start did not complete'],
+    ['start', 'suspended', 'Resuming', 'Agent resume did not complete'],
+    ['restart', 'running', 'Restarting', 'Agent restart did not complete'],
+    ['', undefined, 'Launching', 'Agent create did not complete'],
+  ])('titles a %s launch (priorPhase=%s)', (kind, priorPhase, inFlight, failed) => {
+    expect(launchKindTitle(kind, priorPhase)).toBe(inFlight);
+    expect(launchFailedTitle(kind, priorPhase)).toBe(failed);
   });
 });

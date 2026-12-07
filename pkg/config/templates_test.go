@@ -1117,6 +1117,73 @@ func TestValidateAgnosticTemplate_ValidTemplate(t *testing.T) {
 	}
 }
 
+func TestValidateTemplatePreflightBytes_RejectsBrokerPreflightViolations(t *testing.T) {
+	t.Run("top-level harness field in YAML", func(t *testing.T) {
+		findings, err := ValidateTemplatePreflightBytes("scion-agent.yaml", []byte("harness: claude\n"))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(findings) != 1 || findings[0].Path != "harness" || !strings.Contains(findings[0].Message, "'harness' field is no longer supported") {
+			t.Fatalf("got findings %+v, want single 'harness' finding", findings)
+		}
+	})
+
+	t.Run("top-level harness field in JSON", func(t *testing.T) {
+		findings, err := ValidateTemplatePreflightBytes("scion-agent.json", []byte(`{"harness":"claude"}`))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(findings) != 1 || findings[0].Path != "harness" {
+			t.Fatalf("got findings %+v, want single 'harness' finding", findings)
+		}
+	})
+
+	t.Run("reserved shell default_harness_config", func(t *testing.T) {
+		findings, err := ValidateTemplatePreflightBytes("scion-agent.yaml", []byte("default_harness_config: shell\n"))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(findings) != 1 || findings[0].Path != "default_harness_config" {
+			t.Fatalf("got findings %+v, want single 'default_harness_config' finding", findings)
+		}
+	})
+
+	t.Run("invalid message_mode and clone_depth", func(t *testing.T) {
+		findings, err := ValidateTemplatePreflightBytes("scion-agent.yaml", []byte("message_mode: bogus\nclone_depth: 0\n"))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		paths := map[string]bool{}
+		for _, f := range findings {
+			paths[f.Path] = true
+		}
+		if !paths["message_mode"] || !paths["clone_depth"] {
+			t.Fatalf("expected findings for message_mode and clone_depth, got %+v", findings)
+		}
+	})
+
+	t.Run("ValidateTemplateAgentConfig includes preflight harness finding", func(t *testing.T) {
+		findings, err := ValidateTemplateAgentConfig("scion-agent.yaml", []byte("harness: claude\n"))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(findings) != 1 || findings[0].Path != "harness" {
+			t.Fatalf("ValidateTemplateAgentConfig findings = %+v, want single 'harness' finding", findings)
+		}
+	})
+
+	t.Run("ValidateAgnosticTemplate returns typed TemplatePreflightError", func(t *testing.T) {
+		err := ValidateAgnosticTemplate(&api.ScionConfig{Harness: "claude"})
+		var tpe *TemplatePreflightError
+		if !errors.As(err, &tpe) {
+			t.Fatalf("expected *TemplatePreflightError, got %T: %v", err, err)
+		}
+		if tpe.Field != "harness" || !strings.Contains(tpe.PublicMessage(), `"harness"`) {
+			t.Errorf("TemplatePreflightError = %+v, PublicMessage = %q", tpe, tpe.PublicMessage())
+		}
+	})
+}
+
 func TestMergeScionConfig_NewFields(t *testing.T) {
 	t.Run("kubernetes override merges all supported fields", func(t *testing.T) {
 		base := &api.ScionConfig{
@@ -1911,14 +1978,21 @@ func TestResolveModelAlias(t *testing.T) {
 		{"medium alias", "medium", aliases, "sonnet"},
 		{"extra-large alias resolves", "extra-large", aliases, "opus-xl"},
 		{"xl shorthand resolves via normalization", "xl", aliases, "opus-xl"},
+		{"uppercase XL resolves case-insensitively", "XL", aliases, "opus-xl"},
+		{"uppercase LARGE resolves case-insensitively", "LARGE", aliases, "opus"},
+		{"mixed-case Medium resolves case-insensitively", "Medium", aliases, "sonnet"},
 		{"single-letter S resolves", "S", aliases, "haiku"},
 		{"single-letter M resolves", "M", aliases, "sonnet"},
 		{"single-letter L resolves", "L", aliases, "opus"},
 		{"concrete model passes through", "gemini-pro", aliases, "gemini-pro"},
+		{"mixed-case concrete model preserves case", "Gemini 4 Argon (Medium)", aliases, "Gemini 4 Argon (Medium)"},
+		{"uppercase concrete model preserves case", "OpenAI/GPT-4o", aliases, "OpenAI/GPT-4o"},
 		{"empty model passes through", "", aliases, ""},
 		{"nil aliases passes through", "large", nil, "large"},
 		{"unmapped alias passes through", "large", map[string]string{"small": "haiku"}, "large"},
+		{"unmapped shorthand alias normalizes", "XL", map[string]string{"small": "haiku"}, "extra-large"},
 		{"concrete model name with alias-like substring", "small-model", aliases, "small-model"},
+		{"mixed-case concrete model with alias-like substring preserves case", "Small-Model-V2", aliases, "Small-Model-V2"},
 	}
 
 	for _, tt := range tests {
@@ -1929,6 +2003,123 @@ func TestResolveModelAlias(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestResolveModelAliasWithLevel(t *testing.T) {
+	aliases := map[string]string{
+		"small":       "gemini-4-hydrogen",
+		"medium":      "gemini-4-hydrogen",
+		"large":       "gemini-4-neon",
+		"extra-large": "gemini-4-neon",
+	}
+	levels := map[string]int{
+		"small":       25,
+		"medium":      50,
+		"large":       50,
+		"extra-large": 75,
+	}
+	intPtr := func(v int) *int { return &v }
+
+	tests := []struct {
+		name      string
+		model     string
+		aliases   map[string]string
+		levels    map[string]int
+		wantModel string
+		wantLevel *int
+	}{
+		{"alias with level", "extra-large", aliases, levels, "gemini-4-neon", intPtr(75)},
+		{"shorthand xl resolves both", "xl", aliases, levels, "gemini-4-neon", intPtr(75)},
+		{"uppercase S resolves both", "S", aliases, levels, "gemini-4-hydrogen", intPtr(25)},
+		{"alias without level entry", "large", aliases, map[string]int{"extra-large": 75}, "gemini-4-neon", nil},
+		{"alias with nil levels", "large", aliases, nil, "gemini-4-neon", nil},
+		{"concrete model ignores levels", "gemini-4-neon", aliases, levels, "gemini-4-neon", nil},
+		{"empty model returns empty and nil", "", aliases, levels, "", nil},
+		{"nil aliases with level still returns level", "xl", nil, levels, "xl", intPtr(75)},
+		{"unmapped alias with level passes through normalized", "xl", map[string]string{"small": "s"}, levels, "extra-large", intPtr(75)},
+		{"zero thinking level is preserved", "small", aliases, map[string]int{"small": 0}, "gemini-4-hydrogen", intPtr(0)},
+		{"nil maps", "large", nil, nil, "large", nil},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := ResolveModelAliasWithLevel(tt.model, tt.aliases, tt.levels)
+			if got.Model != tt.wantModel {
+				t.Errorf("Model = %q, want %q", got.Model, tt.wantModel)
+			}
+			if tt.wantLevel == nil {
+				if got.ThinkingLevel != nil {
+					t.Errorf("ThinkingLevel = %d, want nil", *got.ThinkingLevel)
+				}
+			} else if got.ThinkingLevel == nil || *got.ThinkingLevel != *tt.wantLevel {
+				t.Errorf("ThinkingLevel = %v, want %d", got.ThinkingLevel, *tt.wantLevel)
+			}
+		})
+	}
+}
+
+func TestValidateModelAliasThinkingLevels(t *testing.T) {
+	aliases := map[string]string{
+		"small":       "m-s",
+		"medium":      "m-m",
+		"large":       "m-l",
+		"extra-large": "m-xl",
+	}
+
+	t.Run("valid all aliases", func(t *testing.T) {
+		warns, err := ValidateModelAliasThinkingLevels(map[string]int{"small": 0, "medium": 50, "extra-large": 100}, aliases)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(warns) != 0 {
+			t.Errorf("expected no warnings, got %v", warns)
+		}
+	})
+
+	t.Run("empty or nil is valid", func(t *testing.T) {
+		warns, err := ValidateModelAliasThinkingLevels(nil, aliases)
+		if err != nil || len(warns) != 0 {
+			t.Fatalf("got warns=%v err=%v, want nil", warns, err)
+		}
+	})
+
+	t.Run("unknown alias key rejected", func(t *testing.T) {
+		_, err := ValidateModelAliasThinkingLevels(map[string]int{"xxl": 80}, aliases)
+		if err == nil {
+			t.Fatal("expected error for unknown alias key")
+		}
+	})
+
+	t.Run("shorthand alias key rejected", func(t *testing.T) {
+		_, err := ValidateModelAliasThinkingLevels(map[string]int{"xl": 75}, aliases)
+		if err == nil {
+			t.Fatal("expected error for non-canonical shorthand key")
+		}
+	})
+
+	t.Run("negative level rejected", func(t *testing.T) {
+		_, err := ValidateModelAliasThinkingLevels(map[string]int{"small": -1}, aliases)
+		if err == nil {
+			t.Fatal("expected error for negative level")
+		}
+	})
+
+	t.Run("level above 100 rejected", func(t *testing.T) {
+		_, err := ValidateModelAliasThinkingLevels(map[string]int{"large": 101}, aliases)
+		if err == nil {
+			t.Fatal("expected error for level > 100")
+		}
+	})
+
+	t.Run("alias absent from model_aliases allowed with warning", func(t *testing.T) {
+		warns, err := ValidateModelAliasThinkingLevels(map[string]int{"extra-large": 75}, map[string]string{"small": "m-s"})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(warns) != 1 {
+			t.Fatalf("expected 1 warning, got %v", warns)
+		}
+	})
 }
 
 func TestNormalizeModelAlias(t *testing.T) {

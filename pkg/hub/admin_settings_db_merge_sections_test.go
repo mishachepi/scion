@@ -179,28 +179,13 @@ func TestMergeSectionOnCurrent_TelemetryNoRow(t *testing.T) {
 	assert.Equal(t, int64(0), rev)
 }
 
-// An env var that pins a nested telemetry key drops only that key from a
-// seeded row; the object holding it keeps its other keys. A managed row
-// is carried as is.
-func TestMergeSectionOnCurrent_TelemetryEnvPinnedNestedKey(t *testing.T) {
-	_, fakeStore, ops := newTestDBServer(t)
-	ops.envOverrides = map[string]bool{"telemetry.cloud.enabled": true}
-	fakeStore.seedWithOrigin("telemetry", json.RawMessage(storedTelemetry), "seeded")
-
-	got, _ := mergeTelemetry(t, ops, `{"telemetry": {"enabled": true}}`)
-	want := jsonMap(t, storedTelemetry)
-	delete(objAt(t, want, "cloud"), "enabled")
-	assert.Equal(t, want, got)
-
-	fakeStore.seedWithOrigin("telemetry", json.RawMessage(storedTelemetry), "managed")
-	got, _ = mergeTelemetry(t, ops, `{"telemetry": {"enabled": true}}`)
-	assert.Equal(t, jsonMap(t, storedTelemetry), got)
-}
-
-// The env var name maps to the nested koanf key the merge looks for.
+// telemetry.cloud.enabled is Layer-1: SCION_SERVER_* is excluded from
+// LoadEnvKoanf, while SCION_SEED_* reaches LoadSeedEnvKoanf.
 func TestLoadEnvKoanf_TelemetryCloudEnabledKey(t *testing.T) {
 	t.Setenv("SCION_SERVER_TELEMETRY_CLOUD_ENABLED", "true")
-	assert.Contains(t, config.LoadEnvKoanf().Keys(), "telemetry.cloud.enabled")
+	assert.NotContains(t, config.LoadEnvKoanf().Keys(), "telemetry.cloud.enabled")
+	t.Setenv("SCION_SEED_TELEMETRY_CLOUD_ENABLED", "true")
+	assert.Contains(t, config.LoadSeedEnvKoanf().Keys(), "telemetry.cloud.enabled")
 }
 
 // #3717 repro at the handler: a save from the Server Config page keeps the
@@ -262,23 +247,22 @@ const storedAgentDefaults = `{
 	"default_max_duration": "2h",
 	"default_resources": {"requests": {"cpu": "1"}},
 	"default_thinking_level": 40,
-	"default_max_agent_role": "baseline",
-	"default_agent_role": "readonly",
+	"default_max_agent_role":          "baseline",
+	"default_agent_role":              "readonly",
+	"default_installation_agent_role": "readonly",
 	"default_timezone": "UTC",
 	"default_gcp_identity_mode": "block"
 }`
 
-// #3719 repro at the handler: with default_template pinned by env, the
-// page leaves it out of the save, and the other agent_defaults fields
-// survive. On a seeded row only the env-pinned key is dropped, so this
-// node's env value is not written into the shared row.
+// With default_template set via Layer-1 SCION_SERVER_*, LoadEnvKoanf drops it
+// so it does not pin or drop stored agent_defaults fields on save.
 func TestPutServerConfigDB_AgentDefaultsEnvPinnedSaveKeepsOtherFields(t *testing.T) {
 	for _, origin := range []string{"managed", "seeded"} {
 		t.Run(origin, func(t *testing.T) {
 			t.Setenv("HOME", t.TempDir())
 			t.Setenv("SCION_SERVER_DEFAULTTEMPLATE", "env-template")
 			envK := config.LoadEnvKoanf()
-			require.Contains(t, envK.Keys(), "default_template")
+			require.NotContains(t, envK.Keys(), "default_template")
 			fakeStore := newFakeHubSettingStore()
 			ops := NewOperationalSettings(fakeStore, emptyKoanf(), envK)
 			srv := &Server{dbDriver: "postgres", maintenance: NewMaintenanceState(false, "")}
@@ -291,9 +275,6 @@ func TestPutServerConfigDB_AgentDefaultsEnvPinnedSaveKeepsOtherFields(t *testing
 			want := jsonMap(t, storedAgentDefaults)
 			want["default_model"] = "m1"
 			want["default_max_turns"] = float64(60)
-			if origin == "seeded" {
-				delete(want, "default_template")
-			}
 			assert.Equal(t, want, sectionRowRaw(t, fakeStore, "agent_defaults"))
 		})
 	}
@@ -351,12 +332,12 @@ func TestMergeSectionOnCurrent_AgentDefaultsReadOnlyKeysKept(t *testing.T) {
 	_, fakeStore, ops := newTestDBServer(t)
 	fakeStore.seedWithOrigin("agent_defaults", json.RawMessage(storedAgentDefaults), "managed")
 
-	got := mergeAgentDefaults(t, ops, `{"default_max_agent_role": "", "Default_Agent_Role": null, "default_harness_auth": "", "default_model": "m1"}`)
+	got := mergeAgentDefaults(t, ops, `{"default_max_agent_role": "", "Default_Agent_Role": null, "default_installation_agent_role": "", "default_harness_auth": "", "default_model": "m1"}`)
 	want := jsonMap(t, storedAgentDefaults)
 	want["default_model"] = "m1"
 	assert.Equal(t, want, got)
 
-	fp, err := parseFieldPresence([]byte(`{"default_max_agent_role": "", "default_agent_role": "", "default_harness_auth": "", "Default_Model": "m1", "telemetry": {}}`))
+	fp, err := parseFieldPresence([]byte(`{"default_max_agent_role": "", "default_agent_role": "", "default_installation_agent_role": "", "default_harness_auth": "", "Default_Model": "m1", "telemetry": {}}`))
 	require.NoError(t, err)
 	assert.Equal(t, []string{"Default_Model"}, mapKeysOf(agentDefaultsPresence(fp).raw))
 }
@@ -449,9 +430,10 @@ func TestPutServerConfigDB_TelemetryAndAgentDefaultsMerge_ConcurrentWrite409(t *
 // agentDefaultsReadOnlyKeys are the agent_defaults keys a server-config PUT
 // never writes (see agentDefaultsRequestKeys).
 var agentDefaultsReadOnlyKeys = map[string]bool{
-	"default_max_agent_role": true,
-	"default_agent_role":     true,
-	"default_harness_auth":   true,
+	"default_max_agent_role":          true,
+	"default_agent_role":              true,
+	"default_installation_agent_role": true,
+	"default_harness_auth":            true,
 }
 
 // Every agent_defaults key is either written by the PUT
@@ -541,18 +523,6 @@ func TestPutServerConfigDB_AgentDefaultsUnsentTimezoneNotRechecked(t *testing.T)
 
 	rr = putServerConfigDB(t, srv, ops, `{"default_timezone": "Local"}`)
 	assert.Equal(t, http.StatusUnprocessableEntity, rr.Code, rr.Body.String())
-}
-
-// An env pin on an entry of a free-form map drops only that entry from a
-// seeded row; the map's other entries are kept.
-func TestMergeSectionOnCurrent_TelemetryEnvPinnedMapEntry(t *testing.T) {
-	_, fakeStore, ops := newTestDBServer(t)
-	ops.envOverrides = map[string]bool{"telemetry.cloud.headers.authorization": true}
-	fakeStore.seedWithOrigin("telemetry",
-		json.RawMessage(`{"cloud":{"endpoint":"e1","headers":{"authorization":"a","x-tenant":"t"}}}`), "seeded")
-
-	got, _ := mergeTelemetry(t, ops, `{"telemetry": {"enabled": true}}`)
-	assert.Equal(t, jsonMap(t, `{"enabled":true,"cloud":{"endpoint":"e1","headers":{"x-tenant":"t"}}}`), got)
 }
 
 // Two spellings of one key ("cloud" and "Cloud") both count as sent: the

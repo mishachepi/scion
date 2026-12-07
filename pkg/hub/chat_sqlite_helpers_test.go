@@ -20,7 +20,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -29,7 +28,6 @@ import (
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
-	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/stretchr/testify/assert"
@@ -69,13 +67,11 @@ func requireLiveSendAnswer(t *testing.T, srv *Server, user *store.User, key stri
 	assert.Equal(t, live.Body.String(), rec.Body.String(), "body must match a live send")
 }
 
-// testScheduledDMDeleteRemovesScheduled checks DeleteDM on a store (run on
-// Postgres from TestScheduledStore_Postgres).
+// testScheduledDMDeleteRemovesScheduled checks DeleteScheduledMessagesForConversation
+// on a store for a DM conversation key (run on Postgres from TestScheduledStore_Postgres).
 func testScheduledDMDeleteRemovesScheduled(t *testing.T, sms ScheduledMessageStore) {
 	t.Helper()
 	ctx := context.Background()
-	wcs, ok := sms.(WebChatStore)
-	require.True(t, ok)
 	key := "dm:agent:" + tid("dmdel-agent") + ":user:" + tid("dmdel-user")
 	m := newTestScheduledRow("dmdel", "dmdel-user", time.Now().Add(time.Hour))
 	m.ConversationKey = key
@@ -85,7 +81,9 @@ func testScheduledDMDeleteRemovesScheduled(t *testing.T, sms ScheduledMessageSto
 	keep.ConversationKey = "dmdel-other"
 	_, _, err = sms.CreateScheduledMessage(ctx, keep)
 	require.NoError(t, err)
-	require.NoError(t, wcs.DeleteDM(ctx, key))
+	n, err := sms.DeleteScheduledMessagesForConversation(ctx, key)
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, n)
 	got, err := sms.GetScheduledMessage(ctx, "dmdel-user", m.ID)
 	require.NoError(t, err)
 	assert.Nil(t, got)
@@ -393,17 +391,6 @@ type scheduledSendFixture struct {
 	dispatcher *brokerMockDispatcher
 }
 
-func setScheduledSendExperiment(t *testing.T, srv *Server, enabled bool) {
-	t.Helper()
-	fakeStore := newFakeHubSettingStore()
-	fakeStore.seed("experiments", json.RawMessage(fmt.Sprintf(`{"overrides":{%q:%t}}`, experiments.ChatScheduledSend, enabled)))
-	ops := NewOperationalSettings(fakeStore, emptyKoanf(), emptyKoanf())
-	if _, err := ops.Refresh(context.Background()); err != nil {
-		t.Fatalf("Refresh: %v", err)
-	}
-	srv.SetOperationalSettings(ops)
-}
-
 func newScheduledSendFixture(t *testing.T) *scheduledSendFixture {
 	t.Helper()
 	srv, s, alice, bob, project := setupDemoPolicyTest(t)
@@ -449,8 +436,6 @@ func newScheduledSendFixtureOn(t *testing.T, srv *Server, s store.Store, alice, 
 		DefaultAgent: agent.Slug,
 	}))
 	setTopicConversationID(t, db, s, topicID, project.ID)
-
-	setScheduledSendExperiment(t, srv, true)
 
 	return &scheduledSendFixture{
 		srv: srv, store: s, wcs: wcs, sms: scheduledMessageStoreFrom(wcs), db: db,
@@ -540,7 +525,11 @@ func (f *scheduledSendFixture) scheduleIn(t *testing.T, user *store.User, key, c
 
 func (f *scheduledSendFixture) threadMessages(t *testing.T, key string) []store.Message {
 	t.Helper()
-	rows, err := f.store.ListMessages(context.Background(), store.MessageFilter{ThreadID: key}, store.ListOptions{Limit: 100})
+	convID := testConvIDForKey(t, f.store, f.project.ID, key)
+	if convID == "" {
+		return nil
+	}
+	rows, err := f.store.ListMessages(context.Background(), store.MessageFilter{ConversationID: convID}, store.ListOptions{Limit: 100})
 	require.NoError(t, err)
 	return rows.Items
 }
@@ -603,9 +592,7 @@ func (f *scheduledSendFixture) row(t *testing.T, user *store.User, id string) *S
 // topicMessages returns every persisted message in the fixture topic.
 func (f *scheduledSendFixture) topicMessages(t *testing.T) []store.Message {
 	t.Helper()
-	rows, err := f.store.ListMessages(context.Background(), store.MessageFilter{ThreadID: f.topicID}, store.ListOptions{Limit: 100})
-	require.NoError(t, err)
-	return rows.Items
+	return f.threadMessages(t, f.topicID)
 }
 
 func (f *scheduledSendFixture) historyContains(t *testing.T, user *store.User, needle string) bool {
@@ -699,7 +686,7 @@ func scheduledConversationPath(key string) string {
 func (f *memberFanoutFixture) threadMessage(content string) *store.Message {
 	return &store.Message{
 		ID: api.NewUUID(), ProjectID: f.proj.ID, Sender: "user:" + f.alice.Email, SenderID: f.alice.ID,
-		Msg: content, Type: "chat", Channel: "web", ThreadID: f.topicID, ConversationID: f.convID,
+		Msg: content, Type: "chat", Channel: "web", ConversationID: f.convID,
 		CreatedAt: time.Now().UTC(),
 	}
 }

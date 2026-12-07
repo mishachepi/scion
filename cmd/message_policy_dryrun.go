@@ -43,6 +43,7 @@ func newMessagePolicyTestCmd() *cobra.Command {
 		inlineName        string
 		inlineMode        string
 		inlineSurfaces    []string
+		stepsFile         string
 		rule              string
 		ruleFile          string
 		onUncertain       string
@@ -54,23 +55,27 @@ func newMessagePolicyTestCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "test [id-or-name]",
-		Short: "Dry-run a stored or inline message policy against a synthetic sample",
-		Long: `Evaluate a stored project message policy (by UUID or name) or an inline CEL
-rule against synthetic message facts without storing any policy, message, or
+		Short: "Evaluate a stored or inline message policy against a synthetic sample",
+		Long: `Evaluate a stored project message policy (by UUID or name) or an inline policy
+against synthetic message facts without storing any policy, message, or
 decision row.
 
-The sample body is evaluated in-memory on the Hub and is never persisted or
-echoed in the response. Dry-run testing evaluates surfaces enforced by this Hub
-(when --surface is omitted, defaults to the policy's first surface or
-agent_to_user).
+The sample body is never persisted or echoed in the response. When the policy
+includes judgment steps (role: judgment / dialect: system_one) without synthetic
+sample.step_judgments entries, this command executes real System One evaluations
+that send the selected sample fields to the configured external provider, may
+incur provider cost, and perform no automatic replay or retry.
+
+Testing evaluates surfaces enforced by this Hub (when --surface is omitted,
+defaults to the policy's first surface or agent_to_user).
 
 Examples:
-  # Dry-run a stored policy against a sample message body
+  # Test a stored policy against a sample message body
   scion message-policy test no-prose-choices \
     --surface agent_to_user \
     --body "Would you like Option A or Option B?"
 
-  # Dry-run an inline CEL rule before creating a policy
+  # Test an inline CEL rule before creating a policy
   scion message-policy test \
     --rule '!message.has_choices && message.body.contains("Option A")' \
     --on-failed reject \
@@ -82,8 +87,18 @@ Examples:
 			if body != "" && bodyFile != "" {
 				return newUsageError("--body and --body-file are mutually exclusive")
 			}
-			if rule != "" && ruleFile != "" {
-				return newUsageError("--rule and --rule-file are mutually exclusive")
+			ruleSources := 0
+			if cmd.Flags().Changed("rule") {
+				ruleSources++
+			}
+			if ruleFile != "" {
+				ruleSources++
+			}
+			if stepsFile != "" {
+				ruleSources++
+			}
+			if ruleSources > 1 {
+				return newUsageError("--steps-file, --rule, and --rule-file are mutually exclusive")
 			}
 
 			policyRef := ""
@@ -101,7 +116,7 @@ Examples:
 					return err
 				}
 				if req.Policy != nil {
-					if changed := changedInlinePolicyFlags(cmd, ruleFile); len(changed) > 0 {
+					if changed := changedInlinePolicyFlags(cmd, ruleFile, stepsFile); len(changed) > 0 {
 						return newUsageError("cannot combine inline policy override flags (%s) with --file containing a nested 'policy' block", strings.Join(changed, ", "))
 					}
 					if hasTopLevelTestPolicyFields(&req) {
@@ -191,14 +206,27 @@ Examples:
 				}
 				req.Scope.Surfaces = cleanStringSlice(inlineSurfaces)
 			}
-			if ruleFile != "" {
+			if stepsFile != "" {
+				loaded, err := loadMessagePolicyStepsFile(cmd, stepsFile)
+				if err != nil {
+					return err
+				}
+				req.Steps = loaded
+			} else if ruleFile != "" {
 				rawRule, err := readBoundedInput(cmd, ruleFile, maxMessagePolicySpecFileBytes, "rule file")
 				if err != nil {
 					return err
 				}
-				req.ViolationRule = strings.TrimSpace(string(rawRule))
+				expr := strings.TrimSpace(string(rawRule))
+				if expr == "" {
+					return newUsageError("rule file is empty")
+				}
+				req.Steps = oneStepViolationChain(expr)
 			} else if cmd.Flags().Changed("rule") {
-				req.ViolationRule = rule
+				if strings.TrimSpace(rule) == "" {
+					return newUsageError("--rule must not be empty")
+				}
+				req.Steps = oneStepViolationChain(rule)
 			}
 			if cmd.Flags().Changed("on-uncertain") {
 				req.OnUncertain = strings.TrimSpace(onUncertain)
@@ -221,10 +249,10 @@ Examples:
 			}
 
 			if policyRef == "" {
-				hasInlineRule := strings.TrimSpace(req.ViolationRule) != "" ||
-					(req.Policy != nil && strings.TrimSpace(req.Policy.ViolationRule) != "")
-				if !hasInlineRule {
-					return newUsageError("provide a stored policy <id-or-name> or an inline --rule / --rule-file / --file")
+				hasInlineSteps := len(req.Steps) > 0 ||
+					(req.Policy != nil && len(req.Policy.Steps) > 0)
+				if !hasInlineSteps {
+					return newUsageError("provide a stored policy <id-or-name> or inline steps (--steps-file, --rule, --rule-file, or --file)")
 				}
 			}
 			if reqFile == "" && !cmd.Flags().Changed("body") && bodyFile == "" {
@@ -278,8 +306,8 @@ Examples:
 		},
 	}
 
-	cmd.Flags().StringVarP(&reqFile, "file", "f", "", "YAML or JSON dry-run request file (- for stdin)")
-	cmd.Flags().StringVar(&body, "body", "", "Synthetic sample message body (evaluated in-memory only)")
+	cmd.Flags().StringVarP(&reqFile, "file", "f", "", "YAML or JSON policy test request file (- for stdin)")
+	cmd.Flags().StringVar(&body, "body", "", "Synthetic sample message body (never persisted or echoed)")
 	cmd.Flags().StringVar(&bodyFile, "body-file", "", "Read synthetic sample message body from file (- for stdin)")
 	cmd.Flags().StringVar(&surface, "surface", "", "Sample surface (default: policy's first surface, or agent_to_user)")
 	cmd.Flags().StringVar(&msgType, "type", "", "Sample message type (default: message)")
@@ -293,27 +321,28 @@ Examples:
 	cmd.Flags().StringVar(&recipientSlug, "recipient-slug", "", "Synthetic recipient slug")
 	cmd.Flags().StringVar(&convKind, "conv-kind", "", "Synthetic conversation kind")
 
-	// Inline rule / override flags.
+	// Inline steps / override flags.
 	cmd.Flags().StringVar(&inlineName, "name", "", "Inline policy slug name (default: inline-test)")
 	cmd.Flags().StringVar(&inlineMode, "mode", "", "Inline or override mode: shadow or enforce")
 	cmd.Flags().StringSliceVar(&inlineSurfaces, "policy-surface", nil, "Inline or override policy scope surface(s)")
-	cmd.Flags().StringVar(&rule, "rule", "", "Inline or override CEL boolean violation expression")
-	cmd.Flags().StringVar(&ruleFile, "rule-file", "", "Read inline or override CEL expression from file")
+	cmd.Flags().StringVar(&stepsFile, "steps-file", "", "YAML or JSON ordered steps file (- for stdin)")
+	cmd.Flags().StringVar(&rule, "rule", "", "Shorthand for a one-step inline/override CEL violation chain")
+	cmd.Flags().StringVar(&ruleFile, "rule-file", "", "Read shorthand one-step inline/override CEL expression from file")
 	cmd.Flags().StringVar(&onUncertain, "on-uncertain", "", "Inline or override fallback outcome on uncertain evaluation")
 	cmd.Flags().StringVar(&onFailed, "on-failed", "", "Inline or override fallback outcome on failed evaluation (admit or reject)")
 	cmd.Flags().StringArrayVar(&onFailedReasons, "on-failed-reason", nil, "Inline or override per-reason failure fallback REASON=OUTCOME")
-	cmd.Flags().StringVar(&rejectReason, "reject-reason", "", "Inline or override rejection reason template")
-	cmd.Flags().StringVar(&rejectRemediation, "reject-remediation", "", "Inline or override advisory remediation template")
-	cmd.Flags().Bool("json", false, "Output in JSON format")
+	cmd.Flags().StringVar(&rejectReason, "reject-reason", "", "Inline or override chain-level rejection reason template")
+	cmd.Flags().StringVar(&rejectRemediation, "reject-remediation", "", "Inline or override chain-level advisory remediation template")
 
 	return cmd
 }
 
-func changedInlinePolicyFlags(cmd *cobra.Command, ruleFile string) []string {
+func changedInlinePolicyFlags(cmd *cobra.Command, ruleFile, stepsFile string) []string {
 	flagNames := []string{
 		"name",
 		"mode",
 		"policy-surface",
+		"steps-file",
 		"rule",
 		"rule-file",
 		"on-uncertain",
@@ -324,7 +353,7 @@ func changedInlinePolicyFlags(cmd *cobra.Command, ruleFile string) []string {
 	}
 	var out []string
 	for _, name := range flagNames {
-		if cmd.Flags().Changed(name) || (name == "rule-file" && ruleFile != "") {
+		if cmd.Flags().Changed(name) || (name == "rule-file" && ruleFile != "") || (name == "steps-file" && stepsFile != "") {
 			out = append(out, "--"+name)
 		}
 	}
@@ -338,8 +367,7 @@ func hasTopLevelTestPolicyFields(req *hubclient.TestMessagePolicyRequest) bool {
 	return req.Name != "" ||
 		req.Mode != "" ||
 		req.Scope != nil ||
-		req.ViolationRule != "" ||
-		req.SystemOneRule != "" ||
+		len(req.Steps) > 0 ||
 		req.OnUncertain != "" ||
 		req.OnFailed != "" ||
 		len(req.OnFailedReasons) > 0 ||

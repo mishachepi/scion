@@ -82,22 +82,38 @@ func TestCreateMessageEnumeration(t *testing.T) {
 
 		// createInboxMessage: agent → user inbox notification (e.g. WAITING_FOR_INPUT).
 		"notifications.go:createInboxMessage": "Phase 5 dual-write: agent→user inbox notification DM conversation",
+
+		// deliverCommandRunOutcome: approved command-run outcome response to asking agent.
+		"command_run_exec.go:deliverCommandRunOutcome":               "Approved command-run outcome response stamped with request ConversationID (ptone/scion#9281)",
+		"command_requests_handlers.go:notifyCommandRequestDismissed": "Dismissed command-request notification stamped with request ConversationID (ptone/scion#9285)",
 	}
 
 	// -------------------------------------------------------------------
 	// Exempt sites: intentionally do NOT set ConversationID, with reasons.
 	// -------------------------------------------------------------------
 	exempt := map[string]string{
-		// broadcastDirect: Broadcast messages are ephemeral fan-outs.
-		// Both broker paths also skip conversation resolution for broadcasts.
-		// No conversation ownership applies.
-		"handlers_agent_messaging.go:broadcastDirect": "Deferred pending group-conversation model; broadcast is one-to-many with no two-party key to derive",
-
 		// persistScheduledMessageEvent (ptone/scion#7881, Q5=a): scheduler
 		// system messages are timer/cron-originated system fires with no
 		// two-party chat conversation; ScheduledEventID records evt.ID for
 		// authority re-validation on re-drive.
 		"message_hold.go:persistScheduledMessageEvent": "Scheduled system messages are timer/cron-originated with no two-party conversation key",
+
+		// persistTriggerMessageEvent (ptone/scion#10417, visibility option A):
+		// trigger-defined message fires are event-originated system fires with
+		// no two-party human conversation; TriggerFireID records fire.ID for
+		// authority re-validation and Event envelope reconstruction on re-drive.
+		"message_hold.go:persistTriggerMessageEvent": "Trigger system messages are event-originated with no two-party conversation key",
+
+		// persistArtifactNoticeMessage (ptone/scion#10417, visibility option A):
+		// hub-authored artifact review, dismiss, and transfer notices are
+		// internal agent-delivery rows on reservedArtifactReviewChannel with no
+		// two-party human conversation.
+		"message_hold.go:persistArtifactNoticeMessage": "Artifact review/dismiss/transfer notices are internal hub-authored delivery rows with no human conversation key",
+
+		// HookStore.CreateMessage (internal/hubstorefakes, scanned through
+		// guardScanSubdirs): test-only store wrapper forwarding to embedded
+		// store.Store; not a production message creation site.
+		"internal/hubstorefakes/hook_store.go:CreateMessage": "Test-only store wrapper (internal/hubstorefakes.HookStore) forwarding to embedded store.Store",
 	}
 
 	// Build combined set for lookup.
@@ -248,8 +264,46 @@ func TestCreateMessageEnumeration(t *testing.T) {
 		}
 	}
 
-	t.Logf("Verified %d CreateMessage call sites: %d stamped, %d exempt",
-		len(sites), len(stamped), len(exempt))
+	// R4-1 (triggers-arch GO #5): classify EVERY CreateMessage call site as
+	// emitting a chat trigger event ("emits: ...") or not emitting
+	// ("no-emit: <reason>"). Adding a new CreateMessage call site without an
+	// explicit emission classification fails this test.
+	chatTriggerEmission := map[string]string{
+		"handlers_chat_v2.go:sendAgentRouted:primary":                "emits: group conversation user->agent post via emitChatTriggerEvent (R4-1)",
+		"handlers_chat_v2.go:sendHumanToHuman":                       "emits: group conversation human-to-human post via emitChatTriggerEvent (R4-1)",
+		"handlers_agent_messaging.go:handleAgentOutboundMessage":     "emits: agent post to group conversation via emitChatTriggerEvent after H2 message policies (R4-1)",
+		"handlers_chat_v2.go:sendAgentRouted:mention":                "emits: web-chat mention copy via emitChatTriggerEvent (FanoutCopy skipped when primary already emitted in same group; DM mentions not bindable) (R4-2)",
+		"agent_dm_operation.go:ExecuteAgentDM":                       "emits: agent mention copy (copyIntent=true, non-FanoutCopy) into bound group conversation via emitChatTriggerEvent after H2 policies; direct DMs do not emit (R4-2)",
+		"handlers_agent_messaging.go:handleAgentMessage":             "no-emit: direct user/agent->agent message (not a group conversation post)",
+		"handlers_agent_messaging.go:handleGroupMessage:agent":       "no-emit: per-recipient 1:1 DM conversations (direct, not bindable per R4 Amendment A1.1)",
+		"handlers_agent_messaging.go:handleGroupMessage:user":        "no-emit: per-recipient 1:1 DM conversations (direct, not bindable per R4 Amendment A1.1)",
+		"handlers_agent_messaging.go:processMentions":                "no-emit: direct DM or no-conversation mention copy (direct conversations not bindable per R4 Amendment A1.1)",
+		"handlers_broker_inbound.go:handleBrokerInbound":             "emits: broker-inbound group conversation post via emitChatTriggerEvent with hub-verified IsBridgeSender (R4-2)",
+		"handlers_broker_inbound_routed.go:dispatchRoutedRecipient":  "emits: routed broker-inbound group post (primary; FanoutCopy skipped to avoid double-emit) via emitChatTriggerEvent with hub-verified IsBridgeSender (R4-2)",
+		"messagebroker.go:deliverToUser":                             "no-emit: broker delivery subscriber (not a primary group post)",
+		"messagebroker.go:deliverToAgent":                            "no-emit: broker delivery subscriber (not a primary group post)",
+		"notifications.go:createInboxMessage":                        "no-emit: agent->user inbox notification DM (direct, not bindable)",
+		"command_run_exec.go:deliverCommandRunOutcome":               "no-emit: system command-run outcome notification",
+		"command_requests_handlers.go:notifyCommandRequestDismissed": "no-emit: system command-request dismissed notification",
+		"message_hold.go:persistScheduledMessageEvent":               "no-emit: scheduled system message has no group conversation; deliverMessageAction routes through emitChatTriggerEvent with #9950 SelfDelivery filter (R4-2)",
+		"message_hold.go:persistTriggerMessageEvent":                 "no-emit: trigger-fired system message hold row (no group conversation)",
+		"message_hold.go:persistArtifactNoticeMessage":               "no-emit: hub-authored artifact notice hold row (no group conversation)",
+		"internal/hubstorefakes/hook_store.go:CreateMessage":         "no-emit: test-only HookStore wrapper",
+	}
+	for key := range accounted {
+		reason, ok := chatTriggerEmission[key]
+		if !ok || (!strings.HasPrefix(reason, "emits: ") && !strings.HasPrefix(reason, "no-emit: ")) {
+			t.Errorf("CreateMessage call site %q lacks a valid chatTriggerEmission classification (must start with 'emits: ' or 'no-emit: ')", key)
+		}
+	}
+	for key := range chatTriggerEmission {
+		if !accounted[key] {
+			t.Errorf("chatTriggerEmission entry %q is stale (not in accounted CreateMessage sites)", key)
+		}
+	}
+
+	t.Logf("Verified %d CreateMessage call sites: %d stamped, %d exempt, %d classified for chat trigger emission",
+		len(sites), len(stamped), len(exempt), len(chatTriggerEmission))
 }
 
 // isCreateMessageCall returns true if the call expression is a call to a

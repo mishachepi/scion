@@ -36,8 +36,7 @@ const {
   READ_ONLY_ANSWER_REASON,
 } = await import('./decision-prompts.js');
 
-const LINEAGE =
-  'release-bot is in lineage mode and only accepts messages from users in its ancestry. You are not in its lineage.';
+const LINEAGE = 'release-bot only accepts messages from its owner.';
 
 function res(status: number, body: unknown): Response {
   return {
@@ -66,7 +65,7 @@ describe('fetchAskerAnswerability', () => {
       res(200, {
         id: 'a1',
         name: 'release-bot',
-        _messageability: { canMessage: false, reason: 'mode_lineage_no_ancestry' },
+        _messageability: { canMessage: false, reason: 'mode_owner_only' },
       })
     );
     expect(await fetchAskerAnswerability('a1', 'release-bot')).toEqual({
@@ -84,6 +83,36 @@ describe('fetchAskerAnswerability', () => {
   it('is gone on 404', async () => {
     apiFetch.mockResolvedValue(res(404, { error: { code: 'not_found' } }));
     expect(await fetchAskerAnswerability('a1', 'release-bot')).toEqual({ state: 'gone' });
+  });
+
+  it('is gone on 200 when deletedAt is set (soft-deleted asker)', async () => {
+    apiFetch.mockResolvedValue(
+      res(200, {
+        id: 'a1',
+        name: 'release-bot',
+        deletedAt: '2026-12-06T12:00:00Z',
+        _messageability: { canMessage: false, reason: 'mode_none' },
+      })
+    );
+    expect(await fetchAskerAnswerability('a1', 'release-bot')).toEqual({ state: 'gone' });
+  });
+
+  it('is ok on 200 when deletedAt is Go zero time (without invoking Date.parse)', async () => {
+    const parseSpy = vi.spyOn(Date, 'parse');
+    try {
+      apiFetch.mockResolvedValue(
+        res(200, {
+          id: 'a1',
+          name: 'release-bot',
+          deletedAt: '0001-01-01T00:00:00Z',
+          _messageability: { canMessage: true },
+        })
+      );
+      expect(await fetchAskerAnswerability('a1', 'release-bot')).toEqual({ state: 'ok' });
+      expect(parseSpy).not.toHaveBeenCalled();
+    } finally {
+      parseSpy.mockRestore();
+    }
   });
 
   it('is unknown (still answerable) on a network error', async () => {
@@ -129,7 +158,7 @@ describe('answerDecision on 403', () => {
         error: {
           code: 'message_denied',
           message: 'Message delivery denied',
-          details: { reason: 'mode_lineage_no_ancestry', senderMode: 'user' },
+          details: { reason: 'mode_owner_only', senderMode: 'user' },
         },
       })
     );
@@ -138,7 +167,7 @@ describe('answerDecision on 403', () => {
       ok: false,
       status: 403,
       code: 'message_denied',
-      reason: 'mode_lineage_no_ancestry',
+      reason: 'mode_owner_only',
     });
   });
 });

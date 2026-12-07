@@ -30,6 +30,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/GoogleCloudPlatform/scion/pkg/scm"
 )
 
 // Host-side git invocations.
@@ -235,8 +237,8 @@ type HostGitOptions struct {
 	// without Remote is refused.
 	Network bool
 	// Remote is the remote a Network command talks to and the project
-	// credential offered to it (NewHostGitRemote). It is required with
-	// Network and refused without it.
+	// credential offered to it (NewHostGitRemoteWithProvider or
+	// NewHostGitRemoteSSH). It is required with Network and refused without it.
 	Remote *HostGitRemote
 	// Policy selects the deny-by-default allow-list the repository config is
 	// checked against before the command runs. The zero value,
@@ -331,14 +333,20 @@ func splitConfigKey(key string) (section, subsection, variable string) {
 // (checkRepoConfigPolicy) is the primary control and already refuses any
 // non-standard filter driver.
 func readFilterPins(ctx context.Context, dir string, lead []string, env []string) ([]string, error) {
+	ctx, cancel := withHostGitCheckTimeout(ctx)
+	defer cancel()
 	listArgs := append(append([]string{}, lead...), "config", "--show-scope", "-z", "--list")
 	cmd := exec.CommandContext(ctx, "git", listArgs...)
 	cmd.Dir = dir
 	cmd.Env = env
+	cmd.WaitDelay = hostGitCheckWaitDelay
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
+			err = fmt.Errorf("%w: %w", ctxErr, err)
+		}
 		return nil, fmt.Errorf("read git config in %s: %w: %s", dir, err, strings.TrimSpace(stderr.String()))
 	}
 
@@ -387,14 +395,33 @@ func readFilterPins(ctx context.Context, dir string, lead []string, env []string
 }
 
 // HostGitCmd is a host-side git command built by HostGitCommand. Run,
-// Output and CombinedOutput run it and then read the repository config
-// again: if the entries it was built from (repository filter drivers, and
-// for a remote operation every repository key) changed, they return an
+// Output and CombinedOutput run it, release any ephemeral credential material
+// (such as an SSH private key temp directory), and then read the repository
+// config again: if the entries it was built from (repository filter drivers,
+// and for a remote operation every repository key) changed, they return an
 // error wrapping ErrRepoConfigChanged, after logging it, whatever the
 // command's own result.
+//
+// Callers must execute the command through Run, Output, or CombinedOutput (and
+// defer Close when the command may not be run); calling the embedded
+// exec.Cmd's Start/Wait directly bypasses both config verification and
+// ephemeral credential cleanup.
 type HostGitCmd struct {
 	*exec.Cmd
-	verify func() error
+	verify  func() error
+	cleanup func()
+}
+
+// Close releases any ephemeral credential material created for the command
+// (such as an SSH private key temp directory). It is safe to call more than
+// once, and Run/Output/CombinedOutput also call it automatically.
+func (c *HostGitCmd) Close() {
+	if c == nil || c.cleanup == nil {
+		return
+	}
+	fn := c.cleanup
+	c.cleanup = nil
+	fn()
 }
 
 // Run runs the command, then checks the repository config.
@@ -417,6 +444,7 @@ func (c *HostGitCmd) CombinedOutput() ([]byte, error) {
 }
 
 func (c *HostGitCmd) after(runErr error) error {
+	defer c.Close()
 	if c.verify == nil {
 		return runErr
 	}
@@ -449,7 +477,7 @@ func (c *HostGitCmd) after(runErr error) error {
 // Discovery mode: when dir has no .git entry and env pins no GIT_DIR, there
 // is no repository at dir for the policy to read, and git would look for one
 // in dir's ancestors. This mode runs only the subcommands in
-// hostGitDiscoverySubcommands (currently rev-parse), in the resolved
+// hostGitDiscoverySubcommands (rev-parse, ls-remote), in the resolved
 // directory, which is checked again for a .git or HEAD entry just before the
 // command is built. With opts.Ceiling at its default (CeilingOn) git runs
 // with GIT_CEILING_DIRECTORIES set to dir's parent (symlinks resolved), so it
@@ -493,6 +521,9 @@ func HostGitCommand(ctx context.Context, dir string, opts HostGitOptions, args .
 	case !opts.Network && opts.Remote != nil:
 		return nil, errHostGitRemoteWithoutNetwork
 	}
+	if args[0] == "ls-remote" && (!opts.Network || opts.Ceiling != CeilingOn) {
+		return nil, errHostGitLsRemoteGuard
+	}
 	env := opts.Env
 	if env == nil {
 		env = HostGitEnv(os.Environ())
@@ -500,8 +531,23 @@ func HostGitCommand(ctx context.Context, dir string, opts HostGitOptions, args .
 	if opts.SkipLFSSmudge {
 		env = append(env, "GIT_LFS_SKIP_SMUDGE=1")
 	}
+	var sshCleanup func()
+	cmdBuilt := false
+	defer func() {
+		if !cmdBuilt && sshCleanup != nil {
+			sshCleanup()
+		}
+	}()
 	if opts.Network {
-		env = HostGitRemoteEnv(env, opts.Remote.url, opts.Remote.token)
+		if opts.Remote.ssh != nil {
+			var err error
+			env, sshCleanup, err = HostGitRemoteEnvSSH(env, opts.Remote.url, opts.Remote.ssh)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			env = HostGitRemoteEnvForProvider(env, opts.Remote.url, opts.Remote.token, opts.Remote.provider)
+		}
 	}
 	discover, err := hostGitDiscovers(dir, env, opts.Audience)
 	if err != nil {
@@ -614,7 +660,8 @@ func HostGitCommand(ctx context.Context, dir string, opts HostGitOptions, args .
 	cmd := exec.CommandContext(ctx, "git", full...)
 	cmd.Dir = runDir
 	cmd.Env = env
-	return &HostGitCmd{Cmd: cmd, verify: verify}, nil
+	cmdBuilt = true
+	return &HostGitCmd{Cmd: cmd, verify: verify, cleanup: sshCleanup}, nil
 }
 
 // hostGitError is a discovery-mode error: the fixed class, and for the local
@@ -674,9 +721,12 @@ func hostGitResolveDir(dir string, audience Audience) (string, error) {
 // a subcommand, or a discovery-mode caller, needs security review of the
 // options it passes too: for example, rev-parse
 // --show-superproject-working-tree starts a child git in the parent
-// directory, which CeilingOff does not bound.
+// directory, which CeilingOff does not bound. ls-remote with an explicit URL
+// and Network:true talks only to that remote through HostGitRemoteEnv without
+// touching a local repository.
 var hostGitDiscoverySubcommands = map[string]bool{
 	"rev-parse": true,
+	"ls-remote": true,
 }
 
 // hostGitAfterResolve runs in discovery mode between resolving the command's
@@ -700,6 +750,11 @@ var errHostGitArgsOption = errors.New("host-side git: the first argument must be
 // outside hostGitDiscoverySubcommands.
 var errHostGitDiscoverySubcommand = errors.New("host-side git: without a repository at the command's directory only read-only subcommands run; refusing")
 
+// errHostGitLsRemoteGuard refuses ls-remote unless Network:true (which also
+// requires Remote != nil) and CeilingOn are set, so ls-remote never bypasses
+// HostGitRemoteEnv or discovers an unchecked ancestor repository.
+var errHostGitLsRemoteGuard = errors.New("host-side git: ls-remote requires Network:true and CeilingOn; refusing")
+
 // errHostGitCeilingInvalid refuses a Ceiling value other than CeilingOn and
 // CeilingOff.
 var errHostGitCeilingInvalid = errors.New("host-side git: unknown repository discovery setting; refusing")
@@ -716,6 +771,25 @@ const hostGitVerifyTimeout = 30 * time.Second
 // to close after git exits or is killed, so a descendant holding them open
 // cannot keep the call running.
 const hostGitWaitDelay = 5 * time.Second
+
+// hostGitCheckTimeout bounds read-only host-git checker invocations
+// (readFilterPins, crossCheckAgainstGit, seedGitlinks) when the caller passes
+// a context without a deadline. Overridden in tests.
+var hostGitCheckTimeout = hostGitVerifyTimeout
+
+// hostGitCheckWaitDelay bounds how long read-only host-git checker invocations
+// wait for git's output pipes to close after git exits or is killed.
+// Overridden in tests.
+var hostGitCheckWaitDelay = hostGitWaitDelay
+
+// withHostGitCheckTimeout returns ctx unchanged when it already carries a
+// deadline, or wraps it with hostGitCheckTimeout otherwise.
+func withHostGitCheckTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, hostGitCheckTimeout)
+}
 
 // setEnvValue returns env without any key= entry, with key=value appended.
 func setEnvValue(env []string, key, value string) []string {
@@ -824,12 +898,19 @@ func DeriveLFSEndpoint(remote string) (endpoint string, ok bool) {
 // installs a one-shot credential helper returning the token, scoped to the
 // clone URL's scheme and host only (credential.<scheme>://<host>.helper), so
 // git offers the token to that host and to no other endpoint (for example an
-// LFS endpoint a tracked .lfsconfig might name). It returns ok=false when the
-// URL has no usable http(s) host, so the caller can decide (a plain host-wide
-// helper is never used for an untrusted endpoint). base is appended to, so an
-// existing GIT_CONFIG_COUNT is respected.
-func ScopedCredentialHelperEnv(base []string, cloneURL, token string) (env []string, ok bool) {
+// LFS endpoint a tracked .lfsconfig might name). provider selects the
+// compile-time credential-helper constant for that provider's username
+// (oauth2 for GitHub/GitLab/empty, pat for Azure DevOps, x-token-auth for
+// Bitbucket). It returns ok=false when the URL has no usable http(s) host or
+// when provider is non-empty and unrecognized, so the caller can decide (a
+// plain host-wide helper is never used for an untrusted endpoint). base is
+// appended to, so an existing GIT_CONFIG_COUNT is respected.
+func ScopedCredentialHelperEnv(base []string, cloneURL, token string, provider scm.Provider) (env []string, ok bool) {
 	scheme, host, ok := httpSchemeHost(cloneURL)
+	if !ok {
+		return base, false
+	}
+	helperText, ok := scopedCredentialHelperFor(provider)
 	if !ok {
 		return base, false
 	}
@@ -838,9 +919,10 @@ func ScopedCredentialHelperEnv(base []string, cloneURL, token string) (env []str
 	// The helper text is a constant that reads the credential from the environment
 	// at run time (scopedGitCredentialEnv), so the credential value appears in no
 	// config value and in no argv — git runs a "!" helper via `sh -c <text>`, and
-	// the text is the same for every call. The value is carried only in this git
-	// command's environment (below); HostGitEnv scrubs scopedGitCredentialEnv from
-	// every host git call, so an inherited value never reaches an unrelated command.
+	// the text is the same for every call of that provider. The value is carried
+	// only in this git command's environment (below); HostGitEnv scrubs
+	// scopedGitCredentialEnv from every host git call, so an inherited value never
+	// reaches an unrelated command.
 	//
 	// First reset the generic credential helper list to empty, so no other
 	// configured helper (for example a global `credential.helper = store`) runs
@@ -855,7 +937,7 @@ func ScopedCredentialHelperEnv(base []string, cloneURL, token string) (env []str
 		fmt.Sprintf("GIT_CONFIG_KEY_%d=credential.helper", start),
 		fmt.Sprintf("GIT_CONFIG_VALUE_%d=", start),
 		fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", start+1, key),
-		fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", start+1, scopedCredentialHelperText),
+		fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", start+1, helperText),
 	), true
 }
 
@@ -897,10 +979,32 @@ func NoCredentialHelperEnv(base []string, cloneURL string) []string {
 // readable through /proc/<pid>/environ only by the same uid (and root).
 const scopedGitCredentialEnv = "SCION_SCOPED_GIT_CREDENTIAL"
 
-// scopedCredentialHelperText is the constant git credential-helper command. It
-// expands scopedGitCredentialEnv at run time, so no credential value is ever
-// formatted into a config value or passed on an argv.
-const scopedCredentialHelperText = `!f() { echo username=oauth2; echo "password=${` + scopedGitCredentialEnv + `}"; }; f`
+// Compile-time git credential-helper constants, one per fixed provider
+// username. Each expands scopedGitCredentialEnv at run time, so neither a
+// username nor a credential value is ever formatted into a config value or
+// passed on an argv.
+const (
+	scopedCredentialHelperOAuth2     = `!f() { echo username=oauth2; echo "password=${` + scopedGitCredentialEnv + `}"; }; f`
+	scopedCredentialHelperPAT        = `!f() { echo username=pat; echo "password=${` + scopedGitCredentialEnv + `}"; }; f`
+	scopedCredentialHelperXTokenAuth = `!f() { echo username=x-token-auth; echo "password=${` + scopedGitCredentialEnv + `}"; }; f`
+)
+
+// scopedCredentialHelperFor returns the compile-time credential helper command
+// for provider. An empty provider defaults to oauth2 (matching existing
+// behavior for non-SaaS/local test hosts where the caller already chose to
+// offer a token). Any other unrecognized provider returns "", false.
+func scopedCredentialHelperFor(provider scm.Provider) (string, bool) {
+	switch provider {
+	case "", scm.GitHub, scm.GitLab:
+		return scopedCredentialHelperOAuth2, true
+	case scm.AzureDevOps:
+		return scopedCredentialHelperPAT, true
+	case scm.Bitbucket:
+		return scopedCredentialHelperXTokenAuth, true
+	default:
+		return "", false
+	}
+}
 
 // existingConfigCount returns the GIT_CONFIG_COUNT already set in env, or 0.
 func existingConfigCount(env []string) int {

@@ -21,14 +21,18 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/brokercontrol"
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/hostedguard"
 	"github.com/GoogleCloudPlatform/scion/pkg/runtime"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/util/cloudrunenv"
 )
 
 // hostedLocalVolume is a member-written host bind that no Runtime Broker
@@ -74,6 +78,185 @@ func TestCreateAgent_HostedRefusesMemberVolumes(t *testing.T) {
 			t.Fatalf("%s: agent was started after a refusal", vols)
 		}
 	}
+}
+
+// TestCreateAgent_RefusesUnsupportedVolumeTypeOnDocker verifies at the HTTP
+// handler level that POST /api/v1/agents with gke-shared-volume or
+// cloudrun-volume on a docker broker (even in workstation mode where
+// hostedguard is off) returns 400 unsupported_volume_type and records no
+// create attempt.
+func TestCreateAgent_RefusesUnsupportedVolumeTypeOnDocker(t *testing.T) {
+	for _, volType := range []string{"gke-shared-volume", "cloudrun-volume"} {
+		t.Run(volType, func(t *testing.T) {
+			setupTestScionEnv(t)
+			mgr := &mockManager{}
+			cfg := testServerConfig()
+			cfg.BrokerID = "test-broker-id"
+			cfg.WorkstationMode = true
+			cfg.ForceRuntime = "docker"
+			rt := &runtime.MockRuntime{NameFunc: func() string { return "docker" }}
+			srv := New(cfg, mgr, rt, config.RuntimeBuildRecord{})
+			endAsyncLaunchesAtCleanup(t, srv)
+
+			body := fmt.Sprintf(`{"name": "a1", "inlineConfig": {"volumes": [{"type": %q, "volume_name": "v", "target": "/mnt/u"}]}}`, volType)
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/agents", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(w, req)
+
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400: %s", w.Code, w.Body.String())
+			}
+			code, _ := decodeError(t, w)
+			if code != api.LaunchCodeUnsupportedVolumeType {
+				t.Fatalf("code = %q, want %q (body: %s)", code, api.LaunchCodeUnsupportedVolumeType, w.Body.String())
+			}
+			if mgr.startCalls != 0 {
+				t.Fatalf("Start was called %d times after refusal, want 0", mgr.startCalls)
+			}
+		})
+	}
+}
+
+// TestCreateAgent_AllowsGKESharedVolumeOnRemoteK8sAndCloudRunOverride verifies:
+//   - a Kubernetes broker configured with legacy alias "remote" accepts
+//     gke-shared-volume at create;
+//   - a Cloud Run broker overriding a docker profile accepts cloudrun-volume
+//     at create (keeping Cloud Run behavior unchanged).
+func TestCreateAgent_AllowsGKESharedVolumeOnRemoteK8sAndCloudRunOverride(t *testing.T) {
+	t.Run("remote k8s alias allows gke-shared-volume", func(t *testing.T) {
+		setupTestScionEnv(t)
+		mgr := &mockManager{}
+		cfg := testServerConfig()
+		cfg.BrokerID = "test-broker-id"
+		cfg.WorkstationMode = true
+		cfg.ForceRuntime = "remote"
+		rt := &runtime.MockRuntime{NameFunc: func() string { return "remote" }}
+		srv := New(cfg, mgr, rt, config.RuntimeBuildRecord{})
+		endAsyncLaunchesAtCleanup(t, srv)
+
+		body := `{"name": "a1", "inlineConfig": {"volumes": [{"type": "gke-shared-volume", "volume_name": "v", "target": "/mnt/gke"}]}}`
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/agents", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(w, req)
+
+		if w.Code >= 400 {
+			t.Fatalf("status = %d, want success: %s", w.Code, w.Body.String())
+		}
+		if mgr.startCalls != 1 {
+			t.Fatalf("Start was called %d times, want 1", mgr.startCalls)
+		}
+	})
+
+	t.Run("off cloudrun env: default cloudrun runtime still enforces docker profile volume checks", func(t *testing.T) {
+		setupTestScionEnv(t)
+		t.Setenv(cloudrunenv.ServiceEnv, "")
+		t.Setenv(cloudrunenv.InstanceEnv, "")
+		settingsYAML := `schema_version: "1"
+active_profile: docker-prof
+runtimes:
+    docker:
+        type: docker
+profiles:
+    docker-prof:
+        runtime: docker
+`
+		if err := os.WriteFile(filepath.Join(".scion", "settings.yaml"), []byte(settingsYAML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		home := os.Getenv("HOME")
+		globalDir := filepath.Join(home, ".scion")
+		if err := os.MkdirAll(globalDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		mgr := &mockManager{}
+		cfg := testServerConfig()
+		cfg.BrokerID = "test-broker-id"
+		cfg.WorkstationMode = true
+		rt := &runtime.MockRuntime{NameFunc: func() string { return "cloudrun" }}
+		srv := New(cfg, mgr, rt, config.RuntimeBuildRecord{})
+		endAsyncLaunchesAtCleanup(t, srv)
+
+		// Control-path host bind must still be refused with 400 control_path_mount.
+		bodyCtl := fmt.Sprintf(`{"name": "a1", "profile": "docker-prof", "inlineConfig": {"volumes": [{"source": %q, "target": "/x"}]}}`, globalDir)
+		reqCtl := httptest.NewRequest(http.MethodPost, "/api/v1/agents", strings.NewReader(bodyCtl))
+		reqCtl.Header.Set("Content-Type", "application/json")
+		wCtl := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(wCtl, reqCtl)
+		if wCtl.Code != http.StatusBadRequest {
+			t.Fatalf("control-path status = %d, want 400: %s", wCtl.Code, wCtl.Body.String())
+		}
+		if code, _ := decodeError(t, wCtl); code != brokercontrol.ErrorCode {
+			t.Fatalf("control-path code = %q, want %q", code, brokercontrol.ErrorCode)
+		}
+
+		// cloudrun-volume must still be refused with 400 unsupported_volume_type.
+		bodyCR := `{"name": "a1", "profile": "docker-prof", "inlineConfig": {"volumes": [{"type": "cloudrun-volume", "volume_name": "v", "target": "/mnt/cr"}]}}`
+		reqCR := httptest.NewRequest(http.MethodPost, "/api/v1/agents", strings.NewReader(bodyCR))
+		reqCR.Header.Set("Content-Type", "application/json")
+		wCR := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(wCR, reqCR)
+		if wCR.Code != http.StatusBadRequest {
+			t.Fatalf("cloudrun-volume status = %d, want 400: %s", wCR.Code, wCR.Body.String())
+		}
+		if code, _ := decodeError(t, wCR); code != api.LaunchCodeUnsupportedVolumeType {
+			t.Fatalf("cloudrun-volume code = %q, want %q", code, api.LaunchCodeUnsupportedVolumeType)
+		}
+		if mgr.startCalls != 0 {
+			t.Fatalf("Start was called %d times after refusal, want 0", mgr.startCalls)
+		}
+	})
+
+	t.Run("on cloudrun env: docker profile override allows cloudrun-volume", func(t *testing.T) {
+		setupTestScionEnv(t)
+		t.Setenv(cloudrunenv.ServiceEnv, "svc")
+		settingsYAML := `schema_version: "1"
+active_profile: docker-prof
+runtimes:
+    docker:
+        type: docker
+profiles:
+    docker-prof:
+        runtime: docker
+`
+		if err := os.WriteFile(filepath.Join(".scion", "settings.yaml"), []byte(settingsYAML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		mgr := &mockManager{}
+		cfg := testServerConfig()
+		cfg.BrokerID = "test-broker-id"
+		cfg.WorkstationMode = true
+		rt := &runtime.MockRuntime{NameFunc: func() string { return "cloudrun" }}
+		srv := New(cfg, mgr, rt, config.RuntimeBuildRecord{})
+		endAsyncLaunchesAtCleanup(t, srv)
+
+		// Verify resolveRuntimeNameForOpts returns raw "docker" from settings,
+		// while EffectiveVolumeRuntimeKind classifies it as "cloudrun" from K_SERVICE.
+		rawRT, err := srv.resolveRuntimeNameForOpts(api.StartOptions{Name: "a1", Profile: "docker-prof"})
+		if err != nil || rawRT != "docker" {
+			t.Fatalf("resolveRuntimeNameForOpts = (%q, %v), want (\"docker\", nil)", rawRT, err)
+		}
+		if got := runtime.EffectiveVolumeRuntimeKind(rawRT); got != "cloudrun" {
+			t.Fatalf("EffectiveVolumeRuntimeKind(%q) = %q, want \"cloudrun\"", rawRT, got)
+		}
+
+		// Handler-level: POST /api/v1/agents with cloudrun-volume must not be
+		// refused with 400 unsupported_volume_type.
+		body := `{"name": "a1", "profile": "docker-prof", "inlineConfig": {"volumes": [{"type": "cloudrun-volume", "volume_name": "v", "target": "/mnt/cr"}]}}`
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/agents", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(w, req)
+
+		if w.Code == http.StatusBadRequest {
+			code, _ := decodeError(t, w)
+			if code == api.LaunchCodeUnsupportedVolumeType {
+				t.Fatalf("cloudrun env refused cloudrun-volume with 400 %s: %s", code, w.Body.String())
+			}
+		}
+	})
 }
 
 // A gcs volume is let through on a hosted broker whose agents run on
@@ -278,5 +461,73 @@ func TestClassifyStartError_HostedHarnessConfigRefusal(t *testing.T) {
 	}
 	if !store.IsBrokerPreContainerLaunchRefusal(code) {
 		t.Errorf("%q should be a pre-container launch refusal", code)
+	}
+}
+
+func templateHarnessPreflightErr() error {
+	return fmt.Errorf("template /var/lib/broker-private/templates/bad: %w", config.ValidateAgnosticTemplate(&api.ScionConfig{Harness: "claude"}))
+}
+
+func assertTemplatePreflightResponse(t *testing.T, statusCode int, body string) ErrorResponse {
+	t.Helper()
+	if statusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want 422; body: %s", statusCode, body)
+	}
+	var resp ErrorResponse
+	if err := json.Unmarshal([]byte(body), &resp); err != nil {
+		t.Fatalf("decode error response: %v (body: %s)", err, body)
+	}
+	if resp.Error.Code != ErrCodeTemplateError {
+		t.Errorf("code = %q, want %q", resp.Error.Code, ErrCodeTemplateError)
+	}
+	if !strings.Contains(resp.Error.Message, `"harness"`) || !strings.Contains(resp.Error.Message, "no longer supported") {
+		t.Errorf("message should name the offending 'harness' field, got %q", resp.Error.Message)
+	}
+	if strings.Contains(resp.Error.Message, "broker-private") {
+		t.Errorf("message leaked broker path: %q", resp.Error.Message)
+	}
+	if resp.Error.Details["field"] != "harness" {
+		t.Errorf("details.field = %v, want %q", resp.Error.Details["field"], "harness")
+	}
+	return resp
+}
+
+func TestTemplatePreflightError_DispatchPathsAnswer422(t *testing.T) {
+	cases := []struct {
+		name, at, path, body string
+		startAttempted       bool
+	}{
+		{"create sync start", "start", "/api/v1/agents",
+			`{"name": "t1", "id": "id-t1", "slug": "t1", "config": {"template": "none"}}`, false},
+		{"create provision-only", "provision", "/api/v1/agents",
+			`{"name": "t2", "id": "id-t2", "slug": "t2", "provisionOnly": true, "config": {"template": "none"}}`, false},
+		{"start", "start", "/api/v1/agents/t3/start", `{"runId": "run-t3"}`, true},
+		{"restart", "start", "/api/v1/agents/t4/restart", `{"runId": "run-t4"}`, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _, _ := dispatchTestEnv(t, true)
+			srv.manager = &unusableManager{at: tc.at, err: templateHarnessPreflightErr()}
+			code, body := postJSON(t, srv, tc.path, tc.body)
+			resp := assertTemplatePreflightResponse(t, code, body)
+			if tc.startAttempted && resp.Error.Details[api.BrokerErrorDetailStartAttempted] != true {
+				t.Errorf("expected %s=true in details, got %v", api.BrokerErrorDetailStartAttempted, resp.Error.Details)
+			}
+		})
+	}
+}
+
+func TestTemplatePreflightError_AsyncAdmission(t *testing.T) {
+	code, body, _ := asyncPreflightFailure(t, "t5", templateHarnessPreflightErr())
+	assertTemplatePreflightResponse(t, code, body)
+}
+
+func TestClassifyStartError_TemplatePreflightError(t *testing.T) {
+	code, _, msg := classifyStartError(context.Background(), templateHarnessPreflightErr(), "", "", store.LaunchKindStart)
+	if code != ErrCodeTemplateError {
+		t.Errorf("code = %q, want %q", code, ErrCodeTemplateError)
+	}
+	if !strings.Contains(msg, `"harness"`) || strings.Contains(msg, "broker-private") {
+		t.Errorf("message should name 'harness' without broker paths, got %q", msg)
 	}
 }

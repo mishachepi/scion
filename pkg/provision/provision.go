@@ -41,6 +41,7 @@ import (
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/scm"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/util"
 	"github.com/GoogleCloudPlatform/scion/pkg/util/fsutil"
@@ -271,6 +272,19 @@ type ProvisionInput struct {
 	// environment). Any other URL is cloned without a token. The hub sets it
 	// to the project's GitRemote for its clone at create.
 	CloneTokenRemote string
+	// CloneProvider selects the compile-time credential-helper username when a
+	// token is offered (oauth2 when empty, preserving legacy behavior).
+	CloneProvider scm.Provider
+
+	// CloneSSHIdentity, when non-nil, authenticates an SSH clone via
+	// util.HostGitRemoteEnvSSH (ephemeral private key + pinned known_hosts,
+	// removed when the clone completes). CloneSSHRemote is required whenever
+	// CloneSSHIdentity is set; if CloneSSHRemote is empty or
+	// CloneSSHKeyBound(CloneSSHRemote, GitClone.URL) does not hold, the clone
+	// fails closed before running git. No HTTPS token is offered when
+	// CloneSSHIdentity is used (D11).
+	CloneSSHIdentity *util.SSHIdentity
+	CloneSSHRemote   string
 
 	// HostGitHardened runs the clone as host-side git on a project-supplied
 	// URL: with HostCloneGitArgs ahead of the subcommand and
@@ -550,14 +564,16 @@ func ProvisionShared(in ProvisionInput) error {
 	slog.Info("ProvisionShared: provisioning workspace",
 		"project_id", in.ProjectID, "host_path", in.Resolved.HostPath)
 
+	dirPerm := provisionDirPerm(in.Resolved.Backend)
+
 	// Create workspace directory.
-	if err := os.MkdirAll(in.Resolved.HostPath, 0770); err != nil {
+	if err := os.MkdirAll(in.Resolved.HostPath, dirPerm); err != nil {
 		return fmt.Errorf("ProvisionShared: mkdir workspace %s: %w", in.Resolved.HostPath, err)
 	}
 
 	// Create shared-dir directories.
 	for name, sd := range in.Resolved.SharedDirs {
-		if err := os.MkdirAll(sd.HostPath, 0770); err != nil {
+		if err := os.MkdirAll(sd.HostPath, dirPerm); err != nil {
 			return fmt.Errorf("ProvisionShared: mkdir shared-dir %q %s: %w", name, sd.HostPath, err)
 		}
 	}
@@ -930,8 +946,21 @@ func fileLockWait(in ProvisionInput) time.Duration {
 // doubles as the shared medium for a filesystem-based mutex. The k8s init
 // container has no Hub/DB connection at all (see the package doc above), so
 // a filesystem lock is the coordination medium available to every caller.
+// provisionDirPerm returns the directory creation mode for workspace and
+// sentinel directories. Local-backend paths may reside under the broker's
+// private-state roots (~/.scion/projects/<slug>, ~/.scion/project-configs/*),
+// which PolicyPrivateState requires to be non-group/world-writable (0o755).
+// Shared storage backends (NFS, cloudrun-volume, gke-shared-volume) use 0o770
+// so container and host processes sharing a group can collaborate.
+func provisionDirPerm(backend string) os.FileMode {
+	if backend == "local" {
+		return 0o755
+	}
+	return 0o770
+}
+
 func acquireProvisionLock(ctx context.Context, in ProvisionInput, sentinelDir string) (heldLock, error) {
-	return acquireFileLockWithin(ctx, sentinelDir, fileLockWait(in))
+	return acquireFileLockWithinMode(ctx, sentinelDir, fileLockWait(in), provisionDirPerm(in.Resolved.Backend))
 }
 
 // acquireOrderedFileLocks takes the file lock in each of dirs, in order,
@@ -1310,7 +1339,11 @@ func defaultFileLockWait() time.Duration {
 // acquireFileLockWithin is acquireFileLock with an explicit overall wait
 // budget instead of defaultFileLockWait().
 func acquireFileLockWithin(ctx context.Context, dir string, wait time.Duration) (heldLock, error) {
-	if err := os.MkdirAll(dir, 0770); err != nil {
+	return acquireFileLockWithinMode(ctx, dir, wait, 0o770)
+}
+
+func acquireFileLockWithinMode(ctx context.Context, dir string, wait time.Duration, dirPerm os.FileMode) (heldLock, error) {
+	if err := os.MkdirAll(dir, dirPerm); err != nil {
 		return heldLock{}, fmt.Errorf("acquireFileLock: mkdir %s: %w", dir, err)
 	}
 	// Best-effort, once per acquisition attempt (not per retry tick, to
@@ -3007,11 +3040,28 @@ func runGitClone(ctx context.Context, in ProvisionInput) error {
 	// Remote authentication: no host credential of any kind (credential
 	// helpers, askpass, extra headers, netrc, client certificates, Kerberos,
 	// ssh identity, host global/system config), on every clone, the
-	// project's recorded remote included. With no token offered the clone is
-	// anonymous; with one, the token is the only credential, offered only to
-	// the clone URL's host through a scoped helper, carried in the environment
-	// and never in argv/URL/config. A non-http(s) URL ignores the token.
-	env = util.HostGitRemoteEnv(env, gc.URL, offered)
+	// project's recorded remote included. For an SSH clone with
+	// CloneSSHIdentity, CloneSSHRemote must be non-empty and bound to gc.URL
+	// (fail closed otherwise); use HostGitRemoteEnvSSH with no HTTPS token
+	// (D11) and remove the ephemeral key directory when the clone finishes.
+	// Otherwise use HostGitRemoteEnvForProvider (anonymous when no token is
+	// offered; scoped per-provider helper when one is; non-http(s) URLs ignore
+	// the token).
+	if in.CloneSSHIdentity != nil {
+		if in.CloneSSHRemote == "" || !CloneSSHKeyBound(in.CloneSSHRemote, gc.URL) {
+			return errors.New("host-side ssh git: clone URL is not bound to the project's recorded remote")
+		}
+		var cleanup func()
+		var sshErr error
+		env, cleanup, sshErr = util.HostGitRemoteEnvSSH(env, gc.URL, in.CloneSSHIdentity)
+		defer cleanup()
+		if sshErr != nil {
+			return sshErr
+		}
+		withToken, token = false, ""
+	} else {
+		env = util.HostGitRemoteEnvForProvider(env, gc.URL, offered, in.CloneProvider)
+	}
 	cmd.Env = env
 	output, err := cmd.CombinedOutput()
 	if err == nil {
@@ -3023,14 +3073,11 @@ func runGitClone(ctx context.Context, in ProvisionInput) error {
 // redactedCredential replaces a credential value in clone error output.
 const redactedCredential = "[REDACTED]"
 
-// GitTokenEnv is the environment variable holding the project's git token,
-// the same variable the agent container's clone uses.
+// GitTokenEnv is the environment variable holding a project's git token.
 const GitTokenEnv = "GITHUB_TOKEN"
 
 // GitTokenCredentialHelper is the git credential helper that answers with
 // the token in GITHUB_TOKEN, read from the environment when git runs it.
-// sciontool init configures the same helper for the agent container, so
-// workspace provisioning and the agent authenticate the same way.
 const GitTokenCredentialHelper = `!f() { echo "password=${GITHUB_TOKEN}"; echo "username=oauth2"; }; f`
 
 // Host-side git clones (runGitClone, util.CloneSharedWorkspace) authenticate

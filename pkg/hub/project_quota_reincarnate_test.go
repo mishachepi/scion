@@ -61,12 +61,13 @@ func (h *reincarnateHookStore) GetActiveReservation(ctx context.Context, limitDe
 	return h.Store.GetActiveReservation(ctx, limitDefID, resourceID)
 }
 
-func (h *reincarnateHookStore) UpdateAgent(ctx context.Context, a *store.Agent) error {
-	if h.fault.Active() && a.ID == h.agentID && h.onStopping != nil &&
-		a.Phase == string(state.PhaseStopping) && a.ReincarnationState == store.ReincarnationStateStopping {
+func (h *reincarnateHookStore) TryAdvanceAgentReincarnation(ctx context.Context, rec *store.AgentReincarnation, expectState string, olderThan time.Time) (bool, error) {
+	ok, err := h.Store.TryAdvanceAgentReincarnation(ctx, rec, expectState, olderThan)
+	if ok && err == nil && h.fault.Active() && h.onStopping != nil &&
+		rec.State == store.AgentReincarnationStateStopping {
 		h.onStopping()
 	}
-	return h.Store.UpdateAgent(ctx, a)
+	return ok, err
 }
 
 func (h *reincarnateHookStore) TryAdvisoryLock(ctx context.Context, key store.AdvisoryLockKey) (bool, func() error, error) {
@@ -446,6 +447,7 @@ func TestProjectQuota_MoveToFullTargetRefusedHoldsNoSlot(t *testing.T) {
 	a.Phase = string(state.PhaseStopped)
 	a.ReincarnationState = store.ReincarnationStatePending
 	require.NoError(t, f.s.UpdateAgent(ctx, a))
+	require.NoError(t, f.s.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{Phase: string(state.PhaseStopped)}))
 	_, err = f.s.SetAgentRunID(ctx, a.ID, "run-src", nil)
 	require.NoError(t, err)
 	created := seedProjectRow(t, f.s, a)
@@ -489,6 +491,7 @@ func TestProjectQuota_MoveToFullTargetRefusedReleasesHeldSourceSlot(t *testing.T
 	a.Phase = string(state.PhaseStopped)
 	a.ReincarnationState = store.ReincarnationStatePending
 	require.NoError(t, f.s.UpdateAgent(ctx, a))
+	require.NoError(t, f.s.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{Phase: string(state.PhaseStopped)}))
 	_, err = f.s.SetAgentRunID(ctx, a.ID, "run-src", nil)
 	require.NoError(t, err)
 	reserveBrokerSlot(t, f.s, f.src, a.ID)

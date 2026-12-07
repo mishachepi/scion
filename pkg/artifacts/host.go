@@ -58,6 +58,9 @@ const (
 	// super-admins): it makes them stewards of the artifacts agents own in
 	// that project (design D25). It is never agent-callable.
 	PermissionSteward = "artifact.steward"
+	// PermissionRequestReview allows requesting reviews on artifacts
+	// (ptone/scion#9296).
+	PermissionRequestReview = "artifact.request_review"
 )
 
 // Host is the service's only view of the system it runs in. It answers
@@ -123,6 +126,15 @@ type ScopeChecker interface {
 	ScopesExist(ctx context.Context, refs []string) (map[string]bool, error)
 }
 
+// ScopeResolver is an optional extension of Host. The artifact list asks it
+// to resolve a project slug or ID from a filter query `project:` term to a
+// project scope ref within the caller's authorized scope. An unknown or
+// unauthorized value must return ("", nil) so the lookup never acts as an
+// existence oracle. A host without it resolves only canonical UUIDs.
+type ScopeResolver interface {
+	ResolveScope(ctx context.Context, slugOrID string) (string, error)
+}
+
 // messageRefPrefix marks a message ref in a ScopesExist question. Project
 // ids are UUIDs, so the two kinds of ref never collide.
 const messageRefPrefix = ScopeKindMessage + ":"
@@ -165,6 +177,23 @@ type MessageScopeHost interface {
 	// 0): a project-bounded user access token does not read its holder's
 	// unsent upload, which belongs to no project.
 	PermitsUploadRead(ctx context.Context) bool
+}
+
+// SourceMessageRoute identifies the web chat route for a message an artifact
+// version was published from (ptone/scion#4599).
+type SourceMessageRoute struct {
+	// ConversationKey is the chat conversation key: a topic/thread id for a
+	// project thread, or "dm:<kind>:<id>:<kind>:<id>" for a direct message.
+	ConversationKey string
+	// ProjectID is the owning project id for a project thread; empty for a DM.
+	ProjectID string
+}
+
+// MessageRouteHost is an optional extension of Host (ptone/scion#4599) that
+// resolves a source message to its chat conversation route. The service only
+// calls it after confirming the viewer may read the message.
+type MessageRouteHost interface {
+	MessageRoute(ctx context.Context, messageID string) (SourceMessageRoute, bool)
 }
 
 // ScopeExplainer is an optional extension of Host. When a credential
@@ -218,6 +247,17 @@ type PrincipalChecker interface {
 	PrincipalsExist(ctx context.Context, refs []string) (map[string]bool, error)
 }
 
+// OwnerSuccessorResolver is an optional extension of PrincipalChecker
+// (ptone/scion#9846). When the owner liveness reconciler sees a gone agent
+// owner with unmarked artifacts, it asks for a live, eligible ancestor agent
+// to inherit the artifacts before marking any remaining rows orphaned.
+// ok=false means no successor qualifies (mark orphaned as before).
+// A non-nil error leaves the owner unchanged for this pass so the next pass
+// retries.
+type OwnerSuccessorResolver interface {
+	ResolveOwnerSuccessor(ctx context.Context, agentID string) (Succession, bool, error)
+}
+
 // ScopeAdministrator is an optional extension of Host (ptone/scion#4529).
 // The delete route asks it whether the caller administers an artifact's
 // home project, the first custodian clause: the project owners and admins
@@ -265,4 +305,74 @@ type Stewardship interface {
 	// roles, the recorded delegating user and the delegation chain only.
 	// Any lookup failure answers "".
 	StewardClause(ctx context.Context, ownerAgentID, homeScope, sponsorRef string, orphaned bool) string
+}
+
+// InboxNotifier is an optional extension of Host. The service calls it after a
+// committed mutation that can change a user's pending-reviews inbox (a publish
+// that clears a pending review, an artifact delete, or a user grant
+// revocation). A host without it sends no hints.
+type InboxNotifier interface {
+	// InboxHintsActive reports whether inbox invalidation hints are currently
+	// enabled on the host, so the service can skip extra reads (such as
+	// checking the prior version kind on publish) when hints are inactive.
+	InboxHintsActive(ctx context.Context) bool
+	// InboxChanged tells the host that userID's artifact-reviews inbox may
+	// have changed. Best effort, called after commit.
+	InboxChanged(ctx context.Context, userID string)
+}
+
+// ReviewRequestNotifier is an optional extension of Host for durable artifact
+// review requests (ptone/scion#9296). A host without it sends no notifications
+// and reports notifySkipped "unavailable" (fail closed).
+type ReviewRequestNotifier interface {
+	// IsInteractiveSession reports whether the caller in ctx holds an
+	// interactive, unscoped user session. Used at the route level before
+	// charging rate limits or entering the per-reviewer loop.
+	IsInteractiveSession(ctx context.Context) bool
+
+	// MayNotifyReviewer checks whether the calling user may see and notify
+	// reviewerUserID (anti-spam user visibility). ok=false, err=nil means the
+	// reviewer is unavailable/not visible; err != nil means a lookup fault.
+	MayNotifyReviewer(ctx context.Context, reviewerUserID string) (ok bool, err error)
+
+	// NotifyReviewRequest writes an in-app ARTIFACT_REVIEW_REQUESTED notice to
+	// the reviewer after a request is created or reminded. Best effort.
+	NotifyReviewRequest(ctx context.Context, n ReviewRequestNotice) error
+
+	// NotifyRequestDismissed writes an in-app ARTIFACT_REVIEW_DISMISSED notice
+	// to the requester (and artifact owner if different) after a request is
+	// dismissed. Best effort.
+	NotifyRequestDismissed(ctx context.Context, n ReviewRequestDismissNotice) error
+
+	// RequestClosed best-effort acknowledges the reviewer's unacknowledged
+	// ARTIFACT_REVIEW_REQUESTED notifications for artifactID when a request
+	// is closed (withdrawn, expired, fulfilled, or when the artifact is
+	// deleted or swept on expiry).
+	RequestClosed(ctx context.Context, artifactID, reviewerUserID string)
+}
+
+// ReviewRequestNotice describes a committed review request or reminder.
+type ReviewRequestNotice struct {
+	ArtifactID     string
+	ArtifactTitle  string
+	HomeScope      string
+	RequestedSeq   int
+	ReviewerUserID string
+	RequesterKind  string
+	RequesterRef   string
+	Note           string
+}
+
+// ReviewRequestDismissNotice describes a committed review request dismissal.
+type ReviewRequestDismissNotice struct {
+	ArtifactID    string
+	ArtifactTitle string
+	HomeScope     string
+	OwnerKind     string
+	OwnerRef      string
+	RequesterKind string
+	RequesterRef  string
+	ReviewerKind  string
+	ReviewerRef   string
+	ResponseNote  string
 }

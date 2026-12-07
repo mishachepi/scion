@@ -739,12 +739,17 @@ func startFlatRuntimeBrokerHost(ctx context.Context, p flatHostParams) error {
 	if err != nil {
 		return fmt.Errorf("invalid server.broker.init_firewall: %w", err)
 	}
+	conduitDeliverRuntimes, err := config.ResolveConduitDeliverRuntimes(cfg.RuntimeBroker.ConduitDeliverRuntimes)
+	if err != nil {
+		return fmt.Errorf("invalid server.broker.conduit_deliver_runtimes: %w", err)
+	}
 
 	shared := flatServerShared{
 		cfg:                     cfg,
 		mode:                    mode,
 		hubEndpoint:             hubEndpointForRH,
 		initFirewall:            brokerInitFirewall,
+		conduitDeliverRuntimes:  conduitDeliverRuntimes,
 		nfs:                     brokerNFS,
 		workspaceStorageBackend: workspaceStorageBackend,
 		storageLayout:           brokerLayout,
@@ -781,6 +786,21 @@ func startFlatRuntimeBrokerHost(ctx context.Context, p flatHostParams) error {
 		}
 		if p.messageLogger != nil {
 			srv.SetMessageLogger(p.messageLogger)
+		}
+		if p.hubSrv != nil {
+			p.hubSrv.AddSharedDirInUseChecker(func(checkCtx context.Context, projectID, name, sourcePath string) ([]hub.SharedDirAffectedAgent, error) {
+				bound, err := srv.CheckSharedDirInUse(checkCtx, projectID, name, sourcePath)
+				out := make([]hub.SharedDirAffectedAgent, len(bound))
+				for i, a := range bound {
+					out[i] = hub.SharedDirAffectedAgent{
+						ID:          a.ID,
+						Name:        a.Name,
+						ContainerID: a.ContainerID,
+						Runtime:     a.Runtime,
+					}
+				}
+				return out, err
+			})
 		}
 		return srv, nil
 	}
@@ -1014,6 +1034,7 @@ type flatServerShared struct {
 	cfg                     *config.GlobalConfig
 	mode                    brokerhost.Mode
 	hubEndpoint             string
+	conduitDeliverRuntimes  []string
 	nfs                     *config.V1NFSConfig
 	workspaceStorageBackend string
 	storageLayout           projectfs.Layout
@@ -1064,6 +1085,7 @@ func flatInstanceServerConfig(sh flatServerShared, ic brokerhost.InstanceContext
 		CORSMaxAge:                    cfg.RuntimeBroker.CORSMaxAge,
 		AllowContainerScriptHarnesses: cfg.RuntimeBroker.AllowContainerScriptHarnesses,
 		InitFirewall:                  sh.initFirewall,
+		ConduitDeliverRuntimes:        sh.conduitDeliverRuntimes,
 		NFSConfig:                     sh.nfs,
 		StorageBucket:                 brokerStorageBucket(cfg.Storage),
 		WorkspaceStorageBackend:       sh.workspaceStorageBackend,
@@ -1076,6 +1098,7 @@ func flatInstanceServerConfig(sh flatServerShared, ic brokerhost.InstanceContext
 		HubEnabled:           hubOn,
 		TemplateCacheDir:     templateCacheDir,
 		TemplateCacheMaxSize: templateCacheMax,
+		AppCacheMaxSize:      sh.cfg.RuntimeBroker.AppCacheMaxBytes,
 
 		ControlChannelEnabled: hubOn,
 		HeartbeatEnabled:      hubOn,

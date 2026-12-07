@@ -86,6 +86,9 @@ func (Message) Fields() []ent.Field {
 		field.Time("dispatched_at").
 			Optional().
 			Nillable(),
+		field.Time("delivered_at").
+			Optional().
+			Nillable(),
 		// delivery_id, delivering_at and delivery_outcome bind the row to
 		// one deliver-message flush over the agent's conduit session
 		// (dispatch_state delivering, delivered or partial; design
@@ -115,6 +118,14 @@ func (Message) Fields() []ent.Field {
 			Optional().
 			Nillable().
 			MaxLen(128),
+		// hold_kind distinguishes why an awaiting_session row is held
+		// (ptone/scion#10319): NULL/empty is the original Conduit session
+		// hold, "ready" holds a message until the agent's harness becomes
+		// ready (AcceptsInput).
+		field.String("hold_kind").
+			Optional().
+			Nillable().
+			MaxLen(32),
 		field.String("not_reached").
 			Optional().
 			Nillable().
@@ -122,16 +133,29 @@ func (Message) Fields() []ent.Field {
 		field.Time("not_reached_at").
 			Optional().
 			Nillable(),
+		// chat_v2_origin marks rows created through the chat-v2 send path
+		// (sendAgentRouted) so held-message redrive can distinguish them from
+		// POST /agents/{id}/message rows without reading thread_id (ptone/scion#9633).
+		field.Bool("chat_v2_origin").
+			Default(false),
+		// fanout_copy marks TypeMention fan-out copies that share a conversation
+		// with their primary message so conversation listings can exclude
+		// duplicates while keeping sole-copy mention rows visible (ptone/scion#8303).
+		field.Bool("fanout_copy").
+			Default(false),
+		// fanout_primary_id links a fanout_copy=true row to its primary message
+		// ID so retention purges can promote a surviving copy (and reparent any
+		// remaining siblings) instead of leaving copies stranded and hidden when
+		// the primary is purged (ptone/scion#10862). Nullable: non-copy rows and
+		// pre-upgrade rows leave it NULL.
+		field.UUID("fanout_primary_id", uuid.UUID{}).
+			Optional().
+			Nillable(),
 		// channel identifies the integration that originated or targets
 		// this message (e.g. "web", "discord", "telegram").
 		field.String("channel").
 			Optional().
 			MaxLen(64),
-		// thread_id groups messages into a conversation thread. By
-		// convention, web-originated messages use "agent:<agentID>".
-		field.String("thread_id").
-			Optional().
-			MaxLen(256),
 		// conversation_id links this message to a Conversation record.
 		// Populated by backfill (Phase 4) and dual-write (Phase 5).
 		field.UUID("conversation_id", uuid.UUID{}).
@@ -182,6 +206,16 @@ func (Message) Fields() []ent.Field {
 			Nillable().
 			Immutable().
 			MaxLen(64),
+		// trigger_fire_id records the server-derived TriggerFire ID for a
+		// message persisted by a trigger-defined message fire
+		// (ptone/scion#10417). Nullable: every non-trigger message leaves it
+		// NULL. Immutable and omitted from JSON so client-supplied fields can
+		// never select trigger-authority re-validation.
+		field.String("trigger_fire_id").
+			Optional().
+			Nillable().
+			Immutable().
+			MaxLen(64),
 		field.Time("created").
 			Default(time.Now).
 			Immutable(),
@@ -204,7 +238,18 @@ func (Message) Indexes() []ent.Index {
 		// Native chat tail and history reads must not sort the entire DM on
 		// every unread refresh. Both read-switch paths order by created, id.
 		index.Fields("conversation_id", "channel", "created", "id"),
-		index.Fields("thread_id", "channel", "created", "id"),
+		// Partial index for non-mention conversation tail reads (ptone/scion#10548):
+		// LatestMessagesByConversationIDs (native DM list) filters on
+		// conversation_id, channel, and type <> 'mention' ordered by
+		// (created DESC, id DESC) LIMIT 1. Keeping type <> 'mention' in the
+		// partial index predicate (with trailing type so SQLite treats it as
+		// a covering index) lets SQLite and Postgres answer the latest
+		// non-mention message ID per conversation from a single backward
+		// covering/index-only seek with no table scan. The WHERE must match
+		// the query's literal ("type <> 'mention'").
+		index.Fields("conversation_id", "channel", "created", "id", "type").
+			StorageKey("message_non_mention_conv_channel_created_id").
+			Annotations(entsql.IndexWhere("type <> 'mention'")),
 		// Project-scoped pages (the conversation backfill, project message
 		// listings) filter on project_id and order by created, id with a
 		// (created, id) keyset cursor. Without this index every page reads
@@ -273,11 +318,19 @@ func (Message) Indexes() []ent.Index {
 		// uses it.
 		index.Fields("sender_id", "recipient_id", "created", "id").
 			Annotations(entsql.IndexWhere("recipient_id IS NOT NULL")),
-		// The same check's thread lookup filters on thread_id alone. The
-		// (thread_id, channel, created, id) index has channel between the
-		// filter and the order, so it cannot serve that ORDER BY without
-		// sorting the whole thread.
-		index.Fields("thread_id", "created", "id"),
+		// Lookup fan-out copies of purged primaries in chat retention without
+		// scanning the messages table (ptone/scion#10862). Partial on non-NULL
+		// so only fan-out copies enter the index.
+		index.Fields("fanout_primary_id").
+			StorageKey("message_fanout_primary_id").
+			Annotations(entsql.IndexWhere("fanout_primary_id IS NOT NULL")),
+		// Enforce at-most-one message row per trigger fire (ptone/scion#10417).
+		// Partial on non-NULL so non-trigger rows and older binaries writing
+		// NULL never collide (additive-only, no DowngradeFloor bump).
+		index.Fields("trigger_fire_id").
+			StorageKey("message_trigger_fire_id_unique").
+			Unique().
+			Annotations(entsql.IndexWhere("trigger_fire_id IS NOT NULL")),
 	}
 }
 

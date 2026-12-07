@@ -32,8 +32,9 @@ with the wiring off. */}}
   The relay hop between hub nodes is configured for TLS, but the image is set by
   digest or by a tag the chart cannot read as a version, so the chart could not
   confirm that the hub honours the internal_tls_* settings. A hub release older
-  than the one that adds them would serve the relay hop in PLAINTEXT. Check the
-  image yourself, or {{ $relayOff }}.
+  than the one that adds them would serve the relay hop in PLAINTEXT. The render
+  was allowed because conduit.internalTls.allowUnverifiedImage is true. Check
+  the image yourself, or {{ $relayOff }}.
 
 {{ end -}}
 Agent pods will be created in namespace: {{ include "scion-hub.agentNamespace" . }}
@@ -257,27 +258,21 @@ CLOUD SQL
   DOES open. Do not budget with it as though it were an observation, and do not
   substitute it for S:
 
-    S_max = 2 * max(4, NumCPU) + 2
+    S_max = event_pool_max_conns + command_bus_max_conns + 2
+          = 8  (with defaults: 4 + 2 + 2)
 
   per replica, when database.driver is postgres. Its terms:
 
     - The Postgres event publisher's pool (NewPostgresEventPublisher,
-      pkg/hub/events_postgres.go) and the Postgres command bus's pool
-      (NewPostgresCommandBus, pkg/hub/command_bus.go). Both call
-      pgxpool.ParseConfig on this same DSN and neither overrides MaxConns -
-      applyEventPoolKeepalives sets only idle time and lifetime - and the DSN
-      the chart renders carries no pool_max_conns. So each defaults to
-      max(4, runtime.NumCPU()) (pgx v5.9.2, defaultMaxConns, pgxpool/pool.go).
+      pkg/hub/events_postgres.go), capped at server.database.event_pool_max_conns
+      (default 4), and the Postgres command bus's pool (NewPostgresCommandBus,
+      pkg/hub/command_bus.go), capped at server.database.command_bus_max_conns
+      (default 2). Override either through settings.extra if you need a
+      different cap.
     - One dedicated LISTEN connection each, outside those pools, held open for
       the process lifetime (PostgresEventPublisher.runListener and
       PostgresCommandBus.runListener). These
       two are not a maximum; they are always open.
-
-  NumCPU IS THE NODE'S CPU COUNT, NOT YOUR CPU LIMIT. The hub does not set
-  GOMAXPROCS and does not vendor automaxprocs, so a pod with a 500m limit on a
-  64-core node still reads 64. S_max there is 130 per replica, from a container
-  you sized at half a core. If you are on large nodes, this term dominates
-  everything else in the budget.
 
   WHY IT IS A CEILING AND NOT A COUNT: pgxpool opens connections on demand and
   closes them when idle, so a quiet hub sits far below this. How far below is
@@ -334,12 +329,11 @@ THE IMAGE
   image-build/cloudbuild-hub-gke.yaml builds it and pushes it as
   <registry>/scion-hub-gke:<git short sha>.
 
-  The published artifact named "scion-hub"
-  (us-central1-docker.pkg.dev/PROJECT_ID/public-docker/scion-hub, built from
+  The published artifact named "scion-hub-dev" (formerly "scion-hub",
+  us-central1-docker.pkg.dev/PROJECT_ID/public-docker/scion-hub-dev, built from
   image-build/hub/Dockerfile) is NOT that image. It runs as root and it is built
-  without the embedded web UI, so --enable-web has nothing to serve. The shared
-  name is a coincidence. There is no published hub-gke image yet; you build it
-  (see image-build/README.md).
+  without the embedded web UI, so --enable-web has nothing to serve. There is no
+  published hub-gke image yet; you build it (see image-build/README.md).
 
   The chart sets runAsNonRoot on the pod and on the hub container and offers no
   way to turn it off, so a root image fails admission with a clear message

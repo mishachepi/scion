@@ -24,8 +24,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/authz"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/permissions"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -51,8 +53,7 @@ func lgItems(t *testing.T, m *ldFixture) []string {
 func lgLogger(m *ldFixture) *bytes.Buffer {
 	var buf bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	m.authz.logger = logger
-	m.d.log = logger
+	m.setLogger(logger)
 	return &buf
 }
 
@@ -89,8 +90,7 @@ func lgSoftDelete(t *testing.T, m *ldFixture, id string) {
 	t.Helper()
 	ag, err := m.store.GetAgent(context.Background(), id)
 	require.NoError(t, err)
-	ag.DeletedAt = time.Now()
-	require.NoError(t, m.store.UpdateAgent(context.Background(), ag))
+	markAgentSoftDeletedAt(t, context.Background(), m.store, ag.ID, time.Now())
 }
 
 // lgV1Row is the compatibility policy V1 row of role (no assigned service
@@ -252,7 +252,7 @@ func TestDispatchDelivery_LegacyCohortsDeliveredWithWarn(t *testing.T) {
 			// Outside launch selection the walk is still strict: the same
 			// item is refused to a credential without the fallback.
 			sm := m.secret(t, "LG_STRICT", "v", store.SecretTypeEnvironment, store.ScopeProject, m.agent.ProjectID)
-			d := m.decideItem(t, m.authz, hdIdentity(t, m.authz, m.agent.ID), MaterialKindSecret, materialRecordSecret, sm.ID, sm.Name, store.ScopeProject, m.agent.ProjectID)
+			d := m.decideItem(t, m.authz, hdIdentity(t, m.authz, m.agent.ID), MaterialKindSecret, MaterialRecordSecret, sm.ID, sm.Name, store.ScopeProject, m.agent.ProjectID)
 			assert.False(t, d.Allowed, "strict decision: %s", d.Reason)
 			assert.Equal(t, DeniedByDelegationCeiling, d.DeniedBy)
 		})
@@ -501,11 +501,11 @@ func TestDispatchDelivery_DuplicateEdgesWithheldWithCause(t *testing.T) {
 	m := newLDFixture(t, "lg-dup", ldOptions{noEdge: true})
 	m.env(t, "LG_DUP_ENV", "v", store.ScopeProject, m.agent.ProjectID, false)
 	buf := lgLogger(m)
-	hdWithStore(t, m.authz, &lgDupEdgeStore{Store: m.store, agentID: m.agent.ID, projectID: m.agent.ProjectID, ownerID: m.projectOwnerID})
+	m.setAuthzStore(t, &lgDupEdgeStore{Store: m.store, agentID: m.agent.ID, projectID: m.agent.ProjectID, ownerID: m.projectOwnerID})
 
 	env, _, err := m.d.selectDeliveryEnv(context.Background(), newDeliverySelector(m.authz, m.agent, PurposeRestart), m.agent, nil)
 	require.NoError(t, err)
-	assert.NotContains(t, env, "LG_DUP_ENV")
+	testutil.AssertEnvMapNotContainsKey(t, env, "LG_DUP_ENV")
 	assert.Empty(t, warnRecords(t, buf.Bytes(), lgFallbackMsg))
 	recs := warnRecords(t, buf.Bytes(), "launch material withheld: not authorized for delivery")
 	require.Len(t, recs, 1, "log: %s", buf.String())
@@ -521,12 +521,12 @@ func TestDispatchDelivery_LegacyFallbackKeepsEarlierDenials(t *testing.T) {
 	m := newLDFixture(t, "lg-earlier", ldOptions{noEdge: true})
 	m.env(t, "LG_PROJECT_ENV", "p", store.ScopeProject, m.agent.ProjectID, false)
 	m.env(t, "LG_HUB_ENV", "h", store.ScopeHub, m.hubID, false)
-	hdWithStore(t, m.authz, &ldProjectEnvHiddenStore{Store: m.store})
+	m.setAuthzStore(t, newLDProjectEnvHiddenStore(m.store))
 
 	sel := newDeliverySelector(m.authz, m.agent, PurposeRestart)
 	env, _, err := m.d.selectDeliveryEnv(context.Background(), sel, m.agent, nil)
 	require.NoError(t, err)
-	assert.NotContains(t, env, "LG_PROJECT_ENV", "an association refusal is not overridden")
+	testutil.AssertEnvMapNotContainsKey(t, env, "LG_PROJECT_ENV", "an association refusal is not overridden")
 	assert.Equal(t, "h", env["LG_HUB_ENV"])
 }
 
@@ -570,10 +570,10 @@ func TestLegacyDeliveryFallback_Scope(t *testing.T) {
 		DenyCauseCeilingProvenanceAmbiguous, DenyCauseCeilingSourceNotAllowed,
 		DenyCauseCeilingDelegatorLacksPermission, DenyCauseCeilingError, "",
 	} {
-		assert.False(t, legacyFallbackCauses[c], "cause %q must never take the fallback", c)
+		assert.False(t, authz.LegacyFallbackCauses[c], "cause %q must never take the fallback", c)
 	}
-	for _, p := range LaunchDeliveryCensusPermissions {
-		assert.True(t, uatIntrinsicPermissionSet[p], "%s is intrinsic to a token-recorded hop", p)
+	for _, p := range LaunchDeliveryCensusPermissionIDs() {
+		assert.True(t, authz.UatIntrinsicPermissionSet[p], "%s is intrinsic to a token-recorded hop", p)
 	}
 }
 
@@ -642,17 +642,17 @@ func TestDeliveryLogDedup_BoundedLRU(t *testing.T) {
 	d := newDeliveryLogDedup(3, time.Hour)
 	now := time.Date(2026, 10, 28, 4, 0, 0, 0, time.UTC)
 	for _, k := range []string{"a", "b", "c"} {
-		assert.True(t, d.first(k, now), k)
+		assert.True(t, d.First(k, now), k)
 	}
-	assert.False(t, d.first("b", now.Add(time.Minute)))
-	assert.True(t, d.first("d", now.Add(2*time.Minute)), "a fourth key is logged")
-	assert.True(t, d.first("a", now.Add(3*time.Minute)), "only the least recently logged key was evicted")
+	assert.False(t, d.First("b", now.Add(time.Minute)))
+	assert.True(t, d.First("d", now.Add(2*time.Minute)), "a fourth key is logged")
+	assert.True(t, d.First("a", now.Add(3*time.Minute)), "only the least recently logged key was evicted")
 	for _, k := range []string{"c", "d"} {
-		assert.False(t, d.first(k, now.Add(4*time.Minute)), "%s is still remembered", k)
+		assert.False(t, d.First(k, now.Add(4*time.Minute)), "%s is still remembered", k)
 	}
-	assert.True(t, d.first("d", now.Add(2*time.Minute+time.Hour)), "past the window a key logs again")
-	assert.LessOrEqual(t, d.order.Len(), 3)
-	assert.Equal(t, d.order.Len(), len(d.byKey))
+	assert.True(t, d.First("d", now.Add(2*time.Minute+time.Hour)), "past the window a key logs again")
+	assert.LessOrEqual(t, d.OrderLen(), 3)
+	assert.Equal(t, d.OrderLen(), d.KeyCount())
 }
 
 // TestLegacyDeliveryFallback_OnlyDeliverPermissions pins the permission
@@ -664,12 +664,12 @@ func TestDeliveryLogDedup_BoundedLRU(t *testing.T) {
 func TestLegacyDeliveryFallback_OnlyDeliverPermissions(t *testing.T) {
 	for _, role := range []AgentRole{AgentRoleReadOnly, AgentRoleBaseline} {
 		row := lgV1Row(t, role)
-		for _, p := range LaunchDeliveryCensusPermissions {
+		for _, p := range LaunchDeliveryCensusPermissionIDs() {
 			assert.NotContains(t, row, p, "the V1 %s row lacks %s: the adopted cohort is the ruled gap", role, p)
 		}
 	}
 	full := lgV1Row(t, AgentRoleFull)
-	for _, p := range LaunchDeliveryCensusPermissions {
+	for _, p := range LaunchDeliveryCensusPermissionIDs() {
 		assert.Contains(t, full, p)
 	}
 
@@ -683,7 +683,7 @@ func TestLegacyDeliveryFallback_OnlyDeliverPermissions(t *testing.T) {
 		AuthorityProvenance: store.AuthorityProvenance{ProvenanceVersion: store.ProvenanceVersionV1, SourceCredentialKind: store.SourceCredentialUAT},
 		EffectCeiling:       store.EffectCeiling{Kind: store.EffectCeilingBounded, PermissionIDs: []string{"agent.read"}},
 	}
-	for _, p := range LaunchDeliveryCensusPermissions {
+	for _, p := range LaunchDeliveryCensusPermissionIDs() {
 		assert.Equal(t, legacyDeliveryCohortAdoptedBaseline, legacyBoundedEdgeCohort(adopted, p), p)
 		assert.Empty(t, legacyBoundedEdgeCohort(uat, p), "%s: a token-recorded edge is never a legacy cohort", p)
 	}
@@ -699,29 +699,29 @@ func TestLegacyDeliveryFallback_OnlyDeliverPermissions(t *testing.T) {
 	ctx := context.Background()
 	id := tid("lg-perm-bound")
 	hdAgent(t, f.store, id, f.projectAlpha.ID, []string{f.projectOwnerID})
-	h := hdIdentity(t, f.authz, id)
-	h.legacyFallback = true
-	ok := f.authz.hubDeliveryAdmissionOutcomeFor(ctx, h, "secret.deliver", id, nil)
-	assert.True(t, ok.ok, "control: a deliver permission is served: %s", ok.reason)
+	h, err := f.authz.NewLaunchDeliveryIdentity(ctx, id, true)
+	require.NoError(t, err)
+	ok := f.authz.HubDeliveryAdmissionOutcomeFor(ctx, h, "secret.deliver", id, nil)
+	assert.True(t, ok.OK(), "control: a deliver permission is served: %s", ok.Reason())
 	for _, p := range []string{"secret.use", "project.secret_read", "agent.create"} {
-		o := f.authz.hubDeliveryAdmissionOutcomeFor(ctx, h, p, id, nil)
-		assert.False(t, o.ok, "%s: %s", p, o.reason)
-		assert.Empty(t, o.legacyCohort, p)
+		o := f.authz.HubDeliveryAdmissionOutcomeFor(ctx, h, p, id, nil)
+		assert.False(t, o.OK(), "%s: %s", p, o.Reason())
+		assert.Empty(t, o.LegacyCohort(), p)
 	}
 
 	// The walk itself: with a legacy note, a non-deliver permission gets
 	// the strict result and no cohort is noted.
-	strictOK, strictReason, strictCause := f.authz.hubDeliveryChainWalk(ctx, id, f.projectAlpha.ID, "secret.use", nil)
+	strictOK, strictReason, strictCause := f.authz.HubDeliveryChainWalk(ctx, id, f.projectAlpha.ID, "secret.use", nil)
 	var note hubDeliveryLegacyNote
-	walkOK, walkReason, walkCause := f.authz.hubDeliveryWalk(ctx, id, f.projectAlpha.ID, "secret.use", nil, &note)
+	walkOK, walkReason, walkCause := f.authz.HubDeliveryWalk(ctx, id, f.projectAlpha.ID, "secret.use", nil, &note)
 	assert.False(t, walkOK)
 	assert.Equal(t, strictOK, walkOK)
 	assert.Equal(t, strictReason, walkReason)
 	assert.Equal(t, strictCause, walkCause)
 	assert.Equal(t, DenyCauseCeilingProvenanceMissing, walkCause)
-	assert.Empty(t, note.cohort, "no legacy hop is noted for a non-deliver permission")
+	assert.Empty(t, note.Cohort(), "no legacy hop is noted for a non-deliver permission")
 	var deliverNote hubDeliveryLegacyNote
-	deliverOK, _, _ := f.authz.hubDeliveryWalk(ctx, id, f.projectAlpha.ID, "secret.deliver", nil, &deliverNote)
+	deliverOK, _, _ := f.authz.HubDeliveryWalk(ctx, id, f.projectAlpha.ID, "secret.deliver", nil, &deliverNote)
 	assert.True(t, deliverOK, "control: the tolerant walk serves a deliver permission")
-	assert.Equal(t, legacyDeliveryCohortNoEdge, deliverNote.cohort)
+	assert.Equal(t, legacyDeliveryCohortNoEdge, deliverNote.Cohort())
 }

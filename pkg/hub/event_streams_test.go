@@ -356,21 +356,17 @@ func publishedCounts(t *testing.T, reader *sdkmetric.ManualReader) map[string]in
 	return out
 }
 
-// publishSample publishes one heartbeat status event, one ordinary status
-// event and one raw event on p.
+// publishSample publishes one status event and one raw event on p.
 func publishSample(p EventPublisher) {
 	agent := &store.Agent{ID: "agent-1", ProjectID: "project-1", Phase: "running"}
-	p.PublishAgentStatus(eventstreams.WithHeartbeatTrigger(context.Background()), agent)
 	p.PublishAgentStatus(context.Background(), agent)
 	p.PublishRaw("system.images.job-9", map[string]string{"k": "v"})
 }
 
 var wantPublishedSample = map[string]int64{
-	"agent.status/heartbeat":         1,
-	"project.agent.status/heartbeat": 1,
-	"agent.status/change":            1,
-	"project.agent.status/change":    1,
-	"system.images/change":           1,
+	"agent.status/change":         1,
+	"project.agent.status/change": 1,
+	"system.images/change":        1,
 }
 
 func TestEventsPublished_ChannelPublisher(t *testing.T) {
@@ -379,19 +375,15 @@ func TestEventsPublished_ChannelPublisher(t *testing.T) {
 	t.Cleanup(pub.Close)
 	pub.SetPublishMetrics(rec)
 
-	// Delivery is unchanged by the trigger: a subscriber sees both status
-	// events on each subject.
 	ch, unsubscribe := pub.Subscribe("agent.agent-1.status")
 	defer unsubscribe()
 	publishSample(pub)
 	assert.Equal(t, wantPublishedSample, publishedCounts(t, reader))
-	for i := 0; i < 2; i++ {
-		select {
-		case evt := <-ch:
-			assert.Equal(t, "agent.agent-1.status", evt.Subject)
-		case <-time.After(5 * time.Second):
-			t.Fatal("status event not delivered")
-		}
+	select {
+	case evt := <-ch:
+		assert.Equal(t, "agent.agent-1.status", evt.Subject)
+	case <-time.After(5 * time.Second):
+		t.Fatal("status event not delivered")
 	}
 
 	pub.Close()
@@ -486,6 +478,10 @@ func TestStatusUpdateIsHeartbeatOnly(t *testing.T) {
 			Heartbeat: true, LiveWork: &store.LiveWork{Kind: "process", SuppressStall: true},
 		}, true},
 		{"live work without heartbeat", store.AgentStatusUpdate{LiveWork: &store.LiveWork{Kind: "process"}}, false},
+		{"heartbeat with background work", store.AgentStatusUpdate{
+			Heartbeat: true, BackgroundWork: &store.LiveWork{Kind: store.LiveWorkKindBackground},
+		}, true},
+		{"background work without heartbeat", store.AgentStatusUpdate{BackgroundWork: &store.LiveWork{Kind: store.LiveWorkKindBackground}}, false},
 		{"activity alone", store.AgentStatusUpdate{Activity: "thinking"}, false},
 	}
 	for _, c := range cases {
@@ -550,4 +546,187 @@ func TestExpandProjectWildcard_StopsOnStuckCursor(t *testing.T) {
 	got := ws.expandProjectWildcard(wildcardRequest("admin-1"), []string{"project", ">"})
 	assert.Len(t, got, 4, "the first page and the repeated one, then stop")
 	assert.Equal(t, 2, st.listProjectsCalls)
+}
+
+// --- supersede, per-user cap, and write-error reaping (ptone/scion#5109, #5231, #5232) ---
+
+// readUntilSSEEvent reads lines from r until an event with the given name is
+// seen and returns its data payload.
+func readUntilSSEEvent(t *testing.T, r *bufio.Reader, wantEvent string) string {
+	t.Helper()
+	var currentEvent string
+	for {
+		line, err := r.ReadString('\n')
+		require.NoError(t, err, "stream ended before event %q", wantEvent)
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "event: ") {
+			currentEvent = strings.TrimPrefix(trimmed, "event: ")
+			continue
+		}
+		if strings.HasPrefix(trimmed, "data: ") && currentEvent == wantEvent {
+			return strings.TrimPrefix(trimmed, "data: ")
+		}
+		if trimmed == "" {
+			currentEvent = ""
+		}
+	}
+}
+
+func TestEventStream_SupersedeByTabKey(t *testing.T) {
+	ws, _, ts, logs := newStreamTestServer(t, func(cfg *WebServerConfig) {
+		cfg.SSEHeartbeatInterval = 30 * time.Millisecond
+		cfg.SSEMaxStreamsPerUser = 8
+	})
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	resp1 := openEventStream(t, ctx1, ts.Client(), ts.URL, "&browser=b1&tab=t1&kind=view")
+	defer resp1.Body.Close()
+
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	resp2 := openEventStream(t, ctx2, ts.Client(), ts.URL, "&browser=b1&tab=t1&kind=view")
+	defer resp2.Body.Close()
+
+	// Stream 1 must receive event: superseded {"reason":"tab"} and close promptly.
+	data := readUntilSSEEvent(t, bufio.NewReader(resp1.Body), "superseded")
+	assert.JSONEq(t, `{"reason":"tab"}`, data)
+	_, err := io.ReadAll(resp1.Body)
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		return ws.EventStreams().Count() == 1
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// Close stream 2 cleanly and verify stream 1 logged reason=superseded.
+	cancel2()
+	require.Eventually(t, func() bool {
+		return ws.EventStreams().Count() == 0
+	}, 2*time.Second, 10*time.Millisecond)
+
+	var sawSuperseded bool
+	for _, rec := range logs.closeLines(t) {
+		if rec["reason"] == string(eventstreams.CloseSuperseded) {
+			sawSuperseded = true
+		}
+	}
+	assert.True(t, sawSuperseded, "expected close log with reason=superseded")
+}
+
+func TestEventStream_PerUserCapEvictsOldest(t *testing.T) {
+	ws, _, ts, logs := newStreamTestServer(t, func(cfg *WebServerConfig) {
+		cfg.SSEHeartbeatInterval = 30 * time.Millisecond
+		cfg.SSEMaxStreamsPerUser = 2
+	})
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+	rec, err := ssemetrics.New(mp)
+	require.NoError(t, err)
+	ws.SetEventStreamMetrics(rec)
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	resp1 := openEventStream(t, ctx1, ts.Client(), ts.URL, "&browser=b1&tab=t1&kind=view")
+	defer resp1.Body.Close()
+
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	resp2 := openEventStream(t, ctx2, ts.Client(), ts.URL, "&browser=b1&tab=t2&kind=view")
+	defer resp2.Body.Close()
+
+	// Opening a third tab exceeds cap=2 and evicts stream 1 (oldest).
+	ctx3, cancel3 := context.WithCancel(context.Background())
+	defer cancel3()
+	resp3 := openEventStream(t, ctx3, ts.Client(), ts.URL, "&browser=b1&tab=t3&kind=view")
+	defer resp3.Body.Close()
+
+	data := readUntilSSEEvent(t, bufio.NewReader(resp1.Body), "superseded")
+	assert.JSONEq(t, `{"reason":"cap"}`, data)
+	_, err = io.ReadAll(resp1.Body)
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		return ws.EventStreams().Count() == 2
+	}, 2*time.Second, 10*time.Millisecond)
+
+	cancel2()
+	cancel3()
+	require.Eventually(t, func() bool {
+		return ws.EventStreams().Count() == 0
+	}, 2*time.Second, 10*time.Millisecond)
+
+	var sawCapClose, sawCapWarn bool
+	logs.mu.Lock()
+	rawLines := strings.Split(logs.buf.String(), "\n")
+	logs.mu.Unlock()
+	for _, line := range rawLines {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var m map[string]any
+		if json.Unmarshal([]byte(line), &m) != nil {
+			continue
+		}
+		if m["msg"] == "events stream closed" && m["reason"] == string(eventstreams.CloseCap) {
+			sawCapClose = true
+		}
+		if m["msg"] == "sse cap reached" && m["level"] == "WARN" {
+			sawCapWarn = true
+		}
+	}
+	assert.True(t, sawCapClose, "expected close log with reason=cap")
+	assert.True(t, sawCapWarn, "expected WARN log 'sse cap reached'")
+
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(context.Background(), &rm))
+	var capCount int64
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if m.Name == ssemetrics.MetricCapReached {
+				for _, dp := range m.Data.(metricdata.Sum[int64]).DataPoints {
+					capCount += dp.Value
+				}
+			}
+		}
+	}
+	assert.Equal(t, int64(1), capCount, "scion.hub.sse.cap_reached should increment once")
+}
+
+type failingSSEWriter struct {
+	header http.Header
+	err    error
+}
+
+func (f *failingSSEWriter) Header() http.Header       { return f.header }
+func (f *failingSSEWriter) WriteHeader(int)           {}
+func (f *failingSSEWriter) Flush()                    {}
+func (f *failingSSEWriter) Write([]byte) (int, error) { return 0, f.err }
+
+func TestEventStream_WriteErrorReapsAbandonedStream(t *testing.T) {
+	ws := newDevAuthWebServer(t, func(cfg *WebServerConfig) {
+		cfg.SSEHeartbeatInterval = 20 * time.Millisecond
+		cfg.SSEMaxConnectionAge = 5 * time.Minute
+	})
+	pub := NewChannelEventPublisher()
+	ws.SetEventPublisher(pub)
+	ws.SetAuthzService(NewAuthzService(mockSuperAdminStore(DevUserID), nil))
+	t.Cleanup(pub.Close)
+
+	req := sseAgentRequest(context.Background(), DevUserID, "admin", "project.test.>")
+	fw := &failingSSEWriter{header: make(http.Header), err: errors.New("broken pipe")}
+
+	done := make(chan struct{})
+	go func() {
+		ws.handleSSE(fw, req)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		// Exited promptly on heartbeat write error rather than waiting for max_age.
+	case <-time.After(2 * time.Second):
+		t.Fatal("handleSSE did not exit on write error")
+	}
+	assert.Equal(t, 0, ws.EventStreams().Count())
 }

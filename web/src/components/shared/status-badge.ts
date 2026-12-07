@@ -60,6 +60,8 @@ export type StatusType =
   | 'completed'
   | 'limits_exceeded'
   | 'harness_error'
+  | 'quota_exhausted'
+  | 'degenerate_output'
   | 'stalled'
   | 'offline';
 

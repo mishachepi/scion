@@ -178,7 +178,11 @@ func entGroupToStore(g *ent.Group) *store.Group {
 		Created:     g.Created,
 		Updated:     g.Updated,
 		CreatedBy:   g.CreatedBy,
+		SCIMManaged: g.ScimManaged,
 		Fixture:     fixtureProvenanceFromColumns(g.FixtureRootID, g.FixtureIssuerID),
+	}
+	if g.ScimExternalID != nil {
+		sg.SCIMExternalID = *g.ScimExternalID
 	}
 	if g.ProjectID != nil {
 		sg.ProjectID = g.ProjectID.String()
@@ -255,6 +259,11 @@ func (s *GroupStore) CreateGroup(ctx context.Context, g *store.Group) error {
 		}
 		create.SetOwnerID(ownerUID)
 	}
+	g.SCIMExternalID = strings.TrimSpace(g.SCIMExternalID)
+	if g.SCIMExternalID != "" {
+		create.SetScimExternalID(g.SCIMExternalID)
+	}
+	create.SetScimManaged(g.SCIMManaged)
 
 	// ParentID maps to parent_groups edge
 	if g.ParentID != "" {
@@ -319,6 +328,22 @@ func (s *GroupStore) GetGroupBySlug(ctx context.Context, slug string) (*store.Gr
 	return entGroupToStore(g), nil
 }
 
+// GetGroupBySCIMExternalID retrieves a group by its SCIM externalId.
+func (s *GroupStore) GetGroupBySCIMExternalID(ctx context.Context, externalID string) (*store.Group, error) {
+	extID := strings.TrimSpace(externalID)
+	if extID == "" {
+		return nil, store.ErrNotFound
+	}
+	g, err := s.client.Group.Query().
+		Where(group.ScimExternalIDEQ(extID)).
+		Only(ctx)
+	if err != nil {
+		return nil, mapError(err)
+	}
+
+	return entGroupToStore(g), nil
+}
+
 // UpdateGroup updates an existing group.
 func (s *GroupStore) UpdateGroup(ctx context.Context, g *store.Group) error {
 	uid, err := parseUUID(g.ID)
@@ -360,6 +385,13 @@ func (s *GroupStore) UpdateGroup(ctx context.Context, g *store.Group) error {
 	} else {
 		update.ClearProjectID()
 	}
+	g.SCIMExternalID = strings.TrimSpace(g.SCIMExternalID)
+	if g.SCIMExternalID != "" {
+		update.SetScimExternalID(g.SCIMExternalID)
+	} else {
+		update.ClearScimExternalID()
+	}
+	update.SetScimManaged(g.SCIMManaged)
 
 	updated, err := update.Save(ctx)
 	if err != nil {
@@ -367,6 +399,30 @@ func (s *GroupStore) UpdateGroup(ctx context.Context, g *store.Group) error {
 	}
 
 	g.Updated = updated.Updated
+	return nil
+}
+
+// LockGroupRow acquires an exclusive row lock (SELECT ... FOR UPDATE on
+// Postgres) on the group row until the surrounding transaction ends. On SQLite
+// all writes are already database-serialized, so it checks existence.
+func (s *GroupStore) LockGroupRow(ctx context.Context, id string) error {
+	uid, err := parseGetID(id)
+	if err != nil {
+		return err
+	}
+
+	q := s.client.Group.Query().Where(group.IDEQ(uid))
+	if s.client.Driver().Dialect() == dialect.Postgres {
+		q = q.ForUpdate()
+	}
+
+	exists, err := q.Exist(ctx)
+	if err != nil {
+		return fmt.Errorf("lock group row: %w", mapError(err))
+	}
+	if !exists {
+		return store.ErrNotFound
+	}
 	return nil
 }
 
@@ -1012,6 +1068,71 @@ func (s *GroupStore) GetEffectiveGroups(ctx context.Context, userID string) ([]s
 		return []string{}, nil
 	}
 	return s.walkEffectiveGroups(ctx, seedIDs)
+}
+
+// GetEffectiveGroupMemberUserIDs returns all distinct active (non-expired) user
+// IDs who belong to groupID directly or transitively through nested child
+// groups, sorted ascending. Uses a recursive CTE walking child_groups downward
+// from groupID (UNION ends on cycles), then queries active user memberships.
+func (s *GroupStore) GetEffectiveGroupMemberUserIDs(ctx context.Context, groupID string) ([]string, error) {
+	rootUID, err := parseUUID(groupID)
+	if err != nil {
+		return nil, err
+	}
+
+	drv := s.client.Driver()
+	d := drv.Dialect()
+	query := fmt.Sprintf(`WITH RECURSIVE descendants(id) AS (
+    SELECT %s AS id
+    UNION
+    SELECT gc.parent_group_id FROM group_child_groups gc
+    JOIN descendants d ON gc.group_id = d.id
+)
+SELECT id FROM descendants`, sqlUUIDPh(d, 1))
+
+	rows := &entsql.Rows{}
+	if err := drv.Query(ctx, query, []any{rootUID}, rows); err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	descendantUIDs, err := scanUUIDRows(rows)
+	if err != nil {
+		return nil, err
+	}
+	if len(descendantUIDs) == 0 {
+		return []string{}, nil
+	}
+
+	seen := make(map[string]struct{})
+	out := make([]string, 0)
+	for start := 0; start < len(descendantUIDs); start += effectiveGroupsUserChunkSize {
+		end := start + effectiveGroupsUserChunkSize
+		if end > len(descendantUIDs) {
+			end = len(descendantUIDs)
+		}
+		memberships, err := s.client.GroupMembership.Query().
+			Where(
+				groupmembership.GroupIDIn(descendantUIDs[start:end]...),
+				groupmembership.UserIDNotNil(),
+			).
+			All(ctx)
+		if err != nil {
+			return nil, mapError(err)
+		}
+		for _, m := range s.activeMemberships(memberships) {
+			if m.UserID == nil {
+				continue
+			}
+			uidStr := m.UserID.String()
+			if _, dup := seen[uidStr]; !dup {
+				seen[uidStr] = struct{}{}
+				out = append(out, uidStr)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out, nil
 }
 
 const (

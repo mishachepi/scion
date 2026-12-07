@@ -19,7 +19,7 @@
  *
  * A modal dialog for sending a quick message to an agent. Opened by message
  * buttons on the agent detail page, agent list view, and graph/tree view.
- * Always sends as formatted (plain: false), no urgent toggle.
+ * Always sends as formatted, no urgent toggle.
  *
  * When native chat is available, an "Open agent DM" footer button closes the
  * dialog and opens the agent's DM in chat, carrying any unsent text into
@@ -34,9 +34,12 @@ import { buildAgentDMKey, chatConversationPath } from '../../client/chat-routes.
 import { seedChatDraft } from '../../client/chat-drafts.js';
 import { stateManager } from '../../client/state.js';
 import { isFeatureEnabled } from '../../utils/feature-flags.js';
+import { autoDetectedClientTimeZone } from '../../utils/time.js';
+import { DialogKeyboardController, keyboardSafeDialogStyles } from './dialog-keyboard.js';
 
 @customElement('scion-quick-message-dialog')
 export class ScionQuickMessageDialog extends LitElement {
+  readonly _dialogKeyboard = new DialogKeyboardController(this);
   /** The agent ID to send the message to. */
   @property({ type: String }) agentId = '';
 
@@ -60,40 +63,43 @@ export class ScionQuickMessageDialog extends LitElement {
   @state() private sending = false;
   @state() private sendError: string | null = null;
 
-  static styles = css`
-    .dialog-body {
-      display: flex;
-      flex-direction: column;
-      gap: 0.75rem;
-    }
+  static styles = [
+    keyboardSafeDialogStyles,
+    css`
+      .dialog-body {
+        display: flex;
+        flex-direction: column;
+        gap: 0.75rem;
+      }
 
-    sl-textarea::part(textarea) {
-      min-height: 100px;
-      resize: vertical;
-    }
+      sl-textarea::part(textarea) {
+        min-height: 100px;
+        resize: vertical;
+      }
 
-    .dialog-error {
-      color: var(--sl-color-danger-600);
-      font-size: var(--sl-font-size-small);
-    }
+      .dialog-error {
+        color: var(--sl-color-danger-600);
+        font-size: var(--sl-font-size-small);
+      }
 
-    .dialog-footer {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: var(--sl-spacing-x-small);
-    }
+      .dialog-footer {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: var(--sl-spacing-x-small);
+      }
 
-    .dialog-footer-actions {
-      display: flex;
-      gap: var(--sl-spacing-x-small);
-      margin-inline-start: auto;
-    }
+      .dialog-footer-actions {
+        display: flex;
+        gap: var(--sl-spacing-x-small);
+        margin-inline-start: auto;
+      }
 
-    .open-dm sl-icon {
-      font-size: 1rem;
-    }
-  `;
+      .open-dm sl-icon {
+        font-size: 1rem;
+      }
+    `,
+  ];
 
   protected updated(changed: Map<string, unknown>): void {
     if (changed.has('open') && this.open) {
@@ -153,9 +159,11 @@ export class ScionQuickMessageDialog extends LitElement {
 
     try {
       const url = `/api/v1/agents/${this.agentId}/message`;
-      const body = {
-        structured_message: { msg: text, plain: false },
+      const clientTz = autoDetectedClientTimeZone();
+      const body: Record<string, unknown> = {
+        structured_message: { msg: text },
         interrupt: false,
+        ...(clientTz ? { client_timezone: clientTz } : {}),
       };
 
       const res = await apiFetch(url, {

@@ -86,6 +86,20 @@ func (_c *DecisionAnswerCreate) SetNillableOtherText(v *string) *DecisionAnswerC
 	return _c
 }
 
+// SetComment sets the "comment" field.
+func (_c *DecisionAnswerCreate) SetComment(v string) *DecisionAnswerCreate {
+	_c.mutation.SetComment(v)
+	return _c
+}
+
+// SetNillableComment sets the "comment" field if the given value is not nil.
+func (_c *DecisionAnswerCreate) SetNillableComment(v *string) *DecisionAnswerCreate {
+	if v != nil {
+		_c.SetComment(*v)
+	}
+	return _c
+}
+
 // SetAnsweredByUserID sets the "answered_by_user_id" field.
 func (_c *DecisionAnswerCreate) SetAnsweredByUserID(v string) *DecisionAnswerCreate {
 	_c.mutation.SetAnsweredByUserID(v)
@@ -272,6 +286,20 @@ func (_c *DecisionAnswerCreate) SetNillableMatchedDefault(v *bool) *DecisionAnsw
 	return _c
 }
 
+// SetFacetIndexed sets the "facet_indexed" field.
+func (_c *DecisionAnswerCreate) SetFacetIndexed(v bool) *DecisionAnswerCreate {
+	_c.mutation.SetFacetIndexed(v)
+	return _c
+}
+
+// SetNillableFacetIndexed sets the "facet_indexed" field if the given value is not nil.
+func (_c *DecisionAnswerCreate) SetNillableFacetIndexed(v *bool) *DecisionAnswerCreate {
+	if v != nil {
+		_c.SetFacetIndexed(*v)
+	}
+	return _c
+}
+
 // SetCreatedAt sets the "created_at" field.
 func (_c *DecisionAnswerCreate) SetCreatedAt(v time.Time) *DecisionAnswerCreate {
 	_c.mutation.SetCreatedAt(v)
@@ -350,6 +378,10 @@ func (_c *DecisionAnswerCreate) defaults() {
 	if _, ok := _c.mutation.MatchedDefault(); !ok {
 		v := decisionanswer.DefaultMatchedDefault
 		_c.mutation.SetMatchedDefault(v)
+	}
+	if _, ok := _c.mutation.FacetIndexed(); !ok {
+		v := decisionanswer.DefaultFacetIndexed
+		_c.mutation.SetFacetIndexed(v)
 	}
 	if _, ok := _c.mutation.CreatedAt(); !ok {
 		v := decisionanswer.DefaultCreatedAt()
@@ -443,6 +475,9 @@ func (_c *DecisionAnswerCreate) check() error {
 	if _, ok := _c.mutation.MatchedDefault(); !ok {
 		return &ValidationError{Name: "matched_default", err: errors.New(`ent: missing required field "DecisionAnswer.matched_default"`)}
 	}
+	if _, ok := _c.mutation.FacetIndexed(); !ok {
+		return &ValidationError{Name: "facet_indexed", err: errors.New(`ent: missing required field "DecisionAnswer.facet_indexed"`)}
+	}
 	if _, ok := _c.mutation.CreatedAt(); !ok {
 		return &ValidationError{Name: "created_at", err: errors.New(`ent: missing required field "DecisionAnswer.created_at"`)}
 	}
@@ -518,6 +553,10 @@ func (_c *DecisionAnswerCreate) createSpec() (*DecisionAnswer, *sqlgraph.CreateS
 		_spec.SetField(decisionanswer.FieldOtherText, field.TypeString, value)
 		_node.OtherText = &value
 	}
+	if value, ok := _c.mutation.Comment(); ok {
+		_spec.SetField(decisionanswer.FieldComment, field.TypeString, value)
+		_node.Comment = &value
+	}
 	if value, ok := _c.mutation.AnsweredByUserID(); ok {
 		_spec.SetField(decisionanswer.FieldAnsweredByUserID, field.TypeString, value)
 		_node.AnsweredByUserID = &value
@@ -577,6 +616,10 @@ func (_c *DecisionAnswerCreate) createSpec() (*DecisionAnswer, *sqlgraph.CreateS
 	if value, ok := _c.mutation.MatchedDefault(); ok {
 		_spec.SetField(decisionanswer.FieldMatchedDefault, field.TypeBool, value)
 		_node.MatchedDefault = value
+	}
+	if value, ok := _c.mutation.FacetIndexed(); ok {
+		_spec.SetField(decisionanswer.FieldFacetIndexed, field.TypeBool, value)
+		_node.FacetIndexed = value
 	}
 	if value, ok := _c.mutation.CreatedAt(); ok {
 		_spec.SetField(decisionanswer.FieldCreatedAt, field.TypeTime, value)
@@ -652,6 +695,18 @@ func (u *DecisionAnswerUpsert) ClearAnsweredByUserID() *DecisionAnswerUpsert {
 	return u
 }
 
+// SetFacetIndexed sets the "facet_indexed" field.
+func (u *DecisionAnswerUpsert) SetFacetIndexed(v bool) *DecisionAnswerUpsert {
+	u.Set(decisionanswer.FieldFacetIndexed, v)
+	return u
+}
+
+// UpdateFacetIndexed sets the "facet_indexed" field to the value that was provided on create.
+func (u *DecisionAnswerUpsert) UpdateFacetIndexed() *DecisionAnswerUpsert {
+	u.SetExcluded(decisionanswer.FieldFacetIndexed)
+	return u
+}
+
 // UpdateNewValues updates the mutable fields using the new values that were set on create except the ID field.
 // Using this option is equivalent to using:
 //
@@ -695,6 +750,9 @@ func (u *DecisionAnswerUpsertOne) UpdateNewValues() *DecisionAnswerUpsertOne {
 		}
 		if _, exists := u.create.mutation.OtherText(); exists {
 			s.SetIgnore(decisionanswer.FieldOtherText)
+		}
+		if _, exists := u.create.mutation.Comment(); exists {
+			s.SetIgnore(decisionanswer.FieldComment)
 		}
 		if _, exists := u.create.mutation.AnsweredByName(); exists {
 			s.SetIgnore(decisionanswer.FieldAnsweredByName)
@@ -790,6 +848,20 @@ func (u *DecisionAnswerUpsertOne) UpdateAnsweredByUserID() *DecisionAnswerUpsert
 func (u *DecisionAnswerUpsertOne) ClearAnsweredByUserID() *DecisionAnswerUpsertOne {
 	return u.Update(func(s *DecisionAnswerUpsert) {
 		s.ClearAnsweredByUserID()
+	})
+}
+
+// SetFacetIndexed sets the "facet_indexed" field.
+func (u *DecisionAnswerUpsertOne) SetFacetIndexed(v bool) *DecisionAnswerUpsertOne {
+	return u.Update(func(s *DecisionAnswerUpsert) {
+		s.SetFacetIndexed(v)
+	})
+}
+
+// UpdateFacetIndexed sets the "facet_indexed" field to the value that was provided on create.
+func (u *DecisionAnswerUpsertOne) UpdateFacetIndexed() *DecisionAnswerUpsertOne {
+	return u.Update(func(s *DecisionAnswerUpsert) {
+		s.UpdateFacetIndexed()
 	})
 }
 
@@ -1003,6 +1075,9 @@ func (u *DecisionAnswerUpsertBulk) UpdateNewValues() *DecisionAnswerUpsertBulk {
 			if _, exists := b.mutation.OtherText(); exists {
 				s.SetIgnore(decisionanswer.FieldOtherText)
 			}
+			if _, exists := b.mutation.Comment(); exists {
+				s.SetIgnore(decisionanswer.FieldComment)
+			}
 			if _, exists := b.mutation.AnsweredByName(); exists {
 				s.SetIgnore(decisionanswer.FieldAnsweredByName)
 			}
@@ -1098,6 +1173,20 @@ func (u *DecisionAnswerUpsertBulk) UpdateAnsweredByUserID() *DecisionAnswerUpser
 func (u *DecisionAnswerUpsertBulk) ClearAnsweredByUserID() *DecisionAnswerUpsertBulk {
 	return u.Update(func(s *DecisionAnswerUpsert) {
 		s.ClearAnsweredByUserID()
+	})
+}
+
+// SetFacetIndexed sets the "facet_indexed" field.
+func (u *DecisionAnswerUpsertBulk) SetFacetIndexed(v bool) *DecisionAnswerUpsertBulk {
+	return u.Update(func(s *DecisionAnswerUpsert) {
+		s.SetFacetIndexed(v)
+	})
+}
+
+// UpdateFacetIndexed sets the "facet_indexed" field to the value that was provided on create.
+func (u *DecisionAnswerUpsertBulk) UpdateFacetIndexed() *DecisionAnswerUpsertBulk {
+	return u.Update(func(s *DecisionAnswerUpsert) {
+		s.UpdateFacetIndexed()
 	})
 }
 

@@ -91,7 +91,7 @@ func TestRestartWindow_SelfReportOldRunIgnoredAfterRestart(t *testing.T) {
 func TestRestartWindow_HeartbeatNewRunApplied(t *testing.T) {
 	f := newHaltFixture(t)
 	f.restartMinted(t)
-	f.heartbeat(t, brokerAgentHeartbeat{Phase: "running", ContainerStatus: "running (new)", Message: "new run", RunID: "run-2"})
+	f.heartbeat(t, brokerAgentHeartbeat{Phase: "running", Activity: "thinking", ContainerStatus: "running (new)", Message: "new run", RunID: "run-2"})
 	got := f.get(t)
 	assert.Equal(t, "running (new)", got.ContainerStatus)
 	assert.Equal(t, "new run", got.Message)
@@ -116,7 +116,7 @@ func TestRestartWindow_SelfReportNewRunApplied(t *testing.T) {
 func TestRestartWindow_CharacterizesRunlessHeartbeatAccepted(t *testing.T) {
 	f := newHaltFixture(t)
 	f.restartMinted(t)
-	f.heartbeat(t, brokerAgentHeartbeat{Phase: "running", ContainerStatus: "exited (1)", Message: "run-less report"})
+	f.heartbeat(t, brokerAgentHeartbeat{Phase: "running", Activity: "thinking", ContainerStatus: "exited (1)", Message: "run-less report"})
 	got := f.get(t)
 	assert.Equal(t, "run-2", got.RunID)
 	assert.Equal(t, "exited (1)", got.ContainerStatus, "current behaviour: a run-less heartbeat applies")
@@ -145,7 +145,7 @@ func TestRestartWindow_RunlessSelfReportIgnoredAfterRestart(t *testing.T) {
 // (TestRestartWindow_OldPodStoppedDuringRestartIgnored).
 func TestRestartWindow_OldRunReportAppliesWithoutRestartClaim(t *testing.T) {
 	f := newHaltFixture(t)
-	f.heartbeat(t, brokerAgentHeartbeat{Phase: "running", ContainerStatus: "exited (143)", Message: "old pod", RunID: "run-1"})
+	f.heartbeat(t, brokerAgentHeartbeat{Phase: "running", Activity: "thinking", ContainerStatus: "exited (143)", Message: "old pod", RunID: "run-1"})
 	got := f.get(t)
 	assert.Equal(t, "run-1", got.RunID)
 	assert.Equal(t, "exited (143)", got.ContainerStatus, "no restart in flight: the run's report applies")
@@ -174,7 +174,7 @@ func TestRestartWindow_OldPodStoppedDuringRestartIgnored(t *testing.T) {
 	assert.Equal(t, "exited (0)", got.ContainerStatus, "the container status still applies")
 
 	f.restartMinted(t)
-	f.heartbeat(t, brokerAgentHeartbeat{Phase: "running", ContainerStatus: "running (new)", Message: "new run", RunID: "run-2"})
+	f.heartbeat(t, brokerAgentHeartbeat{Phase: "running", Activity: "thinking", ContainerStatus: "running (new)", Message: "new run", RunID: "run-2"})
 	got = f.get(t)
 	assert.Equal(t, "new run", got.Message, "the new run's report applies while the claim is held")
 	assert.Equal(t, "running (new)", got.ContainerStatus)
@@ -258,22 +258,10 @@ func TestRestartWindow_OldRunHeartbeatTakesNoSlotDuringRestart(t *testing.T) {
 func TestRestartWindow_DroppedSelfReportAnsweredNotApplied(t *testing.T) {
 	f := newHaltFixture(t)
 	f.restartMinted(t)
-	post := func(body map[string]any) statusUpdateResult {
-		t.Helper()
-		raw, err := json.Marshal(body)
-		require.NoError(t, err)
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/agents/"+f.agent.ID+"/status", bytes.NewReader(raw))
-		req = req.WithContext(agentClaimsCtx(req.Context(), f.agent, "", ScopeAgentStatusUpdate))
-		rec := httptest.NewRecorder()
-		f.srv.updateAgentStatus(rec, req, f.agent.ID)
-		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-		var res statusUpdateResult
-		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &res))
-		return res
-	}
 	assert.Equal(t, statusUpdateResult{Applied: false, Reason: statusUpdateReasonRestartWindow},
-		post(map[string]any{"phase": "stopped", "activity": "idle"}), "nothing left to persist")
-	assert.Equal(t, statusUpdateResult{Applied: true}, post(map[string]any{"phase": "stopped", "heartbeat": true}),
+		f.postSelfReportResult(t, "", map[string]any{"phase": "stopped", "activity": "idle"}), "nothing left to persist")
+	assert.Equal(t, statusUpdateResult{Applied: true},
+		f.postSelfReportResult(t, "", map[string]any{"phase": "stopped", "heartbeat": true}),
 		"the heartbeat still applies")
 }
 
@@ -310,6 +298,7 @@ func TestRestartWindow_NotAppliedAnswerPaths(t *testing.T) {
 	t.Run("start launch first", func(t *testing.T) {
 		f := newHaltFixture(t)
 		beginTestStartLaunch(t, f.s, f.get(t), store.LaunchKindStart, "stopped", false)
+		require.NotNil(t, f.get(t).RunIDUpdatedAt, "the row has a minted run, so the restart window would also apply")
 		assert.Equal(t, statusUpdateResult{Applied: false, Reason: statusUpdateReasonStartLaunchOtherRun},
 			f.postSelfReportResult(t, "", map[string]any{"phase": "stopped"}), "Guard 0f answers before the restart window")
 	})
@@ -361,6 +350,7 @@ func TestRestartWindow_LateAsyncLaunchReportOfReplacedRunMovesNothing(t *testing
 		a := f.get(t)
 		a.Activity = ""
 		require.NoError(t, f.s.UpdateAgent(ctx, a))
+		require.NoError(t, f.s.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{ClearActivity: true}))
 		require.Empty(t, f.get(t).Activity)
 	}
 	assertWindowKept := func(t *testing.T, f haltFixture, before *store.Agent) {

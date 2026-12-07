@@ -23,9 +23,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -183,14 +181,19 @@ type AgentManager struct {
 	// See readyMemoStore.
 	readyMemos readyMemoStore
 
+	// deliverCaps caches per-container `sciontool deliver --capabilities`
+	// probe results.
+	deliverCaps deliverCapsStore
+
 	// newHarness constructs the harness deliverImmediate uses for its
 	// interrupt and delivery keys; nil uses harness.New. Tests set it.
 	newHarness func(name string) api.Harness
 
 	// conduit, when set, delivers messages over the agent's conduit session
 	// for agents that support it (SetConduitDeliverer, conduit_deliver.go).
-	conduitMu sync.Mutex
-	conduit   ConduitDeliverer
+	conduitMu       sync.Mutex
+	conduit         ConduitDeliverer
+	conduitRuntimes map[string]bool
 }
 
 // defaultBufferDelay is the debounce window for message delivery.
@@ -213,7 +216,7 @@ const msgBufferPrefix = "scion-msg"
 // counter alone is only unique within the process that owns it: every
 // AgentManager in one broker process shares this package-level counter, so
 // it tells their deliveries apart, but a short-lived CLI invocation (scion
-// message, scion broadcast) starts a fresh process whose counter restarts at
+// message) starts a fresh process whose counter restarts at
 // 1, so two such processes — two concurrent CLI calls, or a CLI call racing
 // the broker, against the same agent — would otherwise both name their first
 // delivery "scion-msg-1". msgBufferNonce below supplies the part that tells
@@ -260,7 +263,7 @@ func NewManager(rt runtime.Runtime) Manager {
 		return mgr.deliver(context.Background(), deliveryRequest{
 			agentID: f.agentID, projectID: f.projectID, message: f.text,
 			messageIDs: f.messageIDs, partialIDs: f.partialIDs, readyWanted: f.readyWanted,
-			hasAttachments: f.hasAttachments, parts: f.parts, onSuccess: f.onSuccess,
+			hasAttachments: f.hasAttachments, parts: f.parts, onSuccess: f.onSuccess, onOutcome: f.onOutcome,
 		})
 	}
 	mgr.msgBuffer.waitReady = mgr.waitHarnessReady
@@ -516,6 +519,7 @@ func (m *AgentManager) Delete(ctx context.Context, agentID string, deleteFiles b
 	agents, err := m.listRuntime(ctx, map[string]string{"scion.name": slug})
 	util.Debugf("delete: mgr.Delete container list completed in %v", time.Since(listStart))
 	var target runtime.RunRef
+	var runtimeImage string
 	if err == nil {
 		// Resolve project name from projectPath (if provided) to scope the
 		// container lookup; refuse ambiguous matches rather than picking one.
@@ -526,9 +530,10 @@ func (m *AgentManager) Delete(ctx context.Context, agentID string, deleteFiles b
 		}
 		if found {
 			target = runtime.RunRef{ID: runtime.AgentOperationID(entry), RunID: entry.RunID}
+			runtimeImage = entry.Image
 		}
 	}
-	return m.deleteResolved(ctx, agentID, "", target, deleteFiles, projectPath, removeBranch)
+	return m.deleteResolved(ctx, agentID, "", target, runtimeImage, deleteFiles, projectPath, removeBranch)
 }
 
 // ErrAgentFilesDelete wraps a failure of the agent's file cleanup in a
@@ -544,9 +549,16 @@ var ErrAgentFilesDelete = errors.New("failed to delete agent files")
 // the resolved entry's run ID and is passed through to Runtime.Delete.
 // projectPath is used verbatim for file deletion. sharerKey ("" means
 // agentName) and the Hub project ID from ctx (api.HubProjectIDFromContext)
-// are passed to DeleteHubAgentFiles.
+// are passed to DeleteHubAgentFiles. The image of the resolved entry, when
+// the caller attached it (api.ContextWithDeleteRuntimeImage), is offered to a
+// delete-time agent home ownership repair; DeleteTarget never lists the
+// runtime to find it.
 func (m *AgentManager) DeleteTarget(ctx context.Context, agentName, sharerKey string, ref runtime.RunRef, deleteFiles bool, projectPath string, removeBranch bool) (bool, error) {
-	return m.deleteResolved(ctx, agentName, sharerKey, ref, deleteFiles, projectPath, removeBranch)
+	var runtimeImage string
+	if ref.ID != "" {
+		runtimeImage = api.DeleteRuntimeImageFromContext(ctx)
+	}
+	return m.deleteResolved(ctx, agentName, sharerKey, ref, runtimeImage, deleteFiles, projectPath, removeBranch)
 }
 
 // deletePreStopTimeout bounds the graceful stop delete runs before it
@@ -555,7 +567,12 @@ func (m *AgentManager) DeleteTarget(ctx context.Context, agentName, sharerKey st
 // the hub's deferred-delete wait (dispatchDeleteTimeout, 15s, in pkg/hub).
 const deletePreStopTimeout = 10 * time.Second
 
-func (m *AgentManager) deleteResolved(ctx context.Context, agentName, sharerKey string, ref runtime.RunRef, deleteFiles bool, projectPath string, removeBranch bool) (bool, error) {
+// deleteResolved deletes the runtime entry ref and, with deleteFiles, the
+// agent's files. runtimeImage is the image of the entry the caller resolved
+// ("" when there is none): an agent started through the Hub records no image
+// in scion-agent.json, so after the entry is removed it is the only local
+// record of an image the ownership repair helper can run on.
+func (m *AgentManager) deleteResolved(ctx context.Context, agentName, sharerKey string, ref runtime.RunRef, runtimeImage string, deleteFiles bool, projectPath string, removeBranch bool) (bool, error) {
 	if targetID := ref.ID; targetID != "" {
 		// Stop the container gracefully before force-removing it. This ensures
 		// bind mounts (e.g. shared-dir volumes) are properly released before
@@ -587,7 +604,20 @@ func (m *AgentManager) deleteResolved(ctx context.Context, agentName, sharerKey 
 		// The Hub project ID in ctx, when the caller set one, is the one
 		// the agent was started with; delete resolves the agent's state
 		// directory with it, as lookup does.
-		branchDeleted, err := DeleteHubAgentFiles(agentName, sharerKey, projectPath, api.HubProjectIDFromContext(ctx), removeBranch)
+		hubProjectID := api.HubProjectIDFromContext(ctx)
+		deleteHubFiles := DeleteHubAgentFiles
+		if api.IsForceDeleteFromContext(ctx) {
+			deleteHubFiles = DeleteHubAgentFilesForced
+		}
+		preDeleteImage := capturePreDeleteAgentImage(ctx, agentName, sharerKey, projectPath, hubProjectID)
+		branchDeleted, err := deleteHubFiles(agentName, sharerKey, projectPath, hubProjectID, removeBranch)
+		if err != nil && !errors.Is(err, ErrAgentProjectUnresolved) && !errors.Is(err, ErrAgentFilesDeleteRefused) && isDeleteRepairableErr(err) {
+			if m.repairAgentHomesForDelete(ctx, agentName, sharerKey, projectPath, hubProjectID, preDeleteImage, runtimeImage) {
+				retryBranchDeleted, retryErr := deleteHubFiles(agentName, sharerKey, projectPath, hubProjectID, removeBranch)
+				branchDeleted = branchDeleted || retryBranchDeleted
+				err = retryErr
+			}
+		}
 		util.Debugf("delete: filesystem cleanup completed for agent %s", agentName)
 		if errors.Is(err, ErrAgentProjectUnresolved) {
 			// No project directory: none of the agent's files remain
@@ -643,6 +673,16 @@ func (m *AgentManager) Message(ctx context.Context, agentID, projectID string, m
 		// Work the message needs in the container (its attachments) runs
 		// right before the text, on this immediate path too.
 		message += m.runPreDelivery(ctx, agentID, projectID, PreDeliveryFromContext(ctx))
+		var deferredSuffix string
+		if s := ResumeSuffixFromContext(ctx); s != "" {
+			if message != "" {
+				message += "\n\n" + s
+			} else {
+				// Empty interrupt (OpInterruptSubmit): deliver the interrupt as
+				// today and re-buffer the suffix so it is not lost.
+				deferredSuffix = s
+			}
+		}
 		req := deliveryRequest{agentID: agentID, projectID: projectID, message: message, interrupt: true,
 			hasAttachments: PreDeliveryFromContext(ctx) != nil}
 		if id := deliveryMessageIDFromContext(ctx); id != "" {
@@ -651,7 +691,14 @@ func (m *AgentManager) Message(ctx context.Context, agentID, projectID string, m
 		if onSuccess := DeliverySuccessHandlerFromContext(ctx); onSuccess != nil {
 			req.onSuccess = []DeliverySuccessHandler{onSuccess}
 		}
-		return m.deliver(ctx, req)
+		if onOutcome := DeliveryOutcomeHandlerFromContext(ctx); onOutcome != nil {
+			req.onOutcome = []DeliveryOutcomeHandler{onOutcome}
+		}
+		err := m.deliver(ctx, req)
+		if err == nil && deferredSuffix != "" {
+			m.msgBuffer.Send(agentID, projectID, deferredSuffix)
+		}
+		return err
 	}
 
 	// Before buffering, make sure the target has a running container. A
@@ -672,15 +719,33 @@ func (m *AgentManager) Message(ctx context.Context, agentID, projectID string, m
 	// A failure handler on ctx (set by the runtime broker) is invoked if the
 	// buffered delivery later fails, so the hub can mark the message failed
 	// rather than leave it "dispatched" (#1820).
-	m.msgBuffer.sendWithIDAndSuccess(agentID, projectID, message, deliveryMessageIDFromContext(ctx), DeliveryFailureHandlerFromContext(ctx), DeliverySuccessHandlerFromContext(ctx), PreDeliveryFromContext(ctx))
+	m.msgBuffer.sendWithOutcome(agentID, projectID, message, deliveryMessageIDFromContext(ctx), ResumeSuffixFromContext(ctx), DeliveryFailureHandlerFromContext(ctx), DeliverySuccessHandlerFromContext(ctx), DeliveryOutcomeHandlerFromContext(ctx), PreDeliveryFromContext(ctx))
 	return nil
 }
 
+// ErrAgentNotFound is returned when a message target cannot be found or has no
+// running container.
+var ErrAgentNotFound = errors.New("agent not found")
+
+// agentNotFoundError preserves the "agent '<id>' not found or not running"
+// message while allowing errors.Is(err, ErrAgentNotFound) to match it.
+type agentNotFoundError struct {
+	agentID string
+}
+
+func (e *agentNotFoundError) Error() string {
+	return fmt.Sprintf("agent '%s' not found or not running", e.agentID)
+}
+
+func (e *agentNotFoundError) Is(target error) bool {
+	return target == ErrAgentNotFound || target == ErrContainerNotRunning
+}
+
 // errNoRunningContainer formats the error returned when a message target
-// has no running container. It contains "not found" so the runtime broker
-// maps it to 404, matching deliverImmediate's own lookup failure.
+// has no running container. It matches ErrAgentNotFound via errors.Is so the
+// runtime broker maps it to 404 without substring matching.
 func errNoRunningContainer(agentID string) error {
-	return fmt.Errorf("agent '%s' not found or not running", agentID)
+	return &agentNotFoundError{agentID: agentID}
 }
 
 // checkDeliveryTarget performs one scoped runtime lookup (the same name and
@@ -1010,7 +1075,7 @@ func (m *AgentManager) checkTmuxVersionSupported(ctx context.Context, target api
 	if v, ok := m.tmuxVersionOK.Load(key); ok && v.(bool) {
 		return nil
 	}
-	out, err := m.Runtime.Exec(runtime.WithSensitiveExec(ctx), target.ContainerID, []string{"tmux", "-V"})
+	out, err := m.Runtime.Exec(runtime.WithResolvedContainerID(runtime.WithSensitiveExec(ctx)), target.ContainerID, []string{"tmux", "-V"})
 	if err != nil {
 		return nil
 	}
@@ -1219,7 +1284,7 @@ func (m *AgentManager) sendKeysCore(ctx context.Context, scope keysScope, agentS
 	// error rather than the proven-before-execution ErrTerminalNotReady the
 	// contract requires. Run against the same target.ContainerID the
 	// original resolution proved, not a fresh lookup.
-	probeCtx := runtime.WithSensitiveExec(ctx)
+	probeCtx := runtime.WithResolvedContainerID(runtime.WithSensitiveExec(ctx))
 	if _, err := m.Runtime.Exec(probeCtx, target.ContainerID, []string{"tmux", "has-session", "-t", keysTarget}); err != nil {
 		// The admission deadline may have fired during the probe itself,
 		// rather than the session genuinely being unready — that is a
@@ -1268,7 +1333,7 @@ func (m *AgentManager) sendKeysCore(ctx context.Context, scope keysScope, agentS
 		return wrapNotStarted(err)
 	}
 
-	sendCtx := runtime.WithSensitiveExec(ctx)
+	sendCtx := runtime.WithResolvedContainerID(runtime.WithSensitiveExec(ctx))
 	script := sendKeysScript(keysTarget, keys)
 	cmd := []string{"tmux", "source-file", "-"}
 	if _, err := m.Runtime.ExecWithStdin(sendCtx, target.ContainerID, cmd, strings.NewReader(script)); err != nil {
@@ -1435,6 +1500,9 @@ type deliveryRequest struct {
 	// onSuccess holds per-message callbacks invoked when exec session
 	// injection succeeds (skipped when conduit already finalized delivery).
 	onSuccess []DeliverySuccessHandler
+	// onOutcome holds per-message callbacks invoked on the exec path with
+	// the structured delivery result (delivered or unconfirmed).
+	onOutcome []DeliveryOutcomeHandler
 }
 
 // deliver is deliverImmediate for a deliveryRequest: it chooses the
@@ -1477,8 +1545,7 @@ func (m *AgentManager) deliver(ctx context.Context, d deliveryRequest) error {
 		if projectDir == "" {
 			projectDir = agent.ProjectPath
 		}
-		scionJSON := filepath.Join(config.ResolveAgentDir(projectDir, agent.Name), "scion-agent.json")
-		if data, err := os.ReadFile(scionJSON); err == nil {
+		if data, err := ReadAgentConfigFile(config.ResolveAgentDir(projectDir, agent.Name)); err == nil {
 			var cfg api.ScionConfig
 			if err := json.Unmarshal(data, &cfg); err == nil && cfg.Harness != "" {
 				harnessName = cfg.Harness
@@ -1500,10 +1567,22 @@ func (m *AgentManager) deliver(ctx context.Context, d deliveryRequest) error {
 		// message without ever submitting it.
 		ds.SubmitKeys = config.DefaultDeliverySpec().SubmitKeys
 	}
+	if ds.EscapeJSONSlashCommands {
+		d.message = harness.EscapeJSONEnvelopeSlashCommands(d.message)
+		if len(d.parts) > 0 {
+			parts := make([]deliveryPart, len(d.parts))
+			for i, p := range d.parts {
+				p.text = harness.EscapeJSONEnvelopeSlashCommands(p.text)
+				parts[i] = p
+			}
+			d.parts = parts
+		}
+	}
 	err = m.deliverResolved(ctx, agent, h, ds, d)
-	if errors.Is(err, errDeliveryInFlight) {
-		// The hub refused a duplicate of a delivery another call owns;
-		// that owner reports the outcome (review FV1-N1).
+	if errors.Is(err, errDeliveryInFlight) || errors.Is(err, errDeliveryHeldByHub) {
+		// The hub either refused a duplicate of a delivery another call owns
+		// (409 in_flight, review FV1-N1) or already placed every row into the
+		// ready hold (422 not_ready with held=true, ptone/scion#11062).
 		return nil
 	}
 	return err
@@ -1618,7 +1697,116 @@ func (m *AgentManager) deliverResolved(ctx context.Context, agent *api.AgentInfo
 		}
 	}
 
-	// 5. Execute over exec. Once the paste succeeds the message is in the
+	// 5. Execute over exec. Prefer the single-exec `sciontool deliver`
+	// subcommand when the container advertises it (ptone/scion#4484); fall
+	// back to the legacy multi-exec tmux sequence for containers that
+	// definitively lack the subcommand, or on tool errors when the container
+	// reported verify!=hook. All broker decisions use the container-reported
+	// verify mode from --capabilities rather than broker-side ds.Verify, so
+	// brokers without scion-agent.json (e.g. K8s) never downgrade verify=hook
+	// containers to blind legacy paste.
+	probe := m.probeDeliverSubcommand(ctx, agent)
+	if probe.status == deliverProbeTransientError {
+		return &finalDeliveryError{Err: fmt.Errorf("harness delivery capabilities probe failed (%w): %w", ErrHarnessNotReady, ErrAwaitingSession)}
+	}
+	if probe.status == deliverProbeSupported {
+		// For verify=hook, readiness waits in-container (never pass
+		// --no-ready-wait). For verify=none (or older images omitting
+		// resolved_verify), the broker already ran waitHarnessReady outside
+		// injectionLock when d.readyWanted was true, and must not wait when
+		// d.readyWanted is false (MessageBuffer.Close flushes, interrupts),
+		// so pass --no-ready-wait.
+		noReadyWait := !probe.isVerifyHook()
+		res, execStatus, toolErr := m.deliverViaSciontool(ctx, agent.ContainerID, req, d.messageIDs, noReadyWait)
+		if execStatus == deliverExecOK {
+			switch res.Outcome {
+			case tmuxdeliver.OutcomeDelivered:
+				for _, fn := range d.onOutcome {
+					if fn != nil {
+						fn(res)
+					}
+				}
+				for _, fn := range d.onSuccess {
+					if fn != nil {
+						fn()
+					}
+				}
+				return nil
+			case tmuxdeliver.OutcomeUnconfirmed:
+				for _, fn := range d.onOutcome {
+					if fn != nil {
+						fn(res)
+					}
+				}
+				return nil
+			case tmuxdeliver.OutcomeNotReadyTimeout:
+				return &finalDeliveryError{Err: fmt.Errorf("harness not ready (%w): %w", ErrHarnessNotReady, ErrAwaitingSession)}
+			case tmuxdeliver.OutcomeDisabled:
+				return &finalDeliveryError{Err: fmt.Errorf("agent %q does not support message delivery", agent.Name)}
+			default:
+				return &finalDeliveryError{Err: fmt.Errorf("paste failed (stage %s)", res.Stage)}
+			}
+		}
+		reportUnconfirmed := func() {
+			unconf := tmuxdeliver.Result{
+				V:        1,
+				Outcome:  tmuxdeliver.OutcomeUnconfirmed,
+				Stage:    tmuxdeliver.StageConfirm,
+				Verified: false,
+				Attempts: 1,
+			}
+			for _, fn := range d.onOutcome {
+				if fn != nil {
+					fn(unconf)
+				}
+			}
+		}
+		if execStatus == deliverExecUnavailable {
+			// The cached capability no longer matches the running container
+			// (e.g. an older image restarted under a reused ContainerID).
+			// Evict the stale entry and re-probe once so delivery heals
+			// instead of holding every message not_ready forever.
+			wasVerifyHook := probe.isVerifyHook()
+			m.deliverCaps.delete(deliverCapsKeyFor(agent))
+			reprobe := m.probeDeliverSubcommand(ctx, agent)
+			switch reprobe.status {
+			case deliverProbeTransientError:
+				return &finalDeliveryError{Err: fmt.Errorf("harness delivery capabilities probe failed (%w): %w", ErrHarnessNotReady, ErrAwaitingSession)}
+			case deliverProbeUnsupported, deliverProbeEmptyOutput:
+				if d.readyWanted && wasVerifyHook {
+					m.waitHarnessReadyNow(ctx, agentID, projectID)
+				}
+			default:
+				if reprobe.isVerifyHook() {
+					reportUnconfirmed()
+					return nil
+				}
+			}
+		} else if execStatus == deliverExecPreStart && probe.isVerifyHook() {
+			// Provably pre-start failure (ctx already done before exec or
+			// container not running / restarting): `sciontool deliver` never
+			// started, so no paste could have occurred. Hold as not_ready (or
+			// container_not_running when toolErr wraps ErrContainerNotRunning)
+			// so redrive can deliver once the container/harness is ready.
+			slog.Warn("sciontool deliver failed before start on verify=hook; holding not_ready",
+				"container_id", agent.ContainerID, "error", toolErr)
+			return &finalDeliveryError{Err: fmt.Errorf("harness delivery exec did not start (%w): %w: %w", ErrHarnessNotReady, ErrAwaitingSession, toolErr)}
+		} else if probe.isVerifyHook() {
+			// Ambiguous failure after `sciontool deliver` started (ctx
+			// cancellation, exec stream failure, non-zero exit, or unparsable
+			// output): the paste may already have occurred in-container. Report
+			// unconfirmed (partial: no hold, no redrive) rather than not_ready
+			// so P2A redrive cannot produce a duplicate paste.
+			slog.Warn("sciontool deliver ended ambiguously on verify=hook; reporting unconfirmed",
+				"container_id", agent.ContainerID, "error", toolErr)
+			reportUnconfirmed()
+			return nil
+		}
+		// Tool error (exit!=0 or unparseable JSON) on verify!=hook, or
+		// confirmed old image after eviction + re-probe: fall back to legacy path.
+	}
+
+	// Legacy exec path: once the paste succeeds the message is in the
 	// agent's input, so a later failure is a PartialDeliveryError, which
 	// the message buffer never retries (ptone/scion#1866).
 	err = tmuxdeliver.Deliver(ctx, m.execRunner(agent.ContainerID), req)
@@ -1628,6 +1816,19 @@ func (m *AgentManager) deliverResolved(ctx context.Context, agent *api.AgentInfo
 		return &finalDeliveryError{Err: fmt.Errorf("%w (conduit not used: %v)", execDeliveryError(ctx, agent.Name, ds.SubmitKeys, err), conduitReason)}
 	}
 	if err == nil {
+		legacyRes := tmuxdeliver.Result{
+			V:        1,
+			Outcome:  tmuxdeliver.OutcomeDelivered,
+			Stage:    tmuxdeliver.StageSubmit,
+			Verified: false,
+			Verify:   "legacy",
+			Attempts: 1,
+		}
+		for _, fn := range d.onOutcome {
+			if fn != nil {
+				fn(legacyRes)
+			}
+		}
 		for _, fn := range d.onSuccess {
 			if fn != nil {
 				fn()
@@ -1644,6 +1845,9 @@ func (m *AgentManager) deliverResolved(ctx context.Context, agent *api.AgentInfo
 func execDeliveryError(ctx context.Context, agentName string, submitKeys []string, err error) error {
 	var partial *tmuxdeliver.PartialError
 	if !errors.As(err, &partial) {
+		if isPrePasteContainerNotRunningError(err) {
+			return fmt.Errorf("failed to send message to agent '%s' (%w): %w", agentName, ErrContainerNotRunning, err)
+		}
 		return fmt.Errorf("failed to send message to agent '%s': %w", agentName, err)
 	}
 	keys := strings.Join(submitKeys, " ")
@@ -1657,10 +1861,32 @@ func execDeliveryError(ctx context.Context, agentName string, submitKeys []strin
 	}
 }
 
+// isPrePasteContainerNotRunningError reports whether a pre-paste exec failure
+// definitively indicates the target container/sandbox was stopped or absent
+// (never daemon-unavailable errors, and never called on PartialDeliveryError).
+func isPrePasteContainerNotRunningError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrContainerNotRunning) || errors.Is(err, runtime.ErrContainerNotFound) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "daemon is not running") ||
+		strings.Contains(msg, "container system is not running") ||
+		strings.Contains(msg, "container service is not running") {
+		return false
+	}
+	return strings.Contains(msg, "no such container") ||
+		(strings.Contains(msg, "container") && strings.Contains(msg, "is not running")) ||
+		(strings.Contains(msg, "sandbox") && strings.Contains(msg, "is not running"))
+}
+
 // execRunner runs tmuxdeliver steps in containerID through the runtime's
 // exec, streaming stdin with ExecWithStdin when a step has one.
 func (m *AgentManager) execRunner(containerID string) tmuxdeliver.Runner {
 	return tmuxdeliver.RunnerFunc(func(ctx context.Context, argv []string, stdin io.Reader) (string, error) {
+		ctx = runtime.WithResolvedContainerID(ctx)
 		if stdin != nil {
 			return m.Runtime.ExecWithStdin(ctx, containerID, argv, stdin)
 		}

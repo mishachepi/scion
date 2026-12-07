@@ -20,6 +20,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"time"
@@ -107,7 +108,7 @@ func repairUnreadableTimestamps(ctx context.Context, s timestampRepairDB) (res u
 	const label = "UTC timestamp repair"
 	defer func() {
 		if r := recover(); r != nil {
-			slog.Error(label+": recovered from panic; repair did not complete, will retry next boot", "panic", r)
+			slog.Error(label+": recovered from panic; repair did not complete, will retry next boot", "panic_type", fmt.Sprintf("%T", r))
 			// Keep the snapshot taken before the panic, and mark the state
 			// as unknown so start-up leaves the timestamp-repair snapshots
 			// in place on this boot.
@@ -227,8 +228,8 @@ func (b *boundedRepairLog) flush(label string) {
 		slog.Info(label + ": " + line)
 	}
 	if suppressed > 0 {
-		slog.Warn(label+": further unparseable values not logged; the "+entadapter.UTCTimestampNormalizeKey+
-			" maintenance operation's run log lists them all", "count", suppressed)
+		slog.Warn(label+": further unparseable values not logged; see the hub startup "+entadapter.UTCTimestampNormalizeKey+
+			" run log for the remaining rows", "count", suppressed)
 	}
 	b.buf.Reset()
 }

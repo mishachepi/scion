@@ -40,7 +40,10 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agent"
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/apiclient"
+	"github.com/GoogleCloudPlatform/scion/pkg/appcache"
 	"github.com/GoogleCloudPlatform/scion/pkg/brokercredentials"
+	"github.com/GoogleCloudPlatform/scion/pkg/brokerlayout"
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/gcp"
 	"github.com/GoogleCloudPlatform/scion/pkg/hubclient"
@@ -48,6 +51,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/projectfs"
 	"github.com/GoogleCloudPlatform/scion/pkg/projectkeys"
 	scionrt "github.com/GoogleCloudPlatform/scion/pkg/runtime"
+	"github.com/GoogleCloudPlatform/scion/pkg/runtimebroker/harvest"
 	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/firewallpolicy"
 	"github.com/GoogleCloudPlatform/scion/pkg/storage"
 	"github.com/GoogleCloudPlatform/scion/pkg/templatecache"
@@ -155,6 +159,13 @@ type ServerConfig struct {
 	// Defaults to 100MB if not specified.
 	TemplateCacheMaxSize int64
 
+	// AppCacheDir is the directory for caching immutable Scion Application
+	// snapshots (defaults to ~/.scion/cache/apps).
+	AppCacheDir string
+	// AppCacheMaxSize is the maximum size of the app snapshot cache in bytes
+	// (defaults to 2 GiB).
+	AppCacheMaxSize int64
+
 	// Broker credentials settings
 	// BrokerCredentialsPath is the path to the broker credentials file.
 	// If set, HMAC authentication will be used instead of bearer tokens.
@@ -212,6 +223,14 @@ type ServerConfig struct {
 	// policy (server.broker.init_firewall), applied when an agent opts into
 	// SCION_INIT_FIREWALL on a runtime-managed netns-setup path.
 	InitFirewall firewallpolicy.Policy
+
+	// ConduitDeliverRuntimes lists the runtime names whose agents may deliver
+	// messages over Conduit when the hub enables hub.conduit_deliver
+	// (server.broker.conduit_deliver_runtimes). Nil uses the default set
+	// (cloudrun, kubernetes, docker); an explicit non-nil empty slice disables
+	// Conduit delivery on all runtimes. Brokers connected to several hubs
+	// always use exec regardless of this setting.
+	ConduitDeliverRuntimes []string
 
 	// NFSConfig holds NFS workspace storage settings for this broker. The
 	// server command sets it from server.workspace_storage when the backend
@@ -317,7 +336,7 @@ func DefaultServerConfig() ServerConfig {
 		CORSEnabled:          false, // off by default: nothing calls the broker from a browser (opt in with server.broker.cors)
 		CORSAllowedOrigins:   []string{},
 		CORSAllowedMethods:   []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
-		CORSAllowedHeaders:   []string{"Authorization", "Content-Type", "X-Scion-Broker-Token", "X-API-Key", "X-Scion-Broker-ID", "X-Scion-Timestamp", "X-Scion-Nonce", "X-Scion-Signature", "X-Scion-Signed-Headers"},
+		CORSAllowedHeaders:   config.DefaultBrokerCORSAllowedHeaders(),
 		CORSMaxAge:           3600,
 		BrokerAuthEnabled:    true,
 		BrokerAuthStrictMode: true,
@@ -338,6 +357,8 @@ type Server struct {
 	httpServer *http.Server
 	mux        *http.ServeMux
 	mu         sync.RWMutex
+	appCacheMu sync.Mutex
+	appCache   *appcache.Cache
 	startTime  time.Time
 	// listening is closed once Start's listener is bound (Listening).
 	listening listenSignal
@@ -352,6 +373,19 @@ type Server struct {
 	// client, page source and timing (tests only; zero values mean the
 	// defaults, see signedDownloadSettings).
 	signedDownload signedDownloadSettings
+
+	// moveBundle overrides the move-bundle export/import endpoints' object
+	// client, Hub URL fetchers, scratch dir and timing (tests only; zero
+	// values mean the defaults).
+	moveBundle     moveBundleSettings
+	moveBundleJobs atomic.Pointer[moveBundleJobRegistry]
+	moveBundleOnce sync.Once
+
+	// unverifiedMounts tracks running legacy containers held unverified after
+	// a startup/sweep volume check found a missing host bind source
+	// (ptone/scion#7171).
+	unverifiedMounts     atomic.Pointer[unverifiedMountRegistry]
+	unverifiedMountsOnce sync.Once
 
 	version string
 
@@ -401,6 +435,12 @@ type Server struct {
 	multiCredStore  *brokercredentials.MultiStore
 	credLastScan    time.Time
 	credWatcherStop chan struct{}
+
+	// pendingResume holds deferred wake-on-message resume instructions keyed
+	// by agentID + "\x00" + projectID until the waking message arrives or the
+	// TTL expires.
+	pendingResume    *pendingResumeRegistry
+	pendingResumeTTL time.Duration // zero uses ReadySpec-derived TTL (override in tests)
 
 	// shutdownContext, when set (SetShutdownContext), returns the context
 	// Start passes to Shutdown once its ctx ends (ptone/scion#5054).
@@ -560,6 +600,13 @@ type Server struct {
 	saDiscoveryOnce      sync.Once
 	saDiscoveryClients   map[string]kubernetes.Interface
 	saDiscoveryClientsMu sync.Mutex
+
+	// harvestEngine performs bounded pre_delete and pre_reset trajectory +
+	// usage harvests (Tokenomics P6.1; post_exit deferred to a follow-up).
+	// When nil, harvest seams lazily construct a default engine if any
+	// HubConnection is configured.
+	harvestEngineMu sync.RWMutex
+	harvestEngine   *harvest.Engine
 	// newDiscoveryClient, when set, replaces the Kubernetes client builder
 	// of saDiscoveryClientset (kubeconfig path, context, timeout). Tests
 	// use it.
@@ -630,6 +677,12 @@ type Server struct {
 	nfsMountReconciler *NFSMountReconciler
 	// storageOverrides caches the StorageOverridesCheck result for /healthz.
 	storageOverrides storageOverridesCache
+	// layoutReport and layoutDegraded cache the broker's on-disk layout audit
+	// result (pkg/brokerlayout) for /healthz and launch-time re-check.
+	layoutReport       atomic.Pointer[brokerlayout.Report]
+	layoutDegraded     atomic.Bool
+	layoutRepairMuOnce sync.Once
+	layoutRepairMu     chan struct{}
 	// nfsHostOwned is set when nfsMountReconciler is the host mounter's:
 	// the host runs its loop, this server never does.
 	nfsHostOwned bool
@@ -645,14 +698,23 @@ type Server struct {
 	nfsStartupReconcileDone chan struct{}
 	nfsReconcileStopped     chan struct{}
 	nfsReconcileOnce        sync.Once
-	// sharedDirsMigrateOnce runs the node-local shared-dir migration hook
-	// once per process (startSharedDirsMigrationHook).
-	sharedDirsMigrateOnce sync.Once
-	nfsReconcileCancel    context.CancelFunc
+	// sharedDirsMigrateOnce, sharedDirsMigrateCancel, sharedDirsMigrateNotify,
+	// and sharedDirsMigrateDone manage the background node-local shared-dir
+	// migration loop (startSharedDirsMigrationHook).
+	sharedDirsMigrateOnce     sync.Once
+	sharedDirsMigrateCancel   context.CancelFunc
+	sharedDirsMigrateNotify   chan struct{}
+	sharedDirsMigrateDone     chan struct{}
+	sharedDirsMigrateInterval time.Duration
+	nfsReconcileCancel        context.CancelFunc
 	// controlPathSweepOnce and controlPathSweepCancel run and stop the
 	// running-agent control-path sweep (startControlPathSweep).
 	controlPathSweepOnce   sync.Once
 	controlPathSweepCancel context.CancelFunc
+	// durationBackstopSweepOnce and durationBackstopSweepCancel run and stop
+	// the background durationBackstopSweeper (ptone/scion#9372).
+	durationBackstopSweepOnce   sync.Once
+	durationBackstopSweepCancel context.CancelFunc
 	// shareHealth is the project storage share's visibility on a shared
 	// Layout, re-checked by startShareHealthLoop (share_health.go).
 	shareHealth shareHealthState
@@ -723,6 +785,7 @@ func New(cfg ServerConfig, mgr agent.Manager, rt scionrt.Runtime, rec config.Run
 		launchRegistry:          newLaunchRegistry(),
 		startsInFlight:          newStartTracker(),
 		retainedPurges:          newRetainedPurgeGuard(),
+		pendingResume:           newPendingResumeRegistry(),
 		launchInstanceID:        uuid.NewString(),
 
 		// Subsystem loggers
@@ -788,9 +851,10 @@ func New(cfg ServerConfig, mgr agent.Manager, rt scionrt.Runtime, rec config.Run
 		srv.ownership = NewOwnershipStore(srv.stateDir, fi.Identity.RuntimeBrokerID)
 		srv.ownership.SetConflicting(fi.ConflictingOwnershipKeys)
 		srv.workspaceLocks.registerWorkspaceUser(srv, &workspaceUser{
-			instance:        fi.Identity.RuntimeBrokerID,
-			projectInUse:    srv.ownership.HasLiveAgents,
-			slugReservation: srv.ownership.SlugReservation,
+			instance:            fi.Identity.RuntimeBrokerID,
+			projectInUse:        srv.ownership.HasLiveAgents,
+			slugReservation:     srv.ownership.SlugReservation,
+			inspectableRuntimes: srv.sweptRuntimes,
 		})
 		if am, ok := mgr.(ownerScopedManager); !ok {
 			// Fail closed: a manager that cannot be restricted to this
@@ -1706,6 +1770,18 @@ func (s *Server) startServices(ctx context.Context, withListener bool) error {
 		return s.hostSetupErr
 	}
 
+	s.sweepMoveBundleScratch()
+
+	// Sweep any stale host-side SSH git temp key directories left behind by a
+	// previous crashed broker process (best-effort; counts only).
+	if removed, failed := util.SweepStaleHostGitSSHDirs(util.DefaultStaleHostGitSSHDirAge); removed > 0 || failed > 0 {
+		slog.Info("swept stale host git ssh temp directories", "removed", removed, "failed", failed)
+	}
+
+	// Reconcile persisted app snapshot leases against live runtime containers
+	// so leases for containers that no longer exist are dropped (design §4.5).
+	s.reconcileAppSnapshotLeases(ctx)
+
 	s.mu.Lock()
 	s.startTime = time.Now()
 	s.servicesStarted = true
@@ -1758,6 +1834,9 @@ func (s *Server) startServices(ctx context.Context, withListener bool) error {
 	// Migrate the global ~/.scion layout before scanning projects/ below.
 	if globalDir, err := config.GetGlobalDir(); err == nil {
 		config.MigrateLegacyGlobalLayoutOnce(globalDir, config.NewSlogReporter())
+		if err := s.scanBrokerLayoutAtStartup(globalDir); err != nil {
+			return err
+		}
 	} else {
 		slog.Warn("skipping legacy layout migration: could not resolve global directory", "error", err)
 	}
@@ -1775,6 +1854,10 @@ func (s *Server) startServices(ctx context.Context, withListener bool) error {
 	// against the Runtime Broker control paths (controlPathSweeper).
 	s.startControlPathSweep(ctx)
 
+	// Sweep all scion-managed runtimes every 60s for expired max_duration
+	// deadlines (durationBackstopSweeper, ptone/scion#9372).
+	s.startDurationBackstopSweep(ctx)
+
 	// Purge agent homes a home reset moved aside that an interrupted purge
 	// left behind (background, once per process; ptone/scion#7757).
 	go func() {
@@ -1782,10 +1865,6 @@ func (s *Server) startServices(ctx context.Context, withListener bool) error {
 			agent.PurgeResetHomeResidueUnder(globalDir, s.agentLifecycleLog)
 		}
 	}()
-
-	// Move shared dirs this broker kept node-local onto the shared tree
-	// its Layout now places them on (background, once per process).
-	s.startSharedDirsMigrationHook(ctx)
 
 	// Start all hub connections' services. Start is called without
 	// s.hubMu held: it takes the connection's lifecycle lock and, inside,
@@ -1823,6 +1902,13 @@ func (s *Server) startServices(ctx context.Context, withListener bool) error {
 	} else {
 		s.startAuxiliaryRuntimeDiscovery(ctx)
 	}
+
+	// Move shared dirs this broker kept node-local onto the shared tree
+	// its Layout now places them on (background, with retry while running
+	// containers bind a legacy source). Started after
+	// startAuxiliaryRuntimeDiscovery so the initial pass can wait briefly for
+	// auxiliary runtimes before inspecting container bind mounts.
+	s.startSharedDirsMigrationHook(ctx)
 
 	return nil
 }
@@ -1883,6 +1969,14 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	// Stop the heartbeat service account report's background discovery.
 	s.saDiscovery().stop()
 
+	// Cancel any in-flight move-bundle export/import jobs.
+	if reg := s.moveBundleJobs.Load(); reg != nil {
+		reg.cancelAll()
+	}
+
+	// Stop any pending wake-resume TTL fallback timers.
+	s.pendingResume.close()
+
 	// Close the resolution cache: wait, within a bound, for background
 	// refreshes still running, then write any entries still waiting for
 	// their delayed write. Deferred so it runs on every return path, and
@@ -1926,10 +2020,15 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 	s.mu.RLock()
 	sweepCancel := s.controlPathSweepCancel
+	backstopCancel := s.durationBackstopSweepCancel
 	s.mu.RUnlock()
 	if sweepCancel != nil {
 		sweepCancel()
 	}
+	if backstopCancel != nil {
+		backstopCancel()
+	}
+	s.stopSharedDirsMigrationHook()
 	s.stopShareHealthLoop()
 
 	// Cancel every start still running on a start, restart or create
@@ -2493,7 +2592,9 @@ var ErrAgentListUnavailable = errors.New("agent runtime listing temporarily unav
 // listing error, an ambiguous match), which reflects a real problem
 // resolving an agent that may well exist and must still be surfaced as an
 // error rather than treated as "not found".
-var ErrAgentNotFound = errors.New("agent not found")
+// ErrAgentNotFound aliases agent.ErrAgentNotFound so runtimebroker and agent
+// lookups share a single typed sentinel.
+var ErrAgentNotFound = agent.ErrAgentNotFound
 
 // agentNotFoundError implements the existing "agent '<slug>' not found"
 // message while allowing errors.Is(err, ErrAgentNotFound) to match it.
@@ -2710,9 +2811,8 @@ func (s *Server) lookupAgentMatchForRun(ctx context.Context, slug, projectID, ru
 		return agentMatch{}, fmt.Errorf("agent '%s' is ambiguous: %d agents match in project %q", slug, len(targets), projectID)
 	case len(targets) == 1:
 		c := targets[0]
-		// Stop only; the record is never consumed here, and a runtime
-		// paired through runtimeOfManager carries no record.
-		return agentMatchFrom(slug, []api.AgentInfo{c.entry}, c.mgr, s.runtimeOfManager(c.mgr), config.RuntimeBuildRecord{})
+		rt, rec := s.runtimeAndRecordOfManager(ctx, c.mgr)
+		return agentMatchFrom(slug, []api.AgentInfo{c.entry}, c.mgr, rt, rec)
 	case listErr != nil:
 		return agentMatch{}, fmt.Errorf("%w: failed to list agents: %w", ErrAgentListUnavailable, listErr)
 	default:
@@ -3715,7 +3815,7 @@ func (s *Server) recoveryMiddleware(next http.Handler) http.Handler {
 		defer func() {
 			if err := recover(); err != nil {
 				slog.Error("Panic recovered",
-					slog.Any("error", err),
+					slog.String("panic_type", fmt.Sprintf("%T", err)),
 					slog.String("path", r.URL.Path),
 				)
 				InternalError(w)
@@ -3745,12 +3845,44 @@ func writeJSON(w http.ResponseWriter, statusCode int, data interface{}) {
 	_ = json.NewEncoder(w).Encode(data)
 }
 
-// readJSON reads JSON from request body.
+// defaultMaxJSONBodyBytes bounds Runtime Broker JSON request bodies at
+// apiclient.MaxSignedRequestBodyBytes (2 MiB), matching the HMAC middleware
+// ceiling so unauthenticated/local requests cannot trigger unbounded reads.
+const defaultMaxJSONBodyBytes int64 = apiclient.MaxSignedRequestBodyBytes
+
+const defaultBodyTooLargeMsg = "request body exceeds maximum size"
+
+func isMaxBytesError(err error) bool {
+	var maxBytesErr *http.MaxBytesError
+	return errors.As(err, &maxBytesErr)
+}
+
+// readJSON reads JSON from request body with defaultMaxJSONBodyBytes enforced.
 func readJSON(r *http.Request, v interface{}) error {
+	return readJSONWithLimit(nil, r, defaultMaxJSONBodyBytes, v)
+}
+
+func readJSONWithLimit(w http.ResponseWriter, r *http.Request, maxBytes int64, v interface{}) error {
 	if r.Body == nil {
 		return fmt.Errorf("empty request body")
 	}
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxJSONBodyBytes
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 	return json.NewDecoder(r.Body).Decode(v)
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, v interface{}) bool {
+	if err := readJSONWithLimit(w, r, defaultMaxJSONBodyBytes, v); err != nil {
+		if isMaxBytesError(err) {
+			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", defaultBodyTooLargeMsg, nil)
+			return false
+		}
+		BadRequest(w, "Invalid request body: "+err.Error())
+		return false
+	}
+	return true
 }
 
 // extractID extracts the ID from a URL path like "/api/v1/agents/{id}".

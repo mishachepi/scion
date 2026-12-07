@@ -31,8 +31,17 @@ import '@shoelace-style/shoelace/dist/components/textarea/textarea.js';
 const apiFetch = vi.fn(() => Promise.resolve(new Response('{}', { status: 200 })));
 const showToast = vi.fn();
 
-vi.mock('../../../client/api.js', () => ({ apiFetch }));
+vi.mock('../../../client/api.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../client/api.js')>();
+  return { ...actual, apiFetch };
+});
 vi.mock('../../../utils/toast.js', () => ({ showToast }));
+
+/** The hub's upload limits as GET /api/v1/settings/public publishes them. */
+let publicUploads: Record<string, number> | undefined;
+vi.mock('../../../client/server-feature-flags.js', () => ({
+  getPublicSettings: () => Promise.resolve(publicUploads ? { uploads: publicUploads } : null),
+}));
 
 let ATTACHMENT_ACCEPT: string;
 let PASTE_TO_ATTACHMENT_THRESHOLD: number;
@@ -71,7 +80,41 @@ beforeAll(async () => {
 
 afterEach(() => {
   vi.clearAllMocks();
+  publicUploads = undefined;
   document.body.innerHTML = '';
+});
+
+describe('composer — upload limits from the hub', () => {
+  it('names the hub limit for a file over it and does not send it', async () => {
+    publicUploads = { maxAttachmentSize: 1024 };
+    const el = createComposer();
+    const big = new File(['x'], 'big.log');
+    Object.defineProperty(big, 'size', { value: 2048 });
+
+    await el.uploadFiles([big]);
+
+    expect(apiFetch).not.toHaveBeenCalled();
+    expect(el.uploadFailures).toEqual([
+      { name: 'big.log', error: 'exceeds the maximum size of 1 KiB' },
+    ]);
+  });
+
+  it('sends accepted files and records pre-send size failures for oversized ones', async () => {
+    publicUploads = { maxAttachmentSize: 1024 };
+    const el = createComposer();
+    respondWith(201, { attachments: [STORED], failures: [] });
+    const ok = new File(['hello'], 'compose.yaml');
+    const big = new File(['x'], 'huge.bin');
+    Object.defineProperty(big, 'size', { value: 2048 });
+
+    await el.uploadFiles([ok, big]);
+
+    expect(apiFetch).toHaveBeenCalledTimes(1);
+    expect(el.pendingFiles).toEqual([STORED]);
+    expect(el.uploadFailures).toEqual([
+      { name: 'huge.bin', error: 'exceeds the maximum size of 1 KiB' },
+    ]);
+  });
 });
 
 describe('composer — partial upload results', () => {
@@ -670,6 +713,7 @@ describe('composer — conversation switch', () => {
     el.handleSend();
     expect(sent).toHaveLength(1);
     expect(sent[0]).not.toHaveProperty('artifactRefs');
+    expect(sent[0]).not.toHaveProperty('plain');
     expect(sent[0].attachmentIds).toEqual([]);
   });
 
@@ -874,13 +918,21 @@ describe('composer — conversation switch', () => {
 
     settleA(() => new Response(JSON.stringify({ attachments: [STORED] }), { status: 201 }));
     await uploadA;
+    el.requestUpdate();
+    await el.updateComplete;
     expect(el.uploading).toBe(true);
+    expect(el.shadowRoot?.querySelectorAll('.upload-progress')).toHaveLength(1);
+    expect(el.shadowRoot?.querySelector('.upload-progress')?.textContent).toContain('Uploading...');
+    expect(el.shadowRoot?.querySelector('.send-btn')?.hasAttribute('disabled')).toBe(true);
     expect(el.pendingFiles).toEqual([]);
 
     const bodyB = JSON.stringify({ attachments: [{ ...STORED, id: 'att-b' }] });
     settleB(() => new Response(bodyB, { status: 201 }));
     await uploadB;
+    await el.updateComplete;
     expect(el.uploading).toBe(false);
+    expect(el.shadowRoot?.querySelectorAll('.upload-progress')).toHaveLength(0);
+    expect(el.shadowRoot?.querySelector('.send-btn')?.hasAttribute('disabled')).toBe(false);
     expect(el.pendingFiles.map((f: { id: string }) => f.id)).toEqual(['att-b']);
   });
 
@@ -936,5 +988,852 @@ describe('composer — reply target warning', () => {
 
     expect(el.shadowRoot?.querySelector('.reply-bar')).not.toBeNull();
     expect(el.shadowRoot?.querySelector('.reply-warning')).toBeNull();
+  });
+});
+
+describe('composer — large uploads (hub.large_uploads)', () => {
+  afterEach(async () => {
+    const { setFeatureFlag } = await import('../../../utils/feature-flags.js');
+    setFeatureFlag('hub.large_uploads', false);
+    publicUploads = undefined;
+  });
+
+  it('uses chunked upload path with progress and cancel when hub.large_uploads is enabled', async () => {
+    const { setFeatureFlag } = await import('../../../utils/feature-flags.js');
+    setFeatureFlag('hub.large_uploads', true);
+
+    const el = createComposer();
+    el.projectId = 'proj-large';
+    el.conversationMode = 'thread';
+    el.conversationKey = 'topic:proj-large:t1';
+    document.body.appendChild(el);
+    await el.updateComplete;
+
+    // 9 MiB file (> default 8 MiB chunkBytes) triggers chunked session
+    const big = new File([new Uint8Array(9 * 1024 * 1024)], 'big.bin', {
+      type: 'application/octet-stream',
+    });
+
+    const paths: string[] = [];
+    apiFetch.mockImplementation((url: string, init?: RequestInit) => {
+      const method = (init?.method ?? 'GET').toUpperCase();
+      paths.push(`${method} ${url}`);
+      if (url === '/api/v1/chat/attachments/uploads' && method === 'POST') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              id: 'upl_c1',
+              transport: 'hub_chunked',
+              chunkBytes: 8 * 1024 * 1024,
+              maxBytes: 1024 * 1024 * 1024,
+              received: 0,
+              expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+            }),
+            { status: 201, headers: { 'Content-Type': 'application/json' } }
+          )
+        );
+      }
+      if (url.startsWith('/api/v1/chat/attachments/uploads/upl_c1?offset=') && method === 'PUT') {
+        const off = Number(new URL(url, 'http://hub.test').searchParams.get('offset'));
+        const chunk = init?.body as Blob;
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              received: off + chunk.size,
+              expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          )
+        );
+      }
+      if (url === '/api/v1/chat/attachments/uploads/upl_c1/complete' && method === 'POST') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              id: 'att-large-1',
+              name: 'big.bin',
+              mime: 'application/octet-stream',
+              size: big.size,
+              url: '/api/v1/chat/attachments/att-large-1',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          )
+        );
+      }
+      return Promise.resolve(new Response('{}', { status: 500 }));
+    });
+
+    await el.uploadFiles([big]);
+    await el.updateComplete;
+
+    expect(paths).toEqual([
+      'POST /api/v1/chat/attachments/uploads',
+      'PUT /api/v1/chat/attachments/uploads/upl_c1?offset=0',
+      'PUT /api/v1/chat/attachments/uploads/upl_c1?offset=8388608',
+      'POST /api/v1/chat/attachments/uploads/upl_c1/complete',
+    ]);
+    expect(el.pendingFiles).toEqual([
+      {
+        id: 'att-large-1',
+        name: 'big.bin',
+        mime: 'application/octet-stream',
+        size: big.size,
+        url: '/api/v1/chat/attachments/att-large-1',
+      },
+    ]);
+    expect(el.uploading).toBe(false);
+  });
+
+  it('cancels an in-flight large upload via the Cancel button and sends DELETE', async () => {
+    const { setFeatureFlag } = await import('../../../utils/feature-flags.js');
+    setFeatureFlag('hub.large_uploads', true);
+
+    const el = createComposer();
+    el.projectId = 'proj-large';
+    el.conversationMode = 'thread';
+    el.conversationKey = 'topic:proj-large:t2';
+    document.body.appendChild(el);
+    await el.updateComplete;
+
+    const big = new File([new Uint8Array(9 * 1024 * 1024)], 'cancel-me.bin', {
+      type: 'application/octet-stream',
+    });
+
+    let deleteCalled = false;
+    let putStarted!: () => void;
+    const putStartedPromise = new Promise<void>((r) => {
+      putStarted = r;
+    });
+
+    apiFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url === '/api/v1/chat/attachments/uploads' && method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            id: 'upl_cancel',
+            transport: 'hub_chunked',
+            chunkBytes: 8 * 1024 * 1024,
+            maxBytes: 1024 * 1024 * 1024,
+            received: 0,
+            expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+          }),
+          { status: 201, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (method === 'PUT') {
+        putStarted();
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () =>
+            reject(new DOMException('Aborted', 'AbortError'))
+          );
+        });
+      }
+      if (method === 'DELETE' && url === '/api/v1/chat/attachments/uploads/upl_cancel') {
+        deleteCalled = true;
+        return new Response(null, { status: 204 });
+      }
+      return new Response('{}', { status: 500 });
+    });
+
+    const errors: string[] = [];
+    el.addEventListener('composer-error', (e: CustomEvent<{ message: string }>) =>
+      errors.push(e.detail.message)
+    );
+
+    const uploadPromise = el.uploadFiles([big]);
+    await putStartedPromise;
+    await el.updateComplete;
+
+    const cancelBtn = el.shadowRoot?.querySelector('.upload-cancel-btn') as HTMLElement | null;
+    expect(cancelBtn).not.toBeNull();
+    cancelBtn!.click();
+
+    await uploadPromise;
+    await el.updateComplete;
+
+    expect(deleteCalled).toBe(true);
+    expect(errors).toEqual([]);
+    expect(el.pendingFiles).toEqual([]);
+    expect(el.uploading).toBe(false);
+  });
+
+  it('surfaces composer-error when hub.attachment_artifacts is off (artifact_attachments_required)', async () => {
+    const { setFeatureFlag } = await import('../../../utils/feature-flags.js');
+    setFeatureFlag('hub.large_uploads', true);
+    publicUploads = { maxAttachmentSize: 1024 * 1024 * 1024 };
+
+    const el = createComposer();
+    el.projectId = 'proj-large';
+    el.conversationMode = 'thread';
+    el.conversationKey = 'topic:proj-large:t3';
+    document.body.appendChild(el);
+    await el.updateComplete;
+
+    // 110 MiB exceeds the 100 MiB legacy multipart fallback ceiling, so no legacy fallback is attempted.
+    const big = new File(['x'], 'big.bin');
+    Object.defineProperty(big, 'size', { value: 110 * 1024 * 1024 });
+    apiFetch.mockImplementation(() =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            error: {
+              code: 'artifact_attachments_required',
+              message:
+                'Large chat attachments require hub.attachment_artifacts and configured artifact storage',
+            },
+          }),
+          { status: 409, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+    );
+
+    const errors: string[] = [];
+    el.addEventListener('composer-error', (e: CustomEvent<{ message: string }>) =>
+      errors.push(e.detail.message)
+    );
+
+    await el.uploadFiles([big]);
+    expect(errors).toEqual([
+      'Large chat attachments require hub.attachment_artifacts and configured artifact storage',
+    ]);
+  });
+
+  it('pre-send size check on the large path uses the effective chat max (not 100 MiB clamp) and reports oversize files immediately', async () => {
+    const { setFeatureFlag } = await import('../../../utils/feature-flags.js');
+    setFeatureFlag('hub.large_uploads', true);
+    const oneGiB = 1024 * 1024 * 1024;
+    publicUploads = { maxAttachmentSize: oneGiB };
+
+    const el = createComposer();
+    el.projectId = 'proj-large';
+    el.conversationMode = 'thread';
+    el.conversationKey = 'topic:proj-large:t4';
+    document.body.appendChild(el);
+    await el.updateComplete;
+
+    // Over 1 GiB → rejected immediately before any network call
+    const tooBig = new File(['x'], 'huge.bin');
+    Object.defineProperty(tooBig, 'size', { value: oneGiB + 1 });
+    await el.uploadFiles([tooBig]);
+    expect(apiFetch).not.toHaveBeenCalled();
+    expect(el.uploadFailures).toEqual([
+      { name: 'huge.bin', error: 'exceeds the maximum size of 1 GiB' },
+    ]);
+
+    // 150 MiB (over 100 MiB legacy clamp, under 1 GiB) → NOT rejected by pre-send check; starts chunked upload
+    const medium = new File(['x'], 'model-150m.bin');
+    Object.defineProperty(medium, 'size', { value: 150 * 1024 * 1024 });
+    let sawUploadStart = false;
+    apiFetch.mockImplementation((url: string, init?: RequestInit) => {
+      if (url === '/api/v1/chat/attachments/uploads' && (init?.method ?? 'GET') === 'POST') {
+        sawUploadStart = true;
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              error: { code: 'experiment_disabled', message: 'disabled' },
+            }),
+            { status: 404, headers: { 'Content-Type': 'application/json' } }
+          )
+        );
+      }
+      return Promise.resolve(new Response('{}', { status: 500 }));
+    });
+    await el.uploadFiles([medium]);
+    expect(sawUploadStart).toBe(true);
+  });
+
+  it('falls back to legacy multipart for 3 × 5 MiB when hub.attachment_artifacts is off, and rejects >10 MiB pre-send', async () => {
+    const { setFeatureFlag } = await import('../../../utils/feature-flags.js');
+    setFeatureFlag('hub.large_uploads', true);
+    const fiveMiB = 5 * 1024 * 1024;
+    const tenMiB = 10 * 1024 * 1024;
+    publicUploads = { maxAttachmentSize: tenMiB };
+
+    const el = createComposer();
+    el.projectId = 'proj-legacy-fallback';
+    el.conversationMode = 'thread';
+    el.conversationKey = 'topic:proj-legacy-fallback:t1';
+    document.body.appendChild(el);
+    await el.updateComplete;
+
+    const sized = (bytes: number, name: string): File => {
+      const f = new File(['x'], name, { type: 'application/octet-stream' });
+      Object.defineProperty(f, 'size', { value: bytes });
+      return f;
+    };
+
+    // 3 × 5 MiB = 15 MiB > 8 MiB chunkBytes → chunked start returns 409 artifact_attachments_required → legacy POST succeeds
+    apiFetch.mockImplementation((url: string, init?: RequestInit) => {
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url === '/api/v1/chat/attachments/uploads' && method === 'POST') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              error: {
+                code: 'artifact_attachments_required',
+                message: 'Large chat attachments require hub.attachment_artifacts',
+              },
+            }),
+            { status: 409, headers: { 'Content-Type': 'application/json' } }
+          )
+        );
+      }
+      if (url === '/api/v1/chat/attachments' && method === 'POST') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              attachments: [
+                {
+                  id: 'att-1',
+                  name: 'a.bin',
+                  mime: 'application/octet-stream',
+                  size: fiveMiB,
+                  url: '/u/1',
+                },
+                {
+                  id: 'att-2',
+                  name: 'b.bin',
+                  mime: 'application/octet-stream',
+                  size: fiveMiB,
+                  url: '/u/2',
+                },
+                {
+                  id: 'att-3',
+                  name: 'c.bin',
+                  mime: 'application/octet-stream',
+                  size: fiveMiB,
+                  url: '/u/3',
+                },
+              ],
+              failures: [],
+            }),
+            { status: 201, headers: { 'Content-Type': 'application/json' } }
+          )
+        );
+      }
+      return Promise.resolve(new Response('{}', { status: 500 }));
+    });
+
+    await el.uploadFiles([
+      sized(fiveMiB, 'a.bin'),
+      sized(fiveMiB, 'b.bin'),
+      sized(fiveMiB, 'c.bin'),
+    ]);
+    expect(el.uploadFailures).toEqual([]);
+    expect(el.pendingFiles.map((f: { id: string }) => f.id)).toEqual(['att-1', 'att-2', 'att-3']);
+
+    // One file over the 10 MiB legacy limit → immediate per-file error
+    apiFetch.mockClear();
+    await el.uploadFiles([sized(tenMiB + 1, 'over.bin')]);
+    expect(apiFetch).not.toHaveBeenCalled();
+    expect(el.uploadFailures).toEqual([
+      { name: 'over.bin', error: 'exceeds the maximum size of 10 MiB' },
+    ]);
+  });
+
+  it('gives overlapping upload batches independent abort controllers so cancelling one leaves the other running', async () => {
+    const { setFeatureFlag } = await import('../../../utils/feature-flags.js');
+    setFeatureFlag('hub.large_uploads', true);
+
+    const el = createComposer();
+    el.projectId = 'proj-large';
+    el.conversationMode = 'thread';
+    el.conversationKey = 'topic:proj-large:overlap';
+    document.body.appendChild(el);
+    await el.updateComplete;
+
+    const fileA = new File([new Uint8Array(9 * 1024 * 1024)], 'batch-a.bin', {
+      type: 'application/octet-stream',
+    });
+    const fileB = new File([new Uint8Array(9 * 1024 * 1024)], 'batch-b.bin', {
+      type: 'application/octet-stream',
+    });
+
+    const deletedIds: string[] = [];
+    let putAStarted!: () => void;
+    const putAStartedPromise = new Promise<void>((r) => {
+      putAStarted = r;
+    });
+    let putBStarted!: () => void;
+    const putBStartedPromise = new Promise<void>((r) => {
+      putBStarted = r;
+    });
+    let releaseB!: () => void;
+    const releaseBPromise = new Promise<void>((r) => {
+      releaseB = r;
+    });
+
+    apiFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url === '/api/v1/chat/attachments/uploads' && method === 'POST') {
+        const rawBody = typeof init?.body === 'string' ? init.body : '{}';
+        const body = JSON.parse(rawBody) as { name?: string };
+        const sid = body.name === 'batch-a.bin' ? 'upl_a' : 'upl_b';
+        return new Response(
+          JSON.stringify({
+            id: sid,
+            transport: 'hub_chunked',
+            chunkBytes: 8 * 1024 * 1024,
+            maxBytes: 1024 * 1024 * 1024,
+            received: 0,
+            expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+          }),
+          { status: 201, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.startsWith('/api/v1/chat/attachments/uploads/upl_a?offset=') && method === 'PUT') {
+        putAStarted();
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () =>
+            reject(new DOMException('Aborted', 'AbortError'))
+          );
+        });
+      }
+      if (url.startsWith('/api/v1/chat/attachments/uploads/upl_b?offset=') && method === 'PUT') {
+        const off = Number(new URL(url, 'http://hub.test').searchParams.get('offset'));
+        const chunk = init?.body as Blob;
+        if (off === 0) {
+          putBStarted();
+          await releaseBPromise;
+          if (init?.signal?.aborted) {
+            throw new DOMException('Aborted', 'AbortError');
+          }
+        }
+        return new Response(
+          JSON.stringify({
+            received: off + chunk.size,
+            expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url === '/api/v1/chat/attachments/uploads/upl_b/complete' && method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            id: 'att-b',
+            name: 'batch-b.bin',
+            mime: 'application/octet-stream',
+            size: fileB.size,
+            url: '/api/v1/chat/attachments/att-b',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (method === 'DELETE' && url.startsWith('/api/v1/chat/attachments/uploads/')) {
+        deletedIds.push(url.split('/').pop()!);
+        return new Response(null, { status: 204 });
+      }
+      return new Response('{}', { status: 500 });
+    });
+
+    // Start two overlapping batches.
+    const uploadA = el.uploadFiles([fileA]);
+    const uploadB = el.uploadFiles([fileB]);
+    await Promise.all([putAStartedPromise, putBStartedPromise]);
+    await el.updateComplete;
+
+    // Both batches have their own Cancel button.
+    const cancelButtons = Array.from(
+      el.shadowRoot?.querySelectorAll('.upload-cancel-btn') ?? []
+    ) as HTMLElement[];
+    expect(cancelButtons).toHaveLength(2);
+
+    // Cancel batch A only; batch B must keep running and remain uploading.
+    cancelButtons[0].click();
+    await uploadA;
+    await el.updateComplete;
+
+    expect(deletedIds).toEqual(['upl_a']);
+    expect(el.uploading).toBe(true);
+
+    // Let batch B finish and verify it attaches cleanly without being aborted.
+    releaseB();
+    await uploadB;
+    await el.updateComplete;
+
+    expect(deletedIds).toEqual(['upl_a']);
+    expect(el.uploading).toBe(false);
+    expect(el.pendingFiles).toEqual([
+      {
+        id: 'att-b',
+        name: 'batch-b.bin',
+        mime: 'application/octet-stream',
+        size: fileB.size,
+        url: '/api/v1/chat/attachments/att-b',
+      },
+    ]);
+  });
+
+  it('aborts in-flight chunked batches on conversation switch and on unmount (el.remove)', async () => {
+    const { setFeatureFlag } = await import('../../../utils/feature-flags.js');
+    setFeatureFlag('hub.large_uploads', true);
+
+    async function runAbortScenario(
+      sessionId: string,
+      trigger: (el: ReturnType<typeof createComposer>) => Promise<void> | void
+    ): Promise<void> {
+      const el = createComposer();
+      el.projectId = 'proj-large';
+      el.conversationMode = 'thread';
+      el.conversationKey = `topic:proj-large:${sessionId}`;
+      document.body.appendChild(el);
+      await el.updateComplete;
+
+      const big = new File([new Uint8Array(9 * 1024 * 1024)], `${sessionId}.bin`, {
+        type: 'application/octet-stream',
+      });
+
+      const deletedIds: string[] = [];
+      let putStarted!: () => void;
+      const putStartedPromise = new Promise<void>((r) => {
+        putStarted = r;
+      });
+
+      apiFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (url === '/api/v1/chat/attachments/uploads' && method === 'POST') {
+          return new Response(
+            JSON.stringify({
+              id: sessionId,
+              transport: 'hub_chunked',
+              chunkBytes: 8 * 1024 * 1024,
+              maxBytes: 1024 * 1024 * 1024,
+              received: 0,
+              expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+            }),
+            { status: 201, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (method === 'PUT') {
+          putStarted();
+          return await new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () =>
+              reject(new DOMException('Aborted', 'AbortError'))
+            );
+          });
+        }
+        if (method === 'DELETE' && url === `/api/v1/chat/attachments/uploads/${sessionId}`) {
+          deletedIds.push(sessionId);
+          return new Response(null, { status: 204 });
+        }
+        return new Response('{}', { status: 500 });
+      });
+
+      const uploadPromise = el.uploadFiles([big]);
+      await putStartedPromise;
+      await el.updateComplete;
+      expect((el as unknown as { _uploadBatches: unknown[] })._uploadBatches).toHaveLength(1);
+
+      await trigger(el);
+      await uploadPromise;
+      await el.updateComplete;
+
+      expect(deletedIds).toEqual([sessionId]);
+      expect((el as unknown as { _uploadBatches: unknown[] })._uploadBatches).toEqual([]);
+      expect(el.uploading).toBe(false);
+    }
+
+    // 1. Conversation switch aborts in-flight chunked batch.
+    await runAbortScenario('upl_switch', async (el) => {
+      el.conversationKey = 'dm:other';
+      await el.updateComplete;
+    });
+
+    // 2. Unmounting (el.remove()) aborts in-flight chunked batch.
+    await runAbortScenario('upl_unmount', (el) => {
+      el.remove();
+    });
+  });
+
+  it('appends per-file failures across overlapping batches instead of clobbering them', async () => {
+    const { setFeatureFlag } = await import('../../../utils/feature-flags.js');
+    setFeatureFlag('hub.large_uploads', true);
+
+    const el = createComposer();
+    el.projectId = 'proj-large';
+    el.conversationMode = 'thread';
+    el.conversationKey = 'topic:proj-large:overlap-failures';
+    document.body.appendChild(el);
+    await el.updateComplete;
+
+    const fileA = new File([new Uint8Array(9 * 1024 * 1024)], 'bad-a.bin', {
+      type: 'application/octet-stream',
+    });
+    const fileB = new File([new Uint8Array(9 * 1024 * 1024)], 'good-b.bin', {
+      type: 'application/octet-stream',
+    });
+    const fileC = new File([new Uint8Array(9 * 1024 * 1024)], 'bad-c.bin', {
+      type: 'application/octet-stream',
+    });
+
+    let releaseB!: () => void;
+    const releaseBPromise = new Promise<void>((r) => {
+      releaseB = r;
+    });
+    let releaseC!: () => void;
+    const releaseCPromise = new Promise<void>((r) => {
+      releaseC = r;
+    });
+    let bStarted!: () => void;
+    const bStartedPromise = new Promise<void>((r) => {
+      bStarted = r;
+    });
+    let cStarted!: () => void;
+    const cStartedPromise = new Promise<void>((r) => {
+      cStarted = r;
+    });
+
+    apiFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url === '/api/v1/chat/attachments/uploads' && method === 'POST') {
+        const rawBody = typeof init?.body === 'string' ? init.body : '{}';
+        const body = JSON.parse(rawBody) as { name?: string };
+        if (body.name === 'bad-a.bin') {
+          return new Response(
+            JSON.stringify({
+              error: { code: 'disallowed_media_type', message: 'bad-a disallowed' },
+            }),
+            { status: 415, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (body.name === 'bad-c.bin') {
+          cStarted();
+          await releaseCPromise;
+          return new Response(
+            JSON.stringify({
+              error: { code: 'disallowed_media_type', message: 'bad-c disallowed' },
+            }),
+            { status: 415, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            id: 'upl_good_b',
+            transport: 'hub_chunked',
+            chunkBytes: 8 * 1024 * 1024,
+            maxBytes: 1024 * 1024 * 1024,
+            received: 0,
+            expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+          }),
+          { status: 201, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (
+        url.startsWith('/api/v1/chat/attachments/uploads/upl_good_b?offset=') &&
+        method === 'PUT'
+      ) {
+        const off = Number(new URL(url, 'http://hub.test').searchParams.get('offset'));
+        const chunk = init?.body as Blob;
+        if (off === 0) {
+          bStarted();
+          await releaseBPromise;
+        }
+        return new Response(
+          JSON.stringify({
+            received: off + chunk.size,
+            expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url === '/api/v1/chat/attachments/uploads/upl_good_b/complete' && method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            id: 'att-good-b',
+            name: 'good-b.bin',
+            mime: 'application/octet-stream',
+            size: fileB.size,
+            url: '/api/v1/chat/attachments/att-good-b',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 500 });
+    });
+
+    // Start overlapping batches B (succeeds), A (fails first), and C (fails last).
+    const uploadB = el.uploadFiles([fileB]);
+    await bStartedPromise;
+    const uploadC = el.uploadFiles([fileC]);
+    await cStartedPromise;
+    const uploadA = el.uploadFiles([fileA]);
+
+    // A settles with a failure while B and C are still in flight.
+    await uploadA;
+    expect(el.uploadFailures).toEqual([{ name: 'bad-a.bin', error: 'bad-a disallowed' }]);
+
+    // B succeeds: must preserve A's failure rather than clearing it.
+    releaseB();
+    await uploadB;
+    expect(el.pendingFiles.map((f: { id: string }) => f.id)).toEqual(['att-good-b']);
+    expect(el.uploadFailures).toEqual([{ name: 'bad-a.bin', error: 'bad-a disallowed' }]);
+
+    // C fails: must append to A's failure rather than replacing it.
+    releaseC();
+    await uploadC;
+    expect(el.uploadFailures).toEqual([
+      { name: 'bad-a.bin', error: 'bad-a disallowed' },
+      { name: 'bad-c.bin', error: 'bad-c disallowed' },
+    ]);
+  });
+});
+
+describe('composer — attachment filename deduplication (#10709)', () => {
+  /** Extract uploaded File names from FormData passed to apiFetch. */
+  function uploadedFileNamesFromCall(callIndex: number): string[] {
+    const call = apiFetch.mock.calls[callIndex] as unknown as [string, RequestInit];
+    const fd = call[1].body as FormData;
+    return fd.getAll('files').map((entry) => (entry as File).name);
+  }
+
+  function mockEchoUpload(): void {
+    let seq = 0;
+    apiFetch.mockImplementation((_url: string, init?: RequestInit) => {
+      const fd = init?.body as FormData;
+      const files = fd.getAll('files') as File[];
+      const attachments = files.map((file) => {
+        seq += 1;
+        return {
+          id: `att-${seq}`,
+          name: file.name,
+          mime: file.type || 'application/octet-stream',
+          size: file.size,
+          url: `/api/v1/chat/attachments/att-${seq}`,
+        };
+      });
+      return Promise.resolve(
+        new Response(JSON.stringify({ attachments, failures: [] }), { status: 201 })
+      );
+    });
+  }
+
+  function makeImagePasteEvent(file: File): ClipboardEvent {
+    return {
+      preventDefault: vi.fn(),
+      clipboardData: {
+        items: [{ type: file.type, getAsFile: () => file }],
+        getData: () => '',
+      },
+    } as unknown as ClipboardEvent;
+  }
+
+  it('renames repeated pasted image.png files to unique names before upload', async () => {
+    mockEchoUpload();
+    const el = createComposer();
+
+    for (let i = 0; i < 3; i++) {
+      const file = new File([`png-${i}`], 'image.png', { type: 'image/png' });
+      el.handlePaste(makeImagePasteEvent(file));
+      await vi.waitFor(() => {
+        expect(el.pendingFiles).toHaveLength(i + 1);
+      });
+    }
+
+    expect(uploadedFileNamesFromCall(0)).toEqual(['image.png']);
+    expect(uploadedFileNamesFromCall(1)).toEqual(['image (2).png']);
+    expect(uploadedFileNamesFromCall(2)).toEqual(['image (3).png']);
+    expect(el.pendingFiles.map((f: { name: string }) => f.name)).toEqual([
+      'image.png',
+      'image (2).png',
+      'image (3).png',
+    ]);
+  });
+
+  it('deduplicates colliding and case-insensitive names in a dropped batch', async () => {
+    mockEchoUpload();
+    const el = createComposer();
+
+    const dropEvent = {
+      preventDefault: vi.fn(),
+      dataTransfer: {
+        files: [
+          new File(['1'], 'image.png', { type: 'image/png' }),
+          new File(['2'], 'image.png', { type: 'image/png' }),
+          new File(['3'], 'IMAGE.PNG', { type: 'image/png' }),
+        ],
+      },
+    } as unknown as DragEvent;
+
+    el.handleDrop(dropEvent);
+    await vi.waitFor(() => {
+      expect(el.pendingFiles).toHaveLength(3);
+    });
+
+    expect(uploadedFileNamesFromCall(0)).toEqual(['image.png', 'image (2).png', 'IMAGE (3).PNG']);
+  });
+
+  it('deduplicates names that collide after hub delivered-name mapping', async () => {
+    mockEchoUpload();
+    const el = createComposer();
+    el.pendingFiles = [
+      {
+        id: 'att-existing',
+        name: 'my file.png',
+        mime: 'image/png',
+        size: 10,
+        url: '/api/v1/chat/attachments/att-existing',
+      },
+    ];
+
+    await el.uploadFiles([new File(['2'], 'my_file.png', { type: 'image/png' })]);
+
+    expect(uploadedFileNamesFromCall(0)).toEqual(['my_file (2).png']);
+  });
+
+  it('deduplicates concurrent rapid pastes while the first upload is still in flight', async () => {
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let callNum = 0;
+
+    apiFetch.mockImplementation(async (_url: string, init?: RequestInit) => {
+      callNum += 1;
+      const myCall = callNum;
+      const fd = init?.body as FormData;
+      const files = fd.getAll('files') as File[];
+      if (myCall === 1) {
+        await firstGate;
+      }
+      return new Response(
+        JSON.stringify({
+          attachments: files.map((file, idx) => ({
+            id: `att-${myCall}-${idx}`,
+            name: file.name,
+            mime: file.type,
+            size: file.size,
+            url: `/api/v1/chat/attachments/att-${myCall}-${idx}`,
+          })),
+          failures: [],
+        }),
+        { status: 201 }
+      );
+    });
+
+    const el = createComposer();
+    const first = el.uploadFiles([new File(['a'], 'image.png', { type: 'image/png' })]);
+    await vi.waitFor(() => expect(apiFetch).toHaveBeenCalledTimes(1));
+
+    const second = el.uploadFiles([new File(['b'], 'image.png', { type: 'image/png' })]);
+
+    await second;
+    releaseFirst();
+    await first;
+
+    expect(apiFetch).toHaveBeenCalledTimes(2);
+    const uploadedNames = [uploadedFileNamesFromCall(0)[0], uploadedFileNamesFromCall(1)[0]].sort();
+    expect(uploadedNames).toEqual(['image (2).png', 'image.png']);
+  });
+
+  it('keeps non-colliding file names unchanged', async () => {
+    mockEchoUpload();
+    const el = createComposer();
+
+    await el.uploadFiles([
+      new File(['a'], 'report.pdf', { type: 'application/pdf' }),
+      new File(['b'], 'diagram.png', { type: 'image/png' }),
+    ]);
+
+    expect(uploadedFileNamesFromCall(0)).toEqual(['report.pdf', 'diagram.png']);
   });
 });

@@ -24,9 +24,11 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agent"
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/appcache"
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/hubclient"
 	scionrt "github.com/GoogleCloudPlatform/scion/pkg/runtime"
+	"github.com/GoogleCloudPlatform/scion/pkg/scionfs"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/util"
 )
@@ -195,7 +197,7 @@ func (s *Server) runLaunch(ctx context.Context, rec *launchRecord, lc launchCtx)
 	// (ptone/scion#5177), and removes it once it settles.
 	defer func() {
 		if !rec.filesCleanupFailed.Load() && !rec.terminalUndelivered.Load() {
-			removeLaunchMarkerIfMatches(lc.opts.ProjectPath, lc.sharedWorkspace, lc.key.Slug, rec.ID)
+			removeLaunchMarkerIfMatchesForProject(lc.opts.ProjectPath, lc.key.ProjectID, lc.sharedWorkspace, lc.key.Slug, rec.ID)
 		}
 	}()
 
@@ -266,13 +268,24 @@ func (s *Server) runLaunch(ctx context.Context, rec *launchRecord, lc launchCtx)
 	// under the launching step (design §3.9).
 	currentStep = api.LaunchStepLaunching
 
+	// Step 1b: launch-time layout re-check before writing the launch marker.
+	// Fast path (no findings) takes no lock and performs zero writes.
+	layoutAgentName := lc.key.Slug
+	if layoutAgentName == "" {
+		layoutAgentName = api.Slugify(lc.opts.Name)
+	}
+	if sce := s.checkAndRepairBrokerLayout(ctx, layoutProjectSlug(lc.req.ProjectSlug, lc.opts.ProjectPath), layoutAgentName, nil); sce != nil {
+		s.failLaunch(ctx, sender, rec, lc, alreadyCompleted, false, currentStep, api.LaunchCodeRuntimeError, sce.Message, "")
+		return
+	}
+
 	// Step 2: write the shared marker (create launches only). There is no
 	// superseded launch to wait for here: the create already registered
 	// under the name and waited for any earlier start of it before
 	// buildStartContext, and the launch took that registration over
 	// (createAgent, beginAsyncLaunch; ptone/scion#2632).
 	if rec.Kind == store.LaunchKindCreate && lc.opts.ProjectPath != "" {
-		if err := writeLaunchMarker(lc.opts.ProjectPath, lc.sharedWorkspace, lc.key.Slug, rec.ID); err != nil {
+		if err := writeLaunchMarkerForProject(lc.opts.ProjectPath, lc.key.ProjectID, lc.sharedWorkspace, lc.key.Slug, rec.ID); err != nil {
 			// A marker write failure silently disables file cleanup for this
 			// launch (cleanupAbortedLaunch's marker check can never match),
 			// so fail the launch here rather than starting the runtime with
@@ -323,7 +336,7 @@ func (s *Server) runLaunch(ctx context.Context, rec *launchRecord, lc launchCtx)
 		// too: admission (beginAsyncLaunch) normally answers those with the
 		// sync 400/422, and one only found here reports the same text,
 		// under runtime_error.
-		s.failLaunch(ctx, sender, rec, lc, alreadyCompleted, false, currentStep, api.LaunchCodeRuntimeError, dlMessage, "")
+		s.failLaunch(ctx, sender, rec, lc, alreadyCompleted, false, currentStep, api.LaunchCodeRuntimeError, dlMessage, launchFailureCause(ErrCodeRuntimeError, dlErr))
 		return
 	}
 	lc.opts = opts
@@ -387,6 +400,9 @@ func (s *Server) runLaunch(ctx context.Context, rec *launchRecord, lc launchCtx)
 		info, err := lc.mgr.Start(ctx, lc.opts)
 		// The async failure path cleans up the launch's journaled handles.
 		err = s.completeOwnedStart(ctx, lc.mgr, lc.opts.RunID, err, false)
+		if err != nil && lc.opts.OnDeferredResumeCancel != nil {
+			lc.opts.OnDeferredResumeCancel()
+		}
 		startCh <- startResult{info, err}
 	}()
 
@@ -445,7 +461,7 @@ func (s *Server) runLaunch(ctx context.Context, rec *launchRecord, lc launchCtx)
 			// time, so a newer launch's same-named resources are untouched.
 			if !alreadyCompleted && !sender.IsCompleted() {
 				rec.resourcesOnlyCleanup.Store(true)
-				s.cleanupLaunchResources(lc.mgr, rec)
+				_ = s.cleanupLaunchResources(context.Background(), lc.mgr, rec)
 			}
 			return
 		}
@@ -521,6 +537,12 @@ func (s *Server) runLaunch(ctx context.Context, rec *launchRecord, lc launchCtx)
 			Model:                 sr.info.Model,
 			HarnessConfigRevision: sr.info.HarnessConfigRevision,
 			BrokerBuild:           effectiveBrokerBuild(*sr.info),
+			MaxTurns:              sr.info.EffectiveMaxTurns,
+			MaxModelCalls:         sr.info.EffectiveMaxModelCalls,
+			MaxDuration:           sr.info.EffectiveMaxDuration,
+			RunDeadline:           sr.info.EffectiveRunDeadline,
+			LimitsClampedBy:       append([]string(nil), sr.info.LimitsClampedBy...),
+			KubernetesIdentity:    effectiveKubernetesIdentity(*sr.info),
 		}
 	}
 	// Journalled before it is sent (design wave 3 §1 C-a write 3): a
@@ -598,6 +620,17 @@ func (s *Server) failLaunch(ctx context.Context, sender *launchSender, rec *laun
 	if postCompleted && !startAttempted {
 		return
 	}
+	if !postCompleted {
+		if lc.req.ID != "" {
+			s.releaseAppSnapshotLease(lc.req.ID)
+		}
+		if lc.key.Slug != "" && lc.key.Slug != lc.req.ID {
+			s.releaseAppSnapshotLease(lc.key.Slug)
+		}
+		if lc.opts.Name != "" && lc.opts.Name != lc.key.Slug && lc.opts.Name != lc.req.ID {
+			s.releaseAppSnapshotLease(lc.opts.Name)
+		}
+	}
 
 	// The terminal's own context: retries continue past ctx' (which may
 	// already be expired, e.g. the launch-timeout case) until deadline +
@@ -626,7 +659,7 @@ func (s *Server) failLaunch(ctx context.Context, sender *launchSender, rec *laun
 			}
 			rec.resourcesOnlyCleanup.Store(true)
 			// A failure is logged and recorded on rec by cleanupLaunchResources.
-			_ = s.cleanupLaunchResources(lc.mgr, rec)
+			_ = s.cleanupLaunchResources(context.Background(), lc.mgr, rec)
 		}
 		return
 	}
@@ -645,7 +678,7 @@ func (s *Server) failLaunch(ctx context.Context, sender *launchSender, rec *laun
 		// time, so only this attempt's objects can go; the files are kept.
 		rec.resourcesOnlyCleanup.Store(true)
 		// A failure is logged and recorded on rec by cleanupLaunchResources.
-		_ = s.cleanupLaunchResources(lc.mgr, rec)
+		_ = s.cleanupLaunchResources(context.Background(), lc.mgr, rec)
 	}
 }
 
@@ -721,8 +754,8 @@ func startFailureCleanup(result *hubclient.AgentLaunchReportResult, err error, p
 // recorded on rec), or nil; a skip is not a failure.
 func (s *Server) cleanupAbortedLaunch(mgr agent.Manager, rec *launchRecord, lc launchCtx) error {
 	err := errors.Join(
-		s.cleanupLaunchResources(mgr, rec),
-		s.cleanupLaunchFiles(rec, lc.opts, lc.sharedWorkspace, lc.key.Slug),
+		s.cleanupLaunchResources(context.Background(), mgr, rec),
+		s.cleanupLaunchFiles(context.Background(), rec, lc.opts, lc.sharedWorkspace, lc.key.Slug),
 	)
 	var hold *ownedHold
 	if lc.owned != nil {
@@ -758,7 +791,7 @@ func (s *Server) retireCleanedCreateLaunch(rec *launchRecord, cleanupErr error, 
 // §3.8.4). opts needs only Name, ProjectPath, HubProjectID,
 // SharedWorkspace and RunID, so boot recovery can rebuild it from the
 // launch journal.
-func (s *Server) cleanupLaunchFiles(rec *launchRecord, opts api.StartOptions, sharedWorkspace bool, slug string) error {
+func (s *Server) cleanupLaunchFiles(ctx context.Context, rec *launchRecord, opts api.StartOptions, sharedWorkspace bool, slug string) error {
 	if rec.Kind != store.LaunchKindCreate || opts.ProjectPath == "" {
 		return nil
 	}
@@ -768,7 +801,7 @@ func (s *Server) cleanupLaunchFiles(rec *launchRecord, opts api.StartOptions, sh
 	if s.agentFilesLockWait > 0 {
 		lockWait = s.agentFilesLockWait
 	}
-	lockCtx, cancelLock := context.WithTimeout(context.Background(), lockWait)
+	lockCtx, cancelLock := context.WithTimeout(ctx, lockWait)
 	defer cancelLock()
 	unlock, err := s.lockAgentFiles(lockCtx, opts.ProjectPath, opts.Name)
 	if err != nil {
@@ -778,7 +811,11 @@ func (s *Server) cleanupLaunchFiles(rec *launchRecord, opts api.StartOptions, sh
 		return failCleanup(rec, cleanupFailFilesLock)
 	}
 	defer unlock()
-	if !launchMarkerMatches(opts.ProjectPath, sharedWorkspace, slug, rec.ID) {
+	if ctx.Err() != nil {
+		rec.filesCleanupFailed.Store(true)
+		return failCleanup(rec, cleanupFailFilesLock)
+	}
+	if !launchMarkerMatchesForProject(opts.ProjectPath, opts.HubProjectID, sharedWorkspace, slug, rec.ID) {
 		// A newer launch's marker write means this one's files are no
 		// longer this launch's to delete (design §3.8.4).
 		return nil
@@ -811,15 +848,17 @@ func (s *Server) cleanupLaunchFiles(rec *launchRecord, opts api.StartOptions, sh
 		rec.ownedRunMu.Lock()
 		projectID := rec.ownedRun.projectID
 		rec.ownedRunMu.Unlock()
-		rec.filesRemoved.Store(projectID != "" && s.filesRemovedAfterCleanup(projectID, slug, opts.ProjectPath, opts.HubProjectID))
+		rec.filesRemoved.Store(projectID != "" && s.filesRemovedAfterCleanup(projectID, slug, opts.Name, opts.ProjectPath, opts.HubProjectID))
 	}
 	return nil
 }
 
 // cleanupLaunchResources deletes the runtime resources the launch recorded
-// (design §3.8.4), on a fresh context: ctx' may already be done.
-func (s *Server) cleanupLaunchResources(mgr agent.Manager, rec *launchRecord) error {
-	cleanupCtx, cancel := context.WithTimeout(context.Background(), scionrt.AsyncLaunchCleanupBudget)
+// (design §3.8.4), bounded by ctx and AsyncLaunchCleanupBudget. Live launch
+// callers pass context.Background() because ctx' may already be done; boot
+// recovery passes its recovery context so shutdown cancels cleanup promptly.
+func (s *Server) cleanupLaunchResources(ctx context.Context, mgr agent.Manager, rec *launchRecord) error {
+	cleanupCtx, cancel := context.WithTimeout(ctx, scionrt.AsyncLaunchCleanupBudget)
 	defer cancel()
 	handles := rec.HandlesSnapshot()
 	if err := mgr.CleanupLaunch(cleanupCtx, handles); err != nil {
@@ -958,9 +997,25 @@ var launchFailureText = map[string]string{
 	api.LaunchCodeInitContainerFailed:                  "an init container of the agent pod failed",
 	api.LaunchCodeVolumeMountFailed:                    "an agent volume could not be mounted",
 	api.LaunchCodeVolumeUnhealthy:                      "an agent volume is mounted but not usable",
+	api.LaunchCodeUnsupportedVolumeType:                "an agent volume uses a type not supported by this runtime",
 	api.LaunchCodeUnschedulable:                        "the agent pod cannot be scheduled",
 	api.LaunchCodePodDisrupted:                         "the agent pod was preempted, evicted or deleted while starting",
 	api.LaunchCodeLaunchTimeout:                        "launch timed out waiting for the agent pod to be ready",
+	api.LaunchCodeWorkspaceNotPermitted:                "the agent workspace path is not permitted",
+	// Hub-originated refusals (RuntimeTargetRefusal / token budget admission); kept here for CLI/web label parity.
+	api.LaunchCodeLimitCeilingsUnsupported:        "the runtime broker does not support hub agent limit ceilings",
+	api.LaunchCodeTelemetryEnforcementUnsupported: "the runtime broker does not support enforced telemetry; upgrade the broker",
+	api.LaunchCodeGitSSHUnsupportedByBroker:       "the runtime broker does not support project ssh git keys; upgrade the broker",
+	api.LaunchCodeGitSSHUnsupportedByRuntime:      "this runtime does not support project ssh git keys",
+	api.LaunchCodeBudgetExhausted:                 "the usage budget has been exhausted",
+	api.LaunchCodeBudgetUnmeasured:                "usage is not measured or priced under this project's policy",
+	api.LaunchCodeInvalidMaxDuration:              "invalid max_duration: must be a non-negative duration such as 30m or 2h (check the agent, template, project or hub default)",
+	api.LaunchCodeSkillSchemeUnsupportedByBroker:  "the runtime broker does not support the skill provider; upgrade the broker",
+	api.LaunchCodeAppMountNameConflict:            "the bound application mount name collides with a shared directory",
+	api.LaunchCodeAppMountUnsupported:             "this runtime and storage backend cannot mount an application snapshot",
+	api.LaunchCodeAppCacheFull:                    "the runtime broker application snapshot cache is full",
+	api.LaunchCodeRetiredProjectLayout:            "the project directory on this broker uses a retired layout; run scion doctor on the broker host",
+	api.LaunchCodePrivateStatePermissions:         "broker state directories are group or world writable; run scion doctor on the broker host",
 }
 
 // maxLaunchReasonLen bounds the runtime reason a failure message carries.
@@ -1054,6 +1109,9 @@ const projectPathNotInitializedLaunchText = "the project path on the Runtime Bro
 // matches. op names the operation in the template-not-found text (see
 // launchOp).
 func classifyStartErrorCode(err error, templateSlug, op string) (code, message string) {
+	if errors.Is(err, appcache.ErrCacheFull) {
+		return api.LaunchCodeAppCacheFull, launchFailureText[api.LaunchCodeAppCacheFull]
+	}
 	if d, ok := harnessPolicyRefusalFrom(err); ok {
 		return LaunchErrCodeHarnessConfigPolicy, d.Message
 	}
@@ -1063,8 +1121,17 @@ func classifyStartErrorCode(err error, templateSlug, op string) (code, message s
 	if re, ok := hostedConfigRefusalFrom(err); ok {
 		return api.LaunchCodeHostedConfigRefused, re.Error()
 	}
-	if emptyGenericCommandFrom(err) {
-		return ErrCodeHarnessConfigUnusable, emptyGenericCommandMessage()
+	if pe, ok := agentPolicyErrorFrom(err); ok {
+		return api.LaunchCodeAgentPolicyRefused, pe.PublicMessage()
+	}
+	if msg, ok := agent.HostNetworkRefusalMessage(err); ok {
+		return api.LaunchCodeAgentPolicyRefused, msg
+	}
+	if genericCmdMsg, ok := genericCommandErrorFrom(err); ok {
+		return ErrCodeHarnessConfigUnusable, genericCmdMsg
+	}
+	if tpe, ok := templatePreflightErrorFrom(err); ok {
+		return ErrCodeTemplateError, tpe.PublicMessage()
 	}
 	if se, ok := storageMigrationRequiredFrom(err); ok {
 		return ErrCodeStorageMigrationRequired, se.PublicMessage()
@@ -1083,6 +1150,9 @@ func classifyStartErrorCode(err error, templateSlug, op string) (code, message s
 	// their order does not change behaviour.
 	if re, ok := resourceLimitsErrorFrom(err); ok {
 		return api.LaunchCodeContainerConfig, re.PublicMessage()
+	}
+	if !errors.As(err, new(*scionrt.LaunchFailure)) && errors.Is(err, scionrt.ErrUnsupportedVolumeType) {
+		return api.LaunchCodeUnsupportedVolumeType, launchFailureText[api.LaunchCodeUnsupportedVolumeType]
 	}
 	var skillErr *agent.SkillResolutionError
 	switch {
@@ -1109,6 +1179,14 @@ func classifyStartErrorCode(err error, templateSlug, op string) (code, message s
 		// or a content hash (ptone/scion#3113; see notFoundResourceText).
 		// The full error is logged by runLaunch.
 		return api.LaunchCodeTemplateNotFound, notFoundMessage(op, err, templateSlug)
+	case errors.Is(err, config.ErrRetiredProjectMarker):
+		// Checked before agent.ErrProjectPathNotInitialized and
+		// config.ErrAgentStateConflict because ProjectPathNotInitializedError
+		// can wrap ErrRetiredProjectMarker. Fixed text: never leak host paths.
+		return api.LaunchCodeRetiredProjectLayout, launchFailureText[api.LaunchCodeRetiredProjectLayout]
+	case errors.Is(err, scionfs.ErrModeTooOpen):
+		// Fixed text: never leak broker filesystem paths or modes.
+		return api.LaunchCodePrivateStatePermissions, launchFailureText[api.LaunchCodePrivateStatePermissions]
 	case errors.Is(err, config.ErrAgentStateDirUnavailable):
 		return LaunchErrCodeAgentStateUnavailable, err.Error()
 	case errors.Is(err, agent.ErrProjectPathNotInitialized):
@@ -1122,6 +1200,8 @@ func classifyStartErrorCode(err error, templateSlug, op string) (code, message s
 		// The same code and text the synchronous create gives; err names
 		// the mount point and is logged by runLaunch.
 		return ErrCodeProjectStorageUnavailable, projectShareNotMountedText(err)
+	case errors.Is(err, agent.ErrInvalidMaxDuration):
+		return api.LaunchCodeInvalidMaxDuration, launchFailureText[api.LaunchCodeInvalidMaxDuration]
 	default:
 		return "", ""
 	}

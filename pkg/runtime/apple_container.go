@@ -54,11 +54,25 @@ func (r *AppleContainerRuntime) Name() string {
 	return appleContainerRuntimeName
 }
 
+// HomeReadableByBroker implements BrokerReadableHomeRuntime: Apple Container
+// mounts the broker-local agent home into the container.
+func (r *AppleContainerRuntime) HomeReadableByBroker() bool {
+	return true
+}
+
+var _ BrokerReadableHomeRuntime = (*AppleContainerRuntime)(nil)
+
 func (r *AppleContainerRuntime) ExecUser() string {
 	return "scion"
 }
 
 func (r *AppleContainerRuntime) Run(ctx context.Context, config RunConfig) (string, error) {
+	// macOS has no host tmpfs, so project SSH git keys cannot be delivered
+	// strictly in memory without passing key material via argv/env or disk.
+	// Fail fast with a typed launch failure.
+	if hasGitSSH(config.GitSSH) {
+		return "", newGitSSHUnsupportedByRuntimeFailure(appleContainerRuntimeName)
+	}
 	if err := prepareContainerSecretEnv(&config); err != nil {
 		return "", err
 	}
@@ -559,6 +573,7 @@ func (r *AppleContainerRuntime) List(ctx context.Context, labelFilter map[string
 		}
 
 		info := api.AgentInfo{
+			ID:              c.Configuration.Labels[api.LabelAgentID],
 			ContainerID:     c.Configuration.ID,
 			RunID:           c.Configuration.Labels[api.LabelRunID],
 			Name:            c.Configuration.Labels["scion.name"],
@@ -679,19 +694,17 @@ func (r *AppleContainerRuntime) PullImage(ctx context.Context, image string) err
 	return nil
 }
 
-func (r *AppleContainerRuntime) Sync(ctx context.Context, id string, direction SyncDirection) error {
-
-	// Apple container runtime uses bind mounts (if configured), so sync is likely automatic/noop
-
-	return nil
-
-}
-
 func (r *AppleContainerRuntime) Exec(ctx context.Context, id string, cmd []string) (string, error) {
 	// Resolve slug/name to actual container ID (container names include the
 	// project prefix, e.g. "myproject--agent", so the bare slug won't match).
-	if agents, err := r.List(ctx, nil); err == nil {
-		id = resolveContainerID(agents, id)
+	if !resolvedContainerID(ctx) {
+		if agents, err := r.List(ctx, nil); err == nil {
+			resolved, err := resolveContainerID(agents, id)
+			if err != nil {
+				return "", err
+			}
+			id = resolved
+		}
 	}
 	args := append([]string{"exec", "--user", "scion", id}, cmd...)
 	out, err := runCombinedCommand(ctx, r.Command, args...)
@@ -704,11 +717,21 @@ func (r *AppleContainerRuntime) Exec(ctx context.Context, id string, cmd []strin
 // given reader. The -i flag is required for `container exec` to attach
 // stdin, mirroring Docker/Podman's exec semantics. See #1355.
 func (r *AppleContainerRuntime) ExecWithStdin(ctx context.Context, id string, cmd []string, stdin io.Reader) (string, error) {
-	if agents, err := r.List(ctx, nil); err == nil {
-		id = resolveContainerID(agents, id)
+	if !resolvedContainerID(ctx) {
+		if agents, err := r.List(ctx, nil); err == nil {
+			resolved, err := resolveContainerID(agents, id)
+			if err != nil {
+				return "", err
+			}
+			id = resolved
+		}
 	}
 	args := append([]string{"exec", "-i", "--user", "scion", id}, cmd...)
-	return runSimpleCommandWithStdin(ctx, stdin, r.Command, args...)
+	out, err := runSimpleCommandWithStdin(ctx, stdin, r.Command, args...)
+	// Classify only strictly pre-start not-found errors as
+	// ErrContainerNotFound; mid-exec removals ("container with ID ... not found")
+	// pass through unchanged (ptone/scion#10631).
+	return out, appleExecStdinNotFound.classifyExecErr(ctx, err, out, id, r.List)
 }
 
 // appleMaskMinVersion is the first apple/container release whose nested
@@ -784,15 +807,6 @@ func (r *AppleContainerRuntime) GetWorkspacePath(ctx context.Context, id string)
 			// Check for workspace path in labels
 			if workspacePath, ok := agent.Labels["scion.workspace_path"]; ok && workspacePath != "" {
 				return workspacePath, nil
-			}
-			// Fall back to project path worktree pattern
-			if agent.ProjectPath != "" && agent.Name != "" {
-				// Worktrees are typically at: {parent}/.scion_worktrees/{project}/{agent}
-				projectName := agent.Project
-				if projectName == "" {
-					projectName = "default"
-				}
-				return fmt.Sprintf("%s/../.scion_worktrees/%s/%s", agent.ProjectPath, projectName, agent.Name), nil
 			}
 			break
 		}

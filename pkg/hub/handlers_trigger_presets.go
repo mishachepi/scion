@@ -18,10 +18,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 
-	triggithub "github.com/GoogleCloudPlatform/scion/pkg/hub/trigger/github"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/trigger"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/trigger/source"
+	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
 const (
@@ -29,26 +32,52 @@ const (
 	maxTriggerPresetSourceBytes      = 32
 )
 
-// handleListTriggerPresets handles GET /api/v1/trigger-presets?source=github (§9.2).
+type compileTriggerPresetRequest struct {
+	Preset    string         `json:"preset"`
+	Fields    map[string]any `json:"fields,omitempty"`
+	ProjectID string         `json:"project_id,omitempty"`
+}
+
+// handleListTriggerPresets handles GET /api/v1/trigger-presets?source=<kind> (§9.2).
 //
 // Both trigger-presets routes are classified RouteAuthenticated behind
-// requireGitHubTriggers (404 while hub.github_triggers is off): listing static
-// preset field schemas and compiling form inputs into CEL + suggested actions
-// read no tenant records and mutate no server state, so any authenticated user
-// or agent identity may call them.
+// requireAnyTriggerPresets (404 while no registered preset provider's
+// source-kind policy is enabled): listing static preset field schemas and
+// stateless compilation read no tenant records and mutate no server state, so
+// any authenticated user or agent identity may call them. When compile receives
+// an optional project_id, it authorizes ActionRead on that project before any
+// provider hook or project lookup.
 func (s *Server) handleListTriggerPresets(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		MethodNotAllowed(w, http.MethodGet)
 		return
 	}
 
-	source := strings.TrimSpace(r.URL.Query().Get("source"))
-	if source != "" && !isValidTriggerPresetSourceIdent(source) {
+	sourceKind := strings.TrimSpace(r.URL.Query().Get("source"))
+	if sourceKind != "" && !isValidTriggerPresetSourceIdent(sourceKind) {
 		ValidationError(w, "invalid source query parameter", nil)
 		return
 	}
 
-	writeJSON(w, http.StatusOK, triggithub.Presets(source))
+	ctx := r.Context()
+	presets := make([]source.Preset, 0)
+	if sourceKind != "" {
+		if policy, hasPolicy := trigger.LookupSourceKind(sourceKind); hasPolicy && s.sourceKindPolicyEnabled(ctx, policy) {
+			if reg, ok := LookupTriggerSourceHub(sourceKind); ok && reg.Presets != nil && reg.Presets.Catalog != nil {
+				presets = append(presets, reg.Presets.Catalog.List()...)
+			}
+		}
+	} else {
+		for _, kind := range registeredTriggerSourcePresetKinds() {
+			if policy, hasPolicy := trigger.LookupSourceKind(kind); !hasPolicy || !s.sourceKindPolicyEnabled(ctx, policy) {
+				continue
+			}
+			if reg, ok := LookupTriggerSourceHub(kind); ok && reg.Presets != nil && reg.Presets.Catalog != nil {
+				presets = append(presets, reg.Presets.Catalog.List()...)
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, presets)
 }
 
 // handleCompileTriggerPreset handles POST /api/v1/trigger-presets/compile (§9.2).
@@ -64,7 +93,7 @@ func (s *Server) handleCompileTriggerPreset(w http.ResponseWriter, r *http.Reque
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxTriggerPresetCompileBodyBytes)
 
-	var req triggithub.CompilePresetRequest
+	var req compileTriggerPresetRequest
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&req); err != nil {
@@ -87,16 +116,106 @@ func (s *Server) handleCompileTriggerPreset(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	compiled, err := triggithub.CompilePreset(req)
-	if err != nil {
-		var cErr *triggithub.PresetCompileError
-		if errors.As(err, &cErr) {
-			ValidationError(w, cErr.Message, map[string]any{
-				"fields": cErr.Fields,
-			})
+	presetID := strings.TrimSpace(req.Preset)
+	if presetID == "" {
+		ValidationError(w, "preset validation failed", map[string]any{
+			"fields": []TriggerPresetFieldError{{
+				Field:   "preset",
+				Code:    "required",
+				Message: "preset identifier is required",
+			}},
+		})
+		return
+	}
+
+	ctx := r.Context()
+	projectID := strings.TrimSpace(req.ProjectID)
+	if projectID != "" {
+		// Authorize project read BEFORE any provider call or store lookup.
+		// Cross-project agent identities are refused before GetProject so they
+		// cannot probe project existence across projects.
+		if agentIdent := GetAgentIdentityFromContext(ctx); agentIdent != nil && agentIdent.ProjectID() != projectID {
+			Forbidden(w)
 			return
 		}
-		ValidationError(w, "preset compilation failed", nil)
+		if isVisitorIdentity(GetIdentityFromContext(ctx)) {
+			writeVisitorRefusal(w)
+			return
+		}
+		// An agent token without project:read is refused before any lookup.
+		if !checkAgentReadScope(w, r) {
+			return
+		}
+		if s.store == nil {
+			InternalError(w)
+			return
+		}
+		project, err := s.store.GetProject(ctx, projectID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrInvalidInput) {
+				NotFound(w, "Project")
+				return
+			}
+			writeErrorFromErr(w, err, "")
+			return
+		}
+		// An unreadable project answers exactly like a nonexistent one (404,
+		// same body) so project existence cannot be probed.
+		identity := GetIdentityFromContext(ctx)
+		if identity == nil {
+			NotFound(w, "Project")
+			return
+		}
+		// SECURITY-GATE: CheckAccess — verify read access to the project
+		if decision := s.authzService.CheckAccess(ctx, identity, projectResource(project), ActionRead); !decision.Allowed {
+			NotFound(w, "Project")
+			return
+		}
+	}
+
+	kind, _, hasDot := strings.Cut(presetID, ".")
+	var compiled any
+	var cErr *TriggerPresetCompileError
+	unknownPresetErr := func() *TriggerPresetCompileError {
+		return &TriggerPresetCompileError{
+			Message: "preset validation failed",
+			Fields: []TriggerPresetFieldError{{
+				Field:   "preset",
+				Code:    "unknown_preset",
+				Message: "unknown trigger preset",
+			}},
+		}
+	}
+	if hasDot {
+		policy, hasPolicy := trigger.LookupSourceKind(kind)
+		if !hasPolicy || !s.sourceKindPolicyEnabled(ctx, policy) {
+			cErr = unknownPresetErr()
+		} else if reg, ok := LookupTriggerSourceHub(kind); ok && reg.Presets != nil && reg.Presets.Compile != nil {
+			fields := req.Fields
+			if projectID != "" && reg.Presets.ResolveFields != nil {
+				var resolveErr error
+				fields, cErr, resolveErr = reg.Presets.ResolveFields(ctx, s, projectID, presetID, req.Fields)
+				if resolveErr != nil {
+					// Never log field values.
+					slog.WarnContext(ctx, "trigger preset field resolution failed",
+						"source_kind", kind, "preset", presetID, "project_id", projectID, "error", resolveErr)
+					writeErrorFromErr(w, resolveErr, "")
+					return
+				}
+			}
+			if cErr == nil {
+				compiled, cErr = reg.Presets.Compile(presetID, fields)
+			}
+		} else {
+			cErr = unknownPresetErr()
+		}
+	} else {
+		cErr = unknownPresetErr()
+	}
+	if cErr != nil {
+		ValidationError(w, cErr.Message, map[string]any{
+			"fields": cErr.Fields,
+		})
 		return
 	}
 

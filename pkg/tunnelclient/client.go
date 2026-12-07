@@ -70,8 +70,10 @@ type Identity struct {
 
 // User is what the hub reports for a credential.
 type User struct {
-	ID    string
-	Email string
+	ID              string
+	Email           string
+	CredentialKind  string
+	CredentialScope string
 }
 
 // Target is a resolved tunnel target.
@@ -360,6 +362,33 @@ type client struct {
 	lost chan error
 }
 
+// ResolveIdentity builds a credential Identity from the hub's Whoami answer
+// and the local credential metadata. It prefers the hub-reported credential
+// kind and scope when present, falling back to cred.Kind and reporter (or
+// DefaultScope) otherwise. It never inspects cred.Token.
+func ResolveIdentity(cred Credential, user User, reporter ScopeReporter) Identity {
+	kind := user.CredentialKind
+	if kind == "" {
+		kind = cred.Kind
+	}
+	scope := user.CredentialScope
+	if scope == "" {
+		if reporter == nil {
+			reporter = DefaultScope{}
+		}
+		scope = reporter.Scope(cred)
+	}
+	return Identity{
+		Kind:    kind,
+		Subject: user.ID,
+		Scope:   scope,
+	}
+}
+
+func (c *client) identityFor(cred Credential, user User) Identity {
+	return ResolveIdentity(cred, user, c.cfg.scope())
+}
+
 // start resolves the credential, its identity and the target, and dials
 // the first session. Nothing reads stdin or prompts.
 func (c *client) start(ctx context.Context) error {
@@ -373,7 +402,7 @@ func (c *client) start(ctx context.Context) error {
 		return c.restError(ctx, err, "checking the credential")
 	}
 	c.user = user
-	c.id = Identity{Kind: cred.Kind, Subject: user.ID, Scope: c.cfg.scope().Scope(cred)}
+	c.id = c.identityFor(cred, user)
 	tgt, err := c.cfg.Hub.ResolveAgent(ctx, cred, c.req.Project, c.req.Agent)
 	if err != nil {
 		var he *HTTPError
@@ -489,7 +518,8 @@ func (c *client) shutdown() {
 
 // tunnelEntry is one open tunnel of this process.
 type tunnelEntry struct {
-	sess *session
+	sess     *session
+	streamID uint32
 	// ended is closed by conduit when the stream has ended; for a stream
 	// we close, once its StreamClose has been written.
 	ended    <-chan struct{}
@@ -514,6 +544,29 @@ func (c *client) addTunnel(t *tunnelEntry) {
 	c.tunnels[t] = struct{}{}
 	c.mu.Unlock()
 	c.publish()
+}
+
+// updateTunnelDeadline updates the reported authorization deadline of the
+// tunnel matching (sessionID, streamID) when deadline moves it forward, and
+// republishes the local status record asynchronously so the conduit frame
+// reader is never blocked on disk I/O.
+func (c *client) updateTunnelDeadline(sessionID string, streamID uint32, deadline time.Time) {
+	c.mu.Lock()
+	updated := false
+	for t := range c.tunnels {
+		if t.sess != nil && t.sess.id == sessionID && t.streamID == streamID {
+			d := deadline.UTC()
+			if t.deadline == nil || d.After(*t.deadline) {
+				t.deadline = &d
+				updated = true
+			}
+			break
+		}
+	}
+	c.mu.Unlock()
+	if updated {
+		go c.publish()
+	}
 }
 
 // removeTunnel forgets an ended tunnel and releases its session.
@@ -673,6 +726,9 @@ func streamState(st conduit.Stream) conduit.StreamState {
 func (c *client) runListener(ctx context.Context) error {
 	ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(c.req.LocalPort)))
 	if err != nil {
+		if isAddrInUse(err) {
+			return c.addrInUseError()
+		}
 		return Errorf(ExitError, "cannot listen on 127.0.0.1:%d: %v", c.req.LocalPort, err)
 	}
 	defer func() { _ = ln.Close() }()
@@ -734,6 +790,24 @@ func (c *client) runListener(ctx context.Context) error {
 		c.setListener(nil)
 		return c.stopAccepting(ctx, ln, acceptDone, &conns, &open, err)
 	}
+}
+
+// addrInUseError returns a usage-class error naming the taken local port
+// and hinting how to pick another port or omit --local-port for a random
+// free port. It never includes endpoints, credentials, or tokens.
+func (c *client) addrInUseError() error {
+	target := fmt.Sprintf("--port %d", c.req.Port)
+	if c.req.SSH {
+		target = "--ssh"
+	}
+	if c.req.LocalPort > 0 {
+		return Errorf(ExitUsage,
+			"local port %d on 127.0.0.1 is already in use; pick another port (e.g. scion tunnel %s %s --local-port <port>) or omit --local-port for a random free port",
+			c.req.LocalPort, c.req.Agent, target)
+	}
+	return Errorf(ExitUsage,
+		"cannot listen on 127.0.0.1:0: address already in use; pass --local-port <port> (e.g. scion tunnel %s %s --local-port <port>)",
+		c.req.Agent, target)
 }
 
 // setListener records the listener accepting on addr, or none for nil,

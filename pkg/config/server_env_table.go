@@ -106,9 +106,11 @@ var serverEnvCanonicalOverrides = []serverEnvCanonicalOverride{
 }
 
 // serverEnvTopLevelKeys lists the top-level (outside server) settings, or
-// settings sections, that a SCION_SERVER_* name sets: the keys the
-// opsettings registry owns outside server. The opsettings completeness test
-// checks the list against the registry in both directions.
+// settings sections, owned by the opsettings registry outside server.
+// These are Layer-1 operational settings and are seed-only (SCION_SEED_*);
+// they stay in the table so SCION_SEED_* names and Layer-1 rejection errors
+// derive from one source of truth. The opsettings completeness test checks
+// the list against the registry in both directions.
 var serverEnvTopLevelKeys = []string{
 	"agent_secrets",
 	"auto_expose_ports",
@@ -117,6 +119,7 @@ var serverEnvTopLevelKeys = []string{
 	"default_gcp_identity_mode",
 	"default_gcp_identity_service_account_id",
 	"default_harness_config",
+	"default_installation_agent_role",
 	"default_max_agent_role",
 	"default_max_duration",
 	"default_max_model_calls",

@@ -39,8 +39,14 @@ const (
 	FieldSubject = "subject"
 	// FieldActionType holds the string denoting the action_type field in the database.
 	FieldActionType = "action_type"
+	// FieldActionIndex holds the string denoting the action_index field in the database.
+	FieldActionIndex = "action_index"
 	// FieldStatus holds the string denoting the status field in the database.
 	FieldStatus = "status"
+	// FieldRateDecision holds the string denoting the rate_decision field in the database.
+	FieldRateDecision = "rate_decision"
+	// FieldCounterFlushed holds the string denoting the counter_flushed field in the database.
+	FieldCounterFlushed = "counter_flushed"
 	// FieldError holds the string denoting the error field in the database.
 	FieldError = "error"
 	// FieldResultRef holds the string denoting the result_ref field in the database.
@@ -53,6 +59,10 @@ const (
 	FieldRuleTrace = "rule_trace"
 	// FieldTargetAgentID holds the string denoting the target_agent_id field in the database.
 	FieldTargetAgentID = "target_agent_id"
+	// FieldWaitUntil holds the string denoting the wait_until field in the database.
+	FieldWaitUntil = "wait_until"
+	// FieldAttempts holds the string denoting the attempts field in the database.
+	FieldAttempts = "attempts"
 	// FieldExecutorKind holds the string denoting the executor_kind field in the database.
 	FieldExecutorKind = "executor_kind"
 	// FieldExecutorID holds the string denoting the executor_id field in the database.
@@ -65,6 +75,8 @@ const (
 	FieldDeferredAt = "deferred_at"
 	// FieldStartedAt holds the string denoting the started_at field in the database.
 	FieldStartedAt = "started_at"
+	// FieldDeliveryStartedAt holds the string denoting the delivery_started_at field in the database.
+	FieldDeliveryStartedAt = "delivery_started_at"
 	// FieldFinishedAt holds the string denoting the finished_at field in the database.
 	FieldFinishedAt = "finished_at"
 	// FieldCreated holds the string denoting the created field in the database.
@@ -97,19 +109,25 @@ var Columns = []string{
 	FieldEventID,
 	FieldSubject,
 	FieldActionType,
+	FieldActionIndex,
 	FieldStatus,
+	FieldRateDecision,
+	FieldCounterFlushed,
 	FieldError,
 	FieldResultRef,
 	FieldMatchedThrough,
 	FieldDecidedDialect,
 	FieldRuleTrace,
 	FieldTargetAgentID,
+	FieldWaitUntil,
+	FieldAttempts,
 	FieldExecutorKind,
 	FieldExecutorID,
 	FieldLeaseUntil,
 	FieldNotBefore,
 	FieldDeferredAt,
 	FieldStartedAt,
+	FieldDeliveryStartedAt,
 	FieldFinishedAt,
 	FieldCreated,
 }
@@ -129,14 +147,24 @@ var (
 	SubjectValidator func(string) error
 	// ActionTypeValidator is a validator for the "action_type" field. It is called by the builders before save.
 	ActionTypeValidator func(string) error
+	// DefaultActionIndex holds the default value on creation for the "action_index" field.
+	DefaultActionIndex int
 	// DefaultStatus holds the default value on creation for the "status" field.
 	DefaultStatus string
+	// DefaultRateDecision holds the default value on creation for the "rate_decision" field.
+	DefaultRateDecision string
+	// RateDecisionValidator is a validator for the "rate_decision" field. It is called by the builders before save.
+	RateDecisionValidator func(string) error
+	// DefaultCounterFlushed holds the default value on creation for the "counter_flushed" field.
+	DefaultCounterFlushed bool
 	// MatchedThroughValidator is a validator for the "matched_through" field. It is called by the builders before save.
 	MatchedThroughValidator func(string) error
 	// DecidedDialectValidator is a validator for the "decided_dialect" field. It is called by the builders before save.
 	DecidedDialectValidator func(string) error
 	// RuleTraceValidator is a validator for the "rule_trace" field. It is called by the builders before save.
 	RuleTraceValidator func(string) error
+	// DefaultAttempts holds the default value on creation for the "attempts" field.
+	DefaultAttempts int
 	// DefaultExecutorKind holds the default value on creation for the "executor_kind" field.
 	DefaultExecutorKind string
 	// DefaultExecutorID holds the default value on creation for the "executor_id" field.
@@ -215,9 +243,24 @@ func ByActionType(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldActionType, opts...).ToFunc()
 }
 
+// ByActionIndex orders the results by the action_index field.
+func ByActionIndex(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldActionIndex, opts...).ToFunc()
+}
+
 // ByStatus orders the results by the status field.
 func ByStatus(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldStatus, opts...).ToFunc()
+}
+
+// ByRateDecision orders the results by the rate_decision field.
+func ByRateDecision(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldRateDecision, opts...).ToFunc()
+}
+
+// ByCounterFlushed orders the results by the counter_flushed field.
+func ByCounterFlushed(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldCounterFlushed, opts...).ToFunc()
 }
 
 // ByError orders the results by the error field.
@@ -250,6 +293,16 @@ func ByTargetAgentID(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldTargetAgentID, opts...).ToFunc()
 }
 
+// ByWaitUntil orders the results by the wait_until field.
+func ByWaitUntil(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldWaitUntil, opts...).ToFunc()
+}
+
+// ByAttempts orders the results by the attempts field.
+func ByAttempts(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldAttempts, opts...).ToFunc()
+}
+
 // ByExecutorKind orders the results by the executor_kind field.
 func ByExecutorKind(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldExecutorKind, opts...).ToFunc()
@@ -278,6 +331,11 @@ func ByDeferredAt(opts ...sql.OrderTermOption) OrderOption {
 // ByStartedAt orders the results by the started_at field.
 func ByStartedAt(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldStartedAt, opts...).ToFunc()
+}
+
+// ByDeliveryStartedAt orders the results by the delivery_started_at field.
+func ByDeliveryStartedAt(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldDeliveryStartedAt, opts...).ToFunc()
 }
 
 // ByFinishedAt orders the results by the finished_at field.

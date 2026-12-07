@@ -77,17 +77,16 @@ func TestDirectConversation_ThreadIDMismatch_NoRecipient_Rejected_ConvRef(t *tes
 	// be caught.
 	mismatchedThreadID := mustDMKey(t, "agent", agent.ID, "user", user.ID)
 
-	rr := postOutboundRequest(t, srv, project.ID, agent.ID, OutboundMessageRequest{
+	rr := postLegacyOutboundRequest(t, srv, project.ID, agent.ID, legacyOutboundWireRequest{
 		Msg:             "no recipient, mismatched thread_id",
 		ConversationRef: "conv:" + dmConv.ID,
 		ThreadID:        mismatchedThreadID,
 		Channel:         "web",
 	})
 	require.Equal(t, http.StatusBadRequest, rr.Code,
-		"conversation_ref: a dm: thread_id that does not match the conversation's key must be rejected: %s",
+		"conversation_ref: legacy thread_id/channel must be rejected: %s",
 		rr.Body.String())
-	assert.Contains(t, rr.Body.String(), "does not match the direct conversation's key",
-		"error must name the mismatch")
+	assert.Contains(t, rr.Body.String(), ErrCodeLegacyMessageField)
 
 	msgs, err := s.ListMessages(ctx, store.MessageFilter{SenderID: agent.ID}, store.ListOptions{Limit: 10})
 	require.NoError(t, err)
@@ -133,7 +132,7 @@ func TestDirectConversation_ThreadIDMismatch_Rejected_RawConvID(t *testing.T) {
 	// not the asserted conversation.
 	mismatchedThreadID := mustDMKey(t, "agent", agent.ID, "user", otherUser.ID)
 
-	rr := postOutboundRequest(t, srv, project.ID, agent.ID, OutboundMessageRequest{
+	rr := postLegacyOutboundRequest(t, srv, project.ID, agent.ID, legacyOutboundWireRequest{
 		Recipient:      "user:" + otherUser.Email,
 		RecipientID:    otherUser.ID,
 		Msg:            "recipient matches thread_id, not the asserted conversation",
@@ -142,10 +141,9 @@ func TestDirectConversation_ThreadIDMismatch_Rejected_RawConvID(t *testing.T) {
 		Channel:        "web",
 	})
 	require.Equal(t, http.StatusBadRequest, rr.Code,
-		"raw conversation_id: a dm: thread_id that does not match the conversation's key must be rejected: %s",
+		"raw conversation_id: legacy thread_id/channel must be rejected: %s",
 		rr.Body.String())
-	assert.Contains(t, rr.Body.String(), "does not match the direct conversation's key",
-		"error must name the mismatch")
+	assert.Contains(t, rr.Body.String(), ErrCodeLegacyMessageField)
 
 	msgs, err := s.ListMessages(ctx, store.MessageFilter{SenderID: agent.ID}, store.ListOptions{Limit: 10})
 	require.NoError(t, err)
@@ -169,13 +167,11 @@ func TestDirectConversation_ThreadIDMatchesDMKey_Accepted_ConvRef(t *testing.T) 
 	require.NoError(t, err)
 
 	rr := postOutboundRequest(t, srv, project.ID, agent.ID, OutboundMessageRequest{
-		Msg:             "matching thread_id",
+		Msg:             "matching conv_ref without legacy thread_id",
 		ConversationRef: "conv:" + dmConv.ID,
-		ThreadID:        dmKey,
-		Channel:         "web",
 	})
 	require.Equal(t, http.StatusOK, rr.Code,
-		"conversation_ref: a dm: thread_id matching the conversation's key must be accepted: %s",
+		"conversation_ref without legacy fields must be accepted: %s",
 		rr.Body.String())
 }
 
@@ -194,13 +190,11 @@ func TestDirectConversation_ThreadIDMatchesDMKey_Accepted_RawConvID(t *testing.T
 
 	rr := postOutboundRequest(t, srv, project.ID, agent.ID, OutboundMessageRequest{
 		Recipient:      "user:" + user.Email,
-		Msg:            "matching thread_id",
+		Msg:            "matching conv_id without legacy thread_id",
 		ConversationID: dmConv.ID,
-		ThreadID:       dmKey,
-		Channel:        "web",
 	})
 	require.Equal(t, http.StatusOK, rr.Code,
-		"raw conversation_id: a dm: thread_id matching the conversation's key must be accepted: %s",
+		"raw conversation_id without legacy fields must be accepted: %s",
 		rr.Body.String())
 }
 
@@ -230,8 +224,8 @@ func TestDirectConversation_EmptyThreadID_StillBackfilled_ConvRef(t *testing.T) 
 	msgs, err := s.ListMessages(ctx, store.MessageFilter{SenderID: agent.ID}, store.ListOptions{Limit: 10})
 	require.NoError(t, err)
 	require.NotEmpty(t, msgs.Items)
-	assert.Equal(t, dmKey, msgs.Items[len(msgs.Items)-1].ThreadID,
-		"empty thread_id must still be backfilled to the DM key")
+	assert.Equal(t, dmConv.ID, msgs.Items[len(msgs.Items)-1].ConversationID,
+		"stored message must carry the DM conversation ID")
 }
 
 func TestDirectConversation_EmptyThreadID_StillBackfilled_RawConvID(t *testing.T) {
@@ -250,14 +244,14 @@ func TestDirectConversation_EmptyThreadID_StillBackfilled_RawConvID(t *testing.T
 	rr := postOutboundWithConv(t, srv, project.ID, agent.ID, user.Email,
 		"empty thread_id", dmConv.ID)
 	require.Equal(t, http.StatusOK, rr.Code,
-		"raw conversation_id: an empty thread_id must still be accepted and backfilled: %s",
+		"raw conversation_id: an empty thread_id must still be accepted: %s",
 		rr.Body.String())
 
 	msgs, err := s.ListMessages(ctx, store.MessageFilter{SenderID: agent.ID}, store.ListOptions{Limit: 10})
 	require.NoError(t, err)
 	require.NotEmpty(t, msgs.Items)
-	assert.Equal(t, dmKey, msgs.Items[len(msgs.Items)-1].ThreadID,
-		"empty thread_id must still be backfilled to the DM key")
+	assert.Equal(t, dmConv.ID, msgs.Items[len(msgs.Items)-1].ConversationID,
+		"stored message must carry the DM conversation ID")
 }
 
 // ---------------------------------------------------------------------------

@@ -10,7 +10,10 @@ import (
 
 	"entgo.io/ent"
 	"entgo.io/ent/dialect/sql"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/jiraprojectlink"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/project"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/projectappbinding"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/projectgitsshkey"
 	"github.com/google/uuid"
 )
 
@@ -51,12 +54,18 @@ type Project struct {
 	GithubPermissions string `json:"github_permissions,omitempty"`
 	// GithubAppStatus holds the value of the "github_app_status" field.
 	GithubAppStatus string `json:"github_app_status,omitempty"`
+	// GithubExtraRepos holds the value of the "github_extra_repos" field.
+	GithubExtraRepos string `json:"github_extra_repos,omitempty"`
 	// GitIdentity holds the value of the "git_identity" field.
 	GitIdentity string `json:"git_identity,omitempty"`
 	// CrossProjectInbound holds the value of the "cross_project_inbound" field.
 	CrossProjectInbound project.CrossProjectInbound `json:"cross_project_inbound,omitempty"`
 	// CrossProjectInboundRevision holds the value of the "cross_project_inbound_revision" field.
 	CrossProjectInboundRevision int64 `json:"cross_project_inbound_revision,omitempty"`
+	// SettingsRevision holds the value of the "settings_revision" field.
+	SettingsRevision int64 `json:"settings_revision,omitempty"`
+	// SystemOneAllowedInstances holds the value of the "system_one_allowed_instances" field.
+	SystemOneAllowedInstances []string `json:"system_one_allowed_instances,omitempty"`
 	// Edges holds the relations/edges for other nodes in the graph.
 	// The values are being populated by the ProjectQuery when eager-loading is set.
 	Edges        ProjectEdges `json:"edges"`
@@ -67,9 +76,15 @@ type Project struct {
 type ProjectEdges struct {
 	// Agents holds the value of the agents edge.
 	Agents []*Agent `json:"agents,omitempty"`
+	// GitSSHKey holds the value of the git_ssh_key edge.
+	GitSSHKey *ProjectGitSSHKey `json:"git_ssh_key,omitempty"`
+	// AppBinding holds the value of the app_binding edge.
+	AppBinding *ProjectAppBinding `json:"app_binding,omitempty"`
+	// JiraLink holds the value of the jira_link edge.
+	JiraLink *JiraProjectLink `json:"jira_link,omitempty"`
 	// loadedTypes holds the information for reporting if a
 	// type was loaded (or requested) in eager-loading or not.
-	loadedTypes [1]bool
+	loadedTypes [4]bool
 }
 
 // AgentsOrErr returns the Agents value or an error if the edge
@@ -81,6 +96,39 @@ func (e ProjectEdges) AgentsOrErr() ([]*Agent, error) {
 	return nil, &NotLoadedError{edge: "agents"}
 }
 
+// GitSSHKeyOrErr returns the GitSSHKey value or an error if the edge
+// was not loaded in eager-loading, or loaded but was not found.
+func (e ProjectEdges) GitSSHKeyOrErr() (*ProjectGitSSHKey, error) {
+	if e.GitSSHKey != nil {
+		return e.GitSSHKey, nil
+	} else if e.loadedTypes[1] {
+		return nil, &NotFoundError{label: projectgitsshkey.Label}
+	}
+	return nil, &NotLoadedError{edge: "git_ssh_key"}
+}
+
+// AppBindingOrErr returns the AppBinding value or an error if the edge
+// was not loaded in eager-loading, or loaded but was not found.
+func (e ProjectEdges) AppBindingOrErr() (*ProjectAppBinding, error) {
+	if e.AppBinding != nil {
+		return e.AppBinding, nil
+	} else if e.loadedTypes[2] {
+		return nil, &NotFoundError{label: projectappbinding.Label}
+	}
+	return nil, &NotLoadedError{edge: "app_binding"}
+}
+
+// JiraLinkOrErr returns the JiraLink value or an error if the edge
+// was not loaded in eager-loading, or loaded but was not found.
+func (e ProjectEdges) JiraLinkOrErr() (*JiraProjectLink, error) {
+	if e.JiraLink != nil {
+		return e.JiraLink, nil
+	} else if e.loadedTypes[3] {
+		return nil, &NotFoundError{label: jiraprojectlink.Label}
+	}
+	return nil, &NotLoadedError{edge: "jira_link"}
+}
+
 // scanValues returns the types for scanning values from sql.Rows.
 func (*Project) scanValues(columns []string) ([]any, error) {
 	values := make([]any, len(columns))
@@ -88,11 +136,11 @@ func (*Project) scanValues(columns []string) ([]any, error) {
 		switch columns[i] {
 		case project.FieldFixtureRootID, project.FieldFixtureIssuerID:
 			values[i] = &sql.NullScanner{S: new(uuid.UUID)}
-		case project.FieldLabels, project.FieldAnnotations:
+		case project.FieldLabels, project.FieldAnnotations, project.FieldSystemOneAllowedInstances:
 			values[i] = new([]byte)
-		case project.FieldGithubInstallationID, project.FieldCrossProjectInboundRevision:
+		case project.FieldGithubInstallationID, project.FieldCrossProjectInboundRevision, project.FieldSettingsRevision:
 			values[i] = new(sql.NullInt64)
-		case project.FieldName, project.FieldSlug, project.FieldGitRemote, project.FieldDefaultRuntimeBrokerID, project.FieldSharedDirs, project.FieldCreatedBy, project.FieldOwnerID, project.FieldGithubPermissions, project.FieldGithubAppStatus, project.FieldGitIdentity, project.FieldCrossProjectInbound:
+		case project.FieldName, project.FieldSlug, project.FieldGitRemote, project.FieldDefaultRuntimeBrokerID, project.FieldSharedDirs, project.FieldCreatedBy, project.FieldOwnerID, project.FieldGithubPermissions, project.FieldGithubAppStatus, project.FieldGithubExtraRepos, project.FieldGitIdentity, project.FieldCrossProjectInbound:
 			values[i] = new(sql.NullString)
 		case project.FieldCreated, project.FieldUpdated:
 			values[i] = new(sql.NullTime)
@@ -224,6 +272,12 @@ func (_m *Project) assignValues(columns []string, values []any) error {
 			} else if value.Valid {
 				_m.GithubAppStatus = value.String
 			}
+		case project.FieldGithubExtraRepos:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field github_extra_repos", values[i])
+			} else if value.Valid {
+				_m.GithubExtraRepos = value.String
+			}
 		case project.FieldGitIdentity:
 			if value, ok := values[i].(*sql.NullString); !ok {
 				return fmt.Errorf("unexpected type %T for field git_identity", values[i])
@@ -242,6 +296,20 @@ func (_m *Project) assignValues(columns []string, values []any) error {
 			} else if value.Valid {
 				_m.CrossProjectInboundRevision = value.Int64
 			}
+		case project.FieldSettingsRevision:
+			if value, ok := values[i].(*sql.NullInt64); !ok {
+				return fmt.Errorf("unexpected type %T for field settings_revision", values[i])
+			} else if value.Valid {
+				_m.SettingsRevision = value.Int64
+			}
+		case project.FieldSystemOneAllowedInstances:
+			if value, ok := values[i].(*[]byte); !ok {
+				return fmt.Errorf("unexpected type %T for field system_one_allowed_instances", values[i])
+			} else if value != nil && len(*value) > 0 {
+				if err := json.Unmarshal(*value, &_m.SystemOneAllowedInstances); err != nil {
+					return fmt.Errorf("unmarshal field system_one_allowed_instances: %w", err)
+				}
+			}
 		default:
 			_m.selectValues.Set(columns[i], values[i])
 		}
@@ -258,6 +326,21 @@ func (_m *Project) Value(name string) (ent.Value, error) {
 // QueryAgents queries the "agents" edge of the Project entity.
 func (_m *Project) QueryAgents() *AgentQuery {
 	return NewProjectClient(_m.config).QueryAgents(_m)
+}
+
+// QueryGitSSHKey queries the "git_ssh_key" edge of the Project entity.
+func (_m *Project) QueryGitSSHKey() *ProjectGitSSHKeyQuery {
+	return NewProjectClient(_m.config).QueryGitSSHKey(_m)
+}
+
+// QueryAppBinding queries the "app_binding" edge of the Project entity.
+func (_m *Project) QueryAppBinding() *ProjectAppBindingQuery {
+	return NewProjectClient(_m.config).QueryAppBinding(_m)
+}
+
+// QueryJiraLink queries the "jira_link" edge of the Project entity.
+func (_m *Project) QueryJiraLink() *JiraProjectLinkQuery {
+	return NewProjectClient(_m.config).QueryJiraLink(_m)
 }
 
 // Update returns a builder for updating this Project.
@@ -341,6 +424,9 @@ func (_m *Project) String() string {
 	builder.WriteString("github_app_status=")
 	builder.WriteString(_m.GithubAppStatus)
 	builder.WriteString(", ")
+	builder.WriteString("github_extra_repos=")
+	builder.WriteString(_m.GithubExtraRepos)
+	builder.WriteString(", ")
 	builder.WriteString("git_identity=")
 	builder.WriteString(_m.GitIdentity)
 	builder.WriteString(", ")
@@ -349,6 +435,12 @@ func (_m *Project) String() string {
 	builder.WriteString(", ")
 	builder.WriteString("cross_project_inbound_revision=")
 	builder.WriteString(fmt.Sprintf("%v", _m.CrossProjectInboundRevision))
+	builder.WriteString(", ")
+	builder.WriteString("settings_revision=")
+	builder.WriteString(fmt.Sprintf("%v", _m.SettingsRevision))
+	builder.WriteString(", ")
+	builder.WriteString("system_one_allowed_instances=")
+	builder.WriteString(fmt.Sprintf("%v", _m.SystemOneAllowedInstances))
 	builder.WriteByte(')')
 	return builder.String()
 }

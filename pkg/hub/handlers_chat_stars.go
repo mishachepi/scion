@@ -28,13 +28,12 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/util/logging"
 )
 
-// Starred messages in native chat (web.chat_starred_messages):
+// Starred messages in native chat:
 //
 //	PUT    /api/v1/chat/stars/{messageId}   star a message (body: conversationKey)
 //	DELETE /api/v1/chat/stars/{messageId}   remove the caller's star (always 204)
@@ -48,8 +47,7 @@ import (
 // out-of-scope, unstarred or unreadable target is one shared 404. A user
 // access token needs inbox:write to add or remove and inbox:read to read,
 // for the conversation's project (a DM between users needs a hub
-// boundary). While the experiment is off every route answers 404. Project
-// threads, agent DMs and DMs between users are all served.
+// boundary). Project threads, agent DMs and DMs between users are all served.
 
 const (
 	chatStarsDefaultLimit = 30
@@ -120,10 +118,6 @@ func writeStarNotFound(w http.ResponseWriter) {
 
 // handleChatStars serves /api/v1/chat/stars (the list).
 func (s *Server) handleChatStars(w http.ResponseWriter, r *http.Request) {
-	if !s.experimentEnabled(experiments.ChatStarredMessages) {
-		http.NotFound(w, r)
-		return
-	}
 	if r.Method != http.MethodGet {
 		MethodNotAllowed(w, http.MethodGet)
 		return
@@ -139,10 +133,6 @@ func (s *Server) handleChatStars(w http.ResponseWriter, r *http.Request) {
 // /api/v1/chat/stars/{messageId}. The literal state route is matched
 // before the message ID.
 func (s *Server) handleChatStarRoutes(w http.ResponseWriter, r *http.Request) {
-	if !s.experimentEnabled(experiments.ChatStarredMessages) {
-		http.NotFound(w, r)
-		return
-	}
 	rest := strings.TrimPrefix(r.URL.Path, "/api/v1/chat/stars/")
 	if rest == "state" {
 		if r.Method != http.MethodGet {
@@ -327,7 +317,7 @@ func (s *Server) resolveStarDM(r *http.Request, call starCall, permissionID, key
 	}
 	// Only the canonical key (sorted slots, canonical IDs) is accepted, so a
 	// stored DM key is always the external ref of the DM's native
-	// conversation, the form the read switch and the Starred rail look up.
+	// conversation, the form chat history and the Starred rail look up.
 	if canonical, err := canonicalStarDMKey(key); err != nil || canonical != key {
 		return starConversation{}, "", &chatReadError{kind: chatReadFailure, status: http.StatusBadRequest,
 			code: ErrCodeInvalidRequest, message: "DM key is not in canonical form"}
@@ -397,7 +387,7 @@ func canonicalStarDMKey(key string) (string, error) {
 // resolveStarConversation resolves a conversation for a star route or
 // writes the refusal: the shared 404 for a missing or unreadable
 // conversation (the reason is logged), 400 for a malformed DM key, 500
-// when a lookup failed, and the read switch's own errors otherwise.
+// when a lookup failed, and the read-target resolver's own errors otherwise.
 func (s *Server) resolveStarConversation(w http.ResponseWriter, r *http.Request, call starCall, permissionID, key string) (starConversation, bool) {
 	sc, refusal, rerr := s.resolveStarScope(r, call, permissionID, key)
 	if rerr != nil {
@@ -439,7 +429,7 @@ func (s *Server) handleStarPut(w http.ResponseWriter, r *http.Request, call star
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, chatStarBodyLimit)
 	var body starPutRequest
-	if err := readJSONStrict(r, &body); err != nil {
+	if err := readJSONStrict(w, r, &body); err != nil {
 		BadRequest(w, "invalid request body")
 		return
 	}
@@ -451,10 +441,21 @@ func (s *Server) handleStarPut(w http.ResponseWriter, r *http.Request, call star
 	if !ok {
 		return
 	}
+	sel := target.starSelector()
+	msg, msgErr := s.store.GetMessage(ctx, messageID)
+	if msgErr != nil && !errors.Is(msgErr, store.ErrNotFound) && !errors.Is(msgErr, store.ErrInvalidInput) {
+		slog.Error("chat stars: target message lookup failed", "error", msgErr)
+		writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to star message", nil)
+		return
+	}
+	if msgErr == nil && msg != nil && isReactionRowType(msg.Type) && target.containsMessage(msg) {
+		writeError(w, http.StatusBadRequest, "invalid_target", "cannot star a reaction message", nil)
+		return
+	}
 	rec, changed, err := call.stars.AddMessageStar(ctx, call.user.ID(), StarTarget{
 		MessageID: messageID,
 		ProjectID: target.ProjectID,
-		Selector:  target.starSelector(),
+		Selector:  sel,
 	})
 	if errors.Is(err, store.ErrNotFound) {
 		writeStarNotFound(w)
@@ -487,7 +488,7 @@ func (s *Server) handleStarDelete(w http.ResponseWriter, r *http.Request, call s
 			writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "failed to remove star", nil)
 			return
 		}
-		if rec == nil || !s.newSelfScopeCheck(ctx, call.token, permInboxWrite).allows(rec.ProjectID) {
+		if rec == nil || !s.newSelfScopeCheck(ctx, call.token, permInboxWrite).Allows(rec.ProjectID) {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
@@ -686,7 +687,7 @@ func (s *Server) handleStarState(w http.ResponseWriter, r *http.Request, call st
 			}
 			decisions[ref.ConversationKey] = d
 		}
-		if d.allowed && ref.matches(d.target.starSelector()) {
+		if d.allowed && ref.Matches(d.target.starSelector()) {
 			starred[ref.MessageID] = true
 		}
 	}
@@ -872,18 +873,6 @@ func (s *Server) hydrateStarItems(ctx context.Context, wcs WebChatStore, sc star
 	return out, nil
 }
 
-// Neutral labels of the star routes, for a sender or DM peer whose record
-// has no name or no longer exists. A failed lookup never selects one: it
-// fails the request instead.
-const (
-	starLabelUser         = "User"
-	starLabelDeletedUser  = "Deleted user"
-	starLabelAgent        = "Agent"
-	starLabelDeletedAgent = "Deleted agent"
-	starLabelSomeone      = "Someone"
-	starLabelDM           = "DM"
-)
-
 // starLabels holds the batch-loaded records labels are taken from.
 type starLabels struct {
 	users  map[string]*store.User
@@ -934,18 +923,6 @@ func canonicalStarID(id string) bool {
 	return err == nil && u.String() == id
 }
 
-// starUserLabel labels a looked-up user: its display name, "User" when
-// that is blank, "Deleted user" when it has no record.
-func starUserLabel(u *store.User) string {
-	if u == nil {
-		return starLabelDeletedUser
-	}
-	if name := strings.TrimSpace(u.DisplayName); name != "" {
-		return name
-	}
-	return starLabelUser
-}
-
 // starAgentLabel labels a looked-up agent (soft-deleted included): its
 // name, then its slug, then "Agent"; "Deleted agent" without a record. Ent
 // refuses an empty agent name, so the slug fallback is reached by a
@@ -978,24 +955,35 @@ func starExcerpt(content string) string {
 	return strings.TrimRight(string(runes[:chatStarExcerptMax-1]), " ") + "…"
 }
 
+// chatThreadWebPath returns the relative web chat route for a project thread
+// identified by projectID and conversation key.
+func chatThreadWebPath(projectID, key string) string {
+	return "/chat/space/" + url.PathEscape(projectID) + "/thread/" + url.PathEscape(key)
+}
+
 // starPermalink is the relative, same-origin link to a thread message
 // (the web chat's thread route plus #msg-<id>).
 func starPermalink(projectID, key, messageID string) string {
-	return "/chat/space/" + url.PathEscape(projectID) + "/thread/" + url.PathEscape(key) + "#msg-" + url.PathEscape(messageID)
+	return chatThreadWebPath(projectID, key) + "#msg-" + url.PathEscape(messageID)
+}
+
+// chatDMWebPath returns the relative web chat route for a DM conversation key,
+// encoding ':' as %3A to match JavaScript's encodeURIComponent (chatConversationPath).
+func chatDMWebPath(key string) string {
+	return "/chat/dm/" + strings.ReplaceAll(url.PathEscape(key), ":", "%3A")
 }
 
 // starDMPermalink is the relative, same-origin link to a DM message: the
 // web chat's DM route with the key encoded as encodeURIComponent encodes
 // it (chatConversationPath), plus #msg-<id>.
 func starDMPermalink(key, messageID string) string {
-	return "/chat/dm/" + strings.ReplaceAll(url.PathEscape(key), ":", "%3A") + "#msg-" + url.PathEscape(messageID)
+	return chatDMWebPath(key) + "#msg-" + url.PathEscape(messageID)
 }
 
-// messageStarStoreProblem returns why starred messages cannot be served
-// while the experiment is on, or "" when they can (or the experiment is
-// off, or native chat is disabled).
+// messageStarStoreProblem returns why starred messages cannot be served,
+// or "" when they can (or native chat is disabled).
 func (s *Server) messageStarStoreProblem() string {
-	if !s.nativeChatEnabled() || !s.experimentEnabled(experiments.ChatStarredMessages) {
+	if !s.nativeChatEnabled() {
 		return ""
 	}
 	s.mu.RLock()
@@ -1010,29 +998,29 @@ func (s *Server) messageStarStoreProblem() string {
 	return ""
 }
 
-// validateMessageStarStore logs, at startup, an experiment that is on
-// without a capable chat store; its routes answer 503 until fixed.
+// validateMessageStarStore logs, at startup, when native chat is enabled
+// without a star-capable chat store; its routes answer 503 until fixed.
 func (s *Server) validateMessageStarStore() {
 	if problem := s.messageStarStoreProblem(); problem != "" {
-		slog.Error("chat stars: "+experiments.ChatStarredMessages+" is on but starred messages are unavailable", "reason", problem)
+		slog.Error("chat stars: starred messages are unavailable", "reason", problem)
 	}
 }
 
 // markChatMessageDeleted soft-deletes a chat message. With a star-capable
-// store, the message's stars go in the same transaction and their owners
-// are returned; otherwise it is SetMessageDeleted and there are none.
-func markChatMessageDeleted(ctx context.Context, wcs WebChatStore, messageID string, at time.Time) ([]string, error) {
+// store, the message's stars and current reactions go in the same transaction
+// and star owners plus any bumped reaction rev are returned; otherwise it is
+// SetMessageDeleted and neither is returned.
+func markChatMessageDeleted(ctx context.Context, wcs WebChatStore, messageID string, at time.Time) ([]string, int64, error) {
 	if stars := messageStarStoreFrom(wcs); stars != nil {
-		return stars.MarkMessageDeletedAndClearStars(ctx, messageID, at)
+		return stars.MarkMessageDeletedAndClearDependents(ctx, messageID, at)
 	}
-	return nil, wcs.SetMessageDeleted(ctx, messageID, at)
+	return nil, 0, wcs.SetMessageDeleted(ctx, messageID, at)
 }
 
 // publishStarsChangedTo sends the content-free stars invalidation to each
-// user's own subject while the experiment is on. No owner list is
-// published anywhere else.
+// user's own subject. No owner list is published anywhere else.
 func (s *Server) publishStarsChangedTo(ctx context.Context, userIDs []string) {
-	if len(userIDs) == 0 || !s.experimentEnabled(experiments.ChatStarredMessages) {
+	if len(userIDs) == 0 {
 		return
 	}
 	for _, id := range userIDs {

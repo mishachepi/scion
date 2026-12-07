@@ -108,11 +108,18 @@ func (s *Server) beginAsyncLaunch(w http.ResponseWriter, r *http.Request, ctx co
 			writeHostedConfigRefusalDetails(w, re, nil)
 			return false
 		}
-		if emptyGenericCommandFrom(err) {
-			markAttemptFailed(emptyGenericCommandStatus, emptyGenericCommandMessage())
-			s.agentLifecycleLog.Warn("Agent create failed: preflight: empty generic command",
-				"agent_id", req.ID, "project_id", req.ProjectID, "run_id", opts.RunID)
-			writeEmptyGenericCommandRefused(w, opCreateAgent, nil)
+		if genericCmdMsg, ok := genericCommandErrorFrom(err); ok {
+			markAttemptFailed(emptyGenericCommandStatus, genericCmdMsg)
+			s.agentLifecycleLog.Warn("Agent create failed: preflight: invalid generic command",
+				"agent_id", req.ID, "project_id", req.ProjectID, "run_id", opts.RunID, "error", err)
+			writeGenericCommandRefused(w, opCreateAgent, genericCmdMsg, nil)
+			return false
+		}
+		if tpe, ok := templatePreflightErrorFrom(err); ok {
+			markAttemptFailed(http.StatusUnprocessableEntity, tpe.PublicMessage())
+			s.agentLifecycleLog.Warn("Agent create failed: preflight: invalid template config",
+				"agent_id", req.ID, "project_id", req.ProjectID, "run_id", opts.RunID, "field", tpe.Field, "error", err)
+			writeTemplatePreflightError(w, opCreateAgent, tpe, nil)
 			return false
 		}
 		if errors.Is(err, config.ErrHarnessConfigNotFound) || errors.Is(err, config.ErrTemplateNotFound) {
@@ -283,6 +290,11 @@ func (s *Server) acceptAsyncLaunch(w http.ResponseWriter, r *http.Request, ctx c
 	}
 	if !ss.handOff(rec) {
 		s.untrackAsyncLaunch(rec)
+		// rec was never handed off and runLaunch will never start to call
+		// launchRegistry.Finish; close rec.done so a DrainLaunches that
+		// snapshotted rec before untrackAsyncLaunch does not wait out its
+		// full budget.
+		close(rec.done)
 		cancel()
 		a.writeCancelled()
 		return false

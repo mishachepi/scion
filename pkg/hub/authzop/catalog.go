@@ -86,6 +86,12 @@ var SecurityMutationSymbols = map[string]string{
 	// LinkPendingFederatedUser links an issuer subject to a pending
 	// federated account and activates it: first contact (ptone/scion#4603).
 	"LinkPendingFederatedUser": "change-principal-status",
+	// CreateFederatedUser creates a local federated account (person visitor or
+	// registered workload, ptone/scion#10377).
+	"CreateFederatedUser": "create-resource",
+	// LinkFederatedIdentity links an issuer subject to a federated account;
+	// called only by admin workload registration (ptone/scion#10377).
+	"LinkFederatedIdentity": "change-principal-status",
 	// Project visitor rules (ptone/scion#4603): a rule gives visitor
 	// access by email domain through the bindings it creates; changing its
 	// window changes theirs, removing it deletes them, and an exclusion
@@ -149,6 +155,11 @@ var SecurityMutationSymbols = map[string]string{
 	// A user's project-boundary tokens for one project, revoked by a
 	// project leave (ptone/scion#7494).
 	"RevokeUserAccessTokensForUserProject": "revoke-authority",
+
+	// Credential/token mutations — SCIM 2.0 bearer tokens (#6159)
+	"CreateSCIMToken": "mint-credential",
+	"RevokeSCIMToken": "revoke-authority",
+	"DeleteSCIMToken": "revoke-authority",
 
 	// Credential mutations — agent credentials
 	"CreateAgentCredential":         "mint-credential",
@@ -283,7 +294,6 @@ var EntryPointExemptions = []EntryPointExemption{
 	// Conversation management API — inline authorization via participant checks.
 	{Pattern: "/api/v1/gcp-service-accounts/mint", Kind: ExemptionAuthenticationOnly, Reason: "Hub-scope GCP SA minting, inline policy check in handler", Owner: "route_metadata.go"},
 	// Cross-project messaging — inline authorization.
-	{Pattern: "/api/v1/metrics/session/", Kind: ExemptionAuthenticationOnly, Reason: "Session metrics, self-service", Owner: "route_metadata.go"},
 	{Pattern: "/api/v1/users/me/visitor-grants", Kind: ExemptionAuthenticationOnly, Reason: "List a project visitor's own visitor grants, self-service; any other caller gets 404", Owner: "route_metadata.go"},
 	{Pattern: "/api/v1/users/me/visitor-dms", Kind: ExemptionAuthenticationOnly, Reason: "List a project visitor's own DMs with agents it may message, self-service; any other caller gets 404", Owner: "route_metadata.go"},
 	{Pattern: "/api/v1/principals/", Kind: ExemptionAuthenticationOnly, Reason: "Resolve principal display name, self-service", Owner: "route_metadata.go"},
@@ -308,6 +318,8 @@ var EntryPointExemptions = []EntryPointExemption{
 	{Pattern: "/api/v1/discord/link/status", Kind: ExemptionInternalOnly, Reason: "Chat account link status, broker-authenticated", Owner: "route_metadata.go"},
 	{Pattern: "/api/v1/teams/link", Kind: ExemptionInternalOnly, Reason: "Chat account link registration, broker-authenticated", Owner: "route_metadata.go"},
 	{Pattern: "/api/v1/teams/link/status", Kind: ExemptionInternalOnly, Reason: "Chat account link status, broker-authenticated", Owner: "route_metadata.go"},
+	{Pattern: "/api/v1/slack/link", Kind: ExemptionInternalOnly, Reason: "Chat account link registration, broker-authenticated", Owner: "route_metadata.go"},
+	{Pattern: "/api/v1/slack/link/status", Kind: ExemptionInternalOnly, Reason: "Chat account link status, broker-authenticated", Owner: "route_metadata.go"},
 	{Pattern: "/api/v1/pre-start-hooks/", Kind: ExemptionHubAdmin, Reason: "Hub pre-start hooks by ID; GET is open to any user with scripts redacted for non-admins and every token; PUT, DELETE and activate are the hub.lifecyclehooks.update operation (requireHubAdmin).", Owner: "route_metadata.go"},
 	{Pattern: "/api/v1/admin/delegation-adoption", Kind: ExemptionHubAdmin, Reason: "Delegation-provenance adoption status; hub system admin on a session or local development credential only (route guard plus handler check). No registered permission, so it cannot be delegated.", Owner: "route_metadata.go"},
 	{Pattern: "/api/v1/admin/delegation-adoption/previews", Kind: ExemptionHubAdmin, Reason: "Delegation-provenance adoption preview; read-only planning, hub system admin on a session or local development credential only.", Owner: "route_metadata.go"},
@@ -354,11 +366,14 @@ var EntryPointExemptions = []EntryPointExemption{
 	{Pattern: "/api/v1/agent/decisions/", Kind: ExemptionInternalOnly, Reason: "Agent self-scoped decision show, interpreted-answer recording, and withdrawal (asker_agent_id = caller; source author permission verified via authorizeChatSend for interpreted answers), agent-JWT auth; refuses non-agent callers with 403 agents_only; experiment-gated", Owner: "route_metadata.go"},
 	{Pattern: "/api/v1/agent/secret-requests", Kind: ExemptionInternalOnly, Reason: "Agent self-scoped secret-request list (agent_id = caller), agent-JWT auth; refuses non-agent callers with 403 agents_only; experiment-gated behind hub.agent_secrets", Owner: "route_metadata.go"},
 	{Pattern: "/api/v1/agent/secret-requests/", Kind: ExemptionInternalOnly, Reason: "Agent self-scoped secret-request withdrawal (agent_id = caller), agent-JWT auth; refuses non-agent callers with 403 agents_only; experiment-gated behind hub.agent_secrets", Owner: "route_metadata.go"},
+	{Pattern: "/api/v1/agent/command-requests", Kind: ExemptionInternalOnly, Reason: "Agent self-scoped command-request list (agent_id = caller), agent-JWT auth; refuses non-agent callers with 403 agents_only; experiment-gated behind hub.command_requests", Owner: "route_metadata.go"},
+	{Pattern: "/api/v1/agent/command-requests/", Kind: ExemptionInternalOnly, Reason: "Agent self-scoped command-request withdrawal (agent_id = caller), agent-JWT auth; refuses non-agent callers with 403 agents_only; experiment-gated behind hub.command_requests", Owner: "route_metadata.go"},
 	{Pattern: "/api/v1/conduit", Kind: ExemptionInternalOnly, Reason: "Conduit session, agent-JWT auth (own agent row only) or runtime broker HMAC auth (shared connect verifier; carries broker RPCs), experiment-gated", Owner: "route_metadata.go"},
 
 	// Webhook endpoints — signature verification
 	{Pattern: "/api/v1/webhooks/github", Kind: ExemptionInternalOnly, Reason: "GitHub webhook, signature-verified", Owner: "route_metadata.go"},
-	{Pattern: "/api/v1/hooks/{id}", Kind: ExemptionInternalOnly, Reason: "signature-verified generic webhook", Owner: "route_metadata.go"},
+	{Pattern: "/api/v1/webhooks/jira", Kind: ExemptionInternalOnly, Reason: "Jira Cloud webhook, signature-verified, experiment-gated behind hub.jira_integration", Owner: "route_metadata.go"},
+	{Pattern: "/api/v1/hooks/{id}", Kind: ExemptionInternalOnly, Reason: "dual-posture generic webhook ingress (anonymous HMAC or hub_token authenticated via webhook_endpoint.send)", Owner: "route_metadata.go"},
 
 	// GitHub App admin endpoints — fully converted to catalog operations
 	// (hub.githubapp.read, hub.githubapp.update) with method-aware route guard
@@ -392,8 +407,13 @@ var MutationClassifications = []MutationClassification{
 	// delete, and its exclusion of a visitor from the rule that bound them,
 	// are in the membership service (RemoveVisitor), below.
 	// -----------------------------------------------------------------------
+	{File: "pkg/hub/handlers_project_visitors.go", Function: "grantProjectVisitor", Symbol: "CreateFederatedUser", OperationID: "project.visitors.add"},
 	{File: "pkg/hub/handlers_project_visitors.go", Function: "grantProjectVisitor", Symbol: "CreateVisitorRoleBinding", OperationID: "project.visitors.add"},
+	{File: "pkg/hub/handlers_project_visitors.go", Function: "grantProjectWorkloadVisitor", Symbol: "CreateVisitorRoleBinding", OperationID: "project.visitors.add"},
 	{File: "pkg/hub/handlers_project_visitors.go", Function: "handleUpdateProjectVisitor", Symbol: "UpdateVisitorRoleBindingWindow", OperationID: "project.visitors.update"},
+	{File: "pkg/hub/handlers_federated_workloads.go", Function: "registerFederatedWorkload", Symbol: "CreateFederatedUser", OperationID: "hub.federatedworkloads.register"},
+	{File: "pkg/hub/handlers_federated_workloads.go", Function: "registerFederatedWorkload", Symbol: "LinkFederatedIdentity", OperationID: "hub.federatedworkloads.register"},
+	{File: "pkg/hub/federation_visitor.go", Function: "linkPendingVisitor", Symbol: "CreateFederatedUser", Exemption: &MutationExemption{Kind: ExemptionAuthenticationOnly, Reason: "First contact during federated authentication for a person visitor matching an active visitor rule: creates a pending person federated account (never a workload marker) and immediately links and activates it in the same transaction; rolls back if no rule binds it", Scope: "pkg/hub/federation_visitor.go"}},
 	{File: "pkg/hub/federation_visitor.go", Function: "linkPendingVisitor", Symbol: "LinkPendingFederatedUser", Exemption: &MutationExemption{Kind: ExemptionAuthenticationOnly, Reason: "First contact during federated authentication: a verified issuer token for a user of an issuer that allows visitor grants, with a present and (where the issuer sends it) verified email, links its subject to the pending federated account a project owner granted that email, or to a new account when a project owner's visitor rule matches the email's domain, and activates it; the visitor_linked audit record is written in the same transaction. The link itself adds no grant", Scope: "pkg/hub/federation_visitor.go"}},
 	{File: "pkg/hub/federation_visitor.go", Function: "bindVisitorRules", Symbol: "CreateVisitorRoleBinding", Exemption: &MutationExemption{Kind: ExemptionAuthenticationOnly, Reason: "Visitor rule binding during federated authentication: for a verified issuer token for a user of an issuer that allows visitor grants, with a present and (where the issuer sends it) verified email that passes the issuer's allowed_emails and allowed_domains, it binds the linked federated account to the project-visitor role on each project whose active visitor rule (added by a holder of project.manage_visitors under project.visitors.rules.add) names that issuer and exactly the email's domain, unless the account has an exclusion from the rule or already has a visitor binding there other than an inactive visitor grant by email. The store refuses a rule that is missing or not active when the binding is written, and gives the binding the rule's ID and its window as read in the same transaction; a visitor_linked audit record naming the rule is written in the same transaction. It grants nothing the rule did not", Scope: "pkg/hub/federation_visitor.go"}},
 	{File: "pkg/hub/federation_visitor.go", Function: "bindVisitorRules", Symbol: "DeleteInactiveVisitorGrant", Exemption: &MutationExemption{Kind: ExemptionAuthenticationOnly, Reason: "Visitor rule binding during federated authentication: when the linked federated account's only visitor binding on the rule's project is a visitor grant by email whose window does not contain the current time (expired or not started), that grant is deleted, after the store re-reads and re-checks it in the same transaction, and replaced by the rule's binding; the visitor_linked audit record names the replaced binding. An active grant by email is never deleted, and the transaction rolls back if the rule binding is then refused, so no access is lost", Scope: "pkg/hub/federation_visitor.go"}},
@@ -450,22 +470,22 @@ var MutationClassifications = []MutationClassification{
 	{File: "pkg/hub/handlers_roles.go", Function: "deleteRoleDefinition", Symbol: "DeleteRoleDefinition", OperationID: "role.definition.delete"},
 
 	// -----------------------------------------------------------------------
-	// pkg/hub/access_constraint_governance*.go — transactional governance
+	// pkg/hub/authz/accessconstraint/access_constraint_governance*.go — transactional governance
 	// PR #1445 moved store mutations from handlers to the governance layer.
 	// Audited creates and updates run in the dedicated transactional helpers
 	// with their history row; deletes and role-binding changes remain in the
 	// core file.
 	// -----------------------------------------------------------------------
-	{File: "pkg/hub/access_constraint_governance_auditevent.go", Function: "createAccessConstraintWithAudit", Symbol: "CreateAccessConstraint", OperationID: "access.constraint.create"},
-	{File: "pkg/hub/access_constraint_governance_auditevent.go", Function: "updateAccessConstraintWithAudit", Symbol: "UpdateAccessConstraint", OperationID: "access.constraint.update"},
-	{File: "pkg/hub/access_constraint_governance.go", Function: "CommitBoundaryChange", Symbol: "DeleteAccessConstraint", OperationID: "access.constraint.delete"},
-	{File: "pkg/hub/access_constraint_governance.go", Function: "ReplaceRoleBinding", Symbol: "CreateRoleBinding", Exemption: &MutationExemption{Kind: ExemptionRouteGuarded, Reason: "role binding replacement in one transaction; exported GovernanceService method with no non-test caller, so a route that wires it must guard it with access_constraint.admin; when the replace removes or moves an admin binding it runs the lockout check under the admin-guard lock", Scope: "pkg/hub/access_constraint_governance.go"}},
-	{File: "pkg/hub/access_constraint_governance.go", Function: "ReplaceRoleBinding", Symbol: "DeleteRoleBinding", Exemption: &MutationExemption{Kind: ExemptionRouteGuarded, Reason: "role binding replacement in one transaction; exported GovernanceService method with no non-test caller, so a route that wires it must guard it with access_constraint.admin; when the replace removes or moves an admin binding it runs the lockout check under the admin-guard lock", Scope: "pkg/hub/access_constraint_governance.go"}},
+	{File: "pkg/hub/authz/accessconstraint/access_constraint_governance_auditevent.go", Function: "CreateAccessConstraintWithAudit", Symbol: "CreateAccessConstraint", OperationID: "access.constraint.create"},
+	{File: "pkg/hub/authz/accessconstraint/access_constraint_governance_auditevent.go", Function: "updateAccessConstraintWithAudit", Symbol: "UpdateAccessConstraint", OperationID: "access.constraint.update"},
+	{File: "pkg/hub/authz/accessconstraint/access_constraint_governance.go", Function: "CommitBoundaryChange", Symbol: "DeleteAccessConstraint", OperationID: "access.constraint.delete"},
+	{File: "pkg/hub/authz/accessconstraint/access_constraint_governance.go", Function: "ReplaceRoleBindingTx", Symbol: "CreateRoleBinding", OperationID: "role.binding.replace"},
+	{File: "pkg/hub/authz/accessconstraint/access_constraint_governance.go", Function: "ReplaceRoleBindingTx", Symbol: "DeleteRoleBinding", OperationID: "role.binding.replace"},
 
 	// -----------------------------------------------------------------------
-	// pkg/hub/access_constraint_recovery.go — constraint recovery operations
+	// pkg/hub/authz/accessconstraint/access_constraint_recovery.go — constraint recovery operations
 	// -----------------------------------------------------------------------
-	{File: "pkg/hub/access_constraint_recovery.go", Function: "RecoverAll", Symbol: "UpdateAccessConstraint", Exemption: &MutationExemption{Kind: ExemptionHubAdmin, Reason: "Constraint recovery: re-enables constraints disabled by audit failure", Scope: "pkg/hub/access_constraint_recovery.go"}},
+	{File: "pkg/hub/authz/accessconstraint/access_constraint_recovery.go", Function: "RecoverAll", Symbol: "UpdateAccessConstraint", Exemption: &MutationExemption{Kind: ExemptionHubAdmin, Reason: "Constraint recovery: re-enables constraints disabled by audit failure", Scope: "pkg/hub/authz/accessconstraint/access_constraint_recovery.go"}},
 
 	// -----------------------------------------------------------------------
 	// pkg/hub/handlers_groups.go — group CRUD and membership
@@ -485,6 +505,7 @@ var MutationClassifications = []MutationClassification{
 	{File: "pkg/hub/handlers_gcp_identity.go", Function: "handleAgentGCPToken", Symbol: "GenerateAccessToken", OperationID: "gcp.identity.mint"},
 	{File: "pkg/hub/handlers_gcp_identity.go", Function: "mintGCPServiceAccount", Symbol: "CreateGCPServiceAccount", OperationID: "gcp.identity.create"},
 	{File: "pkg/hub/handlers_gcp_identity.go", Function: "mintGCPServiceAccount", Symbol: "CreateServiceAccount", OperationID: "gcp.identity.create"},
+	{File: "pkg/hub/handlers_gcp_identity.go", Function: "mintGCPServiceAccount", Symbol: "DeleteServiceAccount", OperationID: "gcp.identity.create"},
 	{File: "pkg/hub/handlers_gcp_identity.go", Function: "mintGCPServiceAccount", Symbol: "DeleteServiceAccount", OperationID: "gcp.identity.create"},
 	{File: "pkg/hub/handlers_gcp_identity.go", Function: "mintGCPServiceAccount", Symbol: "DeleteServiceAccount", OperationID: "gcp.identity.create"},
 	{File: "pkg/hub/handlers_gcp_identity.go", Function: "mintGCPServiceAccount", Symbol: "DeleteServiceAccount", OperationID: "gcp.identity.create"},
@@ -516,6 +537,7 @@ var MutationClassifications = []MutationClassification{
 	{File: "pkg/hub/handlers_gcp_identity_scoped.go", Function: "mintHubScopedGCPServiceAccount", Symbol: "SetIAMPolicy", Exemption: &MutationExemption{Kind: ExemptionRouteGuarded, Reason: "Hub-scope GCP SA mint: sets IAM policy on new service account", Scope: "pkg/hub/handlers_gcp_identity_scoped.go"}},
 	{File: "pkg/hub/handlers_gcp_identity_scoped.go", Function: "mintHubScopedGCPServiceAccount", Symbol: "CreateGCPServiceAccount", Exemption: &MutationExemption{Kind: ExemptionRouteGuarded, Reason: "Hub-scope GCP SA mint: creates GCP service account record", Scope: "pkg/hub/handlers_gcp_identity_scoped.go"}},
 	{File: "pkg/hub/handlers_gcp_identity_scoped.go", Function: "mintHubScopedGCPServiceAccount", Symbol: "CreateServiceAccount", Exemption: &MutationExemption{Kind: ExemptionRouteGuarded, Reason: "Hub-scope GCP SA mint: creates IAM service account via GCP API", Scope: "pkg/hub/handlers_gcp_identity_scoped.go"}},
+	{File: "pkg/hub/handlers_gcp_identity_scoped.go", Function: "mintHubScopedGCPServiceAccount", Symbol: "DeleteServiceAccount", Exemption: &MutationExemption{Kind: ExemptionRouteGuarded, Reason: "Hub-scope GCP SA mint: rollback cleanup on failure", Scope: "pkg/hub/handlers_gcp_identity_scoped.go"}},
 	{File: "pkg/hub/handlers_gcp_identity_scoped.go", Function: "mintHubScopedGCPServiceAccount", Symbol: "DeleteServiceAccount", Exemption: &MutationExemption{Kind: ExemptionRouteGuarded, Reason: "Hub-scope GCP SA mint: rollback cleanup on failure", Scope: "pkg/hub/handlers_gcp_identity_scoped.go"}},
 	{File: "pkg/hub/handlers_gcp_identity_scoped.go", Function: "mintHubScopedGCPServiceAccount", Symbol: "DeleteServiceAccount", Exemption: &MutationExemption{Kind: ExemptionRouteGuarded, Reason: "Hub-scope GCP SA mint: rollback cleanup on failure", Scope: "pkg/hub/handlers_gcp_identity_scoped.go"}},
 	{File: "pkg/hub/handlers_gcp_identity_scoped.go", Function: "mintHubScopedGCPServiceAccount", Symbol: "DeleteServiceAccount", Exemption: &MutationExemption{Kind: ExemptionRouteGuarded, Reason: "Hub-scope GCP SA mint: rollback cleanup on failure", Scope: "pkg/hub/handlers_gcp_identity_scoped.go"}},
@@ -615,8 +637,13 @@ var MutationClassifications = []MutationClassification{
 	{File: "pkg/hub/handlers_projects_core.go", Function: "createProject", Symbol: "DeleteRoleBindingsForScope", Exemption: &MutationExemption{Kind: ExemptionRouteGuarded, Reason: "Project create rollback, cleans up bindings on failure", Scope: "pkg/hub/handlers_projects_core.go"}},
 	{File: "pkg/hub/handlers_projects_core.go", Function: "createProject", Symbol: "DeleteRoleBindingsForScope", Exemption: &MutationExemption{Kind: ExemptionRouteGuarded, Reason: "Project create rollback, cleans up bindings on failure", Scope: "pkg/hub/handlers_projects_core.go"}},
 	{File: "pkg/hub/handlers_projects_core.go", Function: "createProjectGroup", Symbol: "CreateGroup", Exemption: &MutationExemption{Kind: ExemptionRouteGuarded, Reason: "Project create sub-step: creates project groups", Scope: "pkg/hub/handlers_projects_core.go"}},
-	{File: "pkg/hub/handlers_projects_core.go", Function: "createProjectMembersGroup", Symbol: "AddGroupMember", Exemption: &MutationExemption{Kind: ExemptionRouteGuarded, Reason: "Project create sub-step: adds creator to members group", Scope: "pkg/hub/handlers_projects_core.go"}},
 	{File: "pkg/hub/handlers_projects_core.go", Function: "createProjectMembersGroup", Symbol: "CreateGroup", Exemption: &MutationExemption{Kind: ExemptionRouteGuarded, Reason: "Project create sub-step: creates members group", Scope: "pkg/hub/handlers_projects_core.go"}},
+	{File: "pkg/hub/project_members_group_sync.go", Function: "syncProjectMembersGroupPrincipalTx", Symbol: "AddGroupMember", Exemption: &MutationExemption{Kind: ExemptionInternalOnly, Reason: "Project members group sync (ptone/scion#2723): mirrors active membership-conferring project role bindings into collaboration group with role=member inside governed ProjectMembershipService transactions; carries no authorization meaning", Scope: "pkg/hub/project_members_group_sync.go"}},
+	{File: "pkg/hub/project_members_group_sync.go", Function: "syncProjectMembersGroupPrincipalTx", Symbol: "UpdateGroupMemberRole", Exemption: &MutationExemption{Kind: ExemptionInternalOnly, Reason: "Project members group sync (ptone/scion#2723): normalizes legacy non-member roles (e.g. role=owner) down to role=member inside governed ProjectMembershipService transactions; carries no authorization meaning", Scope: "pkg/hub/project_members_group_sync.go"}},
+	{File: "pkg/hub/project_members_group_sync.go", Function: "syncProjectMembersGroupPrincipalTx", Symbol: "RemoveGroupMember", Exemption: &MutationExemption{Kind: ExemptionInternalOnly, Reason: "Project members group sync (ptone/scion#2723): removes principals without active membership-conferring project role bindings from collaboration group inside governed ProjectMembershipService transactions", Scope: "pkg/hub/project_members_group_sync.go"}},
+	{File: "pkg/hub/project_members_group_sync.go", Function: "reconcileProjectMembersGroup", Symbol: "AddGroupMember", Exemption: &MutationExemption{Kind: ExemptionInternalOnly, Reason: "Project members group reconciliation (ptone/scion#2723): populates collaboration group with role=member from active membership-conferring project role bindings on group creation and startup; carries no authorization meaning", Scope: "pkg/hub/project_members_group_sync.go"}},
+	{File: "pkg/hub/project_members_group_sync.go", Function: "reconcileProjectMembersGroup", Symbol: "UpdateGroupMemberRole", Exemption: &MutationExemption{Kind: ExemptionInternalOnly, Reason: "Project members group reconciliation (ptone/scion#2723): normalizes legacy non-member roles (e.g. role=owner) down to role=member on startup; carries no authorization meaning", Scope: "pkg/hub/project_members_group_sync.go"}},
+	{File: "pkg/hub/project_members_group_sync.go", Function: "reconcileProjectMembersGroup", Symbol: "RemoveGroupMember", Exemption: &MutationExemption{Kind: ExemptionInternalOnly, Reason: "Project members group reconciliation (ptone/scion#2723): removes stale members without active membership-conferring project role bindings on startup", Scope: "pkg/hub/project_members_group_sync.go"}},
 	{File: "pkg/hub/handlers_projects_core.go", Function: "createProjectOwnerRoleBindingTx", Symbol: "CreateRoleBinding", Exemption: &MutationExemption{Kind: ExemptionRouteGuarded, Reason: "Project create sub-step: creates owner role binding", Scope: "pkg/hub/handlers_projects_core.go"}},
 	// RS3: deleteProject handler now delegates to ProjectDeletionService.
 	// Cascade mutations are in the service's cascadeSecurityState method.
@@ -629,6 +656,7 @@ var MutationClassifications = []MutationClassification{
 	{File: "pkg/hub/project_deletion_service.go", Function: "cascadeSecurityState", Symbol: "DeleteProjectVisitorRulesByProject", OperationID: "project.lifecycle.delete"},
 	{File: "pkg/hub/project_deletion_service.go", Function: "Delete", Symbol: "DeleteProject", OperationID: "project.lifecycle.delete"},
 	{File: "pkg/hub/handlers_webhook_endpoints.go", Function: "createWebhookEndpoint", Symbol: "CreateSecret", OperationID: "webhookendpoint.create"},
+	{File: "pkg/hub/handlers_webhook_endpoints.go", Function: "rotateWebhookEndpointSecret", Symbol: "CreateSecret", OperationID: "webhookendpoint.rotatesecret"},
 	{File: "pkg/hub/handlers_projects_core.go", Function: "migrateProjectSlug", Symbol: "UpdateGroup", Exemption: &MutationExemption{Kind: ExemptionRouteGuarded, Reason: "Project slug migration, updates group names", Scope: "pkg/hub/handlers_projects_core.go"}},
 	{File: "pkg/hub/handlers_projects_core.go", Function: "migrateProjectSlug", Symbol: "UpdateGroup", Exemption: &MutationExemption{Kind: ExemptionRouteGuarded, Reason: "Project slug migration, updates group names", Scope: "pkg/hub/handlers_projects_core.go"}},
 
@@ -639,6 +667,13 @@ var MutationClassifications = []MutationClassification{
 	{File: "pkg/hub/project_clone.go", Function: "handleProjectClone", Symbol: "DeleteRoleBindingsForScope", Exemption: &MutationExemption{Kind: ExemptionRouteGuarded, Reason: "Project clone rollback, cleans up bindings on failure", Scope: "pkg/hub/project_clone.go"}},
 	{File: "pkg/hub/project_clone.go", Function: "cloneProjectGCPServiceAccounts", Symbol: "CreateGCPServiceAccount", Exemption: &MutationExemption{Kind: ExemptionRouteGuarded, Reason: "Project clone sub-step: clones GCP service account associations to target project", Scope: "pkg/hub/project_clone.go"}},
 	{File: "pkg/hub/project_clone.go", Function: "cloneProjectGCPServiceAccounts", Symbol: "DeleteGCPServiceAccount", Exemption: &MutationExemption{Kind: ExemptionRouteGuarded, Reason: "Project clone rollback, deletes cloned GCP service accounts on failure", Scope: "pkg/hub/project_clone.go"}},
+
+	// -----------------------------------------------------------------------
+	// pkg/hub/project_import_executor.go
+	// -----------------------------------------------------------------------
+	{File: "pkg/hub/project_import_executor.go", Function: "executeProjectImport", Symbol: "DeleteGroup", Exemption: &MutationExemption{Kind: ExemptionRouteGuarded, Reason: "Project import rollback, cleans up project groups on failure", Scope: "pkg/hub/project_import_executor.go"}},
+	{File: "pkg/hub/project_import_executor.go", Function: "executeProjectImport", Symbol: "DeleteProject", Exemption: &MutationExemption{Kind: ExemptionRouteGuarded, Reason: "Project import rollback, deletes on failure", Scope: "pkg/hub/project_import_executor.go"}},
+	{File: "pkg/hub/project_import_executor.go", Function: "executeProjectImport", Symbol: "DeleteRoleBindingsForScope", Exemption: &MutationExemption{Kind: ExemptionRouteGuarded, Reason: "Project import rollback, cleans up bindings on failure", Scope: "pkg/hub/project_import_executor.go"}},
 
 	// -----------------------------------------------------------------------
 	// pkg/hub/handlers_auth.go — auth flow user provisioning
@@ -688,6 +723,26 @@ var MutationClassifications = []MutationClassification{
 	{File: "pkg/hub/admin_invites.go", Function: "handleAdminInviteRevoke", Symbol: "RevokeInviteCode", OperationID: "user.admin.invite"},
 
 	// -----------------------------------------------------------------------
+	// pkg/hub/handlers_scim_admin.go — super-admin SCIM 2.0 bearer tokens
+	// -----------------------------------------------------------------------
+	{File: "pkg/hub/handlers_scim_admin.go", Function: "handleCreateSCIMToken", Symbol: "CreateSCIMToken", OperationID: "hub.scim.tokens.create"},
+	{File: "pkg/hub/handlers_scim_admin.go", Function: "handleRevokeSCIMToken", Symbol: "RevokeSCIMToken", OperationID: "hub.scim.tokens.revoke"},
+	{File: "pkg/hub/handlers_scim_admin.go", Function: "handleDeleteSCIMToken", Symbol: "DeleteSCIMToken", OperationID: "hub.scim.tokens.delete"},
+
+	// -----------------------------------------------------------------------
+	// pkg/hub/scimserver — SCIM 2.0 provisioning endpoints (/scim/v2/*)
+	// -----------------------------------------------------------------------
+	{File: "pkg/hub/scimserver/users.go", Function: "HandleCreateUser", Symbol: "CreateUser", OperationID: "hub.scim.users.create"},
+	{File: "pkg/hub/scimserver/users.go", Function: "applyUserUpdate", Symbol: "UpdateUser", OperationID: "hub.scim.users.update"},
+	{File: "pkg/hub/scimserver/users.go", Function: "suspendAndRevokeNonPrivilegedUser", Symbol: "UpdateUser", OperationID: "hub.scim.users.delete"},
+	{File: "pkg/hub/scimserver/groups.go", Function: "HandleCreateGroup", Symbol: "CreateGroup", OperationID: "hub.scim.groups.create"},
+	{File: "pkg/hub/scimserver/groups.go", Function: "HandleCreateGroup", Symbol: "AddGroupMember", OperationID: "hub.scim.groups.create"},
+	{File: "pkg/hub/scimserver/groups.go", Function: "applyGroupUpdate", Symbol: "UpdateGroup", OperationID: "hub.scim.groups.update"},
+	{File: "pkg/hub/scimserver/groups.go", Function: "applyGroupUpdate", Symbol: "AddGroupMember", OperationID: "hub.scim.groups.update"},
+	{File: "pkg/hub/scimserver/groups.go", Function: "applyGroupUpdate", Symbol: "RemoveGroupMember", OperationID: "hub.scim.groups.update"},
+	{File: "pkg/hub/scimserver/groups.go", Function: "HandleDeleteGroup", Symbol: "DeleteGroup", OperationID: "hub.scim.groups.delete"},
+
+	// -----------------------------------------------------------------------
 	// pkg/hub/admin_user_invite.go — hub admin: user invite
 	// -----------------------------------------------------------------------
 	{File: "pkg/hub/admin_user_invite.go", Function: "createPendingUserTx", Symbol: "CreateUser", Exemption: &MutationExemption{Kind: ExemptionInternalOnly, Reason: "Shared pending-user creation core: called by handleAdminUserInvite (user.admin.invite, route guard user.invite, inside WithTx with the user_invite mutation audit), handleProvisionUser (user.admin.provision, a session or a user access token with user:invite on the hub boundary, plus live user.invite on the hub user collection, inside WithTx with the user_provision mutation audit) and, through inviteBatchUserStep, handleAdminUserInviteBulk (user.admin.invite, route guard user.invite, one WithTx per address with the user_invite mutation audit); creates only status=invited records and never modifies an existing record", Scope: "pkg/hub/admin_user_invite.go"}},
@@ -704,9 +759,15 @@ var MutationClassifications = []MutationClassification{
 	{File: "pkg/hub/handlers_github_app.go", Function: "loadGitHubAppSecret", Symbol: "GetSecretValue", Exemption: &MutationExemption{Kind: ExemptionHubAdmin, Reason: "GitHub App secret read, hub-admin operation", Scope: "pkg/hub/handlers_github_app.go"}},
 
 	// -----------------------------------------------------------------------
+	// pkg/hub/handlers_jira.go — Jira Cloud admin
+	// -----------------------------------------------------------------------
+	{File: "pkg/hub/handlers_jira.go", Function: "loadJiraHubSecret", Symbol: "GetSecretValue", Exemption: &MutationExemption{Kind: ExemptionHubAdmin, Reason: "Jira webhook secret read during hub-admin secret rotation", Scope: "pkg/hub/handlers_jira.go"}},
+
+	// -----------------------------------------------------------------------
 	// pkg/hub/hub_secrets.go — shared Hub-scoped secret persistence
 	// -----------------------------------------------------------------------
 	{File: "pkg/hub/hub_secrets.go", Function: "setHubSecret", Symbol: "UpsertSecret", Exemption: &MutationExemption{Kind: ExemptionInternalOnly, Reason: "Shared Hub-scoped secret persistence, called only from route-guarded chat integration and GitHub App admin paths", Scope: "pkg/hub/hub_secrets.go"}},
+	{File: "pkg/hub/jira_secrets.go", Function: "deleteJiraHubSecret", Symbol: "DeleteSecret", Exemption: &MutationExemption{Kind: ExemptionInternalOnly, Reason: "Hub-scoped Jira ASA internal secret cleanup (fallback when no secretBackend is wired), called only from route-guarded hub.jira.update admin paths", Scope: "pkg/hub/jira_secrets.go"}},
 
 	// -----------------------------------------------------------------------
 	// pkg/hub/invite_service.go — invite code creation
@@ -720,8 +781,9 @@ var MutationClassifications = []MutationClassification{
 	{File: "pkg/hub/seed.go", Function: "reconcileSuperAdminBindings", Symbol: "DeleteRoleBinding", Exemption: &MutationExemption{Kind: ExemptionInternalOnly, Reason: "Server startup: reconcile super-admin role bindings", Scope: "pkg/hub/seed.go"}},
 	{File: "pkg/hub/seed.go", Function: "reconcileSuperAdminBindings", Symbol: "UpdateUser", Exemption: &MutationExemption{Kind: ExemptionInternalOnly, Reason: "Server startup: promote/demote super-admin users", Scope: "pkg/hub/seed.go"}},
 	{File: "pkg/hub/seed.go", Function: "reconcileSuperAdminBindings", Symbol: "UpdateUser", Exemption: &MutationExemption{Kind: ExemptionInternalOnly, Reason: "Server startup: promote/demote super-admin users", Scope: "pkg/hub/seed.go"}},
-	{File: "pkg/hub/seed.go", Function: "applyDefaultUserRoleGrants", Symbol: "CreateRoleBinding", Exemption: &MutationExemption{Kind: ExemptionInternalOnly, Reason: "Hub default user role grant (applyDefaultUserRoleGrants): unconditional direct system-scope custom default role binding tagged with SystemDefaultRoleCreatedBy on user creation, invite activation, or admin demotion; runtime rechecks eligibility before creation; caller authorizes", Scope: "pkg/hub/seed.go"}},
-	{File: "pkg/hub/seed.go", Function: "deleteSystemDefaultRoleBindingsTx", Symbol: "DeleteRoleBinding", Exemption: &MutationExemption{Kind: ExemptionInternalOnly, Reason: "Hub role grant reconciliation (syncHubRoleGrants / applyDefaultUserRoleGrants): removal of SystemDefaultRoleCreatedBy bindings on admin override, role change, or default-role replacement; caller authorizes", Scope: "pkg/hub/seed.go"}},
+	{File: "pkg/hub/seed.go", Function: "migrateSystemDefaultRoleBindings", Symbol: "DeleteRoleBinding", Exemption: &MutationExemption{Kind: ExemptionInternalOnly, Reason: "Server startup migration (ptone/scion#10376): remove legacy per-user SystemDefaultRoleCreatedBy bindings after re-adding member users to hub-members", Scope: "pkg/hub/seed.go"}},
+	{File: "pkg/hub/default_user_role.go", Function: "reconcileHubMembersGroupBindingTx", Symbol: "CreateRoleBinding", Exemption: &MutationExemption{Kind: ExemptionInternalOnly, Reason: "Hub-members group binding reconciliation (startup seeding and PUT /admin/server-config default_user_role update); caller authorizes (server startup or admin settings PUT with eligibility + CanDelegate)", Scope: "pkg/hub/default_user_role.go"}},
+	{File: "pkg/hub/default_user_role.go", Function: "reconcileHubMembersGroupBindingTx", Symbol: "DeleteRoleBinding", Exemption: &MutationExemption{Kind: ExemptionInternalOnly, Reason: "Hub-members group binding reconciliation (startup seeding and PUT /admin/server-config default_user_role update): remove divergent or extra system-scope bindings so exactly one binding remains; caller authorizes", Scope: "pkg/hub/default_user_role.go"}},
 	{File: "pkg/hub/seed.go", Function: "clearProjectMembersGroupOwners", Symbol: "UpdateGroup", Exemption: &MutationExemption{Kind: ExemptionInternalOnly, Reason: "Server startup: clear legacy Group.OwnerID on project members groups (ptone/scion#2599); only ever removes an owner, never grants", Scope: "pkg/hub/seed.go"}},
 	{File: "pkg/hub/seed.go", Function: "backfillProjectOwnerRoleBindings", Symbol: "CreateRoleBinding", Exemption: &MutationExemption{Kind: ExemptionInternalOnly, Reason: "Server startup: backfill project owner role bindings", Scope: "pkg/hub/seed.go"}},
 	{File: "pkg/hub/seed.go", Function: "backfillSuperAdminBinding", Symbol: "CreateRoleBinding", Exemption: &MutationExemption{Kind: ExemptionInternalOnly, Reason: "Server startup: backfill super-admin role binding for admin users (hub-members/hub-viewer grants go through syncHubRoleGrants)", Scope: "pkg/hub/seed.go"}},
@@ -737,9 +799,8 @@ var MutationClassifications = []MutationClassification{
 	{File: "pkg/hub/seed.go", Function: "renameCustomRolesHoldingBuiltInNames", Symbol: "UpdateRoleDefinition", Exemption: &MutationExemption{Kind: ExemptionInternalOnly, Reason: "Server startup: rename a custom role that holds a newer built-in role's name (SystemRowOnly, ptone/scion#5519); only the name changes, never its permissions or bindings; audited in the same transaction; a failure fails the start", Scope: "pkg/hub/seed.go"}},
 	{File: "pkg/hub/seed.go", Function: "removeProjectMembersGroupParentEdges", Symbol: "RemoveChildGroupEdge", Exemption: &MutationExemption{Kind: ExemptionInternalOnly, Reason: "Server startup: remove child-group edges that name a system-managed project members group (not a valid child group); only ever removes, never grants; audited", Scope: "pkg/hub/seed.go"}},
 	{File: "pkg/hub/seed.go", Function: "removeProjectMembersGroupRoleBindings", Symbol: "DeleteRoleBinding", Exemption: &MutationExemption{Kind: ExemptionInternalOnly, Reason: "Server startup: remove role bindings whose principal is a system-managed project members group (not a valid role-binding principal); only ever removes, never grants; audited", Scope: "pkg/hub/seed.go"}},
-	{File: "pkg/hub/seed.go", Function: "seedDefaultGroupsAndBindings", Symbol: "CreateGroup", Exemption: &MutationExemption{Kind: ExemptionInternalOnly, Reason: "Server startup: seed default groups", Scope: "pkg/hub/seed.go"}},
+	{File: "pkg/hub/seed.go", Function: "seedDefaultGroupsAndBindingsWithDefaultRole", Symbol: "CreateGroup", Exemption: &MutationExemption{Kind: ExemptionInternalOnly, Reason: "Server startup: seed default groups", Scope: "pkg/hub/seed.go"}},
 	{File: "pkg/hub/seed.go", Function: "seedDevUser", Symbol: "CreateUser", Exemption: &MutationExemption{Kind: ExemptionInternalOnly, Reason: "Server startup: seed dev user", Scope: "pkg/hub/seed.go"}},
-	{File: "pkg/hub/seed.go", Function: "seedHubMemberRoleBinding", Symbol: "CreateRoleBinding", Exemption: &MutationExemption{Kind: ExemptionInternalOnly, Reason: "Server startup: seed hub member role binding", Scope: "pkg/hub/seed.go"}},
 
 	// -----------------------------------------------------------------------
 	// pkg/hub/server.go — server infrastructure
@@ -782,11 +843,11 @@ var MutationClassifications = []MutationClassification{
 	{File: "pkg/hub/system_identity.go", Function: "updateDevUserRecord", Symbol: "UpdateUser", Exemption: &MutationExemption{Kind: ExemptionInternalOnly, Reason: "Dev mode user record update, system identity management", Scope: "pkg/hub/system_identity.go"}},
 
 	// -----------------------------------------------------------------------
-	// pkg/hub/gcp_token_cache.go / gcp_token_iam.go — GCP token infrastructure
+	// pkg/hub/internal/gcpclient/gcp_token_cache.go / gcp_token_iam.go — GCP token infrastructure
 	// -----------------------------------------------------------------------
-	{File: "pkg/hub/gcp_token_cache.go", Function: "GenerateAccessToken", Symbol: "GenerateAccessToken", Exemption: &MutationExemption{Kind: ExemptionInternalOnly, Reason: "GCP token cache, delegates to IAM GenerateAccessToken", Scope: "pkg/hub/gcp_token_cache.go"}},
-	{File: "pkg/hub/gcp_token_iam.go", Function: "GenerateAccessToken", Symbol: "GenerateAccessToken", Exemption: &MutationExemption{Kind: ExemptionInternalOnly, Reason: "GCP IAM token generation, infrastructure implementation", Scope: "pkg/hub/gcp_token_iam.go"}},
-	{File: "pkg/hub/gcp_token_iam.go", Function: "VerifyImpersonation", Symbol: "GenerateAccessToken", Exemption: &MutationExemption{Kind: ExemptionInternalOnly, Reason: "GCP impersonation verification, infrastructure implementation", Scope: "pkg/hub/gcp_token_iam.go"}},
+	{File: "pkg/hub/internal/gcpclient/gcp_token_cache.go", Function: "GenerateAccessToken", Symbol: "GenerateAccessToken", Exemption: &MutationExemption{Kind: ExemptionInternalOnly, Reason: "GCP token cache, delegates to IAM GenerateAccessToken", Scope: "pkg/hub/internal/gcpclient/gcp_token_cache.go"}},
+	{File: "pkg/hub/internal/gcpclient/gcp_token_iam.go", Function: "GenerateAccessToken", Symbol: "GenerateAccessToken", Exemption: &MutationExemption{Kind: ExemptionInternalOnly, Reason: "GCP IAM token generation, infrastructure implementation", Scope: "pkg/hub/internal/gcpclient/gcp_token_iam.go"}},
+	{File: "pkg/hub/internal/gcpclient/gcp_token_iam.go", Function: "VerifyImpersonation", Symbol: "GenerateAccessToken", Exemption: &MutationExemption{Kind: ExemptionInternalOnly, Reason: "GCP impersonation verification, infrastructure implementation", Scope: "pkg/hub/internal/gcpclient/gcp_token_iam.go"}},
 
 	// -----------------------------------------------------------------------
 	// pkg/hub/gcs_link_source.go — gs:// link per-request storage client
@@ -944,6 +1005,24 @@ var MutationClassifications = []MutationClassification{
 	{File: "pkg/hub/internal/hubtestutil/authz_sqlite.go", Function: "CreateTestRoleDefinition", Symbol: "CreateRoleDefinition", Exemption: &MutationExemption{Kind: ExemptionTestFixture, Reason: "Test-only helper package: no production code may import pkg/hub/internal/hubtestutil, enforced by TestOnlyTestCodeImportsHubtestutil (no_hub_import_test.go) and by the hack/areadag testsupport rule.", Scope: "pkg/hub/internal/hubtestutil"}},
 	{File: "pkg/hub/internal/hubtestutil/access_sqlite.go", Function: "PvSeedGroupMember", Symbol: "AddGroupMember", Exemption: &MutationExemption{Kind: ExemptionTestFixture, Reason: "Test-only helper package: no production code may import pkg/hub/internal/hubtestutil, enforced by TestOnlyTestCodeImportsHubtestutil (no_hub_import_test.go) and by the hack/areadag testsupport rule.", Scope: "pkg/hub/internal/hubtestutil"}},
 	{File: "pkg/hub/internal/hubtestutil/access_sqlite.go", Function: "PvSeedRoleBinding", Symbol: "CreateRoleBinding", Exemption: &MutationExemption{Kind: ExemptionTestFixture, Reason: "Test-only helper package: no production code may import pkg/hub/internal/hubtestutil, enforced by TestOnlyTestCodeImportsHubtestutil (no_hub_import_test.go) and by the hack/areadag testsupport rule.", Scope: "pkg/hub/internal/hubtestutil"}},
+	{File: "pkg/hub/internal/hubstorefakes/hook_store.go", Function: "AddGroupMember", Symbol: "AddGroupMember", Exemption: &MutationExemption{Kind: ExemptionTestFixture, Reason: "Test-only store wrapper package: no production code may import pkg/hub/internal/hubstorefakes, enforced by the hack/areadag testsupport rule.", Scope: "pkg/hub/internal/hubstorefakes"}},
+	{File: "pkg/hub/internal/hubstorefakes/hook_store.go", Function: "CreateAgentDelegatedCredential", Symbol: "CreateAgentDelegatedCredential", Exemption: &MutationExemption{Kind: ExemptionTestFixture, Reason: "Test-only store wrapper package: no production code may import pkg/hub/internal/hubstorefakes, enforced by the hack/areadag testsupport rule.", Scope: "pkg/hub/internal/hubstorefakes"}},
+	{File: "pkg/hub/internal/hubstorefakes/hook_store.go", Function: "CreateAgentDelegationGrant", Symbol: "CreateAgentDelegationGrant", Exemption: &MutationExemption{Kind: ExemptionTestFixture, Reason: "Test-only store wrapper package: no production code may import pkg/hub/internal/hubstorefakes, enforced by the hack/areadag testsupport rule.", Scope: "pkg/hub/internal/hubstorefakes"}},
+	{File: "pkg/hub/internal/hubstorefakes/hook_store.go", Function: "CreateFederatedUser", Symbol: "CreateFederatedUser", Exemption: &MutationExemption{Kind: ExemptionTestFixture, Reason: "Test-only store wrapper package: no production code may import pkg/hub/internal/hubstorefakes, enforced by the hack/areadag testsupport rule.", Scope: "pkg/hub/internal/hubstorefakes"}},
+	{File: "pkg/hub/internal/hubstorefakes/hook_store.go", Function: "CreateGCPServiceAccount", Symbol: "CreateGCPServiceAccount", Exemption: &MutationExemption{Kind: ExemptionTestFixture, Reason: "Test-only store wrapper package: no production code may import pkg/hub/internal/hubstorefakes, enforced by the hack/areadag testsupport rule.", Scope: "pkg/hub/internal/hubstorefakes"}},
+	{File: "pkg/hub/internal/hubstorefakes/hook_store.go", Function: "CreateUser", Symbol: "CreateUser", Exemption: &MutationExemption{Kind: ExemptionTestFixture, Reason: "Test-only store wrapper package: no production code may import pkg/hub/internal/hubstorefakes, enforced by the hack/areadag testsupport rule.", Scope: "pkg/hub/internal/hubstorefakes"}},
+	{File: "pkg/hub/internal/hubstorefakes/hook_store.go", Function: "CreateUserAccessToken", Symbol: "CreateUserAccessToken", Exemption: &MutationExemption{Kind: ExemptionTestFixture, Reason: "Test-only store wrapper package: no production code may import pkg/hub/internal/hubstorefakes, enforced by the hack/areadag testsupport rule.", Scope: "pkg/hub/internal/hubstorefakes"}},
+	{File: "pkg/hub/internal/hubstorefakes/hook_store.go", Function: "CreateVisitorRoleBinding", Symbol: "CreateVisitorRoleBinding", Exemption: &MutationExemption{Kind: ExemptionTestFixture, Reason: "Test-only store wrapper package: no production code may import pkg/hub/internal/hubstorefakes, enforced by the hack/areadag testsupport rule.", Scope: "pkg/hub/internal/hubstorefakes"}},
+	{File: "pkg/hub/internal/hubstorefakes/hook_store.go", Function: "DeleteAgent", Symbol: "DeleteAgent", Exemption: &MutationExemption{Kind: ExemptionTestFixture, Reason: "Test-only store wrapper package: no production code may import pkg/hub/internal/hubstorefakes, enforced by the hack/areadag testsupport rule.", Scope: "pkg/hub/internal/hubstorefakes"}},
+	{File: "pkg/hub/internal/hubstorefakes/hook_store.go", Function: "DeleteGroup", Symbol: "DeleteGroup", Exemption: &MutationExemption{Kind: ExemptionTestFixture, Reason: "Test-only store wrapper package: no production code may import pkg/hub/internal/hubstorefakes, enforced by the hack/areadag testsupport rule.", Scope: "pkg/hub/internal/hubstorefakes"}},
+	{File: "pkg/hub/internal/hubstorefakes/hook_store.go", Function: "DeleteUser", Symbol: "DeleteUser", Exemption: &MutationExemption{Kind: ExemptionTestFixture, Reason: "Test-only store wrapper package: no production code may import pkg/hub/internal/hubstorefakes, enforced by the hack/areadag testsupport rule.", Scope: "pkg/hub/internal/hubstorefakes"}},
+	{File: "pkg/hub/internal/hubstorefakes/hook_store.go", Function: "FinalizeAgentDeletion", Symbol: "FinalizeAgentDeletion", Exemption: &MutationExemption{Kind: ExemptionTestFixture, Reason: "Test-only store wrapper package: no production code may import pkg/hub/internal/hubstorefakes, enforced by the hack/areadag testsupport rule.", Scope: "pkg/hub/internal/hubstorefakes"}},
+	{File: "pkg/hub/internal/hubstorefakes/hook_store.go", Function: "LinkFederatedIdentity", Symbol: "LinkFederatedIdentity", Exemption: &MutationExemption{Kind: ExemptionTestFixture, Reason: "Test-only store wrapper package: no production code may import pkg/hub/internal/hubstorefakes, enforced by the hack/areadag testsupport rule.", Scope: "pkg/hub/internal/hubstorefakes"}},
+	{File: "pkg/hub/internal/hubstorefakes/hook_store.go", Function: "LinkPendingFederatedUser", Symbol: "LinkPendingFederatedUser", Exemption: &MutationExemption{Kind: ExemptionTestFixture, Reason: "Test-only store wrapper package: no production code may import pkg/hub/internal/hubstorefakes, enforced by the hack/areadag testsupport rule.", Scope: "pkg/hub/internal/hubstorefakes"}},
+	{File: "pkg/hub/internal/hubstorefakes/hook_store.go", Function: "RevokeAgentCredentialsByAgent", Symbol: "RevokeAgentCredentialsByAgent", Exemption: &MutationExemption{Kind: ExemptionTestFixture, Reason: "Test-only store wrapper package: no production code may import pkg/hub/internal/hubstorefakes, enforced by the hack/areadag testsupport rule.", Scope: "pkg/hub/internal/hubstorefakes"}},
+	{File: "pkg/hub/internal/hubstorefakes/hook_store.go", Function: "RevokeAgentDelegationGrant", Symbol: "RevokeAgentDelegationGrant", Exemption: &MutationExemption{Kind: ExemptionTestFixture, Reason: "Test-only store wrapper package: no production code may import pkg/hub/internal/hubstorefakes, enforced by the hack/areadag testsupport rule.", Scope: "pkg/hub/internal/hubstorefakes"}},
+	{File: "pkg/hub/internal/hubstorefakes/hook_store.go", Function: "UpdateGroup", Symbol: "UpdateGroup", Exemption: &MutationExemption{Kind: ExemptionTestFixture, Reason: "Test-only store wrapper package: no production code may import pkg/hub/internal/hubstorefakes, enforced by the hack/areadag testsupport rule.", Scope: "pkg/hub/internal/hubstorefakes"}},
+	{File: "pkg/hub/internal/hubstorefakes/hook_store.go", Function: "UpdateUser", Symbol: "UpdateUser", Exemption: &MutationExemption{Kind: ExemptionTestFixture, Reason: "Test-only store wrapper package: no production code may import pkg/hub/internal/hubstorefakes, enforced by the hack/areadag testsupport rule.", Scope: "pkg/hub/internal/hubstorefakes"}},
 	{File: "pkg/store/storetest/domains_user_deletion.go", Function: "UserDeletionConformance", Symbol: "CreateUserAccessToken", Exemption: &MutationExemption{Kind: ExemptionInternalOnly, Reason: "Store test fixture: project-boundary token setup for the project leave revocation conformance", Scope: "pkg/store/storetest"}},
 	{File: "pkg/store/storetest/domains_user_deletion.go", Function: "UserDeletionConformance", Symbol: "RevokeUserAccessTokensForUserProject", Exemption: &MutationExemption{Kind: ExemptionInternalOnly, Reason: "Store test fixture: project leave token revocation conformance", Scope: "pkg/store/storetest"}},
 	{File: "pkg/store/storetest/domains_user_deletion.go", Function: "UserDeletionConformance", Symbol: "RevokeUserAccessTokensForUserProject", Exemption: &MutationExemption{Kind: ExemptionInternalOnly, Reason: "Store test fixture: project leave token revocation conformance, a second call revokes nothing", Scope: "pkg/store/storetest"}},

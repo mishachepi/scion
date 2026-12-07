@@ -31,12 +31,19 @@ import (
 
 // RecipientAuthority is an optional extension of Host for non-access-granting
 // read and review-access checks about a named principal (kind, ref) rather
-// than the caller of ctx: the send-time recipient warning (RecipientMayNotRead,
-// ptone/scion#4575), the open-review access filter (readableOpenReviews,
-// ptone/scion#7650), and the lost-access review-draft reaper
-// (ReapLostAccessReviewDrafts, ptone/scion#8475), where none of those
-// principals has a credential in a caller's request. Nothing built from it
-// ever grants access or serves content.
+// than the caller of ctx:
+//   - RecipientMayNotRead (ptone/scion#4575): send-time recipient warning;
+//   - readableOpenReviews (ptone/scion#7650): open-review access filter;
+//   - ReapLostAccessReviewDrafts (ptone/scion#8475): lost-access draft reaper;
+//   - classifyReviewer (ptone/scion#9296): reviewer eligibility classification
+//     for POST /review-requests (subject never escapes; any grant raise is
+//     gated separately by the caller's own adminAuthorityWith);
+//   - ReapReviewRequests (ptone/scion#9296): lost-access review-request reaper;
+//   - handleListReviewRequests (ptone/scion#9296): advisory reviewerCanReview
+//     on the publisher's review-requests list.
+//
+// None of those principals has a credential in a caller's request. Nothing
+// built from RecipientAuthority ever grants access or serves content.
 type RecipientAuthority interface {
 	// ResolveRecipient looks the principal up once, for every question
 	// one check asks about it. It returns a nil subject and no error for
@@ -196,6 +203,24 @@ func principalCanReview(ctx context.Context, subject RecipientSubject, a *Artifa
 		return false, rh.err
 	}
 	return access != accessNone, nil
+}
+
+// principalReadsHomeByRole reports whether a resolved named principal reads
+// artifact a through a role in a's home project (design §4.3 step 5c,
+// ptone/scion#5548). It evaluates Permits and Authorize for PermissionRead on
+// a.ScopeRef via recipientHost, never consulting artifact grants. A nil
+// subject answers (false, nil); any lookup error is returned so callers fail
+// closed.
+func principalReadsHomeByRole(ctx context.Context, subject RecipientSubject, a *Artifact) (bool, error) {
+	if subject == nil || a == nil || a.ScopeKind != ScopeKindProject || a.ScopeRef == "" {
+		return false, nil
+	}
+	rh := &recipientHost{subject: subject}
+	ok := rh.Authorize(ctx, a.ScopeRef, PermissionRead)
+	if rh.err != nil {
+		return false, rh.err
+	}
+	return ok, nil
 }
 
 // recipientHost is the Host canReadWith sees for a recipient check: its

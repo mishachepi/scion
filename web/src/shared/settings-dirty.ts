@@ -21,7 +21,8 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
  * The leaves of a payload, keyed by dotted path. Descent stops at a path that
  * is itself a koanf path of a section (so a list such as admin_emails, or a
  * map section such as runtimes, is one leaf) and at any value that is not a
- * plain object.
+ * plain object. Undefined-valued leaves are skipped the way JSON.stringify
+ * omits undefined object keys.
  */
 export function payloadLeaves(
   payload: Record<string, unknown>,
@@ -29,6 +30,7 @@ export function payloadLeaves(
 ): Map<string, Json> {
   const out = new Map<string, Json>();
   const walk = (value: unknown, path: string): void => {
+    if (path !== '' && value === undefined) return;
     if (path !== '' && (koanfPaths.has(path) || !isPlainObject(value))) {
       out.set(path, value);
       return;
@@ -77,16 +79,23 @@ function setAtPath(target: Record<string, unknown>, path: string, value: unknown
   if (last !== undefined) node[last] = value;
 }
 
-/** Stable JSON for comparison (object keys sorted at every level). */
+/**
+ * Stable JSON for comparison (object keys sorted at every level), matching
+ * JSON.stringify's treatment of undefined: undefined object keys are omitted
+ * and undefined array elements serialize as null.
+ */
 function stable(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(stable).join(',')}]`;
+  if (Array.isArray(value)) {
+    return `[${Array.from(value, (item) => (item === undefined ? 'null' : stable(item))).join(',')}]`;
+  }
   if (isPlainObject(value)) {
     return `{${Object.keys(value)
+      .filter((k) => value[k] !== undefined)
       .sort()
       .map((k) => `${JSON.stringify(k)}:${stable(value[k])}`)
       .join(',')}}`;
   }
-  return JSON.stringify(value ?? null);
+  return JSON.stringify(value);
 }
 
 /**
@@ -168,4 +177,91 @@ export function dirtySectionsPayload(
     if (typeof rev === 'number') expectedRevisions[s] = rev;
   }
   return { payload, sections, expectedRevisions };
+}
+
+/**
+ * DB-only top-level payload sections that have no `koanf_paths` in the schema
+ * registry (`GET /api/v1/admin/server-config/schema`), so their top-level key
+ * in a filtered payload is the section name itself.
+ */
+const DB_ONLY_PAYLOAD_SECTIONS: ReadonlySet<string> = new Set(['agent_limits', 'artifacts']);
+
+/**
+ * Filters a server-config PUT payload down to the dotted koanf keys/prefixes
+ * owned by the active page scope (`allowedKeys`).
+ *
+ * - Keeps any value whose dotted path matches an entry in `allowedKeys`
+ *   (exact match `path === key` or descendant `path.startsWith(key + '.')`).
+ * - Drops empty intermediate plain objects created by filtering out all of
+ *   their children, while preserving an explicit empty object at an allowed
+ *   key (e.g. `runtimes: {}`, `profiles: {}`, `harness_configs: {}`).
+ * - Filters `expected_revisions` so only sections that still have at least
+ *   one key in the filtered payload are included.
+ */
+export function filterPayloadToScope(
+  payload: Record<string, unknown>,
+  allowedKeys: readonly string[],
+  sectionKoanfPaths?: Record<string, readonly string[]> | null
+): Record<string, unknown> {
+  const exactOrPrefix = (path: string): boolean =>
+    allowedKeys.some((k) => path === k || path.startsWith(`${k}.`));
+  const hasDescendant = (path: string): boolean =>
+    allowedKeys.some((k) => k.startsWith(`${path}.`));
+
+  const filterObj = (
+    obj: Record<string, unknown>,
+    prefix: string
+  ): Record<string, unknown> | undefined => {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(obj)) {
+      if (prefix === '' && k === 'expected_revisions') continue;
+      if (v === undefined) continue;
+      const path = prefix === '' ? k : `${prefix}.${k}`;
+      if (exactOrPrefix(path)) {
+        out[k] = v;
+        continue;
+      }
+      if (hasDescendant(path) && isPlainObject(v)) {
+        const sub = filterObj(v, path);
+        if (sub && Object.keys(sub).length > 0) {
+          out[k] = sub;
+        }
+      }
+    }
+    return out;
+  };
+
+  const filtered = filterObj(payload, '') ?? {};
+
+  const rawRevs = payload.expected_revisions;
+  if (isPlainObject(rawRevs)) {
+    const keptSections = new Set<string>();
+    if (sectionKoanfPaths) {
+      const koanf = new Set(Object.values(sectionKoanfPaths).flat());
+      for (const leafPath of payloadLeaves(filtered, koanf).keys()) {
+        const sec = sectionOfPath(leafPath, sectionKoanfPaths);
+        if (sec) keptSections.add(sec);
+      }
+    }
+    // DB-only top-level sections have no KoanfPaths in the schema registry.
+    for (const topKey of Object.keys(filtered)) {
+      if (DB_ONLY_PAYLOAD_SECTIONS.has(topKey)) {
+        keptSections.add(topKey);
+      }
+    }
+    const filteredRevs: Record<string, number> = {};
+    for (const [sec, rev] of Object.entries(rawRevs as Record<string, number>)) {
+      if (
+        keptSections.has(sec) ||
+        (!sectionKoanfPaths && allowedKeys.some((k) => k === sec || k.startsWith(`${sec}.`)))
+      ) {
+        filteredRevs[sec] = rev;
+      }
+    }
+    if (Object.keys(filteredRevs).length > 0) {
+      filtered.expected_revisions = filteredRevs;
+    }
+  }
+
+  return filtered;
 }

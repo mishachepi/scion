@@ -24,6 +24,8 @@
 
 import { describe, it, expect, beforeAll, afterEach } from 'vitest';
 
+import { NEVER_SUSPEND_FLAG, setFeatureFlag } from '../../utils/feature-flags.js';
+
 import type { AgentEditability } from '../../shared/types.js';
 import {
   EDIT_PHASES,
@@ -128,9 +130,14 @@ describe('the two groupings partition the field table', () => {
       it(`${phase}, by ${grouping}: every field is in exactly one section`, async () => {
         const el = await mount(phase, { grouping });
         const rendered = el.fields.map((f) => f.key);
-        // Every field of the table renders in edit mode (the identity picker
-        // is given), so the partition covers the whole table.
-        expect(rendered.sort()).toEqual(mod.AGENT_CONFIG_FIELDS.map((f) => f.key).sort());
+        // Every non-experiment-gated field of the table renders in edit mode
+        // (the identity picker is given), so the partition covers them all.
+        // suspendPolicy is gated on lifecycle.never_suspend (off by default).
+        expect(rendered.sort()).toEqual(
+          mod.AGENT_CONFIG_FIELDS.filter((f) => f.key !== 'suspendPolicy')
+            .map((f) => f.key)
+            .sort()
+        );
 
         const all = Array.from(sectionKeys(el).values()).flat();
         expect(all.sort()).toEqual([...rendered].sort());
@@ -659,6 +666,7 @@ const EDIT_CLEAR_SWEEP: Record<
   'config.telemetry': 'clear-null',
   autoExpose: 'undo',
   explicitTimezone: 'clear-empty',
+  suspendPolicy: 'editor',
   agentRole: 'not-saveable',
   messageMode: 'not-saveable',
   'config.auth_selectedType': 'clear-null',
@@ -705,72 +713,81 @@ describe('edit-mode Clear matches what the hub does with an empty value (field t
 
   for (const [key, kind] of Object.entries(EDIT_CLEAR_SWEEP)) {
     it(`${key}: ${kind}`, async () => {
-      const el = await mountStored();
-      const f = () => field(el, key);
-      const clearBtn = () => f().querySelector('sl-button.clear') as HTMLElement | null;
-      const def = mod.AGENT_CONFIG_FIELDS.find((d) => d.key === key)!;
-      switch (kind) {
-        case 'clear-null':
-        case 'clear-empty': {
-          expect(el.fieldSaveable(def)).toBe(true);
-          expect(clearBtn()).not.toBeNull();
-          expect(clearBtn()!.hasAttribute('disabled')).toBe(false);
-          clearBtn()!.click();
-          await el.updateComplete;
-          if (kind === 'clear-empty') {
-            expect(el.collectTopLevel()).toEqual({ explicitTimezone: '' });
-          } else {
-            const configKey = key.replace(/^config\./, '');
-            expect(el.collectConfigPatch()).toEqual({ [configKey]: null });
+      if (key === 'suspendPolicy') {
+        window.__SCION_FEATURES__ = { 'lifecycle.never_suspend': true };
+      }
+      try {
+        const el = await mountStored();
+        const f = () => field(el, key);
+        const clearBtn = () => f().querySelector('sl-button.clear') as HTMLElement | null;
+        const def = mod.AGENT_CONFIG_FIELDS.find((d) => d.key === key)!;
+        switch (kind) {
+          case 'clear-null':
+          case 'clear-empty': {
+            expect(el.fieldSaveable(def)).toBe(true);
+            expect(clearBtn()).not.toBeNull();
+            expect(clearBtn()!.hasAttribute('disabled')).toBe(false);
+            clearBtn()!.click();
+            await el.updateComplete;
+            if (kind === 'clear-empty') {
+              expect(el.collectTopLevel()).toEqual({ explicitTimezone: '' });
+            } else {
+              const configKey = key.replace(/^config\./, '');
+              expect(el.collectConfigPatch()).toEqual({ [configKey]: null });
+            }
+            break;
           }
-          break;
-        }
-        case 'clear-set': {
-          const box = f().querySelector('sl-checkbox.set') as HTMLInputElement;
-          expect(box.hasAttribute('checked')).toBe(true);
-          box.checked = false;
-          box.dispatchEvent(new Event('sl-change'));
-          await el.updateComplete;
-          expect(el.collectConfigPatch()).toEqual({ thinking_level: null });
-          break;
-        }
-        case 'replace-only': {
-          expect(el.fieldSaveable(def)).toBe(true);
-          expect(clearBtn()).toBeNull();
-          await typeInto(el, key, '');
-          expect(el.touchedKeys).not.toContain(key);
-          expect(el.collectConfigPatch()).toEqual({});
-          expect(el.collectTopLevel()).toEqual({});
-          break;
-        }
-        case 'undo': {
-          expect(clearBtn()).toBeNull();
-          if (key === 'autoExpose') {
-            const sel = f().querySelector('sl-select') as HTMLElement & { value: string };
-            sel.value = 'false';
-            sel.dispatchEvent(new Event('sl-change'));
-          } else {
-            const input = f().querySelector('.sub sl-input') as HTMLInputElement;
-            input.value = '2';
-            input.dispatchEvent(new Event('sl-input'));
+          case 'clear-set': {
+            const box = f().querySelector('sl-checkbox.set') as HTMLInputElement;
+            expect(box.hasAttribute('checked')).toBe(true);
+            box.checked = false;
+            box.dispatchEvent(new Event('sl-change'));
+            await el.updateComplete;
+            expect(el.collectConfigPatch()).toEqual({ thinking_level: null });
+            break;
           }
-          await el.updateComplete;
-          expect(clearBtn()).toBeNull();
-          const undo = f().querySelector('sl-button.undo') as HTMLElement;
-          expect(undo.textContent).toContain('Undo');
-          undo.click();
-          await el.updateComplete;
-          expect(el.touchedKeys).not.toContain(key);
-          break;
+          case 'replace-only': {
+            expect(el.fieldSaveable(def)).toBe(true);
+            expect(clearBtn()).toBeNull();
+            await typeInto(el, key, '');
+            expect(el.touchedKeys).not.toContain(key);
+            expect(el.collectConfigPatch()).toEqual({});
+            expect(el.collectTopLevel()).toEqual({});
+            break;
+          }
+          case 'undo': {
+            expect(clearBtn()).toBeNull();
+            if (key === 'autoExpose') {
+              const sel = f().querySelector('sl-select') as HTMLElement & { value: string };
+              sel.value = 'false';
+              sel.dispatchEvent(new Event('sl-change'));
+            } else {
+              const input = f().querySelector('.sub sl-input') as HTMLInputElement;
+              input.value = '2';
+              input.dispatchEvent(new Event('sl-input'));
+            }
+            await el.updateComplete;
+            expect(clearBtn()).toBeNull();
+            const undo = f().querySelector('sl-button.undo') as HTMLElement;
+            expect(undo.textContent).toContain('Undo');
+            undo.click();
+            await el.updateComplete;
+            expect(el.touchedKeys).not.toContain(key);
+            break;
+          }
+          case 'editor':
+            expect(el.fieldSaveable(def)).toBe(true);
+            expect(clearBtn()).toBeNull();
+            break;
+          case 'not-saveable':
+            expect(el.fieldSaveable(def)).toBe(false);
+            expect(clearBtn() === null || clearBtn()!.hasAttribute('disabled')).toBe(true);
+            break;
         }
-        case 'editor':
-          expect(el.fieldSaveable(def)).toBe(true);
-          expect(clearBtn()).toBeNull();
-          break;
-        case 'not-saveable':
-          expect(el.fieldSaveable(def)).toBe(false);
-          expect(clearBtn() === null || clearBtn()!.hasAttribute('disabled')).toBe(true);
-          break;
+      } finally {
+        if (key === 'suspendPolicy') {
+          delete window.__SCION_FEATURES__;
+        }
       }
     });
   }
@@ -859,6 +876,105 @@ describe('Resources: removing a stored value', () => {
       resources: { requests: { cpu: '1', memory: '2Gi' } },
     });
   });
+
+  // ptone/scion#6939: a broker with clearedFields but not
+  // clearedResourceSubfields sets clearNeedsReincarnate=false and
+  // subfieldClearUnsupported=true. Emptying every stored sub-field sends
+  // resources: null (a whole-key clear), which applies at the next start;
+  // only a partial removal waits for a reincarnation.
+  const clearedFieldsOnly = (phase: 'stopped' | 'running'): AgentEditability =>
+    hubEditability(phase, {
+      'config.resources': {
+        tier: 'T1',
+        disposition: phase === 'running' ? 'held' : 'now',
+        subfieldClearUnsupported: true,
+      },
+    });
+
+  it('clearedFields-only broker (stopped): whole-key clear shows no reincarnation note', async () => {
+    const el = await mount('stopped', { values: stored }, clearedFieldsOnly('stopped'));
+    for (const name of ['requests.cpu', 'requests.memory', 'limits.cpu'])
+      await setSub(el, name, '');
+    expect(el.collectConfigPatch()).toEqual({ resources: null });
+    expect(note(el)).toBeNull();
+  });
+
+  it('clearedFields-only broker (running/held): whole-key clear shows no reincarnation note', async () => {
+    const el = await mount('stopped', { values: stored }, clearedFieldsOnly('stopped'));
+    for (const name of ['requests.cpu', 'requests.memory', 'limits.cpu'])
+      await setSub(el, name, '');
+    expect(el.collectConfigPatch()).toEqual({ resources: null });
+    el.editability = clearedFieldsOnly('running');
+    await el.updateComplete;
+    expect(field(el, 'config.resources').dataset.disposition).toBe('held');
+    expect(note(el)).toBeNull();
+  });
+
+  it('clearedFields-only broker (stopped): partial sub-field clear still shows reincarnation note', async () => {
+    const el = await mount('stopped', { values: stored }, clearedFieldsOnly('stopped'));
+    await setSub(el, 'limits.cpu', '');
+    expect(el.collectConfigPatch()).toEqual({
+      resources: { requests: { cpu: '1', memory: '2Gi' } },
+    });
+    expect(note(el)).not.toBeNull();
+    expect(note(el)!.textContent).toContain('reincarnation');
+  });
+
+  it('clearedFields-only broker (running/held): partial sub-field clear still shows reincarnation note', async () => {
+    const el = await mount('stopped', { values: stored }, clearedFieldsOnly('stopped'));
+    await setSub(el, 'limits.cpu', '');
+    el.editability = clearedFieldsOnly('running');
+    await el.updateComplete;
+    expect(field(el, 'config.resources').dataset.disposition).toBe('held');
+    expect(note(el)).not.toBeNull();
+    expect(note(el)!.textContent).toContain('holds the whole resources edit until a reincarnation');
+  });
+
+  it('clearedFields-only broker (stopped): emptying the only stored sub-field while setting another is a partial clear', async () => {
+    const el = await mount(
+      'stopped',
+      { values: { resources: { limits: { cpu: '4' } } } },
+      clearedFieldsOnly('stopped')
+    );
+    await setSub(el, 'limits.cpu', '');
+    expect(el.collectConfigPatch()).toEqual({ resources: null });
+    expect(note(el)).toBeNull();
+    await setSub(el, 'requests.cpu', '1');
+    expect(el.collectConfigPatch()).toEqual({ resources: { requests: { cpu: '1' } } });
+    expect(note(el)).not.toBeNull();
+    expect(note(el)!.textContent).toContain('reincarnation');
+  });
+
+  it('held whole-key clear on a broker without clearedFields shows reincarnation note', async () => {
+    const el = await mount('stopped', { values: stored }, unsupported);
+    for (const name of ['requests.cpu', 'requests.memory', 'limits.cpu'])
+      await setSub(el, name, '');
+    expect(el.collectConfigPatch()).toEqual({ resources: null });
+    el.editability = hubEditability('running', {
+      'config.resources': {
+        tier: 'T1',
+        disposition: 'held',
+        clearNeedsReincarnate: true,
+        subfieldClearUnsupported: true,
+      },
+    });
+    await el.updateComplete;
+    expect(field(el, 'config.resources').dataset.disposition).toBe('held');
+    expect(note(el)).not.toBeNull();
+    expect(note(el)!.textContent).toContain('holds the whole resources edit until a reincarnation');
+  });
+
+  it('unprovisioned agent (neither flag set) shows no note for whole or partial clear', async () => {
+    const unprovisioned = hubEditability('created', {
+      'config.resources': { tier: 'T1', disposition: 'now' },
+    });
+    const el = await mount('created', { values: stored }, unprovisioned);
+    await setSub(el, 'limits.cpu', '');
+    expect(note(el)).toBeNull();
+    for (const name of ['requests.cpu', 'requests.memory']) await setSub(el, name, '');
+    expect(el.collectConfigPatch()).toEqual({ resources: null });
+    expect(note(el)).toBeNull();
+  });
 });
 
 describe('Clear on a field that only inherits', () => {
@@ -940,21 +1056,74 @@ describe('timezone in edit mode', () => {
 
   it('shows the pin; Clear unpins with ""', async () => {
     const el = await mount('stopped', {
-      editValues: { ...EDIT_VALUES, explicitTimezone: 'Europe/Berlin' },
+      editValues: {
+        ...EDIT_VALUES,
+        explicitTimezone: 'Europe/Berlin',
+        resolvedTimezone: 'Europe/Berlin',
+        timezoneSource: 'explicit',
+      },
     });
     expect(picker(el).value).toBe('Europe/Berlin');
+    expect(picker(el).getAttribute('placeholder')).toBe('Europe/Berlin');
     await clickClear(el, 'explicitTimezone');
     expect(el.collectTopLevel()).toEqual({ explicitTimezone: '' });
+    expect(picker(el).getAttribute('placeholder')).toBe(
+      'Unpinned — Not pinned: resolved at start from a TZ setting (user, project, hub or broker), then the hub default, then UTC'
+    );
   });
 
-  it('an unpinned agent shows how the zone is resolved, and nothing to clear', async () => {
+  it('an unpinned agent without resolved timezone fields shows how the zone is resolved, and nothing to clear', async () => {
     const el = await mount('stopped');
     expect(picker(el).value).toBe('');
-    expect(picker(el).getAttribute('placeholder')).toContain('Not pinned');
+    expect(picker(el).getAttribute('placeholder')).toBe(
+      'Not pinned: resolved at start from a TZ setting (user, project, hub or broker), then the hub default, then UTC'
+    );
     expect(
       field(el, 'explicitTimezone').querySelector('sl-button.clear')!.hasAttribute('disabled')
     ).toBe(true);
   });
+
+  it.each([
+    [
+      'America/New_York',
+      'hub-default',
+      'Not pinned: currently America/New_York (from hub default)',
+    ],
+    ['Europe/Lisbon', 'user', 'Not pinned: currently Europe/Lisbon (from user TZ setting)'],
+    ['Asia/Tokyo', 'project', 'Not pinned: currently Asia/Tokyo (from project TZ setting)'],
+    ['UTC', 'hub', 'Not pinned: currently UTC (from hub TZ setting)'],
+    ['Europe/Berlin', 'broker', 'Not pinned: currently Europe/Berlin (from broker TZ setting)'],
+    [
+      'Asia/Kathmandu',
+      'progeny',
+      'Not pinned: currently Asia/Kathmandu (from ancestor TZ setting)',
+    ],
+    ['', 'none', 'Not pinned: currently UTC (from image default)'],
+    ['Pacific/Auckland', 'template', 'Not pinned: currently Pacific/Auckland (from template)'],
+    ['UTC', 'toString', 'Not pinned: currently UTC (from toString)'],
+    ['UTC', undefined, 'Not pinned: currently UTC'],
+    [
+      '',
+      'user',
+      'Not pinned: resolved at start from a TZ setting (user, project, hub or broker), then the hub default, then UTC',
+    ],
+  ] as [string, string | undefined, string][])(
+    'an unpinned agent with resolvedTimezone=%j and timezoneSource=%j shows %j',
+    async (resolvedTimezone, timezoneSource, expected) => {
+      const el = await mount('stopped', {
+        editValues: {
+          ...EDIT_VALUES,
+          resolvedTimezone,
+          timezoneSource,
+        },
+      });
+      expect(picker(el).value).toBe('');
+      expect(picker(el).getAttribute('placeholder')).toBe(expected);
+      expect(
+        field(el, 'explicitTimezone').querySelector('sl-button.clear')!.hasAttribute('disabled')
+      ).toBe(true);
+    }
+  );
 
   it('labels a pin adopted from an earlier TZ setting', async () => {
     const el = await mount('running', {
@@ -1059,5 +1228,75 @@ describe('GCP identity in edit mode', () => {
     };
     expect(select.value).toBe('');
     expect(el.collectTopLevel()).toEqual({});
+  });
+});
+
+describe('edit layout', () => {
+  it('renders each section as a card whose fields sit in a .fields grid', async () => {
+    const el = await mount('running');
+    const sections = Array.from(el.shadowRoot!.querySelectorAll<HTMLElement>('section.group'));
+    expect(sections.length).toBeGreaterThan(0);
+    for (const section of sections) {
+      expect(section.classList.contains('card')).toBe(true);
+      const grid = section.querySelector(':scope > .fields');
+      expect(grid).not.toBeNull();
+      expect(grid!.querySelectorAll('.field').length).toBeGreaterThan(0);
+    }
+  });
+
+  it('tags each field with its control so long controls can span the grid row', async () => {
+    const el = await mount('running');
+    expect(field(el, 'name').dataset.control).toBe('name');
+    expect(el.shadowRoot!.querySelector('.field[data-control="env"]')).not.toBeNull();
+  });
+
+  it('renders the timezone picker and GCP identity select at the small size, like the other inputs', async () => {
+    const el = await mount('running');
+    const picker = el.shadowRoot!.querySelector(
+      '.field[data-control="timezone"] scion-timezone-picker'
+    );
+    expect(picker).not.toBeNull();
+    expect(picker!.getAttribute('size')).toBe('small');
+    expect(el.shadowRoot!.querySelector('#input-gcp_identity')!.getAttribute('size')).toBe('small');
+  });
+
+  it('renders the never-suspend checkbox at the small size', async () => {
+    const prev = window.__SCION_FEATURES__;
+    setFeatureFlag(NEVER_SUSPEND_FLAG, true);
+    try {
+      const el = await mount('running');
+      const toggle = el.shadowRoot!.querySelector('[data-testid="suspend-policy-toggle"]');
+      expect(toggle).not.toBeNull();
+      expect(toggle!.getAttribute('size')).toBe('small');
+    } finally {
+      window.__SCION_FEATURES__ = prev;
+    }
+  });
+
+  it('renders the service account select at the small size', async () => {
+    const gcpIdentity = new GcpIdentityState();
+    gcpIdentity.gcpServiceAccounts = [
+      {
+        id: 'sa-1',
+        scope: 'project',
+        scopeId: 'proj-1',
+        email: 'sa-1@example.com',
+        projectId: 'gcp-proj',
+        displayName: '',
+        defaultScopes: [],
+        verified: true,
+        verifiedAt: '2026-01-01T00:00:00Z',
+        createdBy: 'user-1',
+        createdAt: '2026-01-01T00:00:00Z',
+      },
+    ];
+    gcpIdentity.gcpMetadataMode = 'assign';
+    gcpIdentity.gcpIdentityUserSet = true;
+    const el = await mount('created', { gcpIdentity });
+    const select = el.shadowRoot!.querySelector(
+      '.field[data-key="gcp_identity.service_account"] sl-select'
+    );
+    expect(select).not.toBeNull();
+    expect(select!.getAttribute('size')).toBe('small');
   });
 });

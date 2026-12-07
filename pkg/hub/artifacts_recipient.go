@@ -25,23 +25,39 @@ import (
 	"github.com/go-jose/go-jose/v4/jwt"
 )
 
-// Send-time recipient warning (ptone/scion#4575), open-review access filter
-// (ptone/scion#7650), and lost-access review-draft reaper (ptone/scion#8475):
-// the hub side of artifacts.RecipientAuthority.
+// Non-access-granting named-principal checks — the hub side of
+// artifacts.RecipientAuthority. Allowed callers (pinned in
+// pkg/hub/message_artifacts_recipient_test.go):
+//   - RecipientMayNotRead (ptone/scion#4575): send-time warning when a message
+//     recipient may not be able to read an attached artifact.
+//   - readableOpenReviews (ptone/scion#7650): filters open review sessions to
+//     reviewers who can still read the artifact.
+//   - ReapLostAccessReviewDrafts (ptone/scion#8475): deletes saved review
+//     drafts whose author no longer has review access (definitive deny only).
+//   - classifyReviewer (ptone/scion#9296, ptone/scion#5548): classifies a
+//     requested reviewer as unavailable, can-review, needs-raise,
+//     needs-bounded, or cannot-review; never grants access itself. Any raised
+//     grant is written separately under the requester's own adminAuthorityWith.
+//     A needs-bounded classification leads to a bounded review grant
+//     (CreatedByRef = BoundedReviewCreator) under the owning-agent check, which
+//     stays safe only because grantAllows re-checks host.Authorize(read) in the
+//     home project at every use (so the role gate must not be removed).
+//   - ReapReviewRequests (ptone/scion#9296): expires open review requests on a
+//     definitive deny (lookup errors leave the request open).
+//   - handleListReviewRequests (ptone/scion#9296): computes advisory
+//     reviewerCanReview on the publisher's review-requests list.
 //
-// These methods answer for a NAMED principal (the direct recipient of a
-// message, a reviewer with a recorded review session, or a reviewer with a
-// saved review draft), not for the caller of ctx. They are NON-ACCESS-GRANTING:
-// nothing here ever grants access, serves content, or is consulted by any read
-// route; besides advisory warnings and filtering, a recipient check may also
-// withhold or remove the principal's own data on a definitive deny. The
-// identity ResolveRecipient builds (recipientIdentity) is used only as the
-// subject of policy reads (CheckAccess, the delegation chain walk and the
-// agent scope check, all run under maskAllAuthzMemo) and never enters a
-// context, so it can never be taken for the caller: the artifact service
-// learns its caller only from ctx (artifactHost.Principal), which still
-// refuses every in-process identity. TestRecipientIdentityNeverEntersAContext
-// pins that.
+// These methods answer for a NAMED principal, not for the caller of ctx. They
+// are NON-ACCESS-GRANTING: nothing here ever grants access, serves content, or
+// is consulted by any read route; besides advisory warnings, status badges, and
+// filtering, a recipient check may also withhold or remove the principal's own
+// data on a definitive deny. The identity ResolveRecipient builds
+// (recipientIdentity) is used only as the subject of policy reads (CheckAccess,
+// the delegation chain walk and the agent scope check, all run under
+// maskAllAuthzMemo) and never enters a context, so it can never be taken for
+// the caller: the artifact service learns its caller only from ctx
+// (artifactHost.Principal), which still refuses every in-process identity.
+// TestRecipientIdentityNeverEntersAContext pins that.
 
 var _ artifacts.RecipientAuthority = (*artifactHost)(nil)
 
@@ -158,13 +174,13 @@ func (h *artifactHost) recipientIdentity(ctx context.Context, kind, ref string) 
 		if err != nil {
 			return nil, err
 		}
-		if user == nil || user.Status != store.UserStatusActive {
+		if !userAccountActive(user) {
 			return nil, nil
 		}
 		if testFixtureRejection(user, h.server.testIdentities.enabled, h.server.testIdentities.clock()) != "" {
 			return nil, nil
 		}
-		if user.ID == DevUserID && !h.server.authzService.devLocalAuthorityEnabled() {
+		if user.ID == DevUserID && !h.server.authzService.DevLocalAuthorityEnabled() {
 			return nil, nil
 		}
 		return NewAuthenticatedUser(user.ID, user.Email, user.DisplayName, user.Role, "api"), nil
@@ -180,7 +196,7 @@ func (h *artifactHost) recipientIdentity(ctx context.Context, kind, ref string) 
 			return nil, nil
 		}
 		authz := h.server.authzService
-		scopes, err := authz.ceilingFilteredAgentScopes(maskAllAuthzMemo(ctx), agent, authz.mintCandidateScopes(agent))
+		scopes, err := authz.CeilingFilteredAgentScopes(maskAllAuthzMemo(ctx), agent, authz.MintCandidateScopes(agent))
 		if err != nil {
 			if _, structural := ceilingDenyCauseForError(err); structural {
 				return nil, nil

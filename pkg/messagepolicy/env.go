@@ -26,29 +26,79 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/celengine"
 	"github.com/GoogleCloudPlatform/scion/pkg/ruleengine"
+	"github.com/GoogleCloudPlatform/scion/pkg/systemone/spec"
 )
 
 // Consumer and environment identifiers (consumer design §5.4, brief §§1, 1a).
 const (
 	ConsumerName       = "message_policy"
+	TestConsumerName   = "message_policy_test"
 	EnvironmentName    = "message_policy"
 	EnvironmentVersion = 1
 
-	// KindViolation is the boolean rule projection slot for violation_rule.
-	KindViolation ruleengine.Kind = "violation"
+	// SyntheticDialectName is the consumer-local IO dialect used exclusively by
+	// /test for synthetic per-step judgments (P4+P5 §1.5). It is admitted only
+	// for TestConsumerName, never for ConsumerName or trigger consumers.
+	SyntheticDialectName = "system_one_synthetic"
+
+	// ChainEnvironmentName and ChainEnvironmentVersion identify the v2 CEL
+	// environment for ordered rule-chain policies (SP1 §1.2, Amendment A1 §5).
+	// It omits the legacy top-level judgment_* names and exposes `chain` as
+	// map(string, dyn) keyed by earlier judgment step id.
+	ChainEnvironmentName    = "message_policy_chain"
+	ChainEnvironmentVersion = 2
+
+	// KindJudgments is the multi-question System One projection slot for judgment steps.
+	KindJudgments ruleengine.Kind = ruleengine.Kind(spec.KindJudgments)
 )
 
-// Size and budget bounds (consumer design §§5.3, 5.4; brief §1).
+// Ordered rule-chain step constants and bounds (SP1 §1.2, F6).
 const (
-	MaxViolationRuleBytes = 4096
-	MaxSystemOneRuleBytes = 16384
-	MaxBodyBytes          = 16 * 1024
-	MaxTemplateBytes      = 1024
-	MaxPolicyNameLen      = 63
+	ChainVersion  = 1
+	MaxChainSteps = 8
+	MaxChainBytes = 64 * 1024
+
+	StepRoleGuard     = "guard"
+	StepRoleViolation = "violation"
+	StepRoleJudgment  = "judgment"
+
+	StepDialectCEL       = "cel"
+	StepDialectSystemOne = "system_one"
+
+	ChainSourceAuthored = "authored"
+)
+
+// Size and budget bounds (consumer design §§5.3, 5.4, 5.5; brief §1).
+const (
+	MaxViolationRuleBytes     = 4096
+	MaxSystemOneRuleBytes     = 16384
+	MaxBodyBytes              = 16 * 1024
+	MaxSystemOneEnvTotalBytes = 24 * 1024
+	MaxTemplateBytes          = 1024
+	MaxPolicyNameLen          = 63
 
 	// DefaultSendBudget caps aggregate CEL evaluation time across matching
 	// synchronous policies on a single outbound send (250 ms; brief §1).
 	DefaultSendBudget = 250 * time.Millisecond
+
+	// DefaultSystemOneSendBudget is the default synchronous per-send budget for
+	// System One judgment evaluation (consumer design §5.5, runtime-design §7.1).
+	DefaultSystemOneSendBudget = 1500 * time.Millisecond
+
+	// MaxSystemOneSendBudget is the hard ceiling on synchronous System One
+	// evaluation per send (consumer design §5.5, runtime-design §7.1).
+	MaxSystemOneSendBudget = 3 * time.Second
+)
+
+// System One content-environment field identifiers (consumer design §5.4).
+// Dynamic choice sets are intentionally omitted in v1 (deferred to M3 + PV8).
+const (
+	FieldMessageBody                      = "message.body"
+	FieldMessageType                      = "message.type"
+	FieldSenderSlug                       = "sender.slug"
+	FieldRecipientSlug                    = "recipient.slug"
+	FieldRecipientKind                    = "recipient.kind"
+	FieldConversationUnmentionedAgentSlug = "conversation.unmentioned_agent_slugs"
 )
 
 // Policy modes (consumer design §5.3).
@@ -73,14 +123,24 @@ const (
 
 // Failure reason codes produced or consumed by message_policy (consumer design §§5.3, 5.5, 5.8).
 const (
-	ReasonBodyTruncated          = "body_truncated"
-	ReasonBudgetExhausted        = "budget_exhausted"
-	ReasonPolicyCapExceeded      = "policy_cap_exceeded"
-	ReasonFactsUnavailable       = "facts_unavailable"
-	ReasonCompileError           = "compile_error"
-	ReasonUninitializedProgram   = "uninitialized_program"
-	ReasonInvalidCompiledProgram = "invalid_compiled_program"
-	ReasonUnsupportedDialect     = "unsupported_dialect"
+	ReasonBodyTruncated               = "body_truncated"
+	ReasonBudgetExhausted             = "budget_exhausted"
+	ReasonPolicyCapExceeded           = "policy_cap_exceeded"
+	ReasonFactsUnavailable            = "facts_unavailable"
+	ReasonCompileError                = "compile_error"
+	ReasonUninitializedProgram        = "uninitialized_program"
+	ReasonInvalidCompiledProgram      = "invalid_compiled_program"
+	ReasonUnsupportedDialect          = "unsupported_dialect"
+	ReasonChainDisabled               = "chain_disabled"
+	ReasonChainUnsupported            = "chain_unsupported"
+	ReasonSystemOneCapExceeded        = "system_one_cap_exceeded"
+	ReasonAdmittedInputKeyUnavailable = "admitted_input_key_unavailable"
+
+	// U3 verdict_mapping uncertain reasons (P4+P5 §1.2). These resolve through
+	// on_uncertain and are NOT on_failed_reasons keys.
+	ReasonMappingNotApplicable = "mapping_not_applicable"
+	ReasonMetricUnavailable    = "metric_unavailable"
+	ReasonBelowFloor           = "below_floor"
 )
 
 // Outbound message hook surfaces (consumer design §§5.2, 5.3).
@@ -95,12 +155,18 @@ const (
 	SurfaceMentionDelivery     = "mention_delivery"
 )
 
-// Env returns the load-bearing message_policy v1 CEL Environment declaration
-// (consumer design §5.4).
-func Env() celengine.Environment {
+// DefaultLimits returns the CEL ceiling Limits used by message_policy.
+func DefaultLimits() celengine.Limits {
+	return celengine.DefaultLimits()
+}
+
+// ChainEnv returns the message_policy_chain v2 CEL Environment declaration
+// (SP1 §1.2, Amendment A1 §5). Reserved legacy judgment_* names are excluded;
+// earlier judgment outputs are exposed under `chain` as map(string, dyn).
+func ChainEnv() celengine.Environment {
 	return celengine.Environment{
-		Name:    EnvironmentName,
-		Version: EnvironmentVersion,
+		Name:    ChainEnvironmentName,
+		Version: ChainEnvironmentVersion,
 		Variables: []celengine.Variable{
 			{Name: "surface", Type: celengine.String()},
 			{Name: "sender", Type: celengine.Map(celengine.String(), celengine.String())},
@@ -109,33 +175,86 @@ func Env() celengine.Environment {
 			{Name: "mentioned_agent_ids", Type: celengine.List(celengine.String())},
 			{Name: "mentioned_user_ids", Type: celengine.List(celengine.String())},
 			{Name: "conversation", Type: celengine.Map(celengine.String(), celengine.Dyn())},
-			{Name: "judgment_flags", Type: celengine.Map(celengine.String(), celengine.Bool())},
-			{Name: "judgment_labels", Type: celengine.Map(celengine.String(), celengine.String())},
-			{Name: "judgment_scores", Type: celengine.Map(celengine.String(), celengine.Double())},
+			{Name: "chain", Type: celengine.Map(celengine.String(), celengine.Dyn())},
 		},
 		Extensions: []celengine.Extension{celengine.ExtensionStrings},
 		Macros:     celengine.MacrosStandard,
 	}
 }
 
-// DefaultLimits returns the CEL ceiling Limits used by message_policy.
-func DefaultLimits() celengine.Limits {
-	return celengine.DefaultLimits()
+// NewChainCELEngine constructs the message_policy_chain v2 *celengine.Engine
+// with DefaultLimits and DefaultCacheConfig for registration on the Hub's
+// shared CELDialect.
+func NewChainCELEngine() (*celengine.Engine, error) {
+	return celengine.New(ChainEnv(), DefaultLimits(), celengine.DefaultCacheConfig())
 }
 
-// NewCELEngine constructs the message_policy *celengine.Engine with DefaultLimits
-// and DefaultCacheConfig for registration on the Hub's shared CELDialect.
-func NewCELEngine() (*celengine.Engine, error) {
-	return celengine.New(Env(), DefaultLimits(), celengine.DefaultCacheConfig())
+// ChainStepEnvironmentRef returns the ruleengine.EnvironmentRef for compiling
+// boolean guard/violation step expressions against the message_policy_chain
+// v2 CEL environment.
+func ChainStepEnvironmentRef() ruleengine.EnvironmentRef {
+	return ruleengine.EnvironmentRef{
+		Consumer:     ConsumerName,
+		Name:         ChainEnvironmentName,
+		MaxRuleBytes: MaxViolationRuleBytes,
+		ResultType:   celengine.Bool(),
+	}
 }
 
-// ViolationEnvironmentRef returns the ruleengine.EnvironmentRef for compiling
-// boolean violation_rule expressions against the message_policy environment.
-func ViolationEnvironmentRef() ruleengine.EnvironmentRef {
+// SystemOneContentEnv returns the message_policy v1 System One
+// ContentEnvironment declaration (consumer design §5.4).
+func SystemOneContentEnv() spec.ContentEnvironment {
+	return spec.ContentEnvironment{
+		Name:    EnvironmentName,
+		Version: EnvironmentVersion,
+		Fields: []spec.FieldDecl{
+			{
+				Name:     FieldMessageBody,
+				Kind:     spec.FieldKindText,
+				MaxBytes: MaxBodyBytes,
+				Trust:    spec.TrustUntrusted,
+			},
+			{
+				Name:     FieldMessageType,
+				Kind:     spec.FieldKindText,
+				MaxBytes: 64,
+				Trust:    spec.TrustUntrusted,
+			},
+			{
+				Name:     FieldSenderSlug,
+				Kind:     spec.FieldKindText,
+				MaxBytes: 128,
+				Trust:    spec.TrustTrusted,
+			},
+			{
+				Name:     FieldRecipientSlug,
+				Kind:     spec.FieldKindText,
+				MaxBytes: 128,
+				Trust:    spec.TrustTrusted,
+			},
+			{
+				Name:     FieldRecipientKind,
+				Kind:     spec.FieldKindText,
+				MaxBytes: 16,
+				Trust:    spec.TrustTrusted,
+			},
+			{
+				Name:     FieldConversationUnmentionedAgentSlug,
+				Kind:     spec.FieldKindText,
+				MaxBytes: 2048,
+				Trust:    spec.TrustTrusted,
+			},
+		},
+		MaxTotalBytes: MaxSystemOneEnvTotalBytes,
+	}
+}
+
+// SystemOneEnvironmentRef returns the ruleengine.EnvironmentRef for compiling
+// System One judgment rules against the message_policy content environment.
+func SystemOneEnvironmentRef() ruleengine.EnvironmentRef {
 	return ruleengine.EnvironmentRef{
 		Consumer:     ConsumerName,
 		Name:         EnvironmentName,
-		MaxRuleBytes: MaxViolationRuleBytes,
-		ResultType:   celengine.Bool(),
+		MaxRuleBytes: MaxSystemOneRuleBytes,
 	}
 }

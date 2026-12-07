@@ -432,6 +432,66 @@ func (_u *HarnessConfigUpdate) ClearSourceURL() *HarnessConfigUpdate {
 	return _u
 }
 
+// SetSourceCommit sets the "source_commit" field.
+func (_u *HarnessConfigUpdate) SetSourceCommit(v string) *HarnessConfigUpdate {
+	_u.mutation.SetSourceCommit(v)
+	return _u
+}
+
+// SetNillableSourceCommit sets the "source_commit" field if the given value is not nil.
+func (_u *HarnessConfigUpdate) SetNillableSourceCommit(v *string) *HarnessConfigUpdate {
+	if v != nil {
+		_u.SetSourceCommit(*v)
+	}
+	return _u
+}
+
+// ClearSourceCommit clears the value of the "source_commit" field.
+func (_u *HarnessConfigUpdate) ClearSourceCommit() *HarnessConfigUpdate {
+	_u.mutation.ClearSourceCommit()
+	return _u
+}
+
+// SetManagedBy sets the "managed_by" field.
+func (_u *HarnessConfigUpdate) SetManagedBy(v string) *HarnessConfigUpdate {
+	_u.mutation.SetManagedBy(v)
+	return _u
+}
+
+// SetNillableManagedBy sets the "managed_by" field if the given value is not nil.
+func (_u *HarnessConfigUpdate) SetNillableManagedBy(v *string) *HarnessConfigUpdate {
+	if v != nil {
+		_u.SetManagedBy(*v)
+	}
+	return _u
+}
+
+// ClearManagedBy clears the value of the "managed_by" field.
+func (_u *HarnessConfigUpdate) ClearManagedBy() *HarnessConfigUpdate {
+	_u.mutation.ClearManagedBy()
+	return _u
+}
+
+// SetAppSlug sets the "app_slug" field.
+func (_u *HarnessConfigUpdate) SetAppSlug(v string) *HarnessConfigUpdate {
+	_u.mutation.SetAppSlug(v)
+	return _u
+}
+
+// SetNillableAppSlug sets the "app_slug" field if the given value is not nil.
+func (_u *HarnessConfigUpdate) SetNillableAppSlug(v *string) *HarnessConfigUpdate {
+	if v != nil {
+		_u.SetAppSlug(*v)
+	}
+	return _u
+}
+
+// ClearAppSlug clears the value of the "app_slug" field.
+func (_u *HarnessConfigUpdate) ClearAppSlug() *HarnessConfigUpdate {
+	_u.mutation.ClearAppSlug()
+	return _u
+}
+
 // SetUpdated sets the "updated" field.
 func (_u *HarnessConfigUpdate) SetUpdated(v time.Time) *HarnessConfigUpdate {
 	_u.mutation.SetUpdated(v)
@@ -634,6 +694,24 @@ func (_u *HarnessConfigUpdate) sqlSave(ctx context.Context) (_node int, err erro
 	}
 	if _u.mutation.SourceURLCleared() {
 		_spec.ClearField(harnessconfig.FieldSourceURL, field.TypeString)
+	}
+	if value, ok := _u.mutation.SourceCommit(); ok {
+		_spec.SetField(harnessconfig.FieldSourceCommit, field.TypeString, value)
+	}
+	if _u.mutation.SourceCommitCleared() {
+		_spec.ClearField(harnessconfig.FieldSourceCommit, field.TypeString)
+	}
+	if value, ok := _u.mutation.ManagedBy(); ok {
+		_spec.SetField(harnessconfig.FieldManagedBy, field.TypeString, value)
+	}
+	if _u.mutation.ManagedByCleared() {
+		_spec.ClearField(harnessconfig.FieldManagedBy, field.TypeString)
+	}
+	if value, ok := _u.mutation.AppSlug(); ok {
+		_spec.SetField(harnessconfig.FieldAppSlug, field.TypeString, value)
+	}
+	if _u.mutation.AppSlugCleared() {
+		_spec.ClearField(harnessconfig.FieldAppSlug, field.TypeString)
 	}
 	if value, ok := _u.mutation.Updated(); ok {
 		_spec.SetField(harnessconfig.FieldUpdated, field.TypeTime, value)
@@ -1062,6 +1140,66 @@ func (_u *HarnessConfigUpdateOne) ClearSourceURL() *HarnessConfigUpdateOne {
 	return _u
 }
 
+// SetSourceCommit sets the "source_commit" field.
+func (_u *HarnessConfigUpdateOne) SetSourceCommit(v string) *HarnessConfigUpdateOne {
+	_u.mutation.SetSourceCommit(v)
+	return _u
+}
+
+// SetNillableSourceCommit sets the "source_commit" field if the given value is not nil.
+func (_u *HarnessConfigUpdateOne) SetNillableSourceCommit(v *string) *HarnessConfigUpdateOne {
+	if v != nil {
+		_u.SetSourceCommit(*v)
+	}
+	return _u
+}
+
+// ClearSourceCommit clears the value of the "source_commit" field.
+func (_u *HarnessConfigUpdateOne) ClearSourceCommit() *HarnessConfigUpdateOne {
+	_u.mutation.ClearSourceCommit()
+	return _u
+}
+
+// SetManagedBy sets the "managed_by" field.
+func (_u *HarnessConfigUpdateOne) SetManagedBy(v string) *HarnessConfigUpdateOne {
+	_u.mutation.SetManagedBy(v)
+	return _u
+}
+
+// SetNillableManagedBy sets the "managed_by" field if the given value is not nil.
+func (_u *HarnessConfigUpdateOne) SetNillableManagedBy(v *string) *HarnessConfigUpdateOne {
+	if v != nil {
+		_u.SetManagedBy(*v)
+	}
+	return _u
+}
+
+// ClearManagedBy clears the value of the "managed_by" field.
+func (_u *HarnessConfigUpdateOne) ClearManagedBy() *HarnessConfigUpdateOne {
+	_u.mutation.ClearManagedBy()
+	return _u
+}
+
+// SetAppSlug sets the "app_slug" field.
+func (_u *HarnessConfigUpdateOne) SetAppSlug(v string) *HarnessConfigUpdateOne {
+	_u.mutation.SetAppSlug(v)
+	return _u
+}
+
+// SetNillableAppSlug sets the "app_slug" field if the given value is not nil.
+func (_u *HarnessConfigUpdateOne) SetNillableAppSlug(v *string) *HarnessConfigUpdateOne {
+	if v != nil {
+		_u.SetAppSlug(*v)
+	}
+	return _u
+}
+
+// ClearAppSlug clears the value of the "app_slug" field.
+func (_u *HarnessConfigUpdateOne) ClearAppSlug() *HarnessConfigUpdateOne {
+	_u.mutation.ClearAppSlug()
+	return _u
+}
+
 // SetUpdated sets the "updated" field.
 func (_u *HarnessConfigUpdateOne) SetUpdated(v time.Time) *HarnessConfigUpdateOne {
 	_u.mutation.SetUpdated(v)
@@ -1294,6 +1432,24 @@ func (_u *HarnessConfigUpdateOne) sqlSave(ctx context.Context) (_node *HarnessCo
 	}
 	if _u.mutation.SourceURLCleared() {
 		_spec.ClearField(harnessconfig.FieldSourceURL, field.TypeString)
+	}
+	if value, ok := _u.mutation.SourceCommit(); ok {
+		_spec.SetField(harnessconfig.FieldSourceCommit, field.TypeString, value)
+	}
+	if _u.mutation.SourceCommitCleared() {
+		_spec.ClearField(harnessconfig.FieldSourceCommit, field.TypeString)
+	}
+	if value, ok := _u.mutation.ManagedBy(); ok {
+		_spec.SetField(harnessconfig.FieldManagedBy, field.TypeString, value)
+	}
+	if _u.mutation.ManagedByCleared() {
+		_spec.ClearField(harnessconfig.FieldManagedBy, field.TypeString)
+	}
+	if value, ok := _u.mutation.AppSlug(); ok {
+		_spec.SetField(harnessconfig.FieldAppSlug, field.TypeString, value)
+	}
+	if _u.mutation.AppSlugCleared() {
+		_spec.ClearField(harnessconfig.FieldAppSlug, field.TypeString)
 	}
 	if value, ok := _u.mutation.Updated(); ok {
 		_spec.SetField(harnessconfig.FieldUpdated, field.TypeTime, value)

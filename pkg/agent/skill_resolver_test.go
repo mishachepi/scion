@@ -634,7 +634,7 @@ func localSkillsForTest(t *testing.T, agentHome, skillsDir string) []SkillResolu
 		t.Fatal(err)
 	}
 	defer func() { _ = home.Close() }()
-	entries, err := homeLocalSkills(home, skillsDir, nil)
+	entries, err := homeLocalSkills(home, skillsDir, nil, nil)
 	if err != nil {
 		t.Fatalf("homeLocalSkills: %v", err)
 	}
@@ -1289,4 +1289,62 @@ func TestDownloadSkillFile_BodyReadErrorIsDownloadFailure(t *testing.T) {
 	if strings.Contains(err.Error(), "sig=x") || strings.Contains(err.Error(), "/signed/") {
 		t.Errorf("error quotes the download URL: %v", err)
 	}
+}
+
+// TestDownloadSkillFile_LocalWriteError checks that a local write error
+// during a skill file download or pre-fetched content write returns
+// "failed to write file" and maps to skillInstallFailedOnBroker as the public
+// reason rather than a download-read error (ptone/scion#5713).
+func TestDownloadSkillFile_LocalWriteError(t *testing.T) {
+	if _, err := os.Stat("/dev/full"); err != nil {
+		t.Skip("/dev/full unavailable on this platform")
+	}
+
+	t.Run("downloadSkillFile", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte("# Skill content"))
+		}))
+		defer srv.Close()
+
+		origTransport := skillDownloadTransport
+		skillDownloadTransport = srv.Client().Transport
+		defer func() { skillDownloadTransport = origTransport }()
+
+		dest := filepath.Join(t.TempDir(), "SKILL.md")
+		if err := os.Symlink("/dev/full", dest); err != nil {
+			t.Fatalf("symlink /dev/full: %v", err)
+		}
+
+		err := downloadSkillFile(context.Background(), srv.URL+"/signed/file?sig=secret", dest, defaultMaxFileSize, gitHubCredential{})
+		if err == nil {
+			t.Fatal("expected a write error writing to /dev/full")
+		}
+		if !strings.Contains(err.Error(), "failed to write file") {
+			t.Errorf("err = %q, want it to contain %q", err.Error(), "failed to write file")
+		}
+		if got, want := publicInstallReason(err), skillInstallFailedOnBroker; got != want {
+			t.Errorf("public reason = %q, want %q", got, want)
+		}
+		if strings.Contains(err.Error(), "sig=secret") || strings.Contains(err.Error(), "/signed/") {
+			t.Errorf("error quotes the download URL: %v", err)
+		}
+	})
+
+	t.Run("writeSkillFileContent", func(t *testing.T) {
+		dest := filepath.Join(t.TempDir(), "SKILL.md")
+		if err := os.Symlink("/dev/full", dest); err != nil {
+			t.Fatalf("symlink /dev/full: %v", err)
+		}
+
+		err := writeSkillFileContent([]byte("# Pre-fetched skill content"), dest)
+		if err == nil {
+			t.Fatal("expected a write error writing to /dev/full")
+		}
+		if !strings.Contains(err.Error(), "failed to write file") {
+			t.Errorf("err = %q, want it to contain %q", err.Error(), "failed to write file")
+		}
+		if got, want := publicInstallReason(err), skillInstallFailedOnBroker; got != want {
+			t.Errorf("public reason = %q, want %q", got, want)
+		}
+	})
 }

@@ -541,7 +541,7 @@ func TestMaintenanceBreakGlass_ByMode(t *testing.T) {
 		workstation bool
 		wantEnabled bool
 	}{
-		{"workstation: startup admin mode wins", true, true},
+		{"workstation: DB row wins", true, false},
 		{"hosted: DB row wins", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -549,7 +549,6 @@ func TestMaintenanceBreakGlass_ByMode(t *testing.T) {
 			srv, _, ops := newSQLiteHubInMode(t, tc.workstation, map[string]string{
 				"maintenance": `{"admin_mode":false,"maintenance_message":"from db"}`,
 			})
-			// As at startup with SCION_SERVER_ADMIN_MODE=true.
 			srv.config.AdminMode = true
 			srv.maintenance = NewMaintenanceState(true, "")
 			ApplyMaintenanceFromSnapshot(srv, ops.Snapshot()) // as initOperationalSettings does
@@ -574,8 +573,8 @@ func TestMaintenanceBreakGlass_ByMode(t *testing.T) {
 			if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
 				t.Fatal(err)
 			}
-			if got.Enabled != tc.wantEnabled || got.BreakGlass != tc.workstation {
-				t.Errorf("GET = %+v, want enabled=%v break_glass=%v", got, tc.wantEnabled, tc.workstation)
+			if got.Enabled != tc.wantEnabled || got.BreakGlass {
+				t.Errorf("GET = %+v, want enabled=%v break_glass=false", got, tc.wantEnabled)
 			}
 		})
 	}
@@ -607,9 +606,9 @@ func TestWorkstation_PutServerConfig_ClearsLayer1Values(t *testing.T) {
 	}
 }
 
-// During a workstation break-glass with an existing row, a
-// message-only PUT keeps the row's admin_mode (false), so the hub leaves
-// maintenance once restarted without the break-glass; live state stays on.
+// On DB tier (workstation and hosted alike), the DB maintenance row wins over
+// startup config: a message-only PUT keeps the row's admin_mode (false) in
+// both the DB row and live state.
 func TestMaintenanceBreakGlass_MessagePutKeepsRowAdminMode(t *testing.T) {
 	tempSettingsHome(t)
 	srv, st, ops := newSQLiteHubInMode(t, true, map[string]string{
@@ -626,13 +625,13 @@ func TestMaintenanceBreakGlass_MessagePutKeepsRowAdminMode(t *testing.T) {
 	}
 	_, doc := hubSettingDocMap(t, st, "maintenance")
 	if v, _ := doc["admin_mode"].(bool); v {
-		t.Errorf("row admin_mode = true; a message-only PUT must not copy the break-glass into the row")
+		t.Errorf("row admin_mode = true; a message-only PUT must keep the row's admin_mode=false")
 	}
 	if doc["maintenance_message"] != "upgrading" {
 		t.Errorf("row message = %v, want upgrading", doc["maintenance_message"])
 	}
-	if !srv.maintenance.IsEnabled() || srv.maintenance.Message() != "upgrading" {
-		t.Errorf("live state = %v %q, want still in maintenance with the new message", srv.maintenance.IsEnabled(), srv.maintenance.Message())
+	if srv.maintenance.IsEnabled() || srv.maintenance.Message() != "upgrading" {
+		t.Errorf("live state = %v %q, want enabled=false with message \"upgrading\"", srv.maintenance.IsEnabled(), srv.maintenance.Message())
 	}
 }
 
@@ -795,6 +794,112 @@ func TestWorkstation_PutServerConfig_InvalidInitFirewallRejected(t *testing.T) {
 		!reflect.DeepEqual(gc.RuntimeBroker.InitFirewall.AllowDomains, []string{"pypi.org"}) ||
 		!gc.RuntimeBroker.InitFirewall.AllowSSH {
 		t.Errorf("loaded InitFirewall = %+v, want AllowDomains=[pypi.org] AllowSSH=true", gc.RuntimeBroker.InitFirewall)
+	}
+}
+
+// The PUT never writes an invalid server.broker.conduit_deliver_runtimes that
+// would cause LoadGlobalConfig to fail on the next server start.
+func TestWorkstation_PutServerConfig_InvalidConduitDeliverRuntimesRejected(t *testing.T) {
+	settingsPath := workstationHome(t)
+	srv, _, _ := newSQLiteHubInMode(t, true, nil)
+	before := readFileString(t, settingsPath)
+
+	invalidBodies := []struct {
+		name string
+		body string
+	}{
+		{"apple alias", `{"server":{"broker":{"conduit_deliver_runtimes":["apple"]}}}`},
+		{"wrong case Docker", `{"server":{"broker":{"conduit_deliver_runtimes":["Docker"]}}}`},
+		{"empty entry", `{"server":{"broker":{"conduit_deliver_runtimes":[""]}}}`},
+	}
+
+	for _, tc := range invalidBodies {
+		rr := putServerConfig(t, srv, tc.body)
+		if rr.Code != http.StatusUnprocessableEntity {
+			t.Errorf("%s: expected 422, got %d: %s", tc.name, rr.Code, rr.Body.String())
+		} else if e := settingsErrorEntries(t, rr); len(e) == 0 || e[0].Field != "server.broker.conduit_deliver_runtimes" {
+			t.Errorf("%s: entries = %+v, want field server.broker.conduit_deliver_runtimes", tc.name, e)
+		}
+	}
+	if after := readFileString(t, settingsPath); after != before {
+		t.Errorf("settings.yaml changed after rejected PUTs:\n%s", after)
+	}
+
+	rr := putServerConfig(t, srv, `{"server":{"broker":{"conduit_deliver_runtimes":["cloudrun","podman"]}}}`)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("valid conduit_deliver_runtimes: expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	gc, err := config.LoadGlobalConfig("")
+	if err != nil {
+		t.Fatalf("LoadGlobalConfig after valid PUT failed: %v", err)
+	}
+	if !reflect.DeepEqual(gc.RuntimeBroker.ConduitDeliverRuntimes, []string{"cloudrun", "podman"}) {
+		t.Errorf("loaded ConduitDeliverRuntimes = %#v, want [cloudrun podman]", gc.RuntimeBroker.ConduitDeliverRuntimes)
+	}
+
+	rr = putServerConfig(t, srv, `{"server":{"broker":{"conduit_deliver_runtimes":[]}}}`)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("explicit empty conduit_deliver_runtimes: expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	gc, err = config.LoadGlobalConfig("")
+	if err != nil {
+		t.Fatalf("LoadGlobalConfig after empty PUT failed: %v", err)
+	}
+	if gc.RuntimeBroker.ConduitDeliverRuntimes == nil || len(gc.RuntimeBroker.ConduitDeliverRuntimes) != 0 {
+		t.Errorf("loaded ConduitDeliverRuntimes = %#v, want non-nil empty slice", gc.RuntimeBroker.ConduitDeliverRuntimes)
+	}
+}
+
+// The PUT never writes an invalid server.hub.init_firewall that would cause
+// LoadGlobalConfig to fail on the next server start.
+func TestWorkstation_PutServerConfig_InvalidHubInitFirewallRejected(t *testing.T) {
+	settingsPath := workstationHome(t)
+	srv, _, _ := newSQLiteHubInMode(t, true, nil)
+	before := readFileString(t, settingsPath)
+
+	tooMany := make([]string, 65)
+	for i := range tooMany {
+		tooMany[i] = fmt.Sprintf("host-%02d.example.com", i)
+	}
+	tooManyJSON, err := json.Marshal(tooMany)
+	if err != nil {
+		t.Fatalf("marshal 65 domains: %v", err)
+	}
+
+	invalidBodies := []struct {
+		name string
+		body string
+	}{
+		{"metacharacter", `{"server":{"hub":{"init_firewall":{"allow_domains":["bad;name"]}}}}`},
+		{"wildcard", `{"server":{"hub":{"init_firewall":{"allow_domains":["*.example.com"]}}}}`},
+		{"ip literal", `{"server":{"hub":{"init_firewall":{"allow_domains":["1.2.3.4"]}}}}`},
+		{"over 64 entries", `{"server":{"hub":{"init_firewall":{"allow_domains":` + string(tooManyJSON) + `}}}}`},
+	}
+
+	for _, tc := range invalidBodies {
+		rr := putServerConfig(t, srv, tc.body)
+		if rr.Code != http.StatusUnprocessableEntity {
+			t.Errorf("%s: expected 422, got %d: %s", tc.name, rr.Code, rr.Body.String())
+		} else if e := settingsErrorEntries(t, rr); len(e) == 0 || e[0].Field != "server.hub.init_firewall.allow_domains" {
+			t.Errorf("%s: entries = %+v, want field server.hub.init_firewall.allow_domains", tc.name, e)
+		}
+	}
+	if after := readFileString(t, settingsPath); after != before {
+		t.Errorf("settings.yaml changed after rejected PUTs:\n%s", after)
+	}
+
+	rr := putServerConfig(t, srv, `{"server":{"hub":{"init_firewall":{"allow_domains":["Artifactory.Corp.Example."],"allow_ssh":true}}}}`)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("valid hub init_firewall: expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	gc, err := config.LoadGlobalConfig("")
+	if err != nil {
+		t.Fatalf("LoadGlobalConfig after valid PUT failed: %v", err)
+	}
+	if gc.Hub.InitFirewall == nil ||
+		!reflect.DeepEqual(gc.Hub.InitFirewall.AllowDomains, []string{"artifactory.corp.example"}) ||
+		!gc.Hub.InitFirewall.AllowSSH {
+		t.Errorf("loaded Hub.InitFirewall = %+v, want AllowDomains=[artifactory.corp.example] AllowSSH=true", gc.Hub.InitFirewall)
 	}
 }
 

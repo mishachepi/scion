@@ -118,6 +118,9 @@ func (c *CompositeStore) AgentWriteObserverInstalled() bool {
 func (c *CompositeStore) newTxStore(tx *ent.Tx) *CompositeStore {
 	txStore := newTxCompositeStore(tx)
 	txStore.lifecycle = c.lifecycle
+	txStore.runAttribution = c.runAttribution
+	txStore.AgentStore.trajectoryCapture = c.AgentStore.trajectoryCapture
+	txStore.UsageLedgerStore.trajectoryCapture = c.AgentStore.trajectoryCapture
 	txStore.entTx = tx
 	return txStore
 }
@@ -375,6 +378,14 @@ func (l *lifecycleTx) InsertLifecycleOutbox(ctx context.Context, rows []store.Li
 	}
 	_, err := l.client.AgentLifecycleOutbox.CreateBulk(builders...).Save(ctx)
 	return mapError(err)
+}
+
+// EnqueueDurableItem implements store.LifecycleTx, inserting row into
+// durable_queue_items within the same transaction as the agent write and
+// lifecycle outbox insert.
+func (l *lifecycleTx) EnqueueDurableItem(ctx context.Context, row store.DurableQueueRow) (int64, error) {
+	dq := &DurableQueueStore{client: l.client, inTx: true}
+	return dq.EnqueueDurableItem(ctx, dq, row)
 }
 
 // AfterCommit implements store.LifecycleTx: f runs after the writer's

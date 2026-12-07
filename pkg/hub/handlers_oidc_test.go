@@ -22,11 +22,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
@@ -53,9 +53,6 @@ func testOIDCServer(t *testing.T) *Server {
 func TestNewServer_AgentEndpointDoesNotAffectOIDCIssuerDefault(t *testing.T) {
 	s, err := newTestStore(t, ":memory:")
 	if err != nil {
-		if strings.Contains(err.Error(), "sqlite driver not registered") {
-			t.Skip("Skipping test because sqlite driver is not registered (build with -tags sqlite to enable)")
-		}
 		t.Fatalf("failed to create test store: %v", err)
 	}
 
@@ -146,6 +143,102 @@ func TestHandleOIDCDiscovery(t *testing.T) {
 				}
 				assert.Equal(t, expectedClaims, doc.ClaimsSupported)
 			}
+		})
+	}
+}
+
+func TestHandleOIDCDiscovery_PublicIngress(t *testing.T) {
+	const (
+		hubOrigin    = "https://hub.example.com"
+		publicOrigin = "https://public.example.com"
+	)
+
+	setExperiment := func(t *testing.T, srv *Server, enabled bool) {
+		t.Helper()
+		var active []experiments.Experiment
+		for _, e := range srv.experimentRegistry().All() {
+			if e.Name == experiments.HubPublicIngress {
+				e.Default = enabled
+			}
+			active = append(active, e)
+		}
+		reg, err := experiments.NewRegistry(active, nil)
+		require.NoError(t, err)
+		srv.experiments = reg
+	}
+
+	tests := []struct {
+		name               string
+		experimentOn       bool
+		issuerURL          string
+		publicIngressURL   string
+		disabledCategories []string
+		wantIssuer         string
+		wantJWKSURI        string
+	}{
+		{
+			name:             "public ingress unset keeps jwks_uri on issuer",
+			experimentOn:     false,
+			issuerURL:        hubOrigin,
+			publicIngressURL: "",
+			wantIssuer:       hubOrigin,
+			wantJWKSURI:      hubOrigin + "/.well-known/jwks.json",
+		},
+		{
+			name:             "experiment off keeps jwks_uri on issuer",
+			experimentOn:     false,
+			issuerURL:        hubOrigin,
+			publicIngressURL: publicOrigin,
+			wantIssuer:       hubOrigin,
+			wantJWKSURI:      hubOrigin + "/.well-known/jwks.json",
+		},
+		{
+			name:             "active public ingress advertises public jwks_uri and keeps issuer",
+			experimentOn:     true,
+			issuerURL:        hubOrigin,
+			publicIngressURL: publicOrigin,
+			wantIssuer:       hubOrigin,
+			wantJWKSURI:      publicOrigin + "/.well-known/jwks.json",
+		},
+		{
+			name:             "strict RP setup with explicit issuer_url matching public ingress",
+			experimentOn:     true,
+			issuerURL:        publicOrigin,
+			publicIngressURL: publicOrigin,
+			wantIssuer:       publicOrigin,
+			wantJWKSURI:      publicOrigin + "/.well-known/jwks.json",
+		},
+		{
+			name:               "oidc category disabled falls back to issuer jwks_uri",
+			experimentOn:       true,
+			issuerURL:          hubOrigin,
+			publicIngressURL:   publicOrigin,
+			disabledCategories: []string{config.PublicIngressCategoryOIDC},
+			wantIssuer:         hubOrigin,
+			wantJWKSURI:        hubOrigin + "/.well-known/jwks.json",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := testOIDCServer(t)
+			srv.oidcIssuerURL = tc.issuerURL
+			srv.config.HubEndpoints = &HubEndpoints{Operator: hubOrigin, Public: hubOrigin}
+			srv.config.PublicIngress = config.PublicIngressConfig{
+				URL:                tc.publicIngressURL,
+				DisabledCategories: tc.disabledCategories,
+			}
+			setExperiment(t, srv, tc.experimentOn)
+
+			req := httptest.NewRequest(http.MethodGet, "/.well-known/openid-configuration", nil)
+			w := httptest.NewRecorder()
+			srv.oidcArea().HandleOIDCDiscovery(w, req)
+
+			require.Equal(t, http.StatusOK, w.Code)
+			var doc oidcDiscoveryDocument
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &doc))
+			assert.Equal(t, tc.wantIssuer, doc.Issuer)
+			assert.Equal(t, tc.wantJWKSURI, doc.JWKSURI)
 		})
 	}
 }
@@ -729,9 +822,7 @@ func TestHandleAgentIdentityToken_DelegationStanding(t *testing.T) {
 	})
 
 	t.Run("standing lookup fault fails closed with 500", func(t *testing.T) {
-		f, _, fault := newMSFixtureWithStoreFault(t, "oidc-fault", func(inner store.Store, sw *storeFaultSwitch) *probeFaultStore {
-			return &probeFaultStore{Store: inner, fault: sw}
-		})
+		f, _, fault := newMSFixtureWithStoreFault(t, "oidc-fault", newProbeFaultStore)
 		installTestOIDCKeyManager(t, f.srv)
 		f.srv.oidcTokenLifetime = 15 * time.Minute
 

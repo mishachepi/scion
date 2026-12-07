@@ -14,7 +14,10 @@
 
 package store
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 // AgentEffectiveConfig is the broker's verified effective configuration for
 // one run of an agent (WP1 slice 3 addendum v12): what the broker actually
@@ -46,10 +49,40 @@ type AgentEffectiveConfig struct {
 	BrokerID    string `json:"brokerId,omitempty"`
 	BrokerBuild string `json:"brokerBuild,omitempty"`
 
+	// Effective run limits resolved by the broker for this run, and which
+	// limit fields were clamped to Hub ceilings (ptone/scion#9371).
+	MaxTurns        int      `json:"maxTurns,omitempty"`
+	MaxModelCalls   int      `json:"maxModelCalls,omitempty"`
+	MaxDuration     string   `json:"maxDuration,omitempty"`
+	RunDeadline     string   `json:"runDeadline,omitempty"`
+	LimitsClampedBy []string `json:"limitsClampedBy,omitempty"`
+
+	// KubernetesIdentity holds the broker-reported Kubernetes pod identity
+	// resolved at launch (namespace, KSA, Workload Identity GSA annotation,
+	// effective metadata mode). Display-only; never used for authorization.
+	KubernetesIdentity *AgentKubernetesIdentity `json:"kubernetesIdentity,omitempty"`
+
 	// Source is EffectiveConfigSourceSync or EffectiveConfigSourceLaunchReport.
 	Source string `json:"source,omitempty"`
 	// ReportedAt is the hub commit time of the echo.
 	ReportedAt time.Time `json:"reportedAt,omitempty"`
+}
+
+// AgentKubernetesIdentity is the store-internal representation of a broker's
+// resolved Kubernetes pod identity for one run of an agent.
+type AgentKubernetesIdentity struct {
+	Namespace          string `json:"namespace,omitempty"`
+	ServiceAccountName string `json:"serviceAccountName,omitempty"`
+	GCPServiceAccount  string `json:"gcpServiceAccount,omitempty"`
+	MetadataMode       string `json:"metadataMode,omitempty"`
+}
+
+// Equal reports whether k and o carry identical Kubernetes pod identity fields.
+func (k *AgentKubernetesIdentity) Equal(o *AgentKubernetesIdentity) bool {
+	if k == nil || o == nil {
+		return k == o
+	}
+	return *k == *o
 }
 
 // Sources of an AgentEffectiveConfig.
@@ -68,8 +101,31 @@ func (c AgentEffectiveConfig) HasEffectiveFields() bool {
 // SameEcho reports whether c and o are the same echo, ignoring ReportedAt
 // (an identical retry).
 func (c AgentEffectiveConfig) SameEcho(o AgentEffectiveConfig) bool {
-	c.ReportedAt, o.ReportedAt = time.Time{}, time.Time{}
-	return c == o
+	if !slices.Equal(c.LimitsClampedBy, o.LimitsClampedBy) {
+		return false
+	}
+	if !c.KubernetesIdentity.Equal(o.KubernetesIdentity) {
+		return false
+	}
+	return c.RunID == o.RunID &&
+		c.LaunchID == o.LaunchID &&
+		c.Template == o.Template &&
+		c.TemplateHash == o.TemplateHash &&
+		c.Harness == o.Harness &&
+		c.Model == o.Model &&
+		c.HarnessConfig == o.HarnessConfig &&
+		c.HarnessConfigRevision == o.HarnessConfigRevision &&
+		c.HarnessConfigSource == o.HarnessConfigSource &&
+		c.Image == o.Image &&
+		c.Profile == o.Profile &&
+		c.Runtime == o.Runtime &&
+		c.BrokerID == o.BrokerID &&
+		c.BrokerBuild == o.BrokerBuild &&
+		c.MaxTurns == o.MaxTurns &&
+		c.MaxModelCalls == o.MaxModelCalls &&
+		c.MaxDuration == o.MaxDuration &&
+		c.RunDeadline == o.RunDeadline &&
+		c.Source == o.Source
 }
 
 // Stale-echo reasons returned by SetAgentEffectiveConfig, in precedence

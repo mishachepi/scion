@@ -48,6 +48,8 @@ type Message struct {
 	DispatchFailureReason *string `json:"dispatch_failure_reason,omitempty"`
 	// DispatchedAt holds the value of the "dispatched_at" field.
 	DispatchedAt *time.Time `json:"dispatched_at,omitempty"`
+	// DeliveredAt holds the value of the "delivered_at" field.
+	DeliveredAt *time.Time `json:"delivered_at,omitempty"`
 	// DeliveryID holds the value of the "delivery_id" field.
 	DeliveryID *string `json:"delivery_id,omitempty"`
 	// DeliveringAt holds the value of the "delivering_at" field.
@@ -58,14 +60,20 @@ type Message struct {
 	HoldUntil *time.Time `json:"hold_until,omitempty"`
 	// HoldLaunchID holds the value of the "hold_launch_id" field.
 	HoldLaunchID *string `json:"hold_launch_id,omitempty"`
+	// HoldKind holds the value of the "hold_kind" field.
+	HoldKind *string `json:"hold_kind,omitempty"`
 	// NotReached holds the value of the "not_reached" field.
 	NotReached *string `json:"not_reached,omitempty"`
 	// NotReachedAt holds the value of the "not_reached_at" field.
 	NotReachedAt *time.Time `json:"not_reached_at,omitempty"`
+	// ChatV2Origin holds the value of the "chat_v2_origin" field.
+	ChatV2Origin bool `json:"chat_v2_origin,omitempty"`
+	// FanoutCopy holds the value of the "fanout_copy" field.
+	FanoutCopy bool `json:"fanout_copy,omitempty"`
+	// FanoutPrimaryID holds the value of the "fanout_primary_id" field.
+	FanoutPrimaryID *uuid.UUID `json:"fanout_primary_id,omitempty"`
 	// Channel holds the value of the "channel" field.
 	Channel string `json:"channel,omitempty"`
-	// ThreadID holds the value of the "thread_id" field.
-	ThreadID string `json:"thread_id,omitempty"`
 	// ConversationID holds the value of the "conversation_id" field.
 	ConversationID *uuid.UUID `json:"conversation_id,omitempty"`
 	// ConversationSeq holds the value of the "conversation_seq" field.
@@ -80,6 +88,8 @@ type Message struct {
 	DelegationGrantID *string `json:"delegation_grant_id,omitempty"`
 	// ScheduledEventID holds the value of the "scheduled_event_id" field.
 	ScheduledEventID *string `json:"scheduled_event_id,omitempty"`
+	// TriggerFireID holds the value of the "trigger_fire_id" field.
+	TriggerFireID *string `json:"trigger_fire_id,omitempty"`
 	// Created holds the value of the "created" field.
 	Created      time.Time `json:"created,omitempty"`
 	selectValues sql.SelectValues
@@ -90,15 +100,15 @@ func (*Message) scanValues(columns []string) ([]any, error) {
 	values := make([]any, len(columns))
 	for i := range columns {
 		switch columns[i] {
-		case message.FieldConversationID, message.FieldSenderProjectID, message.FieldRecipientProjectID:
+		case message.FieldFanoutPrimaryID, message.FieldConversationID, message.FieldSenderProjectID, message.FieldRecipientProjectID:
 			values[i] = &sql.NullScanner{S: new(uuid.UUID)}
-		case message.FieldUrgent, message.FieldBroadcasted, message.FieldRead:
+		case message.FieldUrgent, message.FieldBroadcasted, message.FieldRead, message.FieldChatV2Origin, message.FieldFanoutCopy:
 			values[i] = new(sql.NullBool)
 		case message.FieldConversationSeq:
 			values[i] = new(sql.NullInt64)
-		case message.FieldSender, message.FieldSenderID, message.FieldRecipient, message.FieldRecipientID, message.FieldMsg, message.FieldType, message.FieldAgentID, message.FieldGroupID, message.FieldDispatchState, message.FieldDispatchFailureReason, message.FieldDeliveryID, message.FieldDeliveryOutcome, message.FieldHoldLaunchID, message.FieldNotReached, message.FieldChannel, message.FieldThreadID, message.FieldAuthorizingUserID, message.FieldDelegationGrantID, message.FieldScheduledEventID:
+		case message.FieldSender, message.FieldSenderID, message.FieldRecipient, message.FieldRecipientID, message.FieldMsg, message.FieldType, message.FieldAgentID, message.FieldGroupID, message.FieldDispatchState, message.FieldDispatchFailureReason, message.FieldDeliveryID, message.FieldDeliveryOutcome, message.FieldHoldLaunchID, message.FieldHoldKind, message.FieldNotReached, message.FieldChannel, message.FieldAuthorizingUserID, message.FieldDelegationGrantID, message.FieldScheduledEventID, message.FieldTriggerFireID:
 			values[i] = new(sql.NullString)
-		case message.FieldDispatchedAt, message.FieldDeliveringAt, message.FieldHoldUntil, message.FieldNotReachedAt, message.FieldCreated:
+		case message.FieldDispatchedAt, message.FieldDeliveredAt, message.FieldDeliveringAt, message.FieldHoldUntil, message.FieldNotReachedAt, message.FieldCreated:
 			values[i] = new(sql.NullTime)
 		case message.FieldID, message.FieldProjectID:
 			values[i] = new(uuid.UUID)
@@ -215,6 +225,13 @@ func (_m *Message) assignValues(columns []string, values []any) error {
 				_m.DispatchedAt = new(time.Time)
 				*_m.DispatchedAt = value.Time
 			}
+		case message.FieldDeliveredAt:
+			if value, ok := values[i].(*sql.NullTime); !ok {
+				return fmt.Errorf("unexpected type %T for field delivered_at", values[i])
+			} else if value.Valid {
+				_m.DeliveredAt = new(time.Time)
+				*_m.DeliveredAt = value.Time
+			}
 		case message.FieldDeliveryID:
 			if value, ok := values[i].(*sql.NullString); !ok {
 				return fmt.Errorf("unexpected type %T for field delivery_id", values[i])
@@ -250,6 +267,13 @@ func (_m *Message) assignValues(columns []string, values []any) error {
 				_m.HoldLaunchID = new(string)
 				*_m.HoldLaunchID = value.String
 			}
+		case message.FieldHoldKind:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field hold_kind", values[i])
+			} else if value.Valid {
+				_m.HoldKind = new(string)
+				*_m.HoldKind = value.String
+			}
 		case message.FieldNotReached:
 			if value, ok := values[i].(*sql.NullString); !ok {
 				return fmt.Errorf("unexpected type %T for field not_reached", values[i])
@@ -264,17 +288,30 @@ func (_m *Message) assignValues(columns []string, values []any) error {
 				_m.NotReachedAt = new(time.Time)
 				*_m.NotReachedAt = value.Time
 			}
+		case message.FieldChatV2Origin:
+			if value, ok := values[i].(*sql.NullBool); !ok {
+				return fmt.Errorf("unexpected type %T for field chat_v2_origin", values[i])
+			} else if value.Valid {
+				_m.ChatV2Origin = value.Bool
+			}
+		case message.FieldFanoutCopy:
+			if value, ok := values[i].(*sql.NullBool); !ok {
+				return fmt.Errorf("unexpected type %T for field fanout_copy", values[i])
+			} else if value.Valid {
+				_m.FanoutCopy = value.Bool
+			}
+		case message.FieldFanoutPrimaryID:
+			if value, ok := values[i].(*sql.NullScanner); !ok {
+				return fmt.Errorf("unexpected type %T for field fanout_primary_id", values[i])
+			} else if value.Valid {
+				_m.FanoutPrimaryID = new(uuid.UUID)
+				*_m.FanoutPrimaryID = *value.S.(*uuid.UUID)
+			}
 		case message.FieldChannel:
 			if value, ok := values[i].(*sql.NullString); !ok {
 				return fmt.Errorf("unexpected type %T for field channel", values[i])
 			} else if value.Valid {
 				_m.Channel = value.String
-			}
-		case message.FieldThreadID:
-			if value, ok := values[i].(*sql.NullString); !ok {
-				return fmt.Errorf("unexpected type %T for field thread_id", values[i])
-			} else if value.Valid {
-				_m.ThreadID = value.String
 			}
 		case message.FieldConversationID:
 			if value, ok := values[i].(*sql.NullScanner); !ok {
@@ -324,6 +361,13 @@ func (_m *Message) assignValues(columns []string, values []any) error {
 			} else if value.Valid {
 				_m.ScheduledEventID = new(string)
 				*_m.ScheduledEventID = value.String
+			}
+		case message.FieldTriggerFireID:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field trigger_fire_id", values[i])
+			} else if value.Valid {
+				_m.TriggerFireID = new(string)
+				*_m.TriggerFireID = value.String
 			}
 		case message.FieldCreated:
 			if value, ok := values[i].(*sql.NullTime); !ok {
@@ -416,6 +460,11 @@ func (_m *Message) String() string {
 		builder.WriteString(v.Format(time.ANSIC))
 	}
 	builder.WriteString(", ")
+	if v := _m.DeliveredAt; v != nil {
+		builder.WriteString("delivered_at=")
+		builder.WriteString(v.Format(time.ANSIC))
+	}
+	builder.WriteString(", ")
 	if v := _m.DeliveryID; v != nil {
 		builder.WriteString("delivery_id=")
 		builder.WriteString(*v)
@@ -441,6 +490,11 @@ func (_m *Message) String() string {
 		builder.WriteString(*v)
 	}
 	builder.WriteString(", ")
+	if v := _m.HoldKind; v != nil {
+		builder.WriteString("hold_kind=")
+		builder.WriteString(*v)
+	}
+	builder.WriteString(", ")
 	if v := _m.NotReached; v != nil {
 		builder.WriteString("not_reached=")
 		builder.WriteString(*v)
@@ -451,11 +505,19 @@ func (_m *Message) String() string {
 		builder.WriteString(v.Format(time.ANSIC))
 	}
 	builder.WriteString(", ")
+	builder.WriteString("chat_v2_origin=")
+	builder.WriteString(fmt.Sprintf("%v", _m.ChatV2Origin))
+	builder.WriteString(", ")
+	builder.WriteString("fanout_copy=")
+	builder.WriteString(fmt.Sprintf("%v", _m.FanoutCopy))
+	builder.WriteString(", ")
+	if v := _m.FanoutPrimaryID; v != nil {
+		builder.WriteString("fanout_primary_id=")
+		builder.WriteString(fmt.Sprintf("%v", *v))
+	}
+	builder.WriteString(", ")
 	builder.WriteString("channel=")
 	builder.WriteString(_m.Channel)
-	builder.WriteString(", ")
-	builder.WriteString("thread_id=")
-	builder.WriteString(_m.ThreadID)
 	builder.WriteString(", ")
 	if v := _m.ConversationID; v != nil {
 		builder.WriteString("conversation_id=")
@@ -489,6 +551,11 @@ func (_m *Message) String() string {
 	builder.WriteString(", ")
 	if v := _m.ScheduledEventID; v != nil {
 		builder.WriteString("scheduled_event_id=")
+		builder.WriteString(*v)
+	}
+	builder.WriteString(", ")
+	if v := _m.TriggerFireID; v != nil {
+		builder.WriteString("trigger_fire_id=")
 		builder.WriteString(*v)
 	}
 	builder.WriteString(", ")

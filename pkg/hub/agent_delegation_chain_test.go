@@ -28,6 +28,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/hubstorefakes"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/permissions"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/stretchr/testify/assert"
@@ -85,7 +86,7 @@ func (c *adtDecisionCapture) assertDelegatedDeny(t *testing.T, code string) {
 func (f *adtFixture) captureDecisions(t *testing.T) *adtDecisionCapture {
 	t.Helper()
 	c := &adtDecisionCapture{}
-	prev := f.srv.authzService.decisionAuditEmitter
+	prev := f.srv.authzService.DecisionAuditEmitter()
 	f.srv.authzService.SetDecisionAuditEmitter(c)
 	t.Cleanup(func() { f.srv.authzService.SetDecisionAuditEmitter(prev) })
 	return c
@@ -101,11 +102,26 @@ func (f *adtFixture) mutateAgent(t *testing.T, agentID string, change func(a *st
 	orig := *before
 	change(before)
 	require.NoError(t, f.store.UpdateAgent(ctx, before))
+	if before.Phase != orig.Phase || before.Activity != orig.Activity {
+		su := store.AgentStatusUpdate{Phase: before.Phase, Activity: before.Activity, Restore: true}
+		if before.Activity == "" && orig.Activity != "" {
+			su.ClearActivity = true
+		}
+		require.NoError(t, f.store.UpdateAgentStatus(ctx, agentID, su))
+	}
 	return func() {
 		now, err := f.store.GetAgent(ctx, agentID)
 		require.NoError(t, err)
-		now.Phase, now.OwnerID, now.Generation, now.ReincarnationState = orig.Phase, orig.OwnerID, orig.Generation, orig.ReincarnationState
+		statusChanged := now.Phase != orig.Phase || now.Activity != orig.Activity
+		now.OwnerID, now.Generation, now.ReincarnationState = orig.OwnerID, orig.Generation, orig.ReincarnationState
 		require.NoError(t, f.store.UpdateAgent(ctx, now))
+		if statusChanged {
+			su := store.AgentStatusUpdate{Phase: orig.Phase, Activity: orig.Activity, Restore: true}
+			if orig.Activity == "" && now.Activity != "" {
+				su.ClearActivity = true
+			}
+			require.NoError(t, f.store.UpdateAgentStatus(ctx, agentID, su))
+		}
 	}
 }
 
@@ -512,7 +528,7 @@ type adtFaults struct {
 // (installStoreFault). It is transparent until a test calls inject, and it
 // always records the grant IDs and credential hashes written through it.
 type adtFaultStore struct {
-	store.Store
+	hook *hubstorefakes.HookStore
 
 	enabled atomic.Bool
 	faults  atomic.Pointer[adtFaults]
@@ -521,6 +537,42 @@ type adtFaultStore struct {
 	grantIDs         []string
 	credentialHashes []string
 }
+
+func newADTFaultStore(inner store.Store) *adtFaultStore {
+	s := &adtFaultStore{}
+	s.hook = &hubstorefakes.HookStore{
+		Store: inner,
+		OnWithTx: func(ctx context.Context, fn func(tx store.Store) error) error {
+			return inner.WithTx(ctx, func(tx store.Store) error {
+				return fn(s.wrapTx(tx))
+			})
+		},
+		OnGetAgentDelegationGrant: func(ctx context.Context, id string) (*store.AgentDelegationGrant, error) {
+			if f := s.active(); f != nil && f.grant != nil {
+				return nil, f.grant
+			}
+			return inner.GetAgentDelegationGrant(ctx, id)
+		},
+		OnGetAgentDelegatedCredentialByKeyHash: func(ctx context.Context, keyHash string) (*store.AgentDelegatedCredential, error) {
+			cred, err := inner.GetAgentDelegatedCredentialByKeyHash(ctx, keyHash)
+			if f := s.active(); err == nil && f != nil && f.expireCredential {
+				expired := *cred
+				expired.ExpiresAt = time.Now().Add(-time.Second)
+				return &expired, nil
+			}
+			return cred, err
+		},
+		OnCreateMessage: func(ctx context.Context, m *store.Message) error {
+			if f := s.active(); f != nil && f.createMessage != nil {
+				return f.createMessage
+			}
+			return inner.CreateMessage(ctx, m)
+		},
+	}
+	return s
+}
+
+func (s *adtFaultStore) asStore() store.Store { return s.hook }
 
 // inject enables faults for the rest of the test (or until clear).
 func (s *adtFaultStore) inject(t *testing.T, faults adtFaults) {
@@ -540,84 +592,49 @@ func (s *adtFaultStore) active() *adtFaults {
 	return s.faults.Load()
 }
 
-func (s *adtFaultStore) WithTx(ctx context.Context, fn func(tx store.Store) error) error {
-	return s.Store.WithTx(ctx, func(tx store.Store) error {
-		return fn(&adtFaultTx{Store: tx, parent: s})
-	})
-}
-
-func (s *adtFaultStore) GetAgentDelegationGrant(ctx context.Context, id string) (*store.AgentDelegationGrant, error) {
-	if f := s.active(); f != nil && f.grant != nil {
-		return nil, f.grant
+func (s *adtFaultStore) wrapTx(tx store.Store) store.Store {
+	return &hubstorefakes.HookStore{
+		Store: tx,
+		OnCreateMutationAudit: func(ctx context.Context, r *store.MutationAuditRecord) error {
+			if f := s.active(); f != nil && f.audit != nil {
+				return f.audit
+			}
+			return tx.CreateMutationAudit(ctx, r)
+		},
+		OnCreateAgentDelegationGrant: func(ctx context.Context, g *store.AgentDelegationGrant) error {
+			err := tx.CreateAgentDelegationGrant(ctx, g)
+			s.mu.Lock()
+			s.grantIDs = append(s.grantIDs, g.ID)
+			s.mu.Unlock()
+			return err
+		},
+		OnCreateAgentDelegatedCredential: func(ctx context.Context, c *store.AgentDelegatedCredential) error {
+			err := tx.CreateAgentDelegatedCredential(ctx, c)
+			s.mu.Lock()
+			s.credentialHashes = append(s.credentialHashes, c.KeyHash)
+			s.mu.Unlock()
+			return err
+		},
+		OnLockAgentDelegationGrant: func(ctx context.Context, id string) (*store.AgentDelegationGrant, error) {
+			f := s.active()
+			if f != nil && f.beforeGrantLock != nil {
+				if err := f.beforeGrantLock(ctx, tx, id); err != nil {
+					return nil, err
+				}
+			}
+			g, err := tx.LockAgentDelegationGrant(ctx, id)
+			if err == nil && f != nil && f.afterGrantLock != nil {
+				f.afterGrantLock(g)
+			}
+			return g, err
+		},
+		OnRevokeAgentDelegationGrant: func(ctx context.Context, id, revokedBy, reason, auditID string, at time.Time) (bool, error) {
+			if f := s.active(); f != nil && f.revoke != nil {
+				return false, f.revoke
+			}
+			return tx.RevokeAgentDelegationGrant(ctx, id, revokedBy, reason, auditID, at)
+		},
 	}
-	return s.Store.GetAgentDelegationGrant(ctx, id)
-}
-
-func (s *adtFaultStore) GetAgentDelegatedCredentialByKeyHash(ctx context.Context, keyHash string) (*store.AgentDelegatedCredential, error) {
-	cred, err := s.Store.GetAgentDelegatedCredentialByKeyHash(ctx, keyHash)
-	if f := s.active(); err == nil && f != nil && f.expireCredential {
-		expired := *cred
-		expired.ExpiresAt = time.Now().Add(-time.Second)
-		return &expired, nil
-	}
-	return cred, err
-}
-
-func (s *adtFaultStore) CreateMessage(ctx context.Context, m *store.Message) error {
-	if f := s.active(); f != nil && f.createMessage != nil {
-		return f.createMessage
-	}
-	return s.Store.CreateMessage(ctx, m)
-}
-
-// adtFaultTx is the transaction-scoped side of adtFaultStore.
-type adtFaultTx struct {
-	store.Store
-	parent *adtFaultStore
-}
-
-func (t *adtFaultTx) CreateMutationAudit(ctx context.Context, r *store.MutationAuditRecord) error {
-	if f := t.parent.active(); f != nil && f.audit != nil {
-		return f.audit
-	}
-	return t.Store.CreateMutationAudit(ctx, r)
-}
-
-func (t *adtFaultTx) CreateAgentDelegationGrant(ctx context.Context, g *store.AgentDelegationGrant) error {
-	err := t.Store.CreateAgentDelegationGrant(ctx, g)
-	t.parent.mu.Lock()
-	t.parent.grantIDs = append(t.parent.grantIDs, g.ID)
-	t.parent.mu.Unlock()
-	return err
-}
-
-func (t *adtFaultTx) CreateAgentDelegatedCredential(ctx context.Context, c *store.AgentDelegatedCredential) error {
-	err := t.Store.CreateAgentDelegatedCredential(ctx, c)
-	t.parent.mu.Lock()
-	t.parent.credentialHashes = append(t.parent.credentialHashes, c.KeyHash)
-	t.parent.mu.Unlock()
-	return err
-}
-
-func (t *adtFaultTx) LockAgentDelegationGrant(ctx context.Context, id string) (*store.AgentDelegationGrant, error) {
-	f := t.parent.active()
-	if f != nil && f.beforeGrantLock != nil {
-		if err := f.beforeGrantLock(ctx, t.Store, id); err != nil {
-			return nil, err
-		}
-	}
-	g, err := t.Store.LockAgentDelegationGrant(ctx, id)
-	if err == nil && f != nil && f.afterGrantLock != nil {
-		f.afterGrantLock(g)
-	}
-	return g, err
-}
-
-func (t *adtFaultTx) RevokeAgentDelegationGrant(ctx context.Context, id, revokedBy, reason, auditID string, at time.Time) (bool, error) {
-	if f := t.parent.active(); f != nil && f.revoke != nil {
-		return false, f.revoke
-	}
-	return t.Store.RevokeAgentDelegationGrant(ctx, id, revokedBy, reason, auditID, at)
 }
 
 // =============================================================================
@@ -791,15 +808,15 @@ func TestAgentDelegation_AgentAndIssuerStateAtExchangeAndUse(t *testing.T) {
 func (f *adtFixture) mutateAgentDeleted(t *testing.T, agentID string) func() {
 	t.Helper()
 	ctx := context.Background()
-	a, err := f.store.GetAgent(ctx, agentID)
+	now := time.Now()
+	n, err := f.store.UpdateAgentDeletion(ctx, agentID, store.DeletionPredicate{}, store.DeletionFields{DeletedAt: &now})
 	require.NoError(t, err)
-	a.DeletedAt = time.Now()
-	require.NoError(t, f.store.UpdateAgent(ctx, a))
+	require.Equal(t, 1, n)
 	return func() {
 		again, err := f.store.GetAgent(ctx, agentID)
 		require.NoError(t, err)
-		again.DeletedAt = time.Time{}
-		require.NoError(t, f.store.UpdateAgent(ctx, again))
+		_, err = f.store.RestoreAgent(ctx, again.ID, again.StateVersion)
+		require.NoError(t, err)
 	}
 }
 
@@ -820,20 +837,20 @@ func TestAgentDelegation_PermissionUnresolvedDenies(t *testing.T) {
 	require.NoError(t, err)
 	ac, err := f.store.GetAgentCredentialByID(ctx, row.ExchangeAgentCredentialID)
 	require.NoError(t, err)
-	st := &delegatedRequestState{
-		identity: newDelegatedAgentIdentity(row, grant), credential: row, grant: grant,
-		issuer: issuer, agent: agent, exchangeCred: ac, issuerPC: issuerPrincipal(issuer), memo: &ProjectAdmissionCache{},
-	}
-	dctx := withStandingMemo(contextWithDelegatedAdmission(contextWithDelegatedState(ctx, st), agentDelegationAdmittedRoutes[0]))
+	st := NewDelegatedRequestState(
+		NewDelegatedAgentIdentity(row, grant), row, grant,
+		issuer, agent, ac, issuerPrincipal(issuer), &ProjectAdmissionCache{},
+	)
+	dctx := withStandingMemo(ContextWithDelegatedAdmission(ContextWithDelegatedState(ctx, st), agentDelegationAdmittedRoutes[0]))
 	target := agentResource(f.agentB)
 
-	d := f.srv.authzService.Decide(dctx, AuthzRequest{Principal: PrincipalContext{Identity: st.identity}, Resource: target, Action: Action("no_such_action")})
+	d := f.srv.authzService.Decide(dctx, AuthzRequest{Principal: PrincipalContext{Identity: st.Identity()}, Resource: target, Action: Action("no_such_action")})
 	assert.False(t, d.Allowed)
 	require.NotNil(t, d.AgentDelegation)
 	assert.Equal(t, agentDelegationCodePermissionUnresolved, d.AgentDelegation.AgentDelegationCode)
 
 	// Control: the same state and target with the read action is allowed.
-	d = f.srv.authzService.Decide(dctx, AuthzRequest{Principal: PrincipalContext{Identity: st.identity}, Resource: target, Action: ActionRead})
+	d = f.srv.authzService.Decide(dctx, AuthzRequest{Principal: PrincipalContext{Identity: st.Identity()}, Resource: target, Action: ActionRead})
 	assert.True(t, d.Allowed, d.Reason)
 }
 

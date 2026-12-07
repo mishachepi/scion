@@ -71,6 +71,12 @@ func entSkillToStore(e *ent.Skill) *store.Skill {
 	if e.Tags != "" {
 		_ = json.Unmarshal([]byte(e.Tags), &s.Tags)
 	}
+	if e.ManagedBy != nil {
+		s.ManagedBy = *e.ManagedBy
+	}
+	if e.AppSlug != nil {
+		s.AppSlug = *e.AppSlug
+	}
 	return s
 }
 
@@ -111,7 +117,7 @@ func (s *SkillStore) CreateSkill(ctx context.Context, skill *store.Skill) error 
 		tagsJSON = string(data)
 	}
 
-	_, err = s.client.Skill.Create().
+	create := s.client.Skill.Create().
 		SetID(uid).
 		SetName(skill.Name).
 		SetSlug(skill.Slug).
@@ -127,8 +133,14 @@ func (s *SkillStore) CreateSkill(ctx context.Context, skill *store.Skill) error 
 		SetCreatedBy(skill.CreatedBy).
 		SetUpdatedBy(skill.UpdatedBy).
 		SetCreated(skill.Created).
-		SetUpdated(skill.Updated).
-		Save(ctx)
+		SetUpdated(skill.Updated)
+	if skill.ManagedBy != "" {
+		create.SetManagedBy(skill.ManagedBy)
+	}
+	if skill.AppSlug != "" {
+		create.SetAppSlug(skill.AppSlug)
+	}
+	_, err = create.Save(ctx)
 	if err != nil {
 		return mapError(err)
 	}
@@ -208,6 +220,32 @@ func (s *SkillStore) DeleteSkill(ctx context.Context, id string) error {
 		SetStatus(entskill.StatusArchived).
 		Save(ctx)
 	if err != nil {
+		return mapError(err)
+	}
+	return nil
+}
+
+// PurgeSkill hard-deletes a skill and all of its versions (regardless of
+// version status) inside a single transaction.
+func (s *SkillStore) PurgeSkill(ctx context.Context, id string) error {
+	uid, err := parseUUID(id)
+	if err != nil {
+		return err
+	}
+
+	tx, err := s.client.Tx(ctx)
+	if err != nil {
+		return fmt.Errorf("begin purge skill tx: %w", err)
+	}
+	if _, err := tx.SkillVersion.Delete().Where(entskillversion.SkillIDEQ(id)).Exec(ctx); err != nil {
+		_ = tx.Rollback()
+		return mapError(err)
+	}
+	if err := tx.Skill.DeleteOneID(uid).Exec(ctx); err != nil {
+		_ = tx.Rollback()
+		return mapError(err)
+	}
+	if err := tx.Commit(); err != nil {
 		return mapError(err)
 	}
 	return nil

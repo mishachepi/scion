@@ -20,7 +20,7 @@ import shlex
 import shutil
 import subprocess
 import sys
-from typing import Any
+from typing import Any, NamedTuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -32,7 +32,26 @@ assert scion_harness.INTERFACE_VERSION >= 3, (
 
 PROVISION_VERSION = "2026-07-09T01:00:00Z"
 
+DEFAULT_MODEL_ALIAS = "medium"
+# Last-resort fallback only when harness_config.model_aliases is missing or
+# omits DEFAULT_MODEL_ALIAS.
 FLASH_MODEL = "Gemini 3.8 Flash (Medium)"
+# Effort suffixes accepted on agy model IDs. Bundled size aliases normally
+# arrive suffix-free (paired with model-alias-thinking-levels.yaml), so this
+# strip is a no-op for them, but it remains necessary for explicit concrete
+# suffixed IDs (e.g. --model gemini-4-neon-medium --thinking-level 10),
+# customized harness configs with suffixed aliases, and pre-sync hub records
+# so --model and --effort never trigger agy's conflict error.
+_EFFORT_SUFFIXES = ("-low", "-medium", "-high", "-xhigh", "-max")
+# Model families known to accept `agy --effort xhigh` (ptone/scion#10713).
+# Any other or unknown model falls back to _XHIGH_FALLBACK_TIER so `agy`
+# never rejects the invocation. Matched case-insensitively against the
+# effort-suffix-stripped model ID (exact family or `<family>-...`).
+_XHIGH_SUPPORTED_MODEL_FAMILIES = (
+    "gemini-4-neon",
+    "gemini-4-hydrogen",
+)
+_XHIGH_FALLBACK_TIER = "high"
 
 
 AGY_MCP_MAPPING: dict[str, Any] = {
@@ -46,16 +65,122 @@ AGY_MCP_MAPPING: dict[str, Any] = {
     },
 }
 
-def _get_agy_version() -> tuple[int, ...] | None:
-    """Parse AGY CLI version into a comparable tuple, e.g. (1, 1, 10)."""
+AGY_MIN_VERTEX_VERSION = (1, 1, 10)
+# Cold page-in of `agy --version` on contended nodes or after a VM stop/start
+# can exceed 5s; 15s leaves half of the 30s provisioner budget (config.yaml)
+# for the rest of provisioning.
+AGY_VERSION_PROBE_TIMEOUT = 15
+# Fail-closed when the version probe times out. Flip to False to warn and
+# continue (fail-open) on timeout.
+AGY_VERSION_FAIL_CLOSED_ON_TIMEOUT = True
+_PROBE_OUTPUT_LIMIT = 120
+
+
+class _AgyVersionProbe(NamedTuple):
+    version: tuple[int, ...] | None
+    status: str  # "ok", "timeout", "not_installed", "unparseable"
+    detail: str
+
+
+def _truncate_single_line(text: str, limit: int = _PROBE_OUTPUT_LIMIT) -> str:
+    collapsed = " ".join(text.split())
+    if len(collapsed) > limit:
+        return collapsed[:limit] + "..."
+    return collapsed
+
+
+def _probe_agy_version(
+    timeout: float = AGY_VERSION_PROBE_TIMEOUT,
+) -> _AgyVersionProbe:
+    """Probe the installed AGY CLI version and classify any failure.
+
+    Logs failure reasons to stderr without emitting environment or secrets.
+    """
     try:
-        out = subprocess.check_output(
-            ["agy", "--version"], text=True, timeout=5
-        ).strip()
-        parts = out.split(".")
-        return tuple(int(p) for p in parts)
-    except (subprocess.SubprocessError, ValueError, OSError):
-        return None
+        proc = subprocess.run(
+            ["agy", "--version"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        detail = f"agy version probe timed out after {timeout:g}s"
+        print(
+            f"antigravity provision: warning: {detail} ({type(exc).__name__})",
+            file=sys.stderr,
+        )
+        return _AgyVersionProbe(None, "timeout", detail)
+    except FileNotFoundError as exc:
+        detail = "agy binary not found (not installed)"
+        print(
+            f"antigravity provision: warning: {detail} ({type(exc).__name__}: {exc})",
+            file=sys.stderr,
+        )
+        return _AgyVersionProbe(None, "not_installed", detail)
+    except (OSError, subprocess.SubprocessError) as exc:
+        detail = f"agy could not be executed ({type(exc).__name__}: {exc})"
+        print(
+            f"antigravity provision: warning: {detail}",
+            file=sys.stderr,
+        )
+        return _AgyVersionProbe(None, "not_installed", detail)
+
+    if proc.returncode != 0:
+        err_excerpt = _truncate_single_line(proc.stderr or "")
+        suffix = f": {err_excerpt}" if err_excerpt else ""
+        detail = f"agy --version failed with exit code {proc.returncode}{suffix}"
+        print(
+            f"antigravity provision: warning: {detail}",
+            file=sys.stderr,
+        )
+        return _AgyVersionProbe(None, "not_installed", detail)
+
+    out = (proc.stdout or "").strip()
+    version = scion_harness.parse_semver(out)
+    if version is None:
+        excerpt = _truncate_single_line(out)
+        if excerpt:
+            detail = f"agy --version returned unparseable version output: {excerpt!r}"
+        else:
+            detail = "agy --version returned empty version output"
+        print(
+            f"antigravity provision: warning: {detail}",
+            file=sys.stderr,
+        )
+        return _AgyVersionProbe(None, "unparseable", detail)
+
+    return _AgyVersionProbe(version, "ok", "")
+
+
+def _strip_effort_suffix(model: str) -> str:
+    """Strip a trailing AGY effort suffix so --model and --effort do not conflict.
+
+    Preserves the input unchanged if stripping would leave an empty base.
+    """
+    for suffix in _EFFORT_SUFFIXES:
+        if model.endswith(suffix) and len(model) > len(suffix):
+            return model[: -len(suffix)]
+    return model
+
+
+def _supports_xhigh(model: str) -> bool:
+    """Return True if *model* belongs to a family that accepts `--effort xhigh`."""
+    normalized = _strip_effort_suffix(model.strip()).lower()
+    if not normalized:
+        return False
+    return any(
+        normalized == family or normalized.startswith(f"{family}-")
+        for family in _XHIGH_SUPPORTED_MODEL_FAMILIES
+    )
+
+
+def _resolve_effort_for_model(thinking_tier: str | None, model: str) -> str | None:
+    """Clamp `xhigh` to `high` for models that do not support `xhigh`."""
+    if thinking_tier == "xhigh" and not _supports_xhigh(model):
+        return _XHIGH_FALLBACK_TIER
+    return thinking_tier
 
 
 def _resolve_model(ctx: scion_harness.ProvisionContext) -> str:
@@ -69,10 +194,12 @@ def _resolve_model(ctx: scion_harness.ProvisionContext) -> str:
          scion_harness.normalize_model_alias(), rather than passed raw. A
          tier such as "medium" set directly on harness_config (e.g. by an
          older template or an explicit override) is resolved the same way
-         SCION_MODEL would be, instead of leaking into settings.json
-         unresolved.
-      3. AGY_MODEL (operator-set env var fallback).
-      4. FLASH_MODEL (the hard-coded pin).
+         SCION_MODEL would be, instead of reaching agy unresolved.
+      3. harness_config.model_aliases["medium"] (the default tier alias from
+         config.yaml, so updating the alias table changes the default with no
+         code change).
+      4. FLASH_MODEL (last-resort fallback when model_aliases is missing or
+         omits "medium").
     """
     resolved = scion_harness.resolve_model(ctx)
     if resolved:
@@ -82,7 +209,16 @@ def _resolve_model(ctx: scion_harness.ProvisionContext) -> str:
     )
     if configured:
         return configured
-    return os.environ.get("AGY_MODEL", "") or FLASH_MODEL
+    aliases = (
+        ctx.harness_config.get("model_aliases")
+        if isinstance(ctx.harness_config, dict)
+        else None
+    )
+    if isinstance(aliases, dict):
+        default_model = str(aliases.get(DEFAULT_MODEL_ALIAS) or "").strip()
+        if default_model:
+            return default_model
+    return FLASH_MODEL
 
 
 ANTIGRAVITY_AUTH = scion_harness.AuthSpec(
@@ -117,6 +253,25 @@ def _has_disk_oauth_token(ctx: scion_harness.ProvisionContext) -> bool:
         ctx.home, ".gemini", "antigravity-cli", "antigravity-oauth-token"
     )
     return os.path.isfile(path)
+
+
+def _select_usage_source() -> str:
+    """Select the Track 1 live usage source for Antigravity.
+
+    Prefers ``sqlite_native`` (PostInvocation owns calls; the in-process
+    sciontool SQLite tailer emits canonical tokens) when the container's
+    sciontool advertises ``sqlite_native`` in ``SCION_USAGE_SOURCES_SUPPORTED``.
+    Falls back to ``hooks`` (calls-only) for older sciontool binaries that do
+    not recognize ``sqlite_native`` so call metering keeps working unchanged.
+    """
+    supported = {
+        item.strip()
+        for item in os.environ.get("SCION_USAGE_SOURCES_SUPPORTED", "").split(",")
+        if item.strip()
+    }
+    if "sqlite_native" in supported:
+        return "sqlite_native"
+    return "hooks"
 
 
 def _resolve_location(ctx: scion_harness.ProvisionContext) -> str:
@@ -170,24 +325,30 @@ def provision(ctx: scion_harness.ProvisionContext) -> None:
     has_token = False
     is_adc = False
     # Antigravity has no native OTel integration (config.yaml's
-    # capabilities.telemetry.native_emitter is "no"), so hooks are the only
-    # possible usage source, regardless of auth method. This is the D10
-    # opt-in: the fixture-backed mapping proving PreInvocation/PostInvocation
-    # granularity and confirming tokens are absent
-    # (pkg/sciontool/hooks/dialects/testdata/antigravity/) is what makes
-    # publishing hook usage for this harness allowed at all (design §9,
-    # ptone/scion#2053 phase 3d). Antigravity's PostInvocation carries no
-    # usage/token fields, so this declares calls-only; tokens are a
-    # follow-up if agy ever adds them to the hook payload.
-    env_overlay: dict[str, str] = {"SCION_USAGE_SOURCE": "hooks"}
+    # capabilities.telemetry.native_emitter is "no"). Prefer sqlite_native
+    # (PostInvocation hooks own calls; sciontool's read-only SQLite tailer
+    # emits canonical tokens with drift fallback to calls_only) when the
+    # container's sciontool advertises sqlite_native support, and fall back
+    # to hooks (calls-only) on older sciontool binaries.
+    env_overlay: dict[str, str] = {"SCION_USAGE_SOURCE": _select_usage_source()}
 
     if method == "vertex-ai":
         # vertex-ai is now the ADC path: validate version and wire ADC environment.
-        ver = _get_agy_version()
-        if ver is None or ver < (1, 1, 10):
-            ver_str = ".".join(str(v) for v in ver) if ver else "unknown"
+        probe = _probe_agy_version()
+        min_ver_str = scion_harness.format_semver(AGY_MIN_VERTEX_VERSION)
+        if probe.version is not None:
+            if probe.version < AGY_MIN_VERTEX_VERSION:
+                ver_str = ".".join(str(v) for v in probe.version)
+                raise scion_harness.ProvisionError(
+                    f"vertex-ai auth requires AGY CLI >= {min_ver_str}, found {ver_str}"
+                )
+        elif probe.status == "timeout" and not AGY_VERSION_FAIL_CLOSED_ON_TIMEOUT:
+            ctx.warn(
+                f"{probe.detail}; continuing with vertex-ai auth (fail-open on timeout)"
+            )
+        else:
             raise scion_harness.ProvisionError(
-                f"vertex-ai auth requires AGY CLI >= 1.1.10, found {ver_str}"
+                f"vertex-ai auth requires AGY CLI >= {min_ver_str}: {probe.detail}"
             )
         is_adc = True
         env_overlay["AGY_ADC_AUTH"] = "true"
@@ -209,7 +370,12 @@ def provision(ctx: scion_harness.ProvisionContext) -> None:
         if location:
             env_overlay["GOOGLE_CLOUD_LOCATION"] = location
 
-        ctx.info(f"vertex-ai ADC auth: AGY version {'.'.join(str(v) for v in ver)}")
+        ver_display = (
+            ".".join(str(v) for v in probe.version)
+            if probe.version is not None
+            else "unknown (probe timed out)"
+        )
+        ctx.info(f"vertex-ai ADC auth: AGY version {ver_display}")
 
     elif method == "api-key":
         api_key_name = resolved.env_key or "GEMINI_API_KEY"
@@ -284,18 +450,26 @@ def provision(ctx: scion_harness.ProvisionContext) -> None:
             "(update the harness-config)"
         )
     thinking_tier = scion_harness.resolve_thinking(ctx)
-    ctx.info(f"model={model} tier={thinking_tier or '<agy default>'}")
+    effective_model = _strip_effort_suffix(model) if thinking_tier else model
+    effective_tier = _resolve_effort_for_model(thinking_tier, effective_model)
+    if thinking_tier and effective_tier != thinking_tier:
+        ctx.info(
+            f"model={effective_model} does not support effort={thinking_tier}; "
+            f"falling back to {effective_tier}"
+        )
+    ctx.info(f"model={effective_model} tier={effective_tier or '<agy default>'}")
 
     _generate_wrapper_script(
-        ctx.home, has_token, is_enterprise, is_adc=is_adc, thinking_tier=thinking_tier,
+        ctx.home, has_token, is_enterprise, is_adc=is_adc,
+        model=effective_model, thinking_tier=thinking_tier,
         secrets_dir=scion_harness.harness_dir_override(scion_harness.HARNESS_SECRETS_DIR_ENV),
     )
     ctx.write_outputs(resolved, env=env_overlay)
     _copy_instructions(ctx.bundle_dir, ctx.home, instructions_file)
     _generate_hooks_json(ctx.home)
     _prestage_onboarding(
-        ctx.home, enterprise=is_enterprise, model=model,
-        thinking_tier=thinking_tier, auth_method=method,
+        ctx.home, enterprise=is_enterprise,
+        thinking_tier=effective_tier, auth_method=method,
     )
 
     _apply_mcp(ctx)
@@ -389,6 +563,7 @@ def _generate_hooks_json(home: str) -> None:
 def _generate_wrapper_script(
     home: str, has_token: bool, is_enterprise: bool,
     is_adc: bool = False,
+    model: str = "",
     thinking_tier: str | None = None,
     secrets_dir: str | None = None,
 ) -> None:
@@ -494,6 +669,141 @@ else
 fi
 """
 
+    effective_model = _strip_effort_suffix(model) if thinking_tier else model
+    if thinking_tier:
+        fallback_block = ""
+        fallback_exec_ref = ""
+        if effective_model:
+            fallback_block = f"""
+_model_args=()
+if [ "$_has_model_flag" = "false" ]; then
+    _model_args=(--model {shlex.quote(effective_model)})
+fi
+"""
+            fallback_exec_ref = ' "${_model_args[@]}"'
+        if thinking_tier == "xhigh":
+            xhigh_patterns = "|".join(
+                f"{family}|{family}-*" for family in _XHIGH_SUPPORTED_MODEL_FAMILIES
+            )
+            effort_block = f"""
+_effective_model="$_caller_model"
+if [ "$_has_model_flag" = "false" ]; then
+    _effective_model={shlex.quote(effective_model)}
+fi
+_effective_model_lc="$(printf '%s' "$_effective_model" | tr '[:upper:]' '[:lower:]')"
+_effort_tier={shlex.quote(_XHIGH_FALLBACK_TIER)}
+case "$_effective_model_lc" in
+    {xhigh_patterns})
+        _effort_tier="xhigh"
+        ;;
+esac
+"""
+            effort_flag = ' --effort "$_effort_tier"'
+        else:
+            effort_block = ""
+            effort_flag = f" --effort {shlex.quote(thinking_tier)}"
+        model_block = f"""
+# Strip trailing effort suffixes from caller-supplied --model values so they
+# do not conflict with the resolved effort flag (SCION_THINKING_LEVEL wins).
+_strip_effort_suffix() {{
+    _stripped="$1"
+    case "$_stripped" in
+        ?*-low) _stripped="${{_stripped%-low}}" ;;
+        ?*-medium) _stripped="${{_stripped%-medium}}" ;;
+        ?*-high) _stripped="${{_stripped%-high}}" ;;
+        ?*-xhigh) _stripped="${{_stripped%-xhigh}}" ;;
+        ?*-max) _stripped="${{_stripped%-max}}" ;;
+    esac
+}}
+_has_model_flag=false
+_caller_model=""
+_skip_next=false
+_rewrite_next_model=false
+_after_double_dash=false
+_exec_args=()
+for _arg in "$@"; do
+    if [ "$_after_double_dash" = "true" ]; then
+        _exec_args+=("$_arg")
+        continue
+    fi
+    if [ "$_skip_next" = "true" ]; then
+        _skip_next=false
+        _exec_args+=("$_arg")
+        continue
+    fi
+    if [ "$_rewrite_next_model" = "true" ]; then
+        _rewrite_next_model=false
+        _strip_effort_suffix "$_arg"
+        _caller_model="$_stripped"
+        _exec_args+=("$_stripped")
+        continue
+    fi
+    case "$_arg" in
+        --)
+            _after_double_dash=true
+            _exec_args+=("$_arg")
+            ;;
+        -prompt-interactive|--prompt-interactive)
+            _skip_next=true
+            _exec_args+=("$_arg")
+            ;;
+        --model|-model)
+            _has_model_flag=true
+            _rewrite_next_model=true
+            _exec_args+=("$_arg")
+            ;;
+        --model=*)
+            _has_model_flag=true
+            _strip_effort_suffix "${{_arg#--model=}}"
+            _caller_model="$_stripped"
+            _exec_args+=("--model=${{_stripped}}")
+            ;;
+        -model=*)
+            _has_model_flag=true
+            _strip_effort_suffix "${{_arg#-model=}}"
+            _caller_model="$_stripped"
+            _exec_args+=("-model=${{_stripped}}")
+            ;;
+        *)
+            _exec_args+=("$_arg")
+            ;;
+    esac
+done{fallback_block}{effort_block}
+# Exec AGY with all arguments passed through
+exec "$_agy_bin" --dangerously-skip-permissions{effort_flag}{fallback_exec_ref} "${{_exec_args[@]}}"
+"""
+    elif effective_model:
+        model_block = f"""
+# Default model fallback: pass --model when caller argv omits it (e.g. older
+# brokers or resumed agents). agy's --model accepts model IDs, whereas
+# settings.json "model" only matches display labels (ptone/scion#9679).
+_has_model_flag=false
+_skip_next=false
+for _arg in "$@"; do
+    if [ "$_skip_next" = "true" ]; then
+        _skip_next=false
+        continue
+    fi
+    case "$_arg" in
+        --) break ;;
+        -prompt-interactive|--prompt-interactive) _skip_next=true ;;
+        --model|--model=*|-model|-model=*) _has_model_flag=true; break ;;
+    esac
+done
+_model_args=()
+if [ "$_has_model_flag" = "false" ]; then
+    _model_args=(--model {shlex.quote(effective_model)})
+fi
+
+# Exec AGY with all arguments passed through
+exec "$_agy_bin" --dangerously-skip-permissions "${{_model_args[@]}}" "$@"
+"""
+    else:
+        model_block = """
+# Exec AGY with all arguments passed through
+exec "$_agy_bin" --dangerously-skip-permissions "$@"
+"""
+
     script = f"""#!/bin/bash
 # Generated by antigravity provision.py {PROVISION_VERSION}
 set -e
@@ -538,9 +848,17 @@ print('agy-wrapper: marked enterprise onboarding complete', file=sys.stderr)
 "
 fi
 
-# Exec AGY with all arguments passed through
-exec agy --dangerously-skip-permissions{f' --effort {shlex.quote(thinking_tier)}' if thinking_tier else ''} "$@"
-"""
+# Resolve the agy binary: prefer PATH, fall back to the image's standard
+# install location (/usr/local/bin/agy), and fail clearly if absent.
+_agy_bin="$(command -v agy 2>/dev/null || true)"
+if [ -z "$_agy_bin" ] && [ -x /usr/local/bin/agy ]; then
+    _agy_bin="/usr/local/bin/agy"
+fi
+if [ -z "$_agy_bin" ]; then
+    echo "agy-wrapper: missing harness binary: agy (not found on PATH or at /usr/local/bin/agy)" >&2
+    exit 1
+fi
+{model_block}"""
 
     wrapper_path = os.path.join(home, ".scion", "harness", "agy-wrapper.sh")
     os.makedirs(os.path.dirname(wrapper_path), exist_ok=True)
@@ -611,13 +929,17 @@ def _prestage_onboarding(
               os.path.join(cli_dir, "brain")):
         os.makedirs(d, exist_ok=True)
 
-    # settings.json — trusts workspace, marks onboarding complete, sets model.
+    # settings.json — trusts workspace and marks onboarding complete.
     # onboardingComplete lives here (not in cache/onboarding.json) per
-    # observed post-login AGY config state.
+    # observed post-login AGY config state. "model" is intentionally NOT
+    # written here: agy 1.5.18 matches settings.json "model" against display
+    # labels only, whereas model_aliases uses model IDs; models are passed via
+    # --model on argv instead (ptone/scion#9679).
     settings_path = os.path.join(cli_dir, "settings.json")
     settings: dict[str, Any] = {
         "colorScheme": "dark",
         "onboardingComplete": True,
+        "showFeedbackSurvey": False,
         "trustedWorkspaces": [workspace],
     }
     # changed starts True for a brand-new file so it's always written, even
@@ -654,6 +976,9 @@ def _prestage_onboarding(
             if "onboardingComplete" not in settings:
                 settings["onboardingComplete"] = True
                 changed = True
+            if "showFeedbackSurvey" not in settings:
+                settings["showFeedbackSurvey"] = False
+                changed = True
             trusted_workspaces = settings.get("trustedWorkspaces")
             if not isinstance(trusted_workspaces, list):
                 settings["trustedWorkspaces"] = [workspace]
@@ -661,11 +986,15 @@ def _prestage_onboarding(
             elif workspace not in trusted_workspaces:
                 trusted_workspaces.append(workspace)
                 changed = True
-    if model and settings.get("model") != model:
-        settings["model"] = model
-        changed = True
-    if auth_method == "api-key" and settings.get("modelProvider") != "gemini":
-        settings["modelProvider"] = "gemini"
+    if auth_method == "api-key":
+        if settings.get("modelProvider") != "gemini":
+            settings["modelProvider"] = "gemini"
+            changed = True
+    elif settings.get("modelProvider") == "gemini":
+        # Idempotent reprovision: if the auth mode switched away from api-key
+        # (e.g. to vertex-ai / ADC), drop the stale api-key modelProvider so
+        # AGY does not keep routing to generativelanguage.googleapis.com.
+        del settings["modelProvider"]
         changed = True
     if changed:
         scion_harness.atomic_write_json(settings_path, settings)

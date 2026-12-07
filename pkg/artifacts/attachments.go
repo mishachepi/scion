@@ -15,7 +15,9 @@
 package artifacts
 
 import (
+	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -23,6 +25,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -56,6 +60,8 @@ var (
 	ErrAttachmentTooLarge = errors.New("artifacts: the attachment exceeds the file size limit")
 	// ErrAttachmentName: the file name cannot name an artifact file.
 	ErrAttachmentName = errors.New("artifacts: invalid attachment file name")
+	// ErrComposerUnsupported: blob storage does not implement storage.Composer.
+	ErrComposerUnsupported = errors.New("artifacts: blob storage does not support compose")
 	// errNoPrincipal: the request has no caller the service serves.
 	errNoPrincipal = errors.New("artifacts: no authenticated caller")
 )
@@ -73,6 +79,9 @@ type AttachmentInfo struct {
 	// MessageProjectID is the project recorded at bind time
 	// (Artifact.MessageProjectID), set by MessageAttachments.
 	MessageProjectID *string
+	// LegacyAttachmentID is the legacy webchat_attachment id for backfilled
+	// attachments (ptone/scion#4600), set by MessageAttachments.
+	LegacyAttachmentID string
 }
 
 // AttachmentState is what UsableAttachment found.
@@ -156,6 +165,171 @@ func (s *Service) CreateAttachment(ctx context.Context, name, mediaType string, 
 		return AttachmentInfo{}, fmt.Errorf("artifacts: record attachment: %w", err)
 	}
 	return AttachmentInfo{ID: a.ID, Name: clean, MediaType: mediaType, Size: spool.size}, nil
+}
+
+// StagedAttachment describes a chat attachment whose bytes have already been
+// staged in the blob store as ordered part objects (ptone/scion#8654 §3.6).
+type StagedAttachment struct {
+	// ArtifactID is the pre-allocated UUID for idempotent finalization.
+	ArtifactID string
+	// Name is the sanitized attachment filename.
+	Name string
+	// MediaType is the classified MIME type (derived from the first bytes).
+	MediaType string
+	// Size is the exact total byte length of the staged parts.
+	Size int64
+	// SHA256 is the lowercase hex SHA-256 digest computed while streaming chunks.
+	SHA256 string
+	// Parts lists the ordered staged object paths to compose. Empty only when Size == 0.
+	Parts []string
+	// StagingPrefix, when non-empty, is deleted best-effort after finalization.
+	StagingPrefix string
+}
+
+// CreateAttachmentFromStaged promotes staged blob parts into a content-addressed
+// attachment artifact using the pre-allocated ArtifactID (ptone/scion#8654 §3.6).
+//
+// It never calls spoolBody or storeBlob: bytes cross the Hub once during chunk
+// upload, and finalization touches the blob, composes the parts server-side into
+// BlobPath(hub, digest), inserts the artifact with the pre-allocated ID (treating
+// a unique conflict for the same owner/digest/size as an idempotent retry), and
+// deletes the staging prefix best-effort.
+func (s *Service) CreateAttachmentFromStaged(ctx context.Context, in StagedAttachment) (AttachmentInfo, error) {
+	kind, ref, _, ok := s.host.Principal(ctx)
+	if !ok {
+		return AttachmentInfo{}, errNoPrincipal
+	}
+	if !canonicalID(in.ArtifactID) {
+		return AttachmentInfo{}, fmt.Errorf("artifacts: invalid pre-allocated artifact id")
+	}
+	clean, err := cleanFilePath(in.Name)
+	if err != nil || strings.Contains(clean, "/") || isReservedPath(clean) {
+		return AttachmentInfo{}, ErrAttachmentName
+	}
+	if in.Size < 0 {
+		return AttachmentInfo{}, fmt.Errorf("artifacts: negative attachment size")
+	}
+	if len(in.SHA256) != 64 {
+		return AttachmentInfo{}, fmt.Errorf("artifacts: invalid sha256 digest")
+	}
+	if _, err := hex.DecodeString(in.SHA256); err != nil {
+		return AttachmentInfo{}, fmt.Errorf("artifacts: invalid sha256 digest: %w", err)
+	}
+	digest := strings.ToLower(in.SHA256)
+
+	b, ok := s.backend()
+	if !ok {
+		return AttachmentInfo{}, ErrUnavailable
+	}
+	composer, ok := b.blobs.(storage.Composer)
+	if !ok {
+		return AttachmentInfo{}, ErrComposerUnsupported
+	}
+	if in.Size > b.maxFileBytes(ctx) {
+		return AttachmentInfo{}, ErrAttachmentTooLarge
+	}
+
+	cleanupStaging := func() {
+		if in.StagingPrefix == "" {
+			return
+		}
+		prefix := storage.DirPrefix(in.StagingPrefix)
+		if prefix == "" {
+			return
+		}
+		if delErr := b.blobs.DeletePrefix(ctx, prefix); delErr != nil {
+			slog.WarnContext(ctx, "artifacts: best-effort staged attachment cleanup failed",
+				"prefix", prefix, "artifact_id", in.ArtifactID, "error", delErr)
+		}
+	}
+
+	// Idempotent retry check: if a previous finalize attempt already published
+	// this pre-allocated artifact (and possibly already deleted staging),
+	// return the existing record without re-composing.
+	if info, found := existingStagedAttachment(ctx, b, in.ArtifactID, kind, ref, digest, in.Size); found {
+		cleanupStaging()
+		return info, nil
+	}
+
+	// Step 2: touch blob before writing content address (blob-sweep protocol).
+	if err := b.store.TouchBlob(ctx, digest, blobClock()); err != nil {
+		return AttachmentInfo{}, fmt.Errorf("artifacts: touch attachment blob: %w", err)
+	}
+
+	// Step 3: promote staged parts into BlobPath(hub, digest).
+	dst := BlobPath(b.hubID, digest)
+	if len(in.Parts) == 0 {
+		if in.Size != 0 {
+			return AttachmentInfo{}, fmt.Errorf("artifacts: missing staged parts for %d-byte attachment", in.Size)
+		}
+		if _, err := b.blobs.Upload(ctx, dst, bytes.NewReader(nil), storage.UploadOptions{
+			ContentType: in.MediaType,
+			Idempotent:  true,
+		}); err != nil {
+			return AttachmentInfo{}, fmt.Errorf("artifacts: store empty attachment blob: %w", err)
+		}
+	} else {
+		obj, err := composer.Compose(ctx, dst, in.Parts, storage.UploadOptions{
+			ContentType: in.MediaType,
+		})
+		if err != nil {
+			return AttachmentInfo{}, fmt.Errorf("artifacts: compose attachment blob: %w", err)
+		}
+		if obj != nil && obj.Size != in.Size {
+			return AttachmentInfo{}, fmt.Errorf("artifacts: composed attachment size %d does not match expected %d", obj.Size, in.Size)
+		}
+	}
+
+	// Step 4: CreatePublished with pre-allocated artifact_id.
+	now := time.Now().UTC()
+	a := &Artifact{
+		ID: in.ArtifactID, ScopeKind: ScopeKindUpload, ScopeRef: PrincipalRef(kind, ref),
+		OwnerKind: kind, OwnerRef: ref, Title: clean, CurrentSeq: 1, CreatedAt: now, UpdatedAt: now,
+	}
+	v := &Version{
+		ID: uuid.NewString(), ArtifactID: a.ID, Seq: 1, Kind: VersionKindAttachment, EntryPath: clean,
+		TotalBytes: in.Size, FileCount: 1, CreatedByKind: kind, CreatedByRef: ref,
+		CreatedAt: now, State: VersionStateReady,
+	}
+	f := File{VersionID: v.ID, Path: clean, Size: in.Size, SHA256: digest, MediaType: in.MediaType}
+	if err := b.store.CreatePublished(ctx, a, v, []File{f}, nil); err != nil {
+		// Unique conflict on pre-allocated ID from a concurrent finalize:
+		// read and return the existing record as success (§3.6 step 4).
+		if info, found := existingStagedAttachment(ctx, b, in.ArtifactID, kind, ref, digest, in.Size); found {
+			cleanupStaging()
+			return info, nil
+		}
+		return AttachmentInfo{}, fmt.Errorf("artifacts: record staged attachment: %w", err)
+	}
+
+	// Step 5: delete staging prefix best-effort.
+	cleanupStaging()
+
+	return AttachmentInfo{ID: a.ID, Name: clean, MediaType: in.MediaType, Size: in.Size, SHA256: digest}, nil
+}
+
+func existingStagedAttachment(ctx context.Context, b backend, artifactID, ownerKind, ownerRef, digest string, size int64) (AttachmentInfo, bool) {
+	existing, err := b.store.GetAttachment(ctx, artifactID)
+	if err != nil || existing == nil {
+		return AttachmentInfo{}, false
+	}
+	if existing.OwnerKind != ownerKind || existing.OwnerRef != ownerRef {
+		return AttachmentInfo{}, false
+	}
+	ef, err := attachmentFile(ctx, b, existing)
+	if err != nil || ef == nil {
+		return AttachmentInfo{}, false
+	}
+	if ef.SHA256 != digest || ef.Size != size {
+		return AttachmentInfo{}, false
+	}
+	return AttachmentInfo{
+		ID:        existing.ID,
+		Name:      ef.Path,
+		MediaType: ef.MediaType,
+		Size:      ef.Size,
+		SHA256:    ef.SHA256,
+	}, true
 }
 
 // UsableAttachment reports whether id names an unsent upload of the sender
@@ -298,10 +472,71 @@ func (s *Service) MessageAttachments(ctx context.Context, messageIDs []string) (
 			out[msgID] = append(out[msgID], AttachmentInfo{
 				ID: row.Artifact.ID, Name: row.File.Path, MediaType: row.File.MediaType, Size: row.File.Size,
 				SHA256: row.File.SHA256, MessageProjectID: row.Artifact.MessageProjectID,
+				LegacyAttachmentID: row.Artifact.LegacyAttachmentID,
 			})
 		}
 	}
 	return out, nil
+}
+
+// maxPublishedRefsPerAttachment caps how many published artifact references
+// PublishedFromAttachments returns per attachment (design §3.5, Q2).
+const maxPublishedRefsPerAttachment = 5
+
+// PublishedFromAttachments returns, for each attachment ID in attIDs, up to
+// maxPublishedRefsPerAttachment canonical artifact references
+// ("scion://artifact/<id>") of live artifacts whose versions record that
+// attachment as source_attachment_id, newest first, filtered to those the
+// caller of ctx may read via canReadErr (ptone/scion#4599, ptone/scion#9579).
+// Candidates the caller cannot read are dropped silently so no artifact ID
+// leaks.
+func (s *Service) PublishedFromAttachments(ctx context.Context, attIDs []string) map[string][]string {
+	if len(attIDs) == 0 {
+		return nil
+	}
+	b, ok := s.backend()
+	if !ok {
+		return nil
+	}
+	if _, _, _, ok := s.host.Principal(ctx); !ok {
+		return nil
+	}
+	byAtt, err := b.store.ListArtifactsBySourceAttachments(ctx, attIDs)
+	if err != nil {
+		slog.ErrorContext(ctx, "artifacts: list artifacts by source attachments failed", "error", err)
+		return nil
+	}
+	if len(byAtt) == 0 {
+		return nil
+	}
+	out := make(map[string][]string, len(byAtt))
+	for attID, candidates := range byAtt {
+		if ctx.Err() != nil {
+			break
+		}
+		var refs []string
+		for _, a := range candidates {
+			if ctx.Err() != nil {
+				break
+			}
+			readable, rerr := s.canReadErr(ctx, b, a)
+			if rerr != nil {
+				slog.ErrorContext(ctx, "artifacts: published attachment read check failed", "artifact", a.ID, "error", rerr)
+				continue
+			}
+			if !readable {
+				continue
+			}
+			refs = append(refs, FormatRef(a.ID, 0))
+			if len(refs) >= maxPublishedRefsPerAttachment {
+				break
+			}
+		}
+		if len(refs) > 0 {
+			out[attID] = refs
+		}
+	}
+	return out
 }
 
 // MayReadAttachments reports whether the caller of ctx may read the
@@ -324,37 +559,6 @@ func (s *Service) MayReadAttachments(ctx context.Context, messageID string, mess
 	return mh.MayReadMessage(ctx, messageID, messageProjectID)
 }
 
-// OpenBoundAttachment opens the bytes of attachment artifactID, which must
-// be bound to message messageID, for the host to deliver to the message's
-// addressees. It checks no caller: the host calls it only from its own
-// send path, after the send was authorized and the message stored, never
-// on behalf of a request that names an attachment.
-func (s *Service) OpenBoundAttachment(ctx context.Context, artifactID, messageID string) (io.ReadCloser, AttachmentInfo, error) {
-	b, ok := s.backend()
-	if !ok {
-		return nil, AttachmentInfo{}, ErrUnavailable
-	}
-	if !canonicalID(artifactID) || messageID == "" {
-		return nil, AttachmentInfo{}, ErrNotFound
-	}
-	a, err := b.store.GetAttachment(ctx, artifactID)
-	if err != nil {
-		return nil, AttachmentInfo{}, err
-	}
-	if a.ID != artifactID || a.ScopeKind != ScopeKindMessage || a.ScopeRef != messageID {
-		return nil, AttachmentInfo{}, ErrNotFound
-	}
-	f, err := attachmentFile(ctx, b, a)
-	if err != nil {
-		return nil, AttachmentInfo{}, err
-	}
-	rc, _, err := b.blobs.Download(ctx, BlobPath(b.hubID, f.SHA256))
-	if err != nil {
-		return nil, AttachmentInfo{}, fmt.Errorf("artifacts: open attachment: %w", err)
-	}
-	return rc, AttachmentInfo{ID: a.ID, Name: f.Path, MediaType: f.MediaType, Size: f.Size}, nil
-}
-
 // DeliveryRedirectTTL is the lifetime of the object-store URL a broker is
 // redirected to when it redeems an attachment delivery capability
 // (ptone/scion#4596).
@@ -362,7 +566,7 @@ const DeliveryRedirectTTL = 60 * time.Second
 
 // ServeBoundAttachment answers a broker redeeming a delivery capability
 // for attachment artifactID, which must be bound to message messageID
-// (ptone/scion#4596). Like OpenBoundAttachment it checks no caller: the host
+// (ptone/scion#4596). It checks no caller: the host
 // calls it only from its capability redemption route, after the capability
 // (issued under the read decision for the recipient) has been verified and
 // spent. The local provider streams the bytes; an object store answers a
@@ -390,6 +594,39 @@ func (s *Service) ServeBoundAttachment(w http.ResponseWriter, r *http.Request, a
 		how = deliverStream
 	}
 	serveFileTTL(w, r, b, f, how, false, DeliveryRedirectTTL)
+	return ServeWritten
+}
+
+// ServeMessageAttachment serves attachment artifactID bound to message
+// messageID for a conversation message read (ptone/scion#9579). Unlike
+// ServeAttachment, it does not call host.Principal (so agents without
+// project:artifact:read can download attachments of messages they can read);
+// instead it enforces MayReadAttachments against the attachment's recorded
+// MessageProjectID. Unlike ServeBoundAttachment, it honors ?stream=1 via
+// deliveryFor and serves with normal serveFile headers and redirect TTL.
+// On ServeNotFound or ServeRefused nothing is written.
+func (s *Service) ServeMessageAttachment(w http.ResponseWriter, r *http.Request, artifactID, messageID string) ServeOutcome {
+	ctx := r.Context()
+	b, ok := s.backend()
+	if !ok || !canonicalID(artifactID) || messageID == "" {
+		return ServeNotFound
+	}
+	a, err := b.store.GetAttachment(ctx, artifactID)
+	if err != nil || a == nil || a.ID != artifactID || a.ScopeKind != ScopeKindMessage || a.ScopeRef != messageID {
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			slog.ErrorContext(ctx, "artifacts: message attachment lookup failed", "error", err)
+		}
+		return ServeNotFound
+	}
+	if !s.MayReadAttachments(ctx, messageID, a.MessageProjectID) {
+		return ServeRefused
+	}
+	f, err := attachmentFile(ctx, b, a)
+	if err != nil {
+		return ServeNotFound
+	}
+	how := deliveryFor(r, b)
+	serveFile(w, r, b, f, how, false)
 	return ServeWritten
 }
 
@@ -543,7 +780,235 @@ func (r *AttachmentRetirer) Retire(ctx context.Context, st Store, checker ScopeC
 // after the route read it.
 const CodeAttachmentNotShareable = "attachment_not_shareable"
 
+// backfillAttachmentNamespace is the fixed UUIDv5 namespace for deterministic
+// artifact IDs created by legacy attachment backfill (ptone/scion#4600).
+var backfillAttachmentNamespace = uuid.MustParse("9b2d3c4e-5f6a-4b7c-8d9e-0f1a2b3c4d5e")
+
+// BackfillAttachmentArtifactID returns the deterministic artifact UUID for a
+// backfilled legacy attachment linked to messageID (ptone/scion#4600). Using a
+// deterministic UUIDv5 makes backfill idempotent and resumable across crashes
+// and retries without a schema migration, and lets history/message reads
+// deduplicate legacy links against backfilled artifact rows.
+func BackfillAttachmentArtifactID(legacyID, messageID string) string {
+	return uuid.NewSHA1(backfillAttachmentNamespace, []byte("scion:legacy-attachment-backfill:"+legacyID+":"+messageID)).String()
+}
+
+// BackfilledBlob describes a legacy attachment's bytes uploaded to the
+// content-addressed artifact blob store.
+type BackfilledBlob struct {
+	Digest string
+	Size   int64
+}
+
+// UploadBackfillAttachmentBlob streams body into the content-addressed
+// artifact blob store and returns its SHA-256 digest and exact byte size
+// (ptone/scion#4600). It is content-addressed and idempotent; callers upload
+// the bytes once per legacy attachment even when linked to multiple messages.
+func (s *Service) UploadBackfillAttachmentBlob(ctx context.Context, mediaType string, body io.Reader) (BackfilledBlob, error) {
+	b, ok := s.backend()
+	if !ok {
+		return BackfilledBlob{}, ErrUnavailable
+	}
+	if mediaType == "" {
+		mediaType = "application/octet-stream"
+	}
+	spool, err := spoolBody(body, b.maxFileBytes(ctx))
+	if errors.Is(err, errTooLarge) {
+		return BackfilledBlob{}, ErrAttachmentTooLarge
+	}
+	if err != nil {
+		return BackfilledBlob{}, fmt.Errorf("artifacts: read legacy attachment: %w", err)
+	}
+	defer spool.Close()
+	if err := s.putBlob(ctx, b, spool, mediaType); err != nil {
+		return BackfilledBlob{}, fmt.Errorf("artifacts: store legacy attachment blob: %w", err)
+	}
+	return BackfilledBlob{Digest: spool.digest, Size: spool.size}, nil
+}
+
+// BackfillAttachmentParams describes one message-scoped artifact to create
+// from a legacy webchat attachment (ptone/scion#4600).
+type BackfillAttachmentParams struct {
+	LegacyID          string
+	SetLegacyIDColumn bool
+	MessageID         string
+	MessageProjectID  string
+	OwnerKind         string
+	OwnerRef          string
+	Name              string
+	MediaType         string
+	Size              int64
+	Digest            string
+	CreatedAt         time.Time
+}
+
+const defaultBackfillAttachmentName = "attachment"
+
+// NormalizeBackfillAttachmentName validates a legacy attachment filename
+// against the same rules enforced by cleanFilePath (no path separators,
+// no leading dots, no control/format characters, not a reserved path) and
+// falls back to a safe name when a legacy filename would be rejected.
+func NormalizeBackfillAttachmentName(name string) string {
+	if clean, err := cleanFilePath(name); err == nil && !strings.Contains(clean, "/") && !isReservedPath(clean) {
+		return clean
+	}
+	candidate := strings.ReplaceAll(name, "\\", "/")
+	if idx := strings.LastIndex(candidate, "/"); idx >= 0 {
+		candidate = candidate[idx+1:]
+	}
+	var b strings.Builder
+	for _, r := range candidate {
+		if r == utf8.RuneError || r < 0x20 || (r >= 0x7f && r <= 0x9f) || unicode.Is(unicode.Cf, r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	candidate = strings.TrimLeft(b.String(), ".")
+	if len(candidate) > maxSegmentBytes {
+		var out strings.Builder
+		for _, r := range candidate {
+			if out.Len()+utf8.RuneLen(r) > maxSegmentBytes {
+				break
+			}
+			out.WriteRune(r)
+		}
+		candidate = out.String()
+	}
+	if clean, err := cleanFilePath(candidate); err == nil && !strings.Contains(clean, "/") && !isReservedPath(clean) {
+		return clean
+	}
+	return defaultBackfillAttachmentName
+}
+
+// HasBackfilledAttachment reports whether a backfilled artifact row (live or
+// soft-deleted) already exists for (legacyID, messageID).
+func (s *Service) HasBackfilledAttachment(ctx context.Context, legacyID, messageID string) (bool, error) {
+	b, ok := s.backend()
+	if !ok {
+		return false, ErrUnavailable
+	}
+	return b.store.HasBackfilledAttachment(ctx, BackfillAttachmentArtifactID(legacyID, messageID))
+}
+
+// BackfillMessageAttachment creates a message-scoped attachment artifact for a
+// legacy attachment whose bytes have already been uploaded via
+// UploadBackfillAttachmentBlob (ptone/scion#4600). It returns created=false,
+// nil when the artifact was already backfilled (idempotent).
+func (s *Service) BackfillMessageAttachment(ctx context.Context, p BackfillAttachmentParams) (bool, string, error) {
+	b, ok := s.backend()
+	if !ok {
+		return false, "", ErrUnavailable
+	}
+	if p.LegacyID == "" || p.MessageID == "" || p.Digest == "" {
+		return false, "", errors.New("artifacts: backfill requires legacy id, message id, and digest")
+	}
+	clean, err := cleanFilePath(p.Name)
+	if err != nil || strings.Contains(clean, "/") || isReservedPath(clean) {
+		return false, "", ErrAttachmentName
+	}
+	mediaType := p.MediaType
+	if mediaType == "" {
+		mediaType = "application/octet-stream"
+	}
+	ownerKind := p.OwnerKind
+	if ownerKind == "" {
+		ownerKind = PrincipalKindUser
+	}
+	ownerRef := p.OwnerRef
+	if ownerRef == "" {
+		ownerRef = "system"
+	}
+	createdAt := p.CreatedAt.UTC()
+	if createdAt.IsZero() {
+		createdAt = time.Now().UTC()
+	}
+	artID := BackfillAttachmentArtifactID(p.LegacyID, p.MessageID)
+	msgProj := p.MessageProjectID
+	legacyCol := ""
+	if p.SetLegacyIDColumn {
+		legacyCol = p.LegacyID
+	}
+	a := &Artifact{
+		ID:                 artID,
+		ScopeKind:          ScopeKindMessage,
+		ScopeRef:           p.MessageID,
+		OwnerKind:          ownerKind,
+		OwnerRef:           ownerRef,
+		Title:              clean,
+		CurrentSeq:         1,
+		CreatedAt:          createdAt,
+		UpdatedAt:          createdAt,
+		MessageProjectID:   &msgProj,
+		LegacyAttachmentID: legacyCol,
+	}
+	v := &Version{
+		ID:            uuid.NewString(),
+		ArtifactID:    artID,
+		Seq:           1,
+		Kind:          VersionKindAttachment,
+		EntryPath:     clean,
+		TotalBytes:    p.Size,
+		FileCount:     1,
+		CreatedByKind: ownerKind,
+		CreatedByRef:  ownerRef,
+		CreatedAt:     createdAt,
+		State:         VersionStateReady,
+	}
+	f := File{
+		VersionID: v.ID,
+		Path:      clean,
+		Size:      p.Size,
+		SHA256:    p.Digest,
+		MediaType: mediaType,
+	}
+	created, err := b.store.BackfillMessageAttachment(ctx, a, v, f)
+	if err != nil {
+		return false, "", err
+	}
+	return created, artID, nil
+}
+
 func writeAttachmentNotShareable(w http.ResponseWriter) {
 	writeError(w, http.StatusConflict, CodeAttachmentNotShareable,
 		"attachments cannot be shared, versioned or changed")
+}
+
+// versionInfoForViewer builds VersionInfo for v and populates SourceMessageID
+// (and its chat conversation route when available) only when the caller of ctx
+// may read the source message (ptone/scion#4599).
+func (s *Service) versionInfoForViewer(ctx context.Context, b backend, v *Version, files []File) *VersionInfo {
+	vi := versionInfo(v, files)
+	if v.SourceMessageID != "" && s.canReadSourceMessage(ctx, b, v) {
+		s.populateSourceMessageRoute(ctx, vi, v.SourceMessageID)
+	}
+	return vi
+}
+
+// populateSourceMessageRoute sets SourceMessageID and, when the host implements
+// MessageRouteHost, the source conversation route fields. Callers must have
+// already verified that the viewer of ctx may read messageID.
+func (s *Service) populateSourceMessageRoute(ctx context.Context, vi *VersionInfo, messageID string) {
+	vi.SourceMessageID = messageID
+	if rh, ok := s.host.(MessageRouteHost); ok {
+		if route, ok := rh.MessageRoute(ctx, messageID); ok && route.ConversationKey != "" {
+			vi.SourceConversationKey = route.ConversationKey
+			vi.SourceProjectID = route.ProjectID
+		}
+	}
+}
+
+// canReadSourceMessage reports whether the caller of ctx may read the message
+// v was published from. It uses the same MessageScopeHost check as attachment
+// reads so provenance links never leak to viewers who cannot read the message.
+func (s *Service) canReadSourceMessage(ctx context.Context, b backend, v *Version) bool {
+	if v.SourceMessageID == "" {
+		return false
+	}
+	var msgProjectID *string
+	if v.SourceAttachmentID != "" {
+		if att, err := b.store.GetAttachment(ctx, v.SourceAttachmentID); err == nil && att != nil {
+			msgProjectID = att.MessageProjectID
+		}
+	}
+	return s.MayReadAttachments(ctx, v.SourceMessageID, msgProjectID)
 }

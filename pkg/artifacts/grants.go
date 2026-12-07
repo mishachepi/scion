@@ -320,6 +320,13 @@ func (s *Service) handlePutGrant(w http.ResponseWriter, r *http.Request, id stri
 		writeError(w, http.StatusBadRequest, "bad_request", "notify is for a user")
 		return
 	}
+	if req.Notify && req.Permission == GrantReview && s.featureEnabled(r.Context(), FeatureReviewRequests) {
+		// Design §4.4 [D: grants-notify]: while hub.artifacts_review_requests
+		// is enabled, "Ask for review" has one entry point (POST /review-requests).
+		writeError(w, http.StatusBadRequest, CodeUseReviewRequests,
+			"use the review-requests endpoint to ask for a review")
+		return
+	}
 	if req.SubjectKind == SubjectScope && !home && !s.crossScopeAllowed(r.Context()) {
 		s.logRefusal(r, logActionShare, logReasonCrossProjectDisabled, a)
 		writeError(w, http.StatusForbidden, "cross_project_sharing_disabled",
@@ -490,7 +497,20 @@ func (s *Service) handleDeleteGrant(w http.ResponseWriter, r *http.Request, id, 
 	if !ok {
 		return
 	}
-	removed := s.grantForLog(r, b, a, grantID)
+	var removed *Grant
+	hintsActive := s.inboxHintsActive(r.Context())
+	if hintsActive {
+		if grants, gerr := b.store.ListGrants(r.Context(), a.ID); gerr == nil {
+			for i := range grants {
+				if grants[i].ID == grantID {
+					removed = &grants[i]
+					break
+				}
+			}
+		}
+	} else {
+		removed = s.grantForLog(r, b, a, grantID)
+	}
 	switch err := b.store.DeleteGrant(r.Context(), a.ID, grantID, actor); {
 	case errors.Is(err, ErrConflict):
 		writeError(w, http.StatusConflict, "home_grant", "the home project's grant cannot be removed; move the artifact instead")
@@ -502,6 +522,9 @@ func (s *Service) handleDeleteGrant(w http.ResponseWriter, r *http.Request, id, 
 		writeError(w, http.StatusInternalServerError, "internal", "could not remove the grant")
 	default:
 		s.logGrantRemoved(r, a, removed, actor)
+		if hintsActive && removed != nil && isUserPrincipal(removed.SubjectKind, removed.SubjectRef) {
+			s.notifyInboxChanged(r.Context(), strings.TrimPrefix(removed.SubjectRef, PrincipalKindUser+":"))
+		}
 		w.Header().Set("Cache-Control", "private, no-store")
 		w.WriteHeader(http.StatusNoContent)
 	}

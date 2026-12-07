@@ -78,8 +78,8 @@ func (e *PermissionError) Unwrap() error {
 // Secret type constants define how a secret is projected into the agent container.
 const (
 	TypeEnvironment = "environment" // Injected as environment variable (default)
-	TypeVariable    = "variable"    // Written to ~/.scion/secrets.json for programmatic access
 	TypeFile        = "file"        // Written to a file at the specified Target path
+	TypeOnDemand    = "on_demand"   // Never injected at start; read explicitly by agents via CLI/runtime API
 )
 
 // Scope constants define the visibility of a secret.
@@ -100,21 +100,22 @@ type Filter struct {
 
 // SecretMeta holds secret metadata without the secret value.
 type SecretMeta struct {
-	ID            string    `json:"id"`
-	Name          string    `json:"name"`    // Secret key name (e.g., "API_KEY")
-	SecretType    string    `json:"type"`    // environment, variable, file
-	Target        string    `json:"target"`  // Projection target
-	Scope         string    `json:"scope"`   // user, project, runtime_broker
-	ScopeID       string    `json:"scopeId"` // ID of the scoped entity
-	Description   string    `json:"description,omitempty"`
-	InjectionMode string    `json:"injectionMode,omitempty"` // "always" or "as_needed"
-	SecretRef     string    `json:"secretRef,omitempty"`     // External reference (e.g., GCP SM resource path)
-	AllowProgeny  bool      `json:"allowProgeny,omitempty"`  // Allow creator's progeny agents to access (user scope only)
-	Version       int       `json:"version"`
-	Created       time.Time `json:"created"`
-	Updated       time.Time `json:"updated"`
-	CreatedBy     string    `json:"createdBy,omitempty"`
-	UpdatedBy     string    `json:"updatedBy,omitempty"`
+	ID             string    `json:"id"`
+	Name           string    `json:"name"`    // Secret key name (e.g., "API_KEY")
+	SecretType     string    `json:"type"`    // environment, variable, file
+	Target         string    `json:"target"`  // Projection target
+	Scope          string    `json:"scope"`   // user, project, runtime_broker
+	ScopeID        string    `json:"scopeId"` // ID of the scoped entity
+	Description    string    `json:"description,omitempty"`
+	InjectionMode  string    `json:"injectionMode,omitempty"` // "always" or "as_needed"
+	SecretRef      string    `json:"secretRef,omitempty"`     // External reference (e.g., GCP SM resource path)
+	AllowProgeny   bool      `json:"allowProgeny,omitempty"`  // Allow creator's progeny agents to access (user scope only)
+	Version        int       `json:"version"`
+	BackendVersion string    `json:"-"` // Backend-specific version resource created by Set (e.g. GCP SM version path)
+	Created        time.Time `json:"created"`
+	Updated        time.Time `json:"updated"`
+	CreatedBy      string    `json:"createdBy,omitempty"`
+	UpdatedBy      string    `json:"updatedBy,omitempty"`
 }
 
 // SecretWithValue embeds SecretMeta and adds the plaintext secret value.
@@ -176,6 +177,16 @@ type ResolveOpts struct {
 	// value is read. A secret it rejects is skipped, so a lower-scope secret
 	// with the same key stays in effect. If nil, no such check is made.
 	UserScopeCheck func(secret SecretMeta) bool
+
+	// DropReservedFileTargets, when true (hosted mode), skips non-hub-scope
+	// file secrets whose target resolves to a hub-only reserved file path
+	// (IsReservedFileTarget) before value lookup, merging, and target
+	// deduplication, so a pre-existing non-hub row can neither be delivered
+	// nor shadow/displace the hub-scope scion-telemetry-gcp-credentials secret.
+	// If OnReservedFileTargetSkipped is non-nil, it is called for each skipped
+	// secret metadata record.
+	DropReservedFileTargets     bool
+	OnReservedFileTargetSkipped func(secret SecretMeta)
 }
 
 // ErrValueAccess matches (errors.Is) an error for a value the backend's
@@ -373,6 +384,21 @@ func DeduplicateByTarget(secrets []SecretWithValue) []SecretWithValue {
 		}
 	}
 	return result
+}
+
+// PriorVersionDisabler is an optional interface implemented by secret backends
+// that retain historical versions of a secret across writes (such as GCP Secret
+// Manager). Callers that rotate high-sensitivity secrets (e.g. project Git SSH
+// keys) can invoke DisablePriorVersions best-effort after committing the
+// rotation so superseded versions are no longer readable via versioned access.
+// Backends that overwrite values in place (such as LocalBackend) do not
+// implement this interface.
+type PriorVersionDisabler interface {
+	// DisablePriorVersions disables versions strictly older than keepVersion
+	// (the backend version returned by Set in SecretMeta.BackendVersion). When
+	// keepVersion is empty, implementations do nothing and return (0, nil) so
+	// a concurrent rotation can never disable a committed version by guessing.
+	DisablePriorVersions(ctx context.Context, name, scope, scopeID, keepVersion string) (disabled int, err error)
 }
 
 // PendingHolder holds the values of pending secrets: user-scope secrets

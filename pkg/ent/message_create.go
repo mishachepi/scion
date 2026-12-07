@@ -202,6 +202,20 @@ func (_c *MessageCreate) SetNillableDispatchedAt(v *time.Time) *MessageCreate {
 	return _c
 }
 
+// SetDeliveredAt sets the "delivered_at" field.
+func (_c *MessageCreate) SetDeliveredAt(v time.Time) *MessageCreate {
+	_c.mutation.SetDeliveredAt(v)
+	return _c
+}
+
+// SetNillableDeliveredAt sets the "delivered_at" field if the given value is not nil.
+func (_c *MessageCreate) SetNillableDeliveredAt(v *time.Time) *MessageCreate {
+	if v != nil {
+		_c.SetDeliveredAt(*v)
+	}
+	return _c
+}
+
 // SetDeliveryID sets the "delivery_id" field.
 func (_c *MessageCreate) SetDeliveryID(v string) *MessageCreate {
 	_c.mutation.SetDeliveryID(v)
@@ -272,6 +286,20 @@ func (_c *MessageCreate) SetNillableHoldLaunchID(v *string) *MessageCreate {
 	return _c
 }
 
+// SetHoldKind sets the "hold_kind" field.
+func (_c *MessageCreate) SetHoldKind(v string) *MessageCreate {
+	_c.mutation.SetHoldKind(v)
+	return _c
+}
+
+// SetNillableHoldKind sets the "hold_kind" field if the given value is not nil.
+func (_c *MessageCreate) SetNillableHoldKind(v *string) *MessageCreate {
+	if v != nil {
+		_c.SetHoldKind(*v)
+	}
+	return _c
+}
+
 // SetNotReached sets the "not_reached" field.
 func (_c *MessageCreate) SetNotReached(v string) *MessageCreate {
 	_c.mutation.SetNotReached(v)
@@ -300,6 +328,48 @@ func (_c *MessageCreate) SetNillableNotReachedAt(v *time.Time) *MessageCreate {
 	return _c
 }
 
+// SetChatV2Origin sets the "chat_v2_origin" field.
+func (_c *MessageCreate) SetChatV2Origin(v bool) *MessageCreate {
+	_c.mutation.SetChatV2Origin(v)
+	return _c
+}
+
+// SetNillableChatV2Origin sets the "chat_v2_origin" field if the given value is not nil.
+func (_c *MessageCreate) SetNillableChatV2Origin(v *bool) *MessageCreate {
+	if v != nil {
+		_c.SetChatV2Origin(*v)
+	}
+	return _c
+}
+
+// SetFanoutCopy sets the "fanout_copy" field.
+func (_c *MessageCreate) SetFanoutCopy(v bool) *MessageCreate {
+	_c.mutation.SetFanoutCopy(v)
+	return _c
+}
+
+// SetNillableFanoutCopy sets the "fanout_copy" field if the given value is not nil.
+func (_c *MessageCreate) SetNillableFanoutCopy(v *bool) *MessageCreate {
+	if v != nil {
+		_c.SetFanoutCopy(*v)
+	}
+	return _c
+}
+
+// SetFanoutPrimaryID sets the "fanout_primary_id" field.
+func (_c *MessageCreate) SetFanoutPrimaryID(v uuid.UUID) *MessageCreate {
+	_c.mutation.SetFanoutPrimaryID(v)
+	return _c
+}
+
+// SetNillableFanoutPrimaryID sets the "fanout_primary_id" field if the given value is not nil.
+func (_c *MessageCreate) SetNillableFanoutPrimaryID(v *uuid.UUID) *MessageCreate {
+	if v != nil {
+		_c.SetFanoutPrimaryID(*v)
+	}
+	return _c
+}
+
 // SetChannel sets the "channel" field.
 func (_c *MessageCreate) SetChannel(v string) *MessageCreate {
 	_c.mutation.SetChannel(v)
@@ -310,20 +380,6 @@ func (_c *MessageCreate) SetChannel(v string) *MessageCreate {
 func (_c *MessageCreate) SetNillableChannel(v *string) *MessageCreate {
 	if v != nil {
 		_c.SetChannel(*v)
-	}
-	return _c
-}
-
-// SetThreadID sets the "thread_id" field.
-func (_c *MessageCreate) SetThreadID(v string) *MessageCreate {
-	_c.mutation.SetThreadID(v)
-	return _c
-}
-
-// SetNillableThreadID sets the "thread_id" field if the given value is not nil.
-func (_c *MessageCreate) SetNillableThreadID(v *string) *MessageCreate {
-	if v != nil {
-		_c.SetThreadID(*v)
 	}
 	return _c
 }
@@ -426,6 +482,20 @@ func (_c *MessageCreate) SetNillableScheduledEventID(v *string) *MessageCreate {
 	return _c
 }
 
+// SetTriggerFireID sets the "trigger_fire_id" field.
+func (_c *MessageCreate) SetTriggerFireID(v string) *MessageCreate {
+	_c.mutation.SetTriggerFireID(v)
+	return _c
+}
+
+// SetNillableTriggerFireID sets the "trigger_fire_id" field if the given value is not nil.
+func (_c *MessageCreate) SetNillableTriggerFireID(v *string) *MessageCreate {
+	if v != nil {
+		_c.SetTriggerFireID(*v)
+	}
+	return _c
+}
+
 // SetCreated sets the "created" field.
 func (_c *MessageCreate) SetCreated(v time.Time) *MessageCreate {
 	_c.mutation.SetCreated(v)
@@ -509,6 +579,14 @@ func (_c *MessageCreate) defaults() {
 		v := message.DefaultDispatchState
 		_c.mutation.SetDispatchState(v)
 	}
+	if _, ok := _c.mutation.ChatV2Origin(); !ok {
+		v := message.DefaultChatV2Origin
+		_c.mutation.SetChatV2Origin(v)
+	}
+	if _, ok := _c.mutation.FanoutCopy(); !ok {
+		v := message.DefaultFanoutCopy
+		_c.mutation.SetFanoutCopy(v)
+	}
 	if _, ok := _c.mutation.Created(); !ok {
 		v := message.DefaultCreated()
 		_c.mutation.SetCreated(v)
@@ -573,24 +651,35 @@ func (_c *MessageCreate) check() error {
 			return &ValidationError{Name: "hold_launch_id", err: fmt.Errorf(`ent: validator failed for field "Message.hold_launch_id": %w`, err)}
 		}
 	}
+	if v, ok := _c.mutation.HoldKind(); ok {
+		if err := message.HoldKindValidator(v); err != nil {
+			return &ValidationError{Name: "hold_kind", err: fmt.Errorf(`ent: validator failed for field "Message.hold_kind": %w`, err)}
+		}
+	}
 	if v, ok := _c.mutation.NotReached(); ok {
 		if err := message.NotReachedValidator(v); err != nil {
 			return &ValidationError{Name: "not_reached", err: fmt.Errorf(`ent: validator failed for field "Message.not_reached": %w`, err)}
 		}
+	}
+	if _, ok := _c.mutation.ChatV2Origin(); !ok {
+		return &ValidationError{Name: "chat_v2_origin", err: errors.New(`ent: missing required field "Message.chat_v2_origin"`)}
+	}
+	if _, ok := _c.mutation.FanoutCopy(); !ok {
+		return &ValidationError{Name: "fanout_copy", err: errors.New(`ent: missing required field "Message.fanout_copy"`)}
 	}
 	if v, ok := _c.mutation.Channel(); ok {
 		if err := message.ChannelValidator(v); err != nil {
 			return &ValidationError{Name: "channel", err: fmt.Errorf(`ent: validator failed for field "Message.channel": %w`, err)}
 		}
 	}
-	if v, ok := _c.mutation.ThreadID(); ok {
-		if err := message.ThreadIDValidator(v); err != nil {
-			return &ValidationError{Name: "thread_id", err: fmt.Errorf(`ent: validator failed for field "Message.thread_id": %w`, err)}
-		}
-	}
 	if v, ok := _c.mutation.ScheduledEventID(); ok {
 		if err := message.ScheduledEventIDValidator(v); err != nil {
 			return &ValidationError{Name: "scheduled_event_id", err: fmt.Errorf(`ent: validator failed for field "Message.scheduled_event_id": %w`, err)}
+		}
+	}
+	if v, ok := _c.mutation.TriggerFireID(); ok {
+		if err := message.TriggerFireIDValidator(v); err != nil {
+			return &ValidationError{Name: "trigger_fire_id", err: fmt.Errorf(`ent: validator failed for field "Message.trigger_fire_id": %w`, err)}
 		}
 	}
 	if _, ok := _c.mutation.Created(); !ok {
@@ -692,6 +781,10 @@ func (_c *MessageCreate) createSpec() (*Message, *sqlgraph.CreateSpec) {
 		_spec.SetField(message.FieldDispatchedAt, field.TypeTime, value)
 		_node.DispatchedAt = &value
 	}
+	if value, ok := _c.mutation.DeliveredAt(); ok {
+		_spec.SetField(message.FieldDeliveredAt, field.TypeTime, value)
+		_node.DeliveredAt = &value
+	}
 	if value, ok := _c.mutation.DeliveryID(); ok {
 		_spec.SetField(message.FieldDeliveryID, field.TypeString, value)
 		_node.DeliveryID = &value
@@ -712,6 +805,10 @@ func (_c *MessageCreate) createSpec() (*Message, *sqlgraph.CreateSpec) {
 		_spec.SetField(message.FieldHoldLaunchID, field.TypeString, value)
 		_node.HoldLaunchID = &value
 	}
+	if value, ok := _c.mutation.HoldKind(); ok {
+		_spec.SetField(message.FieldHoldKind, field.TypeString, value)
+		_node.HoldKind = &value
+	}
 	if value, ok := _c.mutation.NotReached(); ok {
 		_spec.SetField(message.FieldNotReached, field.TypeString, value)
 		_node.NotReached = &value
@@ -720,13 +817,21 @@ func (_c *MessageCreate) createSpec() (*Message, *sqlgraph.CreateSpec) {
 		_spec.SetField(message.FieldNotReachedAt, field.TypeTime, value)
 		_node.NotReachedAt = &value
 	}
+	if value, ok := _c.mutation.ChatV2Origin(); ok {
+		_spec.SetField(message.FieldChatV2Origin, field.TypeBool, value)
+		_node.ChatV2Origin = value
+	}
+	if value, ok := _c.mutation.FanoutCopy(); ok {
+		_spec.SetField(message.FieldFanoutCopy, field.TypeBool, value)
+		_node.FanoutCopy = value
+	}
+	if value, ok := _c.mutation.FanoutPrimaryID(); ok {
+		_spec.SetField(message.FieldFanoutPrimaryID, field.TypeUUID, value)
+		_node.FanoutPrimaryID = &value
+	}
 	if value, ok := _c.mutation.Channel(); ok {
 		_spec.SetField(message.FieldChannel, field.TypeString, value)
 		_node.Channel = value
-	}
-	if value, ok := _c.mutation.ThreadID(); ok {
-		_spec.SetField(message.FieldThreadID, field.TypeString, value)
-		_node.ThreadID = value
 	}
 	if value, ok := _c.mutation.ConversationID(); ok {
 		_spec.SetField(message.FieldConversationID, field.TypeUUID, value)
@@ -755,6 +860,10 @@ func (_c *MessageCreate) createSpec() (*Message, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.ScheduledEventID(); ok {
 		_spec.SetField(message.FieldScheduledEventID, field.TypeString, value)
 		_node.ScheduledEventID = &value
+	}
+	if value, ok := _c.mutation.TriggerFireID(); ok {
+		_spec.SetField(message.FieldTriggerFireID, field.TypeString, value)
+		_node.TriggerFireID = &value
 	}
 	if value, ok := _c.mutation.Created(); ok {
 		_spec.SetField(message.FieldCreated, field.TypeTime, value)
@@ -1028,6 +1137,24 @@ func (u *MessageUpsert) ClearDispatchedAt() *MessageUpsert {
 	return u
 }
 
+// SetDeliveredAt sets the "delivered_at" field.
+func (u *MessageUpsert) SetDeliveredAt(v time.Time) *MessageUpsert {
+	u.Set(message.FieldDeliveredAt, v)
+	return u
+}
+
+// UpdateDeliveredAt sets the "delivered_at" field to the value that was provided on create.
+func (u *MessageUpsert) UpdateDeliveredAt() *MessageUpsert {
+	u.SetExcluded(message.FieldDeliveredAt)
+	return u
+}
+
+// ClearDeliveredAt clears the value of the "delivered_at" field.
+func (u *MessageUpsert) ClearDeliveredAt() *MessageUpsert {
+	u.SetNull(message.FieldDeliveredAt)
+	return u
+}
+
 // SetDeliveryID sets the "delivery_id" field.
 func (u *MessageUpsert) SetDeliveryID(v string) *MessageUpsert {
 	u.Set(message.FieldDeliveryID, v)
@@ -1118,6 +1245,24 @@ func (u *MessageUpsert) ClearHoldLaunchID() *MessageUpsert {
 	return u
 }
 
+// SetHoldKind sets the "hold_kind" field.
+func (u *MessageUpsert) SetHoldKind(v string) *MessageUpsert {
+	u.Set(message.FieldHoldKind, v)
+	return u
+}
+
+// UpdateHoldKind sets the "hold_kind" field to the value that was provided on create.
+func (u *MessageUpsert) UpdateHoldKind() *MessageUpsert {
+	u.SetExcluded(message.FieldHoldKind)
+	return u
+}
+
+// ClearHoldKind clears the value of the "hold_kind" field.
+func (u *MessageUpsert) ClearHoldKind() *MessageUpsert {
+	u.SetNull(message.FieldHoldKind)
+	return u
+}
+
 // SetNotReached sets the "not_reached" field.
 func (u *MessageUpsert) SetNotReached(v string) *MessageUpsert {
 	u.Set(message.FieldNotReached, v)
@@ -1154,6 +1299,48 @@ func (u *MessageUpsert) ClearNotReachedAt() *MessageUpsert {
 	return u
 }
 
+// SetChatV2Origin sets the "chat_v2_origin" field.
+func (u *MessageUpsert) SetChatV2Origin(v bool) *MessageUpsert {
+	u.Set(message.FieldChatV2Origin, v)
+	return u
+}
+
+// UpdateChatV2Origin sets the "chat_v2_origin" field to the value that was provided on create.
+func (u *MessageUpsert) UpdateChatV2Origin() *MessageUpsert {
+	u.SetExcluded(message.FieldChatV2Origin)
+	return u
+}
+
+// SetFanoutCopy sets the "fanout_copy" field.
+func (u *MessageUpsert) SetFanoutCopy(v bool) *MessageUpsert {
+	u.Set(message.FieldFanoutCopy, v)
+	return u
+}
+
+// UpdateFanoutCopy sets the "fanout_copy" field to the value that was provided on create.
+func (u *MessageUpsert) UpdateFanoutCopy() *MessageUpsert {
+	u.SetExcluded(message.FieldFanoutCopy)
+	return u
+}
+
+// SetFanoutPrimaryID sets the "fanout_primary_id" field.
+func (u *MessageUpsert) SetFanoutPrimaryID(v uuid.UUID) *MessageUpsert {
+	u.Set(message.FieldFanoutPrimaryID, v)
+	return u
+}
+
+// UpdateFanoutPrimaryID sets the "fanout_primary_id" field to the value that was provided on create.
+func (u *MessageUpsert) UpdateFanoutPrimaryID() *MessageUpsert {
+	u.SetExcluded(message.FieldFanoutPrimaryID)
+	return u
+}
+
+// ClearFanoutPrimaryID clears the value of the "fanout_primary_id" field.
+func (u *MessageUpsert) ClearFanoutPrimaryID() *MessageUpsert {
+	u.SetNull(message.FieldFanoutPrimaryID)
+	return u
+}
+
 // SetChannel sets the "channel" field.
 func (u *MessageUpsert) SetChannel(v string) *MessageUpsert {
 	u.Set(message.FieldChannel, v)
@@ -1169,24 +1356,6 @@ func (u *MessageUpsert) UpdateChannel() *MessageUpsert {
 // ClearChannel clears the value of the "channel" field.
 func (u *MessageUpsert) ClearChannel() *MessageUpsert {
 	u.SetNull(message.FieldChannel)
-	return u
-}
-
-// SetThreadID sets the "thread_id" field.
-func (u *MessageUpsert) SetThreadID(v string) *MessageUpsert {
-	u.Set(message.FieldThreadID, v)
-	return u
-}
-
-// UpdateThreadID sets the "thread_id" field to the value that was provided on create.
-func (u *MessageUpsert) UpdateThreadID() *MessageUpsert {
-	u.SetExcluded(message.FieldThreadID)
-	return u
-}
-
-// ClearThreadID clears the value of the "thread_id" field.
-func (u *MessageUpsert) ClearThreadID() *MessageUpsert {
-	u.SetNull(message.FieldThreadID)
 	return u
 }
 
@@ -1263,6 +1432,9 @@ func (u *MessageUpsertOne) UpdateNewValues() *MessageUpsertOne {
 		}
 		if _, exists := u.create.mutation.ScheduledEventID(); exists {
 			s.SetIgnore(message.FieldScheduledEventID)
+		}
+		if _, exists := u.create.mutation.TriggerFireID(); exists {
+			s.SetIgnore(message.FieldTriggerFireID)
 		}
 		if _, exists := u.create.mutation.Created(); exists {
 			s.SetIgnore(message.FieldCreated)
@@ -1550,6 +1722,27 @@ func (u *MessageUpsertOne) ClearDispatchedAt() *MessageUpsertOne {
 	})
 }
 
+// SetDeliveredAt sets the "delivered_at" field.
+func (u *MessageUpsertOne) SetDeliveredAt(v time.Time) *MessageUpsertOne {
+	return u.Update(func(s *MessageUpsert) {
+		s.SetDeliveredAt(v)
+	})
+}
+
+// UpdateDeliveredAt sets the "delivered_at" field to the value that was provided on create.
+func (u *MessageUpsertOne) UpdateDeliveredAt() *MessageUpsertOne {
+	return u.Update(func(s *MessageUpsert) {
+		s.UpdateDeliveredAt()
+	})
+}
+
+// ClearDeliveredAt clears the value of the "delivered_at" field.
+func (u *MessageUpsertOne) ClearDeliveredAt() *MessageUpsertOne {
+	return u.Update(func(s *MessageUpsert) {
+		s.ClearDeliveredAt()
+	})
+}
+
 // SetDeliveryID sets the "delivery_id" field.
 func (u *MessageUpsertOne) SetDeliveryID(v string) *MessageUpsertOne {
 	return u.Update(func(s *MessageUpsert) {
@@ -1655,6 +1848,27 @@ func (u *MessageUpsertOne) ClearHoldLaunchID() *MessageUpsertOne {
 	})
 }
 
+// SetHoldKind sets the "hold_kind" field.
+func (u *MessageUpsertOne) SetHoldKind(v string) *MessageUpsertOne {
+	return u.Update(func(s *MessageUpsert) {
+		s.SetHoldKind(v)
+	})
+}
+
+// UpdateHoldKind sets the "hold_kind" field to the value that was provided on create.
+func (u *MessageUpsertOne) UpdateHoldKind() *MessageUpsertOne {
+	return u.Update(func(s *MessageUpsert) {
+		s.UpdateHoldKind()
+	})
+}
+
+// ClearHoldKind clears the value of the "hold_kind" field.
+func (u *MessageUpsertOne) ClearHoldKind() *MessageUpsertOne {
+	return u.Update(func(s *MessageUpsert) {
+		s.ClearHoldKind()
+	})
+}
+
 // SetNotReached sets the "not_reached" field.
 func (u *MessageUpsertOne) SetNotReached(v string) *MessageUpsertOne {
 	return u.Update(func(s *MessageUpsert) {
@@ -1697,6 +1911,55 @@ func (u *MessageUpsertOne) ClearNotReachedAt() *MessageUpsertOne {
 	})
 }
 
+// SetChatV2Origin sets the "chat_v2_origin" field.
+func (u *MessageUpsertOne) SetChatV2Origin(v bool) *MessageUpsertOne {
+	return u.Update(func(s *MessageUpsert) {
+		s.SetChatV2Origin(v)
+	})
+}
+
+// UpdateChatV2Origin sets the "chat_v2_origin" field to the value that was provided on create.
+func (u *MessageUpsertOne) UpdateChatV2Origin() *MessageUpsertOne {
+	return u.Update(func(s *MessageUpsert) {
+		s.UpdateChatV2Origin()
+	})
+}
+
+// SetFanoutCopy sets the "fanout_copy" field.
+func (u *MessageUpsertOne) SetFanoutCopy(v bool) *MessageUpsertOne {
+	return u.Update(func(s *MessageUpsert) {
+		s.SetFanoutCopy(v)
+	})
+}
+
+// UpdateFanoutCopy sets the "fanout_copy" field to the value that was provided on create.
+func (u *MessageUpsertOne) UpdateFanoutCopy() *MessageUpsertOne {
+	return u.Update(func(s *MessageUpsert) {
+		s.UpdateFanoutCopy()
+	})
+}
+
+// SetFanoutPrimaryID sets the "fanout_primary_id" field.
+func (u *MessageUpsertOne) SetFanoutPrimaryID(v uuid.UUID) *MessageUpsertOne {
+	return u.Update(func(s *MessageUpsert) {
+		s.SetFanoutPrimaryID(v)
+	})
+}
+
+// UpdateFanoutPrimaryID sets the "fanout_primary_id" field to the value that was provided on create.
+func (u *MessageUpsertOne) UpdateFanoutPrimaryID() *MessageUpsertOne {
+	return u.Update(func(s *MessageUpsert) {
+		s.UpdateFanoutPrimaryID()
+	})
+}
+
+// ClearFanoutPrimaryID clears the value of the "fanout_primary_id" field.
+func (u *MessageUpsertOne) ClearFanoutPrimaryID() *MessageUpsertOne {
+	return u.Update(func(s *MessageUpsert) {
+		s.ClearFanoutPrimaryID()
+	})
+}
+
 // SetChannel sets the "channel" field.
 func (u *MessageUpsertOne) SetChannel(v string) *MessageUpsertOne {
 	return u.Update(func(s *MessageUpsert) {
@@ -1715,27 +1978,6 @@ func (u *MessageUpsertOne) UpdateChannel() *MessageUpsertOne {
 func (u *MessageUpsertOne) ClearChannel() *MessageUpsertOne {
 	return u.Update(func(s *MessageUpsert) {
 		s.ClearChannel()
-	})
-}
-
-// SetThreadID sets the "thread_id" field.
-func (u *MessageUpsertOne) SetThreadID(v string) *MessageUpsertOne {
-	return u.Update(func(s *MessageUpsert) {
-		s.SetThreadID(v)
-	})
-}
-
-// UpdateThreadID sets the "thread_id" field to the value that was provided on create.
-func (u *MessageUpsertOne) UpdateThreadID() *MessageUpsertOne {
-	return u.Update(func(s *MessageUpsert) {
-		s.UpdateThreadID()
-	})
-}
-
-// ClearThreadID clears the value of the "thread_id" field.
-func (u *MessageUpsertOne) ClearThreadID() *MessageUpsertOne {
-	return u.Update(func(s *MessageUpsert) {
-		s.ClearThreadID()
 	})
 }
 
@@ -1985,6 +2227,9 @@ func (u *MessageUpsertBulk) UpdateNewValues() *MessageUpsertBulk {
 			}
 			if _, exists := b.mutation.ScheduledEventID(); exists {
 				s.SetIgnore(message.FieldScheduledEventID)
+			}
+			if _, exists := b.mutation.TriggerFireID(); exists {
+				s.SetIgnore(message.FieldTriggerFireID)
 			}
 			if _, exists := b.mutation.Created(); exists {
 				s.SetIgnore(message.FieldCreated)
@@ -2273,6 +2518,27 @@ func (u *MessageUpsertBulk) ClearDispatchedAt() *MessageUpsertBulk {
 	})
 }
 
+// SetDeliveredAt sets the "delivered_at" field.
+func (u *MessageUpsertBulk) SetDeliveredAt(v time.Time) *MessageUpsertBulk {
+	return u.Update(func(s *MessageUpsert) {
+		s.SetDeliveredAt(v)
+	})
+}
+
+// UpdateDeliveredAt sets the "delivered_at" field to the value that was provided on create.
+func (u *MessageUpsertBulk) UpdateDeliveredAt() *MessageUpsertBulk {
+	return u.Update(func(s *MessageUpsert) {
+		s.UpdateDeliveredAt()
+	})
+}
+
+// ClearDeliveredAt clears the value of the "delivered_at" field.
+func (u *MessageUpsertBulk) ClearDeliveredAt() *MessageUpsertBulk {
+	return u.Update(func(s *MessageUpsert) {
+		s.ClearDeliveredAt()
+	})
+}
+
 // SetDeliveryID sets the "delivery_id" field.
 func (u *MessageUpsertBulk) SetDeliveryID(v string) *MessageUpsertBulk {
 	return u.Update(func(s *MessageUpsert) {
@@ -2378,6 +2644,27 @@ func (u *MessageUpsertBulk) ClearHoldLaunchID() *MessageUpsertBulk {
 	})
 }
 
+// SetHoldKind sets the "hold_kind" field.
+func (u *MessageUpsertBulk) SetHoldKind(v string) *MessageUpsertBulk {
+	return u.Update(func(s *MessageUpsert) {
+		s.SetHoldKind(v)
+	})
+}
+
+// UpdateHoldKind sets the "hold_kind" field to the value that was provided on create.
+func (u *MessageUpsertBulk) UpdateHoldKind() *MessageUpsertBulk {
+	return u.Update(func(s *MessageUpsert) {
+		s.UpdateHoldKind()
+	})
+}
+
+// ClearHoldKind clears the value of the "hold_kind" field.
+func (u *MessageUpsertBulk) ClearHoldKind() *MessageUpsertBulk {
+	return u.Update(func(s *MessageUpsert) {
+		s.ClearHoldKind()
+	})
+}
+
 // SetNotReached sets the "not_reached" field.
 func (u *MessageUpsertBulk) SetNotReached(v string) *MessageUpsertBulk {
 	return u.Update(func(s *MessageUpsert) {
@@ -2420,6 +2707,55 @@ func (u *MessageUpsertBulk) ClearNotReachedAt() *MessageUpsertBulk {
 	})
 }
 
+// SetChatV2Origin sets the "chat_v2_origin" field.
+func (u *MessageUpsertBulk) SetChatV2Origin(v bool) *MessageUpsertBulk {
+	return u.Update(func(s *MessageUpsert) {
+		s.SetChatV2Origin(v)
+	})
+}
+
+// UpdateChatV2Origin sets the "chat_v2_origin" field to the value that was provided on create.
+func (u *MessageUpsertBulk) UpdateChatV2Origin() *MessageUpsertBulk {
+	return u.Update(func(s *MessageUpsert) {
+		s.UpdateChatV2Origin()
+	})
+}
+
+// SetFanoutCopy sets the "fanout_copy" field.
+func (u *MessageUpsertBulk) SetFanoutCopy(v bool) *MessageUpsertBulk {
+	return u.Update(func(s *MessageUpsert) {
+		s.SetFanoutCopy(v)
+	})
+}
+
+// UpdateFanoutCopy sets the "fanout_copy" field to the value that was provided on create.
+func (u *MessageUpsertBulk) UpdateFanoutCopy() *MessageUpsertBulk {
+	return u.Update(func(s *MessageUpsert) {
+		s.UpdateFanoutCopy()
+	})
+}
+
+// SetFanoutPrimaryID sets the "fanout_primary_id" field.
+func (u *MessageUpsertBulk) SetFanoutPrimaryID(v uuid.UUID) *MessageUpsertBulk {
+	return u.Update(func(s *MessageUpsert) {
+		s.SetFanoutPrimaryID(v)
+	})
+}
+
+// UpdateFanoutPrimaryID sets the "fanout_primary_id" field to the value that was provided on create.
+func (u *MessageUpsertBulk) UpdateFanoutPrimaryID() *MessageUpsertBulk {
+	return u.Update(func(s *MessageUpsert) {
+		s.UpdateFanoutPrimaryID()
+	})
+}
+
+// ClearFanoutPrimaryID clears the value of the "fanout_primary_id" field.
+func (u *MessageUpsertBulk) ClearFanoutPrimaryID() *MessageUpsertBulk {
+	return u.Update(func(s *MessageUpsert) {
+		s.ClearFanoutPrimaryID()
+	})
+}
+
 // SetChannel sets the "channel" field.
 func (u *MessageUpsertBulk) SetChannel(v string) *MessageUpsertBulk {
 	return u.Update(func(s *MessageUpsert) {
@@ -2438,27 +2774,6 @@ func (u *MessageUpsertBulk) UpdateChannel() *MessageUpsertBulk {
 func (u *MessageUpsertBulk) ClearChannel() *MessageUpsertBulk {
 	return u.Update(func(s *MessageUpsert) {
 		s.ClearChannel()
-	})
-}
-
-// SetThreadID sets the "thread_id" field.
-func (u *MessageUpsertBulk) SetThreadID(v string) *MessageUpsertBulk {
-	return u.Update(func(s *MessageUpsert) {
-		s.SetThreadID(v)
-	})
-}
-
-// UpdateThreadID sets the "thread_id" field to the value that was provided on create.
-func (u *MessageUpsertBulk) UpdateThreadID() *MessageUpsertBulk {
-	return u.Update(func(s *MessageUpsert) {
-		s.UpdateThreadID()
-	})
-}
-
-// ClearThreadID clears the value of the "thread_id" field.
-func (u *MessageUpsertBulk) ClearThreadID() *MessageUpsertBulk {
-	return u.Update(func(s *MessageUpsert) {
-		s.ClearThreadID()
 	})
 }
 

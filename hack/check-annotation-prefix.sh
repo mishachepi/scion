@@ -116,6 +116,11 @@ allowed_paths=(
   # Project clone: skips scion.io/* system labels during project cloning.
   "^pkg/hub/project_clone.go$"
 
+  # Project PATCH labels (ptone/scion#1531): protects server-owned scion.io/*
+  # system labels from being added, modified, or deleted via project PATCH.
+  # Introduces no new scion.io/ keys.
+  "^pkg/hub/project_labels_patch.go$"
+
   # Harness config handlers: checks scion.io/plugin label on brokers.
   "^pkg/hub/harness_config_handlers.go$"
 
@@ -123,6 +128,23 @@ allowed_paths=(
   # annotation keys (projectSettingDefaultTemplate, etc.). This is the
   # canonical registry of all project-level scion.io/ keys.
   "^pkg/hub/project_settings_handlers.go$"
+
+  # Project transfer settings portability table: classifies the existing
+  # hub-owned scion.io/* project setting keys (enforced 1:1 against
+  # pkg/hub/project_settings_handlers.go by TestProjectSettingPortability_MatchesProjectSettingKeys)
+  # for bundle export/import. No new scion.io/ keys are introduced.
+  "^pkg/hub/projecttransfer/settings_portability.go$"
+
+  # Project template bundle export/import (ptone/scion#10270, design-1174.md):
+  # - pkg/projectbundle/yaml.go & pkg/hub/projecttransfer/collector.go strip/reject
+  #   scion.io/* system labels from portable bundles.
+  # - pkg/hub/project_transfer_adapters.go defines the server-managed
+  #   scion.io/bundle-* provenance and bundle-requirements annotations (§4.6, §4.11.1).
+  # - pkg/hub/handlers_projects_core.go protects scion.io/bundle-* on Project PATCH (AC-S8).
+  "^pkg/projectbundle/yaml.go$"
+  "^pkg/hub/projecttransfer/collector.go$"
+  "^pkg/hub/project_transfer_adapters.go$"
+  "^pkg/hub/handlers_projects_core.go$"
 
   # --- pkg/hubclient/ ---
   # Client types: documents scion.io/ annotation key format in comment.
@@ -146,6 +168,13 @@ allowed_paths=(
   # Backfill attribution: defines LabelBrokerRole = "scion.io/broker-role" to
   # exclude operator-owned (embedded) brokers from CreatedBy attribution.
   "^pkg/brokerownership/backfill.go$"
+
+  # --- pkg/telemetrycontract/ ---
+  # Shared trajectory-capture policy contract: mirrors the existing hub-owned
+  # project setting annotation key scion.io/trajectory-capture (registered in
+  # pkg/hub/project_settings_handlers.go) so pkg/hub and pkg/store/entadapter
+  # share one key constant and policy resolver. No new key is introduced.
+  "^pkg/telemetrycontract/trajectory_notice.go$"
 
   # --- deploy/helm/ ---
   # Helm chart templates and values: uses scion.io/hub-id pod annotation for

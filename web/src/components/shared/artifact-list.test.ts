@@ -37,7 +37,7 @@ function item(id: string, extra: Partial<ArtifactListItem> = {}): ArtifactListIt
     currentSeq: 2,
     createdAt: '2026-10-05T12:00:00Z',
     updatedAt: '2026-10-05T12:00:00Z',
-    reviewPending: false,
+    reviewOnLatest: false,
     ...extra,
   };
 }
@@ -82,13 +82,14 @@ describe('artifact list', () => {
     document.body.innerHTML = '';
     vi.unstubAllGlobals();
     resetPrincipalNames();
+    window.history.replaceState({}, '', '/');
   });
 
   it('shows rows with version, owner and the review badge, and pages with Load more', async () => {
     const { el, urls } = await mountList({
       'cursor=c1': { artifacts: [item('c')] },
       'mine=1': {
-        artifacts: [item('a', { key: 'k-a' }), item('b', { reviewPending: true })],
+        artifacts: [item('a', { key: 'k-a' }), item('b', { reviewOnLatest: true })],
         nextCursor: 'c1',
       },
     });
@@ -98,7 +99,7 @@ describe('artifact list', () => {
     expect(rows[0].textContent).toContain('k-a');
     expect(rows[0].textContent).toContain('v2');
     expect(rows[0].textContent).toContain('agent-01… (agent)');
-    expect(rows[1].querySelector('sl-badge')!.textContent).toContain('Review pending');
+    expect(rows[1].querySelector('sl-badge')!.textContent).toContain('Review on latest');
     expect(rows[0].querySelector('a.title')!.getAttribute('href')).toBe(
       '/projects/p-1/artifacts/a'
     );
@@ -116,7 +117,7 @@ describe('artifact list', () => {
   it('S1: a row whose owner was deleted has the Owner deleted badge and a struck owner', async () => {
     const { el } = await mountList({
       'mine=1': {
-        artifacts: [item('a', { ownerDeleted: true, reviewPending: true }), item('b')],
+        artifacts: [item('a', { ownerDeleted: true, reviewOnLatest: true }), item('b')],
       },
     });
     const [gone, live] = Array.from(el.shadowRoot!.querySelectorAll('tbody tr'));
@@ -124,8 +125,8 @@ describe('artifact list', () => {
     const badge = gone!.querySelector('sl-badge.owner-deleted')!;
     expect(badge.textContent).toContain('Owner deleted');
     expect(badge.querySelector('sl-icon')!.getAttribute('name')).toBe('person-x');
-    // Beside Review pending, not instead of it.
-    expect(gone!.textContent).toContain('Review pending');
+    // Beside Review on latest, not instead of it.
+    expect(gone!.textContent).toContain('Review on latest');
     // The deleted agent's name cannot be looked up: its short id, struck through.
     // Only the name is struck through; the (agent) tag stays outside (mock S1).
     expect(gone!.querySelector('.owner-gone')!.textContent).toBe('agent-01…');
@@ -167,29 +168,24 @@ describe('artifact list', () => {
     expect(outsideHelp).not.toContain('scion artifact');
   });
 
-  it('searches with the typed text after a pause', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    try {
-      const { el, urls } = await (async () => {
-        vi.useRealTimers();
-        const r = await mountList({});
-        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-        return r;
-      })();
-      const input = el.shadowRoot!.querySelector('sl-input') as HTMLElement & { value: string };
-      input.value = 'rep';
-      input.dispatchEvent(new CustomEvent('sl-input'));
-      input.value = 'report';
-      input.dispatchEvent(new CustomEvent('sl-input'));
-      vi.advanceTimersByTime(300);
-      vi.useRealTimers();
-      await new Promise((r) => setTimeout(r, 0));
-      expect(urls.filter((u) => u.includes('q='))).toEqual([
-        '/api/v1/artifacts?mine=1&scope=p-1&q=report',
-      ]);
-    } finally {
-      vi.useRealTimers();
-    }
+  it('searches with the typed text on filter commit', async () => {
+    const { el, urls } = await mountList({});
+    const box = el.shadowRoot!.querySelector('scion-filter-box') as HTMLElement & { value: string };
+    box.dispatchEvent(
+      new CustomEvent('filter-commit', {
+        detail: {
+          value: 'report',
+          query: { mode: 'text', text: 'report' },
+          serverQ: 'report',
+        },
+        bubbles: true,
+        composed: true,
+      })
+    );
+    await new Promise((r) => setTimeout(r, 0));
+    expect(urls.filter((u) => u.includes('q='))).toEqual([
+      '/api/v1/artifacts?mine=1&scope=p-1&q=report',
+    ]);
   });
 
   it('shows New artifact only when the list says the caller may publish here (ptone/scion#4584)', async () => {
@@ -219,6 +215,7 @@ describe('artifact list names', () => {
     document.body.innerHTML = '';
     vi.unstubAllGlobals();
     resetPrincipalNames();
+    window.history.replaceState({}, '', '/');
   });
 
   it('shows owner names, You for the signed-in user, and looks each owner up once', async () => {
@@ -346,6 +343,7 @@ describe('artifact list paging', () => {
     document.body.innerHTML = '';
     vi.unstubAllGlobals();
     resetPrincipalNames();
+    window.history.replaceState({}, '', '/');
   });
 
   it('follows the cursor past empty pages instead of showing the empty state', async () => {
@@ -363,7 +361,7 @@ describe('artifact list paging', () => {
     expect(el.shadowRoot!.querySelectorAll('tbody tr')).toHaveLength(1);
   });
 
-  it('drops a Load more still in flight when the search text changes', async () => {
+  it('drops a Load more still in flight when a new filter query is committed', async () => {
     const urls: string[] = [];
     let releaseMore: (() => void) | null = null;
     vi.stubGlobal(
@@ -378,6 +376,11 @@ describe('artifact list paging', () => {
               resolve(new Response(JSON.stringify({ artifacts: [item('old')], nextCursor: 'c2' })));
             void init;
           });
+        }
+        if (url.includes('q=x')) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ artifacts: [item('matched')] }), { status: 200 })
+          );
         }
         return Promise.resolve(
           new Response(JSON.stringify({ artifacts: [item('a')], nextCursor: 'c1' }), {
@@ -395,31 +398,113 @@ describe('artifact list paging', () => {
     }
     (el.shadowRoot!.querySelector('.more sl-button') as HTMLElement).click();
     await el.updateComplete;
-    const input = el.shadowRoot!.querySelector('sl-input') as HTMLElement & { value: string };
-    input.value = 'x';
-    input.dispatchEvent(new CustomEvent('sl-input'));
+    const box = el.shadowRoot!.querySelector('scion-filter-box') as HTMLElement & { value: string };
+    box.dispatchEvent(
+      new CustomEvent('filter-commit', {
+        detail: { value: 'x', query: { mode: 'text', text: 'x' }, serverQ: 'x' },
+        bubbles: true,
+        composed: true,
+      })
+    );
     releaseMore!();
     for (let i = 0; i < 10; i++) {
       await new Promise((r) => setTimeout(r, 0));
       await el.updateComplete;
     }
     expect(el.shadowRoot!.textContent).not.toContain('Title old');
+    expect(el.shadowRoot!.textContent).toContain('Title matched');
     expect(el.shadowRoot!.querySelector('.more sl-button')).toBeNull();
   });
 
-  it('drops Load more as soon as the search text changes', async () => {
-    const { el } = await mountList({ 'mine=1': { artifacts: [item('a')], nextCursor: 'c1' } });
+  it('keeps Load more on an invalid edit and when typing then reverting to the committed query', async () => {
+    const { el, urls } = await mountList({
+      'mine=1': { artifacts: [item('a')], nextCursor: 'c1' },
+    });
     expect(el.shadowRoot!.querySelector('.more sl-button')).not.toBeNull();
-    const input = el.shadowRoot!.querySelector('sl-input') as HTMLElement & { value: string };
-    input.value = 'x';
-    input.dispatchEvent(new CustomEvent('sl-input'));
+    const callsBefore = urls.length;
+    const box = el.shadowRoot!.querySelector('scion-filter-box') as HTMLElement & { value: string };
+
+    // Incomplete/invalid edit emits filter-input (valid: false) with no commit:
+    // Load more stays visible and no request fires.
+    box.dispatchEvent(
+      new CustomEvent('filter-input', {
+        detail: { value: 'is:', query: { mode: 'text', text: '' }, valid: false },
+        bubbles: true,
+        composed: true,
+      })
+    );
     await el.updateComplete;
-    expect(el.shadowRoot!.querySelector('.more sl-button')).toBeNull();
+    expect(el.shadowRoot!.querySelector('.more sl-button')).not.toBeNull();
+
+    // Reverting back to the committed query emits filter-commit with the same serverQ:
+    // Load more remains available and no reload is issued.
+    box.dispatchEvent(
+      new CustomEvent('filter-input', {
+        detail: { value: '', query: { mode: 'text', text: '' }, valid: true },
+        bubbles: true,
+        composed: true,
+      })
+    );
+    box.dispatchEvent(
+      new CustomEvent('filter-commit', {
+        detail: { value: '', query: { mode: 'text', text: '' }, serverQ: '' },
+        bubbles: true,
+        composed: true,
+      })
+    );
+    await el.updateComplete;
+    expect(el.shadowRoot!.querySelector('.more sl-button')).not.toBeNull();
+    expect(urls.length).toBe(callsBefore);
+  });
+
+  it('does not abort the initial load on a keystroke before commit', async () => {
+    let resolveInitial: ((r: Response) => void) | null = null;
+    let initialAborted = false;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = requestUrl(input);
+        if (url.startsWith('/api/v1/artifacts')) {
+          init?.signal?.addEventListener('abort', () => {
+            initialAborted = true;
+          });
+          return new Promise<Response>((resolve) => {
+            resolveInitial = resolve;
+          });
+        }
+        return Promise.resolve(new Response('{}', { status: 404 }));
+      })
+    );
+    const el = document.createElement('scion-artifact-list') as ListElement;
+    el.projectId = 'p-1';
+    document.body.appendChild(el);
+    await el.updateComplete;
+
+    const box = el.shadowRoot!.querySelector('scion-filter-box') as HTMLElement & { value: string };
+    box.dispatchEvent(
+      new CustomEvent('filter-input', {
+        detail: { value: 'is:', query: { mode: 'text', text: '' }, valid: false },
+        bubbles: true,
+        composed: true,
+      })
+    );
+    await el.updateComplete;
+    expect(initialAborted).toBe(false);
+
+    resolveInitial!(
+      new Response(JSON.stringify({ artifacts: [item('a')], nextCursor: 'c1' }), { status: 200 })
+    );
+    for (let i = 0; i < 10; i++) {
+      await new Promise((r) => setTimeout(r, 0));
+      await el.updateComplete;
+    }
+    expect(el.shadowRoot!.textContent).toContain('Title a');
+    expect(el.shadowRoot!.querySelector('.more sl-button')).not.toBeNull();
   });
 
   it('badges artifacts shared with the project, names their project and filters to them', async () => {
     const { el, urls } = await mountList({
-      'shared=1': { artifacts: [item('s', { scopeRef: 'p-2', sharedWithScope: true })] },
+      'q=is%3Ashared': { artifacts: [item('s', { scopeRef: 'p-2', sharedWithScope: true })] },
       'api/v1/projects/p-2': { name: 'web-frontend' },
       'mine=1': {
         artifacts: [item('a'), item('s', { scopeRef: 'p-2', sharedWithScope: true })],
@@ -438,19 +523,101 @@ describe('artifact list paging', () => {
       '/projects/p-2/artifacts/s'
     );
 
-    const filter = el.shadowRoot!.querySelector('.toolbar sl-checkbox') as HTMLElement & {
-      checked: boolean;
-    };
-    expect(filter.textContent).toContain('Shared with this project');
-    filter.checked = true;
-    filter.dispatchEvent(new Event('sl-change'));
+    const chip = el.shadowRoot!.querySelector<HTMLButtonElement>('.filter-chip')!;
+    expect(chip.textContent).toContain('Shared with this project');
+    chip.click();
     for (let i = 0; i < 10; i++) {
       await new Promise((r) => setTimeout(r, 0));
       await el.updateComplete;
     }
-    expect(urls.at(-1)).toContain('shared=1');
+    expect(urls.at(-1)).toContain('q=is%3Ashared');
     rows = el.shadowRoot!.querySelectorAll('tbody tr');
     expect(rows).toHaveLength(1);
+  });
+
+  it('renders <scion-filter-box> and query-editing chip', async () => {
+    window.history.replaceState({}, '', '/projects/p-1?tab=artifacts');
+    try {
+      const { el, urls } = await mountList({
+        'q=is%3Ashared': { artifacts: [item('s', { scopeRef: 'p-2', sharedWithScope: true })] },
+        'mine=1': {
+          artifacts: [item('a'), item('s', { scopeRef: 'p-2', sharedWithScope: true })],
+        },
+      });
+      const box = el.shadowRoot!.querySelector('scion-filter-box') as HTMLElement & {
+        view: string;
+        value: string;
+      };
+      expect(box).not.toBeNull();
+      expect(box.view).toBe('artifacts-project');
+      expect(el.shadowRoot!.querySelector('.toolbar sl-checkbox')).toBeNull();
+
+      const chip = el.shadowRoot!.querySelector<HTMLButtonElement>('.filter-chip')!;
+      expect(chip.textContent?.trim()).toBe('Shared with this project');
+      expect(chip.getAttribute('aria-pressed')).toBe('false');
+
+      chip.click();
+      for (let i = 0; i < 10; i++) {
+        await new Promise((r) => setTimeout(r, 0));
+        await el.updateComplete;
+      }
+      expect(box.value).toBe('is:shared');
+      expect(chip.getAttribute('aria-pressed')).toBe('true');
+      expect(new URLSearchParams(window.location.search).get('q')).toBe('is:shared');
+      expect(new URLSearchParams(window.location.search).get('tab')).toBe('artifacts');
+      expect(urls.at(-1)).toContain('q=is%3Ashared');
+      expect(urls.at(-1)).not.toContain('shared=1');
+      expect(el.shadowRoot!.querySelectorAll('tbody tr')).toHaveLength(1);
+    } finally {
+      delete window.__SCION_FEATURES__;
+      window.history.replaceState({}, '', '/');
+    }
+  });
+
+  it('uses custom urlParam (aq) without touching q when configured', async () => {
+    window.history.replaceState({}, '', '/projects/p-1?q=phase%3Arunning&aq=is%3Ashared');
+    const urls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL) => {
+        const url = requestUrl(input);
+        urls.push(url);
+        return Promise.resolve(
+          new Response(JSON.stringify({ artifacts: [item('s')] }), { status: 200 })
+        );
+      })
+    );
+    try {
+      const el = document.createElement('scion-artifact-list') as ListElement & {
+        urlParam: string;
+      };
+      el.projectId = 'p-1';
+      el.urlParam = 'aq';
+      document.body.appendChild(el);
+      for (let i = 0; i < 10; i++) {
+        await new Promise((r) => setTimeout(r, 0));
+        await el.updateComplete;
+      }
+      const box = el.shadowRoot!.querySelector('scion-filter-box') as HTMLElement & {
+        value: string;
+      };
+      expect(box.value).toBe('is:shared');
+      expect(urls[0]).toContain('q=is%3Ashared');
+
+      // Toggling the chip clears `aq` while leaving `q=phase:running` untouched.
+      const chip = el.shadowRoot!.querySelector<HTMLButtonElement>('.filter-chip')!;
+      chip.click();
+      for (let i = 0; i < 10; i++) {
+        await new Promise((r) => setTimeout(r, 0));
+        await el.updateComplete;
+      }
+      const params = new URLSearchParams(window.location.search);
+      expect(params.get('aq')).toBeNull();
+      expect(params.get('q')).toBe('phase:running');
+    } finally {
+      delete window.__SCION_FEATURES__;
+      window.history.replaceState({}, '', '/');
+    }
   });
 });
 

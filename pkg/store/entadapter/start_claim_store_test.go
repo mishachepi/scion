@@ -170,11 +170,15 @@ func TestStartClaim_PredicateMismatch(t *testing.T) {
 	// CreateAgent may not persist every field above; write them back whole.
 	persist := func(t *testing.T, a *store.Agent) {
 		t.Helper()
-		cur, err := s.GetAgent(ctx, a.ID)
-		require.NoError(t, err)
-		cur.ReincarnationState = a.ReincarnationState
-		cur.DeletedAt = a.DeletedAt
-		require.NoError(t, s.UpdateAgent(ctx, cur))
+		if a.ReincarnationState != "" {
+			cur, err := s.GetAgent(ctx, a.ID)
+			require.NoError(t, err)
+			cur.ReincarnationState = a.ReincarnationState
+			require.NoError(t, s.UpdateAgent(ctx, cur))
+		}
+		if !a.DeletedAt.IsZero() {
+			softDeleteAgentAt(t, ctx, s, a.ID, a.DeletedAt)
+		}
 	}
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -509,7 +513,7 @@ func TestStartClaim_UpdateAgentNeverTouchesClaim(t *testing.T) {
 
 	// A stale struct with no claim, written back whole, leaves the claim.
 	stale := *got
-	stale.Message = "changed"
+	stale.TaskSummary = "changed"
 	require.NoError(t, s.UpdateAgent(ctx, &stale))
 	// A struct carrying a different claim also changes nothing.
 	got2, err := s.GetAgent(ctx, a.ID)
@@ -526,7 +530,7 @@ func TestStartClaim_UpdateAgentNeverTouchesClaim(t *testing.T) {
 	assert.Equal(t, c.ID, final.StartClaimID)
 	assert.Equal(t, store.StartClaimLive, final.StartClaimState)
 	assert.Equal(t, "hub-1", final.StartClaimOwner)
-	assert.Equal(t, "changed", final.Message)
+	assert.Equal(t, "changed", final.TaskSummary)
 }
 
 func TestStartClaim_LaunchEndSettlement(t *testing.T) {
@@ -940,8 +944,7 @@ func TestStartClaim_WritesKeepUpdatedAndListSkipsDeleted(t *testing.T) {
 	require.NoError(t, err)
 	cur, err := s.GetAgent(ctx, gone.ID)
 	require.NoError(t, err)
-	cur.DeletedAt = time.Now()
-	require.NoError(t, s.UpdateAgent(ctx, cur))
+	softDeleteAgentAt(t, ctx, s, cur.ID, time.Now())
 	list, err := s.ListAgentsWithStartClaim(ctx)
 	require.NoError(t, err)
 	assert.Empty(t, list, "soft-deleted agents are not listed")
@@ -988,4 +991,97 @@ func TestStartClaim_ConvertUnconfirmedToStop(t *testing.T) {
 	_, err = s.ClaimAgentStart(ctx, a.ID, "user", store.StartClaimUser, "", testClaimTTL)
 	var held *store.ClaimHeldError
 	require.ErrorAs(t, err, &held, "no start can claim the agent while the stop runs")
+}
+
+// TestStartClaim_ConvertUnconfirmedToStopRefusesDeletedOrDeleteHeld verifies
+// that ConvertUnconfirmedToStop refuses soft-deleted agents and agents held by
+// a delete (deleting with live lease, finalizing with live or expired lease, or
+// capture-held) with ErrDeleteInProgress so no hidden StartClaimStop is created
+// on a row invisible to ListAgentsWithStartClaim, while still allowing
+// conversion on expired-lease deleting or failed-delete rows (ptone/scion#10723 D3).
+func TestStartClaim_ConvertUnconfirmedToStopRefusesDeletedOrDeleteHeld(t *testing.T) {
+	now := time.Now()
+	liveLease := now.Add(5 * time.Minute)
+	expiredLease := now.Add(-5 * time.Minute)
+	strPtr := func(s string) *string { return &s }
+
+	cases := []struct {
+		name      string
+		fields    store.DeletionFields
+		wantAllow bool
+	}{
+		{
+			name:      "soft-deleted",
+			fields:    store.DeletionFields{DeletedAt: &now},
+			wantAllow: false,
+		},
+		{
+			name:      "deleting with live lease",
+			fields:    store.DeletionFields{State: strPtr(store.DeletionStateDeleting), LeaseAt: &liveLease},
+			wantAllow: false,
+		},
+		{
+			name:      "finalizing with live lease",
+			fields:    store.DeletionFields{State: strPtr(store.DeletionStateFinalizing), LeaseAt: &liveLease},
+			wantAllow: false,
+		},
+		{
+			name:      "finalizing with expired lease",
+			fields:    store.DeletionFields{State: strPtr(store.DeletionStateFinalizing), LeaseAt: &expiredLease},
+			wantAllow: false,
+		},
+		{
+			name:      "held for capture",
+			fields:    store.DeletionFields{State: strPtr(store.DeletionStateHeld)},
+			wantAllow: false,
+		},
+		{
+			name:      "deleting with expired lease",
+			fields:    store.DeletionFields{State: strPtr(store.DeletionStateDeleting), LeaseAt: &expiredLease},
+			wantAllow: true,
+		},
+		{
+			name:      "failed deletion",
+			fields:    store.DeletionFields{State: strPtr(store.DeletionStateFailed)},
+			wantAllow: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			s, projectID := newTestAgentStore(t)
+			a := newClaimAgent(t, ctx, s, projectID, "sc-conv-del-"+tc.name)
+
+			c, err := s.ClaimAgentStart(ctx, a.ID, "hub-1", store.StartClaimUser, "docker", testClaimTTL)
+			require.NoError(t, err)
+			held, err := s.MarkStartUnconfirmed(ctx, a.ID, c.ID, "hub-1", time.Hour)
+			require.NoError(t, err)
+			require.True(t, held)
+
+			n, err := s.UpdateAgentDeletion(ctx, a.ID, store.DeletionPredicate{}, tc.fields)
+			require.NoError(t, err)
+			require.Equal(t, 1, n)
+
+			stop, err := s.ConvertUnconfirmedToStop(ctx, a.ID, c.ID, "reaper", testClaimTTL)
+			// Read directly via ent client so soft-deleted rows are visible too.
+			after, getErr := s.client.Agent.Get(ctx, uuid.MustParse(a.ID))
+			require.NoError(t, getErr)
+
+			if !tc.wantAllow {
+				assert.ErrorIs(t, err, store.ErrDeleteInProgress)
+				require.NotNil(t, after.StartClaimID)
+				assert.Equal(t, c.ID, *after.StartClaimID, "original claim must remain untouched")
+				assert.Equal(t, string(store.StartClaimUser), after.StartClaimKind)
+				assert.Equal(t, string(store.StartClaimUnconfirmed), after.StartClaimState)
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, store.StartClaimStop, stop.Kind)
+				require.NotNil(t, after.StartClaimID)
+				assert.Equal(t, stop.ID, *after.StartClaimID)
+				assert.Equal(t, string(store.StartClaimStop), after.StartClaimKind)
+				assert.Equal(t, string(store.StartClaimLive), after.StartClaimState)
+			}
+		})
+	}
 }

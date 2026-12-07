@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"testing"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/hubstorefakes"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -76,7 +77,7 @@ func TestDelegationCeiling_EdgeLookupErrorDenies(t *testing.T) {
 			require.True(t, d.Allowed, "%s with a live edge store: reason %q", name, d.Reason)
 		}
 
-		faulty := NewAuthzService(&edgeLookupErrStore{Store: f.store, failID: f.parentID}, slog.Default())
+		faulty := NewAuthzService(newEdgeLookupErrStore(f.store, f.parentID), slog.Default())
 		for name, d := range f.decisions(faulty, f.parentID) {
 			assert.False(t, d.Allowed, "%s: reason %q", name, d.Reason)
 			assert.Equal(t, DeniedByDelegationCeiling, d.DeniedBy, name)
@@ -96,7 +97,7 @@ func TestDelegationCeiling_EdgeLookupErrorDenies(t *testing.T) {
 			require.True(t, d.Allowed, "%s with a live edge store: reason %q", name, d.Reason)
 		}
 
-		faulty := NewAuthzService(&edgeLookupErrStore{Store: f.store, failID: f.parentID}, slog.Default())
+		faulty := NewAuthzService(newEdgeLookupErrStore(f.store, f.parentID), slog.Default())
 		for name, d := range f.decisions(faulty, childID) {
 			assert.False(t, d.Allowed, "%s: reason %q", name, d.Reason)
 			assert.Equal(t, DeniedByDelegationCeiling, d.DeniedBy, name)
@@ -121,13 +122,13 @@ func TestWalkDelegationChain_EmptyPermissionDenies(t *testing.T) {
 	ctx := context.Background()
 	res := Resource{Type: "project", ID: f.projectID}
 
-	allowed, _, err := authz.walkDelegationChain(ctx, res, ActionRead, "project.read", f.parentID, true,
+	allowed, _, err := authz.WalkDelegationChain(ctx, res, ActionRead, "project.read", f.parentID, true,
 		store.RoleScopeProject, f.projectID, nil)
 	require.NoError(t, err)
 	require.True(t, allowed, "the chain holds project.read")
 
 	var steps []DecisionStep
-	allowed, reason, err := authz.walkDelegationChain(ctx, res, ActionRead, "", f.parentID, true,
+	allowed, reason, err := authz.WalkDelegationChain(ctx, res, ActionRead, "", f.parentID, true,
 		store.RoleScopeProject, f.projectID, &steps)
 	require.NoError(t, err)
 	assert.False(t, allowed)
@@ -141,24 +142,24 @@ func TestWalkDelegationChain_DuplicateActiveEdgesDenyRead(t *testing.T) {
 	f := newCeilingStoreErrorFixture(t, "dup")
 	secondUser := tid("cse-user-dup-2")
 	createDCUser(t, f.store, secondUser, "cse-dup-2@test.com", f.projectID, store.ProjectRoleOwner)
-	st := &extraEdgeStore{Store: f.store, delegateID: f.parentID, extra: &store.DelegationEdge{
+	st := newExtraEdgeStore(f.store, f.parentID, &store.DelegationEdge{
 		ID:            tid("cse-dup-extra-edge"),
 		DelegatorType: store.DelegationPrincipalUser, DelegatorID: secondUser,
 		DelegateType: store.DelegationPrincipalAgent, DelegateID: f.parentID,
 		ScopeType: store.RoleScopeProject, ScopeID: f.projectID, Role: string(AgentRoleFull), Active: true,
-	}}
+	})
 	ctx := context.Background()
 	res := Resource{Type: "project", ID: f.projectID}
 
 	live := NewAuthzService(f.store, slog.Default())
-	allowed, _, err := live.walkDelegationChain(ctx, res, ActionRead, "project.read", f.parentID, true,
+	allowed, _, err := live.WalkDelegationChain(ctx, res, ActionRead, "project.read", f.parentID, true,
 		store.RoleScopeProject, f.projectID, nil)
 	require.NoError(t, err)
 	require.True(t, allowed, "a single active edge holds project.read")
 
 	var steps []DecisionStep
 	dup := NewAuthzService(st, slog.Default())
-	allowed, reason, err := dup.walkDelegationChain(ctx, res, ActionRead, "project.read", f.parentID, true,
+	allowed, reason, err := dup.WalkDelegationChain(ctx, res, ActionRead, "project.read", f.parentID, true,
 		store.RoleScopeProject, f.projectID, &steps)
 	require.NoError(t, err)
 	assert.False(t, allowed)
@@ -191,16 +192,24 @@ func TestExecutionProjectAdmission_Direct(t *testing.T) {
 
 	t.Run("live source is admitted", func(t *testing.T) {
 		authz := NewAuthzService(gf.store, slog.Default())
-		ok, detail := authz.executionProjectAdmission(ctx, principal, permissionProjectSecretRead)
+		ok, detail := authz.ExecutionProjectAdmission(ctx, principal, permissionProjectSecretRead)
 		assert.True(t, ok, detail)
 	})
 
 	t.Run("resolved source user is suspended", func(t *testing.T) {
-		authz := NewAuthzService(gf.store, slog.Default())
 		suspended := *owner
 		suspended.Status = store.UserStatusSuspended
-		authz.sourceResolver = stubSourceResolver{user: &suspended}
-		ok, detail := authz.executionProjectAdmission(ctx, principal, permissionProjectSecretRead)
+		st := &hubstorefakes.HookStore{
+			Store: gf.store,
+			OnGetUser: func(ctx context.Context, id string) (*store.User, error) {
+				if id == owner.ID {
+					return &suspended, nil
+				}
+				return gf.store.GetUser(ctx, id)
+			},
+		}
+		authz := NewAuthzService(st, slog.Default())
+		ok, detail := authz.ExecutionProjectAdmission(ctx, principal, permissionProjectSecretRead)
 		assert.False(t, ok)
 		assert.Equal(t, "execution source user is not active", detail)
 	})
@@ -213,7 +222,7 @@ func TestExecutionProjectAdmission_Direct(t *testing.T) {
 			executionProjectClass(permissionProjectSecretRead), nil)
 		require.Error(t, admErr, "the wrapper store makes the admission lookup fail")
 
-		ok, detail := authz.executionProjectAdmission(ctx, principal, permissionProjectSecretRead)
+		ok, detail := authz.ExecutionProjectAdmission(ctx, principal, permissionProjectSecretRead)
 		assert.False(t, ok)
 		assert.Equal(t, "execution project admission check failed", detail)
 	})
@@ -252,9 +261,11 @@ func TestProgenyListPredicate_NarrowerThanPointRead(t *testing.T) {
 	// The source agent's delegator holds template.read on the record it owns,
 	// and not on the bare kind.
 	record := Resource{Type: "template", ID: src.ID, OwnerID: sourceUser}
-	holds, detail := f.authz.relationshipSourceDelegationHolds(ctx, sourceAgent, record, "template.read")
+	holds, detail, err := f.authz.RelationshipSourceDelegationHolds(ctx, sourceAgent, record, "template.read")
+	require.NoError(t, err)
 	require.True(t, holds, "record-level delegation: %s", detail)
-	holds, _ = f.authz.relationshipSourceDelegationHolds(ctx, sourceAgent, Resource{Type: "template"}, "template.read")
+	holds, _, err = f.authz.RelationshipSourceDelegationHolds(ctx, sourceAgent, Resource{Type: "template"}, "template.read")
+	require.NoError(t, err)
 	require.False(t, holds, "kind-level delegation")
 
 	d := decidePerm(f.authz, reader, record, ActionRead, "template.read", true)

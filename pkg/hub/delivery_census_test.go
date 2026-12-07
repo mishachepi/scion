@@ -152,16 +152,16 @@ func TestLaunchDeliveryCensus_Cohorts(t *testing.T) {
 		// The census verdicts are the admission's own outcomes: strict, and
 		// with the fallback a launch selection credential carries.
 		h := hdIdentity(t, f.authz, id)
-		lh := hdIdentity(t, f.authz, id)
-		lh.legacyFallback = true
-		for _, p := range LaunchDeliveryCensusPermissions {
-			o := f.authz.hubDeliveryChainAdmission(ctx, h, p, id, nil)
-			assert.Equal(t, o.ok, r.Verdicts[p].StrictAllowed, "agent %s %s", id, p)
-			assert.Equal(t, o.cause, r.Verdicts[p].StrictCause, "agent %s %s", id, p)
-			lo := f.authz.hubDeliveryAdmissionOutcomeFor(ctx, lh, p, id, nil)
-			assert.Equal(t, lo.ok, r.Verdicts[p].Allowed, "agent %s %s", id, p)
-			assert.Equal(t, lo.cause, r.Verdicts[p].Cause, "agent %s %s", id, p)
-			assert.Equal(t, lo.legacyCohort, r.Verdicts[p].LegacyCohort, "agent %s %s", id, p)
+		lh, err := f.authz.NewLaunchDeliveryIdentity(ctx, id, true)
+		require.NoError(t, err)
+		for _, p := range LaunchDeliveryCensusPermissionIDs() {
+			o := f.authz.HubDeliveryChainAdmission(ctx, h, p, id, nil)
+			assert.Equal(t, o.OK(), r.Verdicts[p].StrictAllowed, "agent %s %s", id, p)
+			assert.Equal(t, o.Cause(), r.Verdicts[p].StrictCause, "agent %s %s", id, p)
+			lo := f.authz.HubDeliveryAdmissionOutcomeFor(ctx, lh, p, id, nil)
+			assert.Equal(t, lo.OK(), r.Verdicts[p].Allowed, "agent %s %s", id, p)
+			assert.Equal(t, lo.Cause(), r.Verdicts[p].Cause, "agent %s %s", id, p)
+			assert.Equal(t, lo.LegacyCohort(), r.Verdicts[p].LegacyCohort, "agent %s %s", id, p)
 		}
 	}
 	for cohort, n := range counts {
@@ -206,8 +206,7 @@ func TestLaunchDeliveryCensus_SkipsDeletedAgents(t *testing.T) {
 	hdAgent(t, f.store, gone, f.projectAlpha.ID, []string{f.projectOwnerID})
 	ag, err := f.store.GetAgent(ctx, gone)
 	require.NoError(t, err)
-	ag.DeletedAt = time.Now()
-	require.NoError(t, f.store.UpdateAgent(ctx, ag))
+	markAgentSoftDeletedAt(t, ctx, f.store, ag.ID, time.Now())
 
 	rep, err := f.authz.LaunchDeliveryCensus(ctx, false)
 	require.NoError(t, err)
@@ -274,7 +273,7 @@ func TestLaunchDeliveryCensus_EquivalenceWithMain(t *testing.T) {
 	for id, p := range want {
 		r, ok := rows[id]
 		require.True(t, ok, id)
-		for _, perm := range LaunchDeliveryCensusPermissions {
+		for _, perm := range LaunchDeliveryCensusPermissionIDs() {
 			assert.True(t, r.Verdicts[perm].Allowed, "%s %s: delivered on main, delivered now", id, perm)
 		}
 		assert.Equal(t, p.cohort, r.Cohort, "%s: only the label changes (main: %s)", id, p.mainCohort)
@@ -288,7 +287,7 @@ func TestLaunchDeliveryCensus_EquivalenceWithMain(t *testing.T) {
 	for _, id := range withheld {
 		r, ok := rows[id]
 		require.True(t, ok, id)
-		for _, perm := range LaunchDeliveryCensusPermissions {
+		for _, perm := range LaunchDeliveryCensusPermissionIDs() {
 			assert.False(t, r.Verdicts[perm].Allowed, "%s %s: withheld", id, perm)
 			assert.Empty(t, r.Verdicts[perm].LegacyCohort, "%s %s: no fallback cohort", id, perm)
 		}

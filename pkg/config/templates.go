@@ -15,10 +15,12 @@
 package config
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"os"
 	"path"
@@ -29,6 +31,8 @@ import (
 	"sync"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/githubfetch"
+	"github.com/GoogleCloudPlatform/scion/pkg/scionfs"
 	"github.com/GoogleCloudPlatform/scion/pkg/transfer"
 	"github.com/GoogleCloudPlatform/scion/pkg/util"
 	"gopkg.in/yaml.v3"
@@ -128,23 +132,38 @@ func (t *Template) LoadConfig() (*api.ScionConfig, error) {
 	}
 
 	if err := api.ValidateVolumes(cfg.Volumes); err != nil {
-		return nil, fmt.Errorf("invalid volume config in %s: %w", configPath, err)
+		return nil, fmt.Errorf("invalid volume config in %s: %w", configPath, &TemplatePreflightError{
+			Field:   "volumes",
+			Message: err.Error(),
+		})
 	}
 
 	if err := api.ValidateServices(cfg.Services); err != nil {
-		return nil, fmt.Errorf("invalid services config in %s: %w", configPath, err)
+		return nil, fmt.Errorf("invalid services config in %s: %w", configPath, &TemplatePreflightError{
+			Field:   "services",
+			Message: err.Error(),
+		})
 	}
 
 	if err := api.ValidateMCPServers(cfg.MCPServers); err != nil {
-		return nil, fmt.Errorf("invalid mcp_servers config in %s: %w", configPath, err)
+		return nil, fmt.Errorf("invalid mcp_servers config in %s: %w", configPath, &TemplatePreflightError{
+			Field:   "mcp_servers",
+			Message: err.Error(),
+		})
 	}
 
 	if err := cfg.CloneDepth.Validate(); err != nil {
-		return nil, fmt.Errorf("invalid config in %s: %w", configPath, err)
+		return nil, fmt.Errorf("invalid config in %s: %w", configPath, &TemplatePreflightError{
+			Field:   "clone_depth",
+			Message: err.Error(),
+		})
 	}
 
 	if err := api.ValidateMessageMode(cfg.MessageMode); err != nil {
-		return nil, fmt.Errorf("invalid config in %s: %w", configPath, err)
+		return nil, fmt.Errorf("invalid config in %s: %w", configPath, &TemplatePreflightError{
+			Field:   "message_mode",
+			Message: err.Error(),
+		})
 	}
 
 	return &cfg, nil
@@ -231,7 +250,9 @@ func FindTemplateWithContext(ctx context.Context, name string) (*Template, error
 		}
 
 		// Fetch the remote template to local cache
-		cachedPath, err := FetchRemoteTemplate(ctx, name)
+		cachedPath, err := FetchRemoteTemplateWithOptions(ctx, name, FetchOptions{
+			SCMCredential: EnvSCMCredentialForURL(name),
+		})
 		if err != nil {
 			return nil, fmt.Errorf("failed to fetch remote template: %w", err)
 		}
@@ -256,18 +277,30 @@ func FindTemplateWithContext(ctx context.Context, name string) (*Template, error
 	// 2. Check project-local templates
 	projectTemplatesDir, err := GetProjectTemplatesDir()
 	if err == nil {
-		path := filepath.Join(projectTemplatesDir, name)
-		if info, err := os.Stat(path); err == nil && info.IsDir() {
-			return templateBelow(name, filepath.Dir(projectTemplatesDir), filepath.Join(filepath.Base(projectTemplatesDir), name), ""), nil
+		root := filepath.Dir(projectTemplatesDir)
+		rel := path.Join(filepath.Base(projectTemplatesDir), name)
+		d, oErr := scionfs.OpenBelow(root, rel, scionfs.Options{Policy: scionfs.PolicyProjectReadOnly})
+		if oErr == nil {
+			_ = d.Close()
+			return templateBelow(name, root, filepath.Join(filepath.Base(projectTemplatesDir), name), ""), nil
+		}
+		if errors.Is(oErr, scionfs.ErrSymlink) {
+			return nil, fmt.Errorf("template %s refused: %w", name, oErr)
 		}
 	}
 
 	// 3. Check global templates
 	globalTemplatesDir, err := GetGlobalTemplatesDir()
 	if err == nil {
-		path := filepath.Join(globalTemplatesDir, name)
-		if info, err := os.Stat(path); err == nil && info.IsDir() {
-			return templateBelow(name, globalTemplatesDir, name, ""), nil
+		globalRoot := filepath.Dir(globalTemplatesDir)
+		globalRel := path.Join(filepath.Base(globalTemplatesDir), name)
+		d, oErr := scionfs.OpenBelow(globalRoot, globalRel, scionfs.Options{Policy: scionfs.PolicyProjectReadOnly})
+		if oErr == nil {
+			_ = d.Close()
+			return templateBelow(name, globalRoot, filepath.Join(filepath.Base(globalTemplatesDir), name), ""), nil
+		}
+		if errors.Is(oErr, scionfs.ErrSymlink) {
+			return nil, fmt.Errorf("template %s refused: %w", name, oErr)
 		}
 	}
 
@@ -304,26 +337,27 @@ func FindTemplateInScope(name, scope string) *Template {
 		return nil
 	}
 
-	path := filepath.Join(dir, name)
-	if info, err := os.Stat(path); err == nil && info.IsDir() {
-		if scope == "project" {
-			return templateBelow(name, filepath.Dir(dir), filepath.Join(filepath.Base(dir), name), scope)
-		}
-		return templateBelow(name, dir, name, scope)
+	root := filepath.Dir(dir)
+	rel := path.Join(filepath.Base(dir), name)
+	if d, oErr := scionfs.OpenBelow(root, rel, scionfs.Options{Policy: scionfs.PolicyProjectReadOnly}); oErr == nil {
+		_ = d.Close()
+		return templateBelow(name, root, filepath.Join(filepath.Base(dir), name), scope)
 	}
 
 	return nil
 }
 
 // TemplateFromDir returns the template stored in dir, an absolute directory
-// path. The directory must exist. The template's name is derived from the
-// directory's base name with templateNameFromDir, so it is "" for a
-// content-addressed cache directory.
+// path. The directory must exist and must not be a symlink. The template's name
+// is derived from the directory's base name with templateNameFromDir, so it is
+// "" for a content-addressed cache directory.
 func TemplateFromDir(dir string) (*Template, error) {
-	if info, err := os.Stat(dir); err == nil && info.IsDir() {
+	d, err := scionfs.Open(dir, scionfs.Options{Policy: scionfs.PolicyProjectReadOnly})
+	if err == nil {
+		_ = d.Close()
 		return &Template{Name: templateNameFromDir(dir), Path: dir}, nil
 	}
-	return nil, fmt.Errorf("template path %s not found or not a directory", dir)
+	return nil, fmt.Errorf("template path %s not found or not a directory: %w", dir, err)
 }
 
 // templateNameFromDir derives a template name from a template directory path.
@@ -379,15 +413,11 @@ func FriendlyTemplateName(ref string) string {
 // DeriveTemplateName extracts a short template name from a URI for display purposes.
 func DeriveTemplateName(uri string) string {
 	// For GitHub URLs, extract the folder name
-	if parts, err := parseGitHubURL(uri); err == nil {
-		if parts.Path != "" {
-			// Return the last path component
-			pathParts := filepath.SplitList(parts.Path)
-			if len(pathParts) > 0 {
-				return filepath.Base(parts.Path)
-			}
+	if src, err := githubfetch.ParseURL(uri); err == nil {
+		if src.Path != "" {
+			return path.Base(src.Path)
 		}
-		return parts.Repo
+		return src.Repo
 	}
 
 	// For HTTP(S) URLs, use the last element of the URL path only: the
@@ -503,18 +533,28 @@ func FindTemplateInProjectPath(ctx context.Context, name, projectPath string) (*
 
 	// Check project-specific templates directory (in-repo .scion/templates/ for git projects)
 	if root := projectTemplatesRoot(projectPath); root != "" {
-		path := filepath.Join(root, "templates", name)
-		if info, err := os.Stat(path); err == nil && info.IsDir() {
+		d, oErr := scionfs.OpenBelow(root, path.Join("templates", name), scionfs.Options{Policy: scionfs.PolicyProjectReadOnly})
+		if oErr == nil {
+			_ = d.Close()
 			return templateBelow(name, root, filepath.Join("templates", name), "project"), nil
+		}
+		if errors.Is(oErr, scionfs.ErrSymlink) {
+			return nil, fmt.Errorf("template %s refused: %w", name, oErr)
 		}
 	}
 
 	// Fall back to global templates
 	globalTemplatesDir, err := GetGlobalTemplatesDir()
 	if err == nil {
-		path := filepath.Join(globalTemplatesDir, name)
-		if info, err := os.Stat(path); err == nil && info.IsDir() {
-			return templateBelow(name, globalTemplatesDir, name, "global"), nil
+		globalRoot := filepath.Dir(globalTemplatesDir)
+		globalRel := path.Join(filepath.Base(globalTemplatesDir), name)
+		d, oErr := scionfs.OpenBelow(globalRoot, globalRel, scionfs.Options{Policy: scionfs.PolicyProjectReadOnly})
+		if oErr == nil {
+			_ = d.Close()
+			return templateBelow(name, globalRoot, filepath.Join(filepath.Base(globalTemplatesDir), name), "global"), nil
+		}
+		if errors.Is(oErr, scionfs.ErrSymlink) {
+			return nil, fmt.Errorf("template %s refused: %w", name, oErr)
 		}
 	}
 
@@ -651,10 +691,6 @@ func findOrHydrateDefaultTemplate(ctx context.Context, projectPath string) (*Tem
 		return tpl, nil
 	}
 
-	if mErr := os.MkdirAll(globalDir, 0755); mErr != nil {
-		util.Debugf("failed to prepare global templates dir: %v", mErr)
-		return nil, fmt.Errorf("preparing global templates dir: %w", mErr)
-	}
 	// Stage outside globalDir: ListTemplates scans every directory entry there, so a
 	// staging dir leaked by a SIGKILL mid-seed would surface as a template forever.
 	// ~/.scion is on the same filesystem, so the publish rename stays atomic.
@@ -663,12 +699,28 @@ func findOrHydrateDefaultTemplate(ctx context.Context, projectPath string) (*Tem
 		util.Debugf("failed to resolve scion dir for staging: %v", sdErr)
 		return nil, fmt.Errorf("resolving scion dir for staging: %w", sdErr)
 	}
+	if _, mErr := EnsurePrivateStateDir(scionDir, 0o755); mErr != nil {
+		util.Debugf("failed to prepare global scion dir: %v", mErr)
+		return nil, fmt.Errorf("preparing global scion dir: %w", mErr)
+	}
+	tplRoot, mErr := scionfs.OpenCreate(scionDir, "templates", 0755, scionfs.Options{Policy: scionfs.PolicyProjectReadOnly})
+	if mErr != nil {
+		util.Debugf("failed to prepare global templates dir: %v", mErr)
+		return nil, fmt.Errorf("preparing global templates dir: %w", mErr)
+	}
+	_ = tplRoot.Close()
+
 	staging, tErr := os.MkdirTemp(scionDir, ".default-hydrate-")
 	if tErr != nil {
 		util.Debugf("failed to stage default template: %v", tErr)
 		return nil, fmt.Errorf("creating staging dir for default template: %w", tErr)
 	}
-	defer func() { _ = os.RemoveAll(staging) }()
+	defer func() {
+		if d, oErr := scionfs.Open(scionDir, scionfs.Options{Policy: scionfs.PolicyBrokerDelete}); oErr == nil {
+			_ = d.RemoveAll(filepath.Base(staging))
+			_ = d.Close()
+		}
+	}()
 	// MkdirTemp creates 0700 and SeedAgnosticTemplate's MkdirAll is a no-op on an
 	// existing dir, so without this the published default diverges from every other
 	// seeding path, which yields 0755.
@@ -735,7 +787,94 @@ func templateChainInProject(ctx context.Context, name, projectPath string, find 
 	return chain, nil
 }
 
+// openTemplatesDirForWrite ensures templatesDir exists without following
+// symlinks at templatesDir itself and returns a confined *scionfs.Dir.
+func openTemplatesDirForWrite(templatesDir string) (*scionfs.Dir, error) {
+	parent := filepath.Dir(templatesDir)
+	if handled, err := EnsurePrivateStateDir(parent, 0o755); handled {
+		if err != nil {
+			return nil, err
+		}
+	} else if err := os.MkdirAll(parent, 0o755); err != nil {
+		return nil, err
+	}
+	return scionfs.OpenCreate(parent, filepath.Base(templatesDir), 0o755, scionfs.Options{
+		Policy: scionfs.PolicyProjectReadOnly,
+	})
+}
+
+// CopyTemplateDir copies a template directory from srcPath to
+// filepath.Join(destTemplatesDir, destName) through pkg/scionfs, refusing
+// symlinks, hard links, and non-regular files in the source and destination.
+func CopyTemplateDir(srcPath, destTemplatesDir, destName string) error {
+	if err := checkLookupName(destName); err != nil {
+		return err
+	}
+	srcDir, err := scionfs.Open(srcPath, scionfs.Options{Policy: scionfs.PolicyProjectReadOnly})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = srcDir.Close() }()
+
+	destTemplates, err := openTemplatesDirForWrite(destTemplatesDir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = destTemplates.Close() }()
+
+	destPath := filepath.Join(destTemplatesDir, destName)
+	exists, err := destTemplates.Exists(destName)
+	if err != nil {
+		return err
+	}
+	if exists {
+		return fmt.Errorf("template %s already exists at %s", destName, destPath)
+	}
+
+	if err := destTemplates.MkdirAll(destName, 0o755); err != nil {
+		return err
+	}
+	destDir, err := destTemplates.OpenDir(destName)
+	if err != nil {
+		_ = destTemplates.RemoveAll(destName)
+		return err
+	}
+
+	copyErr := srcDir.WalkDir(".", scionfs.WalkOptions{RefuseSymlinks: true}, func(rel string, entry fs.DirEntry, wErr error) error {
+		if wErr != nil {
+			return wErr
+		}
+		if rel == "." {
+			return nil
+		}
+		if entry.IsDir() {
+			return destDir.MkdirAll(rel, 0o755)
+		}
+		if !entry.Type().IsRegular() {
+			return fmt.Errorf("%w: %s", scionfs.ErrNotRegular, rel)
+		}
+		data, rErr := srcDir.ReadFile(rel)
+		if rErr != nil {
+			return rErr
+		}
+		perm := fs.FileMode(0o644)
+		if info, iErr := entry.Info(); iErr == nil && info.Mode().Perm() != 0 {
+			perm = info.Mode().Perm()
+		}
+		return destDir.WriteFileAtomic(rel, data, perm)
+	})
+	closeErr := destDir.Close()
+	if copyErr != nil {
+		_ = destTemplates.RemoveAll(destName)
+		return copyErr
+	}
+	return closeErr
+}
+
 func CreateTemplate(name string, global bool) error {
+	if err := checkLookupName(name); err != nil {
+		return err
+	}
 	var templatesDir string
 	var err error
 
@@ -749,8 +888,18 @@ func CreateTemplate(name string, global bool) error {
 		return err
 	}
 
+	dir, err := openTemplatesDirForWrite(templatesDir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dir.Close() }()
+
 	templateDir := filepath.Join(templatesDir, name)
-	if _, err := os.Stat(templateDir); err == nil {
+	exists, err := dir.Exists(name)
+	if err != nil {
+		return err
+	}
+	if exists {
 		return fmt.Errorf("template %s already exists at %s", name, templateDir)
 	}
 
@@ -758,6 +907,9 @@ func CreateTemplate(name string, global bool) error {
 }
 
 func CloneTemplate(srcName, destName string, global bool) error {
+	if err := checkLookupName(destName); err != nil {
+		return err
+	}
 	srcTpl, err := FindTemplate(srcName)
 	if err != nil {
 		return err
@@ -773,16 +925,7 @@ func CloneTemplate(srcName, destName string, global bool) error {
 		return err
 	}
 
-	destPath := filepath.Join(destTemplatesDir, destName)
-	if _, err := os.Stat(destPath); err == nil {
-		return fmt.Errorf("template %s already exists at %s", destName, destPath)
-	}
-
-	if err := util.CopyDir(srcTpl.Path, destPath); err != nil {
-		return err
-	}
-
-	return nil
+	return CopyTemplateDir(srcTpl.Path, destTemplatesDir, destName)
 }
 
 func UpdateDefaultTemplates(force bool, harnesses []api.Harness) error {
@@ -799,8 +942,11 @@ func UpdateDefaultTemplates(force bool, harnesses []api.Harness) error {
 			return err
 		}
 		defaultDir := filepath.Join(templatesDir, "default")
-		if _, err := os.Stat(defaultDir); err == nil {
+		if d, oErr := scionfs.OpenBelow(globalDir, path.Join("templates", "default"), scionfs.Options{Policy: scionfs.PolicyProjectReadOnly}); oErr == nil {
+			_ = d.Close()
 			return fmt.Errorf("default template already exists at %s; use --force to overwrite", defaultDir)
+		} else if !errors.Is(oErr, fs.ErrNotExist) {
+			return oErr
 		}
 	}
 
@@ -821,6 +967,9 @@ func DeleteTemplate(name string, global bool) error {
 	if name == "default" {
 		return fmt.Errorf("cannot delete protected template: %s", name)
 	}
+	if err := checkLookupName(name); err != nil {
+		return err
+	}
 
 	var templatesDir string
 	var err error
@@ -835,18 +984,31 @@ func DeleteTemplate(name string, global bool) error {
 		return err
 	}
 
-	templateDir := filepath.Join(templatesDir, name)
-	if info, err := os.Stat(templateDir); err != nil {
-		if os.IsNotExist(err) {
+	dir, err := scionfs.Open(templatesDir, scionfs.Options{Policy: scionfs.PolicyBrokerDelete})
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
 			return fmt.Errorf("template %s not found", name)
 		}
 		return err
-	} else if !info.IsDir() {
+	}
+	defer func() { _ = dir.Close() }()
+
+	templateDir := filepath.Join(templatesDir, name)
+	info, err := dir.Lstat(name)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("template %s not found", name)
+		}
+		return err
+	}
+	if scionfs.IsSymlinkOrReparse(info.Mode()) {
+		return fmt.Errorf("refusing to delete symlinked template %s: %w", name, scionfs.ErrSymlink)
+	}
+	if !info.IsDir() {
 		return fmt.Errorf("%s is not a directory", templateDir)
 	}
 
-	_ = util.MakeWritableRecursive(templateDir)
-	return os.RemoveAll(templateDir)
+	return dir.RemoveAll(name)
 }
 
 // ListTemplatesGrouped returns templates grouped by scope (global and project).
@@ -861,33 +1023,39 @@ func ListTemplatesGrouped() (global []*Template, project []*Template, err error)
 // is non-empty and skipping project templates when projectDir is empty.
 // Unlike ListTemplates, this preserves the scope information and does not merge duplicates.
 func ListTemplatesGroupedForProject(projectDir string) (global []*Template, project []*Template, err error) {
-	// Helper to scan a directory for templates
-	scan := func(dir string, scope string) []*Template {
-		var templates []*Template
-		entries, err := os.ReadDir(dir)
+	// Helper to scan a directory for templates without following symlinks.
+	scan := func(root, rel, scope string) []*Template {
+		d, err := scionfs.OpenBelow(root, rel, scionfs.Options{Policy: scionfs.PolicyProjectReadOnly})
 		if err != nil {
 			return nil
 		}
+		defer func() { _ = d.Close() }()
+		entries, err := d.ReadDir(".")
+		if err != nil {
+			return nil
+		}
+		var templates []*Template
 		for _, e := range entries {
-			if e.IsDir() {
-				templates = append(templates, &Template{
-					Name:  e.Name(),
-					Path:  filepath.Join(dir, e.Name()),
-					Scope: scope,
-				})
+			if scionfs.IsSymlinkOrReparse(e.Type()) || !e.IsDir() {
+				continue
 			}
+			entryRel := e.Name()
+			if rel != "." && rel != "" {
+				entryRel = filepath.Join(rel, e.Name())
+			}
+			templates = append(templates, templateBelow(e.Name(), root, entryRel, scope))
 		}
 		return templates
 	}
 
 	// Scan global templates
 	if globalDir, err := GetGlobalTemplatesDir(); err == nil {
-		global = scan(globalDir, "global")
+		global = scan(filepath.Dir(globalDir), filepath.Base(globalDir), "global")
 	}
 
 	// Scan project templates only when a local project directory is provided
 	if projectDir != "" {
-		project = scan(filepath.Join(projectDir, "templates"), "project")
+		project = scan(projectDir, "templates", "project")
 	}
 
 	// Sort both lists by name for consistent output
@@ -905,31 +1073,37 @@ func ListTemplatesGroupedForProject(projectDir string) (global []*Template, proj
 func ListTemplates() ([]*Template, error) {
 	templates := make(map[string]*Template)
 
-	// Helper to scan a directory for templates
-	scan := func(dir string, scope string) {
-		entries, err := os.ReadDir(dir)
+	// Helper to scan a directory for templates without following symlinks.
+	scan := func(root, rel, scope string) {
+		d, err := scionfs.OpenBelow(root, rel, scionfs.Options{Policy: scionfs.PolicyProjectReadOnly})
+		if err != nil {
+			return
+		}
+		defer func() { _ = d.Close() }()
+		entries, err := d.ReadDir(".")
 		if err != nil {
 			return
 		}
 		for _, e := range entries {
-			if e.IsDir() {
-				templates[e.Name()] = &Template{
-					Name:  e.Name(),
-					Path:  filepath.Join(dir, e.Name()),
-					Scope: scope,
-				}
+			if scionfs.IsSymlinkOrReparse(e.Type()) || !e.IsDir() {
+				continue
 			}
+			entryRel := e.Name()
+			if rel != "." && rel != "" {
+				entryRel = filepath.Join(rel, e.Name())
+			}
+			templates[e.Name()] = templateBelow(e.Name(), root, entryRel, scope)
 		}
 	}
 
 	// 1. Scan global templates (lower precedence in map)
 	if globalDir, err := GetGlobalTemplatesDir(); err == nil {
-		scan(globalDir, "global")
+		scan(filepath.Dir(globalDir), filepath.Base(globalDir), "global")
 	}
 
 	// 2. Scan project templates (higher precedence)
 	if projectDir, err := GetProjectTemplatesDir(); err == nil {
-		scan(projectDir, "project")
+		scan(filepath.Dir(projectDir), filepath.Base(projectDir), "project")
 	}
 
 	var list []*Template
@@ -939,14 +1113,123 @@ func ListTemplates() ([]*Template, error) {
 	return list, nil
 }
 
+// TemplatePreflightError reports a template agent config field that the
+// Runtime Broker's start preflight rejects. Both template save validation
+// (Hub, CLI) and broker start preflight (Template.LoadConfig,
+// ValidateAgnosticTemplate, agent.Preflight) share this type so save-time
+// refusal and start-time failure stay in sync and surface an actionable,
+// path-free message naming the offending field.
+type TemplatePreflightError struct {
+	Field   string
+	Message string
+}
+
+func (e *TemplatePreflightError) Error() string {
+	return e.Message
+}
+
+// PublicMessage returns a client-safe, path-free message naming the offending
+// template field and how to fix it.
+func (e *TemplatePreflightError) PublicMessage() string {
+	if e.Field == "" {
+		return e.Message
+	}
+	return fmt.Sprintf("template config field %q: %s", e.Field, e.Message)
+}
+
+// legacyTemplateHarnessMessage is the canonical refusal message for a template
+// carrying the removed top-level 'harness' field.
+const legacyTemplateHarnessMessage = "invalid template: 'harness' field is no longer supported in scion-agent.yaml. Remove it and use --harness-config (or default_harness_config) to specify the harness"
+
 // ValidateAgnosticTemplate validates that a ScionConfig is a valid agnostic template.
 // It rejects templates that still use the legacy 'harness' field and validates
 // that agnostic template fields are properly configured.
 func ValidateAgnosticTemplate(cfg *api.ScionConfig) error {
+	if cfg == nil {
+		return nil
+	}
 	if cfg.Harness != "" {
-		return fmt.Errorf("invalid template: 'harness' field is no longer supported in scion-agent.yaml. Remove it and use --harness-config to specify the harness")
+		return &TemplatePreflightError{
+			Field:   "harness",
+			Message: legacyTemplateHarnessMessage,
+		}
 	}
 	return nil
+}
+
+// ValidateTemplateConfigPreflight runs the same template-config checks that the
+// Runtime Broker's start preflight (Template.LoadConfig, ValidateAgnosticTemplate,
+// and ResolveHarnessConfigName) applies at agent start time. Returning structured
+// ValidationErrors allows Hub save handlers, CLI sync warnings, and admin
+// resource validation to share the exact same preflight rules as the broker.
+func ValidateTemplateConfigPreflight(cfg *api.ScionConfig) []ValidationError {
+	if cfg == nil {
+		return nil
+	}
+	var findings []ValidationError
+	if err := ValidateAgnosticTemplate(cfg); err != nil {
+		findings = append(findings, ValidationError{
+			Path:    "harness",
+			Message: err.Error(),
+		})
+	}
+	if cfg.DefaultHarnessConfig == ShellHarnessConfigName {
+		findings = append(findings, ValidationError{
+			Path:    "default_harness_config",
+			Message: fmt.Sprintf("harness-config %q cannot be resolved from a template; specify it explicitly at start time", ShellHarnessConfigName),
+		})
+	}
+	if cfg.HarnessConfig == ShellHarnessConfigName {
+		findings = append(findings, ValidationError{
+			Path:    "harness_config",
+			Message: fmt.Sprintf("harness-config %q cannot be resolved from a template; specify it explicitly at start time", ShellHarnessConfigName),
+		})
+	}
+	if err := api.ValidateVolumes(cfg.Volumes); err != nil {
+		findings = append(findings, ValidationError{
+			Path:    "volumes",
+			Message: err.Error(),
+		})
+	}
+	if err := api.ValidateServices(cfg.Services); err != nil {
+		findings = append(findings, ValidationError{
+			Path:    "services",
+			Message: err.Error(),
+		})
+	}
+	if err := api.ValidateMCPServers(cfg.MCPServers); err != nil {
+		findings = append(findings, ValidationError{
+			Path:    "mcp_servers",
+			Message: err.Error(),
+		})
+	}
+	if err := cfg.CloneDepth.Validate(); err != nil {
+		findings = append(findings, ValidationError{
+			Path:    "clone_depth",
+			Message: err.Error(),
+		})
+	}
+	if err := api.ValidateMessageMode(cfg.MessageMode); err != nil {
+		findings = append(findings, ValidationError{
+			Path:    "message_mode",
+			Message: err.Error(),
+		})
+	}
+	return findings
+}
+
+// ValidateTemplatePreflightBytes decodes raw scion-agent.{yaml,yml,json} bytes
+// the way Template.LoadConfig does and runs ValidateTemplateConfigPreflight.
+// Empty, whitespace-only, comments-only, or null-root files return no findings.
+func ValidateTemplatePreflightBytes(name string, data []byte) ([]ValidationError, error) {
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil, nil
+	}
+	cfg, err := ParseScionAgentConfig(name, data)
+	if err != nil {
+		return nil, err
+	}
+	return ValidateTemplateConfigPreflight(cfg), nil
 }
 
 // KnownModelAliases is the canonical set of recognized model size aliases.
@@ -1007,21 +1290,82 @@ func ModelSizeAlias(model string) string {
 	return alias
 }
 
+// ResolvedModelAlias is what a size alias resolves to.
+type ResolvedModelAlias struct {
+	Model         string // concrete ID (or input unchanged if not an alias)
+	ThinkingLevel *int   // nil when the alias declares no level or input is concrete
+}
+
 // ResolveModelAlias resolves a model size alias to a concrete model name
-// using the given alias map. If the model is not a known alias or the alias
-// map does not contain a mapping, the model string is returned unchanged.
+// using the given alias map. Alias lookup is case-insensitive (and accepts
+// short forms s, m, l, xl). If the model is not a known alias, it is returned
+// unchanged (preserving its exact casing). If the alias map does not contain
+// a mapping for a known alias, the normalized alias name is returned.
 func ResolveModelAlias(model string, aliases map[string]string) string {
 	if model == "" || aliases == nil {
 		return model
 	}
-	model = NormalizeModelAlias(model)
-	if !KnownModelAliases[model] {
-		return model // concrete model name, pass through
+	normalized := NormalizeModelAlias(model)
+	if !KnownModelAliases[normalized] {
+		return model // concrete model name, pass through unchanged
 	}
-	if concrete, ok := aliases[model]; ok {
+	if concrete, ok := aliases[normalized]; ok {
 		return concrete
 	}
-	return model // alias not mapped, pass through
+	return normalized // alias not mapped, pass through normalized
+}
+
+// ResolveModelAliasWithLevel resolves a model size alias to a concrete model
+// name and optional canonical thinking level (0-100). Concrete model names
+// pass through unchanged with a nil ThinkingLevel. When aliases does not map
+// a known alias, the model follows ResolveModelAlias and any declared level
+// for that alias still applies.
+func ResolveModelAliasWithLevel(model string, aliases map[string]string, levels map[string]int) ResolvedModelAlias {
+	res := ResolvedModelAlias{
+		Model: ResolveModelAlias(model, aliases),
+	}
+	if model == "" || len(levels) == 0 {
+		return res
+	}
+	normalized := NormalizeModelAlias(model)
+	if !KnownModelAliases[normalized] {
+		return res
+	}
+	if lvl, ok := levels[normalized]; ok {
+		v := lvl
+		res.ThinkingLevel = &v
+	}
+	return res
+}
+
+// ValidateModelAliasThinkingLevels checks that every key in levels is a
+// recognized size alias (KnownModelAliases) and every value is in 0..100.
+// Keys absent from aliases are allowed (they apply to the pass-through alias
+// name) and returned as warnings.
+func ValidateModelAliasThinkingLevels(levels map[string]int, aliases map[string]string) ([]string, error) {
+	if len(levels) == 0 {
+		return nil, nil
+	}
+	keys := make([]string, 0, len(levels))
+	for k := range levels {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	var warnings []string
+	for _, k := range keys {
+		if !KnownModelAliases[k] {
+			return nil, fmt.Errorf("model_alias_thinking_levels: unknown size alias %q (must be one of small, medium, large, extra-large)", k)
+		}
+		v := levels[k]
+		if v < 0 || v > 100 {
+			return nil, fmt.Errorf("model_alias_thinking_levels[%q]: thinking level must be between 0 and 100, got %d", k, v)
+		}
+		if _, ok := aliases[k]; !ok {
+			warnings = append(warnings, fmt.Sprintf("model_alias_thinking_levels[%q] has no corresponding entry in model_aliases", k))
+		}
+	}
+	return warnings, nil
 }
 
 func MergeScionConfig(base, override *api.ScionConfig) *api.ScionConfig {

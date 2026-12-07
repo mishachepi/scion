@@ -135,6 +135,15 @@ const CloudRunNativeIdentity = "hub.cloudrun_native_identity"
 // start while it is off. Persistent agents are unchanged either way.
 const CloudRunEphemeralAgents = "hub.cloudrun_ephemeral_agents"
 
+// BrokerLayoutRepair gates automatic launch-time repair of Runtime Broker
+// on-disk layout state (ptone/scion#11151, ptone/scion#11152): tightening
+// proven user-private group-writable private-state directories (g-w) and
+// migrating retired regular-file .scion project markers to broker-workspaces
+// records. Default on; the hub includes it in HubAgentDefaults.Experiments
+// when enabled. While off, brokers remain read-only and refuse launches on
+// affected projects with a message naming this experiment.
+const BrokerLayoutRepair = "broker.layout_repair"
+
 // K8sWorkloadIdentitySetup gates the hub's Workload Identity setup for the
 // GCP service accounts it mints (ptone/scion#3329 phase 5): at mint, the hub
 // grants roles/iam.workloadIdentityUser on the new account to the
@@ -195,16 +204,74 @@ const ExecSchedules = "hub.exec_schedules"
 // config name and shell-agent security protections apply unconditionally.
 const ExecContainers = "hub.exec_containers"
 
+// CommandRequests gates human-approved command execution on a user's execution
+// container (ptone/scion#9278). Requires hub.exec_containers and hub.conduit:
+// the hub sends it to agents at launch only while conduit is served, and
+// shell-harness containers launched with it register the exec-start and
+// exec-status control routes (LLM agents never gain exec routes from this
+// flag). While it is off, command-request send, card, approval, and agent
+// routes are refused or answer 404, and new command-run dispatches are
+// refused; in-flight runs and the sweeper continue recording outcomes.
+const CommandRequests = "hub.command_requests"
+
+// AgentPolicyLimitCeilings gates Hub-level run-limit ceilings (ptone/scion#9371):
+// Hub agent_limits operational settings enforcement, fail-fast validation on
+// Hub creates, wire LimitCeilings on agent dispatches, broker clamping, and
+// effective-limit echo. While it is off, ceilings are not enforced and
+// LimitCeilings is omitted from dispatches.
+const AgentPolicyLimitCeilings = "agent_policy.limit_ceilings"
+
+// AgentPolicyDurationBackstop gates the broker-side max_duration backstop
+// (ptone/scion#9372): stamping an immutable run deadline (scion.dev/run-deadline)
+// on launched runtimes (plus spec.activeDeadlineSeconds on Kubernetes) and
+// echoing RunDeadline in EffectiveConfig when an agent has a positive effective
+// max_duration. While it is off, new launches are not stamped; the broker's
+// periodic sweeper still enforces any already-stamped run so active deadlines
+// survive broker restarts and flag toggles.
+const AgentPolicyDurationBackstop = "agent_policy.duration_backstop"
+
 // ViewAsMember gates the "View as member" session toggle for hub admins
 // (ptone/scion#8648). The hub checks it when a session enters the mode;
 // existing sessions in the mode remain honoured and exit stays available
 // even while it is off.
 const ViewAsMember = "hub.view_as_member"
 
+// AgentPolicyTelemetryEnforcement gates Hub-level operator telemetry
+// enforcement (telemetry.enforced in opsettings; ptone/scion#9370). While off,
+// setting telemetry.enforced=true is refused and telemetry dispatch and
+// project settings behave identically to when enforcement is not configured.
+const AgentPolicyTelemetryEnforcement = "agent_policy.telemetry_enforcement"
+
+// ProjectSSHKey gates project-scoped SSH git keys: the project SSH key and
+// known_hosts management API endpoints (/api/v1/projects/{id}/git/ssh-key,
+// /git/ssh-known-hosts, /git/ssh-known-hosts/scan) and Hub-side SSH git
+// operations using a project key (ptone/scion#1421). While off, the new
+// endpoints answer 404 and SSH remotes remain refused.
+const ProjectSSHKey = "git.project_ssh_key"
+
 // Artifacts gates the artifact service (pkg/artifacts): the hub's
 // /api/v1/artifacts routes answer 404 while it is off, and the web UI hides
 // every artifact surface.
 const Artifacts = "hub.artifacts"
+
+// ProjectTemplateBundles gates portable project template bundle export and
+// import (ptone/scion#1174): while it is off, the project export and import
+// endpoints answer 404 (experiment_disabled).
+const ProjectTemplateBundles = "project.template_bundles"
+
+// ProjectApplications gates Scion Applications (ptone/scion#11027, P8 follow-on
+// to ptone/scion#1174): binding a project to a git-versioned application with
+// read-only snapshot mounts and app-managed resources. Handlers also require
+// project.template_bundles. While off, app endpoints answer 404 and agent
+// dispatch sends no app snapshot; turning it off after use leaves existing
+// bindings and managed_by markers inert until re-enabled.
+const ProjectApplications = "project.applications"
+
+// WorkspaceMigration gates in-place migration of a hub-managed shared-workspace
+// project to clone-per-agent (ptone/scion#10857): while it is off, the
+// workspace-migration routes answer 404 (experiment_disabled) and the web UI
+// hides the migration entry point.
+const WorkspaceMigration = "hub.workspace_migration"
 
 // AttachmentArtifacts gates storing web-chat attachments as message-scoped
 // artifacts (ptone/scion#4595): while it is on, POST /api/v1/chat/attachments
@@ -218,11 +285,12 @@ const Artifacts = "hub.artifacts"
 // deploymentExperimentDefault).
 const AttachmentArtifacts = "hub.attachment_artifacts"
 
-// ChatScheduledSend gates scheduled send in native web chat: the Schedule
-// send menu item and pending-message banners in the web UI, the hub's
-// /api/v1/chat/conversations/{key}/scheduled routes (404 while off), and
-// the delivery sweeper, which holds pending messages while it is off.
-const ChatScheduledSend = "web.chat_scheduled_send"
+// LargeUploads gates resumable chunked web uploads (ptone/scion#8654) for chat
+// attachments and project workspace / shared-dir files: the .../uploads routes
+// answer 404 experiment_disabled while off, and the web UI keeps single-request
+// uploads. Sessions in flight when it is turned off stop at their next request
+// and are swept; files already completed are unaffected.
+const LargeUploads = "hub.large_uploads"
 
 // Decisions gates agent decision prompts, cards, routes, pages, CLI listing
 // and coalesced bell notifications (ptone/scion#7514, ptone/scion#8223):
@@ -241,14 +309,6 @@ const Decisions = "web.decisions"
 // and bell discovery link in the web UI (LayerWeb).
 const InboxDashboard = "web.inbox_dashboard"
 
-// ChatStarredMessages gates starred messages in native web chat: the
-// message Star/Unstar action, the private starred indicator, the
-// conversation header's starred-message list, the starred-only center and
-// the rail's Starred filter in the web UI, and the hub's /api/v1/chat/stars
-// and /api/v1/chat/starred-conversations routes and the starred=true
-// history variant (404 while off). Stored stars are kept while it is off.
-const ChatStarredMessages = "web.chat_starred_messages"
-
 // ChatRetention gates hub-wide chat message retention: the
 // chat_retention operational-settings section and its admin API (404 while
 // off), the chat-retention sweeper, which purges nothing while it is off,
@@ -259,15 +319,42 @@ const ChatStarredMessages = "web.chat_starred_messages"
 // window.
 const ChatRetention = "hub.chat_retention"
 
+// DecisionRetention gates opt-in retention purge for settled decisions
+// (ptone/scion#8984): the decision_retention operational-settings section and
+// its admin API (404 while off), the decision-retention sweeper, which purges
+// nothing while it is off, and the admin panel and Made retention notice in
+// the web UI. Turning it on deletes nothing until an admin also enables the
+// sweep and sets a retention window (minimum 30 days).
+const DecisionRetention = "hub.decision_retention"
+
 // ConversationWatch gates the long-poll conversation watch endpoint
 // (GET /api/v1/conversations/{id}/watch; ptone/scion#8136). While off, the
 // route answers 404; sequence allocation and backfill remain active.
 const ConversationWatch = "hub.conversation_watch"
 
-// AuthorizationDecisionAuditV2 gates decision logging (remaining-audit P1).
-// It is the only activation control and stays default-off; turning it on
-// needs explicit owner approval.
-const AuthorizationDecisionAuditV2 = "hub.authorization_decision_audit_v2"
+// ConversationLifecycle gates conversation delete, archive, unarchive, and
+// bulk lifecycle cleanup (ptone/scion#9841). While off, lifecycle routes
+// answer 404.
+const ConversationLifecycle = "hub.conversation_lifecycle"
+
+// ChatReactions gates semantic emoji reactions on native chat messages
+// (ptone/scion#1039). It has both layers: the hub enforces it on the
+// reaction routes, read enrichment, and agent notice minting; the web
+// layer hides reaction chips and picker affordances while it is off.
+const ChatReactions = "web.chat_reactions"
+
+// SCMMultiProvider gates multi-provider SCM support (GitLab, Azure DevOps,
+// Bitbucket) in the Hub (ptone/scion#1421): default-allowing their SaaS web
+// hosts in CheckHubImportSource, routing their import URLs through the
+// scmfetch.Registry with provider-scoped credentials, and resolving
+// per-provider git HTTPS credentials (GITLAB_TOKEN, AZURE_DEVOPS_EXT_PAT,
+// BITBUCKET_TOKEN, or provider convention keys) for Hub-side shared-workspace
+// clone and pull. While on, a project GITHUB_TOKEN is not offered to non-GitHub
+// remotes, self-hosted/non-SaaS hosts outside the built-in table (other than a
+// configured GHES host) get no token, and in-container git still uses
+// GITHUB_TOKEN. While off, only GitHub is default-allowed and routed through
+// the SCM fetcher, and git credential resolution stays unchanged.
+const SCMMultiProvider = "scm.multi_provider"
 
 // PortView gates the page view mode of the agent port proxy
 // (ptone/scion#5569): a user who opens an exposed port's link from the hub
@@ -351,6 +438,10 @@ const AsyncAgentLaunch = "hub.async_agent_launch"
 // node.
 const AsyncAgentStart = "hub.async_agent_start"
 
+// MessageDeliveryStatus gates GET /api/v1/messages/{id}/delivery and
+// `scion message status` (ptone/scion#10318, #4484).
+const MessageDeliveryStatus = "hub.message_delivery_status"
+
 // AgentBadges gates the agent badges (ptone/scion#5503): a harness vendor
 // mark and a model size chip in the upper-left of agent cards, table rows
 // and graph nodes. It is web-only and presentation-only: the hub sends the
@@ -361,6 +452,16 @@ const AgentBadges = "web.agent_badges"
 // has been hidden for 60 s (ptone/scion#5235). It is web-only: the hub
 // serves streams the same way whether or not it is on.
 const SSEHiddenTabClose = "web.sse_hidden_tab_close"
+
+// TerminalKeyBar gates the on-screen touch key bar below the terminal pane on
+// touch-primary devices (ptone/scion#9338). It is web-only and
+// presentation-only: the hub is unaffected whether or not it is on.
+const TerminalKeyBar = "web.terminal_key_bar"
+
+// AgentsColumnPicker gates the column visibility picker on the hub-wide and
+// project agents list tables (ptone/scion#9577). It is web-only and
+// presentation-only: the hub is unaffected whether or not it is on.
+const AgentsColumnPicker = "web.agents_column_picker"
 
 // SecretRotation gates opt-in Hub server keyring configuration
 // (server.keyring_file, ptone/scion#1530): a hub configured with a keyring
@@ -375,19 +476,20 @@ const SSEHiddenTabClose = "web.sse_hidden_tab_close"
 const SecretRotation = "server.secret_rotation"
 
 // ContentHashV2 gates the content hash the hub records for template and
-// harness-config commits (ptone/scion#5658): while it is on, commits record
-// transfer.ComputeContentHashV2 (paths, normalised modes and file hashes);
-// while it is off, transfer.ComputeContentHashV1 (file hashes only). The hub
-// checks it at every commit, so toggling needs no restart. Rows keep the
-// version they were last committed with, and the commit compare-and-swap is
-// a strict equality on the stored value, so mixed rows are safe in both
-// directions. Skill hashes do not follow it (see SkillContentHashV2).
-// Brokers and CLIs do not read it: their cache keys and sync checks do not
-// depend on the hash version.
+// harness-config commits (ptone/scion#5658): while it is on (the default),
+// commits record transfer.ComputeContentHashV2 (paths, normalised modes and
+// file hashes); while it is off, transfer.ComputeContentHashV1 (file hashes
+// only). The hub checks it at every commit, so toggling needs no restart. Rows
+// keep the version they were last committed with, and the commit
+// compare-and-swap is a strict equality on the stored value, so mixed rows are
+// safe in both directions. Skill hashes do not follow it (see
+// SkillContentHashV2). Brokers and CLIs do not read it: their cache keys and
+// sync checks do not depend on the hash version.
 // While it is off, a rename-only or chmod-only re-upload is not visible to
-// the expected-hash check (the behaviour before ptone/scion#5658). Enable it
-// once every CLI and agent image is at or after the release that added it;
-// ptone/scion#5995 makes it the default and removes the gate.
+// the expected-hash check (the behaviour before ptone/scion#5658). Operators
+// with CLIs or agent images older than the release that added it can disable
+// this experiment until those clients are upgraded; ptone/scion#5995 removes
+// the gate.
 const ContentHashV2 = "hub.content_hash_v2"
 
 // LifecycleEvents gates the agent lifecycle event pipeline (WP1): with it
@@ -431,6 +533,16 @@ const SkillContentHashV2 = "hub.skill_content_hash_v2"
 // refusal). While it is on, commits introducing an invalid agent config are
 // refused with HTTP 422 (code invalid_agent_config).
 const TemplateConfigValidation = "hub.template_config_validation"
+
+// TemplateDriftWarning gates the Hub-side template drift check at agent
+// creation (ptone/scion#8495). While it is on, creating an agent from a
+// GitHub-sourced template whose source repository matches the project's
+// workspace repository compares the template folder's git tree SHA at the
+// template's recorded source_commit against its source branch (cached, 2s
+// budget, fail-open) and appends an advisory warning to CreateAgentResponse
+// when the folder has changed. While it is off, no outbound GitHub calls are
+// made from the agent-create path.
+const TemplateDriftWarning = "hub.template_drift_warning"
 
 // ArtifactReviewEditor gates the graphical review editor for Markdown
 // artifacts (ptone/scion#5913). It is web-only: every save goes through the
@@ -476,6 +588,21 @@ const ArtifactsOpenReviewCheck = "hub.artifacts_open_review_check"
 // still run.
 const ArtifactsReviewDrafts = "hub.artifacts_review_drafts"
 
+// ArtifactsTransfer gates steward transfer of artifact ownership to another
+// agent (ptone/scion#9337): POST /api/v1/artifacts/{id}/transfer,
+// GET /api/v1/artifacts/{id}/transfer-targets, and ArtifactResponse.canTransfer.
+// Requires hub.artifacts. While it is off, both routes answer 404 and
+// canTransfer is false.
+const ArtifactsTransfer = "hub.artifacts_transfer"
+
+// ArtifactsReviewRequests gates durable artifact review requests
+// (ptone/scion#9296, ptone/scion#9306): POST /api/v1/artifacts/{id}/review-requests,
+// POST /api/v1/artifacts/{id}/review-request/dismiss, the reviewState.requestedOfMe
+// response field, the reviewRequested list field, and the requested=1 /
+// is:requested list filters. While it is off the review-request routes answer
+// 404, request fields are absent, and the requested filters match nothing.
+const ArtifactsReviewRequests = "hub.artifacts_review_requests"
+
 // UserDeleteForceCascade gates the forced user delete (ptone/scion#2143):
 // DELETE /api/v1/users/{id}?force=true, which revokes the user's authority,
 // records a deletion tombstone and stops the user's agents, the GET
@@ -514,6 +641,23 @@ const ReincarnateHarnessSwitch = "hub.reincarnate_harness_switch"
 // is idle-suspended or woken without an explicit wake.
 const IdleSuspend = "lifecycle.idle_suspend"
 
+// NativeSuspend gates native runtime suspend: while it is on, a user
+// suspend and the hub's idle or stalled auto-suspend dispatch the Runtime
+// Broker's POST /api/v1/agents/{id}/suspend route instead of /stop, so a
+// runtime that can checkpoint an agent keeps it resumable. A broker whose
+// runtime cannot suspend natively answers as for a stop. It is checked in
+// hub server code. While it is off, every suspend dispatches /stop.
+const NativeSuspend = "hub.native_suspend"
+
+// NeverSuspend gates per-agent suspend policy (suspend_policy: auto|never,
+// ptone/scion#9178): exempting flagged agents from idle and stalled
+// auto-suspend. It is independent of lifecycle.idle_suspend because stalled
+// auto-suspend does not require that experiment. Server layer: while off,
+// stored values are kept but ignored by sweeps and setting suspendPolicy on
+// create or PATCH returns 400 experiment_disabled. Web layer: hides the
+// never-suspend controls while off.
+const NeverSuspend = "lifecycle.never_suspend"
+
 // ImageTagVersionDefault gates the version default of image_tag
 // (ptone/scion#6625): while it is on and image_tag is unset, a release
 // build of the hub (vX.Y.Z, vX.Y.Z-preview.N or vX.Y.Z-rc.N) applies its
@@ -548,13 +692,38 @@ const ProjectSelfLeave = "hub.project_self_leave"
 // step in the setup wizard.
 const WelcomeProject = "hub.welcome_project"
 
-// SystemOne gates Hub-scoped System One provider instance administration and
-// probing (ptone/scion#8044): /api/v1/admin/system-one/instances[/{name}[/probe]]
-// and scion admin system-one instance create|list|delete|probe, with runtime
-// probe evaluations bounded by server.hub.system_one.max_eval_time. While it is
-// off, the System One admin routes answer 404 and stored provider instances are
-// kept. The design names it "hub.system-one"; NamePattern allows no hyphen.
+// SystemOne gates Hub-scoped System One provider instance administration,
+// allowlisting-project lookup, and probing (ptone/scion#8044):
+// /api/v1/admin/system-one/instances[/{name}[/probe|/projects]],
+// /api/v1/projects/{id}/system-one/instances[/{name}],
+// GET /api/v1/projects/{id}/system-one/available-instances (also gated on
+// hub.message_policies), and scion admin system-one instance
+// create|list|delete|probe, with runtime probe evaluations bounded by
+// server.hub.system_one.max_eval_time. While it is off, the System One admin
+// and project routes answer 404 and stored provider instances are kept. The
+// design names it "hub.system-one"; NamePattern allows no hyphen.
 const SystemOne = "hub.system_one"
+
+// SystemOneEvaluate gates standalone System One evaluation
+// (POST /api/v1/projects/{id}/system-one/evaluations and
+// scion system-one evaluate; ptone/scion#10138). Default off; requires
+// hub.system_one to be enabled as well. While either flag is off, the
+// standalone evaluation route answers 404.
+const SystemOneEvaluate = "hub.system_one_evaluate"
+
+// SystemOneBatching gates multi-question batching of reached System One
+// judgment steps across compatible message policies on attested model
+// configurations (ptone/scion#10061). Default off; server-only and checked
+// dynamically via Engine.SetBatchingEnabled without restart.
+const SystemOneBatching = "hub.system_one_batching"
+
+// ChatTriggers gates the conversation `chat` trigger source: conversation
+// bindings API/CLI, source.kind=chat authoring, and group conversation
+// post-persist event emission (ptone/scion#10048). Requires hub.triggers to
+// be enabled as well; while off, binding routes answer 404, source.kind=chat
+// authoring is refused, and the chat post path performs zero binding lookups
+// or event emissions.
+const ChatTriggers = "hub.chat_triggers"
 
 // GitHubTriggers gates routing GitHub App webhook deliveries into the trigger
 // system, GitHub trigger presets, App readiness reporting, and repository
@@ -563,6 +732,39 @@ const SystemOne = "hub.system_one"
 // routes answer 404, and the web section is hidden.
 const GitHubTriggers = "hub.github_triggers"
 
+// HubPublicIngress gates the public_ingress role of the Hub's host-role guard
+// on the shared :8080 listener (ptone/scion#11037). While off,
+// server.hub.public_ingress.url is ignored (with a startup warning if set) and
+// the public_ingress role is not activated.
+const HubPublicIngress = "hub.public_ingress"
+
+// GitHubExtraRepos gates project-configured extra read-only repositories for
+// GitHub App tokens (ptone/scion#9334): PUT/DELETE
+// /api/v1/projects/{id}/github-extra-repos (404 while off), extra_read token
+// minting and refresh-token extra_read scope, the read-model extra_repos block,
+// and the web UI surfaces.
+const GitHubExtraRepos = "hub.github_extra_repos"
+
+// JiraIntegration gates the Jira Cloud integration: Hub site configuration
+// (/api/v1/jira, webhook secret rotation), Atlassian service account pool,
+// project Jira links/bindings, agent credential/MCP delivery, and the Admin
+// and Project Jira UI surfaces (ptone/scion#10054). While off, all Jira
+// routes answer 404, dispatch injects nothing, and the web surfaces are hidden.
+const JiraIntegration = "hub.jira_integration"
+
+// JiraTriggers gates routing Jira Cloud webhook deliveries into the trigger
+// system, Jira trigger authoring, presets, per-project Jira trigger settings,
+// and the Triggers Jira source card (ptone/scion#10055). Requires hub.triggers
+// and hub.jira_integration to be enabled as well.
+const JiraTriggers = "hub.jira_triggers"
+
+// SCIMProvisioning gates SCIM 2.0 user and group provisioning: Hub SCIM
+// operational settings (/api/v1/admin/scim/config), SCIM bearer token
+// management (/api/v1/admin/scim/tokens), SCIM protocol endpoints, and the
+// Admin SCIM UI surfaces (GoogleCloudPlatform/scion#6159). While off, all SCIM
+// admin and provisioning routes answer 404 and the web surfaces are hidden.
+const SCIMProvisioning = "hub.scim_provisioning"
+
 // Triggers gates Stage 1 event triggers and webhook endpoints
 // (ptone/scion#7961): Server layer returns 404 on /api/v1/hooks/{id} and all
 // /webhook-endpoints, /triggers and /trigger-events project routes and omits
@@ -570,13 +772,28 @@ const GitHubTriggers = "hub.github_triggers"
 // exposes the flag for UI presentation.
 const Triggers = "hub.triggers"
 
+// RuleProposals gates agent rule proposals and the human approval path
+// (ptone/scion#10465): while off, agent trigger authoring behaves identically
+// to before and /rule-proposals routes answer 404. While on, agent trigger
+// create/update/delete/pause/resume requests outside the CEL-only
+// message-to-self carve-out are stored as pending rule_proposals with a
+// decision card for users holding trigger.create in the project.
+const RuleProposals = "hub.rule_proposals"
+
+// TriggerFireReclaim enables pre-delivery marker reclaim of expired-lease
+// offline-retry trigger fires (ptone/scion#10607). Server-layer only, default
+// off; flip on only after all Hub replicas are upgraded, and disable before
+// downgrading any Hub replica.
+const TriggerFireReclaim = "hub.trigger_fire_reclaim"
+
 // MessagePolicies gates project-scoped message admission policies
 // (ptone/scion#8047): /api/v1/projects/{id}/message-policies[/{policyId}[/test|/decisions]],
-// scion message-policy create|list|get|delete|test|decisions, and the H2
-// outbound agent message gate (agent->user DMs, agent conversation posts and
-// choice prompts; shadow and enforce modes). While it is off, the message
-// policy routes answer 404, the outbound gate evaluates and records nothing,
-// and stored policies and decision records are kept.
+// scion message-policy create|update|list|get|delete|test|decisions, and the outbound
+// agent message gate (agent_to_user, agent_to_conversation, agent_dm,
+// mention_delivery; shadow and enforce modes). Server layer: while it is off,
+// the message policy routes answer 404, the outbound gate evaluates and records
+// nothing, and stored policies and decision records are kept. Web layer:
+// exposes the flag for UI presentation.
 const MessagePolicies = "hub.message_policies"
 
 // EffectivePermissions gates the admin effective-permissions viewer
@@ -627,28 +844,219 @@ const SuspendScreen = "hub.suspend_screen"
 // stored value is true while the experiment is off.
 const AdminManagedBrokers = "hub.admin_managed_brokers"
 
-// FiltersQueryDialect gates the unified key:value filter query dialect across
-// hub list endpoints and the web UI's <scion-filter-box> (ptone/scion#9018).
-// Server layer: while off, GET /api/v1/agents ignores the q parameter; while
-// on, q is parsed, validated, and pushed down to store predicates (400
-// invalid_filter_query on invalid queries). Web layer: while off, views render
-// their existing filter controls; while on, adopted views render the unified
-// filter box. Default off.
-const FiltersQueryDialect = "filters.query_dialect"
+// AgentMoveBundle gates portable workspace + $HOME bundle transfer for
+// cross-broker `scion reincarnate --broker` moves (ptone/scion#8960). Checked
+// in the Hub during move eligibility evaluation (`bundle_experiment`). While
+// off, cross-broker moves behave identically to before (export or --force
+// recreate). The design names it "agent-move-bundle"; NamePattern requires a
+// dot-separated snake_case name with no hyphens.
+const AgentMoveBundle = "hub.agent_move_bundle"
+
+// TokenomicsUsageLedger gates the Track 1 operational usage ledger
+// (ptone/scion#9141, ptone/scion#9230): Hub usage event ingest, per-run
+// attribution snapshots, meter health tracking, hourly/daily rollups, Hub
+// OTel re-emission, the HubRollupSource metrics dashboard backend, and
+// `scion usage`. Default off.
+const TokenomicsUsageLedger = "tokenomics.usage_ledger"
+
+// TokenomicsTokenBudgets gates raw-token quota and budget enforcement
+// (ptone/scion#9141, ptone/scion#9230): raw-token LimitDefinition enforcement,
+// pooled user-group budgets, admission gating (429), soft threshold alerts,
+// and configurable breach actions. Default off.
+const TokenomicsTokenBudgets = "tokenomics.token_budgets"
+
+// TokenomicsTrajectoryCapture gates Track 2 harness trajectory capture
+// (ptone/scion#9141, ptone/scion#9230): segment prepare/commit routes, shipper
+// and bundle normalize.py execution, capture notices, broker harvest and
+// deletion custody holds, project.trajectory.read, and ATIF export. Default off.
+const TokenomicsTrajectoryCapture = "tokenomics.trajectory_capture"
+
+// TokenomicsAnalyticsExport gates Hub-to-object-storage analytics export
+// (ptone/scion#9262): periodic singleton batch export of operational analytics
+// streams (starting with usage_events) as gzipped NDJSON objects under
+// {hub_id}/analytics/v1/ and the usage_events retention export-cursor guard.
+// Server-only; default off.
+const TokenomicsAnalyticsExport = "tokenomics.analytics_export"
+
+// TokenomicsCloudLoggingUsageForwarder gates the Hub's Cloud Logging
+// agent.usage forwarder (ptone/scion#9262): a periodic singleton that tails
+// committed usage_events rows and emits validated telemetrycontract.UsageEvent
+// records to the shared Cloud Logging scion-analytics sink, with bounded
+// backlog trimming and a usage_events retention cursor guard.
+// Server-only; default off; requires Cloud Logging to be configured.
+const TokenomicsCloudLoggingUsageForwarder = "tokenomics.cloud_logging_usage_forwarder"
+
+// TokenomicsPricing gates Hub pricing configuration (admin overrides, aliases,
+// catalog lookup, and quote endpoints), cost computation at ingest, and USD
+// cost estimate fields in usage APIs and Web UI (ptone/scion#9266). Default off.
+const TokenomicsPricing = "tokenomics.pricing"
+
+// AccessConstraints gates the access constraints management API and Web UI
+// (ptone/scion#9080). Server layer: while off, /api/v1/admin/access-constraints*
+// and /api/v1/admin/access-constraint-previews* answer 404. Stored access
+// constraints remain unconditionally enforced in authorization evaluation and
+// constraint-bearing group mutation guards even while this experiment is off
+// (so turning it off never widens access), and a startup warning is logged if
+// stored constraints exist while it is off. Offline recovery
+// (scion server recover-authz) remains available regardless of this flag.
+// Web layer: hides Access Constraints navigation, pages, and cross-links while
+// off.
+const AccessConstraints = "hub.access_constraints"
+
+// MCPServer gates serving the MCP endpoint (messaging tools and MCP Events
+// push) on the listener configured by server.mcp (ptone/scion#8137), enables
+// Accept: text/event-stream SSE mode on GET /api/v1/conversations/{id}/watch,
+// and enables the best-effort inbox-wide SSE stream GET /api/v1/users/me/messages/stream.
+// While off, /mcp and GET /api/v1/users/me/messages/stream answer 404, /watch
+// falls back to JSON long-poll, and visitors are not admitted to conversation
+// messages and watch. The listener binds only when server.mcp.enabled is set.
+const MCPServer = "hub.mcp_server"
 
 // compiled is the production experiment list. It is reachable only through
 // Default(); there is no package-level Lookup/All, so hub code cannot bypass
 // the Registry instance it was given (ptone/scion#2217).
 var compiled = []Experiment{
 	{
-		Name:        FiltersQueryDialect,
-		Title:       "Unified filter query dialect",
-		Description: "Enables the unified Gmail/GitHub-style key:value filter query dialect (q=) on supported list endpoints and replaces view-specific filter inputs with <scion-filter-box> in the web UI. Server layer: while off, GET /api/v1/agents ignores q; while on, q is parsed, validated, and translated into store predicates. Web layer: selects <scion-filter-box> on adopted list views.",
+		Name:        GitHubExtraRepos,
+		Title:       "GitHub extra read-only repositories",
+		Description: "Allows projects associated with a GitHub App installation to list sibling repositories in the same installation for read-only token minting. While off, the extra-repos routes answer 404, extra_read minting is refused, and the UI surfaces are hidden.",
 		Default:     false,
 		Layers:      []Layer{LayerServer, LayerWeb},
 		Stage:       StageAlpha,
-		Issue:       "ptone/scion#9018",
-		Owner:       "ui",
+		Issue:       "ptone/scion#9334",
+		Owner:       "github-app",
+		ReviewBy:    "2027-06-01",
+	},
+	{
+		Name:        MCPServer,
+		Title:       "MCP server",
+		Description: "Serves the MCP endpoint (messaging tools and MCP Events push) on the listener configured by `server.mcp`, enables `Accept: text/event-stream` SSE mode on `GET /api/v1/conversations/{id}/watch`, and enables the best-effort inbox-wide SSE stream `GET /api/v1/users/me/messages/stream`. While off, `/mcp` and `GET /api/v1/users/me/messages/stream` answer 404, `/watch` falls back to JSON long-poll, and visitors are not admitted to conversation messages and watch. The listener binds only when `server.mcp.enabled` is set.",
+		Default:     false,
+		Layers:      []Layer{LayerServer},
+		Stage:       StageAlpha,
+		Issue:       "ptone/scion#8137",
+		Owner:       "mcp-server",
+		ReviewBy:    "2027-01-08",
+	},
+	{
+		Name:        NeverSuspend,
+		Title:       "Never-suspend agents",
+		Description: "Allows marking agents with suspend_policy=never so they are exempt from idle and stalled auto-suspend. Server layer: while off, stored values are kept but ignored by sweeps and create or PATCH requests specifying suspendPolicy return 400 experiment_disabled. Web layer: hides never-suspend controls while off.",
+		Default:     false,
+		Layers:      []Layer{LayerServer, LayerWeb},
+		Stage:       StageAlpha,
+		Issue:       "ptone/scion#9178",
+		Owner:       "lifecycle",
+		ReviewBy:    "2027-05-24",
+	},
+	{
+		Name:        TokenomicsUsageLedger,
+		Title:       "Tokenomics usage ledger",
+		Description: "Enables the Track 1 operational usage ledger: Hub usage event ingest, per-run attribution snapshots, meter health tracking, hourly and daily rollups, Hub OTel re-emission, the HubRollupSource metrics dashboard backend, and `scion usage`.",
+		Default:     false,
+		Layers:      []Layer{LayerServer, LayerWeb},
+		Stage:       StageAlpha,
+		Issue:       "ptone/scion#9141",
+		Owner:       "tokenomics",
+		ReviewBy:    "2027-05-25",
+	},
+	{
+		Name:        TokenomicsTokenBudgets,
+		Title:       "Tokenomics token budgets",
+		Description: "Enables raw-token budget enforcement: per-project, per-user, and pooled user-group token limits, admission gating (429), soft threshold alerts, and configurable breach actions.",
+		Default:     false,
+		Layers:      []Layer{LayerServer, LayerWeb},
+		Stage:       StageAlpha,
+		Issue:       "ptone/scion#9141",
+		Owner:       "tokenomics",
+		ReviewBy:    "2027-05-25",
+	},
+	{
+		Name:        TokenomicsTrajectoryCapture,
+		Title:       "Tokenomics trajectory capture",
+		Description: "Enables Track 2 harness trajectory capture: segment prepare and commit routes, shipper and bundle normalize.py execution, capture notices, broker harvest and deletion custody holds, project.trajectory.read, and ATIF export.",
+		Default:     false,
+		Layers:      []Layer{LayerServer, LayerWeb},
+		Stage:       StageAlpha,
+		Issue:       "ptone/scion#9141",
+		Owner:       "tokenomics",
+		ReviewBy:    "2027-05-25",
+	},
+	{
+		Name:        TokenomicsAnalyticsExport,
+		Title:       "Tokenomics analytics export",
+		Description: "Enables Hub-to-object-storage analytics export of operational tables (starting with usage_events) as gzipped NDJSON batches under {hub_id}/analytics/v1/, and guards usage_events retention so unexported rows are never swept.",
+		Default:     false,
+		Layers:      []Layer{LayerServer},
+		Stage:       StageAlpha,
+		Issue:       "ptone/scion#9262",
+		Owner:       "tokenomics",
+		ReviewBy:    "2027-06-02",
+	},
+	{
+		Name:        TokenomicsCloudLoggingUsageForwarder,
+		Title:       "Tokenomics Cloud Logging usage forwarder",
+		Description: "Enables the Hub Cloud Logging forwarder that emits committed usage_events rows as validated agent.usage events to the scion-analytics Cloud Logging sink, and participates in the usage_events retention export-cursor guard. Requires Cloud Logging to be configured.",
+		Default:     false,
+		Layers:      []Layer{LayerServer},
+		Stage:       StageAlpha,
+		Issue:       "ptone/scion#9262",
+		Owner:       "tokenomics",
+		ReviewBy:    "2027-06-02",
+	},
+	{
+		Name:        TokenomicsPricing,
+		Title:       "Tokenomics pricing",
+		Description: "Enables Hub pricing configuration (admin overrides, aliases, catalog lookup, and quote APIs), cost estimation at usage ingest, and USD cost estimate fields in usage APIs and Web UI.",
+		Default:     false,
+		Layers:      []Layer{LayerServer, LayerWeb},
+		Stage:       StageAlpha,
+		Issue:       "ptone/scion#9266",
+		Owner:       "tokenomics",
+		ReviewBy:    "2027-06-03",
+	},
+	{
+		Name:        TemplateDriftWarning,
+		Title:       "Template drift warning",
+		Description: "Checks at agent creation whether a same-repo GitHub-sourced template's folder has changed on its source branch since its recorded source commit (cached, 2 s budget, fail-open) and returns an advisory warning without blocking or failing agent creation.",
+		Default:     false,
+		Layers:      []Layer{LayerServer},
+		Stage:       StageAlpha,
+		Issue:       "ptone/scion#8495",
+		Owner:       "templates",
+		ReviewBy:    "2027-05-24",
+	},
+	{
+		Name:        AgentPolicyLimitCeilings,
+		Title:       "Agent limit ceilings",
+		Description: "Enables Hub-level run-limit ceilings (agent_limits): admin ceilings UI/API, resolved-settings ceiling hints, fail-fast validation on Hub creates, wire ceilings to brokers, broker clamping, and effective-limit echo.",
+		Default:     false,
+		Layers:      []Layer{LayerServer, LayerWeb},
+		Stage:       StageAlpha,
+		Issue:       "ptone/scion#9371",
+		Owner:       "configuration",
+		ReviewBy:    "2027-05-26",
+	},
+	{
+		Name:        AgentPolicyDurationBackstop,
+		Title:       "Broker max_duration backstop",
+		Description: "Stamps an immutable run deadline (scion.dev/run-deadline, plus Kubernetes activeDeadlineSeconds) on launched runtimes when effective max_duration > 0 so the broker's 60s sweeper stops expired runs even if sciontool fails to exit. While off, new launches are not stamped; already-stamped runs continue to be enforced.",
+		Default:     false,
+		Layers:      []Layer{LayerServer},
+		Stage:       StageAlpha,
+		Issue:       "ptone/scion#9372",
+		Owner:       "configuration",
+		ReviewBy:    "2027-05-26",
+	},
+	{
+		Name:        AgentMoveBundle,
+		Title:       "Cross-broker move bundle transfer",
+		Description: "Enables portable workspace and $HOME bundle transfer through Hub object storage for `scion reincarnate --broker` when a shared NFS export is not available. While off, cross-broker moves fall back to the existing export or --force recreate behavior.",
+		Default:     false,
+		Layers:      []Layer{LayerServer},
+		Stage:       StageAlpha,
+		Issue:       "ptone/scion#8960",
+		Owner:       "lifecycle",
 		ReviewBy:    "2027-05-23",
 	},
 	{
@@ -751,6 +1159,17 @@ var compiled = []Experiment{
 		ReviewBy:    "2027-03-31",
 	},
 	{
+		Name:        MessageDeliveryStatus,
+		Title:       "Message delivery status endpoint",
+		Description: "Enables GET /api/v1/messages/{id}/delivery and `scion message status` so senders (users and agents), recipients, and conversation readers can query a body-free delivery status projection by bare message ID. While off, the endpoint answers 404.",
+		Default:     false,
+		Layers:      []Layer{LayerServer},
+		Stage:       StageAlpha,
+		Issue:       "ptone/scion#10318",
+		Owner:       "lifecycle",
+		ReviewBy:    "2027-06-01",
+	},
+	{
 		Name:        AsyncAgentStart,
 		Title:       "Asynchronous agent start",
 		Description: "Lets the hub answer a start, resume or restart of an existing agent as soon as the Runtime Broker accepts it, like an asynchronous create; it applies only while hub.async_agent_launch is also on. On by default. While any live hub instance in the hub-instance registry lacks async_start_v1, starts stay synchronous; nodes on a version from before the registry are not seen, so turn it off while upgrading a multi-node hub from such a version, until every node is upgraded. To roll back, turn it off and wait launch_timeout plus 15 seconds before downgrading any node.",
@@ -795,32 +1214,10 @@ var compiled = []Experiment{
 		ReviewBy:    "2027-01-31",
 	},
 	{
-		Name:        AuthorizationDecisionAuditV2,
-		Title:       "Authorization decision audit v2",
-		Description: "Records authorization decisions in the existing project/agent audit domain to the configured structured logger, asynchronously; losses are counted, not retried.",
-		Default:     false,
-		Layers:      []Layer{LayerServer},
-		Stage:       StageAlpha,
-		Issue:       "ptone/scion#2379",
-		Owner:       "audit-update",
-		ReviewBy:    "2026-11-30",
-	},
-	{
-		Name:        "web.gcs_links",
-		Title:       "gs:// link previews",
-		Description: "Linkifies a gs://bucket/object URI an agent posts in chat and lets the viewer fetch and preview that object through the hub. Gates both the linkifier (LayerWeb) and the GET /api/v1/gcs/object endpoint itself (LayerServer): the endpoint also requires a configured GCP token generator, so this experiment alone does not make links fetchable on a hub without one.",
-		Default:     false,
-		Layers:      []Layer{LayerWeb, LayerServer},
-		Stage:       StageAlpha,
-		Issue:       "ptone/scion#2545",
-		Owner:       "native-chat",
-		ReviewBy:    "2026-12-30",
-	},
-	{
 		Name:        K8sNFSHome,
 		Title:       "Persistent agent home on Kubernetes",
 		Description: "Lets Kubernetes agents keep their home directory on the NFS export of their profile's shared-dir storage, across stops and restarts. Takes effect only where server.home_storage, or a profile or runtime home_storage_backend, selects nfs. Agents keep the home storage they were created with.",
-		Default:     false,
+		Default:     true,
 		Layers:      []Layer{LayerServer},
 		Stage:       StageAlpha,
 		Issue:       "ptone/scion#2615",
@@ -864,7 +1261,7 @@ var compiled = []Experiment{
 		Name:        FlatRuntimeBrokers,
 		Title:       "Flat Runtime Brokers",
 		Description: "Lets a Runtime Broker serve exactly one runtime target with a stable identity: the hub accepts single-target Runtime Broker registrations, pins new agents to that target and rejects mismatched dispatches. Existing profile-based Runtime Brokers are unchanged. The web layer only lets the web UI read the flag (presentation only); every hub check is LayerServer. With it on, the web UI shows the Brokers area.",
-		Default:     false,
+		Default:     true,
 		Layers: []Layer{
 			LayerServer,
 			LayerWeb,
@@ -900,7 +1297,7 @@ var compiled = []Experiment{
 		Name:        Artifacts,
 		Title:       "Artifacts",
 		Description: "Lets agents and users publish files and bundles with stable, versioned references, and view them in the web UI. Gates the artifact page and other web surfaces (LayerWeb) and the hub's /api/v1/artifacts routes (LayerServer), which answer 404 while it is off.",
-		Default:     false,
+		Default:     true,
 		Layers:      []Layer{LayerWeb, LayerServer},
 		Stage:       StageAlpha,
 		Issue:       "ptone/scion#3202",
@@ -910,7 +1307,7 @@ var compiled = []Experiment{
 	{
 		Name:        AttachmentArtifacts,
 		Title:       "Attachments as artifacts",
-		Description: "Stores files uploaded in web chat in the artifact service as attachments of the message they are sent in: the stored file is readable exactly by the readers of that message, and is removed when the message is deleted. It is delivered into each recipient agent's inbox; for a message in a project topic thread a copy is also placed in the project's scratchpad shared directory, where every agent and member with access to that directory can read it (direct and group conversations get inbox delivery only). Gates the hub's attachment upload path (LayerServer; it also needs the artifact service with its settings section enabled, but not hub.artifacts) and is reserved for the web surfaces that follow (LayerWeb). Attachments stored while it was on stay readable after it is turned off. Defaults on wherever the artifact service is ready, local blob storage included, and on hubs whose resource storage is an object store (GCS).",
+		Description: "Stores files uploaded in web chat in the artifact service as attachments of the message they are sent in: the stored file is readable exactly by the readers of that message, and is removed when the message is deleted. It is delivered into each recipient agent's inbox (~/.scion/inbox/<message-id>/<name>), with no copy in the project's scratchpad shared directory; sibling agents that may read the message can fetch it with `scion conversation get-message --save-attachments`. Gates the hub's attachment upload path (LayerServer; it also needs the artifact service with its settings section enabled, but not hub.artifacts) and is reserved for the web surfaces that follow (LayerWeb). Attachments stored while it was on stay readable after it is turned off. Defaults on wherever the artifact service is ready, local blob storage included, and on hubs whose resource storage is an object store (GCS).",
 		Default:     false,
 		Layers:      []Layer{LayerWeb, LayerServer},
 		Stage:       StageAlpha,
@@ -921,8 +1318,8 @@ var compiled = []Experiment{
 	{
 		Name:        "hub.conduit",
 		Title:       "Conduit connection layer",
-		Description: "Enables the hub surfaces of Conduit, the unified agent/broker connection layer: Ed25519 stream grants, the GET /api/v1/conduit/grant-keys endpoint, the agent conduit session endpoint GET /api/v1/conduit and the in-process relay (read at startup; turning it on or off for the relay needs a restart). No existing connection path changes.",
-		Default:     false,
+		Description: "Enables Conduit, the unified agent/broker connection layer: Ed25519 stream grants (GET /api/v1/conduit/grant-keys), the agent and broker Conduit session endpoint (GET /api/v1/conduit), the in-process relay, port proxy, PTY, tunnel and SSH over Conduit, broker dual-dial and broker RPC routing, and the agent control RPCs used together with hub.conduit_deliver, hub.exec_schedules and hub.command_requests. Read at startup: turning it on or off for the relay takes effect after a restart. Defaults on outside hosted HA; in hosted HA it defaults off (with the reason logged at startup), while an explicit override to on keeps the strict HA startup checks.",
+		Default:     true,
 		Layers:      []Layer{LayerServer},
 		Stage:       StageAlpha,
 		Issue:       "ptone/scion#2774",
@@ -932,7 +1329,7 @@ var compiled = []Experiment{
 	{
 		Name:        ConduitDeliver,
 		Title:       "Message delivery over Conduit",
-		Description: "Delivers messages to Cloud Run agents over their Conduit session (the deliver-message control route) instead of through runtime exec, so no IAP exec connector is needed. Requires hub.conduit. Agents started before it is turned on keep using exec until they restart; Docker and Kubernetes agents keep using exec. Text and interrupts only: messages with attachments, oversize text or delivery settings outside the route bounds use exec where the runtime has it. Before an agent's session is up, delivery retries, then uses exec or fails before anything is pasted.",
+		Description: "Delivers messages to agents over their Conduit session (the deliver-message control route) instead of through runtime exec, so no IAP exec connector is needed on Cloud Run. Requires hub.conduit. Covers Cloud Run, Kubernetes and Docker by default; other runtimes are opt-in per broker through server.broker.conduit_deliver_runtimes. Brokers connected to several hubs use exec. Agents started before it is turned on keep using exec until they restart. Text and interrupts only: messages with attachments, oversize text or delivery settings outside the route bounds use exec where the runtime has it. Before an agent's session is up, delivery retries, then uses exec or fails before anything is pasted.",
 		Default:     false,
 		Layers:      []Layer{LayerServer},
 		Stage:       StageAlpha,
@@ -950,17 +1347,6 @@ var compiled = []Experiment{
 		Issue:       "ptone/scion#7818",
 		Owner:       "@ptone",
 		ReviewBy:    "2027-03-31",
-	},
-	{
-		Name:        ChatScheduledSend,
-		Title:       "Scheduled send in chat",
-		Description: "Adds Schedule send to the chat Send button menu: the message is held by the hub and sent as the user at the chosen time; until then only the sender sees it, with a Cancel button. Gates the menu item and banners (LayerWeb), the hub's scheduled-message routes, which answer 404 while it is off, and delivery (LayerServer): while it is off, pending messages are held, neither sent nor failed. A message found due more than 60 minutes late (for example after the experiment was off) is not sent; it fails as missed and the sender can send it now.",
-		Default:     false,
-		Layers:      []Layer{LayerWeb, LayerServer},
-		Stage:       StageAlpha,
-		Issue:       "ptone/scion#3666",
-		Owner:       "native-chat",
-		ReviewBy:    "2027-01-31",
 	},
 	{
 		Name:        Decisions,
@@ -985,17 +1371,6 @@ var compiled = []Experiment{
 		ReviewBy:    "2027-02-21",
 	},
 	{
-		Name:        ChatStarredMessages,
-		Title:       "Starred messages in chat",
-		Description: "Lets each user star chat messages privately and find them again from the conversation header. Gates the Star message action, the starred indicator and the header list (LayerWeb) and the hub's starred-message routes, which answer 404 while it is off (LayerServer). Stars are stored per user and are never shown to anyone else; turning it off keeps them.",
-		Default:     true,
-		Layers:      []Layer{LayerWeb, LayerServer},
-		Stage:       StageAlpha,
-		Issue:       "ptone/scion#5797",
-		Owner:       "native-chat",
-		ReviewBy:    "2027-01-31",
-	},
-	{
 		Name:        ChatRetention,
 		Title:       "Chat message retention",
 		Description: "Lets a hub admin bound how long chat history is kept, with one hub-wide age window: a background sweep hard-deletes messages older than the window, with their mentions, stars, reply metadata and attachment links, in small paced batches. Gates the Chat retention settings section and its admin API (404 while off), the sweep and the history marker (LayerServer) and the settings panel and history divider (LayerWeb). Turning it on deletes nothing until an admin also enables the sweep and sets a window; turning it off stops the sweep. Take a database backup before enabling.",
@@ -1005,6 +1380,17 @@ var compiled = []Experiment{
 		Issue:       "ptone/scion#6596",
 		Owner:       "native-chat",
 		ReviewBy:    "2027-03-31",
+	},
+	{
+		Name:        DecisionRetention,
+		Title:       "Decision retention",
+		Description: "Lets a hub admin bound how long settled decisions and their answers are kept: a background sweep hard-deletes settled decision prompts whose last activity is older than the configured window (minimum 30 days) and keeps facet summaries consistent. Gates the decision_retention settings section and its admin API (404 while off) and the decision-retention sweep (LayerServer), plus the admin panel and Made notice (LayerWeb). Turning it on deletes nothing until an admin also enables retention and sets a window.",
+		Default:     false,
+		Layers:      []Layer{LayerServer, LayerWeb},
+		Stage:       StageAlpha,
+		Issue:       "ptone/scion#8984",
+		Owner:       "native-chat",
+		ReviewBy:    "2027-05-25",
 	},
 	{
 		Name:        AgentEdit,
@@ -1020,7 +1406,7 @@ var compiled = []Experiment{
 	{
 		Name:        AgentEditHeld,
 		Title:       "Held edits for running agents",
-		Description: "Lets an agent config edit be saved while the agent is running or starting: the hub keeps it as the agent's pending config and applies it at the next start, restart or resume. System prompt, agent instructions, skills and services edits are kept pending, unless the agent's Runtime Broker re-renders them at start (changedFields), in which case they are applied like other edits. What a start does not bring into effect stays pending until reincarnation applies pending edits: clears and removals only a reincarnation applies, and the whole key of a collection edit that has such a part, including the parts a start could apply. Keep it off until reincarnation applies pending edits. Pending edits can be discarded. While off, a config edit of a running agent is refused as before; stored pending edits are not applied or shown, and are cleared at the agent's next start or config edit.",
+		Description: "Lets an agent config edit be saved while the agent is running or starting: the hub keeps it as the agent's pending config and applies it at the next start, restart or resume. System prompt, agent instructions, skills, services and secrets edits are kept pending; when the agent's Runtime Broker re-renders at start (changedFields), all but secrets are applied like other edits. What a start does not bring into effect stays pending until reincarnation applies pending edits: clears and removals only a reincarnation applies, and the whole key of a collection edit that has such a part, including the parts a start could apply. Keep it off until reincarnation applies pending edits. Pending edits can be discarded. While off, a config edit of a running agent is refused as before; stored pending edits are not applied or shown, and are cleared at the agent's next start or config edit.",
 		Default:     false,
 		Layers:      []Layer{LayerServer, LayerWeb},
 		Stage:       StageAlpha,
@@ -1043,7 +1429,7 @@ var compiled = []Experiment{
 		Name:        SSEHiddenTabClose,
 		Title:       "Close live updates in hidden tabs",
 		Description: "A browser tab hidden for 60 seconds closes its live-update streams (page, agent list and terminal metadata) and reopens them, refreshing what it shows, when it is shown again. Terminal connections stay open. Web only; the hub is unaffected.",
-		Default:     false,
+		Default:     true,
 		Layers:      []Layer{LayerWeb},
 		Stage:       StageAlpha,
 		Issue:       "ptone/scion#5235",
@@ -1051,10 +1437,32 @@ var compiled = []Experiment{
 		ReviewBy:    "2027-01-22",
 	},
 	{
+		Name:        TerminalKeyBar,
+		Title:       "Terminal touch key bar",
+		Description: "Shows an on-screen key bar (Esc, Tab, sticky Ctrl/Alt, arrows, Home/End, PgUp/PgDn and common shell characters) below the terminal on touch-primary devices, with a collapse toggle inside the bar. Web only; the hub is unaffected.",
+		Default:     false,
+		Layers:      []Layer{LayerWeb},
+		Stage:       StageAlpha,
+		Issue:       "ptone/scion#9338",
+		Owner:       "web",
+		ReviewBy:    "2027-02-26",
+	},
+	{
+		Name:        AgentsColumnPicker,
+		Title:       "Agents list column picker",
+		Description: "Adds a column visibility picker to the hub-wide and project agents list tables so users can show or hide non-pinned columns, persisted per browser in localStorage. Web only; the hub is unaffected.",
+		Default:     false,
+		Layers:      []Layer{LayerWeb},
+		Stage:       StageAlpha,
+		Issue:       "ptone/scion#9577",
+		Owner:       "web",
+		ReviewBy:    "2027-02-27",
+	},
+	{
 		Name:        ArtifactReviewEditor,
 		Title:       "Graphical review editor",
-		Description: "Opens a Markdown artifact review in a graphical editor that shows marks inline, records typing, deleting and replacing as suggestions, and has a Graphical and Source toggle. Needs hub.artifacts. Web only; the hub saves and checks reviews the same way whether or not it is on. Do not turn it on before the page script policy (ptone/scion#5912) is deployed on the hub.",
-		Default:     false,
+		Description: "Opens a Markdown artifact review in a graphical editor that shows marks inline, records typing, deleting and replacing as suggestions, and has a Graphical and Source toggle. Needs hub.artifacts and the page script policy (ptone/scion#5912). Web only; the hub saves and checks reviews the same way whether or not it is on.",
+		Default:     true,
 		Layers:      []Layer{LayerWeb},
 		Stage:       StageAlpha,
 		Issue:       "ptone/scion#5913",
@@ -1065,7 +1473,7 @@ var compiled = []Experiment{
 		Name:        ArtifactManageAccess,
 		Title:       "Manage access dialog",
 		Description: "Replaces Share, Grant review access and Retention… on the artifact page with one Manage access button and dialog for review access, link sharing and retention. Needs hub.artifacts. Web only; the hub decides every change the same way whether or not it is on.",
-		Default:     false,
+		Default:     true,
 		Layers:      []Layer{LayerWeb},
 		Stage:       StageAlpha,
 		Issue:       "ptone/scion#7107",
@@ -1117,10 +1525,32 @@ var compiled = []Experiment{
 		ReviewBy:    "2027-02-19",
 	},
 	{
+		Name:        ArtifactsTransfer,
+		Title:       "Artifact ownership transfer",
+		Description: "Lets a steward transfer ownership of an agent-owned artifact to another agent they control in the same project so the new agent can publish versions and receive review notices. Needs hub.artifacts. While off, the transfer routes answer 404 and canTransfer is false.",
+		Default:     false,
+		Layers:      []Layer{LayerServer},
+		Stage:       StageAlpha,
+		Issue:       "ptone/scion#9337",
+		Owner:       "artifacts",
+		ReviewBy:    "2027-03-01",
+	},
+	{
+		Name:        ArtifactsReviewRequests,
+		Title:       "Artifact review requests",
+		Description: "Enables durable review requests on artifacts (requesting reviews from users, dismissing with a note, filtering by requested reviews, and review-request notifications). Needs hub.artifacts. While off, the review-request routes answer 404, request fields are omitted, and requested filters match nothing.",
+		Default:     false,
+		Layers:      []Layer{LayerServer, LayerWeb},
+		Stage:       StageAlpha,
+		Issue:       "ptone/scion#9296",
+		Owner:       "artifacts",
+		ReviewBy:    "2027-05-25",
+	},
+	{
 		Name:        UserDeleteForceCascade,
 		Title:       "Force user delete",
 		Description: "Lets an admin delete a user who has agents: DELETE /api/v1/users/{id}?force=true revokes the user's authority at once (status deleting, role bindings, access tokens, delegations), stops the user's agents through the agent delete, and removes the user once every agent is stopped or removed by an operator. Needs agent.delete on every one of those agents. While off, force is ignored (a user with agents is refused as before) and the deletion resource answers 404; a deletion accepted while it was on runs to completion.",
-		Default:     false,
+		Default:     true,
 		Layers:      []Layer{LayerServer, LayerWeb},
 		Stage:       StageAlpha,
 		Issue:       "ptone/scion#2143",
@@ -1131,7 +1561,7 @@ var compiled = []Experiment{
 		Name:        AgentPlugins,
 		Title:       "Agent Plugins (native install)",
 		Description: "Installs Agent Plugins 1.0.0 bundles declared in a template's agent_plugins into harnesses that support them natively (codex, copilot, muse-code, claude). While off, agent_plugins is ignored with a start warning and previously installed plugins are removed at the next start.",
-		Default:     false,
+		Default:     true,
 		Layers:      []Layer{LayerServer},
 		Stage:       StageAlpha,
 		Issue:       "ptone/scion#4933",
@@ -1142,7 +1572,7 @@ var compiled = []Experiment{
 		Name:        SecretRotation,
 		Title:       "Server keyring (session cookie pilot)",
 		Description: "Lets a hub start with a versioned keyring file (server.keyring_file). In this release only web session cookies use it: several signing generations can be read at once, with deadlines, while every other purpose keeps the legacy server secret. The keyring file is checked at startup: a hub with a keyring file refuses to start while it is off. It also gates the admin key status endpoint (GET /api/v1/admin/keys/status), checked on every request, so turning it off hides that endpoint at once. Full server-secret rotation is not available yet.",
-		Default:     false,
+		Default:     true,
 		Layers:      []Layer{LayerServer},
 		Stage:       StageAlpha,
 		Issue:       "ptone/scion#1530",
@@ -1152,20 +1582,20 @@ var compiled = []Experiment{
 	{
 		Name:        ContentHashV2,
 		Title:       "Content hash v2 (paths and modes)",
-		Description: "While on, template and harness-config commits record a content hash that covers each file's path and executable bit as well as its content, so a rename-only or chmod-only commit changes the hash and a client that diffed against the earlier version gets 409 instead of overwriting it. While off (the default), commits record the earlier hash, which covers file contents only: a rename-only or chmod-only re-upload is not visible to the hub's expected-hash check, as before. Turn it on only when every CLI and agent image that talks to this hub is at or after the release that added it; an older CLI compares its own earlier hash with the hub's and, without a terminal, fails scion start, resume and create with -t for a template it also has locally. Skill hashes do not change either way.",
-		Default:     false,
+		Description: "While on (the default), template and harness-config commits record a content hash that covers each file's path and executable bit as well as its content, so a rename-only or chmod-only commit changes the hash and a client that diffed against the earlier version gets 409 instead of overwriting it. While off, commits record the earlier hash, which covers file contents only: a rename-only or chmod-only re-upload is not visible to the hub's expected-hash check, as before. CLIs and agent images older than the release that added it compare their own contents-only hash with the hub's and prompt interactively or, without a terminal, fail scion start, resume and create with -t for a template they also have locally (unless --no-upload or --yes is passed); disable this experiment if older clients still talk to this hub. Skill hashes do not change either way.",
+		Default:     true,
 		Layers:      []Layer{LayerServer},
 		Stage:       StageAlpha,
 		Issue:       "ptone/scion#5658",
 		Owner:       "templates",
-		// ptone/scion#5995 makes it the default and removes the gate.
+		// ptone/scion#5995 removes the gate.
 		ReviewBy: "2027-01-21",
 	},
 	{
 		Name:        SkillContentHashV2,
 		Title:       "Skill content hash v2 (paths and modes)",
-		Description: "While on, skill resolve and skill version responses also carry contentHashV2, a skill content hash that covers each file's path and executable bit as well as its content, and the hub accepts either hash form for an @sha256: version and for a pinned registry hash, so a skill can be pinned by a hash that a rename-only or chmod-only change would break. A federated skill is also checked against the hashes the hub recomputes from the registry's file list, and fails if the registry's claimed hash disagrees; a pinned registry must list a hash for every file, and a skill that sends no content hash and lists no per-file hashes is rejected from any registry. contentHash stays the earlier hash (file contents only), which older brokers verify and existing pins hold. While off (the default), responses are unchanged and pins match the earlier hash only. Brokers at or after this release verify contentHashV2 whenever a response carries it.",
-		Default:     false,
+		Description: "While on, skill resolve and skill version responses also carry contentHashV2, a skill content hash that covers each file's path and executable bit as well as its content, and the hub accepts either hash form for an @sha256: version and for a pinned registry hash, so a skill can be pinned by a hash that a rename-only or chmod-only change would break. A federated skill is also checked against the hashes the hub recomputes from the registry's file list, and fails if the registry's claimed hash disagrees; a pinned registry must list a hash for every file, and a skill that sends no content hash and lists no per-file hashes is rejected from any registry. contentHash stays the earlier hash (file contents only), which older brokers verify and existing pins hold. While off, responses are unchanged and pins match the earlier hash only. Brokers at or after this release verify contentHashV2 whenever a response carries it.",
+		Default:     true,
 		Layers:      []Layer{LayerServer},
 		Stage:       StageAlpha,
 		Issue:       "ptone/scion#5935",
@@ -1229,15 +1659,59 @@ var compiled = []Experiment{
 		ReviewBy:    "2027-03-31",
 	},
 	{
+		Name:        NativeSuspend,
+		Title:       "Native runtime suspend",
+		Description: "A user suspend and the hub's idle or stalled auto-suspend dispatch the Runtime Broker's POST /api/v1/agents/{id}/suspend route instead of /stop. A runtime that supports native suspend checkpoints the agent and releases its compute, keeping it resumable; a broker whose runtime does not answers as for a stop, and the hub treats the suspend as a stop. While it is off, every suspend dispatches /stop.",
+		Default:     false,
+		Layers:      []Layer{LayerServer},
+		Stage:       StageAlpha,
+		Issue:       "GoogleCloudPlatform/scion#5887",
+		Owner:       "lifecycle",
+		ReviewBy:    "2027-03-31",
+	},
+	{
 		Name:        SystemOne,
 		Title:       "System One message guardrails",
-		Description: "Enables Hub-scoped System One provider instance administration and probing (/api/v1/admin/system-one/instances[/{name}[/probe]], /api/v1/admin/system-one/adapters, admin web UI, and scion admin system-one instance create|list|delete|probe), with runtime probe evaluations bounded by server.hub.system_one.max_eval_time. While off, the System One admin routes answer 404, the admin web page is hidden, and stored provider instances are kept.",
+		Description: "Enables Hub-scoped System One provider instance administration and probing (/api/v1/admin/system-one/instances[/{name}[/probe|/projects]], /api/v1/admin/system-one/adapters, /api/v1/projects/{id}/system-one/instances[/{name}], GET /api/v1/projects/{id}/system-one/available-instances when hub.message_policies is also on, admin web UI, and scion admin system-one instance create|list|delete|probe), with runtime probe evaluations bounded by server.hub.system_one.max_eval_time. While off, the System One admin and project routes answer 404, the admin web page is hidden, and stored provider instances are kept.",
 		Default:     false,
 		Layers:      []Layer{LayerServer, LayerWeb},
 		Stage:       StageAlpha,
 		Issue:       "ptone/scion#8044",
 		Owner:       "system-one",
 		ReviewBy:    "2027-02-15",
+	},
+	{
+		Name:        SystemOneEvaluate,
+		Title:       "Standalone System One evaluation",
+		Description: "Enables project-scoped standalone System One evaluations (POST /api/v1/projects/{id}/system-one/evaluations and scion system-one evaluate) for opted-in projects using hub-credentialed instances. Default off; requires hub.system_one to be enabled as well. While either flag is off, the standalone evaluation route answers 404.",
+		Default:     false,
+		Layers:      []Layer{LayerServer},
+		Stage:       StageAlpha,
+		Issue:       "ptone/scion#10138",
+		Owner:       "system-one",
+		ReviewBy:    "2027-05-31",
+	},
+	{
+		Name:        SystemOneBatching,
+		Title:       "System One multi-question batching",
+		Description: "Enables fusing compatible reached System One judgment steps across message policies into single multi-question provider requests on attested model configurations. Default off; server-only and evaluated dynamically via Engine.SetBatchingEnabled without restart. While off, all judgment steps execute via singleton/group evaluation.",
+		Default:     false,
+		Layers:      []Layer{LayerServer},
+		Stage:       StageAlpha,
+		Issue:       "ptone/scion#10061",
+		Owner:       "system-one",
+		ReviewBy:    "2027-06-30",
+	},
+	{
+		Name:        ChatTriggers,
+		Title:       "Conversation chat trigger source",
+		Description: "Enables binding group/topic conversations as trigger sources, authoring triggers with source.kind=chat, and emitting typed chat.message.* events on group conversation posts. Requires hub.triggers to be enabled as well: the hub checks both flags server-side, while the web flag affects presentation only. While off, binding routes answer 404, chat triggers cannot be authored, the web editor hides the chat source kind and facts palette, and the group post path performs zero binding store reads or emissions.",
+		Default:     false,
+		Layers:      []Layer{LayerServer, LayerWeb},
+		Stage:       StageAlpha,
+		Issue:       "ptone/scion#10048",
+		Owner:       "triggers",
+		ReviewBy:    "2027-06-30",
 	},
 	{
 		Name:        GitHubTriggers,
@@ -1251,6 +1725,50 @@ var compiled = []Experiment{
 		ReviewBy:    "2027-05-31",
 	},
 	{
+		Name:        HubPublicIngress,
+		Title:       "Public unauthenticated ingress behind IAP",
+		Description: "Activates the public_ingress role of the Hub's shared host-role guard on :8080 when server.hub.public_ingress.url is configured, confining that hostname to an explicit allowlist of session-less endpoints (health, OIDC discovery/JWKS, and signed inbound webhooks) with credential stripping and auth-middleware hard-stops. While off, server.hub.public_ingress.url is not activated.",
+		Default:     false,
+		Layers:      []Layer{LayerServer},
+		Stage:       StageAlpha,
+		Issue:       "ptone/scion#11037",
+		Owner:       "auth",
+		ReviewBy:    "2027-06-30",
+	},
+	{
+		Name:        JiraIntegration,
+		Title:       "Jira Cloud integration",
+		Description: "Enables Jira Cloud site configuration, webhook secret rotation, Atlassian service account pool management, project Jira links and bindings, agent credential and Rovo MCP delivery, and the Admin and Project Jira UI surfaces. Server layer: while off, all Jira routes answer 404 and agent dispatch injects nothing. Web layer: controls visibility of the Admin Jira tab and Project Settings Jira card.",
+		Default:     false,
+		Layers:      []Layer{LayerServer, LayerWeb},
+		Stage:       StageAlpha,
+		Issue:       "ptone/scion#10054",
+		Owner:       "integrations",
+		ReviewBy:    "2027-05-31",
+	},
+	{
+		Name:        JiraTriggers,
+		Title:       "Jira Cloud events as triggers",
+		Description: "Routes Jira Cloud webhook deliveries into the trigger system and enables Jira trigger authoring, presets, and per-project Jira trigger settings. Requires hub.triggers and hub.jira_integration to be enabled as well: the hub checks all three flags server-side, while the web flag affects presentation only. While off, the webhook route verifies deliveries then returns ignored, jira triggers cannot be created, per-project Jira trigger settings answer 404, the web source card is hidden, and existing jira triggers and queued events wait.",
+		Default:     false,
+		Layers:      []Layer{LayerServer, LayerWeb},
+		Stage:       StageAlpha,
+		Issue:       "ptone/scion#10055",
+		Owner:       "integrations",
+		ReviewBy:    "2027-05-31",
+	},
+	{
+		Name:        SCIMProvisioning,
+		Title:       "SCIM 2.0 provisioning",
+		Description: "Enables SCIM 2.0 user and group provisioning, SCIM operational configuration, SCIM bearer token management, and the Admin SCIM UI surfaces. Server layer: while off, all SCIM admin and provisioning routes answer 404. Web layer: controls visibility of the Admin SCIM management UI.",
+		Default:     false,
+		Layers:      []Layer{LayerServer, LayerWeb},
+		Stage:       StageAlpha,
+		Issue:       "GoogleCloudPlatform/scion#6159",
+		Owner:       "identity",
+		ReviewBy:    "2027-06-01",
+	},
+	{
 		Name:        Triggers,
 		Title:       "Triggers and webhook endpoints",
 		Description: "Lets projects define webhook endpoints and event triggers that deliver messages to agents when matching signed webhooks arrive. Server layer: while off, /api/v1/hooks/{id} and all /webhook-endpoints, /triggers and /trigger-events routes answer 404, and the trigger delivery drainer and fire-lease reaper do not register. Web layer: exposes the flag for UI presentation.",
@@ -1262,11 +1780,22 @@ var compiled = []Experiment{
 		ReviewBy:    "2027-05-31",
 	},
 	{
-		Name:        MessagePolicies,
-		Title:       "Project message policies",
-		Description: "Enables project-scoped CEL message policies on outbound agent messages to users, conversations and choice prompts (/api/v1/projects/{id}/message-policies[/{policyId}[/test|/decisions]] and scion message-policy create|list|get|delete|test|decisions), with shadow and enforce modes and content-free decision records. Agent-to-agent DMs, group-set fan-out and mention deliveries are not covered yet and are reported in coverage.uncovered_agent_paths. While off, the routes answer 404, the gate evaluates nothing and stored policies and decisions are kept.",
+		Name:        TriggerFireReclaim,
+		Title:       "Trigger fire pre-delivery reclaim",
+		Description: "Reclaims expired-lease offline-retry trigger fires back to waiting when delivery_started_at is unset (or transitions TTL-elapsed ones to expired) instead of marking them failed. Server-layer only, default off, and requires hub.triggers. Enable only after all Hub replicas are upgraded to a version carrying this flag, and disable before downgrading any Hub replica.",
 		Default:     false,
 		Layers:      []Layer{LayerServer},
+		Stage:       StageAlpha,
+		Issue:       "ptone/scion#10607",
+		Owner:       "triggers",
+		ReviewBy:    "2027-06-30",
+	},
+	{
+		Name:        MessagePolicies,
+		Title:       "Project message policies",
+		Description: "Enables project-scoped message policies on outbound agent messages to users, conversations, choice prompts, agent-to-agent DMs, and mention deliveries (agent_to_user, agent_to_conversation, agent_dm, mention_delivery) (/api/v1/projects/{id}/message-policies[/{policyId}[/test|/decisions]] and scion message-policy), with shadow and enforce modes and content-free decision records. Uncovered agent paths (group_post, group_set, mention_fanout) are reported in coverage.uncovered_agent_paths. Server layer: while off, the routes answer 404, the gate evaluates nothing and stored policies and decisions are kept. Web layer: exposes the flag for UI presentation.",
+		Default:     false,
+		Layers:      []Layer{LayerServer, LayerWeb},
 		Stage:       StageAlpha,
 		Issue:       "ptone/scion#8047",
 		Owner:       "system-one",
@@ -1295,6 +1824,17 @@ var compiled = []Experiment{
 		ReviewBy:    "2027-03-31",
 	},
 	{
+		Name:        CommandRequests,
+		Title:       "Approved command execution",
+		Description: "Lets agents propose commands for a named human to approve and run once in that human's execution container over Conduit. Requires hub.exec_containers and hub.conduit. While off, command-request routes answer 404 and new command-run dispatches are refused.",
+		Default:     false,
+		Layers:      []Layer{LayerServer, LayerWeb},
+		Stage:       StageAlpha,
+		Issue:       "ptone/scion#9278",
+		Owner:       "@ptone",
+		ReviewBy:    "2027-03-31",
+	},
+	{
 		Name:        ConversationWatch,
 		Title:       "Conversation watch",
 		Description: "Long-poll conversation watch endpoint (GET /api/v1/conversations/{id}/watch) for receiving new conversation messages with low latency.",
@@ -1316,6 +1856,138 @@ var compiled = []Experiment{
 		Owner:       "@ptone",
 		ReviewBy:    "2027-05-31",
 	},
+	{
+		Name:        AccessConstraints,
+		Title:       "Access constraints",
+		Description: "Enables the access constraints management API (/api/v1/admin/access-constraints* and /api/v1/admin/access-constraint-previews*) and Web UI. Server layer: while off, management and preview routes answer 404, while any stored access constraints remain unconditionally enforced in authorization and group-mutation guards (never widening access). Web layer: hides Access Constraints navigation, pages, and cross-links while off.",
+		Default:     false,
+		Layers:      []Layer{LayerServer, LayerWeb},
+		Stage:       StageAlpha,
+		Issue:       "ptone/scion#9080",
+		Owner:       "authz",
+		ReviewBy:    "2027-05-31",
+	},
+	{
+		Name:        AgentPolicyTelemetryEnforcement,
+		Title:       "Hub-enforced telemetry",
+		Description: "Lets a hub operator set telemetry.enforced in operational settings to make telemetry mandatory across all dispatched agents, overriding project and requester disable settings.",
+		Default:     false,
+		Layers:      []Layer{LayerServer, LayerWeb},
+		Stage:       StageAlpha,
+		Issue:       "ptone/scion#9370",
+		Owner:       "@ptone",
+		ReviewBy:    "2027-05-31",
+	},
+	{
+		Name:        LargeUploads,
+		Title:       "Large file uploads",
+		Description: "Enables HA-safe, resumable chunked web uploads up to 1 GiB for chat attachments and project workspace / shared-directory files. While off, upload-session routes answer 404 experiment_disabled and the web UI keeps single-request uploads.",
+		Default:     false,
+		Layers:      []Layer{LayerServer, LayerWeb},
+		Stage:       StageAlpha,
+		Issue:       "ptone/scion#8654",
+		Owner:       "uploads-owner",
+		ReviewBy:    "2027-02-25",
+	},
+	{
+		Name:        ConversationLifecycle,
+		Title:       "Conversation lifecycle",
+		Description: "Enables conversation delete, archive, unarchive, and bulk inactivity cleanup on /api/v1/conversations and web chat lifecycle menus/archived view (ptone/scion#9841). While off, lifecycle routes answer 404 and web affordances stay hidden.",
+		Default:     false,
+		Layers:      []Layer{LayerServer, LayerWeb},
+		Stage:       StageAlpha,
+		Issue:       "ptone/scion#9841",
+		Owner:       "native-chat",
+		ReviewBy:    "2027-03-31",
+	},
+	{
+		Name:        SCMMultiProvider,
+		Title:       "Multi-provider SCM",
+		Description: "Enables multi-provider SCM imports (GitLab, Azure DevOps, Bitbucket), GET /api/v1/scm/providers, multi-provider web UI presentation, and Hub-side per-provider git HTTPS clone/pull credentials (GITLAB_TOKEN, AZURE_DEVOPS_EXT_PAT, BITBUCKET_TOKEN, or convention keys; ptone/scion#1421). While on, GITHUB_TOKEN is no longer offered to non-GitHub or self-hosted/non-SaaS remotes on Hub-side git operations; in-container git still uses GITHUB_TOKEN until a follow-up. While off, only GitHub is default-allowed, GET /api/v1/scm/providers answers 404, web UI shows GitHub-only presentation, and git credential resolution is unchanged.",
+		Default:     false,
+		Layers:      []Layer{LayerServer, LayerWeb},
+		Stage:       StageAlpha,
+		Issue:       "ptone/scion#1421",
+		Owner:       "@ptone",
+		ReviewBy:    "2027-05-31",
+	},
+	{
+		Name:        ProjectSSHKey,
+		Title:       "Project SSH git keys",
+		Description: "Enables dedicated project-scoped SSH keys and pinned known_hosts management (/api/v1/projects/{id}/git/ssh-key and ssh-known-hosts) for SSH git remotes (ptone/scion#1421). While off, SSH key endpoints answer 404 and SSH remotes stay refused.",
+		Default:     false,
+		Layers:      []Layer{LayerServer, LayerWeb},
+		Stage:       StageAlpha,
+		Issue:       "ptone/scion#1421",
+		Owner:       "auth",
+		ReviewBy:    "2027-05-31",
+	},
+	{
+		Name:        ProjectTemplateBundles,
+		Title:       "Project template bundles",
+		Description: "Enables exporting projects as portable .scion-project.tgz template bundles and importing them as new projects or Hub project templates (ptone/scion#1174). While off, export and import endpoints answer 404.",
+		Default:     false,
+		Layers:      []Layer{LayerServer},
+		Stage:       StageAlpha,
+		Issue:       "ptone/scion#1174",
+		Owner:       "@ptone",
+		ReviewBy:    "2027-05-31",
+	},
+	{
+		Name:        ProjectApplications,
+		Title:       "Scion applications",
+		Description: "Enables Scion Applications (ptone/scion#11027): binding a project to a git-versioned application with immutable read-only snapshot mounts, app-managed resources, and PATH tool delivery. Requires project.template_bundles. While off, app endpoints answer 404, dispatch sends no app snapshot, and existing bindings/managed_by markers stay inert until re-enabled.",
+		Default:     false,
+		Layers:      []Layer{LayerServer},
+		Stage:       StageAlpha,
+		Issue:       "ptone/scion#11027",
+		Owner:       "@ptone",
+		ReviewBy:    "2027-05-31",
+	},
+	{
+		Name:        ChatReactions,
+		Title:       "Native chat emoji reactions",
+		Description: "Enables semantic, agent-readable emoji reactions on native chat messages (ptone/scion#1039). While off, reaction routes answer 404 experiment_disabled, read enrichment is omitted, and reaction UI stays hidden.",
+		Default:     false,
+		Layers:      []Layer{LayerServer, LayerWeb},
+		Stage:       StageAlpha,
+		Issue:       "ptone/scion#1039",
+		Owner:       "chat-reactions-owner",
+		ReviewBy:    "2027-03-01",
+	},
+	{
+		Name:        RuleProposals,
+		Title:       "Agent rule proposals",
+		Description: "Routes agent-authored trigger mutations outside the CEL-only message-to-self carve-out through pending rule proposals with human approval decision cards (ptone/scion#10465). While off, agent trigger authoring is unchanged and /rule-proposals routes answer 404.",
+		Default:     false,
+		Layers:      []Layer{LayerServer},
+		Stage:       StageAlpha,
+		Issue:       "ptone/scion#10465",
+		Owner:       "triggers",
+		ReviewBy:    "2027-05-31",
+	},
+	{
+		Name:        WorkspaceMigration,
+		Title:       "Shared workspace migration",
+		Description: "Enables in-place migration of hub-managed shared-workspace projects to clone-per-agent while preserving the previous workspace as a shared directory (ptone/scion#10857). While off, migration routes answer 404 and the migration UI is hidden.",
+		Default:     false,
+		Layers:      []Layer{LayerServer, LayerWeb},
+		Stage:       StageAlpha,
+		Issue:       "ptone/scion#10857",
+		Owner:       "workspace",
+		ReviewBy:    "2027-03-04",
+	},
+	{
+		Name:        BrokerLayoutRepair,
+		Title:       "Broker layout auto-repair",
+		Description: "Allows Runtime Brokers to automatically repair proven user-private group-writable private-state directories and migrate retired regular-file .scion project markers at launch time (ptone/scion#11165). While off, brokers never mutate layout state and refuse affected launches.",
+		Default:     true,
+		Layers:      []Layer{LayerServer},
+		Stage:       StageBeta,
+		Issue:       "ptone/scion#11165",
+		Owner:       "runtime-broker",
+		ReviewBy:    "2027-06-01",
+	},
 }
 
 // compiledRetired lists names that PUT rejects true/false for, ignores and
@@ -1334,6 +2006,16 @@ var compiledRetired = []string{
 	// Replaced by web.decisions (ptone/scion#8223).
 	"web.chat_choices",
 	"web.project_decisions",
+	// Graduated: unified filter query dialect is always on (ptone/scion#9034).
+	"filters.query_dialect",
+	// Graduated: authorization decision audit v2 is always on (ptone/scion#9483).
+	"hub.authorization_decision_audit_v2",
+	// Graduated: gs:// link previews are always on (ptone/scion#9482).
+	"web.gcs_links",
+	// Graduated: starred messages in native chat are always on (ptone/scion#9485).
+	"web.chat_starred_messages",
+	// Graduated: scheduled send in native chat is always on (ptone/scion#9484).
+	"web.chat_scheduled_send",
 }
 
 // Registry is an immutable, validated set of experiments. It is the only way

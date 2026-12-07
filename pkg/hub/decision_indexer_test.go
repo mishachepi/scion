@@ -50,7 +50,7 @@ func TestDecisionIndexer_PassAndLifecycle(t *testing.T) {
 		res, cerr := f.store.CreateDecisionPrompt(ctx, &store.DecisionPromptInput{
 			Message: &store.Message{
 				ID: api.NewUUID(), ProjectID: f.project.ID, Sender: "agent:bot", SenderID: botID,
-				Recipient: "chat", ThreadID: tpID, Channel: "web", CreatedAt: time.Now().UTC(),
+				Recipient: "chat", ConversationID: testEnsureConvForKey(t, f.store, f.project.ID, tpID), Channel: "web", CreatedAt: time.Now().UTC(),
 			},
 			AskerAgentID: botID, AskerAgentName: "bot",
 			Decisions: []messages.Decision{{Key: fmt.Sprintf("idx-s-%d", i), Question: "Settled?", Choices: choices}},
@@ -62,7 +62,7 @@ func TestDecisionIndexer_PassAndLifecycle(t *testing.T) {
 			Provenance: store.DecisionProvenanceDirect, Surface: store.DecisionSurfaceNative,
 			ResponseMessage: &store.Message{
 				ID: api.NewUUID(), ProjectID: f.project.ID, Sender: "user:" + f.bob.ID, SenderID: f.bob.ID,
-				Recipient: "chat", ThreadID: tpID, Channel: "web", CreatedAt: time.Now().UTC(),
+				Recipient: "chat", Channel: "web", CreatedAt: time.Now().UTC(),
 			},
 		})
 		require.NoError(t, aerr)
@@ -72,7 +72,7 @@ func TestDecisionIndexer_PassAndLifecycle(t *testing.T) {
 	_, err = f.store.CreateDecisionPrompt(ctx, &store.DecisionPromptInput{
 		Message: &store.Message{
 			ID: api.NewUUID(), ProjectID: f.project.ID, Sender: "agent:bot", SenderID: botID,
-			Recipient: "chat", ThreadID: tpID, Channel: "web", CreatedAt: time.Now().UTC(),
+			Recipient: "chat", ConversationID: testEnsureConvForKey(t, f.store, f.project.ID, tpID), Channel: "web", CreatedAt: time.Now().UTC(),
 		},
 		AskerAgentID: botID, AskerAgentName: "bot",
 		Decisions: []messages.Decision{{Key: "idx-open-p", Question: "Pending?", Choices: choices}},
@@ -81,7 +81,7 @@ func TestDecisionIndexer_PassAndLifecycle(t *testing.T) {
 	interpPrompt, err := f.store.CreateDecisionPrompt(ctx, &store.DecisionPromptInput{
 		Message: &store.Message{
 			ID: api.NewUUID(), ProjectID: f.project.ID, Sender: "agent:bot", SenderID: botID,
-			Recipient: "chat", ThreadID: tpID, Channel: "web", CreatedAt: time.Now().UTC(),
+			Recipient: "chat", ConversationID: testEnsureConvForKey(t, f.store, f.project.ID, tpID), Channel: "web", CreatedAt: time.Now().UTC(),
 		},
 		AskerAgentID: botID, AskerAgentName: "bot",
 		Decisions: []messages.Decision{{Key: "idx-open-i", Question: "Interp?", Choices: choices}},
@@ -94,12 +94,16 @@ func TestDecisionIndexer_PassAndLifecycle(t *testing.T) {
 		Answers: []store.InterpretedAnswerPair{{DecisionRowID: interpPrompt.Decisions[0].RowID, ChoiceID: "yes"}},
 		ResponseMessage: &store.Message{
 			ID: api.NewUUID(), ProjectID: f.project.ID, Sender: "agent:bot", SenderID: botID,
-			Recipient: "chat", ThreadID: tpID, Channel: "web", CreatedAt: time.Now().UTC(),
+			Recipient: "chat", Channel: "web", CreatedAt: time.Now().UTC(),
 		},
 	})
 	require.NoError(t, err)
 
-	_, err = cs.DB().ExecContext(ctx, "UPDATE decisions SET settled = false")
+	_, err = cs.DB().ExecContext(ctx, "UPDATE decisions SET settled = false, facet_indexed = false")
+	require.NoError(t, err)
+	_, err = cs.DB().ExecContext(ctx, "UPDATE decision_answers SET facet_indexed = false")
+	require.NoError(t, err)
+	_, err = cs.DB().ExecContext(ctx, "DELETE FROM decision_facet_entries")
 	require.NoError(t, err)
 
 	// Run with a small page size so pagination + SQLite yield are exercised.
@@ -116,7 +120,9 @@ func TestDecisionIndexer_PassAndLifecycle(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, stats.HadPending)
 	assert.Equal(t, 8, stats.StepCounts["settled"])
-	assert.Equal(t, 3, stats.Pages, "8 rows at page size 3 should take 3 pages (3+3+2)")
+	assert.Equal(t, 10, stats.StepCounts["facet_decisions"], "all 10 decisions must be facet-indexed")
+	assert.Equal(t, 9, stats.StepCounts["facet_answers"], "all 9 answers (8 direct + 1 interpreted) must be facet-indexed")
+	assert.GreaterOrEqual(t, stats.Pages, 3)
 
 	// Second pass must find nothing pending.
 	stats2, err := f.srv.runDecisionIndexPass(ctx)
@@ -124,10 +130,28 @@ func TestDecisionIndexer_PassAndLifecycle(t *testing.T) {
 	assert.False(t, stats2.HadPending)
 	assert.Equal(t, 0, stats2.Pages)
 
-	// 3. Boot-time goroutine lifecycle: reset rows to settled=false, start the
+	// 2b. Reconciler step: insert a stale answerer row for a deleted user and
+	// verify runDecisionIndexPass heals it even when no unindexed rows remain.
+	staleUserID := api.NewUUID()
+	_, err = cs.DB().ExecContext(ctx,
+		`INSERT INTO decision_facet_entries (id, project_id, chat_key, kind, actor_id, name, email, latest_at, ref_count)
+		 VALUES (?, ?, ?, 'answerer', ?, 'Ghost', 'ghost@test.com', ?, 1)`,
+		api.NewUUID(), f.project.ID, tpID, staleUserID, time.Now().UTC(),
+	)
+	require.NoError(t, err)
+	statsRec, err := f.srv.runDecisionIndexPass(ctx)
+	require.NoError(t, err)
+	assert.True(t, statsRec.HadPending)
+	assert.Equal(t, 1, statsRec.StepCounts["reconcile"])
+
+	// 3. Boot-time goroutine lifecycle: reset rows to settled=false & facet_indexed=false, start the
 	// indexer, wait for it to drain, then verify stopDecisionIndexer is clean
 	// and idempotent.
-	_, err = cs.DB().ExecContext(ctx, "UPDATE decisions SET settled = false")
+	_, err = cs.DB().ExecContext(ctx, "UPDATE decisions SET settled = false, facet_indexed = false")
+	require.NoError(t, err)
+	_, err = cs.DB().ExecContext(ctx, "UPDATE decision_answers SET facet_indexed = false")
+	require.NoError(t, err)
+	_, err = cs.DB().ExecContext(ctx, "DELETE FROM decision_facet_entries")
 	require.NoError(t, err)
 
 	loopCtx, cancel := context.WithCancel(ctx)

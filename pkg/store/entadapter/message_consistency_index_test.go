@@ -37,7 +37,6 @@ import (
 // (messaging.CheckConversationConsistency).
 const (
 	messageSenderRecipientCreatedIDIndex = "message_sender_id_recipient_id_created_id"
-	messageThreadCreatedIDIndex          = "message_thread_id_created_id"
 )
 
 // TestMessagesConsistencyIndexes_AutoMigrate pins that AutoMigrate creates
@@ -50,7 +49,6 @@ func TestMessagesConsistencyIndexes_AutoMigrate(t *testing.T) {
 	client := enttest.NewClient(t)
 	want := map[string][]string{
 		messageSenderRecipientCreatedIDIndex: {"sender_id", "recipient_id", "created", "id"},
-		messageThreadCreatedIDIndex:          {"thread_id", "created", "id"},
 	}
 
 	for name, cols := range want {
@@ -106,7 +104,6 @@ func TestListMessages_ConsistencyCheckLookupsUseIndexes(t *testing.T) {
 			m.RecipientID = busyRecipient
 		}
 		if i%2 == 0 {
-			m.ThreadID = "dm:busy"
 			m.Channel = []string{"web", "cli"}[i%4/2]
 		}
 		m.CreatedAt = at.Add(time.Duration(i) * time.Second)
@@ -139,7 +136,6 @@ func TestListMessages_ConsistencyCheckLookupsUseIndexes(t *testing.T) {
 	}{
 		{"pair", store.MessageFilter{SenderID: busySender, RecipientID: busyRecipient}, dmOpts, messageSenderRecipientCreatedIDIndex, ""},
 		{"pair_reverse", store.MessageFilter{SenderID: busyRecipient, RecipientID: busySender}, dmOpts, messageSenderRecipientCreatedIDIndex, ""},
-		{"thread", store.MessageFilter{ThreadID: "dm:busy"}, store.ListOptions{Limit: 50, SkipTotalCount: true}, messageThreadCreatedIDIndex, ""},
 		{"unrelated_pair", store.MessageFilter{SenderID: peer, RecipientID: busyRecipient}, dmOpts, messageSenderRecipientCreatedIDIndex, ""},
 		// A sender_id-only or recipient_id-only read must keep its own
 		// (column, created, id) index: the pair index is partial on
@@ -178,17 +174,15 @@ func TestListMessages_ConsistencyCheckLookupsUseIndexes(t *testing.T) {
 		})
 	}
 
-	// The plans before this change, for the record: drop the new indexes
+	// The plans before this change, for the record: drop the new index
 	// and explain the same statements again.
-	for _, name := range []string{messageSenderRecipientCreatedIDIndex, messageThreadCreatedIDIndex} {
-		require.NoError(t, base.Driver().Exec(ctx, "DROP INDEX "+name, []any{}, nil))
-	}
-	for _, name := range []string{"pair", "thread"} {
+	require.NoError(t, base.Driver().Exec(ctx, "DROP INDEX "+messageSenderRecipientCreatedIDIndex, []any{}, nil))
+	for _, name := range []string{"pair"} {
 		q, ok := recorded[name]
 		require.True(t, ok, "no recorded query for %s", name)
 		plan := explain(t, q)
-		t.Logf("plan for %s without the consistency indexes:\n%s", name, plan)
-		assert.False(t, strings.Contains(plan, messageSenderRecipientCreatedIDIndex) || strings.Contains(plan, messageThreadCreatedIDIndex),
-			"the indexes were dropped: %s", plan)
+		t.Logf("plan for %s without the consistency index:\n%s", name, plan)
+		assert.False(t, strings.Contains(plan, messageSenderRecipientCreatedIDIndex),
+			"the index was dropped: %s", plan)
 	}
 }

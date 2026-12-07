@@ -19,46 +19,52 @@ import (
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/telemetrycontract"
 )
 
 // Agent represents an agent from the Hub API.
 type Agent struct {
-	ID                string            `json:"id"`          // Hub UUID (database primary key)
-	Slug              string            `json:"slug"`        // URL-safe slug identifier (unique per project)
-	ContainerID       string            `json:"containerId"` // Runtime container ID (ephemeral)
-	Name              string            `json:"name"`
-	Template          string            `json:"template,omitempty"`
-	HarnessConfig     string            `json:"harnessConfig,omitempty"`
-	HarnessAuth       string            `json:"harnessAuth,omitempty"`
-	ProjectID         string            `json:"projectId,omitempty"`
-	Project           string            `json:"project,omitempty"`
-	Labels            map[string]string `json:"labels,omitempty"`
-	Annotations       map[string]string `json:"annotations,omitempty"`
-	Phase             string            `json:"phase,omitempty"`    // Lifecycle phase (created, provisioning, running, stopped, error)
-	Activity          string            `json:"activity,omitempty"` // Runtime activity (working, thinking, executing, waiting_for_input, completed)
-	Status            string            `json:"status"`             // Legacy/fallback status field
-	ConnectionState   string            `json:"connectionState,omitempty"`
-	ContainerStatus   string            `json:"containerStatus,omitempty"`
-	RuntimeState      string            `json:"runtimeState,omitempty"`
-	Image             string            `json:"image,omitempty"`
-	Generation        int               `json:"generation,omitempty"`
-	Detached          bool              `json:"detached,omitempty"`
-	Runtime           string            `json:"runtime,omitempty"`
-	RuntimeBrokerID   string            `json:"runtimeBrokerId,omitempty"`
-	RuntimeBrokerName string            `json:"runtimeBrokerName,omitempty"`
-	RuntimeBrokerType string            `json:"runtimeBrokerType,omitempty"`
-	WebPTYEnabled     bool              `json:"webPtyEnabled,omitempty"`
-	TaskSummary       string            `json:"taskSummary,omitempty"`
-	AppliedConfig     *AgentConfig      `json:"appliedConfig,omitempty"`
-	DirectConnect     *DirectConnect    `json:"directConnect,omitempty"`
-	Kubernetes        *KubernetesInfo   `json:"kubernetes,omitempty"`
-	Created           time.Time         `json:"created"`
-	Updated           time.Time         `json:"updated"`
-	LastSeen          time.Time         `json:"lastSeen,omitempty"`
-	LastActivityEvent time.Time         `json:"lastActivityEvent,omitempty"`
-	DeletedAt         time.Time         `json:"deletedAt,omitempty"`
-	CreatedBy         string            `json:"createdBy,omitempty"`
-	OwnerID           string            `json:"ownerId,omitempty"`
+	ID                 string            `json:"id"`          // Hub UUID (database primary key)
+	Slug               string            `json:"slug"`        // URL-safe slug identifier (unique per project)
+	ContainerID        string            `json:"containerId"` // Runtime container ID (ephemeral)
+	Name               string            `json:"name"`
+	Template           string            `json:"template,omitempty"`
+	HarnessConfig      string            `json:"harnessConfig,omitempty"`
+	HarnessAuth        string            `json:"harnessAuth,omitempty"`
+	ProjectID          string            `json:"projectId,omitempty"`
+	Project            string            `json:"project,omitempty"`
+	ProjectSlug        string            `json:"projectSlug,omitempty"`
+	Labels             map[string]string `json:"labels,omitempty"`
+	Annotations        map[string]string `json:"annotations,omitempty"`
+	Phase              string            `json:"phase,omitempty"`    // Lifecycle phase (created, provisioning, running, stopped, error)
+	Activity           string            `json:"activity,omitempty"` // Runtime activity (working, thinking, executing, waiting_for_input, completed)
+	Status             string            `json:"status"`             // Legacy/fallback status field
+	ConnectionState    string            `json:"connectionState,omitempty"`
+	ContainerStatus    string            `json:"containerStatus,omitempty"`
+	RuntimeState       string            `json:"runtimeState,omitempty"`
+	Image              string            `json:"image,omitempty"`
+	Generation         int               `json:"generation,omitempty"`
+	Detached           bool              `json:"detached,omitempty"`
+	Runtime            string            `json:"runtime,omitempty"`
+	RuntimeBrokerID    string            `json:"runtimeBrokerId,omitempty"`
+	RuntimeBrokerName  string            `json:"runtimeBrokerName,omitempty"`
+	RuntimeBrokerType  string            `json:"runtimeBrokerType,omitempty"`
+	WebPTYEnabled      bool              `json:"webPtyEnabled,omitempty"`
+	TaskSummary        string            `json:"taskSummary,omitempty"`
+	AppliedConfig      *AgentConfig      `json:"appliedConfig,omitempty"`
+	DirectConnect      *DirectConnect    `json:"directConnect,omitempty"`
+	Kubernetes         *KubernetesInfo   `json:"kubernetes,omitempty"`
+	Created            time.Time         `json:"created"`
+	Updated            time.Time         `json:"updated"`
+	StartedAt          time.Time         `json:"startedAt,omitempty"`
+	LastSeen           time.Time         `json:"lastSeen,omitempty"`
+	LastActivityEvent  time.Time         `json:"lastActivityEvent,omitempty"`
+	ActivitySince      *time.Time        `json:"activitySince,omitempty"`
+	IdleSuspendAt      *time.Time        `json:"idleSuspendAt,omitempty"`
+	LastReincarnatedAt *time.Time        `json:"lastReincarnatedAt,omitempty"`
+	DeletedAt          time.Time         `json:"deletedAt,omitempty"`
+	CreatedBy          string            `json:"createdBy,omitempty"`
+	OwnerID            string            `json:"ownerId,omitempty"`
 	// Ancestry is the ordered chain of ancestor principal IDs (users and/or
 	// agents) recorded at creation time, used for transitive relationship
 	// queries such as `scion list --ancestors` (ptone/scion#2146).
@@ -70,6 +76,9 @@ type Agent struct {
 	// SuspendReason is why a suspended agent was suspended (user, idle,
 	// stalled); empty otherwise, or when none was recorded.
 	SuspendReason string `json:"suspendReason,omitempty"`
+	// SuspendPolicy controls whether the agent is exempt from automatic
+	// suspension ("auto" or "never").
+	SuspendPolicy string `json:"suspendPolicy,omitempty"`
 	// Deletion is the hub's view of an active or failed delete of this agent
 	// (design ptone/scion#2483 §2.2). It is nil when no delete is active or
 	// failed.
@@ -111,6 +120,12 @@ type Agent struct {
 	// on full-view listed agents when ListAgentsOptions.IncludeCapabilities
 	// is set.
 	HarnessCapabilities *api.HarnessAdvancedCapabilities `json:"harnessCapabilities,omitempty"`
+
+	// TrajectoryCapture reports the effective Track 2 trajectory capture policy
+	// for the agent's project and whether the Hub opt-out lock enforces it.
+	// Set on single-agent Get only when experiment tokenomics.trajectory_capture
+	// is enabled on the Hub.
+	TrajectoryCapture *telemetrycontract.TrajectoryCapturePolicyStatus `json:"trajectory_capture,omitempty"`
 }
 
 // AgentLaunch is the Hub's view of an agent's current or most recent launch.
@@ -267,6 +282,7 @@ type ProjectSettings struct {
 	DefaultModel           string  `json:"defaultModel,omitempty"`
 	DefaultThinkingLevel   *int    `json:"defaultThinkingLevel,omitempty"`
 	TelemetryEnabled       *bool   `json:"telemetryEnabled,omitempty"`
+	TrajectoryCapture      string  `json:"trajectoryCapture,omitempty"`
 	AutoExposePortsEnabled *bool   `json:"autoExposePortsEnabled,omitempty"`
 
 	// Default agent limits
@@ -298,8 +314,29 @@ type ProjectSettings struct {
 	DefaultGCPIdentityServiceAccountIDByBroker map[string]string `json:"defaultGCPIdentityServiceAccountIDByBroker"`
 
 	// Agent authorization
-	MaxAgentRole     string `json:"maxAgentRole,omitempty"`
-	DefaultAgentRole string `json:"defaultAgentRole,omitempty"`
+	MaxAgentRole                 string `json:"maxAgentRole,omitempty"`
+	DefaultAgentRole             string `json:"defaultAgentRole,omitempty"`
+	DefaultInstallationAgentRole string `json:"defaultInstallationAgentRole,omitempty"`
+
+	// Usage / token budget policy (gated by tokenomics.token_budgets).
+	// UsageUnmeasuredPolicy controls admission when an active non-zero token
+	// cap applies and the agent's harness does not report live token usage
+	// (unmeasured, unknown, or calls_only per usage.yaml). Valid values:
+	// "" / "allow" (default — launch proceeds with coverage warning) or "deny"
+	// (launch refused with 403 budget_unmeasured).
+	UsageUnmeasuredPolicy string `json:"usageUnmeasuredPolicy,omitempty"`
+
+	// Standalone System One evaluation opt-in (ptone/scion#10138, design §4.6).
+	// Editable only by project owner/admin or unscoped Hub admin with human
+	// credentials (agents refused).
+	// SystemOneEvaluation: "" / "off" (default), "users", or "users_and_agents".
+	SystemOneEvaluation string `json:"systemOneEvaluation,omitempty"`
+	// SystemOneEvaluationInstances is the project's approved evaluation subset
+	// (must be ⊆ system_one_allowed_instances and hub-credentialed only).
+	SystemOneEvaluationInstances []string `json:"systemOneEvaluationInstances,omitempty"`
+	// SystemOneEvaluationDefaultInstance is an optional default instance name
+	// that must be a member of SystemOneEvaluationInstances.
+	SystemOneEvaluationDefaultInstance string `json:"systemOneEvaluationDefaultInstance,omitempty"`
 }
 
 // ProjectGCPIdentityDefaultsUpdate is a partial project settings PUT body
@@ -357,6 +394,15 @@ type ResolvedProjectSetting struct {
 	// HubValue is the raw hub-configured value when HubDefault is "present",
 	// null otherwise. Informational only — not an effective value.
 	HubValue any `json:"hubValue"`
+	// Ceiling is the active Hub run-limit ceiling for this setting when
+	// configured and enabled, null otherwise.
+	Ceiling any `json:"ceiling"`
+	// LockedBy reports the layer locking this setting ("hub"), or null when unlocked.
+	LockedBy *string `json:"lockedBy"`
+	// Effective is the enforced value when LockedBy is non-null, null otherwise.
+	Effective any `json:"effective"`
+	// StoredValue is the shadowed project value when LockedBy is non-null, null otherwise.
+	StoredValue any `json:"storedValue"`
 }
 
 // ResolvedProjectSettings is the GET /api/v1/projects/{id}/settings/resolved
@@ -372,6 +418,8 @@ type ResolvedProjectSettings struct {
 	Project *ProjectSettings `json:"project"`
 	// Settings is keyed by annotation key.
 	Settings map[string]ResolvedProjectSetting `json:"settings"`
+	// Revision is the project's optimistic concurrency settings revision.
+	Revision int64 `json:"revision"`
 }
 
 // ProjectResourceSpec defines default resource requirements at the project level.
@@ -461,6 +509,11 @@ type BrokerCapabilities struct {
 	// AgentMoveRecreate indicates the broker can be the target of a forced
 	// move (store.BrokerCapabilities.AgentMoveRecreate is its counterpart).
 	AgentMoveRecreate bool `json:"agentMoveRecreate,omitempty"`
+	// AgentMoveBundle indicates the broker implements the portable
+	// workspace+$HOME bundle move endpoints (precheck, export, import) and
+	// WorkspaceSource="move-bundle" provision
+	// (store.BrokerCapabilities.AgentMoveBundle is its counterpart).
+	AgentMoveBundle bool `json:"agentMoveBundle,omitempty"`
 	// AttachmentDelivery indicates the broker can receive attachment
 	// deliveries (ptone/scion#4596; store.BrokerCapabilities.AttachmentDelivery
 	// is its counterpart).
@@ -470,6 +523,22 @@ type BrokerCapabilities struct {
 	// starting the harness (ptone/scion#8058; store.BrokerCapabilities.HomeFiles
 	// is its counterpart).
 	HomeFiles bool `json:"homeFiles,omitempty"`
+	// GitHubTokenInstallationOnly indicates the broker honours the
+	// githubTokenInstallationOnly dispatch flag (ptone/scion#8058;
+	// store.BrokerCapabilities.GitHubTokenInstallationOnly is its counterpart).
+	GitHubTokenInstallationOnly bool `json:"githubTokenInstallationOnly,omitempty"`
+	// HubGHCredentialRef indicates the broker populates githubCredentialRef
+	// on Hub-resolved gh:// skills for broker-side GH_* PAT download lookup
+	// (ptone/scion#9549; store.BrokerCapabilities.HubGHCredentialRef is its
+	// counterpart).
+	HubGHCredentialRef bool `json:"hubGhCredentialRef,omitempty"`
+	// AppSnapshots indicates the broker can realize immutable Scion Application
+	// snapshot mounts and SCION_APP_* environment variables (ptone/scion#11027).
+	AppSnapshots bool `json:"appSnapshots,omitempty"`
+	// SCMSkillProviders lists the non-GitHub SCM providers whose skill refs
+	// the broker resolves directly (ptone/scion#1421;
+	// store.BrokerCapabilities.SCMSkillProviders is its counterpart).
+	SCMSkillProviders []string `json:"scmSkillProviders,omitempty"`
 	// ReprovisionEmptyPerAgent indicates the broker's reprovision reuses an
 	// empty-per-agent workspace in place
 	// (store.BrokerCapabilities.ReprovisionEmptyPerAgent is its counterpart).
@@ -497,6 +566,9 @@ type BrokerCapabilities struct {
 	// (ptone/scion#5605; store.BrokerCapabilities.UnlimitedCountLimits is
 	// its counterpart).
 	UnlimitedCountLimits bool `json:"unlimitedCountLimits,omitempty"`
+	// LimitCeilings indicates the broker enforces Hub-supplied LimitCeilings
+	// (store.BrokerCapabilities.LimitCeilings is its counterpart).
+	LimitCeilings bool `json:"limitCeilings,omitempty"`
 	// ClearedResourceSubfields indicates the broker applies the resources
 	// sub-field entries of cleared_fields at start (ptone/scion#5676;
 	// store.BrokerCapabilities.ClearedResourceSubfields is its
@@ -521,6 +593,14 @@ type BrokerCapabilities struct {
 	// older broker. Sent only on the heartbeat
 	// (store.BrokerCapabilities.WITargetsV1 is its counterpart).
 	WITargetsV1 bool `json:"wiTargetsV1,omitempty"`
+	// GitSSHKey indicates the broker supports ProvisionGitSSH over dispatch
+	// (store.BrokerCapabilities.GitSSHKey is its counterpart).
+	GitSSHKey bool `json:"gitSshKey,omitempty"`
+	// CaptureHold indicates the broker honours the captureHold delete query
+	// parameter and retains agent files with 409 capture_pending when
+	// unshipped trajectory capture remains (ptone/scion#10610;
+	// store.BrokerCapabilities.CaptureHold is its counterpart).
+	CaptureHold bool `json:"captureHold,omitempty"`
 	// NodeImageRegistry is the broker's SCION_IMAGE_REGISTRY, the node env
 	// layer of image_registry that beats every settings value for agents
 	// this broker runs (ptone/scion#3916). It is a node configuration value
@@ -612,15 +692,18 @@ type TemplateFile struct {
 
 // User represents a user from the Hub API.
 type User struct {
-	ID          string           `json:"id"`
-	Email       string           `json:"email"`
-	DisplayName string           `json:"displayName"`
-	AvatarURL   string           `json:"avatarUrl,omitempty"`
-	Role        string           `json:"role"`
-	Status      string           `json:"status"`
-	Preferences *UserPreferences `json:"preferences,omitempty"`
-	Created     time.Time        `json:"created"`
-	LastLogin   time.Time        `json:"lastLogin,omitzero"`
+	ID              string           `json:"id"`
+	Email           string           `json:"email"`
+	DisplayName     string           `json:"displayName"`
+	AvatarURL       string           `json:"avatarUrl,omitempty"`
+	Role            string           `json:"role"`
+	Status          string           `json:"status"`
+	PrincipalKind   string           `json:"principalKind,omitempty"`
+	CredentialKind  string           `json:"credentialKind,omitempty"`
+	CredentialScope string           `json:"credentialScope,omitempty"`
+	Preferences     *UserPreferences `json:"preferences,omitempty"`
+	Created         time.Time        `json:"created"`
+	LastLogin       time.Time        `json:"lastLogin,omitzero"`
 }
 
 // UserPreferences holds user preferences.
@@ -698,6 +781,7 @@ type HarnessConfig struct {
 	StoragePath   string             `json:"storagePath,omitempty"`
 	Files         []TemplateFile     `json:"files,omitempty"`
 	SourceURL     string             `json:"sourceUrl,omitempty"`
+	SourceCommit  string             `json:"sourceCommit,omitempty"`
 	Locked        bool               `json:"locked,omitempty"`
 	Status        string             `json:"status"`
 	OwnerID       string             `json:"ownerId,omitempty"`
@@ -717,14 +801,16 @@ type CloneProjectRequest struct {
 
 // HarnessConfigData holds harness-specific configuration.
 type HarnessConfigData struct {
-	Harness          string                           `json:"harness,omitempty"`
-	Image            string                           `json:"image,omitempty"`
-	User             string                           `json:"user,omitempty"`
-	Model            string                           `json:"model,omitempty"`
-	Args             []string                         `json:"args,omitempty"`
-	Env              map[string]string                `json:"env,omitempty"`
-	AuthSelectedType string                           `json:"authSelectedType,omitempty"`
-	ModelAliases     map[string]string                `json:"modelAliases,omitempty"`
-	NoAuthBehavior   string                           `json:"noAuthBehavior,omitempty"`
-	Capabilities     *api.HarnessAdvancedCapabilities `json:"capabilities,omitempty"`
+	Harness                  string                           `json:"harness,omitempty"`
+	Image                    string                           `json:"image,omitempty"`
+	User                     string                           `json:"user,omitempty"`
+	Model                    string                           `json:"model,omitempty"`
+	Args                     []string                         `json:"args,omitempty"`
+	Env                      map[string]string                `json:"env,omitempty"`
+	AuthSelectedType         string                           `json:"authSelectedType,omitempty"`
+	ModelAliases             map[string]string                `json:"modelAliases,omitempty"`
+	ModelAliasThinkingLevels map[string]int                   `json:"modelAliasThinkingLevels,omitempty"`
+	NoAuthBehavior           string                           `json:"noAuthBehavior,omitempty"`
+	Capabilities             *api.HarnessAdvancedCapabilities `json:"capabilities,omitempty"`
+	Usage                    *api.HarnessUsageCapabilities    `json:"usage,omitempty"`
 }

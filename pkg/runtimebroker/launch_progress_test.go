@@ -21,15 +21,20 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/agent"
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/hubclient"
 	scionrt "github.com/GoogleCloudPlatform/scion/pkg/runtime"
+	"github.com/GoogleCloudPlatform/scion/pkg/scionfs"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
@@ -666,6 +671,7 @@ func TestClassifyStartError_LaunchFailure(t *testing.T) {
 		{api.LaunchCodeInitContainerFailed, api.LaunchStepInitContainers, "Error", "an init container of the agent pod failed (Error)"},
 		{api.LaunchCodeVolumeMountFailed, api.LaunchStepContainerCreate, "FailedMount", "an agent volume could not be mounted (FailedMount)"},
 		{api.LaunchCodeVolumeUnhealthy, api.LaunchStepContainerStart, "ShareNotWritable", "an agent volume is mounted but not usable (ShareNotWritable)"},
+		{api.LaunchCodeUnsupportedVolumeType, api.LaunchStepLaunching, "", "an agent volume uses a type not supported by this runtime"},
 		{api.LaunchCodeUnschedulable, api.LaunchStepScheduling, "Unschedulable", "the agent pod cannot be scheduled (Unschedulable)"},
 		{api.LaunchCodePodDisrupted, api.LaunchStepScheduling, "PreemptionByScheduler", "the agent pod was preempted, evicted or deleted while starting: it was preempted (PreemptionByScheduler)"},
 		{api.LaunchCodePodDisrupted, api.LaunchStepContainerCreate, "Evicted", "the agent pod was preempted, evicted or deleted while starting: it was evicted (Evicted)"},
@@ -676,6 +682,16 @@ func TestClassifyStartError_LaunchFailure(t *testing.T) {
 		// A non-enum reason is dropped whole, so no preempted/evicted suffix.
 		{api.LaunchCodePodDisrupted, api.LaunchStepContainerCreate, "preempted by ns-secret/agent-secret-pod", "the agent pod was preempted, evicted or deleted while starting"},
 		{api.LaunchCodeLaunchTimeout, api.LaunchStepAwaitingCapacity, "", "launch timed out waiting for the agent pod to be ready"},
+		{api.LaunchCodeWorkspaceNotPermitted, api.LaunchStepLaunching, "", "the agent workspace path is not permitted"},
+		{api.LaunchCodeTelemetryEnforcementUnsupported, api.LaunchStepLaunching, "", "the runtime broker does not support enforced telemetry; upgrade the broker"},
+		{api.LaunchCodeGitSSHUnsupportedByBroker, api.LaunchStepLaunching, "", "the runtime broker does not support project ssh git keys; upgrade the broker"},
+		{api.LaunchCodeGitSSHUnsupportedByRuntime, api.LaunchStepLaunching, "", "this runtime does not support project ssh git keys"},
+		{api.LaunchCodeBudgetExhausted, api.LaunchStepLaunching, "", "the usage budget has been exhausted"},
+		{api.LaunchCodeBudgetUnmeasured, api.LaunchStepLaunching, "", "usage is not measured or priced under this project's policy"},
+		{api.LaunchCodeInvalidMaxDuration, api.LaunchStepLaunching, "", "invalid max_duration: must be a non-negative duration such as 30m or 2h (check the agent, template, project or hub default)"},
+		{api.LaunchCodeSkillSchemeUnsupportedByBroker, api.LaunchStepLaunching, "", "the runtime broker does not support the skill provider; upgrade the broker"},
+		{api.LaunchCodeRetiredProjectLayout, api.LaunchStepLaunching, "", "the project directory on this broker uses a retired layout; run scion doctor on the broker host"},
+		{api.LaunchCodePrivateStatePermissions, api.LaunchStepLaunching, "", "broker state directories are group or world writable; run scion doctor on the broker host"},
 		// A reason that is not an enum (free text) is never reported.
 		{api.LaunchCodeCrashLoop, api.LaunchStepContainerStart, "back-off restarting ns-secret/agent-secret-pod", "the agent container keeps crashing on start"},
 	} {
@@ -706,6 +722,14 @@ func TestClassifyStartError_LaunchFailure(t *testing.T) {
 			t.Fatalf("step = %q, want launching", step)
 		}
 	})
+	t.Run("config-time unsupported volume type classifies cleanly", func(t *testing.T) {
+		err := fmt.Errorf("volumes[0] (target /mnt/x): %w", &scionrt.UnsupportedVolumeTypeError{Index: 0, Type: "cloudrun-volume", Target: "/mnt/x", Runtime: "docker"})
+		code, step, msg := classifyStartError(context.Background(), err, "", api.LaunchStepLaunching, store.LaunchKindCreate)
+		wantMsg := "an agent volume uses a type not supported by this runtime"
+		if code != api.LaunchCodeUnsupportedVolumeType || step != api.LaunchStepLaunching || msg != wantMsg {
+			t.Fatalf("got (%q, %q, %q), want (%q, %q, %q)", code, step, msg, api.LaunchCodeUnsupportedVolumeType, api.LaunchStepLaunching, wantMsg)
+		}
+	})
 	t.Run("wrapped post-run image_lacks_netns_setup failure", func(t *testing.T) {
 		inner := &scionrt.LaunchFailure{
 			Code: api.LaunchCodeImageLacksNetnsSetup,
@@ -720,6 +744,212 @@ func TestClassifyStartError_LaunchFailure(t *testing.T) {
 		}
 		if strings.Contains(msg, "secret-image") || strings.Contains(msg, "secret-proj") {
 			t.Fatalf("message %q leaked raw image reference", msg)
+		}
+	})
+	t.Run("limit_ceilings_unsupported classifies cleanly without leaking raw details", func(t *testing.T) {
+		err := &scionrt.LaunchFailure{
+			Code: api.LaunchCodeLimitCeilingsUnsupported,
+			Step: api.LaunchStepLaunching,
+			Err:  errors.New("broker /var/secret/path lacks limitCeilings"),
+		}
+		code, step, msg := classifyStartError(context.Background(), err, "", api.LaunchStepLaunching, store.LaunchKindCreate)
+		wantMsg := launchFailureText[api.LaunchCodeLimitCeilingsUnsupported]
+		if code != api.LaunchCodeLimitCeilingsUnsupported || step != api.LaunchStepLaunching || msg != wantMsg {
+			t.Fatalf("got (%q, %q, %q), want (%q, %q, %q)", code, step, msg, api.LaunchCodeLimitCeilingsUnsupported, api.LaunchStepLaunching, wantMsg)
+		}
+		if strings.Contains(msg, "/var/secret/path") {
+			t.Fatalf("message %q leaked raw error details", msg)
+		}
+	})
+	t.Run("invalid_max_duration sentinel classifies cleanly without leaking raw details", func(t *testing.T) {
+		err := fmt.Errorf("agent /var/secret/broker/path: %w: invalid duration \"1d\"", agent.ErrInvalidMaxDuration)
+		code, step, msg := classifyStartError(context.Background(), err, "", api.LaunchStepLaunching, store.LaunchKindStart)
+		wantMsg := launchFailureText[api.LaunchCodeInvalidMaxDuration]
+		if code != api.LaunchCodeInvalidMaxDuration || step != api.LaunchStepLaunching || msg != wantMsg {
+			t.Fatalf("got (%q, %q, %q), want (%q, %q, %q)", code, step, msg, api.LaunchCodeInvalidMaxDuration, api.LaunchStepLaunching, wantMsg)
+		}
+		if strings.Contains(msg, "/var/secret/broker/path") {
+			t.Fatalf("message %q leaked raw broker path", msg)
+		}
+	})
+	t.Run("retired_project_layout sentinel classifies cleanly without leaking host path", func(t *testing.T) {
+		secretPath := "/var/secret/broker/.scion/projects/demo/.scion"
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{
+				name: "direct",
+				err:  fmt.Errorf("resolve project: %w", &config.RetiredMarkerError{Path: secretPath}),
+			},
+			{
+				name: "wrapped_in_project_path_not_initialized",
+				err: &agent.ProjectPathNotInitializedError{
+					Path:  "/var/secret/broker/.scion/projects/demo",
+					Cause: &config.RetiredMarkerError{Path: secretPath},
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				code, step, msg := classifyStartError(context.Background(), tc.err, "", api.LaunchStepLaunching, store.LaunchKindCreate)
+				wantMsg := launchFailureText[api.LaunchCodeRetiredProjectLayout]
+				if code != api.LaunchCodeRetiredProjectLayout || step != api.LaunchStepLaunching || msg != wantMsg {
+					t.Fatalf("got (%q, %q, %q), want (%q, %q, %q)", code, step, msg, api.LaunchCodeRetiredProjectLayout, api.LaunchStepLaunching, wantMsg)
+				}
+				if strings.Contains(msg, "/var/secret/broker") || strings.Contains(msg, "demo") {
+					t.Fatalf("message %q leaked host path", msg)
+				}
+			})
+		}
+	})
+	t.Run("private_state_permissions sentinel classifies cleanly without leaking host path", func(t *testing.T) {
+		err := fmt.Errorf("open launch markers: %w: /var/secret/broker/.scion/project-configs is group or world writable (mode 0775)", scionfs.ErrModeTooOpen)
+		code, step, msg := classifyStartError(context.Background(), err, "", api.LaunchStepLaunching, store.LaunchKindStart)
+		wantMsg := launchFailureText[api.LaunchCodePrivateStatePermissions]
+		if code != api.LaunchCodePrivateStatePermissions || step != api.LaunchStepLaunching || msg != wantMsg {
+			t.Fatalf("got (%q, %q, %q), want (%q, %q, %q)", code, step, msg, api.LaunchCodePrivateStatePermissions, api.LaunchStepLaunching, wantMsg)
+		}
+		if strings.Contains(msg, "/var/secret/broker") || strings.Contains(msg, "0775") {
+			t.Fatalf("message %q leaked host path or mode", msg)
+		}
+	})
+	t.Run("plain ErrOwnership does not misclassify as private_state_permissions", func(t *testing.T) {
+		err := fmt.Errorf("%w: /var/secret/broker/.scion owned by uid 1001", scionfs.ErrOwnership)
+		code, _, msg := classifyStartError(context.Background(), err, "", api.LaunchStepLaunching, store.LaunchKindStart)
+		if code == api.LaunchCodePrivateStatePermissions {
+			t.Fatalf("plain ErrOwnership misclassified as %q (msg=%q)", code, msg)
+		}
+		if strings.Contains(msg, "/var/secret/broker") {
+			t.Fatalf("message %q leaked host path", msg)
+		}
+	})
+}
+
+// TestRunLaunch_InvalidMaxDurationEndToEnd verifies that a hub-dispatched
+// launch whose effective max_duration is invalid — whether from a template
+// ("1d") or a stored hub default_max_duration ("-5m") — fails with
+// invalid_max_duration and an actionable message naming max_duration rather
+// than generic runtime_error.
+func TestRunLaunch_InvalidMaxDurationEndToEnd(t *testing.T) {
+	setupBrokerEnv := func(t *testing.T, tplName, tplJSON, agentName, agentJSON string) string {
+		t.Helper()
+		t.Setenv("SCION_MAX_DURATION", "")
+		tmpDir := t.TempDir()
+		t.Chdir(tmpDir)
+		t.Setenv("HOME", tmpDir)
+
+		globalScionDir := filepath.Join(tmpDir, ".scion")
+		hcDir := filepath.Join(globalScionDir, "harness-configs", "test-harness")
+		if err := os.MkdirAll(hcDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(hcDir, "config.yaml"), []byte("harness: gemini\nuser: scion\nimage: test-image:latest\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		tplDir := filepath.Join(globalScionDir, "templates", tplName)
+		if err := os.MkdirAll(tplDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(tplDir, "scion-agent.json"), []byte(tplJSON), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(globalScionDir, "settings.yaml"), []byte("schema_version: \"1\"\nactive_profile: local\nprofiles:\n  local:\n    runtime: docker\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		projectScionDir := filepath.Join(tmpDir, "project", ".scion")
+		if err := os.MkdirAll(projectScionDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		// Also place the harness-config, template, and settings in projectScionDir
+		// because runTestLaunch -> newAsyncTestServer overrides HOME.
+		projHCDir := filepath.Join(projectScionDir, "harness-configs", "test-harness")
+		if err := os.MkdirAll(projHCDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(projHCDir, "config.yaml"), []byte("harness: gemini\nuser: scion\nimage: test-image:latest\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		projTplDir := filepath.Join(projectScionDir, "templates", tplName)
+		if err := os.MkdirAll(projTplDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(projTplDir, "scion-agent.json"), []byte(tplJSON), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(projectScionDir, "settings.yaml"), []byte("schema_version: \"1\"\nactive_profile: local\nprofiles:\n  local:\n    runtime: docker\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if agentName != "" {
+			agentDir := filepath.Join(projectScionDir, "agents", agentName)
+			if err := os.MkdirAll(filepath.Join(agentDir, "home"), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(agentDir, "scion-agent.json"), []byte(agentJSON), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return projectScionDir
+	}
+
+	t.Run("template max_duration 1d", func(t *testing.T) {
+		projectScionDir := setupBrokerEnv(t, "bad-dur-tpl", `{"default_harness_config": "test-harness", "max_duration": "1d"}`, "", "")
+		ran := false
+		realMgr := agent.NewManager(&scionrt.MockRuntime{
+			ListFunc: func(context.Context, map[string]string) ([]api.AgentInfo, error) { return nil, nil },
+			RunFunc: func(_ context.Context, _ scionrt.RunConfig) (string, error) {
+				ran = true
+				return "mock-id", nil
+			},
+		})
+		rtb, _ := runTestLaunch(t, "tpl-bad-dur", func(ctx context.Context, _ api.StartOptions, _ *launchTestEnv) (*api.AgentInfo, error) {
+			return realMgr.Start(ctx, api.StartOptions{
+				Name: "tpl-bad-dur", Template: "bad-dur-tpl", ProjectPath: projectScionDir, BrokerMode: true, NoAuth: true,
+			})
+		}, nil, nil)
+		if ran {
+			t.Fatal("runtime.Run must not be called for invalid template max_duration")
+		}
+		term := terminalReport(rtb)
+		if term == nil || term.State != hubclient.AgentLaunchReportStateFailed {
+			t.Fatalf("terminal = %+v, want failed", term)
+		}
+		if term.ErrorCode != api.LaunchCodeInvalidMaxDuration {
+			t.Fatalf("error code = %q, want %q", term.ErrorCode, api.LaunchCodeInvalidMaxDuration)
+		}
+		if want := launchFailureText[api.LaunchCodeInvalidMaxDuration]; term.Message != want {
+			t.Fatalf("message = %q, want %q", term.Message, want)
+		}
+	})
+
+	t.Run("stored hub default_max_duration -5m", func(t *testing.T) {
+		projectScionDir := setupBrokerEnv(t, "default", `{"default_harness_config": "test-harness"}`, "hub-def-bad", `{"harness": "generic"}`)
+		ran := false
+		realMgr := agent.NewManager(&scionrt.MockRuntime{
+			ListFunc: func(context.Context, map[string]string) ([]api.AgentInfo, error) { return nil, nil },
+			RunFunc: func(_ context.Context, _ scionrt.RunConfig) (string, error) {
+				ran = true
+				return "mock-id", nil
+			},
+		})
+		rtb, _ := runTestLaunch(t, "hub-def-bad", func(ctx context.Context, _ api.StartOptions, _ *launchTestEnv) (*api.AgentInfo, error) {
+			ctx = api.ContextWithHubAgentDefaults(ctx, &api.HubAgentDefaults{MaxDuration: "-5m"})
+			return realMgr.Start(ctx, api.StartOptions{
+				Name: "hub-def-bad", ProjectPath: projectScionDir, BrokerMode: true, NoAuth: true,
+			})
+		}, nil, nil)
+		if ran {
+			t.Fatal("runtime.Run must not be called for invalid hub default_max_duration")
+		}
+		term := terminalReport(rtb)
+		if term == nil || term.State != hubclient.AgentLaunchReportStateFailed {
+			t.Fatalf("terminal = %+v, want failed", term)
+		}
+		if term.ErrorCode != api.LaunchCodeInvalidMaxDuration {
+			t.Fatalf("error code = %q, want %q", term.ErrorCode, api.LaunchCodeInvalidMaxDuration)
+		}
+		if want := launchFailureText[api.LaunchCodeInvalidMaxDuration]; term.Message != want {
+			t.Fatalf("message = %q, want %q", term.Message, want)
 		}
 	})
 }

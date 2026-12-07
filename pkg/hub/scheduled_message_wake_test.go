@@ -170,7 +170,7 @@ func TestScheduledMessageWake_AgentPrincipalNeedsLifecycleScope(t *testing.T) {
 		// The fixture sender has no applied role, so without the test
 		// server's dev-auth role override its scheduled identity carries no
 		// lifecycle scope.
-		f.srv.authzService.mintDevAuthOverride = false
+		f.srv.setTestMintDevAuthOverride(false)
 		err := f.fire(withMockAgentRevision(f.event(true), f.sender.ID))
 		require.Error(t, err)
 		assert.Equal(t, errScheduledMessageRefused.Error(), err.Error())
@@ -179,7 +179,7 @@ func TestScheduledMessageWake_AgentPrincipalNeedsLifecycleScope(t *testing.T) {
 	})
 	t.Run("with the full role the wake resumes and delivers", func(t *testing.T) {
 		f := newSchedWake(t, state.PhaseSuspended)
-		f.srv.authzService.mintDevAuthOverride = false
+		f.srv.setTestMintDevAuthOverride(false)
 		sender, err := f.store.GetAgent(context.Background(), f.sender.ID)
 		require.NoError(t, err)
 		sender.AppliedConfig = &store.AgentAppliedConfig{AgentRole: string(AgentRoleFull)}
@@ -195,7 +195,7 @@ func TestScheduledMessageWake_AgentPrincipalNeedsLifecycleScope(t *testing.T) {
 		// lifecycle, but the frozen revision ceiling does not. The revision
 		// decides: the fire is refused and nothing starts.
 		f := newSchedWake(t, state.PhaseSuspended)
-		f.srv.authzService.mintDevAuthOverride = false
+		f.srv.setTestMintDevAuthOverride(false)
 		sender, err := f.store.GetAgent(context.Background(), f.sender.ID)
 		require.NoError(t, err)
 		sender.AppliedConfig = &store.AgentAppliedConfig{AgentRole: string(AgentRoleFull)}
@@ -321,11 +321,11 @@ func TestScheduledPayloadWakes(t *testing.T) {
 	assert.False(t, scheduledPayloadWakes("not json"))
 }
 
-// TestScheduledMessageWake_RecurringFireAdvancesNextRunFirst: a recurring
-// wake fire can outlast the evaluator tick, so next_run_at is advanced
-// before its handler runs (a later tick does not select the schedule again
-// meanwhile), and its outcome is recorded even when the tick's context has
-// ended. A fire without wake keeps the old order.
+// TestScheduledMessageWake_RecurringFireAdvancesNextRunFirst: every recurring
+// fire (both wake and non-wake; ptone/scion#10592 D4) advances next_run_at
+// before its handler runs so a crash, restart, or later tick cannot double-fire
+// the occurrence, and records its outcome even when the tick's context has
+// ended.
 func TestScheduledMessageWake_RecurringFireAdvancesNextRunFirst(t *testing.T) {
 	srv, s, projectID := setupScheduleTest(t)
 	require.NotNil(t, srv.scheduler)
@@ -368,18 +368,16 @@ func TestScheduledMessageWake_RecurringFireAdvancesNextRunFirst(t *testing.T) {
 		srv.scheduledDetachedFires.wg.Wait() // a wake fire runs off the evaluator
 		endTick()
 
-		assert.Equal(t, wake, advancedDuringFire, "wake=%v: next run advanced before the handler", wake)
+		assert.True(t, advancedDuringFire, "wake=%v: next run advanced before the handler", wake)
 		got, err := s.GetSchedule(context.Background(), created.ID)
 		require.NoError(t, err)
-		if wake {
-			assert.Equal(t, 1, got.RunCount, "the wake fire's run is recorded after the tick ended")
-			assert.Equal(t, assert.AnError.Error(), got.LastRunError)
-			events, err := s.ListScheduledEvents(context.Background(),
-				store.ScheduledEventFilter{ProjectID: projectID, ScheduleID: created.ID}, store.ListOptions{})
-			require.NoError(t, err)
-			require.Len(t, events.Items, 1)
-			assert.Equal(t, store.ScheduledEventFailed, events.Items[0].Status)
-		}
+		assert.Equal(t, 1, got.RunCount, "wake=%v: the fire's run is recorded after the tick ended", wake)
+		assert.Equal(t, assert.AnError.Error(), got.LastRunError)
+		events, err := s.ListScheduledEvents(context.Background(),
+			store.ScheduledEventFilter{ProjectID: projectID, ScheduleID: created.ID}, store.ListOptions{})
+		require.NoError(t, err)
+		require.Len(t, events.Items, 1)
+		assert.Equal(t, store.ScheduledEventFailed, events.Items[0].Status)
 	}
 }
 
@@ -638,7 +636,8 @@ func TestScheduledMessageWake_RecurringWakeFirePanicIsContained(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 1, got.RunCount)
 	assert.Equal(t, store.ScheduleRunError, got.LastRunStatus)
-	assert.Contains(t, got.LastRunError, "handler panicked: wake handler exploded")
+	assert.Equal(t, "handler panicked", got.LastRunError)
+	assert.NotContains(t, got.LastRunError, "wake handler exploded")
 	events, err := s.ListScheduledEvents(ctx, store.ScheduledEventFilter{ProjectID: projectID, ScheduleID: panicky.ID}, store.ListOptions{})
 	require.NoError(t, err)
 	require.Len(t, events.Items, 1)

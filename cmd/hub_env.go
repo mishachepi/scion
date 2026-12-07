@@ -28,15 +28,19 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// scopeInferSentinel is used as NoOptDefVal for --project and --broker flags,
-// allowing bare flag usage (e.g. --project) to infer scope from settings.
-const scopeInferSentinel = "\x00"
+// scopeInferSentinel is used as NoOptDefVal for optional-value flags such as
+// --project and --broker on hub env/secret and --descendants/--ancestors/--lineage
+// on list, allowing bare flag usage (e.g. --project) to infer the target.
+//
+// It must be printable (pflag uses NUL "\x00" as its internal usage column
+// marker, so control bytes corrupt --help output) and angle-bracketed so it
+// cannot collide with valid slugs, names, or UUIDs.
+const scopeInferSentinel = "<inferred>"
 
 var (
 	envProjectScope string
 	envBrokerScope  string
 	envScope        string
-	envOutputJSON   bool
 	envAlways       bool
 	envAsNeeded     bool
 	envSecret       bool
@@ -176,9 +180,6 @@ func init() {
 		cmd.Flags().StringVar(&envBrokerScope, "broker", "", "Broker scope (bare flag infers current broker, or use --broker=<name|id>)")
 		cmd.Flags().Lookup("broker").NoOptDefVal = scopeInferSentinel
 	}
-
-	hubEnvGetCmd.Flags().BoolVar(&envOutputJSON, "json", false, "Output in JSON format")
-	hubEnvListCmd.Flags().BoolVar(&envOutputJSON, "json", false, "Output in JSON format")
 
 	// Injection mode and secret flags for set command
 	hubEnvSetCmd.Flags().BoolVar(&envAlways, "always", false, "Always inject this variable at its scope")
@@ -465,7 +466,7 @@ func runEnvGet(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to get environment variable: %w", err)
 	}
 
-	if wantJSON(envOutputJSON) {
+	if isJSONOutput() {
 		return outputJSON(newEnvVarOutput(envVar))
 	}
 
@@ -494,7 +495,7 @@ func runEnvList(cmd *cobra.Command, _ []string) error {
 		return fmt.Errorf("failed to list environment variables: %w", err)
 	}
 
-	if wantJSON(envOutputJSON) {
+	if isJSONOutput() {
 		listScope := resp.Scope
 		if listScope == "" {
 			listScope = scope

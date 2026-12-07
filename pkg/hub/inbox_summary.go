@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -30,6 +29,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/store/agentsort"
 )
 
 const (
@@ -39,12 +39,34 @@ const (
 	inboxWaitingLimit           = 200
 	inboxPreviewQuestionMax     = 200
 
-	// InboxCategory* are the five stable keys returned in InboxSummaryResponse.Categories.
-	InboxCategoryDecisions = "decisions"
-	InboxCategoryWaiting   = "waiting"
-	InboxCategoryReviews   = "reviews"
-	InboxCategoryApprovals = "approvals"
-	InboxCategoryChat      = "chat"
+	// InboxCategory* are the stable keys returned in InboxSummaryResponse.Categories.
+	InboxCategoryDecisions       = "decisions"
+	InboxCategoryAgentSecrets    = "agent_secrets"
+	InboxCategoryAgentExecutions = "agent_executions"
+	InboxCategoryWaiting         = "waiting"
+	InboxCategoryReviews         = "reviews"
+	InboxCategoryPendingSecrets  = "pending_secrets"
+	InboxCategoryChat            = "chat"
+
+	// InboxBreakdown* are the documented stable keys for InboxCategory.Breakdown.
+	InboxBreakdownAgents                = "agents"
+	InboxBreakdownProjects              = "projects"
+	InboxBreakdownSecretsProjects       = "secretsProjects"
+	InboxBreakdownToAddress             = "toAddress"
+	InboxBreakdownToAddressCapped       = "toAddressCapped"
+	InboxBreakdownRequested             = "requested"
+	InboxBreakdownRequestedCapped       = "requestedCapped"
+	InboxBreakdownDrafts                = "drafts"
+	InboxBreakdownDraftsCapped          = "draftsCapped"
+	InboxBreakdownUnreadConversations   = "unreadConversations"
+	InboxBreakdownDMs                   = "dms"
+	InboxBreakdownMentions              = "mentions"
+	InboxBreakdownStarredMessages       = "starredMessages"
+	InboxBreakdownStarredMessagesCapped = "starredMessagesCapped"
+
+	// InboxCategoryNotifications is the SSE hint category emitted when a user
+	// acknowledges one or all bell notifications (design §5.2).
+	InboxCategoryNotifications = "notifications"
 
 	// InboxState* are the valid values for InboxCategory.State.
 	InboxStateOK          = "ok"
@@ -61,8 +83,8 @@ const (
 	InboxChatFilterDMs      = "dms"
 	InboxChatFilterMentions = "mentions"
 
-	// InboxApprovalKindPendingSecret is the kind value for pending user-scope secrets.
-	InboxApprovalKindPendingSecret = "pending_secret"
+	// InboxPendingSecretKind is the kind value for pending user-scope secrets.
+	InboxPendingSecretKind = "pending_secret"
 )
 
 // InboxSummaryResponse is the body of GET /api/v1/users/me/inbox/summary.
@@ -84,6 +106,16 @@ type InboxCategory struct {
 	Previews          []any          `json:"previews"`
 	AgentIDs          []string       `json:"agentIds,omitempty"`
 	Breakdown         map[string]int `json:"breakdown,omitempty"`
+	// NextExpiresAt is the earliest expiry among the items counted, when the
+	// category's items expire (pending_secrets, agent_secrets). It lets
+	// previews=0 clients schedule expiry refreshes without fetching previews.
+	NextExpiresAt *time.Time `json:"nextExpiresAt,omitempty"`
+
+	// projectIDSet is an internal, non-serialized set of distinct non-empty
+	// project IDs over the category's counted items, used by buildInboxSummary
+	// to compute cross-category project unions (e.g. secretsProjects) without
+	// extra store queries.
+	projectIDSet map[string]struct{} `json:"-"`
 }
 
 // MarshalJSON preserves a non-nil empty AgentIDs slice as `"agentIds": []`
@@ -104,9 +136,9 @@ func (c InboxCategory) MarshalJSON() ([]byte, error) {
 	return json.Marshal(alias(c))
 }
 
-// InboxApprovalPreview is one preview item in the "approvals" category.
+// InboxPendingSecretPreview is one preview item in the "pending_secrets" category.
 // Never contains secret values or ValueRef.
-type InboxApprovalPreview struct {
+type InboxPendingSecretPreview struct {
 	ID               string    `json:"id"`
 	Kind             string    `json:"kind"`
 	ProjectID        string    `json:"projectId"`
@@ -192,13 +224,48 @@ type inboxSourceEntry struct {
 	run inboxSourceFunc
 }
 
-// publishInboxHint emits a content-free invalidation hint on user.<userID>.inbox
-// when the web.inbox_dashboard experiment is enabled.
+// publishInboxHint emits an inbox invalidation hint on user.<userID>.inbox
+// when the web.inbox_dashboard experiment is enabled. Owner waiting hints carry
+// agentId and activity; project-member waiting hints are content-free
+// ({category:"waiting"}) so members without read access to a specific agent
+// never learn agent IDs or activity transitions.
 func (s *Server) publishInboxHint(ctx context.Context, userID string, hint InboxHint) {
 	if userID == "" || !s.experimentEnabled(experiments.InboxDashboard) {
 		return
 	}
 	s.events.PublishUserInboxHint(ctx, userID, hint)
+}
+
+// inboxWaitingHintRecipients returns the deduplicated user IDs that should
+// receive waiting inbox invalidation hints for an agent: its owner (if set)
+// plus all members of projectID, so teammates whose Agents Waiting count
+// includes the agent refresh live (ptone/scion#9300).
+func (s *Server) inboxWaitingHintRecipients(ctx context.Context, projectID, ownerID string) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(uid string) {
+		if uid == "" {
+			return
+		}
+		if _, ok := seen[uid]; ok {
+			return
+		}
+		seen[uid] = struct{}{}
+		out = append(out, uid)
+	}
+	add(ownerID)
+	if projectID != "" && s.store != nil {
+		lctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		defer cancel()
+		if members, err := s.store.ListProjectMembers(lctx, projectID); err == nil {
+			for _, m := range members {
+				if m != nil {
+					add(m.UserID)
+				}
+			}
+		}
+	}
+	return out
 }
 
 // handleUserMeInboxSummary serves GET /api/v1/users/me/inbox/summary.
@@ -306,10 +373,12 @@ func (s *Server) inboxSources() []inboxSourceEntry {
 		return s.inboxSourcesForTest
 	}
 	return []inboxSourceEntry{
-		{key: InboxCategoryApprovals, run: s.inboxApprovalsCategory},
+		{key: InboxCategoryPendingSecrets, run: s.inboxPendingSecretsCategory},
+		{key: InboxCategoryAgentSecrets, run: s.inboxAgentSecretsCategory},
+		{key: InboxCategoryAgentExecutions, run: s.inboxAgentExecutionsCategory},
 		{key: InboxCategoryWaiting, run: s.inboxWaitingCategory},
-		{key: InboxCategoryReviews, run: inboxDisabledCategory("/artifacts?review_pending=1&owner=me")},
-		{key: InboxCategoryChat, run: inboxDisabledCategory("/chat?filter=unread")},
+		{key: InboxCategoryReviews, run: s.inboxReviewsCategory},
+		{key: InboxCategoryChat, run: s.inboxChatCategory},
 		{key: InboxCategoryDecisions, run: s.inboxDecisionsCategory},
 	}
 }
@@ -320,7 +389,7 @@ func inboxDisabledCategory(href string) inboxSourceFunc {
 			State:             InboxStateDisabled,
 			Count:             0,
 			Capped:            false,
-			CountsTowardTotal: true,
+			CountsTowardTotal: false,
 			Href:              href,
 			Previews:          []any{},
 		}
@@ -333,7 +402,7 @@ func (s *Server) buildInboxSummary(ctx context.Context, v inboxViewer, previews 
 	ctx, cancel := context.WithTimeout(ctx, s.chatSearchTimeout())
 	defer cancel()
 
-	categories := make(map[string]InboxCategory, 5)
+	categories := make(map[string]InboxCategory, 7)
 	for _, src := range s.inboxSources() {
 		cctx, ccancel := context.WithTimeout(ctx, inboxCategoryTimeout)
 		cat := src.run(cctx, v, previews, chatFilter)
@@ -342,6 +411,27 @@ func (s *Server) buildInboxSummary(ctx context.Context, v inboxViewer, previews 
 			cat.Previews = []any{}
 		}
 		categories[src.key] = cat
+	}
+
+	if asCat, ok := categories[InboxCategoryAgentSecrets]; ok && asCat.State == InboxStateOK {
+		union := make(map[string]struct{}, len(asCat.projectIDSet))
+		for pid := range asCat.projectIDSet {
+			if pid != "" {
+				union[pid] = struct{}{}
+			}
+		}
+		if psCat, ok := categories[InboxCategoryPendingSecrets]; ok && psCat.State == InboxStateOK {
+			for pid := range psCat.projectIDSet {
+				if pid != "" {
+					union[pid] = struct{}{}
+				}
+			}
+		}
+		if asCat.Breakdown == nil {
+			asCat.Breakdown = make(map[string]int, 1)
+		}
+		asCat.Breakdown[InboxBreakdownSecretsProjects] = len(union)
+		categories[InboxCategoryAgentSecrets] = asCat
 	}
 
 	total, totalCapped := sumInboxCounted(categories)
@@ -372,14 +462,14 @@ func inboxCategoryErrorCode(ctx context.Context, err error) string {
 	return InboxErrorInternal
 }
 
-func (s *Server) inboxApprovalsCategory(ctx context.Context, v inboxViewer, previews int, _ string) InboxCategory {
+func (s *Server) inboxPendingSecretsCategory(ctx context.Context, v inboxViewer, previews int, _ string) InboxCategory {
 	const href = "/profile/secrets"
 	if v.token != nil {
 		return InboxCategory{
 			State:             InboxStateUnavailable,
 			Count:             0,
 			Capped:            false,
-			CountsTowardTotal: true,
+			CountsTowardTotal: false,
 			Href:              href,
 			Previews:          []any{},
 		}
@@ -389,14 +479,14 @@ func (s *Server) inboxApprovalsCategory(ctx context.Context, v inboxViewer, prev
 	if err != nil {
 		code := inboxCategoryErrorCode(ctx, err)
 		slog.Warn("inbox summary: category source failed",
-			"category", InboxCategoryApprovals,
+			"category", InboxCategoryPendingSecrets,
 			"error_code", code,
 			"error", err)
 		return InboxCategory{
 			State:             InboxStateError,
 			Count:             0,
 			Capped:            false,
-			CountsTowardTotal: true,
+			CountsTowardTotal: false,
 			Href:              href,
 			ErrorCode:         code,
 			Previews:          []any{},
@@ -422,6 +512,27 @@ func (s *Server) inboxApprovalsCategory(ctx context.Context, v inboxViewer, prev
 		return live[i].ID < live[j].ID
 	})
 
+	seenAgents := make(map[string]struct{}, len(live))
+	seenProjects := make(map[string]struct{}, len(live))
+	for _, p := range live {
+		agentKey := p.AgentID
+		if agentKey == "" {
+			agentKey = p.AgentSlug
+		}
+		if agentKey != "" {
+			seenAgents[agentKey] = struct{}{}
+		}
+		if p.ProjectID != "" {
+			seenProjects[p.ProjectID] = struct{}{}
+		}
+	}
+
+	var nextExpiresAt *time.Time
+	if len(live) > 0 && !live[0].ExpiresAt.IsZero() {
+		t := live[0].ExpiresAt.UTC()
+		nextExpiresAt = &t
+	}
+
 	capN := previews
 	if capN > len(live) {
 		capN = len(live)
@@ -429,9 +540,9 @@ func (s *Server) inboxApprovalsCategory(ctx context.Context, v inboxViewer, prev
 	items := make([]any, 0, capN)
 	for i := 0; i < capN; i++ {
 		p := live[i]
-		items = append(items, InboxApprovalPreview{
+		items = append(items, InboxPendingSecretPreview{
 			ID:               p.ID,
-			Kind:             InboxApprovalKindPendingSecret,
+			Kind:             InboxPendingSecretKind,
 			ProjectID:        p.ProjectID,
 			ProjectName:      p.ProjectName,
 			CreatedAt:        p.Created,
@@ -452,6 +563,12 @@ func (s *Server) inboxApprovalsCategory(ctx context.Context, v inboxViewer, prev
 		CountsTowardTotal: true,
 		Href:              href,
 		Previews:          items,
+		Breakdown: map[string]int{
+			InboxBreakdownAgents:   len(seenAgents),
+			InboxBreakdownProjects: len(seenProjects),
+		},
+		NextExpiresAt: nextExpiresAt,
+		projectIDSet:  seenProjects,
 	}
 }
 
@@ -472,23 +589,84 @@ func inboxAgentDetailHref(agentID string) string {
 	return "/agents/" + agentID
 }
 
+func (s *Server) waitingLimit() int {
+	if s.inboxWaitingLimitForTest > 0 {
+		return s.inboxWaitingLimitForTest
+	}
+	return inboxWaitingLimit
+}
+
 func (s *Server) inboxWaitingCategory(ctx context.Context, v inboxViewer, previews int, _ string) InboxCategory {
-	const href = "/agents"
+	const href = "/agents?q=activity%3Awaiting_for_input"
+	if v.token != nil && !v.token.Ceiling().Allows("agent.list") {
+		return InboxCategory{
+			State:             InboxStateUnavailable,
+			Count:             0,
+			Capped:            false,
+			CountsTowardTotal: false,
+			Href:              href,
+			Previews:          []any{},
+		}
+	}
+	limit := s.waitingLimit()
+
+	scopeResult, err := s.authzService.ResolveListScopes(ctx, v.user, "agent.list")
+	if err != nil {
+		code := inboxCategoryErrorCode(ctx, err)
+		slog.Warn("inbox summary: category source failed",
+			"category", InboxCategoryWaiting,
+			"error_code", code,
+			"error", err)
+		return InboxCategory{
+			State:             InboxStateError,
+			Count:             0,
+			Capped:            false,
+			CountsTowardTotal: false,
+			Href:              href,
+			ErrorCode:         code,
+			Previews:          []any{},
+		}
+	}
+	if scopeResult.Scopes.IsNone() {
+		return InboxCategory{
+			State:             InboxStateOK,
+			Count:             0,
+			Capped:            false,
+			CountsTowardTotal: true,
+			Href:              href,
+			Previews:          []any{},
+			AgentIDs:          []string{},
+			Breakdown: map[string]int{
+				InboxBreakdownProjects: 0,
+			},
+		}
+	}
 
 	filter := store.AgentFilter{
-		OwnerID:  v.userID,
-		Phase:    string(state.PhaseRunning),
 		Activity: string(state.ActivityWaitingForInput),
 	}
+	if !scopeResult.Scopes.IsAll() {
+		filter.AuthorizedProjectIDs = canonicalizeStringSlice(scopeResult.Scopes.ProjectIDs())
+	}
+	if len(scopeResult.ExcludedProjectIDs) > 0 {
+		filter.ExcludedProjectIDs = canonicalizeStringSlice(append([]string{}, scopeResult.ExcludedProjectIDs...))
+	}
+	// Defence in depth behind ResolveListScopes's applyCredentialCaveats:
+	// pin project-bounded tokens to their boundary project in SQL as well.
 	if v.token != nil {
 		if boundaryProject := tokenBoundaryProject(v.token); boundaryProject != "" {
 			filter.ProjectID = boundaryProject
 		}
 	}
 
+	// Request oldest-updated (COALESCE(last_activity_event, updated) ASC) so
+	// when a caller has more than `limit` waiting agents, the window keeps the
+	// longest-waiting agents rather than dropping them under created DESC.
 	res, err := s.store.ListAgents(ctx, filter, store.ListOptions{
-		Limit:          inboxWaitingLimit,
+		Limit:          limit,
 		SkipTotalCount: true,
+		SortBy:         agentsort.Updated,
+		SortDir:        agentsort.Asc,
 	})
 	if err != nil {
 		code := inboxCategoryErrorCode(ctx, err)
@@ -500,27 +678,49 @@ func (s *Server) inboxWaitingCategory(ctx context.Context, v inboxViewer, previe
 			State:             InboxStateError,
 			Count:             0,
 			Capped:            false,
-			CountsTowardTotal: true,
+			CountsTowardTotal: false,
 			Href:              href,
 			ErrorCode:         code,
 			Previews:          []any{},
 		}
 	}
 
-	capped := len(res.Items) >= inboxWaitingLimit
+	// Capped is computed on the pre-read-filter window, so if unreadable rows
+	// are dropped by readableAgentRows below it remains a conservative lower-
+	// bound signal ("N+ agents waiting").
+	capped := len(res.Items) >= limit
 
-	var matched []store.Agent
+	// Defence in depth behind ResolveListScopes's applyCredentialCaveats:
+	// re-verify each row's project against the token's inbox:read self-scope.
+	var candidates []store.Agent
 	if v.token != nil {
 		scopeCheck := s.newSelfScopeCheck(ctx, v.token, permInboxRead)
-		matched = make([]store.Agent, 0, len(res.Items))
+		candidates = make([]store.Agent, 0, len(res.Items))
 		for _, a := range res.Items {
-			if scopeCheck.allows(a.ProjectID) {
-				matched = append(matched, a)
+			if scopeCheck.Allows(a.ProjectID) {
+				candidates = append(candidates, a)
 			}
 		}
 	} else {
-		// Copy before sorting in place so callers sharing the slice are unaffected.
-		matched = append([]store.Agent(nil), res.Items...)
+		candidates = res.Items
+	}
+
+	matched, err := s.readableAgentRows(ctx, v.user, candidates)
+	if err != nil {
+		code := inboxCategoryErrorCode(ctx, err)
+		slog.Warn("inbox summary: category source failed",
+			"category", InboxCategoryWaiting,
+			"error_code", code,
+			"error", err)
+		return InboxCategory{
+			State:             InboxStateError,
+			Count:             0,
+			Capped:            false,
+			CountsTowardTotal: false,
+			Href:              href,
+			ErrorCode:         code,
+			Previews:          []any{},
+		}
 	}
 
 	sort.Slice(matched, func(i, j int) bool {
@@ -534,9 +734,13 @@ func (s *Server) inboxWaitingCategory(ctx context.Context, v inboxViewer, previe
 		return matched[i].ID < matched[j].ID
 	})
 
+	seenProjects := make(map[string]struct{}, len(matched))
 	agentIDs := make([]string, len(matched))
 	for i, a := range matched {
 		agentIDs[i] = a.ID
+		if a.ProjectID != "" {
+			seenProjects[a.ProjectID] = struct{}{}
+		}
 	}
 
 	capN := previews
@@ -597,6 +801,9 @@ func (s *Server) inboxWaitingCategory(ctx context.Context, v inboxViewer, previe
 		Href:              href,
 		Previews:          items,
 		AgentIDs:          agentIDs,
+		Breakdown: map[string]int{
+			InboxBreakdownProjects: len(seenProjects),
+		},
 	}
 }
 
@@ -610,7 +817,7 @@ func inboxDecisionPromptHref(set *decisionScopeSet, item classifiedOpenPrompt) s
 		if item.promptAvail && p.MessageID != "" {
 			return starDMPermalink(p.ChatKey, p.MessageID)
 		}
-		return "/chat/dm/" + strings.ReplaceAll(url.PathEscape(p.ChatKey), ":", "%3A")
+		return chatDMWebPath(p.ChatKey)
 	}
 	if p.ProjectID == "" {
 		return fallback
@@ -618,7 +825,7 @@ func inboxDecisionPromptHref(set *decisionScopeSet, item classifiedOpenPrompt) s
 	if item.promptAvail && p.MessageID != "" {
 		return starPermalink(p.ProjectID, p.ChatKey, p.MessageID)
 	}
-	return "/chat/space/" + url.PathEscape(p.ProjectID) + "/thread/" + url.PathEscape(p.ChatKey)
+	return chatThreadWebPath(p.ProjectID, p.ChatKey)
 }
 
 func (s *Server) inboxDecisionsCategory(ctx context.Context, v inboxViewer, previews int, _ string) InboxCategory {
@@ -628,7 +835,7 @@ func (s *Server) inboxDecisionsCategory(ctx context.Context, v inboxViewer, prev
 			State:             InboxStateDisabled,
 			Count:             0,
 			Capped:            false,
-			CountsTowardTotal: true,
+			CountsTowardTotal: false,
 			Href:              href,
 			Previews:          []any{},
 		}
@@ -645,7 +852,7 @@ func (s *Server) inboxDecisionsCategory(ctx context.Context, v inboxViewer, prev
 			State:             InboxStateError,
 			Count:             0,
 			Capped:            false,
-			CountsTowardTotal: true,
+			CountsTowardTotal: false,
 			Href:              href,
 			ErrorCode:         code,
 			Previews:          []any{},
@@ -716,5 +923,9 @@ func (s *Server) inboxDecisionsCategory(ctx context.Context, v inboxViewer, prev
 		CountsTowardTotal: true,
 		Href:              href,
 		Previews:          items,
+		Breakdown: map[string]int{
+			InboxBreakdownAgents:   res.agents,
+			InboxBreakdownProjects: res.projects,
+		},
 	}
 }

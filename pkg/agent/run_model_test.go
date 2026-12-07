@@ -170,6 +170,74 @@ func TestResolveEffectiveModel(t *testing.T) {
 	}
 }
 
+func TestResolveEffectiveModelWithLevel_AndFillBrokerThinkingLevel(t *testing.T) {
+	intPtr := func(v int) *int { return &v }
+
+	t.Run("builtin antigravity alias resolves model and level", func(t *testing.T) {
+		model, lvl := resolveEffectiveModelWithLevel("xl", nil, nil, nil, "antigravity")
+		if model != "gemini-4-neon" {
+			t.Fatalf("model = %q, want gemini-4-neon", model)
+		}
+		if lvl == nil || *lvl != 75 {
+			t.Fatalf("level = %v, want 75", lvl)
+		}
+	})
+
+	t.Run("on-disk aliases without levels do not borrow builtin levels (pairing rule)", func(t *testing.T) {
+		hcAliases := map[string]string{"extra-large": "gemini-4-neon-high"}
+		model, lvl := resolveEffectiveModelWithLevel("xl", nil, hcAliases, nil, "antigravity")
+		if model != "gemini-4-neon-high" {
+			t.Fatalf("model = %q, want gemini-4-neon-high", model)
+		}
+		if lvl != nil {
+			t.Fatalf("level = %d, want nil", *lvl)
+		}
+	})
+
+	t.Run("on-disk aliases paired with on-disk levels", func(t *testing.T) {
+		hcAliases := map[string]string{"extra-large": "custom-neon"}
+		hcLevels := map[string]int{"extra-large": 80}
+		model, lvl := resolveEffectiveModelWithLevel("xl", nil, hcAliases, hcLevels, "antigravity")
+		if model != "custom-neon" {
+			t.Fatalf("model = %q, want custom-neon", model)
+		}
+		if lvl == nil || *lvl != 80 {
+			t.Fatalf("level = %v, want 80", lvl)
+		}
+	})
+
+	t.Run("concrete model returns nil level", func(t *testing.T) {
+		model, lvl := resolveEffectiveModelWithLevel("gemini-4-neon", nil, nil, nil, "antigravity")
+		if model != "gemini-4-neon" || lvl != nil {
+			t.Fatalf("got (%q, %v), want (gemini-4-neon, nil)", model, lvl)
+		}
+	})
+
+	t.Run("fillBrokerThinkingLevelEnv fills when empty", func(t *testing.T) {
+		env := map[string]string{}
+		fillBrokerThinkingLevelEnv(env, nil, intPtr(75))
+		if env["SCION_THINKING_LEVEL"] != "75" {
+			t.Fatalf("SCION_THINKING_LEVEL = %q, want 75", env["SCION_THINKING_LEVEL"])
+		}
+	})
+
+	t.Run("fillBrokerThinkingLevelEnv never overrides hub-sent SCION_THINKING_LEVEL", func(t *testing.T) {
+		env := map[string]string{"SCION_THINKING_LEVEL": "25"}
+		fillBrokerThinkingLevelEnv(env, &api.ScionConfig{ThinkingLevel: intPtr(50)}, intPtr(75))
+		if env["SCION_THINKING_LEVEL"] != "25" {
+			t.Fatalf("SCION_THINKING_LEVEL = %q, want 25 (hub-sent must win)", env["SCION_THINKING_LEVEL"])
+		}
+	})
+
+	t.Run("fillBrokerThinkingLevelEnv keeps finalScionCfg.ThinkingLevel over alias floor", func(t *testing.T) {
+		env := map[string]string{}
+		fillBrokerThinkingLevelEnv(env, &api.ScionConfig{ThinkingLevel: intPtr(50)}, intPtr(75))
+		if env["SCION_THINKING_LEVEL"] != "50" {
+			t.Fatalf("SCION_THINKING_LEVEL = %q, want 50", env["SCION_THINKING_LEVEL"])
+		}
+	})
+}
+
 func TestModelCommandArgs(t *testing.T) {
 	if got := modelCommandArgs("", []string{"--x"}); len(got) != 1 || got[0] != "--x" {
 		t.Errorf("empty model: got %v, want [--x]", got)
@@ -186,11 +254,12 @@ func TestModelCommandArgs(t *testing.T) {
 	}
 }
 
-// TestHarnessArgvModelMatchesSCIONModel: for claude, codex and gemini, the
-// --model value in the harness command line equals SCION_MODEL, including
-// when the broker's own config carries a different (default) model.
+// TestHarnessArgvModelMatchesSCIONModel: for claude, codex, gemini-cli and
+// antigravity, the --model value in the harness command line equals
+// SCION_MODEL, including when the broker's own config carries a different
+// (default) model.
 func TestHarnessArgvModelMatchesSCIONModel(t *testing.T) {
-	for _, name := range []string{"claude", "codex", "gemini-cli"} {
+	for _, name := range []string{"claude", "codex", "gemini-cli", "antigravity"} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
 			if err := config.SeedHarnessConfigFromDir(dir, harnessesEmbed.FS, name, false); err != nil {
@@ -250,7 +319,9 @@ func argvModel(argv []string) (string, bool) {
 
 // modelTestHC is a project harness-config whose own model (the broker's
 // harness-config default) differs from every hub-resolved model below.
-const modelTestHC = policyTestDecl + "model: broker-default-model\nmodel_aliases:\n  large: hc-large-model\n"
+// It uses a non-generic declarative CLI with command.base so --model is passed
+// on argv (generic/shell harnesses do not take --model).
+const modelTestHC = "harness: custom-cli\nimage: scion-base:test\nuser: scion\ncommand:\n  base: [\"custom-cli\"]\nmodel: broker-default-model\nmodel_aliases:\n  large: hc-large-model\n"
 
 // TestStart_ArgvModelAndSCIONModelAgree runs Start and captures the
 // runtime.RunConfig it launches: the harness argv --model (CommandArgs) and
@@ -331,6 +402,113 @@ func TestStart_ArgvModelAndSCIONModelAgree(t *testing.T) {
 				if stored.Model == tc.want {
 					t.Errorf("scion-agent.json model = %q: the effective model was persisted", stored.Model)
 				}
+			}
+		})
+	}
+}
+
+// TestStart_AntigravityDefaultModelAndPrecedence guards ptone/scion#9679:
+// starting an Antigravity agent with the embedded harness-config passes
+// --model <medium alias> on argv even when no --model is supplied, while an
+// explicit model (SCION_MODEL) still wins over template and harness defaults.
+func TestStart_AntigravityDefaultModelAndPrecedence(t *testing.T) {
+	wantMedium := builtinAlias(t, "antigravity", "medium")
+	wantLarge := builtinAlias(t, "antigravity", "large")
+
+	cases := []struct {
+		name      string
+		env       map[string]string
+		template  string
+		wantModel string
+	}{
+		{
+			name:      "default passes medium alias via --model",
+			wantModel: wantMedium,
+		},
+		{
+			name:      "explicit SCION_MODEL alias wins over default",
+			env:       map[string]string{"SCION_MODEL": "large"},
+			wantModel: wantLarge,
+		},
+		{
+			name:      "explicit SCION_MODEL concrete ID wins over default",
+			env:       map[string]string{"SCION_MODEL": "gemini-custom-model"},
+			wantModel: "gemini-custom-model",
+		},
+		{
+			name:      "template model wins over harness default",
+			template:  "model: large\n",
+			wantModel: wantLarge,
+		},
+		{
+			name:      "explicit SCION_MODEL wins over template model",
+			env:       map[string]string{"SCION_MODEL": "gemini-explicit-model"},
+			template:  "model: large\n",
+			wantModel: "gemini-explicit-model",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newPolicyTestEnv(t)
+			hcDir := filepath.Join(e.scion, "harness-configs", "antigravity")
+			if err := config.SeedHarnessConfigFromDir(hcDir, harnessesEmbed.FS, "antigravity", false); err != nil {
+				t.Fatalf("SeedHarnessConfigFromDir(antigravity): %v", err)
+			}
+			tplName := ""
+			if tc.template != "" {
+				tplName = "custom-tpl"
+				tplDir := filepath.Join(e.scion, "templates", tplName)
+				if err := os.MkdirAll(tplDir, 0755); err != nil {
+					t.Fatalf("mkdir template: %v", err)
+				}
+				if err := os.WriteFile(filepath.Join(tplDir, "scion-agent.yaml"), []byte(tc.template), 0644); err != nil {
+					t.Fatalf("write scion-agent.yaml: %v", err)
+				}
+			}
+
+			var runCfg runtime.RunConfig
+			runs := 0
+			mgr := NewManager(&runtime.MockRuntime{
+				ListFunc: func(ctx context.Context, labelFilter map[string]string) ([]api.AgentInfo, error) {
+					return []api.AgentInfo{}, nil
+				},
+				RunFunc: func(ctx context.Context, cfg runtime.RunConfig) (string, error) {
+					runs++
+					runCfg = cfg
+					return "mock-id", nil
+				},
+			})
+			env := map[string]string{}
+			for k, v := range tc.env {
+				env[k] = v
+			}
+			if _, err := mgr.Start(context.Background(), api.StartOptions{
+				Name:          "agy-model-agent",
+				ProjectPath:   e.scion,
+				HarnessConfig: "antigravity",
+				Template:      tplName,
+				NoAuth:        true,
+				Env:           env,
+			}); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			if runs != 1 {
+				t.Fatalf("runtime Run called %d times, want 1", runs)
+			}
+			gotArgv, ok := argvModel(runCfg.CommandArgs)
+			if !ok {
+				t.Fatalf("no single --model in CommandArgs %v", runCfg.CommandArgs)
+			}
+			gotEnv := ""
+			for _, kv := range runCfg.Env {
+				if v, ok := strings.CutPrefix(kv, "SCION_MODEL="); ok {
+					gotEnv = v
+				}
+			}
+			if gotArgv != tc.wantModel || gotEnv != tc.wantModel {
+				t.Errorf("argv --model = %q, SCION_MODEL = %q; want both %q (CommandArgs=%v)",
+					gotArgv, gotEnv, tc.wantModel, runCfg.CommandArgs)
 			}
 		})
 	}

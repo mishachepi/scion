@@ -22,6 +22,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/GoogleCloudPlatform/scion/pkg/observability/txdiag"
 )
 
 // MaxBlobBatch bounds the digests one MarkBlobs call binds, below every
@@ -64,11 +66,20 @@ func (s *sqlStore) MarkBlobs(ctx context.Context, blobs []BlobMark, now time.Tim
 		args = append(args, b.Digest)
 	}
 	in := strings.TrimSuffix(strings.Repeat("?, ", len(blobs)), ", ")
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := txdiag.BeginTx(ctx, s.db, nil)
 	if err != nil {
 		return fmt.Errorf("artifacts: begin mark: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+	if s.dialect == dialectSQLite {
+		// Acquire SQLite's RESERVED write lock before the SELECT so concurrent
+		// writers wait via busy_timeout instead of failing immediately with
+		// SQLITE_BUSY on a DEFERRED SHARED->RESERVED upgrade, while keeping
+		// the reference check and mark writes atomic.
+		if _, err := tx.ExecContext(ctx, `UPDATE artifact_blob SET sha256 = sha256 WHERE sha256 = ?`, ""); err != nil {
+			return fmt.Errorf("artifacts: lock blobs: %w", err)
+		}
+	}
 	rows, err := tx.QueryContext(ctx, s.rebind(`SELECT DISTINCT f.sha256 FROM `+blobReferencedFrom+
 		` AND f.sha256 IN (`+in+`)`), args...)
 	if err != nil {
@@ -205,7 +216,7 @@ func (e *blobDeleteError) Unwrap() error { return e.err }
 // marked unreferenced since at or before cutoff, untouched since cutoff (a
 // writer touches before it uploads) and unreferenced.
 func (s *sqlStore) reclaimOne(ctx context.Context, digest string, cutoff any, del func(string, int64) error) (bool, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := txdiag.BeginTx(ctx, s.db, nil)
 	if err != nil {
 		return false, fmt.Errorf("artifacts: begin reclaim: %w", err)
 	}

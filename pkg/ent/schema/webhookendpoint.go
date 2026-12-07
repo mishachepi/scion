@@ -61,12 +61,36 @@ func (WebhookEndpoint) Fields() []ent.Field {
 		field.String("owner_credential_kind").
 			NotEmpty().
 			Immutable(),
+		field.String("auth_mode").
+			Default("hmac"),
+		field.Bool("allow_project_agents").
+			Default(false),
+		field.Int("max_body_bytes").
+			Default(65536),
+		field.Int("rate_per_second").
+			Default(0),
+		field.Int("rate_burst").
+			Default(0),
+		field.Int("replay_window_seconds").
+			Default(300),
 		field.Int("secret_version").
+			Default(1),
+		field.Time("secret_rotated_at").
+			Optional().
+			Nillable(),
+		field.Int("config_version").
 			Default(1),
 		field.String("signature_mode").
 			Default("scion_v1"),
+		field.Text("routing_hints").
+			Default(""),
 		field.String("status").
 			Default("active"),
+		field.UUID("bound_agent_id", uuid.UUID{}).
+			Optional().
+			Nillable(),
+		field.String("bound_lifetime").
+			Default(""),
 		field.String("created_by").
 			Optional(),
 		field.Time("last_received_at").
@@ -90,6 +114,7 @@ func (WebhookEndpoint) Indexes() []ent.Index {
 	return []ent.Index{
 		index.Fields("project_id", "name").
 			Unique(),
+		index.Fields("project_id", "bound_agent_id"),
 	}
 }
 

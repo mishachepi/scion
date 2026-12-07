@@ -104,9 +104,8 @@ func TestIsZeroSettingScalar(t *testing.T) {
 	}
 }
 
-// TestLoadGlobalConfig_ServerEnvBeatsSettingsFile backs the file-tier
-// env_values in_effect=true claim: the loader layers SCION_SERVER_* above
-// settings.yaml, so the environment value is the one the hub runs with.
+// TestLoadGlobalConfig_ServerEnvBeatsSettingsFile checks that Layer-0
+// SCION_SERVER_* overrides settings.yaml while Layer-1 SCION_SERVER_* does not.
 func TestLoadGlobalConfig_ServerEnvBeatsSettingsFile(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -116,6 +115,8 @@ func TestLoadGlobalConfig_ServerEnvBeatsSettingsFile(t *testing.T) {
 	}
 	settings := `schema_version: "1"
 server:
+  hub:
+    host: 127.0.0.1
   auth:
     authorized_domains:
       - saved.example
@@ -132,13 +133,17 @@ server:
 		t.Fatalf("without env: authorized domains = %v, want %v (settings file not read)", got, want)
 	}
 
+	t.Setenv("SCION_SERVER_HUB_HOST", "0.0.0.0")
 	t.Setenv("SCION_SERVER_AUTH_AUTHORIZEDDOMAINS", "env-a.example,env-b.example")
 	cfg, err = LoadGlobalConfig("")
 	if err != nil {
 		t.Fatalf("LoadGlobalConfig: %v", err)
 	}
-	if got, want := cfg.Auth.AuthorizedDomains, []string{"env-a.example", "env-b.example"}; !reflect.DeepEqual(got, want) {
-		t.Errorf("with env: authorized domains = %v, want %v", got, want)
+	if cfg.Hub.Host != "0.0.0.0" {
+		t.Errorf("with Layer-0 env: host = %q, want 0.0.0.0", cfg.Hub.Host)
+	}
+	if got, want := cfg.Auth.AuthorizedDomains, []string{"saved.example"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("with Layer-1 env: authorized domains = %v, want %v (Layer-1 SCION_SERVER_* ignored)", got, want)
 	}
 }
 
@@ -177,11 +182,32 @@ func TestDecodeSettingsKey_SplitsCommaSeparatedListEnv(t *testing.T) {
 // merge itself holds for the key (LoadBootstrapKoanf().Get, read directly, so
 // the bootstrap side does not go through DecodeSettingsKey). The keys the
 // bootstrap splits (commaSplitKoanfKeys) give two entries; the others keep
-// the single string, in both.
+// the single string, in both. For keys loaded into GlobalConfig at startup,
+// LoadGlobalConfig must agree as well.
 func TestDecodeSettingsKey_ListEnvMatchesBootstrapMerge(t *testing.T) {
 	split := map[string]bool{}
 	for _, k := range commaSplitKoanfKeys {
 		split[k] = true
+	}
+	intListToStrings := func(in []int) []string {
+		out := make([]string, len(in))
+		for i, v := range in {
+			out[i] = fmt.Sprint(v)
+		}
+		return out
+	}
+	startupListGetters := map[string]func(*GlobalConfig) []string{
+		"server.hub.admin_emails":                  func(gc *GlobalConfig) []string { return gc.Hub.AdminEmails },
+		"server.auth.authorized_domains":           func(gc *GlobalConfig) []string { return gc.Auth.AuthorizedDomains },
+		"server.hub.conduit.peer_service_accounts": func(gc *GlobalConfig) []string { return gc.Hub.Conduit.PeerServiceAccounts },
+		"server.hub.conduit.tcp_allowed_ports":     func(gc *GlobalConfig) []string { return intListToStrings(gc.Hub.Conduit.TCPAllowedPorts) },
+		"server.hub.conduit.deny_ports":            func(gc *GlobalConfig) []string { return intListToStrings(gc.Hub.Conduit.DenyPorts) },
+		"server.hub.cors.allowed_origins":          func(gc *GlobalConfig) []string { return gc.Hub.CORSAllowedOrigins },
+		"server.hub.cors.allowed_methods":          func(gc *GlobalConfig) []string { return gc.Hub.CORSAllowedMethods },
+		"server.hub.cors.allowed_headers":          func(gc *GlobalConfig) []string { return gc.Hub.CORSAllowedHeaders },
+		"server.broker.cors.allowed_origins":       func(gc *GlobalConfig) []string { return gc.RuntimeBroker.CORSAllowedOrigins },
+		"server.broker.cors.allowed_methods":       func(gc *GlobalConfig) []string { return gc.RuntimeBroker.CORSAllowedMethods },
+		"server.broker.cors.allowed_headers":       func(gc *GlobalConfig) []string { return gc.RuntimeBroker.CORSAllowedHeaders },
 	}
 	var listKeys []ServerEnvEntry
 	for _, e := range ServerEnvEntries() {
@@ -205,20 +231,39 @@ func TestDecodeSettingsKey_ListEnvMatchesBootstrapMerge(t *testing.T) {
 		e := e
 		t.Run(e.Path, func(t *testing.T) {
 			t.Setenv("HOME", t.TempDir())
-			t.Setenv(e.Canonical, "8081,8082")
-			envK := LoadEnvKoanf()
-			vs, err := DecodeSettingsKey(envK, e.Path)
+			if IsLayer0Key(e.Path) {
+				t.Setenv(e.Canonical, "8081,8082")
+				envK := LoadEnvKoanf()
+				vs, err := DecodeSettingsKey(envK, e.Path)
+				if err != nil {
+					t.Fatalf("decode from the env layer: %v", err)
+				}
+				got, err := FlattenSettingsJSON(vs)
+				if err != nil {
+					t.Fatal(err)
+				}
+				list, ok := got[e.Path].([]any)
+				if !ok {
+					t.Fatalf("decoded value %#v is not a list", got[e.Path])
+				}
+				if len(list) == 0 {
+					t.Fatalf("decoded list for %s is empty", e.Path)
+				}
+				return
+			}
+			seedName := seedEnvNameFor(e, e.Canonical)
+			t.Setenv(seedName, "8081,8082")
+			seedK := LoadSeedEnvKoanf()
+			vs, err := DecodeSettingsKey(seedK, e.Path)
 			if err != nil {
-				t.Fatalf("decode from the env layer: %v", err)
+				t.Fatalf("decode from the seed layer: %v", err)
 			}
 			got, err := FlattenSettingsJSON(vs)
 			if err != nil {
 				t.Fatal(err)
 			}
-			// The bootstrap merge's own value for the key: a list after its
-			// split, else the raw string (one entry).
 			var want []string
-			switch b := LoadBootstrapKoanf().Get(e.Path).(type) {
+			switch b := LoadServerSeedBootstrapKoanf("", nil).Get(e.Path).(type) {
 			case []any:
 				for _, x := range b {
 					want = append(want, fmt.Sprint(x))
@@ -248,30 +293,147 @@ func TestDecodeSettingsKey_ListEnvMatchesBootstrapMerge(t *testing.T) {
 			if len(list) != wantN {
 				t.Errorf("decoded %d element(s) %#v, want %d", len(list), list, wantN)
 			}
+			if IsLayer0Key(e.Path) {
+				if getStartup, ok := startupListGetters[e.Path]; ok {
+					cfg, err := LoadGlobalConfig("")
+					if err != nil {
+						t.Fatalf("LoadGlobalConfig: %v", err)
+					}
+					startup := getStartup(cfg)
+					if !reflect.DeepEqual(startup, want) {
+						t.Errorf("startup loader entries %#v != bootstrap merge entries %#v", startup, want)
+					}
+				}
+			}
 		})
 	}
 }
 
-// TestDecodeSettingsKey_ReportedTwoDomainCase: the reported case,
-// SCION_SERVER_AUTH_AUTHORIZEDDOMAINS with two comma-separated domains,
-// decodes from the env layer to the two domains, as the hub's settings
-// loader (LoadGlobalConfig) also reads it.
+// TestDecodeSettingsKey_CORSListNormalization verifies that all six CORS list
+// settings apply the same comma splitting, whitespace trimming, and empty-entry
+// dropping across DecodeSettingsKey(LoadEnvKoanf()), LoadBootstrapKoanf(), and
+// LoadGlobalConfig("") (ptone/scion#6076).
+func TestDecodeSettingsKey_CORSListNormalization(t *testing.T) {
+	type corsKey struct {
+		path       string
+		envVar     string
+		fromVS     func(*VersionedSettings) []string
+		fromGlobal func(*GlobalConfig) []string
+	}
+	keys := []corsKey{
+		{
+			path:       "server.hub.cors.allowed_origins",
+			envVar:     "SCION_SERVER_HUB_CORSALLOWEDORIGINS",
+			fromVS:     func(vs *VersionedSettings) []string { return vs.Server.Hub.CORS.AllowedOrigins },
+			fromGlobal: func(gc *GlobalConfig) []string { return gc.Hub.CORSAllowedOrigins },
+		},
+		{
+			path:       "server.hub.cors.allowed_methods",
+			envVar:     "SCION_SERVER_HUB_CORSALLOWEDMETHODS",
+			fromVS:     func(vs *VersionedSettings) []string { return vs.Server.Hub.CORS.AllowedMethods },
+			fromGlobal: func(gc *GlobalConfig) []string { return gc.Hub.CORSAllowedMethods },
+		},
+		{
+			path:       "server.hub.cors.allowed_headers",
+			envVar:     "SCION_SERVER_HUB_CORSALLOWEDHEADERS",
+			fromVS:     func(vs *VersionedSettings) []string { return vs.Server.Hub.CORS.AllowedHeaders },
+			fromGlobal: func(gc *GlobalConfig) []string { return gc.Hub.CORSAllowedHeaders },
+		},
+		{
+			path:       "server.broker.cors.allowed_origins",
+			envVar:     "SCION_SERVER_RUNTIMEBROKER_CORSALLOWEDORIGINS",
+			fromVS:     func(vs *VersionedSettings) []string { return vs.Server.Broker.CORS.AllowedOrigins },
+			fromGlobal: func(gc *GlobalConfig) []string { return gc.RuntimeBroker.CORSAllowedOrigins },
+		},
+		{
+			path:       "server.broker.cors.allowed_methods",
+			envVar:     "SCION_SERVER_RUNTIMEBROKER_CORSALLOWEDMETHODS",
+			fromVS:     func(vs *VersionedSettings) []string { return vs.Server.Broker.CORS.AllowedMethods },
+			fromGlobal: func(gc *GlobalConfig) []string { return gc.RuntimeBroker.CORSAllowedMethods },
+		},
+		{
+			path:       "server.broker.cors.allowed_headers",
+			envVar:     "SCION_SERVER_RUNTIMEBROKER_CORSALLOWEDHEADERS",
+			fromVS:     func(vs *VersionedSettings) []string { return vs.Server.Broker.CORS.AllowedHeaders },
+			fromGlobal: func(gc *GlobalConfig) []string { return gc.RuntimeBroker.CORSAllowedHeaders },
+		},
+	}
+	cases := []struct {
+		name string
+		raw  string
+		want []string
+	}{
+		{
+			name: "comma separated with spaces and empties",
+			raw:  " https://a.example , , https://b.example , ",
+			want: []string{"https://a.example", "https://b.example"},
+		},
+		{
+			name: "single padded entry without comma",
+			raw:  "  https://only.example  ",
+			want: []string{"https://only.example"},
+		},
+		{
+			name: "whitespace only dropped",
+			raw:  "   ",
+			want: []string{},
+		},
+	}
+
+	for _, k := range keys {
+		for _, tc := range cases {
+			t.Run(k.path+"/"+tc.name, func(t *testing.T) {
+				t.Setenv("HOME", t.TempDir())
+				t.Setenv(k.envVar, tc.raw)
+
+				vs, err := DecodeSettingsKey(LoadEnvKoanf(), k.path)
+				if err != nil {
+					t.Fatalf("DecodeSettingsKey: %v", err)
+				}
+				gotEnv := k.fromVS(vs)
+				if gotEnv == nil {
+					gotEnv = []string{}
+				}
+				if !reflect.DeepEqual(gotEnv, tc.want) {
+					t.Errorf("DecodeSettingsKey = %#v, want %#v", gotEnv, tc.want)
+				}
+
+				cfg, err := LoadGlobalConfig("")
+				if err != nil {
+					t.Fatalf("LoadGlobalConfig: %v", err)
+				}
+				gotStartup := k.fromGlobal(cfg)
+				if gotStartup == nil {
+					gotStartup = []string{}
+				}
+				if !reflect.DeepEqual(gotStartup, tc.want) {
+					t.Errorf("LoadGlobalConfig = %#v, want %#v", gotStartup, tc.want)
+				}
+			})
+		}
+	}
+}
+
+// TestDecodeSettingsKey_ReportedTwoDomainCase: SCION_SEED_SERVER_AUTH_AUTHORIZEDDOMAINS
+// with two comma-separated domains decodes from the seed layer to the two domains,
+// while SCION_SERVER_AUTH_AUTHORIZEDDOMAINS is ignored by LoadGlobalConfig.
 func TestDecodeSettingsKey_ReportedTwoDomainCase(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	t.Setenv("SCION_SERVER_AUTH_AUTHORIZEDDOMAINS", "env-a.example,env-b.example")
-	vs, err := DecodeSettingsKey(LoadEnvKoanf(), "server.auth.authorized_domains")
+	t.Setenv("SCION_SEED_SERVER_AUTH_AUTHORIZEDDOMAINS", "env-a.example,env-b.example")
+	vs, err := DecodeSettingsKey(LoadSeedEnvKoanf(), "server.auth.authorized_domains")
 	if err != nil {
 		t.Fatalf("DecodeSettingsKey: %v", err)
 	}
 	want := []string{"env-a.example", "env-b.example"}
 	if got := vs.Server.Auth.AuthorizedDomains; !reflect.DeepEqual(got, want) {
-		t.Errorf("env layer decode = %#v, want %#v", got, want)
+		t.Errorf("seed layer decode = %#v, want %#v", got, want)
 	}
+	t.Setenv("SCION_SERVER_AUTH_AUTHORIZEDDOMAINS", "env-a.example,env-b.example")
 	cfg, err := LoadGlobalConfig("")
 	if err != nil {
 		t.Fatalf("LoadGlobalConfig: %v", err)
 	}
-	if !reflect.DeepEqual(cfg.Auth.AuthorizedDomains, want) {
-		t.Errorf("LoadGlobalConfig = %#v, want %#v", cfg.Auth.AuthorizedDomains, want)
+	if len(cfg.Auth.AuthorizedDomains) != 0 {
+		t.Errorf("LoadGlobalConfig = %#v, want empty (Layer-1 SCION_SERVER_* ignored)", cfg.Auth.AuthorizedDomains)
 	}
 }

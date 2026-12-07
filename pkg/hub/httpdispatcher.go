@@ -39,22 +39,18 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/observability/dispatchmetrics"
 	"github.com/GoogleCloudPlatform/scion/pkg/projectfs"
 	"github.com/GoogleCloudPlatform/scion/pkg/projectkeys"
+	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/firewallpolicy"
 	"github.com/GoogleCloudPlatform/scion/pkg/secret"
 	"github.com/GoogleCloudPlatform/scion/pkg/storage"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/telemetryemit"
+	gcputil "github.com/GoogleCloudPlatform/scion/pkg/util/gcp"
 	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
-
-// permissionProjectSecretRead is the registry permission ID declared on
-// ResourceProject (pkg/hub/permissions/registry.go). In non-test code it is
-// kept for the compatibility progeny/secret relationship row
-// (storeProgenyAdapter.ReadPermissions, TestRelationshipCharacterization_Progeny);
-// dispatcher resolution authorizes user-scope progeny secrets via secret.use.
-const permissionProjectSecretRead = "project.secret_read"
 
 // HTTPRuntimeBrokerClient is an HTTP-based implementation of RuntimeBrokerClient.
 // It communicates with remote runtime brokers via their REST API.
@@ -164,6 +160,17 @@ type GitHubAppTokenMinter interface {
 	// sourceProject, i.e. could already get that token by starting an agent
 	// there directly. Any error refuses.
 	AuthorizeGitHubTokenSourceProject(ctx context.Context, agent *store.Agent, sourceProject *store.Project) error
+
+	// IsGitHubAppConfigured reports whether the minter currently has a GitHub
+	// App configured (e.g. a non-zero AppID). Checked live so runtime
+	// configuration changes take effect without restarting the Hub.
+	IsGitHubAppConfigured() bool
+}
+
+// isGitHubAppMinterConfigured reports whether m is wired and currently backed
+// by a configured GitHub App.
+func isGitHubAppMinterConfigured(m GitHubAppTokenMinter) bool {
+	return m != nil && m.IsGitHubAppConfigured()
 }
 
 // githubTokenSourceProjectLabel names another project whose GitHub App
@@ -224,15 +231,16 @@ type HTTPAgentDispatcher struct {
 	client            RuntimeBrokerClient
 	tokenGenerator    AgentTokenGenerator
 	secretBackend     secret.SecretBackend
-	authzService      *AuthzService        // Optional authz service for progeny secret verification
-	githubAppMinter   GitHubAppTokenMinter // Optional GitHub App token minter
-	hubEndpoint       string               // Hub endpoint URL for agents to call back
-	agentEndpoint     string               // Optional override of hubEndpoint for SCION_HUB_ENDPOINT only
-	hubName           string               // Hub display name for agent log labeling
-	hubID             string               // Hub instance ID for hub-scoped queries
-	transportMinter   TransportTokenMinter // Optional transport token minter for OIDC dispatch
-	transportAudience string               // OIDC audience for transport tokens
-	transportMode     string               // Transport auth mode (iap, cloudrun_invoker)
+	authzService      *AuthzService          // Optional authz service for progeny secret verification
+	githubAppMinter   GitHubAppTokenMinter   // Optional GitHub App token minter
+	jiraCredentials   JiraCredentialProvider // Optional Jira Cloud credential delivery provider
+	hubEndpoint       string                 // Hub endpoint URL for agents to call back
+	agentEndpoint     string                 // Optional override of hubEndpoint for SCION_HUB_ENDPOINT only
+	hubName           string                 // Hub name (lowercase DNS label) for agent log labeling
+	hubID             string                 // Hub instance ID for hub-scoped queries
+	transportMinter   TransportTokenMinter   // Optional transport token minter for OIDC dispatch
+	transportAudience string                 // OIDC audience for transport tokens
+	transportMode     string                 // Transport auth mode (iap, cloudrun_invoker)
 	debug             bool
 	log               *slog.Logger
 	// withheldWarn rate limits the Warn of a start-time user secret
@@ -240,12 +248,16 @@ type HTTPAgentDispatcher struct {
 	// constructors; nil logs every occurrence.
 	withheldWarn *hookRefusalLimiter
 	// ownerChainWarn rate limits the Warn of the owner material chain
-	// rule (start_owner_material_chain.go), per (agent, site, reason). Set
+	// rule (authz_owner_material_chain.go), per (agent, site, reason). Set
 	// by the constructors; nil logs every line.
 	ownerChainWarn *hookRefusalLimiter
 	// storageLayout is the hub's projectfs Layout source for
 	// storageLayoutPrecheck (SetStorageLayout); nil disables the check.
 	storageLayout func() (projectfs.Layout, error)
+	// initFirewall returns the hub's operator-authoritative egress firewall
+	// policy sealed onto every broker dispatch (SetInitFirewall); nil means
+	// no hub policy.
+	initFirewall func() firewallpolicy.Policy
 	// workspaceStorage returns the hub's current storage backend
 	// (SetWorkspaceStorage); buildCreateRequestFor asks for the signed-URL
 	// workspace download only when it is GCS. Nil means no storage.
@@ -260,6 +272,9 @@ type HTTPAgentDispatcher struct {
 	// hostedTemplateCheck checks the bundled harness configs of the hub
 	// template a hosted dispatch uses (SetHostedTemplateCheck).
 	hostedTemplateCheck func(ctx context.Context, templateID, runtimeKind string) error
+	// hostedWorkspaceResolver resolves a hub-managed project's expected
+	// workspace path for hosted dispatch validation (SetHostedWorkspaceResolver).
+	hostedWorkspaceResolver func(project *store.Project) (projectfs.Resolved, error)
 
 	// attachmentIssuer issues the attachment delivery capabilities of a
 	// message on every dispatch attempt (ptone/scion#4596). Nil issues none.
@@ -332,9 +347,18 @@ type HTTPAgentDispatcher struct {
 	// tests) and the wire field is omitted.
 	hubAgentDefaultsProvider func() opsettings.AgentDefaultsSettings
 
+	// agentLimitsProvider returns the hub's active agent_limits ceilings at
+	// dispatch time (empty when the agent_policy.limit_ceilings experiment is
+	// off or no ceilings are configured).
+	agentLimitsProvider func() opsettings.AgentLimitsSettings
+
 	// hubTelemetryProvider returns the hub's settings telemetry config at
 	// dispatch time (see dispatchTelemetry). Nil = no hub telemetry default.
 	hubTelemetryProvider func() *api.TelemetryConfig
+
+	// telemetryEnforcedProvider reports whether hub-level telemetry
+	// enforcement is active at dispatch time (see dispatchTelemetry).
+	telemetryEnforcedProvider func() bool
 
 	// templateJobConfigProvider returns a Hub template's job config: its
 	// AgentConfig snapshot (derived once and persisted when the row has
@@ -364,6 +388,15 @@ type HTTPAgentDispatcher struct {
 	// agentSecretsEnabledProvider reports whether the hub.agent_secrets
 	// experiment is enabled, read at each dispatch. Nil means disabled.
 	agentSecretsEnabledProvider func() bool
+	// projectSSHKeyEnabledProvider reports whether the git.project_ssh_key
+	// experiment is enabled, read at each dispatch. Nil means disabled.
+	projectSSHKeyEnabledProvider func() bool
+	// scmMultiProviderEnabledProvider reports whether the scm.multi_provider
+	// experiment is enabled, read at each dispatch. Nil means disabled.
+	scmMultiProviderEnabledProvider func() bool
+	// applicationsEnabledProvider reports whether project.applications and
+	// project.template_bundles are both enabled, read at each dispatch.
+	applicationsEnabledProvider func() bool
 }
 
 // NewHTTPAgentDispatcher creates a new HTTP-based agent dispatcher.
@@ -401,28 +434,29 @@ func (d *HTTPAgentDispatcher) SetTokenGenerator(gen AgentTokenGenerator) {
 	d.tokenGenerator = gen
 }
 
-// agentRoleAndScopes extracts the effective role and config-based additional
-// scopes (e.g. GCP token) from the agent record. Used by all dispatch call
-// sites to keep role/scope computation in a single place.
-func agentRoleAndScopes(agent *store.Agent) (AgentRole, []AgentTokenScope) {
-	if agent == nil {
-		return AgentRoleNone, nil
+// recordDroppedScopeWarnings attaches any user-facing dropped-scope warning to
+// ctx and logs demoted dropped scopes (such as project:skill:write,
+// ptone/scion#9452) at Hub debug level.
+func (d *HTTPAgentDispatcher) recordDroppedScopeWarnings(ctx context.Context, agent *store.Agent, grant *AgentTokenGrant) {
+	if w := droppedScopesWarning(agent, grant); w != "" {
+		addDispatchWarnings(ctx, w)
 	}
-	// Missing role data is treated as least-privileged. Existing pre-role
-	// agents are backfilled to an explicit full role during store migration.
-	role := AgentRoleNone
-	if agent.AppliedConfig != nil && agent.AppliedConfig.AgentRole != "" {
-		role = AgentRole(agent.AppliedConfig.AgentRole)
-	}
-
-	var additionalScopes []AgentTokenScope
-	if agent.AppliedConfig != nil {
-		// GCP token scope is config-based, not role-based.
-		if gcpID := agent.AppliedConfig.GCPIdentity; gcpID != nil && gcpID.MetadataMode == store.GCPMetadataModeAssign && gcpID.ServiceAccountID != "" {
-			additionalScopes = append(additionalScopes, GCPTokenScopeForSA(gcpID.ServiceAccountID))
+	if demoted := debugOnlyDroppedScopesFromGrant(grant); len(demoted) > 0 && d.log != nil {
+		agentID, agentSlug := "", ""
+		if agent != nil {
+			agentID = agent.ID
+			agentSlug = agent.Slug
 		}
+		names := make([]string, len(demoted))
+		for i, s := range demoted {
+			names[i] = string(s)
+		}
+		d.log.DebugContext(ctx, "agent token issued without ceiling-optional scopes",
+			"agent_id", agentID,
+			"agent_slug", agentSlug,
+			"dropped_scopes", names,
+		)
 	}
-	return role, additionalScopes
 }
 
 // SetHubEndpoint sets the Hub endpoint URL that agents will use to call back.
@@ -450,7 +484,7 @@ func (d *HTTPAgentDispatcher) effectiveAgentHubEndpoint() string {
 	return d.hubEndpoint
 }
 
-// SetHubName sets the hub display name for agent log labeling.
+// SetHubName sets the hub name (a lowercase DNS label) for agent log labeling.
 // When set, agents receive SCION_HUB_NAME so their Cloud Logging entries
 // carry a "hub" label matching the hub-scoped log query filter.
 func (d *HTTPAgentDispatcher) SetHubName(name string) {
@@ -466,8 +500,9 @@ const envHubExperiments = "SCION_HUB_EXPERIMENTS"
 // the agent in envHubExperiments. Any other entry of the dispatch set stays
 // between hub and broker. hub.conduit_deliver tells sciontool to register
 // the deliver-message control route (design v2.22 §1.5); hub.exec_schedules
-// tells it to register exec-start and exec-status.
-var agentExperimentNames = []string{conduitExperiment, conduitDeliverExperiment, execSchedulesExperiment}
+// tells it to register exec-start and exec-status; hub.command_requests
+// tells shell execution containers to register exec-start and exec-status.
+var agentExperimentNames = []string{conduitExperiment, conduitDeliverExperiment, execSchedulesExperiment, commandRequestsExperiment}
 
 // applyAgentExperiments sets envHubExperiments to the allow-listed entries
 // of dispatched, or removes it when there are none. The hub owns the
@@ -562,10 +597,22 @@ func (d *HTTPAgentDispatcher) SetHubAgentDefaultsProvider(fn func() opsettings.A
 	d.hubAgentDefaultsProvider = fn
 }
 
+// SetAgentLimitsProvider registers the accessor for the hub's active
+// agent_limits ceilings, read on every create, start, and restart dispatch.
+func (d *HTTPAgentDispatcher) SetAgentLimitsProvider(fn func() opsettings.AgentLimitsSettings) {
+	d.agentLimitsProvider = fn
+}
+
 // SetHubTelemetryProvider registers the accessor for the hub's settings
 // telemetry config, read on every create, start and restart dispatch.
 func (d *HTTPAgentDispatcher) SetHubTelemetryProvider(fn func() *api.TelemetryConfig) {
 	d.hubTelemetryProvider = fn
+}
+
+// SetTelemetryEnforcedProvider registers the accessor for whether hub-level
+// telemetry enforcement is active, read on every create, start and restart dispatch.
+func (d *HTTPAgentDispatcher) SetTelemetryEnforcedProvider(fn func() bool) {
+	d.telemetryEnforcedProvider = fn
 }
 
 // SetTemplateJobConfigProvider registers the accessor for a Hub template's
@@ -604,6 +651,49 @@ func (d *HTTPAgentDispatcher) agentSecretsEnabled() bool {
 		return false
 	}
 	return d.agentSecretsEnabledProvider()
+}
+
+// SetProjectSSHKeyEnabledProvider registers the accessor reporting whether the
+// git.project_ssh_key experiment is enabled at dispatch time.
+func (d *HTTPAgentDispatcher) SetProjectSSHKeyEnabledProvider(fn func() bool) {
+	d.projectSSHKeyEnabledProvider = fn
+}
+
+// projectSSHKeyEnabled reports whether git.project_ssh_key is enabled for this
+// dispatcher.
+func (d *HTTPAgentDispatcher) projectSSHKeyEnabled() bool {
+	if d.projectSSHKeyEnabledProvider == nil {
+		return false
+	}
+	return d.projectSSHKeyEnabledProvider()
+}
+
+// SetSCMMultiProviderEnabledProvider registers the accessor reporting whether
+// the scm.multi_provider experiment is enabled at dispatch time.
+func (d *HTTPAgentDispatcher) SetSCMMultiProviderEnabledProvider(fn func() bool) {
+	d.scmMultiProviderEnabledProvider = fn
+}
+
+// scmMultiProviderEnabled reports whether scm.multi_provider is enabled for
+// this dispatcher.
+func (d *HTTPAgentDispatcher) scmMultiProviderEnabled() bool {
+	if d.scmMultiProviderEnabledProvider == nil {
+		return false
+	}
+	return d.scmMultiProviderEnabledProvider()
+}
+
+// SetApplicationsEnabledProvider registers the accessor reporting whether
+// Scion Applications are enabled on this Hub.
+func (d *HTTPAgentDispatcher) SetApplicationsEnabledProvider(fn func() bool) {
+	d.applicationsEnabledProvider = fn
+}
+
+func (d *HTTPAgentDispatcher) applicationsEnabled() bool {
+	if d.applicationsEnabledProvider == nil {
+		return false
+	}
+	return d.applicationsEnabledProvider()
 }
 
 // SetConduitPolicyProvider sets the source of the agent conduit policy.
@@ -839,8 +929,10 @@ func (d *HTTPAgentDispatcher) repairTemplate(ctx context.Context, agent *store.A
 // The HybridBrokerClient will route through the control channel when
 // available; only the HTTP fallback path requires a non-empty endpoint.
 func (d *HTTPAgentDispatcher) getBrokerEndpoint(ctx context.Context, brokerID string) (string, error) {
-	if err := d.checkShutdownGate(); err != nil {
-		return "", err
+	if !isShutdownDrainDispatch(ctx) {
+		if err := d.checkShutdownGate(); err != nil {
+			return "", err
+		}
 	}
 	broker, err := d.store.GetRuntimeBroker(ctx, brokerID)
 	if err != nil {
@@ -859,11 +951,23 @@ func (d *HTTPAgentDispatcher) getBrokerEndpoint(ctx context.Context, brokerID st
 // missing project skips the check. Stop, delete and other non-provisioning
 // dispatches keep using getBrokerEndpoint.
 func (d *HTTPAgentDispatcher) getProvisioningBrokerEndpoint(ctx context.Context, agent *store.Agent) (string, error) {
+	return d.getProvisioningBrokerEndpointFor(ctx, agent, "")
+}
+
+// getProvisioningBrokerEndpointFor is getProvisioningBrokerEndpoint, mapping a
+// broker-record read failure to *brokerRecordReadError(verb) when verb is
+// non-empty (keeping the underlying store error in the server log only).
+func (d *HTTPAgentDispatcher) getProvisioningBrokerEndpointFor(ctx context.Context, agent *store.Agent, verb string) (string, error) {
 	if err := d.checkShutdownGate(); err != nil {
 		return "", err
 	}
 	broker, err := d.store.GetRuntimeBroker(ctx, agent.RuntimeBrokerID)
 	if err != nil {
+		if verb != "" {
+			d.log.WarnContext(ctx, "failed to read the agent's runtime broker; nothing sent",
+				"agent_id", agent.ID, "broker_id", agent.RuntimeBrokerID, "action", verb, "error", err)
+			return "", &brokerRecordReadError{verb: verb, err: err}
+		}
 		return "", fmt.Errorf("failed to get runtime broker: %w", err)
 	}
 	if agent.ProjectID != "" {
@@ -882,6 +986,9 @@ func (d *HTTPAgentDispatcher) getProvisioningBrokerEndpoint(ctx context.Context,
 			if err := checkWorktreePerAgentCloudRun(project, broker, "", agent); err != nil {
 				return "", err
 			}
+		}
+		if err := d.checkAppBrokerCapability(ctx, agent.ProjectID, broker); err != nil {
+			return "", err
 		}
 	}
 	return broker.Endpoint, nil
@@ -961,10 +1068,16 @@ func (d *HTTPAgentDispatcher) buildCreateRequestFor(ctx context.Context, agent *
 	}
 	req.Persistence = dispatchPersistence(agent)
 	req.HomeFiles = createHomeFilesFromContext(ctx)
+	req.GitHubTokenInstallationOnly = usesInstallationGitHubToken(agent)
 
 	// Propagate attach mode from applied config
 	if agent.AppliedConfig != nil {
 		req.Attach = agent.AppliedConfig.Attach
+	}
+	if appSnap, appErr := d.resolveAppSnapshotForDispatch(ctx, agent); appErr != nil {
+		return nil, appErr
+	} else {
+		req.AppSnapshot = appSnap
 	}
 
 	// Propagate creator name for SCION_CREATOR env var
@@ -1007,7 +1120,7 @@ func (d *HTTPAgentDispatcher) buildCreateRequestFor(ctx context.Context, agent *
 			return nil, fmt.Errorf("%s: %w", callerName, err)
 		}
 		req.tokenGrant = grant
-		addDispatchWarnings(ctx, droppedScopesWarning(agent, grant))
+		d.recordDroppedScopeWarnings(ctx, agent, grant)
 	} else if d.debug {
 		d.log.Debug("No token generator configured - agent will not have Hub credentials")
 	}
@@ -1115,9 +1228,12 @@ func (d *HTTPAgentDispatcher) buildCreateRequestFor(ctx context.Context, agent *
 		// or InlineConfig.Env, both of which outrank template and
 		// harness-config env at the broker) and lands at buildAgentEnv's
 		// lowest tier.
-		req.Config.HubAgentDefaults = withDispatchCreateKSA(
-			withDispatchImageTag(remoteHubAgentDefaults(d.hubAgentDefaults(), d.autoExposePortsDefault(), experiments, tel.wireTelemetry()), imageTag),
-			d.shouldCreateKSA(ctx, agent, experiments),
+		req.Config.HubAgentDefaults = withDispatchLimitCeilings(
+			withDispatchCreateKSA(
+				withDispatchImageTag(remoteHubAgentDefaults(d.hubAgentDefaults(), d.autoExposePortsDefault(), experiments, tel.wireTelemetry()), imageTag),
+				d.shouldCreateKSA(ctx, agent, experiments),
+			),
+			d.agentLimitCeilings(),
 		)
 		req.Config.TelemetryPolicy = tel.telemetryPolicy()
 
@@ -1220,18 +1336,18 @@ func (d *HTTPAgentDispatcher) buildCreateRequestFor(ctx context.Context, agent *
 	// finalize-env here, before secrets, the GitHub App token mint, the
 	// caller's beginRun and any broker request, exactly like a secret
 	// resolution error below; provision and reprovision continue without
-	// the stored settings. The error names only the scope and the backend
-	// error, never a key or value, and stays in the hub log.
+	// the stored settings. The hub log names only the fixed reason and scope
+	// kind, never the backend error, a key or a value.
 	envFromStorage, envFromStoragePlain, envFromStorageSource, err := d.resolveEnvFromStorageWithSource(ctx, agent)
 	if err != nil && secrets == failOnSecretResolutionError {
 		d.log.WarnContext(ctx, callerName+": failed to read stored env settings; agent not created",
-			"agent_id", agent.ID, "error", err)
+			"agent_id", agent.ID, "scope", envReadScope(err))
 		return nil, &secretResolutionError{Verb: "created", Source: resolutionSourceEnvSettings, Err: err}
 	}
 	if err != nil {
 		// continueOnSecretResolutionError (provision, reprovision).
 		d.log.WarnContext(ctx, callerName+": failed to read stored env settings; provisioning without them",
-			"agent_id", agent.ID, "error", err)
+			"agent_id", agent.ID, "scope", envReadScope(err))
 	} else if len(envFromStorage) > 0 {
 		if req.ResolvedEnv == nil {
 			req.ResolvedEnv = make(map[string]string)
@@ -1332,23 +1448,32 @@ func (d *HTTPAgentDispatcher) buildCreateRequestFor(ctx context.Context, agent *
 		// GITHUB_TOKEN, causing git clone failures (#1165).
 		// Defense in depth: deliverGitHubToken also strips non-installation GitHub tokens downstream.
 		if !usesInstallationGitHubToken(agent) && agent.ProjectID != "" && d.secretBackend != nil {
-			projectValue := ""
-			if !isShellAgent(agent) {
-				projectValue = d.noAuthCreateGitToken(ctx, agent, secret.ScopeProject, agent.ProjectID)
+			var tok noAuthGitToken
+			if d.authzService != nil {
+				// Use the same metadata-first selection route as start/restart
+				// so non-deliverable rows (e.g. on_demand) are never value-read
+				// and higher-precedence on_demand rows shadow lower scopes
+				// identically on create and start.
+				candidates, _, selErr := d.selectDeliverySecrets(ctx, newDeliverySelector(d.authzService, agent, PurposeDispatch), agent)
+				if selErr != nil {
+					if d.debug {
+						d.log.Debug("NoAuth: failed to select GITHUB_TOKEN", "agent_id", agent.ID, "error", selErr)
+					}
+				} else {
+					tok = pickNoAuthGitTokenFrom(candidates)
+				}
+			} else {
+				// Fallback when AuthzService is nil (unit tests without authz).
+				projectValue := ""
+				if !isShellAgent(agent) {
+					projectValue = d.noAuthCreateGitToken(ctx, agent, secret.ScopeProject, agent.ProjectID)
+				}
+				userValue := ""
+				if projectValue == "" && agent.OwnerID != "" && d.ownerCloneTokenAllowed(ctx, agent) {
+					userValue = d.noAuthCreateGitToken(ctx, agent, secret.ScopeUser, agent.OwnerID)
+				}
+				tok = pickNoAuthGitToken(projectValue, userValue)
 			}
-
-			// Fall back to the creating user's profile-level GITHUB_TOKEN,
-			// mirroring the cascade in resolveCloneToken. Users who store
-			// GITHUB_TOKEN at user/profile scope only (no project-scoped token)
-			// would otherwise still hit the NoAuth suppression bug (#1165).
-			// The owner's row is held to the same start-time user-scope
-			// checks as Resolve (ownerCloneTokenAllowed) before its value
-			// is read; a refused row is not used.
-			userValue := ""
-			if projectValue == "" && agent.OwnerID != "" && d.ownerCloneTokenAllowed(ctx, agent) {
-				userValue = d.noAuthCreateGitToken(ctx, agent, secret.ScopeUser, agent.OwnerID)
-			}
-			tok := pickNoAuthGitToken(projectValue, userValue)
 			applyNoAuthGitToken(req.ResolvedEnv, &req.EnvClassifications, tok)
 			req.noAuthProjectToken = tok.projectBound()
 		}
@@ -1424,14 +1549,47 @@ func (d *HTTPAgentDispatcher) buildCreateRequestFor(ctx context.Context, agent *
 	if usesInstallationGitHubToken(agent) {
 		req.noAuthProjectToken = ""
 	}
-	req.ResolvedSecrets, req.AvailableAsNeededKeys, req.githubAppToken = d.deliverGitHubToken(
-		ctx, agent, req.ResolvedEnv, &req.EnvClassifications, req.ResolvedSecrets, req.AvailableAsNeededKeys, "buildCreateRequest",
-	)
+	injReq := CredentialInjectionRequest{
+		Agent:                 agent,
+		Operation:             "buildCreateRequest",
+		ResolvedEnv:           req.ResolvedEnv,
+		EnvClassifications:    req.EnvClassifications,
+		ResolvedSecrets:       req.ResolvedSecrets,
+		AvailableAsNeededKeys: req.AvailableAsNeededKeys,
+		InlineConfig:          req.InlineConfig,
+	}
+	injRes := d.runCredentialInjectors(ctx, &injReq)
+	req.ResolvedEnv = injReq.ResolvedEnv
+	req.EnvClassifications = injReq.EnvClassifications
+	req.ResolvedSecrets = injReq.ResolvedSecrets
+	req.AvailableAsNeededKeys = injReq.AvailableAsNeededKeys
+	req.InlineConfig = injReq.InlineConfig
+	req.projectBoundTokens = injRes.ProjectBoundTokens()
 
 	// A personal git token goes only to a recorded remote on the GitHub
 	// host (personal_git_token.go). This runs after secret resolution and
 	// the App mint, when the token git will see is known.
 	d.restrictCreateRequestTokenRemote(req)
+
+	// Project-scoped SSH git key (design §3.9.3): populated only when
+	// git.project_ssh_key is on, the clone URL is a bound SSH remote, verified
+	// read succeeds, host keys are resolvable, and the broker advertises
+	// GitSSHKey. Under D11, an SSH clone never receives an HTTPS token remote.
+	if req.Config != nil {
+		gitSSH, err := d.resolveDispatchGitSSH(ctx, agent, projectInfo.gitRemote, req.Config.GitClone, req.Config.SharedWorkspaceClone)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", callerName, err)
+		}
+		if gitSSH != nil {
+			req.GitSSH = gitSSH
+			if req.Config.GitClone != nil && isSSHCloneURL(req.Config.GitClone.URL) {
+				req.Config.GitClone = withoutTokenRemote(req.Config.GitClone)
+			}
+			if req.Config.SharedWorkspaceClone != nil && isSSHCloneURL(req.Config.SharedWorkspaceClone.URL) {
+				req.Config.SharedWorkspaceClone = withoutTokenRemote(req.Config.SharedWorkspaceClone)
+			}
+		}
+	}
 
 	// Collect project-scope secrets for provision-time credential resolution.
 	// These are NOT merged into ResolvedEnv and will not appear in the container env.
@@ -1688,7 +1846,9 @@ func (d *HTTPAgentDispatcher) applyBrokerResponse(ctx context.Context, agent *st
 			agent.Activity = resp.Agent.Activity
 		}
 		agent.ContainerStatus = resp.Agent.ContainerStatus
-		if resp.Agent.ID != "" {
+		if merged, ok := mergeBrokerRuntimeState(resp.Agent.ID, resp.Agent.RuntimeState); ok {
+			agent.RuntimeState = merged
+		} else if resp.Agent.ID != "" {
 			agent.RuntimeState = "container:" + resp.Agent.ID
 		}
 		applyBrokerAgentConfig(agent, resp.Agent)
@@ -1723,6 +1883,28 @@ func (d *HTTPAgentDispatcher) recordWorkspacePlacement(ctx context.Context, agen
 
 // maxWorkspacePlacementBytes bounds a reported workspace placement.
 const maxWorkspacePlacementBytes = 64
+
+// maxBrokerRuntimeStateBytes bounds a broker-reported RuntimeState string.
+const maxBrokerRuntimeStateBytes = 256
+
+// mergeBrokerRuntimeState validates a broker-reported RuntimeState string
+// (non-empty, bounded, and free of control characters) and prefixes
+// "container:<containerID>;" when containerID is non-empty and no existing
+// semicolon-delimited segment already starts with "container:".
+func mergeBrokerRuntimeState(containerID, runtimeState string) (string, bool) {
+	if runtimeState == "" || len(runtimeState) > maxBrokerRuntimeStateBytes || hasControlCharacter(runtimeState) {
+		return "", false
+	}
+	if containerID == "" {
+		return runtimeState, true
+	}
+	for _, seg := range strings.Split(runtimeState, ";") {
+		if strings.HasPrefix(strings.TrimSpace(seg), "container:") {
+			return runtimeState, true
+		}
+	}
+	return "container:" + containerID + ";" + runtimeState, true
+}
 
 // validWorkspacePlacementReport reports whether a broker-reported workspace
 // placement should be recorded: non-empty, bounded and free of control
@@ -1791,6 +1973,8 @@ func brokerEffectiveConfigOf(info *RemoteAgentInfo, brokerID string, log *slog.L
 		{"profile", info.Profile, &eff.Profile},
 		{"runtime", info.Runtime, &eff.Runtime},
 		{"brokerBuild", info.BrokerBuild, &eff.BrokerBuild},
+		{"maxDuration", info.MaxDuration, &eff.MaxDuration},
+		{"runDeadline", info.RunDeadline, &eff.RunDeadline},
 	} {
 		if validEchoString(f.src) {
 			*f.dst = f.src
@@ -1799,7 +1983,81 @@ func brokerEffectiveConfigOf(info *RemoteAgentInfo, brokerID string, log *slog.L
 				"broker_id", brokerID, "field", f.name, "len", len(f.src))
 		}
 	}
+	if info.MaxTurns > 0 {
+		eff.MaxTurns = info.MaxTurns
+	}
+	if info.MaxModelCalls > 0 {
+		eff.MaxModelCalls = info.MaxModelCalls
+	}
+	if len(info.LimitsClampedBy) > 0 {
+		clamped := make([]string, 0, len(info.LimitsClampedBy))
+		for _, field := range info.LimitsClampedBy {
+			if validLimitClampedName(field) {
+				clamped = append(clamped, field)
+			} else if log != nil {
+				log.Debug("lifecycle: omitted an invalid broker limitsClampedBy entry",
+					"broker_id", brokerID, "field", field)
+			}
+		}
+		if len(clamped) > 0 {
+			eff.LimitsClampedBy = clamped
+		}
+	}
+	if info.KubernetesIdentity != nil && (eff.Runtime == "" || eff.Runtime == "kubernetes") {
+		if k8sID := sanitizeBrokerKubernetesIdentity(info.KubernetesIdentity, brokerID, log); k8sID != nil {
+			eff.KubernetesIdentity = k8sID
+		}
+	}
 	return eff, eff.HasEffectiveFields()
+}
+
+// sanitizeBrokerKubernetesIdentity validates every field of a broker-reported
+// Kubernetes pod identity as untrusted input, omitting any invalid field and
+// returning nil when no valid fields remain.
+func sanitizeBrokerKubernetesIdentity(in *api.AgentKubernetesIdentity, brokerID string, log *slog.Logger) *store.AgentKubernetesIdentity {
+	if in == nil {
+		return nil
+	}
+	var out store.AgentKubernetesIdentity
+	if in.Namespace != "" {
+		if len(validation.IsDNS1123Label(in.Namespace)) == 0 {
+			out.Namespace = in.Namespace
+		} else if log != nil {
+			log.Debug("lifecycle: omitted invalid broker kubernetesIdentity.namespace",
+				"broker_id", brokerID, "len", len(in.Namespace))
+		}
+	}
+	if in.ServiceAccountName != "" {
+		if len(validation.IsDNS1123Subdomain(in.ServiceAccountName)) == 0 {
+			out.ServiceAccountName = in.ServiceAccountName
+		} else if log != nil {
+			log.Debug("lifecycle: omitted invalid broker kubernetesIdentity.serviceAccountName",
+				"broker_id", brokerID, "len", len(in.ServiceAccountName))
+		}
+	}
+	if in.GCPServiceAccount != "" {
+		if gcputil.IsValidGCPIdentityValue(in.GCPServiceAccount) {
+			out.GCPServiceAccount = in.GCPServiceAccount
+		} else if log != nil {
+			log.Debug("lifecycle: omitted invalid broker kubernetesIdentity.gcpServiceAccount",
+				"broker_id", brokerID, "len", len(in.GCPServiceAccount))
+		}
+	}
+	if in.MetadataMode != "" {
+		switch in.MetadataMode {
+		case store.GCPMetadataModeAssign, store.GCPMetadataModePassthrough, store.GCPMetadataModeBlock:
+			out.MetadataMode = in.MetadataMode
+		default:
+			if log != nil {
+				log.Debug("lifecycle: omitted invalid broker kubernetesIdentity.metadataMode",
+					"broker_id", brokerID, "len", len(in.MetadataMode))
+			}
+		}
+	}
+	if out == (store.AgentKubernetesIdentity{}) {
+		return nil
+	}
+	return &out
 }
 
 // forgetRuntimeTarget drops the agent's recorded runtime target (and any
@@ -2254,7 +2512,7 @@ func (d *HTTPAgentDispatcher) DispatchAgentCreate(ctx context.Context, agent *st
 		return nil, err
 	}
 
-	endpoint, err := d.getProvisioningBrokerEndpoint(ctx, agent)
+	endpoint, err := d.getProvisioningBrokerEndpointFor(ctx, agent, "created")
 	if err != nil {
 		span.SetStatus(codes.Error, err.Error())
 		return nil, err
@@ -2276,7 +2534,23 @@ func (d *HTTPAgentDispatcher) DispatchAgentCreate(ctx context.Context, agent *st
 		span.SetStatus(codes.Error, err.Error())
 		return nil, err
 	}
+	if err := d.telemetryEnforcementPrecheck(ctx, agent); err != nil {
+		span.SetStatus(codes.Error, err.Error())
+		return nil, err
+	}
 	if err := d.createHomeFilesPrecheck(ctx, agent, false); err != nil {
+		span.SetStatus(codes.Error, err.Error())
+		return nil, err
+	}
+	if err := d.gateGitHubTokenInstallationOnly(ctx, agent); err != nil {
+		span.SetStatus(codes.Error, err.Error())
+		return nil, err
+	}
+	if err := d.limitCeilingsBrokerPrecheck(ctx, agent); err != nil {
+		span.SetStatus(codes.Error, err.Error())
+		return nil, err
+	}
+	if err := d.scmSkillProviderPrecheck(ctx, agent); err != nil {
 		span.SetStatus(codes.Error, err.Error())
 		return nil, err
 	}
@@ -2387,6 +2661,10 @@ func (d *HTTPAgentDispatcher) DispatchAgentReprovision(ctx context.Context, agen
 // it with the GatherEnv two-pass mechanism, and merge any resolved storage env
 // back into AppliedConfig.
 func (d *HTTPAgentDispatcher) dispatchProvision(ctx context.Context, agent *store.Agent, callerName string, reprovision bool, expectNFSWorkspace, moveReincarnationID string, reset ReprovisionOptions) (err error) {
+	return d.dispatchProvisionWithWorkspaceSource(ctx, agent, callerName, reprovision, expectNFSWorkspace, moveReincarnationID, "", reset)
+}
+
+func (d *HTTPAgentDispatcher) dispatchProvisionWithWorkspaceSource(ctx context.Context, agent *store.Agent, callerName string, reprovision bool, expectNFSWorkspace, moveReincarnationID, workspaceSource string, reset ReprovisionOptions) (err error) {
 	// sent is set at the send boundary below. Every error returned once it
 	// is set is marked errProvisionSent (provisionSent), except a deferred
 	// route (ErrLifecycleDeferred), which sends nothing; an error returned
@@ -2424,7 +2702,19 @@ func (d *HTTPAgentDispatcher) dispatchProvision(ctx context.Context, agent *stor
 	if err := d.hostedConfigPrecheck(ctx, agent); err != nil {
 		return err
 	}
+	if err := d.telemetryEnforcementPrecheck(ctx, agent); err != nil {
+		return err
+	}
 	if err := d.createHomeFilesPrecheck(ctx, agent, reprovision); err != nil {
+		return err
+	}
+	if err := d.gateGitHubTokenInstallationOnly(ctx, agent); err != nil {
+		return err
+	}
+	if err := d.limitCeilingsBrokerPrecheck(ctx, agent); err != nil {
+		return err
+	}
+	if err := d.scmSkillProviderPrecheck(ctx, agent); err != nil {
 		return err
 	}
 
@@ -2462,6 +2752,7 @@ func (d *HTTPAgentDispatcher) dispatchProvision(ctx context.Context, agent *stor
 	}
 	req.ExpectExistingNFSWorkspace = expectNFSWorkspace
 	req.MoveReincarnationID = moveReincarnationID
+	req.WorkspaceSource = workspaceSource
 	if reprovision && reset.ResetHome {
 		req.ResetHome = true
 		req.ResetHomeID = reset.ResetID
@@ -2514,7 +2805,16 @@ func (d *HTTPAgentDispatcher) dispatchProvision(ctx context.Context, agent *stor
 			var asErr error
 			asNeededEnv, asErr = d.resolveAsNeededForKeys(ctx, agent, envReqs.Needs, envReqs.Alternatives)
 			if asErr != nil {
-				return asErr
+				if isEnvStorageReadError(asErr) {
+					// Provision and reprovision continue without stored env
+					// settings (matching continueOnSecretResolutionError in
+					// buildCreateRequestFor); the follow-up start re-reads
+					// stored settings and fails closed.
+					d.log.WarnContext(ctx, callerName+": failed to read stored env settings; provisioning without them",
+						"agent_id", agent.ID, "scope", envReadScope(asErr))
+				} else {
+					return asErr
+				}
 			}
 		}
 		if len(asNeededEnv) > 0 || tzNeeded {
@@ -2616,6 +2916,9 @@ func (d *HTTPAgentDispatcher) dispatchProvision(ctx context.Context, agent *stor
 	// a holder in ctx, while standalone DispatchAgentProvision has no holder
 	// and stays a no-op.
 	recordReprovisionGatheredEnv(ctx, gatheredAsNeeded, gatheredAlternatives)
+	if reprovision || reprovisionGatheredEnvFrom(ctx) != nil {
+		setAgentGatheredAsNeededKeys(agent, buildGatheredEnvKeys(gatheredAsNeeded, gatheredAlternatives))
+	}
 
 	// Merge resolved storage env vars back into AppliedConfig so they are
 	// visible in the advanced config form. Exclude internal SCION_* vars
@@ -2664,7 +2967,7 @@ func (d *HTTPAgentDispatcher) DispatchAgentCreateWithGather(ctx context.Context,
 		return nil, err
 	}
 
-	endpoint, err := d.getProvisioningBrokerEndpoint(ctx, agent)
+	endpoint, err := d.getProvisioningBrokerEndpointFor(ctx, agent, "created")
 	if err != nil {
 		return nil, err
 	}
@@ -2680,7 +2983,19 @@ func (d *HTTPAgentDispatcher) DispatchAgentCreateWithGather(ctx context.Context,
 	if err := d.hostedConfigPrecheck(ctx, agent); err != nil {
 		return nil, err
 	}
+	if err := d.telemetryEnforcementPrecheck(ctx, agent); err != nil {
+		return nil, err
+	}
 	if err := d.createHomeFilesPrecheck(ctx, agent, false); err != nil {
+		return nil, err
+	}
+	if err := d.gateGitHubTokenInstallationOnly(ctx, agent); err != nil {
+		return nil, err
+	}
+	if err := d.limitCeilingsBrokerPrecheck(ctx, agent); err != nil {
+		return nil, err
+	}
+	if err := d.scmSkillProviderPrecheck(ctx, agent); err != nil {
 		return nil, err
 	}
 
@@ -2771,14 +3086,19 @@ func (d *HTTPAgentDispatcher) DispatchAgentCreateWithGather(ctx context.Context,
 			var asErr error
 			asNeededEnv, asErr = d.resolveAsNeededForKeys(ctx, agent, envReqs.Needs, envReqs.Alternatives)
 			if asErr != nil {
-				return nil, asErr
+				return nil, d.wrapAsNeededEnvReadError(ctx, "DispatchAgentCreateWithGather", agent, asErr)
 			}
 		}
 		if len(asNeededEnv) > 0 || tzNeeded {
+			gatheredKeys := buildGatheredEnvKeys(asNeededEnv, envReqs.Alternatives)
 			finalized, err := d.finalizeEnv(ctx, agent, asNeededEnv, tzNeeded)
 			if err == nil {
 				// All needs satisfied by as_needed entries. finalized carries
 				// Launch when that send was accepted for asynchronous launch.
+				// Persist the admitted key names (never values) on AppliedConfig
+				// so later plain resumes re-supply the same gathered set
+				// (ptone/scion#10706).
+				mergeAgentGatheredAsNeededKeys(agent, gatheredKeys)
 				return finalized, nil
 			}
 			var stillMissing *ErrEnvStillMissing
@@ -2821,6 +3141,7 @@ func (d *HTTPAgentDispatcher) deferredCreateWithGather(ctx context.Context, agen
 	// The owner's warnings (ptone/scion#3456), e.g. the outcome of the
 	// compensating delete of a run that landed after a delete won.
 	addDispatchWarnings(ctx, cr.Warnings...)
+	mergeAgentGatheredAsNeededKeys(agent, cr.GatheredAsNeededKeys)
 	if cr.Launch != nil {
 		return &CreateDispatchResult{Launch: cr.Launch}, nil
 	}
@@ -2845,8 +3166,16 @@ func (d *HTTPAgentDispatcher) DispatchFinalizeEnv(ctx context.Context, agent *st
 	// One owner material chain verdict per dispatch (start_owner_material_chain.go).
 	ctx = withOwnerChainMemo(ctx)
 	// Flat placement backstop: the first pass pinned the agent, so this
-	// refuses only a pin corrupted between the two passes.
+	// refuses only a pin corrupted between the two passes. A failed
+	// broker-record read that is not a refusal is mapped to the fixed 503
+	// (errBrokerRecordUnreadable) for "created" (ptone/scion#6131).
 	if err := d.placementBackstop(ctx, agent); err != nil {
+		err = mapPlacementBackstopBrokerReadError(err, "created")
+		var readErr *brokerRecordReadError
+		if errors.As(err, &readErr) {
+			d.log.WarnContext(ctx, "DispatchFinalizeEnv: failed to read the agent's runtime broker; nothing sent",
+				"agent_id", agent.ID, "broker_id", agent.RuntimeBrokerID, "error", readErr.err)
+		}
 		return nil, err
 	}
 	return d.finalizeEnv(ctx, agent, env, false)
@@ -2883,7 +3212,7 @@ func (d *HTTPAgentDispatcher) finalizeEnv(ctx context.Context, agent *store.Agen
 		return nil, err
 	}
 
-	endpoint, err := d.getProvisioningBrokerEndpoint(ctx, agent)
+	endpoint, err := d.getProvisioningBrokerEndpointFor(ctx, agent, "created")
 	if err != nil {
 		return nil, err
 	}
@@ -2900,7 +3229,19 @@ func (d *HTTPAgentDispatcher) finalizeEnv(ctx context.Context, agent *store.Agen
 	if err := d.hostedConfigPrecheck(ctx, agent); err != nil {
 		return nil, err
 	}
+	if err := d.telemetryEnforcementPrecheck(ctx, agent); err != nil {
+		return nil, err
+	}
 	if err := d.createHomeFilesPrecheck(ctx, agent, false); err != nil {
+		return nil, err
+	}
+	if err := d.gateGitHubTokenInstallationOnly(ctx, agent); err != nil {
+		return nil, err
+	}
+	if err := d.limitCeilingsBrokerPrecheck(ctx, agent); err != nil {
+		return nil, err
+	}
+	if err := d.scmSkillProviderPrecheck(ctx, agent); err != nil {
 		return nil, err
 	}
 
@@ -2986,7 +3327,7 @@ func (d *HTTPAgentDispatcher) finalizeEnv(ctx context.Context, agent *store.Agen
 			var asErr error
 			asNeededEnv, asErr = d.resolveAsNeededForKeys(ctx, agent, envReqs.Needs, envReqs.Alternatives)
 			if asErr != nil {
-				return nil, asErr
+				return nil, d.wrapAsNeededEnvReadError(ctx, "DispatchFinalizeEnv", agent, asErr)
 			}
 		}
 		if len(asNeededEnv) > 0 || tzNeeded {
@@ -3020,12 +3361,14 @@ func (d *HTTPAgentDispatcher) finalizeEnv(ctx context.Context, agent *store.Agen
 			}
 			if launch2 != nil {
 				d.applyAcceptedLaunchResponse(ctx, agent, resp2)
+				mergeAgentGatheredAsNeededKeys(agent, buildGatheredEnvKeys(asNeededEnv, envReqs.Alternatives))
 				return &CreateDispatchResult{Launch: launch2}, nil
 			}
 			if resp2 != nil {
 				d.applyBrokerResponse(ctx, agent, resp2)
 				d.settleLandedRun(ctx, agent, runID, recorded, resp2)
 			}
+			mergeAgentGatheredAsNeededKeys(agent, buildGatheredEnvKeys(asNeededEnv, envReqs.Alternatives))
 			return nil, nil
 		}
 		return nil, &ErrEnvStillMissing{Requirements: envReqs}
@@ -3057,6 +3400,7 @@ func (d *HTTPAgentDispatcher) deferredFinalizeEnv(ctx context.Context, agent *st
 		return nil, fmt.Errorf("unmarshal finalize_env result: %w", err)
 	}
 	addDispatchWarnings(ctx, fr.Warnings...) // the owner's (ptone/scion#3456)
+	mergeAgentGatheredAsNeededKeys(agent, fr.GatheredAsNeededKeys)
 	if fr.Launch != nil {
 		return &CreateDispatchResult{Launch: fr.Launch}, nil
 	}
@@ -3357,15 +3701,16 @@ func (d *HTTPAgentDispatcher) WarnOutrankedBrokerEnvKeys(ctx context.Context) er
 // agent config outranks every storage scope (see buildCreateRequest).
 //
 // A store read error, for a scope or for the progeny list, is returned (with
-// nil maps) and names only the scope, never a key or value; the caller
-// decides whether it fails the dispatch (see secretResolutionPolicy).
+// nil maps) as an *envStorageReadError whose text is a fixed reason plus the
+// scope kind, never the backend error, a key or a value; the caller decides
+// whether it fails the dispatch (see secretResolutionPolicy).
 // Absence is not an error: zero rows, a scope that does not apply or has an
 // empty scope ID (envScopesInPrecedenceOrder leaves it out), or an agent
 // without ancestry resolves to empty maps.
 //
 // The owner's user-scope rows not shared with progeny, plain or flagged
 // secret, are held to the owner material chain rule
-// (start_owner_material_chain.go): they are skipped when the agent's
+// (authz_owner_material_chain.go): they are skipped when the agent's
 // recorded chain does not end at their owner.
 func (d *HTTPAgentDispatcher) resolveEnvFromStorage(ctx context.Context, agent *store.Agent) (map[string]string, map[string]bool, error) {
 	result, plain, _, err := d.resolveEnvFromStorageWithSource(ctx, agent)
@@ -3375,6 +3720,54 @@ func (d *HTTPAgentDispatcher) resolveEnvFromStorage(ctx context.Context, agent *
 // envSourceProgeny is the source resolveEnvFromStorageWithSource records for
 // a key filled from an ancestor's progeny-shared user-scope setting.
 const envSourceProgeny = "progeny"
+
+// envStorageReadError is a failed env settings storage read in
+// resolveEnvFromStorageWithSource, selectDeliveryEnvWith, or
+// resolveAsNeededForKeys. Error() is a fixed reason plus the scope kind
+// ("user", "project", "hub", "runtime_broker" or "progeny"), so it is safe
+// in a log line or a wrapped error message: the backend error, which could
+// carry scope IDs or values, is reachable only through Unwrap (errors.Is/As),
+// never printed.
+type envStorageReadError struct {
+	Scope string
+	Err   error
+}
+
+func (e *envStorageReadError) Error() string {
+	return "stored env settings could not be read (" + e.Scope + " scope)"
+}
+
+func (e *envStorageReadError) Unwrap() error { return e.Err }
+
+// envReadScope returns the scope kind of the *envStorageReadError in err's
+// chain, for a log attribute that carries no backend detail.
+func envReadScope(err error) string {
+	var e *envStorageReadError
+	if errors.As(err, &e) {
+		return e.Scope
+	}
+	return "unknown"
+}
+
+// isEnvStorageReadError reports whether err is or wraps an *envStorageReadError.
+func isEnvStorageReadError(err error) bool {
+	var e *envStorageReadError
+	return errors.As(err, &e)
+}
+
+// wrapAsNeededEnvReadError wraps an *envStorageReadError from
+// resolveAsNeededForKeys in a *secretResolutionError so create and
+// finalize-env handlers answer 503 unavailable with the fixed env-settings
+// message, and logs the failed scope kind without backend detail. Other
+// errors (such as secret.ErrResolveDecrypt) are returned unchanged.
+func (d *HTTPAgentDispatcher) wrapAsNeededEnvReadError(ctx context.Context, callerName string, agent *store.Agent, err error) error {
+	if !isEnvStorageReadError(err) {
+		return err
+	}
+	d.log.WarnContext(ctx, callerName+": failed to read stored env settings; agent not created",
+		"agent_id", agent.ID, "scope", envReadScope(err))
+	return &secretResolutionError{Verb: "created", Source: resolutionSourceEnvSettings, Err: err}
+}
 
 // resolveEnvFromStorageWithSource is resolveEnvFromStorage that also returns,
 // for each key, the scope of the setting that supplied its value
@@ -3388,13 +3781,13 @@ func (d *HTTPAgentDispatcher) resolveEnvFromStorageWithSource(ctx context.Contex
 	}
 
 	// The owner material chain rule for the owner's rows not shared with
-	// progeny (start_owner_material_chain.go).
+	// progeny (authz_owner_material_chain.go).
 	gate := d.newOwnerMaterialGate(agent)
 	defer gate.flush(ctx, ownerMaterialSiteEnvStorage)
 	for _, filter := range d.envScopesForDispatch(ctx, agent) {
 		vars, err := d.store.ListEnvVars(ctx, filter)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("list %s env vars: %w", filter.Scope, err)
+			return nil, nil, nil, &envStorageReadError{Scope: filter.Scope, Err: err}
 		}
 		if d.debug {
 			keys := make([]string, 0, len(vars))
@@ -3431,7 +3824,7 @@ func (d *HTTPAgentDispatcher) resolveEnvFromStorageWithSource(ctx context.Contex
 	if agent != nil && len(agent.Ancestry) > 1 && !isShellAgent(agent) {
 		progenyVars, err := d.store.ListProgenyEnvVars(ctx, agent.Ancestry)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("list progeny env vars: %w", err)
+			return nil, nil, nil, &envStorageReadError{Scope: envSourceProgeny, Err: err}
 		}
 		for _, v := range progenyVars {
 			if secret.IsReservedEnvTarget(v.Key) {
@@ -3513,11 +3906,7 @@ func (d *HTTPAgentDispatcher) resolveAsNeededForKeys(
 	for _, filter := range d.envScopesForDispatch(ctx, agent) {
 		vars, err := d.store.ListEnvVars(ctx, filter)
 		if err != nil {
-			if d.debug {
-				d.log.Warn("resolveAsNeededForKeys: failed to list env vars",
-					"scope", filter.Scope, "scope_id", filter.ScopeID, "error", err)
-			}
-			continue
+			return nil, &envStorageReadError{Scope: filter.Scope, Err: err}
 		}
 		for _, v := range vars {
 			if v.InjectionMode != store.InjectionModeAsNeeded {
@@ -3595,8 +3984,8 @@ func (d *HTTPAgentDispatcher) resolveAsNeededForKeys(
 				if sv.InjectionMode != store.InjectionModeAsNeeded {
 					continue
 				}
-				// Only environment-type secrets map to env vars.
-				if sv.SecretType != store.SecretTypeEnvironment && sv.SecretType != "" {
+				// Only environment-type deliverable secrets map to env vars.
+				if !secret.DeliverableType(sv.SecretType) || (sv.SecretType != store.SecretTypeEnvironment && sv.SecretType != "") {
 					continue
 				}
 				target := sv.Target
@@ -3670,9 +4059,11 @@ type startEnvResult struct {
 	env             map[string]string
 	classifications map[string]api.EnvKind
 	secrets         []ResolvedSecret
+	inlineConfig    *api.ScionConfig
 	storageEnvCount int
 	projectInfo     projectDispatchInfo
 	workspace       WorkspaceDispatchSpec
+	gitSSH          *api.ProvisionGitSSH
 	// tokenGrant is the authorized Hub auth token for this start, not yet
 	// signed; nil when no generator is configured. A denial never reaches
 	// this struct: buildStartEnv returns the error instead. The caller
@@ -3792,14 +4183,15 @@ func (d *HTTPAgentDispatcher) buildStartEnv(ctx context.Context, agent *store.Ag
 	// A read error (not an absence) fails the start/restart here, like a
 	// secret resolution error below: before any token is minted and before
 	// anything reaches the broker. Only the fixed message leaves the hub.
-	// After a reincarnation's reprovision or move provision, the as_needed
-	// names its gather resolved are admitted too, through the same selector
-	// (reprovisionGatheredEnv).
-	gathered := reprovisionGatheredEnvFrom(ctx)
+	// After a reincarnation's reprovision or move provision, or on a plain
+	// start/resume/restart of an agent whose create/reincarnation gather
+	// admitted as_needed keys, those names are admitted through the same
+	// delivery selector (reprovisionGatheredEnv, ptone/scion#10706).
+	gathered := gatheredEnvForStart(ctx, agent)
 	envFromStorage, envFromStoragePlain, err := d.selectDeliveryEnvWith(ctx, sel, agent, credNames, gathered)
 	if err != nil {
 		d.log.WarnContext(ctx, caller+": failed to read stored env settings; agent not "+startedVerb,
-			"agent_id", agent.ID, "error", err)
+			"agent_id", agent.ID, "scope", envReadScope(err))
 		return startEnvResult{}, &secretResolutionError{Verb: startedVerb, Source: resolutionSourceEnvSettings, Err: err}
 	}
 	if len(envFromStorage) > 0 {
@@ -3977,7 +4369,7 @@ func (d *HTTPAgentDispatcher) buildStartEnv(ctx context.Context, agent *store.Ag
 			return startEnvResult{}, fmt.Errorf("%s: %w", caller, err)
 		}
 		tokenGrant = grant
-		addDispatchWarnings(ctx, droppedScopesWarning(agent, grant))
+		d.recordDroppedScopeWarnings(ctx, agent, grant)
 	}
 
 	// Transport token minting for platform-layer auth (IAP / Cloud Run invoker).
@@ -4006,8 +4398,30 @@ func (d *HTTPAgentDispatcher) buildStartEnv(ctx context.Context, agent *store.Ag
 		}
 	}
 
-	var appToken string
-	resolvedSecrets, _, appToken = d.deliverGitHubToken(ctx, agent, resolvedEnv, &envClassifications, resolvedSecrets, nil, caller)
+	// Seed InlineConfig for both start and restart from AppliedConfig (with
+	// stored inline telemetry stripped so telemetry travels only as tiers,
+	// ptone/scion#4222) before running credential injectors so injectors can
+	// overlay MCP servers without clobbering user-defined entries
+	// (ptone/scion#6780).
+	var inlineConfig *api.ScionConfig
+	if (site == mintSiteStart || site == mintSiteRestart) && agent.AppliedConfig != nil {
+		tel := d.dispatchTelemetry(agent, projectInfo.telemetryPolicy)
+		inlineConfig = tel.inlineConfig(agent.AppliedConfig.InlineConfig)
+	}
+
+	injReq := CredentialInjectionRequest{
+		Agent:              agent,
+		Operation:          caller,
+		ResolvedEnv:        resolvedEnv,
+		EnvClassifications: envClassifications,
+		ResolvedSecrets:    resolvedSecrets,
+		InlineConfig:       inlineConfig,
+	}
+	injRes := d.runCredentialInjectors(ctx, &injReq)
+	resolvedEnv = injReq.ResolvedEnv
+	envClassifications = injReq.EnvClassifications
+	resolvedSecrets = injReq.ResolvedSecrets
+	inlineConfig = injReq.InlineConfig
 	projectToken := gitToken.projectBound()
 	// Defense in depth: the noAuth fetch above is already skipped for installation-only agents.
 	if usesInstallationGitHubToken(agent) {
@@ -4016,15 +4430,27 @@ func (d *HTTPAgentDispatcher) buildStartEnv(ctx context.Context, agent *store.Ag
 	// A personal git token goes only to a recorded remote on the GitHub
 	// host (personal_git_token.go).
 	d.restrictPersonalTokenRemote(gitTokenDispatch{
-		projectID: agent.ProjectID,
-		gitRemote: projectInfo.gitRemote,
-		env:       resolvedEnv,
-		secrets:   resolvedSecrets,
-		appToken:  appToken,
+		projectID:   agent.ProjectID,
+		gitRemote:   projectInfo.gitRemote,
+		env:         resolvedEnv,
+		secrets:     resolvedSecrets,
+		boundTokens: injRes.ProjectBoundTokens(),
 		// The project's own token, for an agent without credentials (as
 		// create passes it): it is not in secrets.
 		projectToken: projectToken,
 	}, &wsSpec.GitClone, &wsSpec.SharedWorkspaceClone)
+	gitSSH, err := d.resolveDispatchGitSSH(ctx, agent, projectInfo.gitRemote, wsSpec.GitClone, wsSpec.SharedWorkspaceClone)
+	if err != nil {
+		return startEnvResult{}, err
+	}
+	if gitSSH != nil {
+		if wsSpec.GitClone != nil && isSSHCloneURL(wsSpec.GitClone.URL) {
+			wsSpec.GitClone = withoutTokenRemote(wsSpec.GitClone)
+		}
+		if wsSpec.SharedWorkspaceClone != nil && isSSHCloneURL(wsSpec.SharedWorkspaceClone.URL) {
+			wsSpec.SharedWorkspaceClone = withoutTokenRemote(wsSpec.SharedWorkspaceClone)
+		}
+	}
 	// Read once: DispatchAgentStart/Restart send the same set to the broker.
 	experiments := d.dispatchExperiments()
 	applyAgentExperiments(resolvedEnv, &envClassifications, experiments)
@@ -4041,9 +4467,11 @@ func (d *HTTPAgentDispatcher) buildStartEnv(ctx context.Context, agent *store.Ag
 		env:             resolvedEnv,
 		classifications: envClassifications,
 		secrets:         resolvedSecrets,
+		inlineConfig:    inlineConfig,
 		storageEnvCount: len(envFromStorage),
 		projectInfo:     projectInfo,
 		workspace:       wsSpec,
+		gitSSH:          gitSSH,
 		tokenGrant:      tokenGrant,
 		experiments:     experiments,
 		// The warning's audience is this request's: the agent's owner
@@ -4161,6 +4589,18 @@ func (d *HTTPAgentDispatcher) dispatchAgentStart(ctx context.Context, agent *sto
 		span.SetStatus(codes.Error, err.Error())
 		return nil, err
 	}
+	if err := d.gateGitHubTokenInstallationOnly(ctx, agent); err != nil {
+		span.SetStatus(codes.Error, err.Error())
+		return nil, err
+	}
+	if err := d.limitCeilingsBrokerPrecheck(ctx, agent); err != nil {
+		span.SetStatus(codes.Error, err.Error())
+		return nil, err
+	}
+	if err := d.scmSkillProviderPrecheck(ctx, agent); err != nil {
+		span.SetStatus(codes.Error, err.Error())
+		return nil, err
+	}
 
 	endpoint, err := d.getProvisioningBrokerEndpoint(ctx, agent)
 	if err != nil {
@@ -4181,6 +4621,10 @@ func (d *HTTPAgentDispatcher) dispatchAgentStart(ctx context.Context, agent *sto
 		return nil, err
 	}
 	if err := d.hostedConfigPrecheck(ctx, agent); err != nil {
+		span.SetStatus(codes.Error, err.Error())
+		return nil, err
+	}
+	if err := d.telemetryEnforcementPrecheck(ctx, agent); err != nil {
 		span.SetStatus(codes.Error, err.Error())
 		return nil, err
 	}
@@ -4304,19 +4748,11 @@ func (d *HTTPAgentDispatcher) dispatchAgentStart(ctx context.Context, agent *sto
 	tel.injectRequesterEnabled(resolvedEnv, &envClassifications)
 	d.warnGCPTelemetryBlockedWithoutCredentials(ctx, agent, tel, resolvedEnv, startEnv.secrets)
 
-	// Thread through updated InlineConfig so the broker can apply config
-	// changes (e.g. max_turns) made after initial provisioning.
-	var inlineConfig *api.ScionConfig
-	if agent.AppliedConfig != nil {
-		inlineConfig = tel.inlineConfig(agent.AppliedConfig.InlineConfig)
-	}
-	// A broker that does not re-render provision-rendered keys at start
-	// (no changedFields capability) starts with their previous files: say
-	// so in the start response (ptone/scion#3982).
-	d.warnRerenderUnsupported(ctx, agent, inlineConfig)
-	// Likewise for an Unlimited count limit the broker cannot apply
-	// (ptone/scion#5605).
-	d.warnUnlimitedUnsupported(ctx, agent, inlineConfig)
+	// Thread through updated InlineConfig (prepared in buildStartEnv with
+	// telemetry stripped and credential-injector MCP overrides applied) so
+	// the broker can apply config changes (e.g. max_turns, cleared_fields,
+	// changed_fields, injected MCP servers) made after initial provisioning.
+	inlineConfig := d.warnInlineConfigUnsupported(ctx, agent, startEnv.inlineConfig)
 
 	// Carry the same dispatch metadata the create path sends so that a
 	// re-provision reached via start (e.g. after the broker deletes a stale
@@ -4337,16 +4773,23 @@ func (d *HTTPAgentDispatcher) dispatchAgentStart(ctx context.Context, agent *sto
 		UserID:               agent.OwnerID,
 		ProvisionCredentials: d.resolveProvisionCredentials(ctx, agent, "DispatchAgentStart"),
 		Workspace:            startEnv.workspace,
-		HubAgentDefaults: withDispatchCreateKSA(
-			withDispatchImageTag(startHubAgentDefaults(d.hubAgentDefaults(), d.autoExposePortsDefault(), startEnv.experiments, tel.wireTelemetry()), imageTag),
-			d.shouldCreateKSA(ctx, agent, startEnv.experiments),
+		HubAgentDefaults: withDispatchLimitCeilings(
+			withDispatchCreateKSA(
+				withDispatchImageTag(startHubAgentDefaults(d.hubAgentDefaults(), d.autoExposePortsDefault(), startEnv.experiments, tel.wireTelemetry()), imageTag),
+				d.shouldCreateKSA(ctx, agent, startEnv.experiments),
+			),
+			d.agentLimitCeilings(),
 		),
-		TelemetryPolicy:    tel.telemetryPolicy(),
-		Image:              d.dispatchImageForBroker(agent, imageTag),
-		TemplateName:       agent.Template,
-		PreviousProjectIDs: d.previousProjectIDs(ctx, projectInfo),
-		NoAuth:             launchesWithoutCredentials(agent),
-		PriorStatus:        priorStatus,
+		TelemetryPolicy:             tel.telemetryPolicy(),
+		Image:                       d.dispatchImageForBroker(agent, imageTag),
+		TemplateName:                agent.Template,
+		PreviousProjectIDs:          d.previousProjectIDs(ctx, projectInfo),
+		NoAuth:                      launchesWithoutCredentials(agent),
+		PriorStatus:                 priorStatus,
+		WakeForMessage:              opts.WakeForMessage,
+		WakeReadyHoldSeconds:        wakeReadyHoldSeconds(opts.WakeForMessage, opts.WakeReadyHoldTTL),
+		GitHubTokenInstallationOnly: usesInstallationGitHubToken(agent),
+		GitSSH:                      startEnv.gitSSH,
 	}
 	extras.TemplateID, extras.TemplateHash = dispatchTemplateIdentity(agent)
 	extras.Profile = dispatchProfile(agent)
@@ -4356,6 +4799,12 @@ func (d *HTTPAgentDispatcher) dispatchAgentStart(ctx context.Context, agent *sto
 	extras.Persistence = dispatchPersistence(agent)
 	if d.creatorSkillPreResolver != nil {
 		extras.PreResolvedSkills = d.creatorSkillPreResolver(ctx, agent)
+	}
+	if appSnap, appErr := d.resolveAppSnapshotForDispatch(ctx, agent); appErr != nil {
+		span.SetStatus(codes.Error, appErr.Error())
+		return nil, fmt.Errorf("%w: %w", errStartRunNotBegun, appErr)
+	} else {
+		extras.AppSnapshot = appSnap
 	}
 
 	runID, previousRunID, token, recorded, err := d.beginRun(ctx, agent, startEnv.tokenGrant)
@@ -4464,9 +4913,11 @@ func (d *HTTPAgentDispatcher) dispatchAgentStart(ctx context.Context, agent *sto
 		// The owning node mints and records its own run ID.
 		d.revertRun(ctx, agent, runID, previousRunID)
 		args := &StartDispatchArgs{
-			Task:        task,
-			Resume:      resume,
-			PriorStatus: priorStatus,
+			Task:             task,
+			Resume:           resume,
+			PriorStatus:      priorStatus,
+			WakeForMessage:   opts.WakeForMessage,
+			WakeReadyHoldTTL: opts.WakeReadyHoldTTL,
 		}
 		if opts.Async {
 			// The owner applies its own dispatcher rules; the requester
@@ -4506,6 +4957,16 @@ func (d *HTTPAgentDispatcher) dispatchAgentStart(ctx context.Context, agent *sto
 	return nil, nil
 }
 
+// warnInlineConfigUnsupported records capability warnings for the dispatched
+// InlineConfig (prepared in buildStartEnv with telemetry stripped and
+// credential-injector overrides applied) when the target broker cannot apply
+// changed_fields or Unlimited count limits (ptone/scion#3982, ptone/scion#5605).
+func (d *HTTPAgentDispatcher) warnInlineConfigUnsupported(ctx context.Context, agent *store.Agent, inlineConfig *api.ScionConfig) *api.ScionConfig {
+	d.warnRerenderUnsupported(ctx, agent, inlineConfig)
+	d.warnUnlimitedUnsupported(ctx, agent, inlineConfig)
+	return inlineConfig
+}
+
 // dispatchTemplateIdentity returns the agent's Hub template ID and content
 // hash from its applied config, the same values buildCreateRequest sends as
 // RemoteAgentConfig.TemplateID/TemplateHash. Both are empty for an agent with
@@ -4517,8 +4978,14 @@ func dispatchTemplateIdentity(agent *store.Agent) (id, hash string) {
 	return agent.AppliedConfig.TemplateID, agent.AppliedConfig.TemplateHash
 }
 
-// DispatchAgentStop stops an agent on the runtime broker.
+// DispatchAgentStop stops an agent on the runtime broker. It delegates to
+// dispatchAgentStop so DispatchAgentSuspend's non-suspend-client fallback can
+// share the stop flow without one guarded lifecycle method calling another.
 func (d *HTTPAgentDispatcher) DispatchAgentStop(ctx context.Context, agent *store.Agent) error {
+	return d.dispatchAgentStop(ctx, agent)
+}
+
+func (d *HTTPAgentDispatcher) dispatchAgentStop(ctx context.Context, agent *store.Agent) error {
 	if err := requireRuntimeBrokerAssigned(agent); err != nil {
 		return err
 	}
@@ -4578,6 +5045,15 @@ func (d *HTTPAgentDispatcher) DispatchAgentRestart(ctx context.Context, agent *s
 	if err := requireRuntimeBrokerAssigned(agent); err != nil {
 		return err
 	}
+	if err := d.gateGitHubTokenInstallationOnly(ctx, agent); err != nil {
+		return err
+	}
+	if err := d.limitCeilingsBrokerPrecheck(ctx, agent); err != nil {
+		return err
+	}
+	if err := d.scmSkillProviderPrecheck(ctx, agent); err != nil {
+		return err
+	}
 	ctx = withRecordedRuntime(ctx, agent.Runtime)
 
 	endpoint, err := d.getProvisioningBrokerEndpoint(ctx, agent)
@@ -4594,6 +5070,9 @@ func (d *HTTPAgentDispatcher) DispatchAgentRestart(ctx context.Context, agent *s
 		return err
 	}
 	if err := d.hostedConfigPrecheck(ctx, agent); err != nil {
+		return err
+	}
+	if err := d.telemetryEnforcementPrecheck(ctx, agent); err != nil {
 		return err
 	}
 
@@ -4615,10 +5094,11 @@ func (d *HTTPAgentDispatcher) DispatchAgentRestart(ctx context.Context, agent *s
 	//
 	// Restart also carries the inputs DispatchAgentStart sends as its own
 	// StartAgent parameters (project path and slug, harness config, shared
-	// dirs) and the same workspace-recreation inputs, so the broker can
-	// resolve the agent's project and recreate its workspace without
-	// finding a live container (ptone/scion#2157). The task, resume flag
-	// and inline config are not sent on restart.
+	// dirs, inline config) and the same workspace-recreation inputs, so the
+	// broker can resolve the agent's project, recreate its workspace without
+	// finding a live container (ptone/scion#2157), and apply applied inline
+	// config edits including cleared_fields and changed_fields
+	// (ptone/scion#6780). The task and resume flag are not sent on restart.
 	//
 	// ResolvedSecrets are the secrets buildStartEnv resolved for this
 	// restart, the single resolution start and reincarnate's start leg use,
@@ -4626,11 +5106,13 @@ func (d *HTTPAgentDispatcher) DispatchAgentRestart(ctx context.Context, agent *s
 	// would. A resolution error is handled there as on start: it is logged
 	// and the restart proceeds without injected secrets.
 	projectInfo := startEnv.projectInfo
-	// Telemetry tiers for this restart (see dispatch_telemetry.go). A restart
-	// sends no inline config, so it never carries inline telemetry.
+	// Telemetry tiers for this restart (see dispatch_telemetry.go). Inline
+	// telemetry was stripped in buildStartEnv so telemetry travels only as
+	// tiers, matching DispatchAgentStart (ptone/scion#4222).
 	tel := d.dispatchTelemetry(agent, projectInfo.telemetryPolicy)
 	tel.injectRequesterEnabled(resolvedEnv, &envClassifications)
 	d.warnGCPTelemetryBlockedWithoutCredentials(ctx, agent, tel, resolvedEnv, startEnv.secrets)
+	inlineConfig := d.warnInlineConfigUnsupported(ctx, agent, startEnv.inlineConfig)
 	priorStatus := dispatchPriorStatusFromContext(ctx)
 	if priorStatus == nil {
 		priorStatus = dispatchPriorStatus(agent)
@@ -4643,21 +5125,27 @@ func (d *HTTPAgentDispatcher) DispatchAgentRestart(ctx context.Context, agent *s
 		UserID:               agent.OwnerID,
 		ProvisionCredentials: d.resolveProvisionCredentials(ctx, agent, "DispatchAgentRestart"),
 		Workspace:            startEnv.workspace,
-		HubAgentDefaults: withDispatchCreateKSA(
-			withDispatchImageTag(startHubAgentDefaults(d.hubAgentDefaults(), d.autoExposePortsDefault(), startEnv.experiments, tel.wireTelemetry()), imageTag),
-			d.shouldCreateKSA(ctx, agent, startEnv.experiments),
+		HubAgentDefaults: withDispatchLimitCeilings(
+			withDispatchCreateKSA(
+				withDispatchImageTag(startHubAgentDefaults(d.hubAgentDefaults(), d.autoExposePortsDefault(), startEnv.experiments, tel.wireTelemetry()), imageTag),
+				d.shouldCreateKSA(ctx, agent, startEnv.experiments),
+			),
+			d.agentLimitCeilings(),
 		),
-		TelemetryPolicy:    tel.telemetryPolicy(),
-		Image:              d.dispatchImageForBroker(agent, imageTag),
-		SharedWorkspace:    projectInfo.sharedWorkspace,
-		TemplateName:       agent.Template,
-		ProjectPath:        projectInfo.projectPath,
-		ProjectSlug:        projectInfo.projectSlug,
-		SharedDirs:         projectInfo.sharedDirs,
-		ResolvedSecrets:    startEnv.secrets,
-		PreviousProjectIDs: d.previousProjectIDs(ctx, projectInfo),
-		NoAuth:             launchesWithoutCredentials(agent),
-		PriorStatus:        priorStatus,
+		TelemetryPolicy:             tel.telemetryPolicy(),
+		Image:                       d.dispatchImageForBroker(agent, imageTag),
+		SharedWorkspace:             projectInfo.sharedWorkspace,
+		TemplateName:                agent.Template,
+		ProjectPath:                 projectInfo.projectPath,
+		ProjectSlug:                 projectInfo.projectSlug,
+		SharedDirs:                  projectInfo.sharedDirs,
+		ResolvedSecrets:             startEnv.secrets,
+		InlineConfig:                inlineConfig,
+		PreviousProjectIDs:          d.previousProjectIDs(ctx, projectInfo),
+		NoAuth:                      launchesWithoutCredentials(agent),
+		PriorStatus:                 priorStatus,
+		GitHubTokenInstallationOnly: usesInstallationGitHubToken(agent),
+		GitSSH:                      startEnv.gitSSH,
 	}
 	extras.TemplateID, extras.TemplateHash = dispatchTemplateIdentity(agent)
 	extras.Profile = dispatchProfile(agent)
@@ -4673,6 +5161,11 @@ func (d *HTTPAgentDispatcher) DispatchAgentRestart(ctx context.Context, agent *s
 	if d.creatorSkillPreResolver != nil {
 		extras.PreResolvedSkills = d.creatorSkillPreResolver(ctx, agent)
 	}
+	if appSnap, appErr := d.resolveAppSnapshotForDispatch(ctx, agent); appErr != nil {
+		return appErr
+	} else {
+		extras.AppSnapshot = appSnap
+	}
 
 	// A restart replaces the runtime entry, so the new one gets a new run.
 	runID, previousRunID, token, recorded, err := d.beginRun(ctx, agent, startEnv.tokenGrant)
@@ -4680,6 +5173,7 @@ func (d *HTTPAgentDispatcher) DispatchAgentRestart(ctx context.Context, agent *s
 		return err
 	}
 	extras.RunID = runID
+	extras.PreviousRunID = previousRunID
 	setStartEnvToken(resolvedEnv, &envClassifications, token)
 	// As on start: the classifications carry the issued credential's
 	// secret-bootstrap kind, without which the broker drops it.
@@ -4819,6 +5313,13 @@ func (d *HTTPAgentDispatcher) DispatchAgentDelete(ctx context.Context, agent *st
 	if err := d.placementBackstop(ctx, agent); err != nil {
 		return err
 	}
+	// Rollout-skew backstop (ptone/scion#10610): never send captureHold=true
+	// to a broker that does not advertise Capabilities.CaptureHold.
+	if captureHoldFrom(ctx) {
+		if err := checkBrokerCaptureHoldCapability(ctx, d.store, agent); err != nil {
+			return err
+		}
+	}
 	ctx = withRecordedRuntime(ctx, agent.Runtime)
 	ctx = withDispatchAgentID(ctx, agent.ID)
 
@@ -4859,6 +5360,10 @@ func (d *HTTPAgentDispatcher) DispatchAgentDelete(ctx context.Context, agent *st
 		NotAfter:     notAfter,
 		// The purge job's removal of retained files (ptone/scion#4744).
 		PurgeRetained: purgeRetainedFrom(ctx),
+		// Forced delete (ptone/scion#5597).
+		Force: api.IsForceDeleteFromContext(ctx),
+		// Tokenomics P6.2 custody hold (ptone/scion#9254).
+		CaptureHold: captureHoldFrom(ctx),
 	}
 	err = d.client.DeleteAgent(ctx, agent.RuntimeBrokerID, endpoint, agent.Slug, agent.ProjectID, opts)
 	if errors.Is(err, ErrLifecycleDeferred) {
@@ -4979,6 +5484,11 @@ func (d *HTTPAgentDispatcher) DispatchAgentMessage(ctx context.Context, agent *s
 	}
 	ctx = withRecordedRuntime(ctx, agent.Runtime)
 
+	// Keep the unmodified caller StructuredMessage for cross-node forwarding:
+	// legacyAttachmentCopy is not idempotent, so forwarding the original lets
+	// the owning hub apply legacyAttachmentCopy and issue capabilities once.
+	origStructuredMsg := structuredMsg
+
 	// Fresh capabilities on every attempt, retries included, from the plan
 	// the render site stored on the message (ptone/scion#4596).
 	// Under the legacy envelope (no rendered text) the plan is applied to
@@ -4996,7 +5506,171 @@ func (d *HTTPAgentDispatcher) DispatchAgentMessage(ctx context.Context, agent *s
 		return err
 	}
 
-	return d.client.MessageAgent(ctx, agent.RuntimeBrokerID, endpoint, agent.Slug, agent.ProjectID, message, interrupt, structuredMsg)
+	err = d.client.MessageAgent(ctx, agent.RuntimeBrokerID, endpoint, agent.Slug, agent.ProjectID, message, interrupt, structuredMsg)
+	if errors.Is(err, errMessageForward) {
+		if crossNodeForwardDisabled(ctx) {
+			// Already executing a forwarded broker_dispatch row on the owning
+			// hub; never insert a nested forward row if the local socket
+			// dropped between claim and send.
+			return ErrMessageDeferred
+		}
+		if d.events != nil && d.commandBus != nil {
+			return d.deferredMessage(ctx, agent, message, interrupt, origStructuredMsg)
+		}
+	}
+	return err
+}
+
+type noCrossNodeForwardKey struct{}
+
+// withNoCrossNodeForward marks ctx as executing a forwarded broker_dispatch
+// row on the owning hub so DispatchAgentMessage never inserts a nested forward.
+func withNoCrossNodeForward(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noCrossNodeForwardKey{}, true)
+}
+
+func crossNodeForwardDisabled(ctx context.Context) bool {
+	v, _ := ctx.Value(noCrossNodeForwardKey{}).(bool)
+	return v
+}
+
+// messageDispatchWaitTimeout is the rolling wait window for deferredMessage;
+// defaults to dispatchRollingTimeout (90s) and is a var so tests can exercise
+// the ErrDispatchFailed rolling-timeout path with a live caller ctx.
+var messageDispatchWaitTimeout = dispatchRollingTimeout
+
+// messageDispatchMaxClockSkewMargin caps the safety margin subtracted from
+// broker_dispatch.deadline_at so small hub clock skew does not cause the owning
+// hub to deliver after the originating waiter already timed out.
+const messageDispatchMaxClockSkewMargin = time.Second
+
+func messageDispatchDeadline(dl time.Time, now time.Time) time.Time {
+	rem := dl.Sub(now)
+	if rem <= 0 {
+		return dl
+	}
+	margin := rem / 5
+	if margin > messageDispatchMaxClockSkewMargin {
+		margin = messageDispatchMaxClockSkewMargin
+	}
+	return dl.Add(-margin)
+}
+
+// deferredMessage forwards a message to the hub replica that owns the target
+// broker's control channel via a durable broker_dispatch row (op "message")
+// and a tiny scion_broker_cmd NOTIFY wakeup, then waits synchronously for the
+// owning hub to finish (ptone/scion#9944).
+//
+// Caller-timeout safety: on context.DeadlineExceeded or ErrDispatchFailed,
+// deferredMessage re-reads the dispatch row once (in case the completion event
+// raced the timeout) and otherwise returns ErrBrokerTimeout — never
+// ErrMessageDeferred — so dispatchWithBrokerRetry does not retry and insert a
+// second broker_dispatch row while the owning hub may still be executing.
+func (d *HTTPAgentDispatcher) deferredMessage(
+	ctx context.Context,
+	agent *store.Agent,
+	message string,
+	interrupt bool,
+	structuredMsg *messages.StructuredMessage,
+) error {
+	if d.events == nil || d.commandBus == nil {
+		return fmt.Errorf("cross-node message dispatch not available: events or command bus not configured")
+	}
+
+	// Derive MessageID strictly from ctx (matching the local broker wire path).
+	msgID := dispatchMessageIDFromContext(ctx)
+	args := &MessageDispatchArgs{
+		MessageID:     msgID,
+		Message:       message,
+		Interrupt:     interrupt,
+		StructuredMsg: structuredMsg,
+	}
+	if structuredMsg != nil {
+		args.StoredMessageID = structuredMsg.StoredMessageID
+		if len(structuredMsg.AttachmentPlan) > 0 {
+			args.AttachmentPlan = append([]messages.AttachmentPlanEntry(nil), structuredMsg.AttachmentPlan...)
+		}
+	}
+
+	argsJSON, err := MarshalDispatchArgs(args)
+	if err != nil {
+		return fmt.Errorf("marshal message dispatch args: %w", err)
+	}
+
+	dispatchID := uuid.NewString()
+
+	// 1. Subscribe BEFORE writing intent so we don't miss the completion event.
+	eventCh, unsub := d.events.Subscribe("broker.dispatch." + dispatchID + ".done")
+
+	// 2. Insert the durable intent row, always bounded by a deadline: the
+	//    caller's deadline minus a bounded clock-skew margin, or
+	//    now + messageDispatchWaitTimeout when the caller ctx has no deadline.
+	dispatch := &store.BrokerDispatch{
+		ID:        dispatchID,
+		BrokerID:  agent.RuntimeBrokerID,
+		AgentID:   agent.ID,
+		AgentSlug: agent.Slug,
+		ProjectID: agent.ProjectID,
+		Op:        brokerDispatchOpMessage,
+		Args:      argsJSON,
+	}
+	now := time.Now()
+	var adjusted time.Time
+	if dl, ok := ctx.Deadline(); ok {
+		adjusted = messageDispatchDeadline(dl, now)
+	} else {
+		adjusted = now.Add(messageDispatchWaitTimeout)
+	}
+	dispatch.DeadlineAt = &adjusted
+	setBrokerDispatchInitiator(ctx, dispatch)
+	if err := d.store.InsertBrokerDispatch(ctx, dispatch); err != nil {
+		unsub()
+		return fmt.Errorf("insert message dispatch intent: %w", err)
+	}
+	if rec := d.dispatchMetrics; rec != nil {
+		rec.IncPublished(ctx, 1, attribute.String("op", brokerDispatchOpMessage))
+	}
+
+	// 3. Best-effort NOTIFY wakeup (carries only {broker_id, kind}, never args).
+	if err := d.commandBus.SignalBrokerCmd(ctx, agent.RuntimeBrokerID); err != nil {
+		d.log.Warn("deferredMessage: signal failed (durable intent is backstop)",
+			"brokerID", agent.RuntimeBrokerID, "dispatchID", dispatchID, "error", err)
+	}
+
+	// 4. Wait synchronously for the owning hub to complete, bounded by ctx and
+	//    messageDispatchWaitTimeout.
+	result, err := waitForDispatchDone(ctx, eventCh, unsub, d.store, dispatchID, messageDispatchWaitTimeout)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrDispatchFailed) {
+			// Bounded re-read: if the owning hub finished right as the deadline
+			// expired, report the authoritative DB outcome instead of a 504.
+			finCtx, finCancel := finalizationContext(ctx)
+			row, rerr := d.store.GetBrokerDispatch(finCtx, dispatchID)
+			finCancel()
+			if rerr == nil && row != nil {
+				if row.State == store.DispatchStateDone {
+					return nil
+				}
+				if row.State == store.DispatchStateFailed {
+					derr := dispatchFailureError(row)
+					if errors.Is(derr, context.DeadlineExceeded) {
+						return ErrBrokerTimeout
+					}
+					return derr
+				}
+			}
+			return ErrBrokerTimeout
+		}
+		return err
+	}
+	if result.State == store.DispatchStateFailed {
+		derr := dispatchFailureError(result)
+		if errors.Is(derr, context.DeadlineExceeded) {
+			return ErrBrokerTimeout
+		}
+		return derr
+	}
+	return nil
 }
 
 // DispatchAgentKeys implements agentkeys.Dispatcher: it looks up the target
@@ -5172,11 +5846,35 @@ func injectModelEnv(env map[string]string, cfg *store.AgentAppliedConfig) {
 	}
 }
 
+// effectiveThinkingLevel applies P2 precedence (ptone/scion#10674):
+// explicit request thinking level > alias thinking level > project/template/hub
+// default thinking level.
+func effectiveThinkingLevel(ac *store.AgentAppliedConfig) *int {
+	if ac == nil {
+		return nil
+	}
+	if ac.ModelThinkingLevel == nil || thinkingLevelExplicit(ac) {
+		return ac.ThinkingLevel
+	}
+	return ac.ModelThinkingLevel
+}
+
+// thinkingLevelExplicit reports whether the requester explicitly set a thinking
+// level. CreateInputs.ThinkingLevel is the record of explicit input (set from
+// the request at create, updated by PATCH and reincarnate patches). A legacy
+// agent with no CreateInputs treats any stored level as explicit.
+func thinkingLevelExplicit(ac *store.AgentAppliedConfig) bool {
+	if ac.CreateInputs == nil {
+		return ac.ThinkingLevel != nil
+	}
+	return ac.CreateInputs.ThinkingLevel != nil
+}
+
 // injectThinkingLevelEnv sets SCION_THINKING_LEVEL in env from the agent's
-// applied config, if a thinking level is configured and the key is not already
-// present in env. Mirrors the SCION_MODEL injector above and must be called
-// from exactly the same dispatch sites — a site that injects one and not the
-// other reproduces the annotation-drop bug on that path only, silently.
+// applied config, if an effective thinking level is configured and the key is
+// not already present in env. Mirrors the SCION_MODEL injector above and must
+// be called from exactly the same dispatch sites — a site that injects one and
+// not the other reproduces the annotation-drop bug on that path only, silently.
 // env must be non-nil.
 //
 // The env var is the terminal hop for thinking level: pkg/agent/run.go reads
@@ -5184,11 +5882,12 @@ func injectModelEnv(env map[string]string, cfg *store.AgentAppliedConfig) {
 // hub-supplied value wins and this fix works against already-deployed brokers
 // without a wire-field change.
 func injectThinkingLevelEnv(env map[string]string, cfg *store.AgentAppliedConfig) {
-	if cfg == nil || cfg.ThinkingLevel == nil {
+	level := effectiveThinkingLevel(cfg)
+	if level == nil {
 		return
 	}
 	if _, ok := env["SCION_THINKING_LEVEL"]; !ok {
-		env["SCION_THINKING_LEVEL"] = strconv.Itoa(*cfg.ThinkingLevel)
+		env["SCION_THINKING_LEVEL"] = strconv.Itoa(*level)
 	}
 }
 
@@ -5258,6 +5957,8 @@ func (d *HTTPAgentDispatcher) deferredDelete(ctx context.Context, agent *store.A
 		RunID:          agent.RunID,
 		PreviousRunIDs: agent.PreviousRunIDs,
 		PurgeRetained:  purgeRetainedFrom(ctx),
+		Force:          api.IsForceDeleteFromContext(ctx),
+		CaptureHold:    captureHoldFrom(ctx),
 		// The target lets the executing node send the delete even after
 		// the agent row is gone, as after a project delete
 		// (ptone/scion#3665).
@@ -5613,7 +6314,7 @@ func (d *HTTPAgentDispatcher) startSecretResolveOpts(ctx context.Context, agent 
 	withheld := func(path string, s secret.SecretMeta, dec Decision) {
 		record, suppressed := true, 0
 		if d.withheldWarn != nil {
-			record, suppressed = d.withheldWarn.admit(agentID+"/"+s.ID, string(dec.DenyCause)+"/"+dec.Reason)
+			record, suppressed = d.withheldWarn.Admit(agentID+"/"+s.ID, string(dec.DenyCause)+"/"+dec.Reason)
 		}
 		if !record {
 			return
@@ -5680,7 +6381,7 @@ func (d *HTTPAgentDispatcher) startSecretResolveOpts(ctx context.Context, agent 
 			}
 			ident := identity()
 			if !chainDone {
-				chain = d.authzService.userSecretChainVerdictFor(ctx, ident)
+				chain = d.authzService.UserSecretChainVerdictFor(ctx, ident)
 				// The views and the census decide shared rows on the
 				// same test (ownerChainCheck.allowsSharedSecret).
 				chainErr, chainUnrecorded = sharedChainWithholds(chain)
@@ -5698,12 +6399,12 @@ func (d *HTTPAgentDispatcher) startSecretResolveOpts(ctx context.Context, agent 
 			}
 			// The row's ceiling reuses the dispatch's chain verdict rather
 			// than walking the chain again.
-			ceiling, _ := d.authzService.evaluateUserSecretParentCeilingWithChain(ctx, ident, userSecretResource(s.ID, s.ScopeID), nil, newPrecomputedUserSecretChain(ident, chain))
-			if ceiling.Allowed && ceiling.legacyFallback != nil {
-				d.authzService.recordLegacyAdoptedFallback(ctx, legacyFallbackPathStart, ceiling.legacyFallback, agentID, s.ScopeID, s.ID, s.Name)
+			ceiling, _ := d.authzService.EvaluateUserSecretParentCeilingWithChain(ctx, ident, userSecretResource(s.ID, s.ScopeID), nil, NewPrecomputedUserSecretChain(ident, chain))
+			if ceiling.Allowed && ceiling.LegacyFallback() != nil {
+				d.authzService.RecordLegacyAdoptedFallback(ctx, legacyFallbackPathStart, ceiling.LegacyFallback(), agentID, s.ScopeID, s.ID, s.Name)
 			}
-			if ceiling.Allowed && ceiling.uatIntrinsic {
-				d.authzService.recordUATIntrinsic(ctx, secretUsePermission, uatIntrinsicPathOwnerSecret)
+			if ceiling.Allowed && ceiling.UATIntrinsic() {
+				d.authzService.RecordUATIntrinsic(ctx, secretUsePermission, uatIntrinsicPathOwnerSecret)
 			}
 			if !ceiling.Allowed {
 				withheld("owner", s, Decision{DenyCause: ceiling.DenyCause, Reason: ceiling.Reason})
@@ -5781,6 +6482,21 @@ func (d *HTTPAgentDispatcher) resolveSecrets(ctx context.Context, agent *store.A
 	if resolveOpts == nil && d.agentSecretsEnabled() && agent != nil && agent.ID != "" && !isShellAgent(agent) {
 		resolveOpts = &secret.ResolveOpts{AgentID: agent.ID}
 	}
+	if d.hostedMode {
+		if resolveOpts == nil {
+			resolveOpts = &secret.ResolveOpts{}
+		}
+		resolveOpts.DropReservedFileTargets = true
+		resolveOpts.OnReservedFileTargetSkipped = func(m secret.SecretMeta) {
+			if isShellAgent(agent) && m.Scope != store.ScopeUser {
+				return
+			}
+			if ta.restricted && !ta.allowed[m.Scope] {
+				return
+			}
+			d.warnReservedTelemetryCredentialSecret(ctx, agent, m.Name, m.Scope)
+		}
+	}
 
 	projectID, brokerID := agent.ProjectID, agent.RuntimeBrokerID
 	if isShellAgent(agent) {
@@ -5796,6 +6512,11 @@ func (d *HTTPAgentDispatcher) resolveSecrets(ctx context.Context, agent *store.A
 	result := make([]ResolvedSecret, 0, len(resolved))
 	var asNeededKeys []string
 	for _, sv := range resolved {
+		// Allowlist defense in depth: never deliver non-deliverable types
+		// (such as on_demand or internal) even if a custom backend returned one.
+		if !secret.DeliverableType(sv.SecretType) {
+			continue
+		}
 		// Defense in depth for rows that predate the create/patch reserved-
 		// target check, or that reached the store through some other path:
 		// drop any environment-type secret whose target is reserved for
@@ -5807,10 +6528,17 @@ func (d *HTTPAgentDispatcher) resolveSecrets(ctx context.Context, agent *store.A
 			}
 			continue
 		}
+		// Defense in depth for custom/fake backends that did not honor
+		// DropReservedFileTargets: never deliver a non-hub-scope secret with
+		// the reserved telemetry credential name or file target in hosted mode.
+		if d.hostedMode && secret.IsReservedNonHubSecret(sv.Scope, sv.Name, sv.SecretType, sv.Target) {
+			d.warnReservedTelemetryCredentialSecret(ctx, agent, sv.Name, sv.Scope)
+			continue
+		}
 		// Only skip as_needed environment-type secrets (handled by the
-		// two-pass env-gather flow). File-type and variable-type secrets
-		// should always be placed regardless of injection mode — the
-		// as_needed concept does not apply to them.
+		// two-pass env-gather flow). File-type secrets are always placed
+		// regardless of injection mode — the as_needed concept does not apply
+		// to them.
 		if sv.InjectionMode == store.InjectionModeAsNeeded && (sv.SecretType == store.SecretTypeEnvironment || sv.SecretType == "") {
 			// Collect the target key name so the broker's autodetect can
 			// consider it when selecting auth type (closes #1447).
@@ -5841,6 +6569,24 @@ func (d *HTTPAgentDispatcher) resolveSecrets(ctx context.Context, agent *store.A
 			"asNeededKeys", asNeededKeys)
 	}
 	return result, asNeededKeys, nil
+}
+
+// warnReservedTelemetryCredentialSecret logs and emits a dispatch warning when
+// a pre-existing non-hub-scope secret using the reserved telemetry credential
+// name or file target path is skipped during hosted dispatch. The secret's
+// value is never included.
+func (d *HTTPAgentDispatcher) warnReservedTelemetryCredentialSecret(ctx context.Context, agent *store.Agent, name, scope string) {
+	agentID := ""
+	if agent != nil {
+		agentID = agent.ID
+	}
+	if d.log != nil {
+		d.log.WarnContext(ctx, "skipping non-hub secret targeting reserved telemetry credential name or path",
+			"agent_id", agentID, "secret", name, "scope", scope)
+	}
+	addDispatchWarnings(ctx, fmt.Sprintf(
+		"Warning: skipping secret %q (%s scope): telemetry credential name %q and target path ~/.scion/telemetry-gcp-credentials.json are reserved for hub-scoped secrets in hosted mode",
+		name, scope, "scion-telemetry-gcp-credentials"))
 }
 
 // filterShellUserSecrets restricts resolved secrets for shell execution
@@ -5948,7 +6694,7 @@ func classifyEnvKeys(m *map[string]api.EnvKind, keys map[string]string, kind api
 // gate that would treat "nil map" as "trust everything" -- that would be
 // backwards for this call site).
 func shouldPersistResolvedEnvKey(key string, classifications map[string]api.EnvKind) bool {
-	if key == "GITHUB_TOKEN" {
+	if api.IsBlockedInstallationGitHubEnvKey(key) {
 		return false
 	}
 	// TZ is resolved on every dispatch and recorded only as

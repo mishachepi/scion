@@ -36,23 +36,46 @@ import (
 // stored initiator attribution, credential snapshots, frozen authority
 // ceilings, or fixture provenance stamps.
 
+// WebhookEndpointBoundAgent identifies the agent an endpoint is bound to (§4.1).
+type WebhookEndpointBoundAgent struct {
+	ID   string `json:"id"`
+	Name string `json:"name,omitempty"`
+}
+
+// WebhookEndpointRateLimitSpec configures per-endpoint ingress token-bucket
+// limits bounded by hub constants (Stage 2 §7.4). Zero values mean hub defaults.
+type WebhookEndpointRateLimitSpec struct {
+	PerSecond int `json:"perSecond,omitempty"`
+	Burst     int `json:"burst,omitempty"`
+}
+
 // WebhookEndpointResponse is the API representation of a webhook endpoint on
 // GET and LIST routes. It never includes the signing secret.
 type WebhookEndpointResponse struct {
-	ID             string     `json:"id"`
-	ProjectID      string     `json:"projectId"`
-	Name           string     `json:"name"`
-	Description    string     `json:"description,omitempty"`
-	URL            string     `json:"url"`
-	SignatureMode  string     `json:"signatureMode"`
-	SecretVersion  int        `json:"secretVersion"`
-	Status         string     `json:"status"`
-	LastReceivedAt *time.Time `json:"lastReceivedAt,omitempty"`
-	ReceiveCount   int        `json:"receiveCount"`
-	RejectCount    int        `json:"rejectCount"`
-	CreatedBy      string     `json:"createdBy,omitempty"`
-	CreatedAt      time.Time  `json:"createdAt"`
-	UpdatedAt      time.Time  `json:"updatedAt"`
+	ID                  string                        `json:"id"`
+	ProjectID           string                        `json:"projectId"`
+	Name                string                        `json:"name"`
+	Description         string                        `json:"description,omitempty"`
+	URL                 string                        `json:"url"`
+	AuthMode            string                        `json:"auth"`
+	AllowProjectAgents  bool                          `json:"allowProjectAgents,omitempty"`
+	SignatureMode       string                        `json:"signatureMode"`
+	RoutingHints        *store.WebhookRoutingHints    `json:"routingHints,omitempty"`
+	MaxBodyBytes        int                           `json:"maxBodyBytes"`
+	RateLimit           *WebhookEndpointRateLimitSpec `json:"rateLimit,omitempty"`
+	ReplayWindowSeconds int                           `json:"replayWindowSeconds"`
+	SecretVersion       int                           `json:"secretVersion"`
+	SecretRotatedAt     *time.Time                    `json:"secretRotatedAt,omitempty"`
+	ConfigVersion       int                           `json:"configVersion"`
+	Status              string                        `json:"status"`
+	BoundAgent          *WebhookEndpointBoundAgent    `json:"boundAgent,omitempty"`
+	BoundLifetime       string                        `json:"boundLifetime,omitempty"`
+	LastReceivedAt      *time.Time                    `json:"lastReceivedAt,omitempty"`
+	ReceiveCount        int                           `json:"receiveCount"`
+	RejectCount         int                           `json:"rejectCount"`
+	CreatedBy           string                        `json:"createdBy,omitempty"`
+	CreatedAt           time.Time                     `json:"createdAt"`
+	UpdatedAt           time.Time                     `json:"updatedAt"`
 }
 
 // WebhookEndpointCreatedResponse is returned once on POST /webhook-endpoints.
@@ -60,9 +83,16 @@ type WebhookEndpointResponse struct {
 // message trigger created in the same transaction.
 type WebhookEndpointCreatedResponse struct {
 	WebhookEndpointResponse
-	Secret    string           `json:"secret"`
+	Secret    string           `json:"secret,omitempty"`
 	TriggerID string           `json:"triggerId,omitempty"`
 	Trigger   *TriggerResponse `json:"trigger,omitempty"`
+}
+
+// WebhookEndpointRotatedResponse is returned once on POST /webhook-endpoints/{id}/rotate-secret.
+type WebhookEndpointRotatedResponse struct {
+	WebhookEndpointResponse
+	Secret             string    `json:"secret"`
+	GraceWindowExpires time.Time `json:"graceWindowExpires,omitzero"`
 }
 
 // ListWebhookEndpointsResponse is the paginated response of GET /webhook-endpoints.
@@ -102,25 +132,29 @@ type TriggerMatchSpec struct {
 
 // TriggerActionSpec holds the action executed when a trigger matches.
 type TriggerActionSpec struct {
-	Type          string                   `json:"type"`
-	AgentID       string                   `json:"agentId,omitempty"`
-	AgentName     string                   `json:"agentName,omitempty"`
-	Message       string                   `json:"message,omitempty"`
-	Interrupt     bool                     `json:"interrupt,omitempty"`
-	Plain         bool                     `json:"plain,omitempty"`
-	Wake          bool                     `json:"wake,omitempty"`
-	NameConflict  string                   `json:"nameConflict,omitempty"`
-	Template      string                   `json:"template,omitempty"`
-	Task          string                   `json:"task,omitempty"`
-	Branch        string                   `json:"branch,omitempty"`
-	Labels        map[string]string        `json:"labels,omitempty"`
-	Ephemeral     bool                     `json:"ephemeral,omitempty"`
-	GithubToken   string                   `json:"githubToken,omitempty"`
-	AgentRole     string                   `json:"agentRole,omitempty"`
-	ReuseMessage  string                   `json:"reuseMessage,omitempty"`
-	AckComment    *DispatchAgentAckComment `json:"ackComment,omitempty"`
-	UntrustedVars []string                 `json:"untrustedVars,omitempty"`
-	NoAuth        bool                     `json:"noAuth,omitempty"`
+	Type               string                   `json:"type"`
+	AgentID            string                   `json:"agentId,omitempty"`
+	AgentName          string                   `json:"agentName,omitempty"`
+	Message            string                   `json:"message,omitempty"`
+	Interrupt          bool                     `json:"interrupt,omitempty"`
+	Plain              bool                     `json:"plain,omitempty"`
+	Wake               bool                     `json:"wake,omitempty"`
+	Offline            string                   `json:"offline,omitempty"`
+	QueueTTLSeconds    int                      `json:"queueTtlSeconds,omitempty"`
+	NameConflict       string                   `json:"nameConflict,omitempty"`
+	Template           string                   `json:"template,omitempty"`
+	Task               string                   `json:"task,omitempty"`
+	Branch             string                   `json:"branch,omitempty"`
+	Labels             map[string]string        `json:"labels,omitempty"`
+	Ephemeral          bool                     `json:"ephemeral,omitempty"`
+	GithubToken        string                   `json:"githubToken,omitempty"`
+	AgentRole          string                   `json:"agentRole,omitempty"`
+	AgentRoleSource    string                   `json:"agentRoleSource,omitempty"`
+	EffectiveAgentRole string                   `json:"effectiveAgentRole,omitempty"`
+	ReuseMessage       string                   `json:"reuseMessage,omitempty"`
+	AckComment         *DispatchAgentAckComment `json:"ackComment,omitempty"`
+	UntrustedVars      []string                 `json:"untrustedVars,omitempty"`
+	NoAuth             bool                     `json:"noAuth,omitempty"`
 
 	// github.comment action fields (Stage 3 §7.1).
 	Body          string `json:"body,omitempty"`
@@ -146,27 +180,55 @@ type TriggerSubjectSpec struct {
 	CoalesceWindow string `json:"coalesce_window,omitempty"`
 }
 
+// TriggerNotifySpec configures failure notifications on a trigger definition
+// (Stage 2 §10, matching web/src/components/triggers/types.ts TriggerNotifySpec).
+type TriggerNotifySpec struct {
+	OnOutcomes []string `json:"onOutcomes,omitempty"`
+	UserNotice *bool    `json:"userNotice,omitempty"`
+	AgentID    string   `json:"agentId,omitempty"`
+	AgentName  string   `json:"agentName,omitempty"`
+}
+
+// TriggerLintWarning is an advisory (non-blocking) authoring warning returned
+// on trigger create/update responses (e.g. dyn() on a declared object type,
+// ptone/scion#10022). It never prevents a trigger from being saved or run.
+type TriggerLintWarning struct {
+	Slot    string `json:"slot"`
+	Element int    `json:"element,omitempty"`
+	Code    string `json:"code"`
+	Line    int    `json:"line,omitempty"`
+	Column  int    `json:"column,omitempty"`
+	Message string `json:"message"`
+}
+
 // TriggerResponse is the API representation of a trigger definition.
 type TriggerResponse struct {
-	ID                    string             `json:"id"`
-	ProjectID             string             `json:"projectId"`
-	Name                  string             `json:"name"`
-	Description           string             `json:"description,omitempty"`
-	Source                TriggerSourceSpec  `json:"source"`
-	Match                 TriggerMatchSpec   `json:"match"`
-	Action                TriggerActionSpec  `json:"action"`
-	Subject               TriggerSubjectSpec `json:"subject"`
-	Status                string             `json:"status"`
-	StatusReason          string             `json:"statusReason,omitempty"`
-	AuthorizationRevision int                `json:"authorizationRevision"`
-	LastFireAt            *time.Time         `json:"lastFireAt,omitempty"`
-	LastFireStatus        string             `json:"lastFireStatus,omitempty"`
-	LastFireError         string             `json:"lastFireError,omitempty"`
-	FireCount             int                `json:"fireCount"`
-	ErrorCount            int                `json:"errorCount"`
-	CreatedBy             string             `json:"createdBy,omitempty"`
-	CreatedAt             time.Time          `json:"createdAt"`
-	UpdatedAt             time.Time          `json:"updatedAt"`
+	ID                      string               `json:"id"`
+	ProjectID               string               `json:"projectId"`
+	Name                    string               `json:"name"`
+	Description             string               `json:"description,omitempty"`
+	Source                  TriggerSourceSpec    `json:"source"`
+	Match                   TriggerMatchSpec     `json:"match"`
+	Action                  TriggerActionSpec    `json:"action,omitzero"`
+	Actions                 []TriggerActionSpec  `json:"actions"`
+	ActionsBroken           bool                 `json:"actionsBroken,omitempty"`
+	Subject                 TriggerSubjectSpec   `json:"subject"`
+	MaxFiresPerMinute       int                  `json:"maxFiresPerMinute,omitempty"`
+	MaxConcurrentDispatches int                  `json:"maxConcurrentDispatches,omitempty"`
+	IncludeAgentMessages    bool                 `json:"includeAgentMessages,omitempty"`
+	Notify                  *TriggerNotifySpec   `json:"notify,omitempty"`
+	Status                  string               `json:"status"`
+	StatusReason            string               `json:"statusReason,omitempty"`
+	AuthorizationRevision   int                  `json:"authorizationRevision"`
+	LastFireAt              *time.Time           `json:"lastFireAt,omitempty"`
+	LastFireStatus          string               `json:"lastFireStatus,omitempty"`
+	LastFireError           string               `json:"lastFireError,omitempty"`
+	FireCount               int                  `json:"fireCount"`
+	ErrorCount              int                  `json:"errorCount"`
+	Warnings                []TriggerLintWarning `json:"warnings,omitempty"`
+	CreatedBy               string               `json:"createdBy,omitempty"`
+	CreatedAt               time.Time            `json:"createdAt"`
+	UpdatedAt               time.Time            `json:"updatedAt"`
 }
 
 // ListTriggersResponse is the paginated response of GET /triggers.
@@ -204,22 +266,30 @@ type TriggerFireResponse struct {
 	TriggerID      string            `json:"triggerId"`
 	EventID        string            `json:"eventId"`
 	ProjectID      string            `json:"projectId"`
+	ActionIndex    int               `json:"actionIndex"`
 	Subject        string            `json:"subject,omitempty"`
+	ActionType     string            `json:"actionType,omitempty"`
 	Status         string            `json:"status"`
 	ResultRef      string            `json:"resultRef,omitempty"`
 	TargetAgentID  string            `json:"targetAgentId,omitempty"`
+	WaitUntil      *time.Time        `json:"waitUntil,omitempty"`
+	Attempts       int               `json:"attempts,omitempty"`
 	Error          string            `json:"error,omitempty"`
 	MatchedThrough string            `json:"matchedThrough,omitempty"`
 	DecidedDialect string            `json:"decidedDialect,omitempty"`
 	RuleTrace      *TriggerRuleTrace `json:"ruleTrace,omitempty"`
 	NotBefore      *time.Time        `json:"notBefore,omitempty"`
+	DeferredAt     *time.Time        `json:"deferredAt,omitempty"`
 	ExecSummary    *ExecSummary      `json:"execSummary,omitempty"`
+	Facts          json.RawMessage   `json:"facts,omitempty"`
 	StartedAt      time.Time         `json:"startedAt"`
 	FinishedAt     *time.Time        `json:"finishedAt,omitempty"`
 }
 
-// ListTriggerFiresResponse is the paginated response of GET /triggers/{id}/history.
+// ListTriggerFiresResponse is the paginated response of GET /triggers/{id}/history
+// and GET /trigger-fires.
 type ListTriggerFiresResponse struct {
+	Scope      string                `json:"scope,omitempty"`
 	Fires      []TriggerFireResponse `json:"fires"`
 	NextCursor string                `json:"nextCursor,omitempty"`
 	TotalCount int                   `json:"totalCount"`
@@ -239,6 +309,7 @@ type TriggerEventSummaryResponse struct {
 	ReceivedAt   time.Time           `json:"receivedAt"`
 	Attributes   map[string]string   `json:"attributes,omitempty"`
 	Lists        map[string][]string `json:"lists,omitempty"`
+	PayloadRef   string              `json:"payloadRef,omitempty"`
 	PayloadBytes int                 `json:"payloadBytes"`
 	Status       string              `json:"status"`
 	MatchCount   int                 `json:"matchCount"`
@@ -263,37 +334,115 @@ type TriggerEventDetailResponse struct {
 	TriggerEventSummaryResponse
 	Headers map[string]string `json:"headers,omitempty"`
 	Payload json.RawMessage   `json:"payload,omitempty"`
+	Facts   json.RawMessage   `json:"facts,omitempty"`
 }
 
-// webhookEndpointIngressURL returns the full public ingress URL for endpointID.
-func (s *Server) webhookEndpointIngressURL(endpointID string) string {
-	base := strings.TrimRight(s.HubEndpointFor(HubEndpointForWebhooks), "/")
+// webhookEndpointIngressURL returns the externally reachable ingress URL for
+// endpointID. Only HMAC-authenticated endpoints advertise PublicIngress;
+// hub_token endpoints require authenticated Scion credentials (which are
+// stripped on public_ingress) and stay on Public (falling back to Operator).
+func (s *Server) webhookEndpointIngressURL(endpointID, authMode string) string {
+	var base string
+	if authMode == store.WebhookAuthModeHubToken {
+		eps := s.HubEndpoints()
+		base = eps.Public
+		if base == "" {
+			base = eps.Operator
+		}
+	} else {
+		base = s.HubEndpointFor(HubEndpointForWebhooks)
+	}
+	base = strings.TrimRight(strings.TrimSpace(base), "/")
 	return base + "/api/v1/hooks/" + endpointID
 }
 
-func (s *Server) buildWebhookEndpointResponse(ep store.WebhookEndpoint) WebhookEndpointResponse {
+func (s *Server) resolveBoundAgentName(ctx context.Context, agentID string, cache map[string]string) string {
+	if agentID == "" || s == nil || s.store == nil {
+		return ""
+	}
+	if cache != nil {
+		if name, ok := cache[agentID]; ok {
+			return name
+		}
+	}
+	var name string
+	if ag, err := s.store.GetAgent(ctx, agentID); err == nil && ag != nil {
+		name = ag.Name
+	}
+	if cache != nil {
+		cache[agentID] = name
+	}
+	return name
+}
+
+func (s *Server) buildWebhookEndpointResponseWithCache(ctx context.Context, ep store.WebhookEndpoint, agentNames map[string]string) WebhookEndpointResponse {
+	var boundAgent *WebhookEndpointBoundAgent
+	if ep.BoundAgentID != "" {
+		boundAgent = &WebhookEndpointBoundAgent{
+			ID:   ep.BoundAgentID,
+			Name: s.resolveBoundAgentName(ctx, ep.BoundAgentID, agentNames),
+		}
+	}
+	authMode := ep.AuthMode
+	if authMode == "" {
+		authMode = store.WebhookAuthModeHMAC
+	}
+	maxBody := ep.MaxBodyBytes
+	if maxBody <= 0 {
+		maxBody = store.DefaultWebhookMaxBodyBytes
+	}
+	replayWin := ep.ReplayWindowSeconds
+	if replayWin <= 0 {
+		replayWin = store.DefaultWebhookReplayWindowSeconds
+	}
+	cfgVer := ep.ConfigVersion
+	if cfgVer <= 0 {
+		cfgVer = 1
+	}
+	var rateLimit *WebhookEndpointRateLimitSpec
+	if ep.RatePerSecond > 0 || ep.RateBurst > 0 {
+		rateLimit = &WebhookEndpointRateLimitSpec{
+			PerSecond: ep.RatePerSecond,
+			Burst:     ep.RateBurst,
+		}
+	}
 	return WebhookEndpointResponse{
-		ID:             ep.ID,
-		ProjectID:      ep.ProjectID,
-		Name:           ep.Name,
-		Description:    ep.Description,
-		URL:            s.webhookEndpointIngressURL(ep.ID),
-		SignatureMode:  ep.SignatureMode,
-		SecretVersion:  ep.SecretVersion,
-		Status:         ep.Status,
-		LastReceivedAt: ep.LastReceivedAt,
-		ReceiveCount:   ep.ReceiveCount,
-		RejectCount:    ep.RejectCount,
-		CreatedBy:      ep.CreatedBy,
-		CreatedAt:      ep.CreatedAt,
-		UpdatedAt:      ep.UpdatedAt,
+		ID:                  ep.ID,
+		ProjectID:           ep.ProjectID,
+		Name:                ep.Name,
+		Description:         ep.Description,
+		URL:                 s.webhookEndpointIngressURL(ep.ID, authMode),
+		AuthMode:            authMode,
+		AllowProjectAgents:  ep.AllowProjectAgents,
+		SignatureMode:       ep.SignatureMode,
+		RoutingHints:        ep.RoutingHints,
+		MaxBodyBytes:        maxBody,
+		RateLimit:           rateLimit,
+		ReplayWindowSeconds: replayWin,
+		SecretVersion:       ep.SecretVersion,
+		SecretRotatedAt:     ep.SecretRotatedAt,
+		ConfigVersion:       cfgVer,
+		Status:              ep.Status,
+		BoundAgent:          boundAgent,
+		BoundLifetime:       ep.BoundLifetime,
+		LastReceivedAt:      ep.LastReceivedAt,
+		ReceiveCount:        ep.ReceiveCount,
+		RejectCount:         ep.RejectCount,
+		CreatedBy:           ep.CreatedBy,
+		CreatedAt:           ep.CreatedAt,
+		UpdatedAt:           ep.UpdatedAt,
 	}
 }
 
-func (s *Server) buildWebhookEndpointResponses(endpoints []store.WebhookEndpoint) []WebhookEndpointResponse {
+func (s *Server) buildWebhookEndpointResponse(ctx context.Context, ep store.WebhookEndpoint) WebhookEndpointResponse {
+	return s.buildWebhookEndpointResponseWithCache(ctx, ep, nil)
+}
+
+func (s *Server) buildWebhookEndpointResponses(ctx context.Context, endpoints []store.WebhookEndpoint) []WebhookEndpointResponse {
 	out := make([]WebhookEndpointResponse, len(endpoints))
+	agentNames := make(map[string]string)
 	for i := range endpoints {
-		out[i] = s.buildWebhookEndpointResponse(endpoints[i])
+		out[i] = s.buildWebhookEndpointResponseWithCache(ctx, endpoints[i], agentNames)
 	}
 	return out
 }
@@ -366,6 +515,11 @@ func buildTriggerActionSpec(rev *execRevealer, actionType, rawPayload string) Tr
 			spec.Interrupt = p.Interrupt
 			spec.Plain = p.Plain
 			spec.Wake = p.Wake
+			spec.Offline = p.Offline
+			spec.QueueTTLSeconds = p.QueueTTLSeconds
+			if len(p.UntrustedVars) > 0 {
+				spec.UntrustedVars = append([]string(nil), p.UntrustedVars...)
+			}
 		}
 	case store.TriggerActionDispatchAgent:
 		var p DispatchAgentEventPayload
@@ -379,6 +533,7 @@ func buildTriggerActionSpec(rev *execRevealer, actionType, rawPayload string) Tr
 			spec.Ephemeral = p.Ephemeral
 			spec.GithubToken = p.GithubToken
 			spec.AgentRole = p.AgentRole
+			spec.AgentRoleSource = p.AgentRoleSource
 			spec.ReuseMessage = p.ReuseMessage
 			if p.AckComment != nil {
 				cp := *p.AckComment
@@ -426,9 +581,49 @@ func buildTriggerResponse(rev *execRevealer, tr store.Trigger) TriggerResponse {
 		matchSpec.Dialect = respRules[0].Dialect
 		matchSpec.Expr = respRules[0].Expr
 	}
+	normActions, actionsErr := triggerActions(tr)
+	respActions := make([]TriggerActionSpec, len(normActions))
+	for i, a := range normActions {
+		spec := buildTriggerActionSpec(rev, a.Type, a.Payload)
+		if spec.Type == store.TriggerActionDispatchAgent {
+			// Condition A (ptone/scion#9837): the Hub is the single source of
+			// truth for githubToken normalization; GET/LIST/POST/PATCH/resume
+			// return the effective token so clients echo verbatim.
+			spec.GithubToken = resolveEffectiveDispatchGitHubToken(spec.GithubToken, tr.SourceKind)
+			// O-a (ptone/scion#9837): expose the live effective role (min of
+			// stored role and live caps for defaulted roles) beside the stored
+			// role so lowered caps are visible without rewriting stored state.
+			spec.EffectiveAgentRole = rev.effectiveDispatchAgentRole(tr, spec)
+		}
+		respActions[i] = spec
+	}
+	var mirroredAction TriggerActionSpec
+	if actionsErr == nil && len(respActions) == 1 {
+		mirroredAction = respActions[0]
+	} else if actionsErr != nil && (tr.ActionType == store.TriggerActionExec || payloadHasExecContent(tr.ActionPayload)) {
+		mirroredAction = TriggerActionSpec{
+			Type:            tr.ActionType,
+			CommandRedacted: true,
+		}
+	}
 	var coalesceWindow string
 	if tr.CoalesceWindowSeconds > 0 {
 		coalesceWindow = (time.Duration(tr.CoalesceWindowSeconds) * time.Second).String()
+	}
+	var notifySpec *TriggerNotifySpec
+	if tr.Notify != nil && !tr.Notify.IsEmpty() {
+		ns := &TriggerNotifySpec{
+			AgentID:   tr.Notify.AgentID,
+			AgentName: tr.Notify.AgentName,
+		}
+		if len(tr.Notify.OnOutcomes) > 0 {
+			ns.OnOutcomes = append([]string(nil), tr.Notify.OnOutcomes...)
+		}
+		if tr.Notify.UserNotice != nil {
+			v := *tr.Notify.UserNotice
+			ns.UserNotice = &v
+		}
+		notifySpec = ns
 	}
 	return TriggerResponse{
 		ID:          tr.ID,
@@ -439,25 +634,31 @@ func buildTriggerResponse(rev *execRevealer, tr store.Trigger) TriggerResponse {
 			Kind: tr.SourceKind,
 			ID:   tr.SourceID,
 		},
-		Match:  matchSpec,
-		Action: buildTriggerActionSpec(rev, tr.ActionType, tr.ActionPayload),
+		Match:         matchSpec,
+		Action:        mirroredAction,
+		Actions:       respActions,
+		ActionsBroken: actionsErr != nil,
 		Subject: TriggerSubjectSpec{
 			Dialect:        tr.SubjectDialect,
 			Expr:           tr.SubjectRule,
 			Mode:           tr.SubjectMode,
 			CoalesceWindow: coalesceWindow,
 		},
-		Status:                tr.Status,
-		StatusReason:          tr.StatusReason,
-		AuthorizationRevision: tr.AuthorizationRevision,
-		LastFireAt:            tr.LastFireAt,
-		LastFireStatus:        tr.LastFireStatus,
-		LastFireError:         tr.LastFireError,
-		FireCount:             tr.FireCount,
-		ErrorCount:            tr.ErrorCount,
-		CreatedBy:             tr.CreatedBy,
-		CreatedAt:             tr.CreatedAt,
-		UpdatedAt:             tr.UpdatedAt,
+		MaxFiresPerMinute:       tr.MaxFiresPerMinute,
+		MaxConcurrentDispatches: tr.MaxConcurrentDispatches,
+		IncludeAgentMessages:    tr.IncludeAgentMessages,
+		Notify:                  notifySpec,
+		Status:                  tr.Status,
+		StatusReason:            tr.StatusReason,
+		AuthorizationRevision:   tr.AuthorizationRevision,
+		LastFireAt:              tr.LastFireAt,
+		LastFireStatus:          tr.LastFireStatus,
+		LastFireError:           tr.LastFireError,
+		FireCount:               tr.FireCount,
+		ErrorCount:              tr.ErrorCount,
+		CreatedBy:               tr.CreatedBy,
+		CreatedAt:               tr.CreatedAt,
+		UpdatedAt:               tr.UpdatedAt,
 	}
 }
 
@@ -467,6 +668,68 @@ func buildTriggerResponses(rev *execRevealer, triggers []store.Trigger) []Trigge
 		out[i] = buildTriggerResponse(rev, triggers[i])
 	}
 	return out
+}
+
+// effectiveDispatchAgentRole computes the live effective agentRole for a
+// dispatch_agent action in GET/LIST/POST/PATCH/resume responses (ptone/scion#9837 O-a, RQ-C).
+// For defaulted roles (installation_default or ladder) and empty stored roles
+// ("" = resolved at fire), this returns min(base, project/hub max, parent-agent
+// role, recorded delegation ceiling) so a lowered cap or fire-time ladder value
+// is visible beside the unchanged stored role.
+func (rev *execRevealer) effectiveDispatchAgentRole(tr store.Trigger, spec TriggerActionSpec) string {
+	if spec.NoAuth {
+		return string(AgentRoleNone)
+	}
+	stored := AgentRole(spec.AgentRole)
+	isDefaulted := stored == "" ||
+		spec.AgentRoleSource == AgentRoleSourceInstallationDefault ||
+		spec.AgentRoleSource == AgentRoleSourceLadder
+	if !isDefaulted || rev == nil || rev.s == nil || rev.s.store == nil {
+		return string(stored)
+	}
+	ctx := rev.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if rev.projects == nil {
+		rev.projects = map[string]*store.Project{}
+	}
+	proj, ok := rev.projects[tr.ProjectID]
+	if !ok {
+		if p, err := rev.s.store.GetProject(ctx, tr.ProjectID); err == nil {
+			proj = p
+		}
+		rev.projects[tr.ProjectID] = proj
+	}
+	eff := stored
+	if eff == "" {
+		effTok := resolveEffectiveDispatchGitHubToken(spec.GithubToken, tr.SourceKind)
+		if effTok == DispatchAgentGitHubTokenInstallation {
+			eff = rev.s.projectDefaultInstallationAgentRole(proj)
+		} else {
+			eff = rev.s.projectDefaultAgentRole(proj)
+		}
+	}
+	if proj != nil {
+		eff = minRole(eff, rev.s.effectiveMaxAgentRole(proj))
+	}
+	if tr.InitiatorPrincipalKind == store.DelegationPrincipalAgent && tr.InitiatorPrincipalID != "" {
+		if rev.agentRoleCeilings == nil {
+			rev.agentRoleCeilings = map[string]AgentRole{}
+		}
+		parentRole, cached := rev.agentRoleCeilings[tr.InitiatorPrincipalID]
+		if !cached {
+			parentRole, _ = rev.s.callerAgentRoleCeiling(ctx, tr.InitiatorPrincipalID)
+			rev.agentRoleCeilings[tr.InitiatorPrincipalID] = parentRole
+		}
+		eff = minRole(eff, parentRole)
+	}
+	if tr.AuthorityCeiling.Kind != store.EffectCeilingUnrecorded {
+		if capped, _, fits := childRoleWithinCeiling(tr.AuthorityCeiling, eff, false); fits {
+			eff = capped
+		}
+	}
+	return string(eff)
 }
 
 func decodeTriggerFireRuleTrace(raw string) *TriggerRuleTrace {
@@ -500,15 +763,20 @@ func buildTriggerFireResponseWithRun(tf store.TriggerFire, run *store.ScheduledE
 		TriggerID:      tf.TriggerID,
 		EventID:        tf.EventID,
 		ProjectID:      tf.ProjectID,
+		ActionIndex:    tf.ActionIndex,
 		Subject:        tf.Subject,
+		ActionType:     tf.ActionType,
 		Status:         tf.Status,
 		ResultRef:      tf.ResultRef,
 		TargetAgentID:  tf.TargetAgentID,
+		WaitUntil:      tf.WaitUntil,
+		Attempts:       tf.Attempts,
 		Error:          tf.Error,
 		MatchedThrough: tf.MatchedThrough,
 		DecidedDialect: decidedDialect,
 		RuleTrace:      decodeTriggerFireRuleTrace(tf.RuleTrace),
 		NotBefore:      tf.NotBefore,
+		DeferredAt:     tf.DeferredAt,
 		StartedAt:      tf.StartedAt,
 		FinishedAt:     tf.FinishedAt,
 	}
@@ -526,6 +794,10 @@ func buildTriggerFireResponseWithRun(tf store.TriggerFire, run *store.ScheduledE
 }
 
 func (s *Server) buildTriggerFireResponses(ctx context.Context, fires []store.TriggerFire) []TriggerFireResponse {
+	return s.buildTriggerFireResponsesWithFacts(ctx, fires, true)
+}
+
+func (s *Server) buildTriggerFireResponsesWithFacts(ctx context.Context, fires []store.TriggerFire, hydrateChatFacts bool) []TriggerFireResponse {
 	var execFireIDs []string
 	for i := range fires {
 		if fires[i].ActionType == store.TriggerActionExec {
@@ -540,13 +812,36 @@ func (s *Server) buildTriggerFireResponses(ctx context.Context, fires []store.Tr
 		}
 	}
 	out := make([]TriggerFireResponse, len(fires))
+	var eventsByID map[string]*store.TriggerEvent
+	if hydrateChatFacts {
+		eventsByID = make(map[string]*store.TriggerEvent)
+	}
+	warnedInvalidFacts := false
 	for i := range fires {
 		var runPtr *store.ScheduledExecRun
 		if r, ok := runs[fires[i].ID]; ok {
 			runCopy := r
 			runPtr = &runCopy
 		}
-		out[i] = buildTriggerFireResponseWithRun(fires[i], runPtr)
+		resp := buildTriggerFireResponseWithRun(fires[i], runPtr)
+		if hydrateChatFacts && fires[i].EventID != "" && s != nil && s.store != nil {
+			ev, cached := eventsByID[fires[i].EventID]
+			if !cached {
+				if loaded, err := s.store.GetTriggerEvent(ctx, fires[i].EventID); err == nil {
+					ev = loaded
+				}
+				eventsByID[fires[i].EventID] = ev
+			}
+			if ev != nil && ev.ProjectID == fires[i].ProjectID &&
+				ev.SourceKind == store.TriggerSourceKindChat && ev.Facts != "" &&
+				s.triggerEventAccessDecision(ctx, fires[i].ProjectID, ActionRead, ev).allowed {
+				resp.Facts = validatedTriggerChatFactsJSON(*ev, !warnedInvalidFacts)
+				if resp.Facts == nil {
+					warnedInvalidFacts = true
+				}
+			}
+		}
+		out[i] = resp
 	}
 	return out
 }
@@ -598,6 +893,7 @@ func buildTriggerEventSummaryResponse(ev store.TriggerEvent) TriggerEventSummary
 		ReceivedAt:   ev.ReceivedAt,
 		Attributes:   attrs,
 		Lists:        copyTriggerStringListMap(ev.Lists),
+		PayloadRef:   ev.PayloadRef,
 		PayloadBytes: ev.PayloadBytes,
 		Status:       ev.Status,
 		MatchCount:   ev.MatchCount,
@@ -616,6 +912,13 @@ func buildTriggerEventSummaryResponses(events []store.TriggerEvent) []TriggerEve
 	return out
 }
 
+func validatedTriggerChatFactsJSON(ev store.TriggerEvent, warn bool) json.RawMessage {
+	if ev.SourceKind != store.TriggerSourceKindChat || ev.Facts == "" {
+		return nil
+	}
+	return validateTriggerChatFactsForDisplay([]byte(ev.Facts), store.MaxTriggerEventFactsBytes, ev.ID, warn)
+}
+
 func buildTriggerEventDetailResponse(ev store.TriggerEvent) TriggerEventDetailResponse {
 	var rawPayload json.RawMessage
 	if ev.Payload != "" {
@@ -629,5 +932,6 @@ func buildTriggerEventDetailResponse(ev store.TriggerEvent) TriggerEventDetailRe
 		TriggerEventSummaryResponse: buildTriggerEventSummaryResponse(ev),
 		Headers:                     copyTriggerStringMap(ev.Headers),
 		Payload:                     rawPayload,
+		Facts:                       validatedTriggerChatFactsJSON(ev, true),
 	}
 }

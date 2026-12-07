@@ -35,12 +35,8 @@ var (
 	msgDecisions       string
 	msgDecisionsFile   string
 	msgDecisionsUpdate bool
-	// legacy choices fallback: remove in ptone/scion#8249
-	msgLegacyChoices     string
-	msgLegacyChoicesFile string
 	// msgDecisionsPayload is the decisions JSON loaded from --decisions or
-	// --decisions-file (or their deprecated --choices* aliases) for this
-	// invocation; nil for an ordinary message.
+	// --decisions-file for this invocation; nil for an ordinary message.
 	msgDecisionsPayload json.RawMessage
 )
 
@@ -108,27 +104,19 @@ func warnDecisionLengths(w io.Writer, payload json.RawMessage) {
 
 // decisionsRequested reports whether this invocation sends decisions.
 func decisionsRequested() bool {
-	return msgDecisions != "" || msgDecisionsFile != "" || msgLegacyChoices != "" || msgLegacyChoicesFile != ""
+	return msgDecisions != "" || msgDecisionsFile != ""
 }
 
 // resetDecisionFlags clears the decision flag state (tests reuse the command).
 func resetDecisionFlags() {
-	msgDecisions, msgDecisionsFile, msgLegacyChoices, msgLegacyChoicesFile, msgDecisionsUpdate, msgDecisionsPayload = "", "", "", "", false, nil
+	msgDecisions, msgDecisionsFile, msgDecisionsUpdate, msgDecisionsPayload = "", "", false, nil
 }
 
 // validateDecisionFlags checks the decision flags against each other and the
 // recipient, before anything is read or sent. agentTarget and group are
 // the recipient kinds a decision prompt may not go to.
 func validateDecisionFlags(agentTarget, group bool) error {
-	if msgDecisions != "" && msgLegacyChoices != "" {
-		return newUsageError("--decisions and --choices are mutually exclusive; use --decisions")
-	}
-	if msgDecisionsFile != "" && msgLegacyChoicesFile != "" {
-		return newUsageError("--decisions-file and --choices-file are mutually exclusive; use --decisions-file")
-	}
-	hasInline := msgDecisions != "" || msgLegacyChoices != ""
-	hasFile := msgDecisionsFile != "" || msgLegacyChoicesFile != ""
-	if hasInline && hasFile {
+	if msgDecisions != "" && msgDecisionsFile != "" {
 		return newUsageError("--decisions and --decisions-file are mutually exclusive")
 	}
 	if !decisionsRequested() {
@@ -137,25 +125,17 @@ func validateDecisionFlags(agentTarget, group bool) error {
 		}
 		return nil
 	}
-	if (msgDecisionsFile == "-" || msgLegacyChoicesFile == "-") && msgBodyFile == "-" {
+	if msgDecisionsFile == "-" && msgBodyFile == "-" {
 		return newUsageError("--decisions-file - and --body-file - both read stdin; use a file for one of them")
 	}
 	if agentTarget || group {
 		return errors.New("decisions can be sent only to a user or a conversation (user:<email>, @<email>, conv:<id>, #<thread>), not to an agent or a group")
 	}
-	// The hub refuses these too (attachments) or ignores them for a decision
-	// prompt; refuse them here, before anything is read or sent.
-	for _, f := range []struct {
-		name string
-		set  bool
-	}{
-		{"--attach", len(msgAttach) > 0},
-		{"--artifact", len(msgArtifacts) > 0},
-		{"--wake", msgWake},
-	} {
-		if f.set {
-			return newUsageError("--decisions cannot be combined with %s", f.name)
-		}
+	// The hub ignores --wake for a decision prompt; refuse it here, before
+	// anything is read or sent. Both artifact references (--artifact) and
+	// file attachments (--attach) are allowed on decision prompts.
+	if msgWake {
+		return newUsageError("--decisions cannot be combined with --wake")
 	}
 	if !decisionsSenderIsAgent() {
 		return errors.New("decisions can be sent only by an agent; it works inside an agent container (agent mode, with SCION_AGENT_NAME set)")
@@ -174,29 +154,75 @@ func decisionsSenderIsAgent() bool {
 	return resolveMode() == ModeAgent && os.Getenv("SCION_AGENT_NAME") != ""
 }
 
-// loadDecisionsPayload reads the decisions JSON and checks only that it is a
-// JSON array; every rule is the hub's to enforce.
+// validateDecisionLimits enforces the hub's hard decision prompt limits
+// (shared from pkg/messages/decisions.go) client-side before sending, returning
+// a usage error naming the offending decision. Malformed decision elements are
+// left to the hub, which remains the authority on full schema validation.
+func validateDecisionLimits(payload json.RawMessage) error {
+	var decisions []messages.DecisionInput
+	if err := json.Unmarshal(payload, &decisions); err != nil {
+		return nil
+	}
+	if len(decisions) > messages.MaxDecisionsPerMessage {
+		return newUsageError("too many decisions: %d (max %d)", len(decisions), messages.MaxDecisionsPerMessage)
+	}
+	for i, d := range decisions {
+		id := strings.TrimSpace(d.ID)
+		ref := id
+		if ref == "" {
+			ref = fmt.Sprintf("#%d", i+1)
+		}
+		if idLen := utf8.RuneCountInString(id); idLen > messages.MaxDecisionKeyLen {
+			return newUsageError("decision %s id is %d characters (max %d)", ref, idLen, messages.MaxDecisionKeyLen)
+		}
+		if qLen := utf8.RuneCountInString(strings.TrimSpace(d.Question)); qLen > messages.MaxDecisionQuestionLen {
+			return newUsageError("decision %s question is %d characters (max %d)", ref, qLen, messages.MaxDecisionQuestionLen)
+		}
+		if len(d.Choices) > messages.MaxChoicesPerDecision {
+			return newUsageError("decision %s has %d choices (max %d)", ref, len(d.Choices), messages.MaxChoicesPerDecision)
+		}
+		for j, ch := range d.Choices {
+			if cidLen := utf8.RuneCountInString(strings.TrimSpace(ch.ID)); cidLen > messages.MaxDecisionKeyLen {
+				return newUsageError("decision %s choice %d id is %d characters (max %d)", ref, j+1, cidLen, messages.MaxDecisionKeyLen)
+			}
+			if lLen := utf8.RuneCountInString(strings.TrimSpace(ch.Label)); lLen > messages.MaxChoiceLabelLen {
+				return newUsageError("decision %s choice %d label is %d characters (max %d)", ref, j+1, lLen, messages.MaxChoiceLabelLen)
+			}
+			if descLen := utf8.RuneCountInString(strings.TrimSpace(ch.Description)); descLen > messages.MaxChoiceDescriptionLen {
+				return newUsageError("decision %s choice %d description is %d characters (max %d)", ref, j+1, descLen, messages.MaxChoiceDescriptionLen)
+			}
+		}
+		if d.AllowOther != nil && d.AllowOther.Enabled {
+			if olLen := utf8.RuneCountInString(strings.TrimSpace(d.AllowOther.Label)); olLen > messages.MaxChoiceLabelLen {
+				return newUsageError("decision %s allow_other label is %d characters (max %d)", ref, olLen, messages.MaxChoiceLabelLen)
+			}
+			if odLen := utf8.RuneCountInString(strings.TrimSpace(d.AllowOther.Description)); odLen > messages.MaxChoiceDescriptionLen {
+				return newUsageError("decision %s allow_other description is %d characters (max %d)", ref, odLen, messages.MaxChoiceDescriptionLen)
+			}
+			if opLen := utf8.RuneCountInString(strings.TrimSpace(d.AllowOther.Placeholder)); opLen > messages.MaxOtherPlaceholderLen {
+				return newUsageError("decision %s allow_other placeholder is %d characters (max %d)", ref, opLen, messages.MaxOtherPlaceholderLen)
+			}
+		}
+	}
+	return nil
+}
+
+// loadDecisionsPayload reads the decisions JSON, checks that it is a non-empty
+// JSON array, and validates the hub's hard limits client-side before sending.
+// The hub remains the authority on full schema validation.
 func loadDecisionsPayload() (json.RawMessage, error) {
-	inline := msgDecisions
-	if inline == "" {
-		inline = msgLegacyChoices
-	}
-	file := msgDecisionsFile
-	if file == "" {
-		file = msgLegacyChoicesFile
-	}
 	var raw []byte
 	switch {
-	case inline != "":
-		raw = []byte(inline)
-	case file == "-":
+	case msgDecisions != "":
+		raw = []byte(msgDecisions)
+	case msgDecisionsFile == "-":
 		b, err := io.ReadAll(decisionsStdin)
 		if err != nil {
 			return nil, fmt.Errorf("reading --decisions-file from stdin: %w", err)
 		}
 		raw = b
 	default:
-		b, err := os.ReadFile(file)
+		b, err := os.ReadFile(msgDecisionsFile)
 		if err != nil {
 			return nil, fmt.Errorf("reading --decisions-file: %w", err)
 		}
@@ -210,7 +236,11 @@ func loadDecisionsPayload() (json.RawMessage, error) {
 	if len(probe) == 0 {
 		return nil, errors.New("--decisions must hold at least one decision")
 	}
-	return json.RawMessage(raw), nil
+	payload := json.RawMessage(raw)
+	if err := validateDecisionLimits(payload); err != nil {
+		return nil, err
+	}
+	return payload, nil
 }
 
 var (
@@ -277,13 +307,17 @@ func decisionSendLine(d hubclient.DecisionSendResult) string {
 	return fmt.Sprintf("%s v%d (new, replaces v%d which was %s)", d.Key, d.Version, d.Replaced.Version, state)
 }
 
-// printSentDecisions prints one line per decision of a sent prompt.
+// printSentDecisions prints one line per decision of a sent prompt, plus any
+// notice when --update dropped artifact references from the replaced prompt.
 func printSentDecisions(result *hubclient.OutboundMessageResult) {
 	if result == nil {
 		return
 	}
 	for _, d := range result.Decisions {
 		fmt.Println(decisionSendLine(d))
+	}
+	if result.DecisionArtifactNotice != "" {
+		fmt.Fprintf(os.Stderr, "Note: %s\n", result.DecisionArtifactNotice)
 	}
 }
 

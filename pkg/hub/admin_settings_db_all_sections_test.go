@@ -51,16 +51,18 @@ var layer1RoundTripSamples = map[string]string{
 	"server.auth.default_user_role":  `"viewer"`,
 	"server.auth.authorized_domains": `["example.com"]`,
 	// lifecycle
-	"server.hub.auto_suspend_stalled":          `true`,
-	"server.hub.stalled_threshold":             `"10m"`,
-	"server.hub.auto_suspend_idle":             `true`,
-	"server.hub.idle_suspend_after":            `"20m"`,
-	"server.hub.soft_delete_retention":         `"720h"`,
-	"server.hub.soft_delete_retain_files":      `true`,
-	"server.hub.start_claim_lease_ttl":         `"60s"`,
-	"server.hub.start_max_duration":            `"15m"`,
-	"server.hub.start_unconfirmed_hold":        `"18m"`,
-	"server.hub.start_create_unconfirmed_hold": `"16m30s"`,
+	"server.hub.auto_suspend_stalled":             `true`,
+	"server.hub.stalled_threshold":                `"10m"`,
+	"server.hub.auto_suspend_idle":                `true`,
+	"server.hub.idle_suspend_after":               `"20m"`,
+	"server.hub.background_liveness_cap_local":    `"3h"`,
+	"server.hub.background_liveness_cap_reserved": `"45m"`,
+	"server.hub.soft_delete_retention":            `"720h"`,
+	"server.hub.soft_delete_retain_files":         `true`,
+	"server.hub.start_claim_lease_ttl":            `"60s"`,
+	"server.hub.start_max_duration":               `"15m"`,
+	"server.hub.start_unconfirmed_hold":           `"18m"`,
+	"server.hub.start_create_unconfirmed_hold":    `"16m30s"`,
 	// telemetry (deep-merged)
 	"telemetry.enabled":                        `true`,
 	"telemetry.cloud":                          `{"endpoint":"otel.example.com:4317"}`,
@@ -98,6 +100,16 @@ var layer1RoundTripSamples = map[string]string{
 	"telemetry.filter.sampling":                `{"default":0.5}`,
 	"telemetry.filter.sampling.default":        `0.5`,
 	"telemetry.filter.sampling.rates":          `{"agent.start":0.25}`,
+	"telemetry.retention":                      `{"usage_events_days":40}`,
+	"telemetry.retention.usage_events_days":    `40`,
+	"telemetry.retention.hourly_rollups_days":  `7`,
+	"telemetry.retention.daily_rollups_days":   `180`,
+	"telemetry.retention.scope_counters_days":  `75`,
+	"telemetry.retention.group_rollups_days":   `180`,
+	"telemetry.retention.budget_state_days":    `45`,
+	"telemetry.retention.meter_health_days":    `15`,
+	"telemetry.retention.sweep_interval":       `"12h"`,
+	"telemetry.retention.batch_size":           `2500`,
 	"telemetry.resource":                       `{"service.name":"scion-hub"}`,
 	// auto_expose_ports, quotas, agent_secrets, broker_policy
 	"auto_expose_ports.enabled":        `true`,
@@ -107,6 +119,15 @@ var layer1RoundTripSamples = map[string]string{
 	// hub_observability
 	"server.hub.observability.metrics_enabled": `true`,
 	"server.hub.observability.tracing_enabled": `false`,
+	// uploads
+	"server.hub.uploads.max_attachment_size":        `20971520`,
+	"server.hub.uploads.max_workspace_file_size":    `83886080`,
+	"server.hub.uploads.chunk_bytes":                `4194304`,
+	"server.hub.uploads.session_idle_ttl":           `"2h"`,
+	"server.hub.uploads.session_max_lifetime":       `"48h"`,
+	"server.hub.uploads.max_sessions_per_user":      `8`,
+	"server.hub.uploads.max_pending_bytes_per_user": `4294967296`,
+	"server.hub.uploads.max_pending_bytes_hub":      `34359738368`,
 	// branding (deep-merged)
 	"server.hub.branding.name":                         `"Acme Cloud"`,
 	"server.hub.branding.short_name":                   `"Acme"`,
@@ -184,6 +205,15 @@ var layer1RoundTripSamples = map[string]string{
 	"server.github_app.private_key_path":        `"/etc/scion/gh.pem"`,
 	"server.github_app.app_slug":                `"scion-enterprise"`,
 	"server.github_app.command_mention_aliases": `["scion","scion-bot"]`,
+	"server.github_app.extra_repos_policy":      `"hub_admin"`,
+	// jira
+	"server.jira.site_url":         `"https://acme.atlassian.net"`,
+	"server.jira.cloud_id":         `"11111111-2222-3333-4444-555555555555"`,
+	"server.jira.webhooks_enabled": `true`,
+	"server.jira.mcp_enabled":      `true`,
+	"server.jira.mcp_url":          `"https://mcp.atlassian.com/v2/mcp"`,
+	"server.jira.api_base_url":     `"https://api.atlassian.com"`,
+	"server.jira.auth_url":         `"https://auth.atlassian.com"`,
 	// notifications
 	"server.notification_channels": `[{"type":"slack","params":{"channel":"#ops"}}]`,
 	// project_defaults (PUT /api/v1/admin/project-defaults)
@@ -203,15 +233,28 @@ var layer1RoundTripSamples = map[string]string{
 // layer1RoundTripExempt lists the Layer-1 koanf keys the round trip does
 // not cover, with the reason.
 var layer1RoundTripExempt = map[string]string{
-	"default_max_agent_role": "read-only through server-config: accepted only as an unchanged echo of GET (dbUnwrittenLayer1Paths)",
-	"default_agent_role":     "read-only through server-config: accepted only as an unchanged echo of GET (dbUnwrittenLayer1Paths)",
-	"server.github_app":      "the whole github_app object; each of its fields is covered on its own, and a null object is not a clear (as for telemetry)",
-	"server.hub.branding":    "the whole branding object; each of its fields is covered on its own",
+	"default_max_agent_role":          "read-only through server-config: accepted only as an unchanged echo of GET (dbUnwrittenLayer1Paths)",
+	"default_agent_role":              "read-only through server-config: accepted only as an unchanged echo of GET (dbUnwrittenLayer1Paths)",
+	"default_installation_agent_role": "read-only through server-config: accepted only as an unchanged echo of GET (dbUnwrittenLayer1Paths)",
+	"server.github_app":               "the whole github_app object; each of its fields is covered on its own, and a null object is not a clear (as for telemetry)",
+	"server.jira":                     "the whole jira object; each of its fields is covered on its own, and a null object is not a clear (as for telemetry)",
+	"server.hub.branding":             "the whole branding object; each of its fields is covered on its own",
 	"server.hub.gcp_iam_check_mode": "gcp_iam is built by buildGCPIAMDoc: a sent key must carry a recognised value (validateGCPIAMRequest), so it has no explicit clear, " +
 		"and changes are audited; covered by gcp_iam_settings_test.go",
 	"server.hub.gcp_iam_deny_unknown_policy": "gcp_iam is built by buildGCPIAMDoc: a sent key must carry a recognised value (validateGCPIAMRequest), so it has no explicit clear, " +
 		"and changes are audited; covered by gcp_iam_settings_test.go",
+
+	// scim: server-config refuses the section (rejectSCIMSettingsWrite).
+	"server.scim":                       scimRoundTripExemption,
+	"server.scim.enabled":               scimRoundTripExemption,
+	"server.scim.max_tokens":            scimRoundTripExemption,
+	"server.scim.token_max_expiry_days": scimRoundTripExemption,
+	"server.scim.rate_limit_per_minute": scimRoundTripExemption,
+	"server.scim.delete_mode":           scimRoundTripExemption,
 }
+
+const scimRoundTripExemption = "not writable through server-config: written only through PUT /api/v1/admin/scim/config " +
+	"(covered by handlers_scim_admin_test.go)"
 
 // layer1RoundTripNoCompanion lists sample keys that are never sent as the
 // unrelated key of a round trip, because sending them needs state the
@@ -407,8 +450,8 @@ func TestPutServerConfigDB_Layer1RoundTrip(t *testing.T) {
 				var audit *settingsAuditStore
 				var st store.Store
 				if sec.Name == "endpoints" {
-					audit = &settingsAuditStore{}
-					st = audit
+					audit = newSettingsAuditStore()
+					st = audit.asStore()
 				}
 				auditedURL := koanf == config.PublicURLKey || koanf == config.ContentURLKey
 				srv, fake, ops := newTestDBServerWithStore(t, st)
@@ -514,18 +557,23 @@ func TestPutServerConfigDB_EndpointURLNeedsAuditStore(t *testing.T) {
 
 // bodyMergedSections lists every section with keys that the server-config
 // PUT writes, except those merged with presence functions of their own,
-// gcp_iam and the map sections.
+// gcp_iam and the map sections. scim has settings.yaml keys but the PUT
+// refuses it (rejectSCIMSettingsWrite).
 func TestBodyMergedSections_CoverWritableSections(t *testing.T) {
 	own := map[string]bool{"github_app": true, "telemetry": true, "agent_defaults": true, gcpIAMSection: true, "project_defaults": true}
+	refused := map[string]bool{opsettings.SCIMSectionName: true}
 	listed := map[string]bool{}
 	for _, s := range bodyMergedSections {
 		listed[s] = true
 	}
 	for _, sec := range opsettings.Registry {
-		if len(sec.KoanfPaths) == 0 || own[sec.Name] || mapSections[sec.Name] {
+		if len(sec.KoanfPaths) == 0 || own[sec.Name] || refused[sec.Name] || mapSections[sec.Name] {
 			continue
 		}
 		assert.True(t, listed[sec.Name], "section %s is written by server-config but not merged on its row", sec.Name)
+	}
+	for name := range refused {
+		assert.False(t, listed[name], "section %s is refused by server-config but merged on its row", name)
 	}
 }
 
@@ -592,6 +640,7 @@ func TestPutServerConfigDB_MergedSections_ConcurrentWrite409(t *testing.T) {
 		{"broker_policy", `{"admin_managed_only":true}`, `{"admin_managed_only":false}`, `{"broker_policy": {"admin_managed_only": null}}`},
 		{"hub_observability", `{"metrics_enabled":true}`, `{"metrics_enabled":false}`, `{"server": {"hub": {"observability": {"metrics_enabled": null}}}}`},
 		{"branding", `{"name":"Acme"}`, `{"name":"Other"}`, `{"server": {"hub": {"branding": {"subtitle": "Platform"}}}}`},
+		{"uploads", `{"max_attachment_size":20971520}`, `{"max_attachment_size":31457280}`, `{"server": {"hub": {"uploads": {"max_workspace_file_size": 83886080}}}}`},
 		{"notifications", `{"notification_channels":[{"type":"slack","params":{"channel":"#a"}}]}`, `{"notification_channels":[{"type":"slack","params":{"channel":"#b"}}]}`, `{"server": {"notification_channels": []}}`},
 		{"project_defaults", `{"default_scratchpad":true}`, `{"default_scratchpad":false}`, `{"default_scratchpad": null}`},
 	} {
@@ -771,7 +820,7 @@ func TestPutServerConfigDB_AccessNoRowBaseFromSnapshot(t *testing.T) {
 		"image_registry":                "file.example.com",
 	})
 	ops := NewOperationalSettings(fake, fileK, emptyKoanf())
-	srv := &Server{dbDriver: "postgres", maintenance: NewMaintenanceState(false, ""), store: &settingsAuditStore{}}
+	srv := &Server{dbDriver: "postgres", maintenance: NewMaintenanceState(false, ""), store: newSettingsAuditStore().asStore()}
 	srv.SetOperationalSettings(ops)
 
 	rr := putServerConfigDB(t, srv, ops, `{"server":{"auth":{"user_access_mode":"invite"},"hub":{"public_url":"https://hub.example.com"}}}`)
@@ -988,29 +1037,6 @@ func TestPutServerConfigDB_TelemetryMaskedHeaderStaleSnapshotRowWins(t *testing.
 	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
 	headers, _ := valueAtPath(decodeJSONValue(t, storedRow(fake, "telemetry").Value), []string{"cloud", "headers"})
 	assert.Equal(t, map[string]any{"x-api-key": "row-key", "x-extra": "e"}, headers)
-}
-
-// A seeded row with an env-pinned cloud member: the pinned member is not
-// carried from the row on either side, so a masked header alone keeps the
-// stored header, and a body that also sends the pinned member is rejected
-// (fail-closed).
-func TestPutServerConfigDB_TelemetryMaskedHeaderSeededEnvPinnedRow(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	srv, fake, ops := newTestDBServer(t)
-	ops.envOverrides = map[string]bool{"telemetry.cloud.endpoint": true}
-	fake.seedWithOrigin("telemetry", json.RawMessage(storedTelemetryWithHeaders), "seeded")
-	_, err := ops.Refresh(context.Background())
-	require.NoError(t, err)
-
-	rr := putServerConfigDB(t, srv, ops, `{"telemetry":{"cloud":{"endpoint":"otel.example.com:4317","headers":{"x-api-key":"********"}}}}`)
-	require.Equal(t, http.StatusBadRequest, rr.Code, rr.Body.String())
-
-	// headers is a free-form map, so the sent map replaces the stored one
-	// whole; the masked entry keeps its stored value.
-	rr = putServerConfigDB(t, srv, ops, `{"telemetry":{"cloud":{"headers":{"x-api-key":"********"}}}}`)
-	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
-	headers, _ := valueAtPath(decodeJSONValue(t, storedRow(fake, "telemetry").Value), []string{"cloud", "headers"})
-	assert.Equal(t, map[string]any{"x-api-key": "real-key"}, headers)
 }
 
 // A stored cloud member the schema rejects is dropped from the write and
@@ -1304,11 +1330,21 @@ telemetry:
 }
 
 func TestMaskedTelemetry_DoesNotModifyInput(t *testing.T) {
-	in := &config.V1TelemetryConfig{Cloud: &config.V1TelemetryCloudConfig{Headers: map[string]string{"a": "secret"}}}
+	in := &opsettings.TelemetrySettings{
+		V1TelemetryConfig: config.V1TelemetryConfig{
+			Cloud: &config.V1TelemetryCloudConfig{Headers: map[string]string{"a": "secret"}},
+		},
+		Enforced: true,
+	}
 	out := maskedTelemetry(in)
 	assert.Equal(t, maskedValue, out.Cloud.Headers["a"])
 	assert.Equal(t, "secret", in.Cloud.Headers["a"])
-	none := &config.V1TelemetryConfig{Cloud: &config.V1TelemetryCloudConfig{Endpoint: "e"}}
+	assert.True(t, out.Enforced)
+	none := &opsettings.TelemetrySettings{
+		V1TelemetryConfig: config.V1TelemetryConfig{
+			Cloud: &config.V1TelemetryCloudConfig{Endpoint: "e"},
+		},
+	}
 	assert.Same(t, none, maskedTelemetry(none))
 	var buf bytes.Buffer
 	require.NoError(t, json.NewEncoder(&buf).Encode(out))
@@ -1343,22 +1379,4 @@ func TestSystemRegistry_UnchangedManagedRowNotRewritten(t *testing.T) {
 	assert.Equal(t, int64(2), row.Revision)
 	got, _ := valueAtPath(decodeJSONValue(t, row.Value), []string{"image_registry"})
 	assert.Equal(t, "other.example.com", got)
-}
-
-// A seeded endpoints row whose monitoring_dashboard_url is pinned by a
-// node-local env var: an unrelated endpoints save does not carry the
-// env value into the written row.
-func TestPutServerConfigDB_EndpointsSeededRowEnvPinnedMonitoringURLNotCarried(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	srv, fake, ops := newTestDBServerWithStore(t, &settingsAuditStore{})
-	ops.envOverrides = map[string]bool{config.MonitoringDashboardURLKey: true}
-	fake.seedWithOrigin("endpoints", json.RawMessage(`{"public_url":"https://old.example.com","monitoring_dashboard_url":"https://env.example.com/d"}`), "seeded")
-	_, err := ops.Refresh(context.Background())
-	require.NoError(t, err)
-
-	rr := putServerConfigDB(t, srv, ops, `{"server":{"hub":{"public_url":"https://hub.example.com"}}}`)
-	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
-	row := storedRow(fake, "endpoints")
-	assert.Equal(t, "managed", row.Origin)
-	assert.Equal(t, map[string]any{"public_url": "https://hub.example.com"}, decodeJSONValue(t, row.Value))
 }

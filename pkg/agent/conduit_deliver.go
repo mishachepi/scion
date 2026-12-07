@@ -27,6 +27,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/tmuxdeliver"
 	"github.com/GoogleCloudPlatform/scion/pkg/agentcontrol"
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/runtime"
 )
 
@@ -51,11 +52,20 @@ const (
 // not import the registry).
 const experimentConduitDeliver = "hub.conduit_deliver"
 
-// conduitDeliverRuntimes are the runtimes whose agents may deliver over
-// conduit in Phase A: Cloud Run, where it removes the IAP exec dependency.
-// Docker and Kubernetes keep exec (design v2.22 §7; opt-in per broker is
-// later work). A variable so tests can add a runtime.
-var conduitDeliverRuntimes = map[string]bool{"cloudrun": true}
+func defaultConduitDeliverRuntimesMap() map[string]bool {
+	defaults := config.DefaultConduitDeliverRuntimes()
+	m := make(map[string]bool, len(defaults))
+	for _, rt := range defaults {
+		m[rt] = true
+	}
+	return m
+}
+
+// conduitDeliverRuntimes is the default set of runtimes whose agents may
+// deliver over conduit when a manager has not been configured with
+// SetConduitDeliverRuntimes, seeded from config.DefaultConduitDeliverRuntimes.
+// Kept as a package variable only as a test seam.
+var conduitDeliverRuntimes = defaultConduitDeliverRuntimesMap()
 
 // conduitNotReachedAttempts and conduitRetryBackoff bound the retries of a
 // conduit delivery that provably did not reach the agent (design v2.22
@@ -121,12 +131,42 @@ func (m *AgentManager) conduitDeliverer() ConduitDeliverer {
 	return m.conduit
 }
 
+// SetConduitDeliverRuntimes sets the runtime names whose agents may deliver
+// over conduit on this manager. A nil slice restores the default set
+// (conduitDeliverRuntimes); a non-nil empty slice disables conduit delivery
+// on all runtimes. The Runtime Broker sets it at startup from
+// server.broker.conduit_deliver_runtimes.
+func (m *AgentManager) SetConduitDeliverRuntimes(runtimes []string) {
+	m.conduitMu.Lock()
+	defer m.conduitMu.Unlock()
+	if runtimes == nil {
+		m.conduitRuntimes = nil
+		return
+	}
+	set := make(map[string]bool, len(runtimes))
+	for _, rt := range runtimes {
+		set[rt] = true
+	}
+	m.conduitRuntimes = set
+}
+
+func (m *AgentManager) conduitRuntimeAllowed(name string) bool {
+	m.conduitMu.Lock()
+	runtimes := m.conduitRuntimes
+	m.conduitMu.Unlock()
+	if runtimes != nil {
+		return runtimes[name]
+	}
+	return conduitDeliverRuntimes[name]
+}
+
 // usesConduitTransport reports whether deliveries to target are tried over
-// conduit: a deliverer is set, the runtime is one conduitDeliverRuntimes
-// lists, and the agent was launched with the flag. The hub decides the
-// rest (experiment on, route advertised) per call.
+// conduit: a deliverer is set, the runtime is in the manager's configured
+// runtime set (or default conduitDeliverRuntimes), and the agent was launched
+// with the flag. The hub decides the rest (experiment on, route advertised)
+// per call.
 func (m *AgentManager) usesConduitTransport(target *api.AgentInfo) bool {
-	if m.conduitDeliverer() == nil || m.Runtime == nil || !conduitDeliverRuntimes[m.Runtime.Name()] {
+	if m.conduitDeliverer() == nil || m.Runtime == nil || !m.conduitRuntimeAllowed(m.Runtime.Name()) {
 		return false
 	}
 	return target.ID != "" && agentLaunchedWithConduitDeliver(target)
@@ -210,6 +250,11 @@ func classifyConduitAnswer(status int, resp agentcontrol.DeliverResponse, err er
 	switch {
 	case status == http.StatusOK && resp.Outcome == agentcontrol.OutcomeDelivered:
 		return conduitDone, nil
+	case status == http.StatusOK && resp.Outcome == agentcontrol.OutcomeUnconfirmed:
+		// The hub already finished the rows as partial with the unconfirmed
+		// outcome; return nil so the broker does not report a failure that
+		// would overwrite partial with failed.
+		return conduitDone, nil
 	case status == http.StatusOK && resp.Outcome == agentcontrol.OutcomePartial:
 		return conduitDone, &PartialDeliveryError{Err: fmt.Errorf("partial delivery over conduit (stage %s)", resp.Stage)}
 	case status == http.StatusConflict && resp.Outcome == agentcontrol.OutcomeInFlight:
@@ -218,6 +263,16 @@ func classifyConduitAnswer(status int, resp agentcontrol.DeliverResponse, err er
 		// fall back to exec, retry, or report a failure of the owner's
 		// rows (review FV1-N1). deliver turns this into success.
 		return conduitDone, errDeliveryInFlight
+	case status == http.StatusUnprocessableEntity && resp.Outcome == agentcontrol.OutcomeNotReady:
+		// The harness did not become ready within the readiness window; the
+		// hub unbound and placed the rows in the P2A ready hold. Do not retry
+		// or fall back to exec (which would risk a blind paste). When the hub
+		// already held all rows (resp.Held), avoid reporting a duplicate async
+		// failure that could re-hold a subsequent redrive (ptone/scion#11062).
+		if resp.Held {
+			return conduitDone, errDeliveryHeldByHub
+		}
+		return conduitDone, &finalDeliveryError{Err: fmt.Errorf("harness not ready (%w): %w", ErrHarnessNotReady, ErrAwaitingSession)}
 	case status == http.StatusUnprocessableEntity && resp.Outcome == agentcontrol.OutcomeOutOfBounds:
 		// The agent image's own readiness spec is outside the route
 		// bounds; nothing was done. Exec applies the spec in full
@@ -231,6 +286,8 @@ func classifyConduitAnswer(status int, resp agentcontrol.DeliverResponse, err er
 		return conduitDone, &finalDeliveryError{Err: errors.New("delivery refused by the hub: messages bound to another delivery")}
 	case status == http.StatusRequestTimeout:
 		return conduitDone, &finalDeliveryError{Err: errors.New("expired before paste")}
+	case status == http.StatusBadRequest && resp.Reason == agentcontrol.ReasonHubRejected:
+		return conduitDone, &finalDeliveryError{Err: fmt.Errorf("delivery refused by the hub: invalid %s", resp.Field)}
 	case status == http.StatusBadRequest:
 		return conduitDone, &finalDeliveryError{Err: fmt.Errorf("delivery refused by the agent: invalid %s", resp.Field)}
 	case status == http.StatusNotFound, status == http.StatusRequestEntityTooLarge:
@@ -247,6 +304,24 @@ func classifyConduitAnswer(status int, resp agentcontrol.DeliverResponse, err er
 	}
 }
 
+// dedupeMessageIDs returns ids with duplicate entries removed while preserving
+// first-seen order.
+func dedupeMessageIDs(ids []string) []string {
+	if len(ids) <= 1 {
+		return ids
+	}
+	seen := make(map[string]struct{}, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
 // conduitDeliverRequest builds the route request for one flush from the
 // shared steps' request. ready, when not nil, asks sciontool to wait for
 // readiness (op=paste only).
@@ -254,7 +329,7 @@ func conduitDeliverRequest(deliveryID string, messageIDs []string, req tmuxdeliv
 	out := &agentcontrol.DeliverRequest{
 		V:             agentcontrol.DeliverVersion,
 		DeliveryID:    deliveryID,
-		MessageIDs:    messageIDs,
+		MessageIDs:    dedupeMessageIDs(messageIDs),
 		Op:            string(req.Op),
 		InterruptKeys: req.InterruptKeys,
 		DeadlineMS:    agentcontrol.MaxDeliverDeadline.Milliseconds(),
@@ -286,6 +361,27 @@ func WithDeliveryMessageID(ctx context.Context, id string) context.Context {
 func deliveryMessageIDFromContext(ctx context.Context) string {
 	id, _ := ctx.Value(deliveryMessageIDKey{}).(string)
 	return id
+}
+
+type resumeSuffixKey struct{}
+
+// WithResumeSuffix returns a context carrying a wake-on-message resume
+// instruction to append after the waking message(s) in the same delivery.
+func WithResumeSuffix(ctx context.Context, suffix string) context.Context {
+	if suffix == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, resumeSuffixKey{}, suffix)
+}
+
+// ResumeSuffixFromContext returns the wake resume suffix attached with
+// WithResumeSuffix, or "".
+func ResumeSuffixFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	s, _ := ctx.Value(resumeSuffixKey{}).(string)
+	return s
 }
 
 // conduitSettings are the resolved harness delivery and readiness settings
@@ -350,6 +446,12 @@ func (m *AgentManager) execAvailable() bool {
 // call owns (409 in_flight). deliver turns it into success; a split flush
 // stops at it.
 var errDeliveryInFlight = errors.New("delivery in flight under another call")
+
+// errDeliveryHeldByHub: the hub already placed every row of the flush into the
+// P2A ready hold on 422 not_ready (ptone/scion#11062). deliver turns it into
+// success so the broker does not emit a duplicate async failure report; a split
+// flush stops at it and reports only unsent tail sub-flushes.
+var errDeliveryHeldByHub = errors.New("delivery held by hub awaiting readiness")
 
 // splitIDPlaceholder stands in for a delivery id when sizing a request: as
 // long as the longest id, so a request that fits with it fits with any.
@@ -431,9 +533,13 @@ func (m *AgentManager) deliverSplit(ctx context.Context, agent *api.AgentInfo, h
 		sub := d
 		sub.message, sub.messageIDs, sub.parts = text, ids, nil
 		sub.onSuccess = make([]DeliverySuccessHandler, 0, g[1]-g[0])
+		sub.onOutcome = make([]DeliveryOutcomeHandler, 0, g[1]-g[0])
 		for _, p := range d.parts[g[0]:g[1]] {
 			if p.onSuccess != nil {
 				sub.onSuccess = append(sub.onSuccess, p.onSuccess)
+			}
+			if p.onOutcome != nil {
+				sub.onOutcome = append(sub.onOutcome, p.onOutcome)
 			}
 		}
 		sub.readyWanted = d.readyWanted && i == 0
@@ -443,6 +549,8 @@ func (m *AgentManager) deliverSplit(ctx context.Context, agent *api.AgentInfo, h
 			continue
 		case errors.Is(err, errDeliveryInFlight):
 			return &splitDeliveryError{failedFrom: g[1], err: fmt.Errorf("split delivery stopped: sub-flush %d of %d in flight under another call", i+1, len(groups))}
+		case errors.Is(err, errDeliveryHeldByHub):
+			return &splitDeliveryError{failedFrom: g[1], err: fmt.Errorf("split delivery stopped: sub-flush %d of %d held by hub awaiting readiness", i+1, len(groups))}
 		case i == 0 && len(groups) == 1:
 			return err // single sub-flush: the flush's own error
 		case i == 0 && errors.Is(err, ErrAwaitingSession):

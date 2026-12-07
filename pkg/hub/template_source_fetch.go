@@ -15,115 +15,25 @@
 package hub
 
 import (
-	"archive/tar"
-	"bytes"
-	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
-	"net/url"
 	"os"
-	"path"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/agent"
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/artifacts/remotefetch"
+	"github.com/GoogleCloudPlatform/scion/pkg/githubfetch"
+	"github.com/GoogleCloudPlatform/scion/pkg/scm"
+	"github.com/GoogleCloudPlatform/scion/pkg/scmfetch"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
-// Template reimport downloads a template source with its own fetcher rather
-// than the general import path. The source must be a folder in a GitHub
-// repository; the hub builds the archive URL itself, and every request
-// (including GitHub's redirect to its download host) is limited to the hosts
-// below, vetted for public addresses, bounded in redirects, size and time.
-// The archive is then extracted with its own size and file-count limits.
-//
-// When the template's own scope has a repository credential (resolved by
-// importCredential, the same lookup order as template import), the archive
-// is requested from the GitHub API tarball endpoint with that credential as
-// the Authorization header, sent to api.github.com only; GitHub's redirect
-// to codeload carries its own short-lived access and gets no header. With no
-// credential the public archive URL is fetched without one.
-
-// templateSourceHosts is the complete set of hosts a template reimport may
-// contact. github.com serves the public archive URL and api.github.com the
-// credentialed tarball; both redirect to codeload.
-var templateSourceHosts = []string{"github.com", "api.github.com", "codeload.github.com"}
-
-// templateSourceLimits bounds one template source download and extraction.
-type templateSourceLimits struct {
-	// MaxDownload caps the compressed archive size.
-	MaxDownload int64
-	// MaxUnpacked caps the total uncompressed archive stream read, including
-	// entries outside the requested folder.
-	MaxUnpacked int64
-	// MaxExtract caps the total size of files written for the requested folder.
-	MaxExtract int64
-	// MaxFiles caps the number of files and directories written.
-	MaxFiles int
-	// Timeout bounds the download.
-	Timeout time.Duration
-	// MaxRedirects bounds redirect hops.
-	MaxRedirects int
-}
-
-var defaultTemplateSourceLimits = templateSourceLimits{
-	MaxDownload:  64 << 20,
-	MaxUnpacked:  512 << 20,
-	MaxExtract:   32 << 20,
-	MaxFiles:     2000,
-	Timeout:      2 * time.Minute,
-	MaxRedirects: 3,
-}
-
-// templateSourceFetcher downloads one body, without or with an Authorization
-// header. *remotefetch.Fetcher satisfies it.
-type templateSourceFetcher interface {
-	FetchBytes(ctx context.Context, rawURL string) (*remotefetch.Result, error)
-	FetchBytesAuthorized(ctx context.Context, rawURL, authorization string) (*remotefetch.Result, error)
-}
-
-// newTemplateSourceFetcher returns the fetcher template reimport uses: https
-// only, limited to templateSourceHosts on every hop, public addresses only,
-// with the download size, timeout and redirect limits applied.
-func newTemplateSourceFetcher(lim templateSourceLimits, logger *slog.Logger) *remotefetch.Fetcher {
-	return remotefetch.New(remotefetch.Config{
-		MaxBytes:     lim.MaxDownload,
-		Timeout:      lim.Timeout,
-		MaxRedirects: lim.MaxRedirects,
-		AllowedHosts: templateSourceHosts,
-		Logger:       logger,
-	})
-}
-
-func (s *Server) getTemplateSourceFetcher() templateSourceFetcher {
-	if s.templateSourceFetcher != nil {
-		return s.templateSourceFetcher
-	}
-	return newTemplateSourceFetcher(defaultTemplateSourceLimits, s.resourceLog)
-}
-
-// templateGitHubSource is a validated GitHub folder URL.
-type templateGitHubSource struct {
-	Owner  string
-	Repo   string
-	Branch string
-	// Path is the folder within the repository, "" for the repository root.
-	Path string
-}
-
-var (
-	githubOwnerRe  = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$`)
-	githubRepoRe   = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
-	githubBranchRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,200}$`)
-	githubPathRe   = regexp.MustCompile(`^[A-Za-z0-9._ @+-]{1,255}$`)
-	sourceCommitRe = regexp.MustCompile(`^[0-9a-f]{40}$`)
-)
+var sourceCommitRe = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
 // validateSourceCommit returns raw trimmed if it is a valid 40-character
 // lowercase hex git commit SHA; otherwise it returns "" and logs at debug
@@ -141,259 +51,135 @@ func validateSourceCommit(raw string) string {
 }
 
 // errTemplateSourceUnsupported is returned for a source URL reimport does not
-// support. Its message is fixed text and never includes the URL.
+// support when scm.multi_provider is disabled. Its message is fixed text and
+// never includes the URL.
 var errTemplateSourceUnsupported = errors.New(
 	"refreshing from source is only supported for templates imported from a GitHub folder URL (https://github.com/<owner>/<repo>/tree/<branch>/<path>)")
 
-// parseTemplateGitHubSource validates raw as an https://github.com folder URL
-// with no username, password, port other than 443, query or fragment, and
-// returns its parts.
-func parseTemplateGitHubSource(raw string) (*templateGitHubSource, error) {
-	u, err := url.Parse(raw)
-	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Opaque != "" {
-		return nil, errTemplateSourceUnsupported
-	}
-	if u.User != nil {
-		return nil, errors.New("source URL must not include a username or password")
-	}
-	if !strings.EqualFold(u.Hostname(), "github.com") || (u.Port() != "" && u.Port() != "443") {
-		return nil, errTemplateSourceUnsupported
-	}
-	if u.RawQuery != "" || u.Fragment != "" {
-		return nil, errTemplateSourceUnsupported
-	}
+// errTemplateSourceUnsupportedMultiProvider is returned for an unsupported
+// source URL when scm.multi_provider is enabled. Fixed text, never includes
+// the URL.
+var errTemplateSourceUnsupportedMultiProvider = errors.New(
+	"refreshing from source is only supported for templates imported from a supported SCM folder URL (GitHub, GitLab, Azure DevOps, or Bitbucket)")
 
-	var parts []string
-	for _, p := range strings.Split(u.Path, "/") {
-		if p != "" {
-			parts = append(parts, p)
-		}
-	}
-	if len(parts) < 2 {
-		return nil, errTemplateSourceUnsupported
-	}
-	src := &templateGitHubSource{Owner: parts[0], Repo: strings.TrimSuffix(parts[1], ".git"), Branch: "main"}
-	rest := parts[2:]
-	if len(rest) > 0 && rest[0] == "tree" {
-		if len(rest) < 2 {
-			return nil, errTemplateSourceUnsupported
-		}
-		src.Branch = rest[1]
-		rest = rest[2:]
-	} else if len(rest) > 0 && (rest[0] == "archive" || rest[0] == "blob" || rest[0] == "releases") {
-		return nil, errTemplateSourceUnsupported
-	}
-
-	if !githubOwnerRe.MatchString(src.Owner) || !githubRepoRe.MatchString(src.Repo) ||
-		src.Repo == "." || src.Repo == ".." || !githubBranchRe.MatchString(src.Branch) ||
-		strings.Contains(src.Branch, "..") {
-		return nil, errTemplateSourceUnsupported
-	}
-	for _, p := range rest {
-		if p == "." || p == ".." || !githubPathRe.MatchString(p) {
-			return nil, errTemplateSourceUnsupported
-		}
-	}
-	src.Path = strings.Join(rest, "/")
-	return src, nil
+// reimportFetchError carries a classified scmfetch failure with a
+// caller-safe fixed message and optional Retry-After duration for 429s.
+type reimportFetchError struct {
+	Kind       scmfetch.Kind
+	RetryAfter time.Duration
+	Message    string
 }
 
-// archiveURL is the GitHub archive URL for the source's branch.
-func (g *templateGitHubSource) archiveURL() string {
-	return "https://github.com/" + g.Owner + "/" + g.Repo + "/archive/refs/heads/" + url.PathEscape(g.Branch) + ".tar.gz"
+func (e *reimportFetchError) Error() string { return e.Message }
+
+// mapTemplateReimportError maps an scmfetch error into a caller-safe fixed
+// message. Raw error details, tokens, and redirect URLs stay in server logs.
+func mapTemplateReimportError(err error, defaultProvider scm.Provider) error {
+	var scme *scmfetch.Error
+	hasSCME := errors.As(err, &scme)
+	provider := defaultProvider
+	if hasSCME && scme.Provider.Valid() {
+		provider = scme.Provider
+	}
+	name := provider.DisplayName()
+
+	if !hasSCME {
+		return &reimportFetchError{
+			Kind:    scmfetch.KindUnreachable,
+			Message: "could not download the template source",
+		}
+	}
+	switch scme.Kind {
+	case scmfetch.KindNotFound:
+		msg := fmt.Sprintf("%s repository, ref, or folder was not found, or is private and no repository credential is configured", name)
+		if scme.CredKind != scmfetch.CredAnonymous {
+			msg = fmt.Sprintf("%s repository, ref, or folder was not found, or the template scope's repository credential cannot read it", name)
+		}
+		if scme.Hint != "" {
+			msg += " (" + scme.Hint + ")"
+		}
+		return &reimportFetchError{Kind: scme.Kind, Message: msg}
+	case scmfetch.KindAuthRejected:
+		msg := fmt.Sprintf("%s rejected the template scope's repository credential (it may be invalid or expired)", name)
+		if scme.Hint != "" {
+			msg += " (" + scme.Hint + ")"
+		}
+		return &reimportFetchError{Kind: scme.Kind, Message: msg}
+	case scmfetch.KindForbidden:
+		msg := fmt.Sprintf("%s denied access to the template repository", name)
+		if scme.Hint != "" {
+			msg += " (" + scme.Hint + ")"
+		}
+		return &reimportFetchError{Kind: scme.Kind, Message: msg}
+	case scmfetch.KindRateLimited:
+		return &reimportFetchError{
+			Kind:       scme.Kind,
+			RetryAfter: scme.RetryAfter,
+			Message:    fmt.Sprintf("%s rate limit exceeded; retry later", name),
+		}
+	case scmfetch.KindTooLarge:
+		return &reimportFetchError{
+			Kind:    scme.Kind,
+			Message: "template source exceeds the size or file count limit",
+		}
+	case scmfetch.KindTimeout:
+		return &reimportFetchError{
+			Kind:    scme.Kind,
+			Message: "timed out downloading the template source",
+		}
+	case scmfetch.KindUnsupportedContent:
+		return &reimportFetchError{
+			Kind:    scme.Kind,
+			Message: "template source contains unsupported content",
+		}
+	case scmfetch.KindUpstream:
+		return &reimportFetchError{
+			Kind:    scme.Kind,
+			Message: fmt.Sprintf("%s returned an invalid or inconsistent response", name),
+		}
+	default:
+		return &reimportFetchError{
+			Kind:    scme.Kind,
+			Message: "could not download the template source",
+		}
+	}
 }
 
-// apiTarballURL is the GitHub API tarball URL for the source's branch, used
-// when a credential is sent. It serves the same single-top-directory gzip
-// tarball as archiveURL.
-func (g *templateGitHubSource) apiTarballURL() string {
-	return "https://api.github.com/repos/" + g.Owner + "/" + g.Repo + "/tarball/refs/heads/" + url.PathEscape(g.Branch)
+func (s *Server) templateReimportLimits() githubfetch.Limits {
+	if s.workstation {
+		return githubfetch.ImportLocalLimits()
+	}
+	return githubfetch.ImportHostedLimits()
 }
 
-// errTemplateSourceTooLarge reports that a source exceeded an extraction limit.
-var errTemplateSourceTooLarge = errors.New("template source exceeds the size limit")
-
-// cappedReader returns errTemplateSourceTooLarge once more than remaining
-// bytes have been read.
-type cappedReader struct {
-	r         io.Reader
-	remaining int64
+func (s *Server) templateReimportNetworkMode() remotefetch.NetworkMode {
+	if s.workstation {
+		return remotefetch.NetworkSystem
+	}
+	return remotefetch.NetworkVetted
 }
 
-func (c *cappedReader) Read(p []byte) (int, error) {
-	if c.remaining < 0 {
-		return 0, errTemplateSourceTooLarge
+func (s *Server) getTemplateGitHubClient(lim githubfetch.Limits) *githubfetch.Client {
+	if s.templateGitHubClient != nil {
+		return s.templateGitHubClient
 	}
-	if int64(len(p)) > c.remaining+1 {
-		p = p[:c.remaining+1]
-	}
-	n, err := c.r.Read(p)
-	c.remaining -= int64(n)
-	if c.remaining < 0 {
-		return n, errTemplateSourceTooLarge
-	}
-	return n, err
+	ep := githubfetch.DefaultEndpoint()
+	doer := s.newTemplateGitHubDoer(ep, lim)
+	return githubfetch.New(githubfetch.Options{
+		Endpoint:   ep,
+		Doer:       doer,
+		Cooldown:   s.githubCooldown(),
+		MaxRetries: 1,
+	})
 }
 
-// extractTemplateSource extracts the files under subPath from a GitHub
-// archive (a gzip tarball with one top-level directory) into dest, returning
-// the validated 40-char commit SHA from the archive's PAX global header
-// (comment record) when present. Only regular files and directories are
-// written, files with mode 0755 or 0644 (see extractFileMode); links and other
-// entry types are skipped, as are entries whose names would leave dest. It
-// fails when the archive exceeds the unpacked, extracted-size or file-count
-// limits, or when nothing exists at subPath.
-func extractTemplateSource(archive []byte, subPath, dest string, lim templateSourceLimits) (string, error) {
-	gzr, err := gzip.NewReader(bytes.NewReader(archive))
-	if err != nil {
-		return "", fmt.Errorf("template source is not a valid archive: %w", err)
+func (s *Server) newTemplateGitHubDoer(ep githubfetch.Endpoint, lim githubfetch.Limits) githubfetch.Doer {
+	network := s.templateReimportNetworkMode()
+	reqTimeout := lim.RequestTimeout
+	if reqTimeout <= 0 {
+		reqTimeout = lim.Timeout
 	}
-	defer func() { _ = gzr.Close() }()
-	tr := tar.NewReader(&cappedReader{r: gzr, remaining: lim.MaxUnpacked})
-
-	subPath = strings.Trim(subPath, "/")
-	var written int64
-	var sourceCommit string
-	files := 0
-	found := false
-
-	for {
-		hdr, err := tr.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			if errors.Is(err, errTemplateSourceTooLarge) {
-				return "", errTemplateSourceTooLarge
-			}
-			return "", fmt.Errorf("template source is not a valid archive: %w", err)
-		}
-		if hdr.Typeflag == tar.TypeXGlobalHeader {
-			if sourceCommit == "" {
-				sourceCommit = validateSourceCommit(hdr.PAXRecords["comment"])
-			}
-			continue
-		}
-		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeDir {
-			continue
-		}
-
-		// Drop the archive's single top-level directory.
-		name := path.Clean("/" + hdr.Name)
-		_, rel, ok := strings.Cut(strings.TrimPrefix(name, "/"), "/")
-		if !ok || rel == "" {
-			continue
-		}
-		if subPath != "" {
-			if rel == subPath {
-				rel = ""
-			} else if strings.HasPrefix(rel, subPath+"/") {
-				rel = strings.TrimPrefix(rel, subPath+"/")
-			} else {
-				continue
-			}
-		}
-		found = true
-		if rel == "" {
-			continue
-		}
-		target, ok := extractTarget(dest, rel)
-		if !ok {
-			continue
-		}
-
-		// Directories count toward the entry limit as well as files.
-		files++
-		if files > lim.MaxFiles {
-			return "", errTemplateSourceTooLarge
-		}
-
-		if hdr.Typeflag == tar.TypeDir {
-			if err := os.MkdirAll(target, 0o755); err != nil {
-				return "", err
-			}
-			continue
-		}
-
-		if hdr.Size < 0 || written+hdr.Size > lim.MaxExtract {
-			return "", errTemplateSourceTooLarge
-		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			return "", err
-		}
-		mode := extractFileMode(hdr.Mode)
-		f, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
-		if err != nil {
-			return "", err
-		}
-		// Apply the mode exactly, independent of the process umask.
-		if err := f.Chmod(mode); err != nil {
-			_ = f.Close()
-			return "", err
-		}
-		n, copyErr := io.Copy(f, io.LimitReader(tr, lim.MaxExtract-written+1))
-		closeErr := f.Close()
-		written += n
-		if copyErr != nil {
-			if errors.Is(copyErr, errTemplateSourceTooLarge) {
-				return "", errTemplateSourceTooLarge
-			}
-			return "", fmt.Errorf("template source is not a valid archive: %w", copyErr)
-		}
-		if written > lim.MaxExtract {
-			return "", errTemplateSourceTooLarge
-		}
-		if closeErr != nil {
-			return "", closeErr
-		}
-	}
-	if !found {
-		return "", errors.New("the source folder was not found in the repository")
-	}
-	return sourceCommit, nil
-}
-
-// extractFileMode returns the mode a regular file from the archive is written
-// with: 0755 when the entry has any execute bit, otherwise 0644. Other bits
-// (group/world write, setuid, setgid, sticky) are never applied.
-func extractFileMode(archiveMode int64) os.FileMode {
-	if archiveMode&0o111 != 0 {
-		return 0o755
-	}
-	return 0o644
-}
-
-// extractTarget joins the archive-relative name rel onto dest and reports
-// whether the result stays inside dest. Names that are absolute, empty, or
-// that would resolve outside dest are refused. Extraction already cleans
-// names before calling it; this check is kept as a second, independent guard.
-func extractTarget(dest, rel string) (string, bool) {
-	if rel == "" || path.IsAbs(rel) || filepath.IsAbs(rel) || strings.Contains(rel, "\x00") {
-		return "", false
-	}
-	target := filepath.Join(dest, filepath.FromSlash(rel))
-	r, err := filepath.Rel(dest, target)
-	if err != nil || r == "." || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) || filepath.IsAbs(r) {
-		return "", false
-	}
-	return target, true
-}
-
-// templateSourceFetchError turns a download failure into a message that is
-// safe to return to the caller. Details stay in the server log.
-func templateSourceFetchError(err error) error {
-	var fe *remotefetch.Error
-	if errors.As(err, &fe) {
-		switch fe.Reason {
-		case remotefetch.ReasonStatus:
-			return errors.New("GitHub did not return the source archive; the repository or branch may not exist, or the template scope's repository credential (if any) cannot read it")
-		case remotefetch.ReasonTooLarge:
-			return errTemplateSourceTooLarge
-		case remotefetch.ReasonTimeout:
-			return errors.New("timed out downloading the template source")
-		}
-	}
-	return errors.New("could not download the template source")
+	return githubfetch.NewDoer(ep, network, lim.MaxDownload, reqTimeout, s.resourceLog)
 }
 
 // targetTemplatePersistence is the template persistence used by reimport. It
@@ -427,8 +213,7 @@ func (p *targetTemplatePersistence) Create(context.Context, *ResourceRecord, *co
 // created or updated.
 func (p *targetTemplatePersistence) PostFinalize(context.Context, *ResourceRecord, *collectedDir) {}
 
-// OnHashMatch does nothing for the same reason. (Reimport always forces a
-// sync, so this path is not reached today.)
+// OnHashMatch does nothing for the same reason.
 func (p *targetTemplatePersistence) OnHashMatch(context.Context, *ResourceRecord, *collectedDir) (bool, error) {
 	return false, nil
 }
@@ -463,44 +248,406 @@ func selectTemplateSourceDir(dirs []resourceDir, tmpl *store.Template) (resource
 	}
 }
 
-// fetchTemplateSourceArchive downloads src's branch archive. The credential is
-// the one template import would use for tmpl's own scope and scope ID
-// (importCredential: a project's GH_ credentials, App token or GITHUB_TOKEN;
-// the hub's or the calling user's GH_ credentials or GITHUB_TOKEN, a user's
-// only when the caller is that user). With a credential the API tarball is
-// fetched with it as a Bearer Authorization header; without one, the public
-// archive URL is fetched with no header. Only the credential name is logged
-// (by importCredential), never its value.
-func (s *Server) fetchTemplateSourceArchive(ctx context.Context, src *templateGitHubSource, sourceURL string, tmpl *store.Template) (*remotefetch.Result, error) {
-	fetcher := s.getTemplateSourceFetcher()
-	if cred := s.importCredential(ctx, tmpl.Scope, tmpl.ScopeID, sourceURL); cred != "" {
-		return fetcher.FetchBytesAuthorized(ctx, src.apiTarballURL(), "Bearer "+cred)
+// reimportTemplateSourceWithLimits resolves src via fetcher, checks whether the
+// upstream folder is unchanged (skipping download and storage write when the
+// commit or tree SHA matches, or skipping storage write after fetch when the
+// content hash matches for providers without TreeSHA), and otherwise refreshes
+// tmpl. sourceURL preserves the original ref (branch, tag, SHA, or slashed
+// branch); source_commit records the resolved 40-hex commit SHA.
+// templateRefCacheKey returns the canonical github_resolution_cache key for a
+// template ref lookup. Multi-segment /tree/<rest> RefAmbiguous URLs use an
+// "ambig:<joined>" ref prefix (':' is forbidden in git ref names, so it never
+// collides with unambiguous refs or skill ref rows, while still matching
+// githubfetch.RepoCacheKeyPrefixes for repo+scope denial purges).
+func templateRefCacheKey(apiHost string, src githubfetch.Source, scope string) string {
+	refSpec := src.Ref
+	if len(src.RefAmbiguous) > 0 {
+		refSpec = "ambig:" + strings.Join(src.RefAmbiguous, "/")
 	}
-	return fetcher.FetchBytes(ctx, src.archiveURL())
+	return githubfetch.RefCacheKey(apiHost, src.Owner, src.Repo, refSpec, scope)
 }
 
-// reimportTemplateSource downloads src, extracts it and refreshes tmpl from
-// the matching folder. sourceURL is the validated source URL recorded on the
-// template. Only tmpl is written; no other template is created or changed.
-func (s *Server) reimportTemplateSource(ctx context.Context, src *templateGitHubSource, sourceURL string, tmpl *store.Template, progress importProgressFunc) ([]string, error) {
-	return s.reimportTemplateSourceWithLimits(ctx, src, sourceURL, tmpl, progress, defaultTemplateSourceLimits)
+// disambiguatedSourceFromCache reconstructs a disambiguated githubfetch.Source
+// from a cached RefAmbiguous row's BundleHash ("ref:<matchedRef>"). Returns
+// (Source{}, false) if the stored ref is missing or is not a valid segment
+// prefix of src.RefAmbiguous.
+func disambiguatedSourceFromCache(src githubfetch.Source, bundleHash string) (githubfetch.Source, bool) {
+	if !strings.HasPrefix(bundleHash, "ref:") {
+		return githubfetch.Source{}, false
+	}
+	refName := strings.TrimPrefix(bundleHash, "ref:")
+	if refName == "" {
+		return githubfetch.Source{}, false
+	}
+	refSegs := strings.Split(refName, "/")
+	if len(refSegs) > len(src.RefAmbiguous) {
+		return githubfetch.Source{}, false
+	}
+	for i := range refSegs {
+		if src.RefAmbiguous[i] != refSegs[i] {
+			return githubfetch.Source{}, false
+		}
+	}
+	resolved := src
+	resolved.Ref = refName
+	resolved.Path = strings.Join(src.RefAmbiguous[len(refSegs):], "/")
+	resolved.RefAmbiguous = nil
+	return resolved, true
 }
 
-func (s *Server) reimportTemplateSourceWithLimits(ctx context.Context, src *templateGitHubSource, sourceURL string, tmpl *store.Template, progress importProgressFunc, lim templateSourceLimits) ([]string, error) {
+// resolveTemplateGitHubRef resolves src using the short-TTL per-repo batch memo
+// (singleflight + batch-sibling reuse across templates in the same repo/ref)
+// backed by conditional If-None-Match validation against the shared
+// github_resolution_cache table (when wired).
+// On 304 Not Modified, it retains the cached commit SHA (and disambiguated
+// ref/path for RefAmbiguous URLs) and extends the cache TTL without burning
+// GitHub REST rate-limit quota. On stale/corrupted cache entries it falls back
+// to an unconditional resolve. On authoritative denial (401/403/404) it purges
+// cached entries for the principal scope (or only the single ref key on
+// anonymous 404 or a synthesized missing-ref 404 where the repo itself was
+// readable).
+func (s *Server) resolveTemplateGitHubRef(
+	ctx context.Context,
+	client *githubfetch.Client,
+	src githubfetch.Source,
+	sourceURL string,
+	cred githubfetch.Credential,
+) (githubfetch.ResolvedRef, githubfetch.Source, error) {
+	if len(src.RefAmbiguous) == 0 && githubfetch.IsFullCommitSHA(src.Ref) {
+		return client.ResolveRef(ctx, src, cred)
+	}
+
+	ep := client.Endpoint()
+	scope := cred.EffectiveScope()
+	memoKey := newTemplateBatchRefKey(ep.APIHost(), src, scope)
+	callerPath := templateBatchCallerPath(src)
+
+	if entry, hit := s.templateBatch.lookupRefForBatch(memoKey, callerPath, s.ghClockNow()); hit {
+		if resolved, resolvedSrc, ok := reconstructBatchRefHit(src, entry); ok {
+			return resolved, resolvedSrc, nil
+		}
+	}
+
+	isLeader := false
+	ch := s.templateBatch.refFlight.DoChan(memoKey.flightKey(), func() (any, error) {
+		isLeader = true
+		flightCtx, cancel := detachedFlightContext(ctx, templateBatchFlightTimeout)
+		defer cancel()
+
+		resolved, resolvedSrc, err := s.resolveTemplateGitHubRefUncached(flightCtx, client, src, sourceURL, cred)
+		if err != nil {
+			return templateBatchRefFlightResult{originPath: callerPath}, err
+		}
+		if githubfetch.IsFullCommitSHA(resolved.CommitSHA) {
+			refName := resolved.Ref
+			if resolvedSrc.Ref != "" {
+				refName = resolvedSrc.Ref
+			}
+			s.templateBatch.putRef(memoKey, templateBatchRefEntry{
+				key:         memoKey,
+				resolvedRef: refName,
+				commitSHA:   resolved.CommitSHA,
+				kind:        resolved.Kind,
+				etag:        resolved.ETag,
+			}, callerPath, s.ghClockNow())
+		}
+		return templateBatchRefFlightResult{
+			resolved:    resolved,
+			resolvedSrc: resolvedSrc,
+			originPath:  callerPath,
+		}, nil
+	})
+
+	r, waitErr := waitBatchFlight(ctx, ch)
+	if waitErr != nil {
+		return githubfetch.ResolvedRef{}, src, classifyBatchFlightCtxErr(waitErr, src.RepoSlug(), cred, s.ghClockNow())
+	}
+	res, _ := r.Val.(templateBatchRefFlightResult)
+	if r.Err != nil {
+		if !isLeader && ctx.Err() == nil {
+			if isBatchFlightTimeoutOrCanceled(r.Err) {
+				resolved, resolvedSrc, retryErr := s.resolveTemplateGitHubRefUncached(ctx, client, src, sourceURL, cred)
+				if retryErr == nil && githubfetch.IsFullCommitSHA(resolved.CommitSHA) {
+					refName := resolved.Ref
+					if resolvedSrc.Ref != "" {
+						refName = resolvedSrc.Ref
+					}
+					s.templateBatch.putRef(memoKey, templateBatchRefEntry{
+						key:         memoKey,
+						resolvedRef: refName,
+						commitSHA:   resolved.CommitSHA,
+						kind:        resolved.Kind,
+						etag:        resolved.ETag,
+					}, callerPath, s.ghClockNow())
+				}
+				return resolved, resolvedSrc, retryErr
+			}
+			var ghe *githubfetch.Error
+			if len(src.RefAmbiguous) > 0 && callerPath != res.originPath &&
+				errors.As(r.Err, &ghe) && ghe.Kind == githubfetch.KindNotFound && ghe.RepoAccessible {
+				return s.resolveTemplateGitHubRefUncached(ctx, client, src, sourceURL, cred)
+			}
+		}
+		return githubfetch.ResolvedRef{}, src, r.Err
+	}
+	if callerPath == res.originPath {
+		return res.resolved, res.resolvedSrc, nil
+	}
+	refName := res.resolved.Ref
+	if res.resolvedSrc.Ref != "" {
+		refName = res.resolvedSrc.Ref
+	}
+	if resolved, resolvedSrc, ok := reconstructBatchRefHit(src, templateBatchRefEntry{
+		resolvedRef: refName,
+		commitSHA:   res.resolved.CommitSHA,
+		kind:        res.resolved.Kind,
+		etag:        res.resolved.ETag,
+	}); ok {
+		s.templateBatch.markRefSeenPath(memoKey, callerPath)
+		return resolved, resolvedSrc, nil
+	}
+	// Coalesced onto a different slashed branch sharing firstSeg (e.g.
+	// release/v1 vs release/v2): resolve this caller's exact ref directly.
+	return s.resolveTemplateGitHubRefUncached(ctx, client, src, sourceURL, cred)
+}
+
+func reconstructBatchRefHit(src githubfetch.Source, entry templateBatchRefEntry) (githubfetch.ResolvedRef, githubfetch.Source, bool) {
+	if !githubfetch.IsFullCommitSHA(entry.commitSHA) {
+		return githubfetch.ResolvedRef{}, src, false
+	}
+	resolved := githubfetch.ResolvedRef{
+		CommitSHA: entry.commitSHA,
+		Ref:       entry.resolvedRef,
+		Kind:      entry.kind,
+		ETag:      entry.etag,
+	}
+	if len(src.RefAmbiguous) > 0 {
+		// Reuse across different ambiguous callers only when the memoized entry
+		// is a branch: git's D/F rule forbids branch "rel" alongside "rel/...",
+		// whereas a shorter tag "rel" can coexist with a longer branch "rel/y"
+		// that disambiguateRef (heads before tags) would pick.
+		if entry.kind != githubfetch.RefBranch {
+			return githubfetch.ResolvedRef{}, src, false
+		}
+		disambig, ok := disambiguatedSourceFromCache(src, "ref:"+entry.resolvedRef)
+		if !ok {
+			return githubfetch.ResolvedRef{}, src, false
+		}
+		resolved.Ref = disambig.Ref
+		return resolved, disambig, true
+	}
+	outSrc := src
+	if outSrc.Ref == "" && entry.resolvedRef != "" {
+		outSrc.Ref = entry.resolvedRef
+	}
+	return resolved, outSrc, true
+}
+
+func (s *Server) resolveTemplateGitHubRefUncached(
+	ctx context.Context,
+	client *githubfetch.Client,
+	src githubfetch.Source,
+	sourceURL string,
+	cred githubfetch.Credential,
+) (githubfetch.ResolvedRef, githubfetch.Source, error) {
+	ep := client.Endpoint()
+	scope := cred.EffectiveScope()
+	refKey := templateRefCacheKey(ep.APIHost(), src, scope)
+
+	var (
+		prevETag          string
+		cachedSHA         string
+		cachedDisambigSrc githubfetch.Source
+		hasCachedDisambig bool
+	)
+	if s.ghResolutionStore != nil {
+		if row, err := s.ghResolutionStore.load(ctx, refKey); err != nil {
+			slog.WarnContext(ctx, "github_resolution_cache: failed to load template ref entry",
+				"owner", src.Owner, "repo", src.Repo, "error", err)
+		} else if row != nil {
+			cachedSHA = validateSourceCommit(row.CommitSHA)
+			if len(src.RefAmbiguous) > 0 {
+				cachedDisambigSrc, hasCachedDisambig = disambiguatedSourceFromCache(src, row.BundleHash)
+			}
+			if cachedSHA != "" && row.ETag != "" && (len(src.RefAmbiguous) == 0 || hasCachedDisambig) {
+				prevETag = row.ETag
+			}
+		}
+	}
+
+	resolved, resolvedSrc, notMod, err := client.ResolveRefConditional(ctx, src, cred, prevETag)
+	if err != nil {
+		if isGHAuthoritativeDenial(err) {
+			var ghe *githubfetch.Error
+			if errors.As(err, &ghe) && ghe.Kind == githubfetch.KindNotFound && (scope == githubfetch.AnonScope || ghe.RepoAccessible) {
+				s.templateBatch.deleteRefIfMatches(newTemplateBatchRefKey(ep.APIHost(), src, scope), src)
+				if s.ghResolutionStore != nil {
+					if derr := s.ghResolutionStore.Delete(ctx, refKey); derr != nil {
+						slog.WarnContext(ctx, "github_resolution_cache: failed to delete template ref entry on not_found",
+							"owner", src.Owner, "repo", src.Repo, "error", derr)
+					}
+				}
+			} else {
+				s.deleteGHRepoScopeCache(ctx, ep, src.Owner, src.Repo, scope)
+			}
+		}
+		return githubfetch.ResolvedRef{}, src, err
+	}
+
+	if notMod {
+		if cachedSHA == "" || (len(src.RefAmbiguous) > 0 && !hasCachedDisambig) {
+			resolved, resolvedSrc, err = client.ResolveRef(ctx, src, cred)
+			if err != nil {
+				return githubfetch.ResolvedRef{}, src, err
+			}
+		} else {
+			resolved.CommitSHA = cachedSHA
+			if len(src.RefAmbiguous) > 0 {
+				resolvedSrc = cachedDisambigSrc
+				resolved.Ref = cachedDisambigSrc.Ref
+			} else if src.Ref != "" {
+				resolvedSrc = src
+				resolved.Ref = src.Ref
+			}
+		}
+	}
+
+	if s.ghResolutionStore != nil && githubfetch.IsFullCommitSHA(resolved.CommitSHA) {
+		bundleHash := "ref:" + resolved.CommitSHA
+		if len(src.RefAmbiguous) > 0 && resolvedSrc.Ref != "" {
+			bundleHash = "ref:" + resolvedSrc.Ref
+		}
+		origURI := strings.TrimSpace(sourceURL)
+		if origURI == "" {
+			origURI = fmt.Sprintf("https://github.com/%s/%s", src.Owner, src.Repo)
+		}
+		entry := GitHubCacheEntry{
+			CommitSHA:   resolved.CommitSHA,
+			BundleHash:  bundleHash,
+			TokenScope:  scope,
+			ETag:        resolved.ETag,
+			ExpiresAt:   s.ghClockNow().Add(agent.JitteredTTL(agent.DefaultResolutionCacheTTL, s.ghRand())),
+			OriginalURI: origURI,
+		}
+		if err := s.ghResolutionStore.Put(ctx, refKey, entry); err != nil {
+			slog.WarnContext(ctx, "github_resolution_cache: failed to store template ref entry",
+				"owner", src.Owner, "repo", src.Repo, "error", err)
+		}
+	}
+
+	return resolved, resolvedSrc, nil
+}
+
+func scmToGitHubSource(src scmfetch.Source) (githubfetch.Source, bool) {
+	if len(src.Repo.Path) != 2 {
+		return githubfetch.Source{}, false
+	}
+	return githubfetch.Source{
+		Owner:        src.Repo.Path[0],
+		Repo:         src.Repo.Path[1],
+		Ref:          src.Ref,
+		Path:         src.Path,
+		RefAmbiguous: src.RefAmbiguous,
+	}, true
+}
+
+func (s *Server) resolveTemplateSCMRef(ctx context.Context, fetcher scmfetch.Fetcher, src scmfetch.Source, sourceURL string, cred scmfetch.Credential) (scmfetch.ResolvedRef, scmfetch.Source, error) {
+	if ghf, ok := fetcher.(*githubfetch.Fetcher); ok {
+		if ghSrc, ok := scmToGitHubSource(src); ok {
+			resolved, resolvedGH, err := s.resolveTemplateGitHubRef(ctx, ghf.Client, ghSrc, sourceURL, cred)
+			if err != nil {
+				return scmfetch.ResolvedRef{}, src, err
+			}
+			out := src
+			out.Ref = resolvedGH.Ref
+			out.Path = resolvedGH.Path
+			out.RefAmbiguous = resolvedGH.RefAmbiguous
+			return resolved, out, nil
+		}
+	}
+	return fetcher.ResolveRef(ctx, src, cred)
+}
+
+func (s *Server) listTemplateSCMTree(ctx context.Context, fetcher scmfetch.Fetcher, src scmfetch.Source, commitSHA string, cred scmfetch.Credential, lim scmfetch.Limits) (scmfetch.Tree, error) {
+	if ghf, ok := fetcher.(*githubfetch.Fetcher); ok {
+		if ghSrc, ok := scmToGitHubSource(src); ok {
+			return s.listTemplateGitHubTree(ctx, ghf.Client, ghSrc, commitSHA, cred, lim)
+		}
+	}
+	return fetcher.ListTree(ctx, src, commitSHA, cred, lim)
+}
+
+func (s *Server) reimportTemplateSourceWithLimits(ctx context.Context, fetcher scmfetch.Fetcher, src scmfetch.Source, sourceURL string, tmpl *store.Template, progress importProgressFunc, lim scmfetch.Limits) ([]string, error) {
 	kind := s.templateImportKind()
 	if s.GetStorage() == nil {
 		return nil, fmt.Errorf("%s storage is not configured", kind.noun)
 	}
 
-	res, err := s.fetchTemplateSourceArchive(ctx, src, sourceURL, tmpl)
+	// Bound the entire reimport (ref resolution, tree listing, and folder
+	// download/extraction) by a single total deadline.
+	if lim.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, lim.Timeout)
+		defer cancel()
+	}
+
+	cred := s.scmCredential(ctx, scmCredRequest{
+		Repo:    src.Repo,
+		Scope:   tmpl.Scope,
+		ScopeID: tmpl.ScopeID,
+	})
+
+	resolved, resolvedSrc, err := s.resolveTemplateSCMRef(ctx, fetcher, src, sourceURL, cred)
 	if err != nil {
-		s.resourceLog.Warn("template reimport: source download failed",
-			"owner", src.Owner, "repo", src.Repo, "error", err)
-		return nil, templateSourceFetchError(err)
+		s.resourceLog.Warn("template reimport: ref resolution failed",
+			"provider", src.Repo.Provider, "repo", src.Repo.Canonical(), "error", err)
+		return nil, mapTemplateReimportError(err, src.Repo.Provider)
 	}
-	if int64(len(res.Body)) > lim.MaxDownload {
-		return nil, errTemplateSourceTooLarge
+
+	// Skip tree listing, download, and storage write when the template already
+	// has stored content for this exact sourceURL at the exact same commit SHA.
+	prevCommit := validateSourceCommit(tmpl.SourceCommit)
+	if prevCommit != "" && tmpl.SourceURL == sourceURL && tmpl.ContentHash != "" && resolved.CommitSHA == prevCommit {
+		emit(progress, ResourceImportEvent{Type: ImportEventDiscovered, Total: 1, Names: []string{tmpl.Name}})
+		emit(progress, ResourceImportEvent{Type: ImportEventStarted, Name: tmpl.Name})
+		emit(progress, ResourceImportEvent{Type: ImportEventCompleted, Name: tmpl.Name, Completed: 1, Total: 1})
+		emit(progress, ResourceImportEvent{Type: ImportEventDone, Imported: []string{tmpl.Name}})
+		return []string{tmpl.Name}, nil
 	}
+
+	tree, err := s.listTemplateSCMTree(ctx, fetcher, resolvedSrc, resolved.CommitSHA, cred, lim)
+	if err != nil {
+		s.resourceLog.Warn("template reimport: tree listing failed",
+			"provider", src.Repo.Provider, "repo", src.Repo.Canonical(), "commit", resolved.CommitSHA, "error", err)
+		return nil, mapTemplateReimportError(err, src.Repo.Provider)
+	}
+
+	// Skip download and storage write when the template already has stored
+	// content for this exact sourceURL and (where the provider populates
+	// Tree.TreeSHA) a newer commit has an identical upstream folder tree SHA.
+	if prevCommit != "" && tmpl.SourceURL == sourceURL && tmpl.ContentHash != "" && tree.TreeSHA != "" {
+		if prevTree, prevErr := s.listTemplateSCMTree(ctx, fetcher, resolvedSrc, prevCommit, cred, lim); prevErr == nil && prevTree.TreeSHA != "" && prevTree.TreeSHA == tree.TreeSHA {
+			precond := store.TemplateContentPrecondition{
+				ContentHash: tmpl.ContentHash,
+				Layout:      tmpl.Layout,
+			}
+			tmpl.SourceCommit = resolved.CommitSHA
+			if err := s.store.UpdateTemplateContent(ctx, tmpl, precond); err != nil {
+				return nil, err
+			}
+			emit(progress, ResourceImportEvent{Type: ImportEventDiscovered, Total: 1, Names: []string{tmpl.Name}})
+			emit(progress, ResourceImportEvent{Type: ImportEventStarted, Name: tmpl.Name})
+			emit(progress, ResourceImportEvent{Type: ImportEventCompleted, Name: tmpl.Name, Completed: 1, Total: 1})
+			emit(progress, ResourceImportEvent{Type: ImportEventDone, Imported: []string{tmpl.Name}})
+			return []string{tmpl.Name}, nil
+		}
+	}
+
+	release, err := s.importFetchGateFor().tryAcquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 
 	dir, err := os.MkdirTemp("", "scion-template-reimport-*")
 	if err != nil {
@@ -508,9 +655,33 @@ func (s *Server) reimportTemplateSourceWithLimits(ctx context.Context, src *temp
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
 
-	sourceCommit, err := extractTemplateSource(res.Body, src.Path, dir, lim)
+	root, err := os.OpenRoot(dir)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to open working directory root: %w", err)
+	}
+	var (
+		res      scmfetch.FolderResult
+		fetchErr error
+	)
+	if ghf, ok := fetcher.(*githubfetch.Fetcher); ok && len(resolvedSrc.Repo.Path) == 2 {
+		ghSrc := githubfetch.Source{
+			Owner: resolvedSrc.Repo.Path[0],
+			Repo:  resolvedSrc.Repo.Path[1],
+			Ref:   resolvedSrc.Ref,
+			Path:  resolvedSrc.Path,
+		}
+		res, fetchErr = ghf.Client.FetchFolderResolved(ctx, ghSrc, resolved.CommitSHA, &tree, cred, root, lim)
+	} else {
+		fetchSrc := resolvedSrc
+		fetchSrc.Ref = resolved.CommitSHA
+		fetchSrc.RefAmbiguous = nil
+		res, fetchErr = fetcher.FetchFolder(ctx, fetchSrc, cred, root, lim)
+	}
+	_ = root.Close()
+	if fetchErr != nil {
+		s.resourceLog.Warn("template reimport: source download failed",
+			"provider", src.Repo.Provider, "repo", src.Repo.Canonical(), "commit", resolved.CommitSHA, "error", fetchErr)
+		return nil, mapTemplateReimportError(fetchErr, src.Repo.Provider)
 	}
 
 	dirs, _, err := discoverResourceDirs(dir, sourceURL, kind)
@@ -524,10 +695,13 @@ func (s *Server) reimportTemplateSourceWithLimits(ctx context.Context, src *temp
 	if err != nil {
 		return nil, err
 	}
+
 	// Report and write under the target's own name; the store resolves the
-	// record by tmpl.ID regardless of the folder name.
+	// record by tmpl.ID regardless of the folder name. The forced blob-store
+	// path skips uploading blobs the row already references and advances
+	// SourceCommit when content is unchanged.
 	selected.name = tmpl.Name
-	selected.sourceCommit = sourceCommit
+	selected.sourceCommit = res.CommitSHA
 	kind.newStore = func(string) (*ResourceStore, error) { return s.targetTemplateStore(tmpl.ID), nil }
 	return s.importResourceDirs(ctx, []resourceDir{selected}, nil, tmpl.Scope, tmpl.ScopeID, kind, progress), nil
 }

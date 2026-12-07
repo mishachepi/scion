@@ -352,6 +352,7 @@ func TestExecuteAgentKeys_RunningPhaseGate(t *testing.T) {
 
 				f.agentInA.Phase = phase
 				require.NoError(t, f.store.UpdateAgent(context.Background(), f.agentInA))
+				require.NoError(t, f.store.UpdateAgentStatus(context.Background(), f.agentInA.ID, store.AgentStatusUpdate{Phase: phase}))
 
 				log := installSentinelLogCapture(t)
 				rec := doRequestWithAgentToken(t, f.srv, http.MethodPost, shape.path(f.agentInA), validKeysBody, token)
@@ -488,8 +489,8 @@ func newExecuteAgentKeysFixtureWithFailingLookups(t *testing.T) (*agentKeysRoute
 	t.Helper()
 	f := newAgentKeysRouteFixture(t)
 	writeSpy := &agentKeysWriteSpyStore{Store: f.store}
-	lookupSpy := &agentKeysLookupSpyStore{Store: writeSpy, failLookups: true}
-	f.srv.store = lookupSpy
+	lookupSpy := newAgentKeysLookupSpyStore(writeSpy, true)
+	f.srv.store = lookupSpy.asStore()
 	f.srv.SetDispatcher(newFakeAgentKeysDispatcher())
 	events := &agentKeysEventSpy{}
 	f.srv.SetEventPublisher(events)
@@ -690,17 +691,17 @@ func TestExecuteAgentKeys_StoreSpyPositiveControl(t *testing.T) {
 	}
 
 	msg := &store.Message{
-		ID:        tid("execkeys-storespy-control-msg"),
-		ProjectID: f.projectA.ID,
-		AgentID:   f.agentInA.ID,
-		Sender:    "user:" + f.owner.Email,
-		SenderID:  f.owner.ID,
-		Recipient: "agent:" + f.agentInA.Slug,
-		Msg:       "control message",
-		Type:      messages.TypeChat,
-		Channel:   "web",
-		ThreadID:  "execkeys-storespy-control-thread",
-		CreatedAt: time.Now().UTC(),
+		ID:             tid("execkeys-storespy-control-msg"),
+		ProjectID:      f.projectA.ID,
+		AgentID:        f.agentInA.ID,
+		Sender:         "user:" + f.owner.Email,
+		SenderID:       f.owner.ID,
+		Recipient:      "agent:" + f.agentInA.Slug,
+		Msg:            "control message",
+		Type:           messages.TypeChat,
+		Channel:        "web",
+		ConversationID: testEnsureConvForKey(t, f.srv.store, f.projectA.ID, "execkeys-storespy-control-thread"),
+		CreatedAt:      time.Now().UTC(),
 	}
 	require.NoError(t, f.srv.store.CreateMessage(context.Background(), msg))
 	if got := storeSpy.totalWrites(); got != 1 {

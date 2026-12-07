@@ -27,21 +27,28 @@ import { customElement, property, state } from 'lit/decorators.js';
 import type { PageData, Template } from '../../shared/types.js';
 import { can } from '../../shared/types.js';
 import {
+  commitTreeUrl,
   describeSourceUrl,
-  githubCommitTreeUrl,
   isTemplateSourceRefreshable,
 } from '../../shared/source-url.js';
 import { apiFetch, extractApiError } from '../../client/api.js';
-import { current, scopedResourceTrail, type Named } from '../../client/crumbs.js';
+import {
+  current,
+  scopedResourceTrail,
+  type Named,
+  type ResourceScope,
+} from '../../client/crumbs.js';
 import { dispatchPageTitle } from '../../client/page-title.js';
+import { addLeaveGuard } from '../../client/navigation.js';
 import { projectLabelNow, resolveProjectLabel } from '../../client/project-label.js';
+import type { Crumb } from '../shared/breadcrumb.js';
 import '../shared/detail-header.js';
 import '../shared/file-browser.js';
 import '../shared/file-editor.js';
 import { TemplateFileBrowserDataSource } from '../shared/file-browser.js';
 import type { FileBrowserDataSource } from '../shared/file-browser.js';
 import { TemplateFileEditorDataSource } from '../shared/file-editor.js';
-import type { FileEditorDataSource } from '../shared/file-editor.js';
+import type { FileEditorDataSource, ScionFileEditor } from '../shared/file-editor.js';
 import '../shared/hash-display.js';
 import '../shared/message-mode-badge.js';
 
@@ -93,10 +100,14 @@ export class ScionPageTemplateDetail extends LitElement {
   private reimportStatus = '';
 
   @state()
+  private reimportWarning = '';
+
+  @state()
   private reimportError = '';
 
   private fileBrowserDataSource: FileBrowserDataSource | null = null;
   private fileEditorDataSource: FileEditorDataSource | null = null;
+  private removeLeaveGuard: (() => void) | null = null;
 
   static override styles = css`
     :host {
@@ -141,6 +152,9 @@ export class ScionPageTemplateDetail extends LitElement {
     }
     .reimport-status.success {
       color: var(--sl-color-success-700);
+    }
+    .reimport-status.warning {
+      color: var(--sl-color-warning-700);
     }
     .reimport-status.error {
       color: var(--sl-color-danger-700);
@@ -206,8 +220,24 @@ export class ScionPageTemplateDetail extends LitElement {
         }
       }
     }
+    this.removeLeaveGuard?.();
+    this.removeLeaveGuard = addLeaveGuard(
+      () => !this.editorDirty || window.confirm('You have unsaved changes. Leave anyway?')
+    );
     this.syncProjectLabel();
     void this.loadTemplate();
+  }
+
+  override disconnectedCallback(): void {
+    super.disconnectedCallback();
+    this.removeLeaveGuard?.();
+    this.removeLeaveGuard = null;
+  }
+
+  private get editorDirty(): boolean {
+    if (this.editingFilePath === null) return false;
+    const editor = this.shadowRoot?.querySelector<ScionFileEditor>('scion-file-editor');
+    return editor?.dirty ?? false;
   }
 
   protected override willUpdate(changed: PropertyValues<this>): void {
@@ -234,32 +264,24 @@ export class ScionPageTemplateDetail extends LitElement {
     });
   }
 
-  private projectParentCrumbs(allowPending: boolean) {
-    const id = this.projectId.trim();
-    const resolved = this.projectNamed?.id === id ? this.projectNamed : projectLabelNow(id);
-    const project: Named = allowPending ? resolved : { id: resolved.id, label: resolved.label };
-    return scopedResourceTrail(
-      { kind: 'project', project },
-      {
-        plural: 'Templates',
-        projectTab: 'templates',
-        hubTab: 'templates',
-        profilePath: '/profile/templates',
-      }
-    );
-  }
-
-  /** Non-project back-navigation links (user/hub scopes migrate in Phase 2b). */
-  private backLinks(): Array<{
-    href: string;
-    label: string;
-    truncate?: boolean;
-    tooltip?: string;
-  }> {
-    if (this.scope === 'user') {
-      return [{ href: '/profile/templates', label: 'My Templates' }];
+  private parentCrumbs(allowPending: boolean) {
+    let resourceScope: ResourceScope;
+    if (this.projectId) {
+      const id = this.projectId.trim();
+      const resolved = this.projectNamed?.id === id ? this.projectNamed : projectLabelNow(id);
+      const project: Named = allowPending ? resolved : { id: resolved.id, label: resolved.label };
+      resourceScope = { kind: 'project', project };
+    } else if (this.scope === 'user') {
+      resourceScope = { kind: 'user' };
+    } else {
+      resourceScope = { kind: 'hub' };
     }
-    return [{ href: '/settings?tab=templates', label: 'Hub Resources' }];
+    return scopedResourceTrail(resourceScope, {
+      plural: 'Templates',
+      projectTab: 'templates',
+      hubTab: 'templates',
+      profilePath: '/profile/templates',
+    });
   }
 
   private async loadTemplate(): Promise<void> {
@@ -312,7 +334,19 @@ export class ScionPageTemplateDetail extends LitElement {
     this.editorInitialPreview = false;
   }
 
-  private handleFileSaved(): void {
+  private async requestCloseEditor(): Promise<void> {
+    const editor = this.shadowRoot?.querySelector<ScionFileEditor>('scion-file-editor');
+    if (editor) {
+      await editor.requestClose();
+      return;
+    }
+    this.handleEditorClosed();
+  }
+
+  private handleFileSaved(e: CustomEvent<{ path: string }>): void {
+    if (this.editingFilePath === '' && e.detail?.path) {
+      this.editingFilePath = e.detail.path;
+    }
     this.refreshFileBrowser();
   }
 
@@ -328,17 +362,13 @@ export class ScionPageTemplateDetail extends LitElement {
   override render() {
     if (this.loading) {
       return html`
-        ${this.projectId
-          ? html`<scion-breadcrumb .crumbs=${this.projectParentCrumbs(true)}></scion-breadcrumb>`
-          : nothing}
+        <scion-breadcrumb .crumbs=${this.parentCrumbs(true)}></scion-breadcrumb>
         <div class="loading-state"><sl-spinner></sl-spinner></div>
       `;
     }
     if (this.error) {
       return html`
-        ${this.projectId
-          ? html`<scion-breadcrumb .crumbs=${this.projectParentCrumbs(false)}></scion-breadcrumb>`
-          : nothing}
+        <scion-breadcrumb .crumbs=${this.parentCrumbs(false)}></scion-breadcrumb>
         <div class="error-state">
           <sl-icon name="exclamation-triangle"></sl-icon>
           <p>${this.error}</p>
@@ -351,25 +381,42 @@ export class ScionPageTemplateDetail extends LitElement {
     return html`${this.renderHeader()} ${this.renderFilesSection()}`;
   }
 
+  private selfPath(t: Template): string {
+    const id = encodeURIComponent((this.templateId || t.id).trim());
+    if (this.projectId) {
+      return `/projects/${encodeURIComponent(this.projectId.trim())}/templates/${id}`;
+    }
+    if (this.scope === 'user') {
+      return `/profile/templates/${id}`;
+    }
+    return `/settings/templates/${id}`;
+  }
+
+  private headerCrumbs(t: Template): Crumb[] {
+    const entityLabel = t.displayName || t.name || this.templateId;
+    if (this.editingFilePath !== null) {
+      return [
+        ...this.parentCrumbs(true),
+        {
+          label: entityLabel,
+          href: this.selfPath(t),
+          truncate: true,
+          onActivate: (e: MouseEvent) => {
+            e.preventDefault();
+            void this.requestCloseEditor();
+          },
+        },
+        current(this.editingFilePath || 'New file'),
+      ];
+    }
+    return [...this.parentCrumbs(true), current(entityLabel)];
+  }
+
   private renderHeader() {
     const t = this.template!;
     return html`
       <scion-detail-header heading=${t.displayName || t.name}>
-        ${this.projectId
-          ? html`<scion-breadcrumb
-              slot="back"
-              .crumbs=${[...this.projectParentCrumbs(true), current(t.displayName || t.name)]}
-            ></scion-breadcrumb>`
-          : this.backLinks().map(
-              (link) =>
-                html`<scion-back-link
-                  slot="back"
-                  href=${link.href}
-                  ?truncate=${!!link.truncate}
-                  tooltip=${link.tooltip ?? ''}
-                  >${link.label}</scion-back-link
-                >`
-            )}
+        <scion-breadcrumb slot="back" .crumbs=${this.headerCrumbs(t)}></scion-breadcrumb>
         <sl-icon slot="icon" name="file-earmark-code"></sl-icon>
         ${t.harness ? html`<span class="harness-badge">${t.harness}</span>` : ''}
         ${t.description
@@ -398,6 +445,9 @@ export class ScionPageTemplateDetail extends LitElement {
         </div>
         ${this.reimportStatus
           ? html`<p slot="meta" class="reimport-status success">${this.reimportStatus}</p>`
+          : ''}
+        ${this.reimportWarning
+          ? html`<p slot="meta" class="reimport-status warning">${this.reimportWarning}</p>`
           : ''}
         ${this.reimportError
           ? html`<p slot="meta" class="reimport-status error">${this.reimportError}</p>`
@@ -440,7 +490,7 @@ export class ScionPageTemplateDetail extends LitElement {
     sourceCommit: string | undefined
   ): unknown {
     if (sourceCommit) {
-      const href = githubCommitTreeUrl(sourceUrl, sourceCommit) ?? '';
+      const href = commitTreeUrl(sourceUrl, sourceCommit) ?? '';
       return html`<span class="hash-meta source-commit-meta"
         >Source commit:
         <scion-hash-display
@@ -465,6 +515,7 @@ export class ScionPageTemplateDetail extends LitElement {
     if (!this.template?.id || this.reimportRunning) return;
     this.reimportRunning = true;
     this.reimportStatus = '';
+    this.reimportWarning = '';
     this.reimportError = '';
 
     try {
@@ -483,10 +534,20 @@ export class ScionPageTemplateDetail extends LitElement {
         count?: number;
         templates?: string[];
         failed?: Array<{ name: string; reason: string }>;
+        status?: string;
+        reason?: string;
+        keptCommit?: string;
+        retryAfterSeconds?: number;
       };
       const failed = result?.failed ?? [];
       if (failed.length > 0) {
         this.reimportError = `Refresh failed:\n${failed.map((f) => `${f.name}: ${f.reason}`).join('\n')}`;
+      } else if (result?.status === 'not_refreshed') {
+        this.reimportWarning =
+          result.reason ||
+          (result.keptCommit
+            ? `Not refreshed, keeping ${result.keptCommit.slice(0, 7)}.`
+            : 'Not refreshed (rate limited).');
       } else {
         this.reimportStatus = 'Refreshed from source.';
       }
@@ -509,7 +570,11 @@ export class ScionPageTemplateDetail extends LitElement {
         ${isEditorOpen
           ? html`
               <div class="editor-back-row">
-                <sl-button size="small" variant="text" @click=${this.handleEditorClosed}>
+                <sl-button
+                  size="small"
+                  variant="text"
+                  @click=${() => void this.requestCloseEditor()}
+                >
                   <sl-icon slot="prefix" name="arrow-left"></sl-icon>
                   Back to files
                 </sl-button>

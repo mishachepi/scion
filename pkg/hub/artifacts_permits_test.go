@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/artifacts"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/authz"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/permissions"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/go-jose/go-jose/v4/jwt"
@@ -161,11 +162,12 @@ func TestLegacyChainsWithholdOnlyOptionalRoleScopes(t *testing.T) {
 	// Reserved rows map to no agent scope, so they add nothing to the
 	// withheld scopes checked below.
 	assert.Equal(t, map[string]bool{
-		"artifact.create": true, "artifact.read": true, "artifact.update": true, "artifact.delete": true,
+		"artifact.create": true, "artifact.read": true, "artifact.update": true, "artifact.delete": true, "artifact.request_review": true,
 		"skill.create": true, "skill.update": true,
+		"system_one.evaluate": true,
 		"hub.federation.read": true, "hub.federation.update": true, "hub.teams_manifest.update": true,
 		"agent.log_append": true, "project.register": true,
-	}, legacyChainExcludedPermissions)
+	}, authz.LegacyChainExcludedPermissions)
 
 	unrecorded := store.EffectCeiling{Kind: store.EffectCeilingUnrecorded}
 	principal := store.EffectCeiling{Kind: store.EffectCeilingPrincipal}
@@ -173,7 +175,7 @@ func TestLegacyChainsWithholdOnlyOptionalRoleScopes(t *testing.T) {
 		candidates := append(append([]AgentTokenScope{}, ScopesForRole(role)...), ScopeProjectArtifactWrite, GCPTokenScopeForSA("sa-1"))
 		var want []AgentTokenScope
 		for _, s := range candidates {
-			if !ceilingOptionalRoleScopes[s] {
+			if !authz.CeilingOptionalRoleScopes[s] {
 				want = append(want, s)
 			}
 		}
@@ -189,6 +191,7 @@ func TestLegacyChainsWithholdOnlyOptionalRoleScopes(t *testing.T) {
 		{"artifact.update", Resource{Type: "artifact", ParentType: "project", ParentID: "p"}},
 		{"skill.create", Resource{Type: "skill", ParentType: "project", ParentID: "p"}},
 		{"skill.update", Resource{Type: "skill", ParentType: "project", ParentID: "p"}},
+		{"system_one.evaluate", Resource{Type: "project", ID: "p"}},
 	} {
 		assert.False(t, EffectCeilingAllows(unrecorded, tc.perm, false), "unrecorded denies %s at use", tc.perm)
 		assert.True(t, EffectCeilingAllows(principal, tc.perm, false), "principal allows %s", tc.perm)
@@ -203,15 +206,15 @@ func TestLegacyChainsWithholdOnlyOptionalRoleScopes(t *testing.T) {
 // TestMigrationSentinelWithholdsOnlyArtifactRead: a backfilled edge keeps
 // its non-sensitive reads and does not gain artifact.read.
 func TestMigrationSentinelWithholdsOnlyArtifactRead(t *testing.T) {
-	a := &AuthzService{}
+	a := NewAuthzService(nil, nil)
 	edge := &store.DelegationEdge{Role: string(AgentRoleFull)}
-	allowed, reason, err := a.migrationSentinelCeiling(Resource{Type: "template", ParentType: "project", ParentID: "p"}, ActionRead, "a1", edge, "template.read", nil)
+	allowed, reason, err := a.MigrationSentinelCeiling(Resource{Type: "template", ParentType: "project", ParentID: "p"}, ActionRead, "a1", edge, "template.read", nil)
 	assert.NoError(t, err)
 	assert.True(t, allowed, "pre-existing read kept: %s", reason)
-	allowed, reason, err = a.migrationSentinelCeiling(Resource{Type: "project", ID: "p"}, ActionRead, "a1", edge, "project.read", nil)
+	allowed, reason, err = a.MigrationSentinelCeiling(Resource{Type: "project", ID: "p"}, ActionRead, "a1", edge, "project.read", nil)
 	assert.NoError(t, err)
 	assert.True(t, allowed, "pre-existing read kept: %s", reason)
-	allowed, _, err = a.migrationSentinelCeiling(Resource{Type: "artifact", ParentType: "project", ParentID: "p"}, ActionRead, "a1", edge, "artifact.read", nil)
+	allowed, _, err = a.MigrationSentinelCeiling(Resource{Type: "artifact", ParentType: "project", ParentID: "p"}, ActionRead, "a1", edge, "artifact.read", nil)
 	assert.NoError(t, err)
 	assert.False(t, allowed, "artifact.read is withheld")
 }
@@ -252,7 +255,7 @@ func TestArtifactHostAuthorizeImpliesPermits(t *testing.T) {
 func TestArtifactHostServesGenuinelyMintedAgentToken(t *testing.T) {
 	ctx := context.Background()
 	f := newUATCreateFixture(t, "artifact-real-token")
-	f.srv.authzService.mintDevAuthOverride = false
+	f.srv.setTestMintDevAuthOverride(false)
 	host := newArtifactHost(f.srv)
 
 	mintedIdentity := func(name string, selectors ...string) (*store.Agent, context.Context) {

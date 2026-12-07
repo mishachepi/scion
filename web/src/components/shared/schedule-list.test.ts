@@ -1786,3 +1786,625 @@ describe('scion-schedule-list exec authoring, detail history, and PATCH (ptone/s
     );
   });
 });
+
+describe('scion-schedule-list initialScheduleId deep-link', () => {
+  beforeAll(async () => {
+    mod = await import('./schedule-list.js');
+  });
+
+  afterEach(() => {
+    document.body.innerHTML = '';
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('auto-opens the detail dialog when initialScheduleId matches a loaded schedule', async () => {
+    const schedules = [
+      schedule({ id: 'sched-a', name: 'alpha-sched' }),
+      schedule({ id: 'sched-b', name: 'beta-sched' }),
+    ];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() =>
+        Promise.resolve(
+          new Response(JSON.stringify({ schedules, totalCount: schedules.length }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        )
+      )
+    );
+
+    const el = document.createElement('scion-schedule-list') as HTMLElement & {
+      projectId: string;
+      initialScheduleId: string;
+      updateComplete: Promise<unknown>;
+    };
+    el.projectId = 'proj-1';
+    el.initialScheduleId = 'sched-b';
+    document.body.appendChild(el);
+    await settle(el);
+
+    const dialog = el.shadowRoot?.querySelector('sl-dialog[label="Schedule: beta-sched"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog?.hasAttribute('open')).toBe(true);
+  });
+});
+
+describe('scion-schedule-list creator display', () => {
+  beforeAll(async () => {
+    mod = await import('./schedule-list.js');
+  });
+
+  afterEach(() => {
+    document.body.innerHTML = '';
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  async function openDetail(sched: Record<string, unknown>): Promise<Element> {
+    const el = await mount([sched]);
+    rowFor(el, String(sched.name)).click();
+    await settle(el as unknown as { updateComplete: Promise<unknown> });
+    const dialog = (el.shadowRoot as ShadowRoot).querySelector('sl-dialog[label^="Schedule:"]');
+    if (!dialog) throw new Error('detail dialog not rendered');
+    return dialog;
+  }
+
+  function createdRow(dialog: Element): Element {
+    const row = Array.from(dialog.querySelectorAll('.detail-row')).find((r) =>
+      (r.textContent ?? '').includes('Created:')
+    );
+    if (!row) throw new Error('Created detail row not found');
+    return row;
+  }
+
+  it('shows the user display name or email instead of the raw UUID', async () => {
+    const userUuid = '11111111-1111-1111-1111-111111111111';
+    const dialog = await openDetail(
+      schedule({
+        name: 'user-sched',
+        createdBy: userUuid,
+        createdByName: 'alice@example.com',
+        createdByType: 'user',
+      })
+    );
+    const row = createdRow(dialog);
+    expect(row.textContent).toContain('by alice@example.com');
+    expect(row.textContent).not.toContain(userUuid);
+    expect(row.querySelector('a')).toBeNull();
+  });
+
+  it('shows the agent slug as a link to the agent detail page', async () => {
+    const agentUuid = '22222222-2222-2222-2222-222222222222';
+    const dialog = await openDetail(
+      schedule({
+        name: 'agent-sched',
+        createdBy: agentUuid,
+        createdByName: 'ops-bot',
+        createdByType: 'agent',
+      })
+    );
+    const row = createdRow(dialog);
+    expect(row.textContent).toContain('by ops-bot');
+    expect(row.textContent).not.toContain(agentUuid);
+    const link = row.querySelector('a.creator-link');
+    expect(link).not.toBeNull();
+    expect(link?.textContent?.trim()).toBe('ops-bot');
+    expect(link?.getAttribute('href')).toBe(`/agents/${agentUuid}`);
+  });
+
+  it('falls back to the raw UUID when the creator cannot be resolved', async () => {
+    const deletedUuid = '33333333-3333-3333-3333-333333333333';
+    const dialog = await openDetail(
+      schedule({
+        name: 'orphan-sched',
+        createdBy: deletedUuid,
+      })
+    );
+    const row = createdRow(dialog);
+    expect(row.textContent).toContain(`by ${deletedUuid}`);
+    expect(row.querySelector('a')).toBeNull();
+  });
+
+  it('omits creator text when createdBy is absent', async () => {
+    const dialog = await openDetail(
+      schedule({
+        name: 'anon-sched',
+      })
+    );
+    const row = createdRow(dialog);
+    expect(row.textContent).not.toContain(' by ');
+  });
+});
+
+describe('scion-schedule-list Run now on detail card', () => {
+  beforeAll(async () => {
+    mod = await import('./schedule-list.js');
+  });
+
+  afterEach(() => {
+    document.body.innerHTML = '';
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('fires POST /schedules/{id}/run for a message schedule and shows manual run result', async () => {
+    const calls: { url: string; method: string }[] = [];
+    let runCount = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = requestUrl(input);
+        const method = init?.method ?? 'GET';
+        calls.push({ url, method });
+        if (method === 'POST' && url.endsWith('/schedules/sched-msg/run')) {
+          runCount = 1;
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                id: 'evt-manual-1',
+                scheduleId: 'sched-msg',
+                eventType: 'message',
+                status: 'fired',
+                manual: true,
+                fireAt: '2026-11-24T12:00:00Z',
+                firedAt: '2026-11-24T12:00:00Z',
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            )
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              schedules: [
+                schedule({
+                  id: 'sched-msg',
+                  name: 'morning-ping',
+                  runCount,
+                  nextRunAt: '2026-11-25T09:00:00Z',
+                }),
+              ],
+              totalCount: 1,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          )
+        );
+      })
+    );
+
+    const el = document.createElement('scion-schedule-list') as HTMLElement & {
+      projectId: string;
+      updateComplete: Promise<unknown>;
+    };
+    el.projectId = 'proj-1';
+    document.body.appendChild(el);
+    await settle(el);
+
+    rowFor(el, 'morning-ping').click();
+    await settle(el);
+
+    const root = el.shadowRoot as ShadowRoot;
+    const dialog = root.querySelector('sl-dialog[label^="Schedule:"]')!;
+    const runBtn = dialog.querySelector('sl-button.detail-run-now') as HTMLElement;
+    expect(runBtn).not.toBeNull();
+    runBtn.click();
+    await settle(el);
+
+    expect(
+      calls.some((c) => c.method === 'POST' && c.url.endsWith('/schedules/sched-msg/run'))
+    ).toBe(true);
+    const panel = dialog.querySelector('.manual-run-panel');
+    expect(panel).not.toBeNull();
+    expect(panel?.textContent).toContain('Manual run');
+    expect(panel?.textContent).toContain('fired');
+  });
+
+  it('shows exec exit code and captured output for Run now when captureOutput is enabled', async () => {
+    const ff = await import('../../utils/feature-flags.js');
+    ff.setServerFlags({ 'hub.exec_schedules': true });
+    const calls: { url: string; method: string }[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = requestUrl(input);
+        const method = init?.method ?? 'GET';
+        calls.push({ url, method });
+        if (method === 'POST' && url.endsWith('/schedules/sched-exec/run')) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                id: 'evt-exec-1',
+                scheduleId: 'sched-exec',
+                eventType: 'exec',
+                status: 'fired',
+                manual: true,
+                fireAt: '2026-11-24T12:00:00Z',
+                firedAt: '2026-11-24T12:00:00Z',
+                execSummary: {
+                  outcome: 'ok',
+                  exitCode: 0,
+                  durationMs: 120,
+                  captureMode: 'tail',
+                  outputStatus: 'captured',
+                  startedAt: '2026-11-24T12:00:00Z',
+                  finishedAt: '2026-11-24T12:00:01Z',
+                },
+              }),
+              { status: 202, headers: { 'Content-Type': 'application/json' } }
+            )
+          );
+        }
+        if (url.endsWith('/scheduled-events/evt-exec-1/output')) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                captureMode: 'tail',
+                outputStatus: 'captured',
+                output: 'captured-hello-world\n',
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            )
+          );
+        }
+        if (url.includes('/schedules/sched-exec/history')) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                events: [
+                  {
+                    id: 'evt-exec-1',
+                    fireAt: '2026-11-24T12:00:00Z',
+                    firedAt: '2026-11-24T12:00:00Z',
+                    status: 'fired',
+                    manual: true,
+                    execSummary: {
+                      outcome: 'ok',
+                      exitCode: 0,
+                      durationMs: 120,
+                      captureMode: 'tail',
+                      outputStatus: 'captured',
+                      startedAt: '2026-11-24T12:00:00Z',
+                      finishedAt: '2026-11-24T12:00:01Z',
+                    },
+                  },
+                ],
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            )
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              schedules: [
+                schedule({
+                  id: 'sched-exec',
+                  name: 'check-queue',
+                  eventType: 'exec',
+                  payload: JSON.stringify({
+                    agentId: 'agent-1',
+                    agentName: 'worker',
+                    command: ['echo', 'hi'],
+                    timeoutSeconds: 60,
+                    captureOutput: 'tail',
+                  }),
+                }),
+              ],
+              totalCount: 1,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          )
+        );
+      })
+    );
+
+    try {
+      const el = document.createElement('scion-schedule-list') as HTMLElement & {
+        projectId: string;
+        updateComplete: Promise<unknown>;
+      };
+      el.projectId = 'proj-1';
+      document.body.appendChild(el);
+      await settle(el);
+
+      rowFor(el, 'check-queue').click();
+      await settle(el);
+
+      const root = el.shadowRoot as ShadowRoot;
+      const dialog = root.querySelector('sl-dialog[label^="Schedule:"]')!;
+      const runBtn = dialog.querySelector('sl-button.detail-run-now') as HTMLElement;
+      runBtn.click();
+      await settle(el);
+
+      const panel = dialog.querySelector('.manual-run-panel');
+      expect(panel).not.toBeNull();
+      expect(panel?.textContent).toContain('ok');
+      expect(panel?.textContent).toContain('0');
+      expect(panel?.querySelector('.exec-output-pre')?.textContent).toBe('captured-hello-world\n');
+
+      // History table marks the manual run with the Manual badge.
+      const manualBadge = dialog.querySelector('.exec-manual-badge');
+      expect(manualBadge?.textContent?.trim()).toBe('Manual');
+    } finally {
+      ff.setServerFlags({ 'hub.exec_schedules': false });
+    }
+  });
+
+  it('shows attach permission message when /output returns 403 and no output when capture is off', async () => {
+    const ff = await import('../../utils/feature-flags.js');
+    ff.setServerFlags({ 'hub.exec_schedules': true });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = requestUrl(input);
+        const method = init?.method ?? 'GET';
+        if (method === 'POST' && url.endsWith('/schedules/sched-exec-403/run')) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                id: 'evt-exec-403',
+                scheduleId: 'sched-exec-403',
+                eventType: 'exec',
+                status: 'fired',
+                manual: true,
+                fireAt: '2026-11-24T12:00:00Z',
+                execSummary: {
+                  outcome: 'ok',
+                  exitCode: 0,
+                  durationMs: 50,
+                  captureMode: 'json',
+                  outputStatus: 'captured',
+                  startedAt: '2026-11-24T12:00:00Z',
+                  finishedAt: '2026-11-24T12:00:01Z',
+                },
+              }),
+              { status: 202, headers: { 'Content-Type': 'application/json' } }
+            )
+          );
+        }
+        if (url.endsWith('/scheduled-events/evt-exec-403/output')) {
+          return Promise.resolve(new Response('forbidden', { status: 403 }));
+        }
+        if (url.includes('/history')) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ events: [] }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            })
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              schedules: [
+                schedule({
+                  id: 'sched-exec-403',
+                  name: 'restricted-exec',
+                  eventType: 'exec',
+                  payload: JSON.stringify({
+                    agentId: 'agent-1',
+                    commandRedacted: true,
+                    captureOutput: 'json',
+                  }),
+                }),
+              ],
+              totalCount: 1,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          )
+        );
+      })
+    );
+
+    try {
+      const el = document.createElement('scion-schedule-list') as HTMLElement & {
+        projectId: string;
+        updateComplete: Promise<unknown>;
+      };
+      el.projectId = 'proj-1';
+      document.body.appendChild(el);
+      await settle(el);
+
+      rowFor(el, 'restricted-exec').click();
+      await settle(el);
+
+      const dialog = (el.shadowRoot as ShadowRoot).querySelector('sl-dialog[label^="Schedule:"]')!;
+      (dialog.querySelector('sl-button.detail-run-now') as HTMLElement).click();
+      await settle(el);
+
+      const panel = dialog.querySelector('.manual-run-panel');
+      expect(panel?.querySelector('.exec-output-error')?.textContent).toContain(
+        'Output unavailable: requires attach on the agent.'
+      );
+      expect(panel?.querySelector('.exec-output-pre')).toBeNull();
+    } finally {
+      ff.setServerFlags({ 'hub.exec_schedules': false });
+    }
+  });
+
+  it('refreshes detailSchedule in loadSchedules when the detail dialog is open', async () => {
+    let runCount = 0;
+    let lastRunAt: string | undefined;
+    let lastRunStatus: string | undefined;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = requestUrl(input);
+        const method = init?.method ?? 'GET';
+        if (method === 'POST' && url.endsWith('/schedules/sched-refresh/run')) {
+          runCount = 1;
+          lastRunAt = '2026-11-24T12:00:00Z';
+          lastRunStatus = 'success';
+          return Promise.resolve(
+            jsonResponse({
+              id: 'evt-refresh-1',
+              scheduleId: 'sched-refresh',
+              eventType: 'message',
+              status: 'fired',
+              manual: true,
+              fireAt: '2026-11-24T12:00:00Z',
+              firedAt: '2026-11-24T12:00:00Z',
+            })
+          );
+        }
+        return Promise.resolve(
+          jsonResponse({
+            schedules: [
+              schedule({
+                id: 'sched-refresh',
+                name: 'refresh-me',
+                runCount,
+                ...(lastRunAt ? { lastRunAt, lastRunStatus } : {}),
+              }),
+            ],
+            totalCount: 1,
+          })
+        );
+      })
+    );
+
+    const el = document.createElement('scion-schedule-list') as ListEl;
+    el.projectId = 'proj-1';
+    document.body.appendChild(el);
+    await settle(el);
+
+    rowFor(el, 'refresh-me').click();
+    await settle(el);
+
+    const dialog = (el.shadowRoot as ShadowRoot).querySelector('sl-dialog[label^="Schedule:"]')!;
+    expect(dialog.textContent).toContain('0');
+    expect(dialog.textContent).not.toContain('Last Run:');
+
+    (dialog.querySelector('sl-button.detail-run-now') as HTMLElement).click();
+    await settle(el);
+
+    const refreshedDialog = (el.shadowRoot as ShadowRoot).querySelector(
+      'sl-dialog[label^="Schedule:"]'
+    )!;
+    expect(refreshedDialog.textContent).toMatch(/Run Count:\s*1\s+total/);
+    expect(refreshedDialog.textContent).toContain('(success)');
+  });
+
+  it('resets run-now state in showDetail when switching directly to another schedule', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = requestUrl(input);
+        const method = init?.method ?? 'GET';
+        if (method === 'POST' && url.endsWith('/schedules/sched-a/run')) {
+          return Promise.resolve(
+            jsonResponse({
+              id: 'evt-a-1',
+              scheduleId: 'sched-a',
+              eventType: 'message',
+              status: 'fired',
+              manual: true,
+              fireAt: '2026-11-24T12:00:00Z',
+              firedAt: '2026-11-24T12:00:00Z',
+            })
+          );
+        }
+        return Promise.resolve(
+          jsonResponse({
+            schedules: [
+              schedule({ id: 'sched-a', name: 'alpha-sched' }),
+              schedule({ id: 'sched-b', name: 'beta-sched' }),
+            ],
+            totalCount: 2,
+          })
+        );
+      })
+    );
+
+    const el = document.createElement('scion-schedule-list') as ListEl;
+    el.projectId = 'proj-1';
+    document.body.appendChild(el);
+    await settle(el);
+
+    rowFor(el, 'alpha-sched').click();
+    await settle(el);
+
+    const root = el.shadowRoot as ShadowRoot;
+    const dialog = root.querySelector('sl-dialog[label^="Schedule:"]')!;
+    (dialog.querySelector('sl-button.detail-run-now') as HTMLElement).click();
+    await settle(el);
+    expect(dialog.querySelector('.manual-run-panel')?.textContent).toContain('fired');
+
+    // Switch directly to another schedule row without calling closeDetail first.
+    rowFor(el, 'beta-sched').click();
+    await settle(el);
+
+    const nextDialog = root.querySelector('sl-dialog[label^="Schedule:"]')!;
+    expect(nextDialog.getAttribute('label')).toBe('Schedule: beta-sched');
+    expect(nextDialog.querySelector('.manual-run-panel')).toBeNull();
+  });
+
+  it('refreshes auto-opened detailSchedule without re-triggering initialScheduleId auto-open or wiping run-now state', async () => {
+    let runCount = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = requestUrl(input);
+        const method = init?.method ?? 'GET';
+        if (method === 'POST' && url.endsWith('/schedules/sched-auto/run')) {
+          runCount = 1;
+          return Promise.resolve(
+            jsonResponse({
+              id: 'evt-auto-1',
+              scheduleId: 'sched-auto',
+              eventType: 'message',
+              status: 'fired',
+              manual: true,
+              fireAt: '2026-11-24T12:00:00Z',
+              firedAt: '2026-11-24T12:00:00Z',
+            })
+          );
+        }
+        return Promise.resolve(
+          jsonResponse({
+            schedules: [
+              schedule({
+                id: 'sched-auto',
+                name: 'auto-sched',
+                runCount,
+              }),
+            ],
+            totalCount: 1,
+          })
+        );
+      })
+    );
+
+    const el = document.createElement('scion-schedule-list') as ListEl & {
+      initialScheduleId: string;
+    };
+    el.projectId = 'proj-1';
+    el.initialScheduleId = 'sched-auto';
+    document.body.appendChild(el);
+    await settle(el);
+
+    const root = el.shadowRoot as ShadowRoot;
+    const dialog = root.querySelector('sl-dialog[label="Schedule: auto-sched"]')!;
+    expect(dialog).not.toBeNull();
+    expect(dialog.hasAttribute('open')).toBe(true);
+    expect(dialog.textContent).toMatch(/Run Count:\s*0\s+total/);
+
+    (dialog.querySelector('sl-button.detail-run-now') as HTMLElement).click();
+    await settle(el);
+
+    // Detail card refreshed to runCount 1, and manual-run-panel was NOT wiped by a second showDetail call.
+    expect(dialog.textContent).toMatch(/Run Count:\s*1\s+total/);
+    expect(dialog.querySelector('.manual-run-panel')?.textContent).toContain('fired');
+
+    // Closing the dialog and reloading schedules must not re-open initialScheduleId.
+    dialog.dispatchEvent(new Event('sl-request-close', { cancelable: true }));
+    await settle(el);
+    expect(root.querySelector('sl-dialog[label="Schedule: auto-sched"]')).toBeNull();
+
+    await (el as unknown as ListInternals).loadSchedules();
+    await settle(el);
+    expect(root.querySelector('sl-dialog[label="Schedule: auto-sched"]')).toBeNull();
+  });
+});

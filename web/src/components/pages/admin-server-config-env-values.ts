@@ -33,12 +33,24 @@ export interface EnvKeyValue {
    */
   in_effect?: boolean;
   /**
-   * True when a stored value (settings.yaml, or a managed database row for
-   * a Layer-1 key) exists and differs from the environment value: only
-   * then is the stored value labelled "saved, not in effect". Never set for
-   * a masked entry.
+   * True when a stored value in settings.yaml exists and differs from the
+   * environment value: only then is the stored value labelled "saved, not in
+   * effect". Never set for a masked entry.
    */
   saved_differs?: boolean;
+}
+
+/**
+ * Hosted DB-backed hubs only accept Layer-1 keys, so everything else is
+ * read-only there. Workstation hubs (layer0_editable === true) also write
+ * Layer-0 and file-only keys to settings.yaml, so only env-overridden
+ * Layer-0 keys are locked.
+ */
+export function isLayer1Only(
+  settingsTier: string | null | undefined,
+  layer0Editable: boolean | null | undefined
+): boolean {
+  return settingsTier === 'db' && layer0Editable !== true;
 }
 
 /** The placeholder the server sends for a secret (maskedValue in pkg/hub). */

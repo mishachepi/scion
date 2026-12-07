@@ -77,7 +77,7 @@ The old `scion://` scheme is no longer supported and is rejected during validati
 :::
 
 :::note
-For private repository skills, the resolver preserves credentials end-to-end to prevent unauthenticated 404 errors during multi-step downloading. See [Secrets & Environment — Convention-based project secrets](/scion/hosted/user/secrets/#naming-convention) for configuring credentials for external private repositories.
+For private repository skills, the resolver preserves credentials end-to-end to prevent unauthenticated 404 errors during multi-step downloading. See [Secrets & Environment — Convention-based project secrets](/scion/hosted/user/secrets/#naming-convention) for configuring credentials for external private repositories, and [GitHub skill URIs — Private repository resolution](/scion/local/skills/#private-repository-resolution) for the metadata-visibility scope of project-level `GITHUB_TOKEN` PATs.
 :::
 
 ### GCP Vertex AI source (`gcp-skill://`)
@@ -146,7 +146,7 @@ Pins can also be managed from the [registry admin UI](#web-ui). Obtain the hash 
 A skill version has two `sha256:` content hashes:
 
 - **Content hash** (`contentHash`): covers the file contents only. Every hub records it and sends it, and every Runtime Broker verifies an installed skill against it. Existing pins hold this form.
-- **Content hash v2** (`contentHashV2`): covers each file's path and normalized mode (executable bit) as well as its contents, so a rename or a chmod-only change gives a different value. A hub sends it only while the `hub.skill_content_hash_v2` [experiment](/scion/reference/experiments/) is on (off by default); it is derived from the version's file list, so versions published before it existed have one too. `scion skills resolve <uri>` prints it as `Content Hash v2`.
+- **Content hash v2** (`contentHashV2`): covers each file's path and normalized mode (executable bit) as well as its contents, so a rename or a chmod-only change gives a different value. A hub sends it only while the `hub.skill_content_hash_v2` [experiment](/scion/reference/experiments/) is on (on by default); it is derived from the version's file list, so versions published before it existed have one too. `scion skills resolve <uri>` prints it as `Content Hash v2`.
 
 While the experiment is on, a pin, and an `@sha256:` version in a skill URI, match either form (the content hash first; when multiple versions of a skill share the same v1 `contentHash` because only paths or executable bits changed between them, an `@sha256:` lookup on that v1 hash resolves deterministically to the oldest matching version). An `@sha256:` lookup considers the same versions as the other version constraints: `published` and `deprecated` versions match, and `draft` and `archived` versions never do. For a federated skill the Hub also recomputes both hashes from the file list the registry returns and rejects the skill if the registry's claimed hash disagrees; a pinned registry must also list a hash for every file, and a skill with no content hash and no per-file hashes is rejected from any registry, since nothing could verify it. A Runtime Broker verifies the v2 hash whenever the Hub sends one, in addition to the content hash. While the experiment is off, a pin matches the content hash only, as before.
 
@@ -155,7 +155,7 @@ While the experiment is on, a pin, and an `@sha256:` version in a skill URI, mat
 The web dashboard includes both user-facing and admin surfaces for skills:
 
 - **Skills** (`/skills`) — browse and search skills by scope, view details and version history (`/skill-detail`), and create or publish skills (`/skill-create`) subject to your permissions.
-- **Skill Registries admin** (`/admin/skill-registries`) — list, create, edit, and remove external registries, toggle their status, and set their trust level. The registry detail page manages the registry's **pinned hashes** (add and remove pins) for pinned-trust registries.
+- **Integrations → Skill Registries** (`/admin/integrations/skill-registries`) — list, create, edit, and remove external registries, toggle their status, and set their trust level. The registry detail page (`/admin/integrations/skill-registries/<id>`) manages the registry's **pinned hashes** (add and remove pins) for pinned-trust registries.
 
 Registry administration is capability-gated; it is available to users with the appropriate admin permissions.
 

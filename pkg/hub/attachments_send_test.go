@@ -283,28 +283,6 @@ func TestAgentSend_ExperimentOffRefusesIDs(t *testing.T) {
 	f.requireUnbound(t, id)
 }
 
-// TestAgentSend_BroadcastRefusesIDs: attachment_ids are refused on a
-// project broadcast and on a hub group send.
-func TestAgentSend_BroadcastRefusesIDs(t *testing.T) {
-	f := newSendFixture(t)
-	id := f.upload(t, f.sender, "x.txt", "x")
-	rec := f.agentRequest(t, f.sender, jsonRequest(t, "/api/v1/projects/"+f.projA.ID+"/broadcast", BroadcastMessageRequest{
-		StructuredMessage: &messages.StructuredMessage{Version: messages.Version, Timestamp: time.Now().UTC().Format(time.RFC3339),
-			Msg: "all", Type: messages.TypeInstruction},
-		AttachmentIDs: []string{id},
-	}))
-	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
-	require.Contains(t, rec.Body.String(), "attachment_ids")
-
-	body := f.messageBody(f.target, "group", []string{id})
-	body.StructuredMessage.Recipient = "group[" + f.target.Slug + "," + f.aa.Slug + "]"
-	body.StructuredMessage.RecipientID = ""
-	rec = f.agentRequest(t, f.sender, jsonRequest(t, "/api/v1/agents/"+f.target.ID+"/message", body))
-	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
-	require.Contains(t, rec.Body.String(), "attachment_ids")
-	f.requireUnbound(t, id)
-}
-
 // TestSend_DuplicateAttachmentNamesRefused (K15): two attachments with one
 // name are refused, on an agent send (artifact plus artifact) and on web
 // send (artifact plus artifact, artifact plus legacy).
@@ -552,4 +530,81 @@ func TestAgentSendAttachments_NilSenderRecordRefused(t *testing.T) {
 	refs, _, ok := f.srv.validateMessageAttachments(ctx, f.aa, []string{id}, nil)
 	require.False(t, ok)
 	require.Empty(t, refs)
+}
+
+// TestAttachmentArtifacts_LostBindReportedOnAgentAndUserSendRoutes verifies
+// that agent outbound, agent DM, and user->agent sends all report dropped
+// named attachments in attachment_warnings when binding fails after
+// persistence (ptone/scion#6766).
+func TestAttachmentArtifacts_LostBindReportedOnAgentAndUserSendRoutes(t *testing.T) {
+	f := newSendFixture(t)
+
+	// 1. Agent outbound message (POST /api/v1/agents/{id}/outbound-message).
+	t.Run("agent_outbound", func(t *testing.T) {
+		f.srv.SetArtifactStore(f.art)
+		id := f.upload(t, f.sender, "out-race.txt", "outbound")
+		f.srv.SetArtifactStore(failBindStore{Store: f.art})
+		t.Cleanup(func() { f.srv.SetArtifactStore(f.art) })
+
+		rec := f.outbound(t, f.sender, OutboundMessageRequest{
+			Recipient:     "user:" + f.ua.Email,
+			Msg:           "here is the file",
+			Type:          messages.TypeInstruction,
+			AttachmentIDs: []string{id},
+		})
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var resp struct {
+			AttachmentWarnings []AttachmentWarning `json:"attachment_warnings"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		require.Len(t, resp.AttachmentWarnings, 1)
+		require.Equal(t, AttachmentWarning{
+			ID:     id,
+			Path:   "out-race.txt",
+			Reason: attachmentWarnAlreadyBound,
+		}, resp.AttachmentWarnings[0])
+	})
+
+	// 2. Agent DM (POST /api/v1/agents/{id}/message as agent).
+	t.Run("agent_dm", func(t *testing.T) {
+		f.srv.SetArtifactStore(f.art)
+		id := f.upload(t, f.sender, "dm-race.txt", "agent dm")
+		f.srv.SetArtifactStore(failBindStore{Store: f.art})
+		t.Cleanup(func() { f.srv.SetArtifactStore(f.art) })
+
+		rec := f.message(t, f.sender, f.target, "see attached", id)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var resp struct {
+			AttachmentWarnings []AttachmentWarning `json:"attachment_warnings"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		require.Len(t, resp.AttachmentWarnings, 1)
+		require.Equal(t, AttachmentWarning{
+			ID:     id,
+			Path:   "dm-race.txt",
+			Reason: attachmentWarnAlreadyBound,
+		}, resp.AttachmentWarnings[0])
+	})
+
+	// 3. Human -> agent (POST /api/v1/agents/{id}/message as user).
+	t.Run("human_to_agent", func(t *testing.T) {
+		f.srv.SetArtifactStore(f.art)
+		id := f.uploadAs(t, f.ua, f.projA.ID, "user-race.txt", "user msg")
+		f.srv.SetArtifactStore(failBindStore{Store: f.art})
+		t.Cleanup(func() { f.srv.SetArtifactStore(f.art) })
+
+		req := jsonRequest(t, "/api/v1/agents/"+f.target.ID+"/message", f.messageBody(f.target, "see attached", []string{id}))
+		req = req.WithContext(f.sessionContext(f.ua))
+		rec := httptest.NewRecorder()
+		f.srv.mux.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var resp MessageDeliveryResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		require.Len(t, resp.AttachmentWarnings, 1)
+		require.Equal(t, AttachmentWarning{
+			ID:     id,
+			Path:   "user-race.txt",
+			Reason: attachmentWarnAlreadyBound,
+		}, resp.AttachmentWarnings[0])
+	})
 }

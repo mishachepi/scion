@@ -25,9 +25,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/hubclient"
-	"github.com/GoogleCloudPlatform/scion/pkg/hubsync"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -148,7 +146,6 @@ func setupAsyncDelete(t *testing.T, agentName string, replies ...getReply) *asyn
 	require.NoError(t, os.MkdirAll(projectDir, 0755))
 	projectPath = projectDir
 	agentDir := createAgentDir(t, projectDir, agentName)
-	hubsync.AddSyncedAgent(projectDir, agentName)
 
 	hub := &asyncDeleteHub{projectID: "project-async", agentName: agentName, agentDir: agentDir, replies: replies}
 	srv := httptest.NewServer(http.HandlerFunc(hub.serve))
@@ -167,18 +164,6 @@ func setupAsyncDelete(t *testing.T, agentName string, replies ...getReply) *asyn
 func (e *asyncDeleteEnv) dirExists() bool {
 	_, err := os.Stat(e.agentDir)
 	return err == nil
-}
-
-func (e *asyncDeleteEnv) stillSynced(t *testing.T) bool {
-	t.Helper()
-	st, err := config.LoadProjectState(e.projectDir)
-	require.NoError(t, err)
-	for _, n := range st.SyncedAgents {
-		if n == e.hub.agentName {
-			return true
-		}
-	}
-	return false
 }
 
 // Acceptance (i): with a 202, the worktree is kept until the poll confirms.
@@ -200,7 +185,6 @@ func TestDeleteAgentsViaHub_202KeepsWorktreeUntilConfirmed(t *testing.T) {
 				assert.True(t, existed, "worktree must exist at poll %d, before the delete is confirmed", i)
 			}
 			assert.False(t, env.dirExists(), "worktree removed once the delete is confirmed")
-			assert.False(t, env.stillSynced(t), "synced-agent entry removed once confirmed")
 		})
 	}
 }
@@ -221,7 +205,6 @@ func TestDeleteAgentsViaHub_202UnobservableKeepsWorktree(t *testing.T) {
 			require.NoError(t, deleteAgentsViaHub(env.hubCtx, []string{"slow-agent"}))
 
 			assert.True(t, env.dirExists(), "worktree kept when completion cannot be observed")
-			assert.True(t, env.stillSynced(t), "sync state left alone, so a later sync sees the agent as stale")
 		})
 	}
 }
@@ -238,7 +221,6 @@ func TestDeleteAgentsViaHub_202FailedKeepsWorktreeAndErrors(t *testing.T) {
 		assert.NotContains(t, err.Error(), "web UI")
 		assert.NotContains(t, err.Error(), "Starting the agent stays blocked")
 		assert.True(t, env.dirExists())
-		assert.True(t, env.stillSynced(t))
 	})
 	t.Run("in_doubt says start stays blocked", func(t *testing.T) {
 		env := setupAsyncDelete(t, "bad-agent", getReply{body: replyInDoubt})
@@ -258,7 +240,6 @@ func TestDeleteAgentsViaHub_202FailedKeepsWorktreeAndErrors(t *testing.T) {
 		assert.NotContains(t, err.Error(), "--force")
 		assert.NotContains(t, err.Error(), "or force it")
 		assert.True(t, env.dirExists())
-		assert.True(t, env.stillSynced(t))
 	})
 }
 
@@ -271,7 +252,6 @@ func TestDeleteAgentsViaHub_202NotTakenKeepsWorktreeAndErrors(t *testing.T) {
 	assert.Contains(t, err.Error(), "scion delete ghost-agent")
 	assert.Equal(t, 2, env.hub.polls, "one grace poll before deciding")
 	assert.True(t, env.dirExists())
-	assert.True(t, env.stillSynced(t))
 }
 
 // A 204 behaves as today: no poll, worktree removed.
@@ -297,7 +277,6 @@ func TestStopAgentViaHub_RmWaitsOn202(t *testing.T) {
 		require.NoError(t, stopAgentViaHub(env.hubCtx, "stop-agent"))
 		assert.Equal(t, 1, env.hub.stops)
 		assert.Equal(t, 2, env.hub.polls)
-		assert.False(t, env.stillSynced(t), "confirmed removal updates the sync state")
 		for i, existed := range env.hub.dirAtPoll {
 			assert.True(t, existed, "local files kept at poll %d, before the removal is confirmed", i)
 		}
@@ -310,7 +289,6 @@ func TestStopAgentViaHub_RmWaitsOn202(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "agent stopped but failed to delete via Hub")
 		assert.Contains(t, err.Error(), "(runtime_error)")
-		assert.True(t, env.stillSynced(t))
 		assert.True(t, env.dirExists(), "failed removal keeps local files")
 	})
 	t.Run("not taken", func(t *testing.T) {
@@ -333,7 +311,6 @@ func TestStopAgentViaHub_RmWaitsOn202(t *testing.T) {
 			env := setupAsyncDelete(t, "stop-agent", tc.replies...)
 			setStopRm(t)
 			require.NoError(t, stopAgentViaHub(env.hubCtx, "stop-agent"))
-			assert.True(t, env.stillSynced(t), "sync state left alone until removal is confirmed")
 			assert.True(t, env.dirExists(), "local files kept until removal is confirmed")
 		})
 	}
@@ -388,7 +365,6 @@ func TestStopAllAgentsViaHub_RmWaitsOn202(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 			}
-			assert.Equal(t, tc.wantSynced, env.stillSynced(t))
 			// Local files go exactly when the sync entry goes: on a
 			// confirmed removal (ptone/scion#2896).
 			assert.Equal(t, tc.wantSynced, env.dirExists(), "local files removed only on a confirmed removal")
@@ -421,7 +397,6 @@ func TestDeleteAgentsViaHub_NonResulterFailsClosed(t *testing.T) {
 	assert.Equal(t, 1, env.hub.deletes)
 	assert.Equal(t, 0, env.hub.polls, "without a 202 signal there is nothing to poll")
 	assert.True(t, env.dirExists(), "worktree kept: the 2xx may have been a 202")
-	assert.True(t, env.stillSynced(t))
 	assert.Contains(t, stderr, "delete accepted; cannot observe completion; local worktree kept (this client cannot tell whether the Hub finished the delete)")
 }
 
@@ -440,8 +415,9 @@ func TestDeleteAgentsViaHub_202PendingNotice(t *testing.T) {
 		replies    []getReply
 		wantReason string
 	}{
+		{"401", []getReply{{body: replyDeleting}, {status: http.StatusUnauthorized}}, "(the Hub did not allow reading the agent)"},
 		{"403", []getReply{{body: replyDeleting}, {status: http.StatusForbidden}}, "(the Hub did not allow reading the agent)"},
-		{"404 before read", []getReply{{status: http.StatusNotFound}}, "(the Hub did not allow reading the agent)"},
+		{"404 before read", []getReply{{status: http.StatusNotFound}}, "(the agent was not found: it may already be deleted, or this caller cannot read it)"},
 		{"timeout", []getReply{{body: replyDeleting}}, "(still running when the wait ended)"},
 		{"timeout after poll errors", []getReply{{status: http.StatusBadGateway}}, "(could not read the agent when the wait ended: "},
 		{"other 4xx", []getReply{{status: http.StatusGone}}, "(the Hub rejected reading the agent: "},
@@ -453,6 +429,7 @@ func TestDeleteAgentsViaHub_202PendingNotice(t *testing.T) {
 			})
 			assert.Contains(t, stderr, "Agent 'slow-agent': the Hub is still deleting it; waiting for the delete to finish...")
 			assert.Contains(t, stderr, "Agent 'slow-agent': delete accepted; cannot observe completion; local worktree kept "+tc.wantReason)
+			assert.True(t, env.dirExists())
 		})
 		t.Run(tc.name+"/json", func(t *testing.T) {
 			env := setupAsyncDelete(t, "slow-agent", tc.replies...)
@@ -482,7 +459,6 @@ func TestDeleteAgentsViaHub_TwoAgentsPartial(t *testing.T) {
 	setup := func(t *testing.T) (*asyncDeleteEnv, string) {
 		env := setupAsyncDelete(t, "slow-agent", getReply{body: replyDeleting}, getReply{body: replyRuntime})
 		fastDir := createAgentDir(t, env.projectDir, "fast-agent")
-		hubsync.AddSyncedAgent(env.projectDir, "fast-agent")
 		env.hub.deleteStatusFor = map[string]int{"fast-agent": http.StatusNoContent}
 		return env, fastDir
 	}
@@ -502,7 +478,6 @@ func TestDeleteAgentsViaHub_TwoAgentsPartial(t *testing.T) {
 		assert.Equal(t, 2, env.hub.deletes)
 		assert.False(t, exists(fastDir), "the confirmed agent's worktree is removed")
 		assert.True(t, env.dirExists(), "the failed agent's worktree is kept")
-		assert.True(t, env.stillSynced(t))
 	})
 	t.Run("json", func(t *testing.T) {
 		env, fastDir := setup(t)
@@ -560,7 +535,6 @@ func TestDeleteAgentsViaHub_202GenericFailedView(t *testing.T) {
 	assert.NotContains(t, err.Error(), "unknown")
 	assert.NotContains(t, err.Error(), "()")
 	assert.True(t, env.dirExists())
-	assert.True(t, env.stillSynced(t))
 }
 
 // N2/nit 6: stop --rm prints "removal in progress" on 202 and, when the
@@ -588,5 +562,15 @@ func TestStopAgentViaHub_RmPendingNotice(t *testing.T) {
 		assert.Equal(t, true, out.Details["removalPending"])
 		assert.Equal(t, false, out.Details["removed"])
 		assert.Contains(t, out.Message, "removal accepted; cannot observe completion (the Hub did not allow reading the agent)")
+	})
+	t.Run("404 before read/text", func(t *testing.T) {
+		env := setupAsyncDelete(t, "stop-agent", getReply{status: http.StatusNotFound})
+		setStopRm(t)
+		_, stderr := captureStdIO(t, func() {
+			require.NoError(t, stopAgentViaHub(env.hubCtx, "stop-agent"))
+		})
+		assert.Contains(t, stderr, "Agent 'stop-agent' stopped via Hub; removal accepted; cannot observe completion (the agent was not found: it may already be deleted, or this caller cannot read it).")
+		assert.NotContains(t, stderr, "did not allow reading")
+		assert.True(t, env.dirExists())
 	})
 }

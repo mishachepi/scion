@@ -26,7 +26,7 @@ func podGoldenCases() []struct {
 } {
 	files := homeFileConfig()
 	files.ResolvedSecrets = append(files.ResolvedSecrets, api.ResolvedSecret{
-		Name: telemetryGCPCredentialsSecretName, Type: "file", Target: "~/.config/gcloud/telemetry.json", Value: "c", Source: "user",
+		Name: telemetryGCPCredentialsSecretName, Type: "file", Target: "~/.config/gcloud/telemetry.json", Value: "c", Source: "hub",
 	})
 
 	gke := RunConfig{
@@ -94,6 +94,7 @@ func TestBuildPod_PlainPodGolden(t *testing.T) {
 			if err != nil {
 				t.Fatalf("buildPod: %v", err)
 			}
+			assertNoDuplicatePodClaims(t, pod)
 			normalizeHostIDs(pod, tc.cfg)
 			got, err := json.MarshalIndent(pod, "", "  ")
 			if err != nil {

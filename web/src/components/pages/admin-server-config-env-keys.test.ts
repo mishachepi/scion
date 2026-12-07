@@ -118,6 +118,16 @@ function makeFullConfig(overrides: Record<string, unknown>): Record<string, unkn
         gcp_iam_check_mode: 'enforce',
         gcp_iam_deny_unknown_policy: 'fail-closed',
         observability: { metrics_enabled: true, tracing_enabled: false },
+        uploads: {
+          max_attachment_size: 10485760,
+          max_workspace_file_size: 52428800,
+          chunk_bytes: 8388608,
+          session_idle_ttl: '1h',
+          session_max_lifetime: '24h',
+          max_sessions_per_user: 4,
+          max_pending_bytes_per_user: 2147483648,
+          max_pending_bytes_hub: 17179869184,
+        },
       },
       broker: {
         enabled: true,
@@ -277,82 +287,102 @@ function fieldSnapshot(field: Element): string {
   return parts.join('\n');
 }
 
+const SETTINGS_PAGE_TAGS = [
+  'scion-page-admin-server-config',
+  'scion-page-admin-access-settings',
+  'scion-page-admin-operations-settings',
+] as const;
+
 /**
- * Renders the page with config, with every field editable, and returns a
- * snapshot of the control each env badge marks, keyed by its field's label.
+ * Renders every settings page with config, with every field editable, and
+ * returns a snapshot of the control each env badge marks, keyed by page and
+ * field label.
  */
 async function renderBadgedFields(config: Record<string, unknown>): Promise<Map<string, string>> {
-  vi.stubGlobal('fetch', vi.fn(fetchHandler(config)));
+  const out = new Map<string, string>();
   const proto = customElements.get('scion-page-admin-server-config')!.prototype;
   // Locked fields render a read-only value instead of the editable control
   // that carries the badge, so no field is locked here.
   const lock = vi.spyOn(proto, 'readOnlyReason').mockReturnValue(null);
-  element = document.createElement('scion-page-admin-server-config');
-  document.body.appendChild(element);
-  const el = element as PageElement;
-  await waitForLoad(el);
-  const out = new Map<string, string>();
-  const seen = new Map<string, number>();
-  for (const badge of el.shadowRoot!.querySelectorAll('.env-badge')) {
-    // The badge sits right before the control it marks (an input, a
-    // select, or the default_resources grid). Only that control is
-    // compared, so a value shown by a neighbouring field cannot pass.
-    const control = badge.nextElementSibling;
-    const field = badge.closest('.form-field') ?? badge.parentElement;
-    const label =
-      field?.querySelector('label')?.textContent?.trim() || field?.getAttribute('name') || '';
-    const n = seen.get(label) ?? 0;
-    seen.set(label, n + 1);
-    out.set(`${label}#${n}`, control ? fieldSnapshot(control) : '<no control after the badge>');
+  try {
+    for (const tag of SETTINGS_PAGE_TAGS) {
+      vi.stubGlobal('fetch', vi.fn(fetchHandler(config)));
+      element = document.createElement(tag);
+      document.body.appendChild(element);
+      const el = element as PageElement;
+      await waitForLoad(el);
+      const seen = new Map<string, number>();
+      for (const badge of el.shadowRoot!.querySelectorAll('.env-badge')) {
+        // The badge sits right before the control it marks (an input, a
+        // select, or the default_resources grid). Only that control is
+        // compared, so a value shown by a neighbouring field cannot pass.
+        const control = badge.nextElementSibling;
+        const field = badge.closest('.form-field') ?? badge.parentElement;
+        const label =
+          field?.querySelector('label')?.textContent?.trim() || field?.getAttribute('name') || '';
+        const n = seen.get(label) ?? 0;
+        seen.set(label, n + 1);
+        out.set(
+          `${tag}:${label}#${n}`,
+          control ? fieldSnapshot(control) : '<no control after the badge>'
+        );
+      }
+      element.remove();
+      element = null;
+    }
+  } finally {
+    lock.mockRestore();
   }
-  lock.mockRestore();
-  element.remove();
-  element = null;
   return out;
 }
 
-/** The argument lists of every renderEnvBadge call in one render. */
+/** The argument lists of every renderEnvBadge call across all settings pages. */
 async function renderEnvBadgeCalls(config: Record<string, unknown>): Promise<string[][]> {
-  vi.stubGlobal('fetch', vi.fn(fetchHandler(config)));
-  element = document.createElement('scion-page-admin-server-config');
-  document.body.appendChild(element);
-  const el = element as PageElement;
-  await waitForLoad(el);
-  const spy = vi.spyOn(Object.getPrototypeOf(el), 'renderEnvBadge');
-  el.requestUpdate();
-  await el.updateComplete;
-  const calls = spy.mock.calls.map((call) => call.map(String));
-  spy.mockRestore();
-  element.remove();
-  element = null;
+  const calls: string[][] = [];
+  const baseProto = customElements.get('scion-page-admin-server-config')!.prototype;
+  for (const tag of SETTINGS_PAGE_TAGS) {
+    vi.stubGlobal('fetch', vi.fn(fetchHandler(config)));
+    element = document.createElement(tag);
+    document.body.appendChild(element);
+    const el = element as PageElement;
+    await waitForLoad(el);
+    const spy = vi.spyOn(baseProto, 'renderEnvBadge');
+    el.requestUpdate();
+    await el.updateComplete;
+    calls.push(...spy.mock.calls.map((call) => call.map(String)));
+    spy.mockRestore();
+    element.remove();
+    element = null;
+  }
   return calls;
 }
 
 /**
- * Renders the page with config and returns every key passed to the
- * env-key probes. All tab panels render at once, so one render covers
- * every tab.
+ * Renders the page(s) with config and returns every key passed to the
+ * env-key probes across Server Config, Access Settings, and Operations Settings.
  */
 async function renderEnvKeys(config: Record<string, unknown>): Promise<Set<string>> {
-  vi.stubGlobal('fetch', vi.fn(fetchHandler(config)));
-  element = document.createElement('scion-page-admin-server-config');
-  document.body.appendChild(element);
-  const el = element as PageElement;
-  await waitForLoad(el);
-
-  const proto = Object.getPrototypeOf(el);
-  const spies = ENV_KEY_PROBES.map((name) => vi.spyOn(proto, name));
-  el.requestUpdate();
-  await el.updateComplete;
   const keys = new Set<string>();
-  for (const spy of spies) {
-    for (const call of spy.mock.calls) {
-      for (const arg of call) if (typeof arg === 'string') keys.add(arg);
+  const baseProto = customElements.get('scion-page-admin-server-config')!.prototype;
+  for (const tag of SETTINGS_PAGE_TAGS) {
+    vi.stubGlobal('fetch', vi.fn(fetchHandler(config)));
+    element = document.createElement(tag);
+    document.body.appendChild(element);
+    const el = element as PageElement;
+    await waitForLoad(el);
+
+    const spies = ENV_KEY_PROBES.map((name) => vi.spyOn(baseProto, name));
+    el.requestUpdate();
+    await el.updateComplete;
+    for (const spy of spies) {
+      for (const call of spy.mock.calls) {
+        for (const arg of call) if (typeof arg === 'string') keys.add(arg);
+      }
+      spy.mockRestore();
     }
-    spy.mockRestore();
+    element.remove();
+    element = null;
   }
-  element.remove();
-  element = null;
   return keys;
 }
 
@@ -360,6 +390,8 @@ describe('admin server config env badge keys (ptone/scion#3910)', () => {
   beforeAll(async () => {
     vi.stubGlobal('fetch', vi.fn(fetchHandler(makeFullConfig({}))));
     await import('./admin-server-config.js');
+    await import('./admin-access-settings.js');
+    await import('./admin-operations-settings.js');
   });
 
   afterEach(() => {

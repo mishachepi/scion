@@ -38,7 +38,7 @@ func withAgentRevision(t *testing.T, srv *Server, evt store.ScheduledEvent, agen
 	ctx := context.Background()
 	agent, err := srv.store.GetAgent(ctx, agentID)
 	require.NoError(t, err)
-	ceiling, err := srv.authzService.agentRowEffectCeiling(ctx, agent)
+	ceiling, err := srv.authzService.AgentRowEffectCeiling(ctx, agent)
 	require.NoError(t, err)
 	evt.InitiatorAttribution = store.InitiatorAttribution{
 		InitiatorPrincipalKind:  store.DelegationPrincipalAgent,
@@ -196,5 +196,5 @@ func (f *schedFire) seedDevLocalUser(t *testing.T, status string, enabled bool) 
 		u.Status = status
 		require.NoError(t, f.store.UpdateUser(ctx, u))
 	}
-	f.srv.authzService.setDevLocalAuthorityEnabled(enabled)
+	f.srv.setDevLocalAuthorityEnabled(enabled)
 }

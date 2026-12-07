@@ -2269,6 +2269,12 @@ var sandboxLaunchReturnedHook func(name string)
 var sandboxAfterLaunchHook func(name string)
 
 func (r *CloudRunSandboxRuntime) Run(ctx context.Context, cfg RunConfig) (string, error) {
+	// Project SSH git keys cannot be delivered strictly in-memory on
+	// cloudrun-sandbox (no tmpfs volume; env is passed via CLI flags).
+	// Fail fast with a typed failure before locking, state writes, or launch.
+	if hasGitSSH(cfg.GitSSH) {
+		return "", newGitSSHUnsupportedByRuntimeFailure("cloudrun-sandbox")
+	}
 	slug := sanitizeSandboxName(cfg.Name)
 	runID := cfg.Labels[api.LabelRunID]
 
@@ -2444,12 +2450,21 @@ func (r *CloudRunSandboxRuntime) Run(ctx context.Context, cfg RunConfig) (string
 	// find. If it cannot be written, nothing is launched.
 	startedAt := sandboxNow()
 	until := startingUntil(ctx, startedAt)
+	entryLabels := cfg.Labels
+	if !cfg.RunDeadline.IsZero() {
+		cloned := make(map[string]string, len(cfg.Labels)+1)
+		for k, v := range cfg.Labels {
+			cloned[k] = v
+		}
+		cloned[api.LabelRunDeadline] = cfg.RunDeadline.UTC().Format(time.RFC3339)
+		entryLabels = cloned
+	}
 	entry := &sandboxStateEntry{
 		SandboxName:   slug,
 		AgentID:       cfg.Name,
 		ProjectID:     cfg.ProjectID,
 		Project:       cfg.Project,
-		Labels:        cfg.Labels,
+		Labels:        entryLabels,
 		Template:      cfg.Template,
 		HarnessConfig: labelValue(cfg.Labels, "scion.harness_config"),
 		CreatedAt:     startedAt,
@@ -3066,6 +3081,7 @@ func (r *CloudRunSandboxRuntime) List(ctx context.Context, labelFilter map[strin
 		// The state store tracks the real exit code internally (in sandboxStateEntry)
 		// so it is available when the above conditions are met.
 		agents = append(agents, api.AgentInfo{
+			ID:              entry.Labels[api.LabelAgentID],
 			ContainerID:     entry.SandboxName,
 			RunID:           entry.Labels[api.LabelRunID],
 			Name:            sandboxAgentName(entry),
@@ -3246,14 +3262,6 @@ func (r *CloudRunSandboxRuntime) RemoveImage(ctx context.Context, image string) 
 
 // PullImage is a no-op — the omni-image is already present.
 func (r *CloudRunSandboxRuntime) PullImage(ctx context.Context, image string) error {
-	return nil
-}
-
-// Sync is a no-op — the filesystem is shared via bind mounts. The
-// sandbox uses --rootfs / (the launcher's filesystem) and the /scion
-// bind mount makes writes visible to both sides. There is nothing
-// additional to synchronise.
-func (r *CloudRunSandboxRuntime) Sync(ctx context.Context, id string, direction SyncDirection) error {
 	return nil
 }
 

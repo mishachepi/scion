@@ -99,6 +99,18 @@ type HubServerConfig struct {
 	// (settings file only, no env); read once at startup.
 	AllowedImportSources []string `json:"allowedImportSources,omitempty" yaml:"allowedImportSources,omitempty" koanf:"allowedImportSources"`
 
+	// ImportFetchMaxConcurrent (server.hub.import_fetch_max_concurrent) caps
+	// concurrent remote import fetches running hub-wide at once (0 = hub default).
+	// Read once at startup.
+	ImportFetchMaxConcurrent int `json:"importFetchMaxConcurrent,omitempty" yaml:"importFetchMaxConcurrent,omitempty" koanf:"importFetchMaxConcurrent"`
+
+	// Experiments (server.hub.experiments) seeds initial hub-wide experiment
+	// overrides into the Hub database at startup when no admin-managed
+	// overrides exist. Merged with SCION_SEED_SERVER_HUB_EXPERIMENTS (env wins
+	// over YAML). Uses koanf:"-" because experiment names contain dots and
+	// settings.yaml decodes directly via yaml.v3.
+	Experiments map[string]bool `json:"experiments,omitempty" yaml:"experiments,omitempty" koanf:"-"`
+
 	// SoftDeleteRetention is how long soft-deleted agents are retained before purging.
 	// Zero means soft-delete is disabled (hard-delete immediately).
 	SoftDeleteRetention time.Duration `json:"softDeleteRetention" yaml:"softDeleteRetention" koanf:"softDeleteRetention"`
@@ -115,6 +127,9 @@ type HubServerConfig struct {
 
 	// Chat holds web chat server limits (settings server.hub.chat).
 	Chat HubChatConfig `json:"chat" yaml:"chat" koanf:"chat"`
+
+	// Uploads holds web upload limits (settings server.hub.uploads).
+	Uploads HubUploadsConfig `json:"uploads" yaml:"uploads" koanf:"uploads"`
 
 	// HubID is a unique identifier for this hub instance.
 	// Used to namespace secrets and other hub-scoped resources in shared GCP projects.
@@ -149,6 +164,11 @@ type HubServerConfig struct {
 	// (ContentURLAllowSameSiteKey): the override that lets ContentURL be on
 	// the hub endpoint's registrable domain, which is refused without it.
 	ContentURLAllowSameSite bool `json:"contentUrlAllowSameSite,omitempty" yaml:"contentUrlAllowSameSite,omitempty" koanf:"contentUrlAllowSameSite"`
+
+	// PublicIngress is server.hub.public_ingress (HubPublicIngressKey):
+	// operator-only configuration for the public unauthenticated ingress
+	// origin on the shared :8080 listener (ptone/scion#11037).
+	PublicIngress PublicIngressConfig `json:"publicIngress,omitempty" yaml:"publicIngress,omitempty" koanf:"publicIngress"`
 
 	// MonitoringDashboardURL is an optional absolute http(s) URL of an
 	// external monitoring dashboard for this hub. The Health page links to
@@ -194,11 +214,28 @@ type HubServerConfig struct {
 	// (minimum 5 minutes).
 	IdleSuspendAfter time.Duration `json:"idleSuspendAfter" yaml:"idleSuspendAfter" koanf:"idleSuspendAfter"`
 
+	// BackgroundLivenessCapLocal caps how long a low-CPU post-startup
+	// background process keeps a local-runtime agent (docker, podman,
+	// container) from auto-suspending after its last activity/CPU work.
+	// Nil means default (2h); 0 disables.
+	BackgroundLivenessCapLocal *time.Duration `json:"backgroundLivenessCapLocal,omitempty" yaml:"backgroundLivenessCapLocal,omitempty" koanf:"backgroundLivenessCapLocal"`
+
+	// BackgroundLivenessCapReserved caps how long a low-CPU post-startup
+	// background process keeps a reserving/billed-runtime agent (kubernetes,
+	// cloudrun, substrate) from auto-suspending after its last activity/CPU
+	// work. Nil means default (30m); 0 disables.
+	BackgroundLivenessCapReserved *time.Duration `json:"backgroundLivenessCapReserved,omitempty" yaml:"backgroundLivenessCapReserved,omitempty" koanf:"backgroundLivenessCapReserved"`
+
 	// MissingAgentGrace is how long a running agent must be continuously
 	// absent from its runtime broker's complete heartbeat inventory before
 	// the Hub marks it phase=error with exit reason container_missing.
 	// Default: 3 minutes (minimum 1 minute).
 	MissingAgentGrace time.Duration `json:"missingAgentGrace" yaml:"missingAgentGrace" koanf:"missingAgentGrace"`
+
+	// MessageReadyHold bounds how long a message held awaiting agent harness
+	// readiness (hold_kind=ready) waits before expiring to failed.
+	// Default: 5 minutes (ptone/scion#10319).
+	MessageReadyHold time.Duration `json:"messageReadyHold" yaml:"messageReadyHold" koanf:"messageReadyHold"`
 
 	// --- Start claim (every agent start runs under an owned, leased claim) ---
 
@@ -288,17 +325,27 @@ type HubServerConfig struct {
 	// (server.hub.schedules). Read at startup.
 	Schedules HubSchedulesConfig `json:"schedules" yaml:"schedules" koanf:"schedules"`
 
+	// ProjectBundles holds Hub-configurable size, count, and timeout limits
+	// for project template bundle export and import (server.hub.project_bundles
+	// / server.hub.projectBundles). Read at startup.
+	ProjectBundles HubProjectBundlesConfig `json:"projectBundles" yaml:"projectBundles" koanf:"projectBundles"`
+
 	// DefaultMessageMode is server.hub.default_message_mode: the message
 	// mode of a new agent when neither the create request, its template nor
 	// its parent agent sets one. Empty means "project", the built-in
 	// default. See ValidateDefaultMessageMode for the accepted values.
 	DefaultMessageMode string `json:"defaultMessageMode,omitempty" yaml:"defaultMessageMode,omitempty" koanf:"defaultMessageMode"`
+
+	// InitFirewall configures the hub-wide operator-authoritative egress
+	// firewall policy sent on every broker dispatch and unioned with the
+	// broker's own policy when an agent opts into SCION_INIT_FIREWALL.
+	InitFirewall *InitFirewallConfig `json:"initFirewall,omitempty" yaml:"initFirewall,omitempty" koanf:"initFirewall"`
 }
 
 // defaultMessageModeValues are the values server.hub.default_message_mode
 // accepts. "hub" is not one of them: hub mode reaches agents in other
 // projects and must be granted per agent, never by a hub-wide default.
-var defaultMessageModeValues = []string{"none", "lineage", "branch", "project"}
+var defaultMessageModeValues = []string{"none", "owner", "direct", "tree", "project"}
 
 // ValidateDefaultMessageMode checks server.hub.default_message_mode. Empty
 // (unset) is valid and means "project".
@@ -310,6 +357,10 @@ func ValidateDefaultMessageMode(mode string) error {
 		if mode == v {
 			return nil
 		}
+	}
+	if repl, retired := api.RetiredMessageModeHint(mode); retired {
+		return fmt.Errorf("invalid server.hub.default_message_mode %q (%q was renamed to %q): must be one of %s",
+			mode, mode, repl, strings.Join(defaultMessageModeValues, ", "))
 	}
 	return fmt.Errorf("invalid server.hub.default_message_mode %q: must be one of %s", mode, strings.Join(defaultMessageModeValues, ", "))
 }
@@ -743,6 +794,19 @@ func ValidateHubInternalURL(raw string) (string, error) {
 	return validateHubOriginURL(HubInternalURLKey, raw)
 }
 
+// MCPHubEndpointKey is the settings key of MCPServerConfig.HubEndpoint. It is
+// set only in the settings file or the environment
+// (SCION_SERVER_MCP_HUBENDPOINT): the server-config API refuses it in every
+// mode so a web session cannot redirect standalone MCP traffic (which carries
+// caller credentials and transport auth) to an arbitrary host.
+const MCPHubEndpointKey = "server.mcp.hub_endpoint"
+
+// ValidateMCPHubEndpoint checks server.mcp.hub_endpoint by the rules of
+// ValidateAgentEndpoint and returns its normalized form ("" when unset).
+func ValidateMCPHubEndpoint(raw string) (string, error) {
+	return validateHubOriginURL(MCPHubEndpointKey, raw)
+}
+
 // validateHubOriginURL implements ValidateAgentEndpoint for the settings
 // key named key, which prefixes every error message.
 func validateHubOriginURL(key, raw string) (string, error) {
@@ -845,6 +909,18 @@ type RuntimeBrokerConfig struct {
 	// SCION_INIT_FIREWALL.
 	InitFirewall *InitFirewallConfig `json:"initFirewall,omitempty" yaml:"initFirewall,omitempty" koanf:"initFirewall"`
 
+	// AppCacheMaxBytes is the maximum size of the broker-local Scion
+	// Application snapshot cache in bytes (default 2 GiB).
+	AppCacheMaxBytes int64 `json:"app_cache_max_bytes,omitempty" yaml:"app_cache_max_bytes,omitempty" koanf:"app_cache_max_bytes"`
+
+	// ConduitDeliverRuntimes lists the runtime names whose agents may deliver
+	// messages over Conduit when the hub enables hub.conduit_deliver
+	// (server.broker.conduit_deliver_runtimes). When nil (unset), defaults to
+	// cloudrun, kubernetes, and docker; an explicit empty slice disables
+	// Conduit delivery on all runtimes. Brokers connected to several hubs
+	// always use exec regardless of this setting.
+	ConduitDeliverRuntimes []string `json:"conduitDeliverRuntimes,omitempty" yaml:"conduitDeliverRuntimes,omitempty" koanf:"conduitDeliverRuntimes"`
+
 	// Instances mirrors settings server.broker.instances (flat Runtime Broker
 	// instances). Only settings.yaml may set it; a legacy server.yaml that
 	// does is rejected by LoadGlobalConfig.
@@ -924,6 +1000,15 @@ type RuntimeTargetConfig struct {
 	CredentialsFile           string   `json:"credentialsFile,omitempty" yaml:"credentialsFile,omitempty" koanf:"credentialsFile"`
 }
 
+// Default Postgres connection pool caps for auxiliary Hub pools and plugins.
+// Sized conservatively so multiple HA Hub replicas and co-deployed plugins
+// stay comfortably within a modest Cloud SQL max_connections budget (e.g. 100).
+const (
+	DefaultPostgresEventPoolMaxConns  = 4
+	DefaultPostgresCommandBusMaxConns = 2
+	DefaultPostgresPluginMaxOpenConns = 5
+)
+
 // DatabaseConfig holds database connection settings.
 type DatabaseConfig struct {
 	Driver string `json:"driver" yaml:"driver" koanf:"driver"` // sqlite, postgres
@@ -935,6 +1020,18 @@ type DatabaseConfig struct {
 	MaxOpenConns int `json:"max_open_conns" yaml:"max_open_conns" koanf:"max_open_conns"`
 	// MaxIdleConns is the maximum number of idle connections in the pool.
 	MaxIdleConns int `json:"max_idle_conns" yaml:"max_idle_conns" koanf:"max_idle_conns"`
+	// EventPoolMaxConns caps pgxpool.Config.MaxConns for the Postgres
+	// LISTEN/NOTIFY event publisher pool (default 4 on Postgres; ignored on
+	// SQLite). The dedicated LISTEN connection is outside this pool.
+	EventPoolMaxConns int `json:"event_pool_max_conns,omitempty" yaml:"event_pool_max_conns,omitempty" koanf:"event_pool_max_conns"`
+	// CommandBusMaxConns caps pgxpool.Config.MaxConns for the Postgres
+	// command bus pool (default 2 on Postgres; ignored on SQLite). The
+	// dedicated LISTEN connection is outside this pool.
+	CommandBusMaxConns int `json:"command_bus_max_conns,omitempty" yaml:"command_bus_max_conns,omitempty" koanf:"command_bus_max_conns"`
+	// PluginMaxOpenConns caps database/sql MaxOpenConns for hub-managed
+	// Postgres broker plugins (default 5 on Postgres; ignored on SQLite).
+	// Injected into plugins as database_max_open_conns alongside database_url.
+	PluginMaxOpenConns int `json:"plugin_max_open_conns,omitempty" yaml:"plugin_max_open_conns,omitempty" koanf:"plugin_max_open_conns"`
 	// ConnMaxLifetime is the maximum amount of time a connection may be
 	// reused, parsed as a Go duration string (e.g. "30m"). Empty means unlimited.
 	ConnMaxLifetime string `json:"conn_max_lifetime" yaml:"conn_max_lifetime" koanf:"conn_max_lifetime"`
@@ -1271,11 +1368,26 @@ type OIDCProviderConfig struct {
 	// IssuerURL is the OIDC issuer URL (the "iss" claim in identity tokens).
 	// Must be a valid HTTPS URL in hosted mode (HTTP allowed in workstation mode).
 	// Defaults to the Hub endpoint if empty.
+	//
+	// When server.hub.public_ingress.url is active, /.well-known/openid-configuration
+	// advertises jwks_uri on the public-ingress origin while keeping issuer as
+	// public_url by default (preserving existing token "iss" claims). Strict OIDC
+	// relying parties (RFC 8414 / OIDC Discovery 1.0 §4.3, such as GCP Workload
+	// Identity Federation, AWS IAM OIDC, Kubernetes, and go-oidc) reject discovery
+	// documents where issuer != discovery origin; set issuer_url to
+	// server.hub.public_ingress.url when integrating strict relying parties.
 	IssuerURL string `json:"issuer_url,omitempty" yaml:"issuer_url,omitempty" koanf:"issuer_url"`
 	// Enabled controls whether the OIDC IdP feature is active. Default: false.
 	Enabled bool `json:"enabled" yaml:"enabled" koanf:"enabled"`
 	// TokenLifetime is the validity duration of issued identity tokens. Default: 15m.
 	TokenLifetime time.Duration `json:"token_lifetime,omitempty" yaml:"token_lifetime,omitempty" koanf:"token_lifetime"`
+	// AgentIdentityTokens adds the agent:identity:token scope to the
+	// candidate scopes of every agent token the Hub mints, so agents can call
+	// POST /api/v1/agent/identity-token. The agent's chain ceiling still
+	// decides whether the scope is issued: it needs recorded provenance that
+	// allows agent.identity_token. Has no effect unless Enabled is true.
+	// Default: false. Read at startup; a change needs a restart.
+	AgentIdentityTokens bool `json:"agent_identity_tokens,omitempty" yaml:"agent_identity_tokens,omitempty" koanf:"agent_identity_tokens"`
 	// UserTokenAudiences lists the peer hub issuer URLs for which this hub
 	// issues user access credentials to its own users (POST
 	// /api/v1/auth/federation-token). Empty, the default, means none are
@@ -1383,6 +1495,9 @@ type GlobalConfig struct {
 	// Relay holds the settings of a separate relay process (scion server
 	// --role relay; server.relay).
 	Relay RelayServerConfig `json:"relay,omitzero" yaml:"relay,omitempty" koanf:"relay"`
+
+	// MCP holds settings for the MCP server listener (server.mcp).
+	MCP MCPServerConfig `json:"mcp,omitzero" yaml:"mcp,omitempty" koanf:"mcp"`
 
 	// Runtime Broker API server settings
 	RuntimeBroker RuntimeBrokerConfig `json:"runtimeBroker" yaml:"runtimeBroker" koanf:"runtimeBroker"`
@@ -1506,8 +1621,17 @@ type GlobalConfig struct {
 	// GitHub App settings
 	GitHubApp GitHubAppConfig `json:"githubApp" yaml:"githubApp" koanf:"githubApp"`
 
+	// Jira Cloud site settings
+	Jira JiraConfig `json:"jira" yaml:"jira" koanf:"jira"`
+
+	// SCIM 2.0 provisioning settings
+	SCIM SCIMConfig `json:"scim" yaml:"scim" koanf:"scim"`
+
 	// Scheduler settings
 	Scheduler SchedulerConfig `json:"scheduler" yaml:"scheduler" koanf:"scheduler"`
+
+	// Reincarnate settings (server.reincarnate)
+	Reincarnate ReincarnateConfig `json:"reincarnate,omitempty" yaml:"reincarnate,omitempty" koanf:"reincarnate"`
 
 	// OIDC Identity Provider settings
 	OIDC OIDCProviderConfig `json:"oidc,omitempty" yaml:"oidc,omitempty" koanf:"oidc"`
@@ -1558,6 +1682,165 @@ type SchedulerConfig struct {
 	MaxConcurrency *int `json:"maxConcurrency,omitempty" yaml:"maxConcurrency,omitempty" koanf:"maxConcurrency"`
 }
 
+// ReincarnateConfig holds Hub-side reincarnation settings (server.reincarnate).
+type ReincarnateConfig struct {
+	MoveBundle MoveBundleConfig `json:"moveBundle,omitempty" yaml:"moveBundle,omitempty" koanf:"moveBundle"`
+}
+
+// MoveBundleConfig holds Hub-configured bounds and timeouts for cross-broker
+// bundle moves (server.reincarnate.move_bundle, design §3.7). Zero fields fall
+// back to the §3.7 defaults when converted to api.MoveBundleLimits.
+type MoveBundleConfig struct {
+	WorkspaceMaxBytes   int64         `json:"workspaceMaxBytes,omitempty" yaml:"workspaceMaxBytes,omitempty" koanf:"workspaceMaxBytes"`
+	WorkspaceMaxEntries int64         `json:"workspaceMaxEntries,omitempty" yaml:"workspaceMaxEntries,omitempty" koanf:"workspaceMaxEntries"`
+	HomeMaxBytes        int64         `json:"homeMaxBytes,omitempty" yaml:"homeMaxBytes,omitempty" koanf:"homeMaxBytes"`
+	HomeMaxEntries      int64         `json:"homeMaxEntries,omitempty" yaml:"homeMaxEntries,omitempty" koanf:"homeMaxEntries"`
+	MaxDepth            int           `json:"maxDepth,omitempty" yaml:"maxDepth,omitempty" koanf:"maxDepth"`
+	MaxPathLen          int           `json:"maxPathLen,omitempty" yaml:"maxPathLen,omitempty" koanf:"maxPathLen"`
+	PartSize            int64         `json:"partSize,omitempty" yaml:"partSize,omitempty" koanf:"partSize"`
+	ExportTimeout       time.Duration `json:"exportTimeout,omitempty" yaml:"exportTimeout,omitempty" koanf:"exportTimeout"`
+	ImportTimeout       time.Duration `json:"importTimeout,omitempty" yaml:"importTimeout,omitempty" koanf:"importTimeout"`
+	PartStallTimeout    time.Duration `json:"partStallTimeout,omitempty" yaml:"partStallTimeout,omitempty" koanf:"partStallTimeout"`
+}
+
+// Default MoveBundleConfig values from design §3.7 (decision D7).
+const (
+	DefaultMoveBundleWorkspaceMaxBytes   int64 = 4 << 30 // 4 GiB
+	DefaultMoveBundleWorkspaceMaxEntries int64 = 250_000
+	DefaultMoveBundleHomeMaxBytes        int64 = 1 << 30 // 1 GiB
+	DefaultMoveBundleHomeMaxEntries      int64 = 100_000
+	DefaultMoveBundleMaxDepth            int   = 64
+	DefaultMoveBundleMaxPathLen          int   = 4096
+	DefaultMoveBundlePartSize            int64 = 64 << 20 // 64 MiB
+	DefaultMoveBundleExportTimeout             = 20 * time.Minute
+	DefaultMoveBundleImportTimeout             = 20 * time.Minute
+	DefaultMoveBundlePartStallTimeout          = 2 * time.Minute
+)
+
+// DefaultMoveBundleConfig returns MoveBundleConfig populated with design §3.7 defaults.
+func DefaultMoveBundleConfig() MoveBundleConfig {
+	return MoveBundleConfig{
+		WorkspaceMaxBytes:   DefaultMoveBundleWorkspaceMaxBytes,
+		WorkspaceMaxEntries: DefaultMoveBundleWorkspaceMaxEntries,
+		HomeMaxBytes:        DefaultMoveBundleHomeMaxBytes,
+		HomeMaxEntries:      DefaultMoveBundleHomeMaxEntries,
+		MaxDepth:            DefaultMoveBundleMaxDepth,
+		MaxPathLen:          DefaultMoveBundleMaxPathLen,
+		PartSize:            DefaultMoveBundlePartSize,
+		ExportTimeout:       DefaultMoveBundleExportTimeout,
+		ImportTimeout:       DefaultMoveBundleImportTimeout,
+		PartStallTimeout:    DefaultMoveBundlePartStallTimeout,
+	}
+}
+
+// IsZero reports whether all fields of c are unset.
+func (c MoveBundleConfig) IsZero() bool {
+	return c == (MoveBundleConfig{})
+}
+
+// durationToPositiveSeconds converts a positive duration to whole seconds,
+// rounding sub-second remainders up to at least 1 so MoveBundleLimits.Validate
+// never rejects a positive sub-second config duration as 0.
+func durationToPositiveSeconds(d time.Duration) int {
+	secs := int((d + time.Second - 1) / time.Second)
+	if secs < 1 {
+		return 1
+	}
+	return secs
+}
+
+func (c MoveBundleConfig) toAPILimits(jobTimeout time.Duration) api.MoveBundleLimits {
+	lim := api.MoveBundleLimits{
+		WorkspaceMaxBytes:   DefaultMoveBundleWorkspaceMaxBytes,
+		WorkspaceMaxEntries: DefaultMoveBundleWorkspaceMaxEntries,
+		HomeMaxBytes:        DefaultMoveBundleHomeMaxBytes,
+		HomeMaxEntries:      DefaultMoveBundleHomeMaxEntries,
+		MaxDepth:            DefaultMoveBundleMaxDepth,
+		MaxPathLen:          DefaultMoveBundleMaxPathLen,
+		PartSize:            DefaultMoveBundlePartSize,
+		TimeoutSeconds:      durationToPositiveSeconds(jobTimeout),
+		PartStallSeconds:    durationToPositiveSeconds(DefaultMoveBundlePartStallTimeout),
+	}
+	if c.WorkspaceMaxBytes > 0 {
+		lim.WorkspaceMaxBytes = c.WorkspaceMaxBytes
+	}
+	if c.WorkspaceMaxEntries > 0 {
+		lim.WorkspaceMaxEntries = c.WorkspaceMaxEntries
+	}
+	if c.HomeMaxBytes > 0 {
+		lim.HomeMaxBytes = c.HomeMaxBytes
+	}
+	if c.HomeMaxEntries > 0 {
+		lim.HomeMaxEntries = c.HomeMaxEntries
+	}
+	if c.MaxDepth > 0 {
+		lim.MaxDepth = c.MaxDepth
+	}
+	if c.MaxPathLen > 0 {
+		lim.MaxPathLen = c.MaxPathLen
+	}
+	if c.PartSize > 0 {
+		lim.PartSize = c.PartSize
+	}
+	if c.PartStallTimeout > 0 {
+		lim.PartStallSeconds = durationToPositiveSeconds(c.PartStallTimeout)
+	}
+	return lim
+}
+
+// ExportLimits converts c into api.MoveBundleLimits for precheck and export
+// requests, applying design §3.7 defaults for any unset fields.
+func (c MoveBundleConfig) ExportLimits() api.MoveBundleLimits {
+	timeout := DefaultMoveBundleExportTimeout
+	if c.ExportTimeout > 0 {
+		timeout = c.ExportTimeout
+	}
+	return c.toAPILimits(timeout)
+}
+
+// ImportLimits converts c into api.MoveBundleLimits for import requests,
+// applying design §3.7 defaults for any unset fields.
+func (c MoveBundleConfig) ImportLimits() api.MoveBundleLimits {
+	timeout := DefaultMoveBundleImportTimeout
+	if c.ImportTimeout > 0 {
+		timeout = c.ImportTimeout
+	}
+	return c.toAPILimits(timeout)
+}
+
+// Allowed values for GitHubAppConfig.ExtraReposPolicy.
+const (
+	GitHubExtraReposPolicyProjectAdmin = "project_admin"
+	GitHubExtraReposPolicyHubAdmin     = "hub_admin"
+	GitHubExtraReposPolicyOff          = "off"
+)
+
+// NormalizeGitHubExtraReposPolicy returns the effective extra-repos policy,
+// defaulting to project_admin when empty.
+func NormalizeGitHubExtraReposPolicy(v string) string {
+	switch v {
+	case GitHubExtraReposPolicyProjectAdmin, GitHubExtraReposPolicyHubAdmin, GitHubExtraReposPolicyOff:
+		return v
+	case "":
+		return GitHubExtraReposPolicyProjectAdmin
+	default:
+		return v
+	}
+}
+
+// ValidGitHubExtraReposPolicy reports whether v is an explicit valid
+// extra-repos policy value ("project_admin", "hub_admin", or "off").
+// Empty strings and unknown values are rejected so API writes match the
+// opsettings schema enum and cannot cause in-memory/DB divergence.
+func ValidGitHubExtraReposPolicy(v string) bool {
+	switch v {
+	case GitHubExtraReposPolicyProjectAdmin, GitHubExtraReposPolicyHubAdmin, GitHubExtraReposPolicyOff:
+		return true
+	default:
+		return false
+	}
+}
+
 // GitHubAppConfig holds configuration for the Hub's GitHub App integration.
 type GitHubAppConfig struct {
 	AppID                 int64    `json:"appId" yaml:"appId" koanf:"appId"`
@@ -1569,6 +1852,31 @@ type GitHubAppConfig struct {
 	InstallationURL       string   `json:"installationUrl,omitempty" yaml:"installationUrl,omitempty" koanf:"installationUrl"`
 	AppSlug               string   `json:"appSlug,omitempty" yaml:"appSlug,omitempty" koanf:"appSlug"`
 	CommandMentionAliases []string `json:"commandMentionAliases,omitempty" yaml:"commandMentionAliases,omitempty" koanf:"commandMentionAliases"`
+	ExtraReposPolicy      string   `json:"extraReposPolicy,omitempty" yaml:"extraReposPolicy,omitempty" koanf:"extraReposPolicy"`
+}
+
+// JiraConfig holds configuration for the Hub's Jira Cloud site integration.
+type JiraConfig struct {
+	SiteURL         string `json:"siteUrl,omitempty" yaml:"siteUrl,omitempty" koanf:"siteUrl"`
+	CloudID         string `json:"cloudId,omitempty" yaml:"cloudId,omitempty" koanf:"cloudId"`
+	WebhooksEnabled bool   `json:"webhooksEnabled,omitempty" yaml:"webhooksEnabled,omitempty" koanf:"webhooksEnabled"`
+	MCPEnabled      bool   `json:"mcpEnabled,omitempty" yaml:"mcpEnabled,omitempty" koanf:"mcpEnabled"`
+	MCPURL          string `json:"mcpUrl,omitempty" yaml:"mcpUrl,omitempty" koanf:"mcpUrl"`
+	APIBaseURL      string `json:"apiBaseUrl,omitempty" yaml:"apiBaseUrl,omitempty" koanf:"apiBaseUrl"`
+	AuthURL         string `json:"authUrl,omitempty" yaml:"authUrl,omitempty" koanf:"authUrl"`
+	// AllowNonAtlassianEndpoints is an operator-only server override permitting
+	// auth_url, api_base_url, and mcp_url to target non-Atlassian hosts (for
+	// local staging/testing). Never writable via the HTTP API or DB opsettings.
+	AllowNonAtlassianEndpoints bool `json:"allowNonAtlassianEndpoints,omitempty" yaml:"allowNonAtlassianEndpoints,omitempty" koanf:"allowNonAtlassianEndpoints"`
+}
+
+// SCIMConfig holds non-secret configuration for the Hub's SCIM 2.0 provisioning surface.
+type SCIMConfig struct {
+	Enabled            bool   `json:"enabled,omitempty" yaml:"enabled,omitempty" koanf:"enabled"`
+	MaxTokens          int    `json:"maxTokens,omitempty" yaml:"maxTokens,omitempty" koanf:"maxTokens"`
+	TokenMaxExpiryDays int    `json:"tokenMaxExpiryDays,omitempty" yaml:"tokenMaxExpiryDays,omitempty" koanf:"tokenMaxExpiryDays"`
+	RateLimitPerMinute int    `json:"rateLimitPerMinute,omitempty" yaml:"rateLimitPerMinute,omitempty" koanf:"rateLimitPerMinute"`
+	DeleteMode         string `json:"deleteMode,omitempty" yaml:"deleteMode,omitempty" koanf:"deleteMode"`
 }
 
 // SecretsConfig holds configuration for the secrets backend.
@@ -1592,9 +1900,99 @@ type StorageConfig struct {
 	LocalPath string `json:"localPath" yaml:"localPath" koanf:"localPath"`
 }
 
+// MCPServerConfig holds settings for the Scion MCP server listener (server.mcp).
+type MCPServerConfig struct {
+	Enabled                bool          `json:"enabled,omitempty" yaml:"enabled,omitempty" koanf:"enabled"`
+	Host                   string        `json:"host,omitempty" yaml:"host,omitempty" koanf:"host"`
+	Port                   int           `json:"port,omitempty" yaml:"port,omitempty" koanf:"port"`
+	Path                   string        `json:"path,omitempty" yaml:"path,omitempty" koanf:"path"`
+	PublicURL              string        `json:"publicUrl,omitempty" yaml:"publicUrl,omitempty" koanf:"publicUrl"`
+	HubEndpoint            string        `json:"hubEndpoint,omitempty" yaml:"hubEndpoint,omitempty" koanf:"hubEndpoint"`
+	AllowedOrigins         []string      `json:"allowedOrigins,omitempty" yaml:"allowedOrigins,omitempty" koanf:"allowedOrigins"`
+	MaxStreamsPerPrincipal int           `json:"maxStreamsPerPrincipal,omitempty" yaml:"maxStreamsPerPrincipal,omitempty" koanf:"maxStreamsPerPrincipal"`
+	StreamWait             time.Duration `json:"streamWait,omitempty" yaml:"streamWait,omitempty" koanf:"streamWait"`
+}
+
+// IsZero reports whether MCPServerConfig has no non-default fields set.
+func (c MCPServerConfig) IsZero() bool {
+	return !c.Enabled &&
+		c.Host == "" &&
+		c.Port == 0 &&
+		c.Path == "" &&
+		c.PublicURL == "" &&
+		c.HubEndpoint == "" &&
+		len(c.AllowedOrigins) == 0 &&
+		c.MaxStreamsPerPrincipal == 0 &&
+		c.StreamWait == 0
+}
+
+// MaxMCPStreamWait is the maximum allowed server.mcp.stream_wait duration,
+// matching the Hub's DefaultMaxWait of 55s (design §4.4).
+const MaxMCPStreamWait = 55 * time.Second
+
+// ValidateV1MCPConfig validates raw server.mcp settings from settings.yaml,
+// rejecting unparseable, non-positive, or above-ceiling (>55s) stream_wait
+// values and negative stream caps at config load time rather than silently
+// ignoring them.
+func ValidateV1MCPConfig(m *V1ServerMCPConfig) error {
+	if m == nil {
+		return nil
+	}
+	if m.StreamWait != "" {
+		d, err := time.ParseDuration(m.StreamWait)
+		if err != nil {
+			return fmt.Errorf("server.mcp.stream_wait: invalid duration %q: %w", m.StreamWait, err)
+		}
+		if d <= 0 {
+			return fmt.Errorf("server.mcp.stream_wait: must be positive, got %q", m.StreamWait)
+		}
+		if d > MaxMCPStreamWait {
+			return fmt.Errorf("server.mcp.stream_wait: must not exceed %s (Hub maximum), got %q", MaxMCPStreamWait, m.StreamWait)
+		}
+	}
+	if m.MaxStreamsPerPrincipal < 0 {
+		return fmt.Errorf("server.mcp.max_streams_per_principal: must be non-negative, got %d", m.MaxStreamsPerPrincipal)
+	}
+	return nil
+}
+
+func validateMCPGlobalConfig(gc *GlobalConfig) error {
+	if gc == nil {
+		return nil
+	}
+	if gc.MCP.MaxStreamsPerPrincipal < 0 {
+		return fmt.Errorf("server.mcp.max_streams_per_principal: must be non-negative, got %d", gc.MCP.MaxStreamsPerPrincipal)
+	}
+	if gc.MCP.StreamWait < 0 {
+		return fmt.Errorf("server.mcp.stream_wait: must be non-negative, got %s", gc.MCP.StreamWait)
+	}
+	if gc.MCP.StreamWait > MaxMCPStreamWait {
+		return fmt.Errorf("server.mcp.stream_wait: must not exceed %s (Hub maximum), got %s", MaxMCPStreamWait, gc.MCP.StreamWait)
+	}
+	return nil
+}
+
 // DefaultBrokerHost is the built-in runtime broker listen host
 // (server.broker.host) used when settings do not set one.
 const DefaultBrokerHost = "0.0.0.0"
+
+// DefaultBrokerCORSAllowedHeaders returns a fresh copy of the default CORS
+// allowed headers for the Runtime Broker, including the broker HMAC signing
+// headers. Both DefaultGlobalConfig and runtimebroker.DefaultServerConfig use
+// this so the two defaults cannot drift.
+func DefaultBrokerCORSAllowedHeaders() []string {
+	return []string{
+		"Authorization",
+		"Content-Type",
+		"X-Scion-Broker-Token",
+		"X-API-Key",
+		"X-Scion-Broker-ID",
+		"X-Scion-Timestamp",
+		"X-Scion-Nonce",
+		"X-Scion-Signature",
+		"X-Scion-Signed-Headers",
+	}
+}
 
 // DefaultGlobalConfig returns the default global configuration.
 func DefaultGlobalConfig() GlobalConfig {
@@ -1620,7 +2018,7 @@ func DefaultGlobalConfig() GlobalConfig {
 			CORSEnabled:                   false,             // off by default with no origins: nothing calls the broker from a browser (opt in with server.broker.cors)
 			CORSAllowedOrigins:            []string{},
 			CORSAllowedMethods:            []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
-			CORSAllowedHeaders:            []string{"Authorization", "Content-Type", "X-Scion-Broker-Token", "X-API-Key"},
+			CORSAllowedHeaders:            DefaultBrokerCORSAllowedHeaders(),
 			CORSMaxAge:                    3600,
 			AllowContainerScriptHarnesses: true,
 		},
@@ -1683,6 +2081,17 @@ func applyDatabasePoolDefaults(db *DatabaseConfig) {
 		if db.MaxIdleConns <= 1 {
 			db.MaxIdleConns = 2
 		}
+		if db.EventPoolMaxConns <= 0 {
+			db.EventPoolMaxConns = DefaultPostgresEventPoolMaxConns
+		}
+		if db.CommandBusMaxConns <= 0 {
+			db.CommandBusMaxConns = DefaultPostgresCommandBusMaxConns
+		}
+		if db.PluginMaxOpenConns <= 1 {
+			// A single-connection pool self-deadlocks Postgres HA plugins that
+			// pin one connection for an advisory lock while serving queries.
+			db.PluginMaxOpenConns = DefaultPostgresPluginMaxOpenConns
+		}
 		if db.ConnMaxLifetime == "" {
 			db.ConnMaxLifetime = "30m"
 		}
@@ -1719,7 +2128,13 @@ func LoadGlobalConfig(configPath string) (*GlobalConfig, error) {
 		return nil, err
 	}
 	if ok {
-		if err := validateBrokerInitFirewall(gc); err != nil {
+		if err := validateInitFirewallConfigs(gc); err != nil {
+			return nil, err
+		}
+		if err := validateConduitDeliverRuntimesConfig(gc); err != nil {
+			return nil, err
+		}
+		if err := validateMCPGlobalConfig(gc); err != nil {
 			return nil, err
 		}
 		markTrustedProxiesSet(gc, nil)
@@ -1734,23 +2149,51 @@ func LoadGlobalConfig(configPath string) (*GlobalConfig, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := validateBrokerInitFirewall(gc); err != nil {
+	if err := validateInitFirewallConfigs(gc); err != nil {
+		return nil, err
+	}
+	if err := validateConduitDeliverRuntimesConfig(gc); err != nil {
+		return nil, err
+	}
+	if err := validateMCPGlobalConfig(gc); err != nil {
 		return nil, err
 	}
 	markTrustedProxiesSet(gc, nil)
 	return gc, nil
 }
 
-func validateBrokerInitFirewall(gc *GlobalConfig) error {
-	if gc == nil || gc.RuntimeBroker.InitFirewall == nil {
+func validateConduitDeliverRuntimesConfig(gc *GlobalConfig) error {
+	if gc == nil || gc.RuntimeBroker.ConduitDeliverRuntimes == nil {
 		return nil
 	}
-	policy, err := gc.RuntimeBroker.InitFirewall.Normalize()
+	normalized, err := NormalizeConduitDeliverRuntimes(gc.RuntimeBroker.ConduitDeliverRuntimes)
 	if err != nil {
-		return fmt.Errorf("invalid server.broker.init_firewall: %w", err)
+		return fmt.Errorf("invalid server.broker.conduit_deliver_runtimes: %w", err)
 	}
-	gc.RuntimeBroker.InitFirewall.AllowDomains = policy.AllowDomains
-	gc.RuntimeBroker.InitFirewall.AllowSSH = policy.AllowSSH
+	gc.RuntimeBroker.ConduitDeliverRuntimes = normalized
+	return nil
+}
+
+func validateInitFirewallConfigs(gc *GlobalConfig) error {
+	if gc == nil {
+		return nil
+	}
+	if gc.RuntimeBroker.InitFirewall != nil {
+		policy, err := gc.RuntimeBroker.InitFirewall.Normalize()
+		if err != nil {
+			return fmt.Errorf("invalid server.broker.init_firewall: %w", err)
+		}
+		gc.RuntimeBroker.InitFirewall.AllowDomains = policy.AllowDomains
+		gc.RuntimeBroker.InitFirewall.AllowSSH = policy.AllowSSH
+	}
+	if gc.Hub.InitFirewall != nil {
+		policy, err := gc.Hub.InitFirewall.Normalize()
+		if err != nil {
+			return fmt.Errorf("invalid server.hub.init_firewall: %w", err)
+		}
+		gc.Hub.InitFirewall.AllowDomains = policy.AllowDomains
+		gc.Hub.InitFirewall.AllowSSH = policy.AllowSSH
+	}
 	return nil
 }
 
@@ -2078,9 +2521,10 @@ func loadGlobalConfigLegacy(configPath string, topLevel map[string]interface{}) 
 		var probe GlobalConfig
 		_ = unmarshalWithUnusedKeyCheck(k, &probe, "server config", serverConfigSources(configPath))
 	}
-	// server.yaml names trustedProxies, even as an empty list: the
-	// operator chose a list (GlobalConfig.TrustedProxiesSet).
-	trustedProxiesInFile := k.Exists("trustedProxies")
+	// server.yaml names trustedProxies with a non-null value, even as an
+	// empty list: the operator chose a list (GlobalConfig.TrustedProxiesSet).
+	// A YAML null is treated as unset, matching settings.yaml.
+	trustedProxiesInFile := k.Exists("trustedProxies") && k.Get("trustedProxies") != nil
 
 	// 3b. settings.yaml top-level telemetry.enabled. Of the top-level
 	// sections only telemetryEnabled is env-overridable (the rest are
@@ -2190,21 +2634,26 @@ func parseCommaSeparatedList(s string) []string {
 	return result
 }
 
-// envKeyToConfigKey maps a SCION_SERVER_* env name (after the prefix) to its
-// GlobalConfig koanf path through the env mapping table (server_env_table.go):
-// a canonical name or an alias lands on the entry's GlobalConfig path, and
-// "" (dropped) when GlobalConfig has no koanf field for the setting or the
-// alias is overridden (resolveServerEnv). A name read directly with
-// os.Getenv (directServerEnvNames) is dropped. Any other name resolves
-// against GlobalConfig's koanf tags one segment per field, else to its
-// lower-case segments joined with ".".
-// Example: HUB_ADMINEMAILS -> hub.adminEmails
+// envKeyToConfigKey maps a Layer-0 SCION_SERVER_* env name (after the prefix)
+// to its GlobalConfig koanf path through the env mapping table
+// (server_env_table.go): Layer-1 operational settings are dropped.
+// A canonical name or an alias of a Layer-0 setting lands on the entry's
+// GlobalConfig path, and "" (dropped) when GlobalConfig has no koanf field
+// for the setting or the alias is overridden (resolveServerEnv). A name read
+// directly with os.Getenv (directServerEnvNames) is dropped. Any other name
+// resolves against GlobalConfig's koanf tags one segment per field (also
+// dropped if its settings path is Layer-1), else to its lower-case segments
+// joined with ".".
+// Example: HUB_PORT -> hub.port
 func envKeyToConfigKey(envKey string) string {
 	name := serverEnvPrefix + envKey
 	if isServerEnvInert(name) {
 		return ""
 	}
-	if _, _, ok := lookupServerEnv(name); ok {
+	if e, _, ok := lookupServerEnv(name); ok {
+		if isLayer1KeyForServerEnv(e.Path) {
+			return ""
+		}
 		if e, ok := resolveServerEnv(name, false); ok {
 			return e.GlobalConfig
 		}
@@ -2213,6 +2662,9 @@ func envKeyToConfigKey(envKey string) string {
 	if directServerEnvNames[strings.ToUpper(name)] {
 		return "" // read directly with os.Getenv, never a GlobalConfig field
 	}
+	if _, ok := lookupLayer1SeedExcludedEnv(strings.ToUpper(name)); ok {
+		return ""
+	}
 	if _, ok := parseSystemOneSecretNamesEnvRest(envKey); ok {
 		return "" // decoded by applySystemOneSecretNamesEnv after file load
 	}
@@ -2220,6 +2672,9 @@ func envKeyToConfigKey(envKey string) string {
 	// spelling, as before the table): SCION_SERVER_ADMIN_MODE does not
 	// become adminMode.
 	segs := strings.Split(strings.ToLower(envKey), "_")
+	if isLayer1KeyForServerEnv(settingsEnvResidue(segs, true, true)) {
+		return ""
+	}
 	if p, end, ok := koanfTagPathEnd(reflect.TypeOf(GlobalConfig{}), segs); ok && !isObjectListType(end) &&
 		derefType(end).Kind() != reflect.Map &&
 		!ownsGlobalConfigEnvPath(strings.Join(p, ".")) {
@@ -2228,19 +2683,19 @@ func envKeyToConfigKey(envKey string) string {
 	return strings.Join(segs, ".")
 }
 
-// serverEnvToOpsettingsKey maps a SCION_SERVER_* env name (after the prefix)
-// to the opsettings koanf keyspace (settings paths) through the env mapping
-// table: HUB_ADMINEMAILS -> server.hub.admin_emails, DEFAULTMODEL ->
-// default_model. A name the table does not hold resolves against
-// V1ServerConfig (under server.) or a map-valued top-level setting
-// (profiles.<name>.*) by koanf tag, else to its lower-case segments joined
-// with "." (under server. when the first segment names a server section).
+// serverEnvToOpsettingsKey maps a Layer-0 SCION_SERVER_* env name (after the
+// prefix) to the opsettings koanf keyspace (settings paths) through the env
+// mapping table: HUB_PORT -> server.hub.port. Layer-1 operational settings
+// are dropped so LoadEnvKoanf yields Layer-0 paths only.
 func serverEnvToOpsettingsKey(envKey string) string {
 	name := serverEnvPrefix + envKey
 	if isServerEnvInert(name) {
 		return ""
 	}
-	if _, _, ok := lookupServerEnv(name); ok {
+	if e, _, ok := lookupServerEnv(name); ok {
+		if isLayer1KeyForServerEnv(e.Path) {
+			return ""
+		}
 		if e, ok := resolveServerEnv(name, false); ok {
 			return e.Path
 		}
@@ -2249,13 +2704,20 @@ func serverEnvToOpsettingsKey(envKey string) string {
 	if directServerEnvNames[strings.ToUpper(name)] {
 		return ""
 	}
+	if _, ok := lookupLayer1SeedExcludedEnv(strings.ToUpper(name)); ok {
+		return ""
+	}
 	if adapter, ok := parseSystemOneSecretNamesEnvRest(envKey); ok {
 		if adapter == "" {
 			return SystemOneSecretNamesKey
 		}
 		return SystemOneSecretNamesKey + "." + adapter
 	}
-	return settingsEnvResidue(strings.Split(strings.ToLower(envKey), "_"), true, true)
+	path := settingsEnvResidue(strings.Split(strings.ToLower(envKey), "_"), true, true)
+	if isLayer1KeyForServerEnv(path) {
+		return ""
+	}
+	return path
 }
 
 // seedEnvToOpsettingsKey maps a SCION_SEED_* env name (after the prefix) to
@@ -2342,34 +2804,6 @@ func settingsEnvResidue(segs []string, server, topLevel bool) string {
 	return key
 }
 
-// LoadFileOnlyKoanf returns a koanf instance loaded from settings.yaml +
-// embedded defaults, without any environment variable overlay. This produces
-// the "file fallback" Layer for OperationalSettings (settings-db §3.4/§3.9):
-// seeding reads file values only (not env), so env stays a runtime override
-// rather than being baked into shared state from whichever node seeded first.
-func LoadFileOnlyKoanf() *koanf.Koanf {
-	k := koanf.New(".")
-
-	// 1. Load global settings.yaml (includes embedded defaults via koanf merge).
-	globalDir, err := GetGlobalDir()
-	if err != nil {
-		slog.Warn("LoadFileOnlyKoanf: failed to resolve global settings directory", "error", err)
-	}
-	if globalDir != "" {
-		if _, err := loadSettingsFile(k, globalDir); err != nil {
-			slog.Warn("LoadFileOnlyKoanf: failed to load settings file", "dir", globalDir, "error", sanitizeSettingsDirLoadError(globalDir, err))
-		}
-	}
-
-	// 2. Load legacy server.yaml into the same keyspace (for sites that
-	//    have not yet migrated). loadServerConfigFile prefixes "server." keys.
-	if globalDir != "" {
-		loadServerConfigFile(k, globalDir)
-	}
-
-	return k
-}
-
 // nonEmptyEnvProvider returns a koanf env provider for the variables with the
 // given prefix. mapKey receives the name with the prefix stripped and returns
 // the koanf key. An exported but empty variable is treated as unset, so it
@@ -2384,11 +2818,10 @@ func nonEmptyEnvProvider(prefix string, mapKey func(string) string) *env.Env {
 	})
 }
 
-// LoadEnvKoanf returns a koanf instance loaded with only the SCION_SERVER_*
-// environment variables (no file, no defaults). Keys are mapped to the
-// opsettings registry keyspace (snake_case with server.* prefix where
-// appropriate) so that DetectEnvOverrides and DetectDeprecatedServerEnv can
-// match them against the registry.
+// LoadEnvKoanf returns a koanf instance loaded with only Layer-0
+// SCION_SERVER_* environment variables (no file, no defaults, no Layer-1
+// operational settings). Keys are mapped to the opsettings registry keyspace
+// (snake_case with server.* prefix where appropriate).
 func LoadEnvKoanf() *koanf.Koanf {
 	k := koanf.New(".")
 	_ = k.Load(nonEmptyTypedEnvProvider("SCION_SERVER_", serverEnvToOpsettingsKey), nil)
@@ -2405,60 +2838,33 @@ func LoadSeedEnvKoanf() *koanf.Koanf {
 	return k
 }
 
-// LoadBootstrapKoanf computes the full bootstrap merge:
-//
-//	coded defaults → SCION_SEED_* → settings.yaml → SCION_SERVER_*
-//
-// This produces the canonical "bootstrap material" used for seeding and
-// fallback. Each layer merges on top of the previous one, so SCION_SERVER_*
-// wins over yaml, yaml wins over SCION_SEED_*, and SCION_SEED_* wins over
-// coded defaults.
-//
-// All layers use snake_case keys matching the opsettings registry
-// (e.g. server.hub.admin_emails, not hub.adminEmails). This ensures
-// ExtractSectionFromKoanf can find values from any layer.
-func LoadBootstrapKoanf() *koanf.Koanf {
-	return LoadBootstrapKoanfWithConfigPath("")
-}
-
-// LoadBootstrapKoanfWithConfigPath is LoadBootstrapKoanf for a server started
-// with --config. The --config location is resolved with LoadGlobalConfig's
-// rule (resolveServerSettingsSource), so the DB-tier bootstrap takes the keys
-// LoadGlobalConfig models from the same file as startup and the file-mode
-// reload (ptone/scion#3070). When the --config settings.yaml wins, the server
-// block and the top-level sections applyTopLevelSettingsSections reads
-// (topLevelSettingsSectionKeys) come only from it; other global keys that
-// LoadGlobalConfig does not model (image_registry, runtimes, profiles) still
-// come from the global settings.yaml, as they do in file mode. An empty
-// configPath, or one that resolves to the global directory, changes nothing.
-func LoadBootstrapKoanfWithConfigPath(configPath string) *koanf.Koanf {
-	return loadBootstrapKoanf(configPath, true, true)
-}
-
-// LoadUnseededBootstrapKoanfWithConfigPath is LoadBootstrapKoanfWithConfigPath
-// without the SCION_SEED_* layer: coded defaults, settings.yaml (and the
-// --config location) and SCION_SERVER_*. These are the layers the hub's
-// endpoint resolution at startup reads; it ignores seed values, so the admin
-// view takes the public URL it shows when none is saved from this merge
-// (ptone/scion#4826).
-func LoadUnseededBootstrapKoanfWithConfigPath(configPath string) *koanf.Koanf {
+// LoadFileBootstrapKoanf builds the unseeded bootstrap merge: coded defaults
+// and settings.yaml (plus legacy server.yaml and the --config location), with
+// no SCION_SEED_* and no SCION_SERVER_* layer. Used for admin view provenance
+// hints and startup fallback (ptone/scion#4826).
+func LoadFileBootstrapKoanf(configPath string) *koanf.Koanf {
 	return loadBootstrapKoanf(configPath, false, true)
 }
 
-// LoadAboveSeedBootstrapKoanfWithConfigPath is the bootstrap merge with only
-// the layers above SCION_SEED_*: settings.yaml (and the --config location)
-// and SCION_SERVER_*, without the coded defaults. A key it has gets its
-// bootstrap value from one of these layers, so the admin view can tell a
-// value from them apart from a coded default or a seed value equal to the
-// default (ptone/scion#4983).
-func LoadAboveSeedBootstrapKoanfWithConfigPath(configPath string) *koanf.Koanf {
+// LoadFileOnlyKoanf builds the file-only bootstrap merge: settings.yaml (plus
+// legacy server.yaml and the --config location), without coded defaults,
+// SCION_SEED_*, or SCION_SERVER_*. A key it has gets its bootstrap value from
+// settings files, so the admin view can tell a file value apart from a coded
+// default or a seed value equal to the default (ptone/scion#4983).
+func LoadFileOnlyKoanf(configPath string) *koanf.Koanf {
 	return loadBootstrapKoanf(configPath, false, false)
 }
 
-// loadBootstrapKoanf builds the bootstrap merge, with the SCION_SEED_*
-// layer when withSeed is true and the coded defaults when withDefaults is
-// true.
+// loadBootstrapKoanf builds the seed bootstrap merge:
+//
+//	coded defaults (when withDefaults) → SCION_SEED_* (when withSeed) → settings.yaml / --config
+//
+// SCION_SERVER_* is never merged into the seed bootstrap.
 func loadBootstrapKoanf(configPath string, withSeed, withDefaults bool) *koanf.Koanf {
+	return loadBootstrapKoanfWithSeedAdminEmails(configPath, withSeed, withDefaults, nil)
+}
+
+func loadBootstrapKoanfWithSeedAdminEmails(configPath string, withSeed, withDefaults bool, seedAdminEmails []string) *koanf.Koanf {
 	k := koanf.New(".")
 	if withDefaults {
 		loadBootstrapDefaults(k)
@@ -2468,18 +2874,25 @@ func loadBootstrapKoanf(configPath string, withSeed, withDefaults bool) *koanf.K
 	if withSeed {
 		seedK := LoadSeedEnvKoanf()
 		_ = k.Merge(seedK)
+		// 2b. --admin-emails CLI flag (D4a): merged directly above SCION_SEED_*
+		// and below settings.yaml / --config so it acts as a seed input only.
+		if cleaned := SanitizeEmailList(seedAdminEmails); len(cleaned) > 0 {
+			_ = k.Load(confmap.Provider(map[string]interface{}{
+				"server.hub.admin_emails": cleaned,
+			}, "."), nil)
+		}
 	}
 
 	// 3. settings.yaml (+ legacy server.yaml).
 	globalDir, err := GetGlobalDir()
 	if err != nil {
-		slog.Warn("LoadBootstrapKoanf: failed to resolve global settings directory", "error", err)
+		slog.Warn("loadBootstrapKoanf: failed to resolve global settings directory", "error", err)
 	}
 	src := resolveServerSettingsSource(configPath)
 	if globalDir != "" {
 		globalK := koanf.New(".")
 		if _, err := loadSettingsFile(globalK, globalDir); err != nil {
-			slog.Warn("LoadBootstrapKoanf: failed to load settings file", "dir", globalDir, "error", sanitizeSettingsDirLoadError(globalDir, err))
+			slog.Warn("loadBootstrapKoanf: failed to load settings file", "dir", globalDir, "error", sanitizeSettingsDirLoadError(globalDir, err))
 		}
 		if configSettingsWin(src, globalDir) {
 			// LoadGlobalConfig reads these only from the --config file.
@@ -2493,14 +2906,9 @@ func loadBootstrapKoanf(configPath string, withSeed, withDefaults bool) *koanf.K
 	}
 	loadConfigPathFiles(k, src, globalDir)
 
-	// 4. SCION_SERVER_* environment variables (highest precedence in bootstrap).
-	// Uses serverEnvToOpsettingsKey which re-adds the "server." prefix for keys
-	// that belong under V1ServerConfig (e.g. HUB_ADMINEMAILS → server.hub.admin_emails).
-	_ = k.Load(nonEmptyTypedEnvProvider("SCION_SERVER_", serverEnvToOpsettingsKey), nil)
-
-	// 5. Split comma-separated list values from env vars. Koanf's env provider
-	// loads everything as strings; list fields need explicit splitting so
-	// ExtractSectionFromKoanf produces JSON arrays, not bare strings.
+	// 4. Split comma-separated list values from SCION_SEED_* env vars. Koanf's
+	// env provider loads everything as strings; list fields need explicit
+	// splitting so ExtractSectionFromKoanf produces JSON arrays, not bare strings.
 	splitCommaSeparatedKoanfKeys(k)
 
 	return k
@@ -2567,7 +2975,7 @@ func loadConfigPathFiles(k *koanf.Koanf, src serverSettingsSource, globalDir str
 	dirIsGlobal := globalDir != "" && sameDir(src.configDir, globalDir)
 	loadSettings := func() {
 		if _, err := loadSettingsFile(k, src.configDir); err != nil {
-			slog.Warn("LoadBootstrapKoanf: failed to load settings file", "dir", src.configDir, "error", sanitizeSettingsDirLoadError(src.configDir, err))
+			slog.Warn("loadBootstrapKoanf: failed to load settings file", "dir", src.configDir, "error", sanitizeSettingsDirLoadError(src.configDir, err))
 		}
 	}
 	if !src.legacy {
@@ -2590,7 +2998,7 @@ func loadConfigPathFiles(k *koanf.Koanf, src serverSettingsSource, globalDir str
 		// A settings file is never a legacy server config.
 	default:
 		if err := k.Load(file.Provider(src.configFile), yaml.Parser()); err != nil {
-			slog.Warn("LoadBootstrapKoanf: failed to load config file", "path", src.configFile, "error", sanitizeYAMLFileLoadError(src.configFile, err))
+			slog.Warn("loadBootstrapKoanf: failed to load config file", "path", src.configFile, "error", sanitizeYAMLFileLoadError(src.configFile, err))
 		}
 	}
 }
@@ -2624,7 +3032,7 @@ func sameDir(a, b string) bool {
 // default_harness_config from the embedded default settings YAML
 // (GetDefaultSettingsDataYAML — tier-aware: the Cloud Run sandbox tier gets
 // its own embedded file) for use as the lowest-precedence "coded defaults"
-// layer in LoadBootstrapKoanf.
+// layer in loadBootstrapKoanf.
 //
 // This deliberately reads only those two scalar keys: the embedded file also
 // carries runtime/profile sections that are meaningful for the CLI's local
@@ -2638,13 +3046,13 @@ func sameDir(a, b string) bool {
 func embeddedAgentDefaultsKoanfMap() map[string]interface{} {
 	data, err := GetDefaultSettingsDataYAML()
 	if err != nil {
-		slog.Warn("LoadBootstrapKoanf: failed to read embedded default settings", "error", err)
+		slog.Warn("loadBootstrapKoanf: failed to read embedded default settings", "error", err)
 		return nil
 	}
 
 	var raw map[string]interface{}
 	if err := yamlv3.Unmarshal(data, &raw); err != nil {
-		slog.Warn("LoadBootstrapKoanf: failed to parse embedded default settings", "error", err)
+		slog.Warn("loadBootstrapKoanf: failed to parse embedded default settings", "error", err)
 		return nil
 	}
 
@@ -2658,9 +3066,22 @@ func embeddedAgentDefaultsKoanfMap() map[string]interface{} {
 	return out
 }
 
-// commaSplitKoanfKeys lists koanf paths that represent list values and may
-// arrive as comma-separated strings from environment variables.
-var commaSplitKoanfKeys = []string{
+// corsListKoanfKeys lists the six CORS list settings whose string values are
+// always normalized with parseCommaSeparatedList (split on commas, trimmed,
+// empty entries dropped) even when no comma is present, matching
+// normalizeCORSList in the startup loader.
+var corsListKoanfKeys = []string{
+	"server.hub.cors.allowed_origins",
+	"server.hub.cors.allowed_methods",
+	"server.hub.cors.allowed_headers",
+	"server.broker.cors.allowed_origins",
+	"server.broker.cors.allowed_methods",
+	"server.broker.cors.allowed_headers",
+}
+
+// commaSplitBaseKoanfKeys lists non-CORS koanf paths that represent list values
+// and may arrive as comma-separated strings from environment variables.
+var commaSplitBaseKoanfKeys = []string{
 	"server.hub.admin_emails",
 	"server.auth.authorized_domains",
 	"server.hub.conduit.peer_service_accounts",
@@ -2669,6 +3090,12 @@ var commaSplitKoanfKeys = []string{
 	"server.federation.algorithms",
 }
 
+// commaSplitKoanfKeys lists all koanf paths that represent list values and may
+// arrive as comma-separated strings from environment variables. Built from
+// commaSplitBaseKoanfKeys and corsListKoanfKeys so the CORS keys are defined
+// in one place and cannot drift.
+var commaSplitKoanfKeys = append(append([]string(nil), commaSplitBaseKoanfKeys...), corsListKoanfKeys...)
+
 // envListConfigKeys are the GlobalConfig koanf keys (as mapped by
 // envKeyToConfigKey) of list settings whose SCION_SERVER_* env var holds a
 // comma-separated list.
@@ -2676,19 +3103,26 @@ var envListConfigKeys = []string{
 	"hub.conduit.peerServiceAccounts",
 	"hub.conduit.tcpAllowedPorts",
 	"hub.conduit.denyPorts",
+	"hub.initFirewall.allowDomains",
 	"runtimeBroker.initFirewall.allowDomains",
+	"runtimeBroker.conduitDeliverRuntimes",
 }
 
 // splitCommaSeparatedKoanfKeys splits comma-separated string values into slices
 // for known list keys. Koanf's env provider loads all values as strings, but
 // list fields must be slices for correct JSON serialization by ExtractSectionFromKoanf.
 func splitCommaSeparatedKoanfKeys(k *koanf.Koanf) {
-	splitKoanfListKeys(k, commaSplitKoanfKeys)
+	splitKoanfListKeys(k, commaSplitBaseKoanfKeys)
+	splitKoanfListKeysWithMode(k, corsListKoanfKeys, true)
 }
 
 // splitKoanfListKeys replaces a string value of each listed key with the
 // comma-separated list it holds (entries trimmed, empty entries dropped).
 func splitKoanfListKeys(k *koanf.Koanf, keys []string) {
+	splitKoanfListKeysWithMode(k, keys, false)
+}
+
+func splitKoanfListKeysWithMode(k *koanf.Koanf, keys []string, alwaysNormalize bool) {
 	for _, key := range keys {
 		if !k.Exists(key) {
 			continue
@@ -2698,7 +3132,7 @@ func splitKoanfListKeys(k *koanf.Koanf, keys []string) {
 		if !ok {
 			continue
 		}
-		if strings.Contains(s, ",") {
+		if alwaysNormalize || strings.Contains(s, ",") {
 			parts := parseCommaSeparatedList(s)
 			sliceVal := make([]interface{}, len(parts))
 			for i, p := range parts {
@@ -2774,6 +3208,9 @@ func applyEnvToOutsideKoanfFields(gc *GlobalConfig) error {
 	k := koanf.New(".")
 	_ = k.Load(nonEmptyEnvProvider(serverEnvPrefix, func(rest string) string {
 		if e, ok := resolveServerEnv(serverEnvPrefix+rest, false); ok {
+			if isLayer1KeyForServerEnv(e.Path) {
+				return ""
+			}
 			return e.Path
 		}
 		return ""
@@ -3002,6 +3439,9 @@ func loadServerFromSettingsFile(dir string) (*GlobalConfig, bool, error) {
 	var v1Server V1ServerConfig
 	if err := decodeSettingsYAMLNode(serverNode, &v1Server); err != nil {
 		return nil, true, formatServerDecodeError(settingsPath, serverNode)
+	}
+	if err := ValidateV1MCPConfig(v1Server.MCP); err != nil {
+		return nil, true, fmt.Errorf("invalid settings in %s: %w", settingsPath, err)
 	}
 
 	var raw map[string]interface{}

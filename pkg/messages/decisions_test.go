@@ -502,6 +502,57 @@ func TestNormalizeOtherText(t *testing.T) {
 	}
 }
 
+func TestNormalizeDecisionComment(t *testing.T) {
+	got, verr := NormalizeDecisionComment("  Staging, skip the load test  ")
+	if verr != nil || got != "Staging, skip the load test" {
+		t.Fatalf("got (%q, %v), want (\"Staging, skip the load test\", nil)", got, verr)
+	}
+
+	for _, empty := range []string{"", "    ", "\u00a0\u3000"} {
+		got, verr = NormalizeDecisionComment(empty)
+		if verr != nil || got != "" {
+			t.Fatalf("empty/whitespace %q: got (%q, %v), want (\"\", nil)", empty, got, verr)
+		}
+	}
+
+	atCap := strings.Repeat("é", MaxDecisionCommentLen)
+	got, verr = NormalizeDecisionComment("  " + atCap + "  ")
+	if verr != nil || got != atCap {
+		t.Fatalf("200-rune comment rejected: (%q, %v)", got, verr)
+	}
+
+	errCases := []struct {
+		name     string
+		raw      string
+		wantCode string
+	}{
+		{"newline", "a\nb", DecisionErrInvalid},
+		{"trailing newline", "hello\n", DecisionErrInvalid},
+		{"bare newline", "\n", DecisionErrInvalid},
+		{"tab", "a\tb", DecisionErrInvalid},
+		{"leading tab", "\thello", DecisionErrInvalid},
+		{"bare tab", "\t", DecisionErrInvalid},
+		{"carriage return", "a\rb", DecisionErrInvalid},
+		{"control NUL", "a\x00b", DecisionErrInvalid},
+		{"bidi override", "a\u202eb", DecisionErrInvalid},
+		{"zero width", "a\u200bb", DecisionErrInvalid},
+		{"line separator", "a\u2028b", DecisionErrInvalid},
+		{"invalid utf8", "a\xffb", DecisionErrInvalid},
+		{"201 runes", strings.Repeat("é", MaxDecisionCommentLen+1), DecisionErrTooLong},
+	}
+	for _, tc := range errCases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, verr := NormalizeDecisionComment(tc.raw)
+			if verr == nil {
+				t.Fatalf("expected %s error, got %q", tc.wantCode, out)
+			}
+			if verr.Field != "comment" || verr.Code != tc.wantCode {
+				t.Errorf("got field=%q code=%q, want comment %s", verr.Field, verr.Code, tc.wantCode)
+			}
+		})
+	}
+}
+
 func TestNormalizeDecisions_ReportsEveryError(t *testing.T) {
 	in := []DecisionInput{
 		{ID: "bad key", Question: "", Choices: nil},
@@ -555,6 +606,18 @@ func TestDecisionInput_JSONRoundTrip(t *testing.T) {
 func TestIsHubMintedType(t *testing.T) {
 	if !IsHubMintedType(TypeDecisionPrompt) || !IsHubMintedType(TypeDecisionResponse) {
 		t.Error("decision types are not hub-minted")
+	}
+	if !IsHubMintedType(TypeReaction) {
+		t.Error("TypeReaction is not hub-minted")
+	}
+	if err := ValidateType(TypeReaction); err != nil {
+		t.Errorf("ValidateType(TypeReaction) = %v, want nil", err)
+	}
+	if !IsHubMintedType(TypeReactionNotice) {
+		t.Error("TypeReactionNotice is not hub-minted")
+	}
+	if err := ValidateType(TypeReactionNotice); err != nil {
+		t.Errorf("ValidateType(TypeReactionNotice) = %v, want nil", err)
 	}
 	for _, typ := range []string{TypeInstruction, TypeChat, TypeReply, TypeInputNeeded, "choice-prompt", "choice-response", ""} {
 		if IsHubMintedType(typ) {
@@ -673,6 +736,62 @@ func TestRenderDecisionFallback_NoIntroSingleDecisionNoURL(t *testing.T) {
 	if introLen != 0 || DecisionIntro(msg, introLen) != "" {
 		t.Errorf("introLen = %d, intro %q", introLen, DecisionIntro(msg, introLen))
 	}
+}
+
+func TestRenderDecisionFallbackWithRefs(t *testing.T) {
+	ds := []Decision{{Key: "D1", Question: "Approve mock-up?", Choices: []Choice{{ID: "1", Label: "Approve"}, {ID: "2", Label: "Revise"}}}}
+	const refA = "scion://artifact/5f1c2d3e-0000-4000-8000-0000000000aa@2"
+	const refAUnpinned = "scion://artifact/5f1c2d3e-0000-4000-8000-0000000000aa"
+	const refA20 = "scion://artifact/5f1c2d3e-0000-4000-8000-0000000000aa@20"
+	const refB = "scion://artifact/5f1c2d3e-0000-4000-8000-0000000000bb"
+
+	t.Run("missing refs listed after decisions without changing intro", func(t *testing.T) {
+		msg, introLen := RenderDecisionFallback("Please review.", ds, "https://hub.example/c/1", refA, refB)
+		if got := DecisionIntro(msg, introLen); got != "Please review." {
+			t.Fatalf("DecisionIntro = %q, want %q", got, "Please review.")
+		}
+		wantRefs := "\n**References:**\n- " + refA + "\n- " + refB + "\n\n_Answer in Scion:"
+		if !strings.Contains(msg, wantRefs) {
+			t.Errorf("msg missing expected references block:\n%s", msg)
+		}
+	})
+
+	t.Run("refs already in intro are not duplicated", func(t *testing.T) {
+		intro := "Please review.\n\n" + refA
+		msg, introLen := RenderDecisionFallback(intro, ds, "", refA)
+		if got := DecisionIntro(msg, introLen); got != intro {
+			t.Fatalf("DecisionIntro = %q, want %q", got, intro)
+		}
+		if strings.Contains(msg, "**References:**") {
+			t.Errorf("unexpected References block when all refs are in intro:\n%s", msg)
+		}
+		if strings.Count(msg, refA) != 1 {
+			t.Errorf("refA appeared %d times, want 1:\n%s", strings.Count(msg, refA), msg)
+		}
+	})
+
+	t.Run("only refs missing from intro are appended", func(t *testing.T) {
+		intro := "See " + refA + "."
+		msg, _ := RenderDecisionFallback(intro, ds, "", refA, refB)
+		if strings.Count(msg, refA) != 1 {
+			t.Errorf("refA appeared %d times, want 1", strings.Count(msg, refA))
+		}
+		if !strings.Contains(msg, "\n**References:**\n- "+refB+"\n") {
+			t.Errorf("missing refB in References block:\n%s", msg)
+		}
+	})
+
+	t.Run("boundary-aware match distinguishes X@2 from X@20 and unpinned X from X@2", func(t *testing.T) {
+		msg, _ := RenderDecisionFallback("Compare "+refA20+" first.", ds, "", refA)
+		if !strings.Contains(msg, "\n**References:**\n- "+refA+"\n") {
+			t.Errorf("X@2 must not be treated as present when intro only has X@20:\n%s", msg)
+		}
+
+		msg2, _ := RenderDecisionFallback("Pinned "+refA+" in intro.", ds, "", refAUnpinned)
+		if !strings.Contains(msg2, "\n**References:**\n- "+refAUnpinned+"\n") {
+			t.Errorf("unpinned X must not be treated as present when intro only has X@2:\n%s", msg2)
+		}
+	})
 }
 
 func TestRenderDecisionFallback_NeutralizesMentionsAndEscapesLabels(t *testing.T) {

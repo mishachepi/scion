@@ -365,14 +365,14 @@ func (s *mintAuthorityFaultStore) GetUser(ctx context.Context, id string) (*stor
 func TestAgentGCPToken_AuthorityLookupErrorDenies(t *testing.T) {
 	t.Run("assignment lookup", func(t *testing.T) {
 		f := newGCPMintFixture(t, "authority-fault-assign")
-		f.Server.authzService.store = &mintAuthorityFaultStore{Store: f.Store, assignments: true}
+		f.Server.setTestAuthzStore(&mintAuthorityFaultStore{Store: f.Store, assignments: true})
 		assertMintRefusedWithCause(t, f, DenyCauseCeilingError)
 	})
 	t.Run("source lookup", func(t *testing.T) {
 		f := newGCPMintFixture(t, "authority-fault-source")
 		assigner := f.addAssigner(t, "authority-fault-source")
 		f.recordAssignment(t, assigner, nil)
-		f.Server.authzService.store = &mintAuthorityFaultStore{Store: f.Store, userID: assigner}
+		f.Server.setTestAuthzStore(&mintAuthorityFaultStore{Store: f.Store, userID: assigner})
 		assertMintRefusedWithCause(t, f, DenyCauseCeilingError)
 	})
 }
@@ -610,7 +610,7 @@ func TestGCPServiceAccountUse_DecisionCarriesParentProof(t *testing.T) {
 	require.True(t, d.Allowed, "cause=%q reason=%q", d.DenyCause, d.Reason)
 	assert.True(t, d.AlwaysAudit, "the use decision is never sampled away")
 	assert.Contains(t, d.Reason, "parent proof: gcp_service_account.assign")
-	require.NotNil(t, d.parentProof)
+	require.NotNil(t, d.ParentProof())
 	assert.Equal(t, ParentProof{
 		Kind:                 ParentProofKindParentPermission,
 		Permission:           "gcp_service_account.assign",
@@ -618,7 +618,7 @@ func TestGCPServiceAccountUse_DecisionCarriesParentProof(t *testing.T) {
 		SourceCredentialKind: store.SourceCredentialSession,
 		AssignmentID:         row.ID,
 		ServiceAccountID:     f.SA.ID,
-	}, *d.parentProof)
+	}, *d.ParentProof())
 
 	_, err := f.Store.DeactivateAgentServiceAccountAssignments(context.Background(), f.AgentID,
 		store.Deactivation{Cause: store.EdgeDeactivationSACleared, OpID: "op-clear"})
@@ -627,8 +627,8 @@ func TestGCPServiceAccountUse_DecisionCarriesParentProof(t *testing.T) {
 	require.False(t, d.Allowed)
 	assert.Equal(t, DeniedByDelegationCeiling, d.DeniedBy)
 	assert.Equal(t, DenyCauseCeilingProvenanceMissing, d.DenyCause)
-	require.NotNil(t, d.parentProof)
-	assert.Equal(t, ParentProofKindParentPermission, d.parentProof.Kind)
+	require.NotNil(t, d.ParentProof())
+	assert.Equal(t, ParentProofKindParentPermission, d.ParentProof().Kind)
 }
 
 // TestEvaluateResourceParentCeiling_UnmappedOrMismatchedDenies: a resource of
@@ -639,13 +639,13 @@ func TestEvaluateResourceParentCeiling_UnmappedOrMismatchedDenies(t *testing.T) 
 	m, ok := ResourceParentCeilingFor("gcp_service_account.use")
 	require.True(t, ok)
 
-	d := authz.evaluateResourceParentCeiling(context.Background(), m, tid("agent"), Resource{Type: "secret", ID: tid("sa")})
+	d := authz.EvaluateResourceParentCeiling(context.Background(), m, tid("agent"), Resource{Type: "secret", ID: tid("sa")})
 	assert.False(t, d.Allowed)
 	assert.Equal(t, DenyCauseCeilingError, d.DenyCause)
 	assert.Equal(t, ParentProofKindParentPermission, d.Proof.Kind, "the deny proof names its kind, as EvaluateServiceAccountParentCeiling's do")
 
 	unknown := ResourceParentCeiling{DecisionPermission: "made.up", ParentPermission: "made.parent", ResourceType: "secret"}
-	d = authz.evaluateResourceParentCeiling(context.Background(), unknown, tid("agent"), Resource{Type: "secret", ID: tid("x")})
+	d = authz.EvaluateResourceParentCeiling(context.Background(), unknown, tid("agent"), Resource{Type: "secret", ID: tid("x")})
 	assert.False(t, d.Allowed)
 	assert.Equal(t, DenyCauseCeilingError, d.DenyCause)
 	assert.Equal(t, ParentProofKindParentPermission, d.Proof.Kind)
@@ -664,12 +664,12 @@ func TestApplyResourceParentCeiling_NonAgentIdentityDenies(t *testing.T) {
 	var typedNil *agentIdentityWrapper
 	for name, agent := range map[string]AgentIdentity{"nil": nil, "typed nil": typedNil} {
 		t.Run(name, func(t *testing.T) {
-			d := authz.applyResourceParentCeiling(context.Background(), m, agent, resource, Decision{Allowed: true})
+			d := authz.ApplyResourceParentCeiling(context.Background(), m, agent, resource, Decision{Allowed: true})
 			assert.False(t, d.Allowed)
 			assert.Equal(t, DeniedByDelegationCeiling, d.DeniedBy)
 			assert.Equal(t, DenyCauseCeilingError, d.DenyCause)
-			require.NotNil(t, d.parentProof)
-			assert.Equal(t, ParentProofKindParentPermission, d.parentProof.Kind)
+			require.NotNil(t, d.ParentProof())
+			assert.Equal(t, ParentProofKindParentPermission, d.ParentProof().Kind)
 		})
 	}
 }
@@ -695,7 +695,7 @@ func TestParentSourceActAsPrincipal(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, p.ServiceAccountEmail, "a passthrough agent has no account of its own")
 
-	f.mutateAgent(t, func(a *store.Agent) { a.DeletedAt = time.Now() })
+	f.softDeleteAgent(t)
 	_, err = f.Server.parentSourceActAsPrincipal(ctx, ProvenancePrincipal{Kind: store.DelegationPrincipalAgent, ID: f.AgentID})
 	assert.Error(t, err)
 

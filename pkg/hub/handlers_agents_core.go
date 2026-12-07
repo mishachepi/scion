@@ -15,6 +15,7 @@
 package hub
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -28,6 +29,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -38,12 +40,14 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/filterquery/schemas"
 	"github.com/GoogleCloudPlatform/scion/pkg/harness"
 	"github.com/GoogleCloudPlatform/scion/pkg/hostedguard"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/authz"
 	"github.com/GoogleCloudPlatform/scion/pkg/labels"
 	"github.com/GoogleCloudPlatform/scion/pkg/messaging"
 	scionrt "github.com/GoogleCloudPlatform/scion/pkg/runtime"
 	"github.com/GoogleCloudPlatform/scion/pkg/secret"
 	"github.com/GoogleCloudPlatform/scion/pkg/storage"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/telemetrycontract"
 	"github.com/GoogleCloudPlatform/scion/pkg/transfer"
 	gouuid "github.com/google/uuid"
 	"go.opentelemetry.io/otel"
@@ -187,16 +191,20 @@ type ListAgentsResponse struct {
 	Sort string `json:"sort,omitempty"`
 	Dir  string `json:"dir,omitempty"`
 	// Complete is set only when the request supplied "fit" (sorted mode): true
-	// iff the unphased candidate set had at most fit members, in which case
-	// Agents is its whole readable subset. On the project user path it is
-	// also false when the complete response would exceed the per-request
-	// decision budget for the caller (completeBranchMaxCandidates); the
-	// response is then an ordinary paged one. A pointer
-	// so "fit not sent" (nil, omitted) is distinguishable from "fit sent,
-	// complete: false".
+	// iff the phase-independent candidate set (both legacy "phase=" and any
+	// `phase:` terms in "q=" stripped) had at most fit members, in which case
+	// Agents is that whole unphased readable subset — callers sending "fit"
+	// with a phase filter must apply phase filtering locally when Complete is
+	// true (when Complete is false, Agents is a page of rows with the full
+	// phase filter applied). On the project user path it is also false when
+	// the complete response would exceed the per-request decision budget
+	// (completeBranchMaxCandidates); the response is then an
+	// ordinary paged one. A pointer so "fit not sent" (nil, omitted) is
+	// distinguishable from "fit sent, complete: false".
 	Complete *bool `json:"complete,omitempty"`
 	// Stats is populated only when the request supplied "stats=1". It is
-	// computed over the request filter with Phase cleared, kept
+	// computed over the phase-independent request filter (legacy Phase and any
+	// `phase:` terms in Query cleared), keeping other filter terms and
 	// label/scope/projectId/broker/includeDeleted, and (project user path)
 	// read-filtered the same way the page is.
 	Stats        *ListAgentsStats `json:"stats,omitempty"`
@@ -231,6 +239,324 @@ type ListAgentsStats struct {
 	// pointer checks only nilness, which is exactly the distinction this
 	// field needs.
 	Agents *[][2]string `json:"agents,omitempty"`
+}
+
+// maxAgentCreateBodySize bounds POST /api/v1/agents and
+// POST /api/v1/projects/{projectId}/agents request bodies at 16 MiB
+// (16,777,216 bytes).
+//
+// Sizing arithmetic:
+//   - Create-time secrets: up to maxCreateAgentSecrets (50) entries of up to
+//     maxCreateAgentSecretValueBytes (64 KiB) each = 3.125 MiB raw (~4.17 MiB /
+//     4.37 MB base64-encoded, plus JSON framing).
+//   - HomeFiles (64 KiB cap), labels, ScionConfig, and JSON framing: < 128 KiB.
+//   - WorkspaceFiles manifest (non-git workspace bootstrap): each transfer.FileInfo
+//     entry marshals to 120 B + len(path) including the array comma (~170-177 B
+//     for 50-57 byte paths). 16 MiB accommodates ~95k-98k files on its own or
+//     ~70k files alongside worst-case secrets; extreme manifests above 16 MiB
+//     are intentionally rejected with 413 payload_too_large.
+const maxAgentCreateBodySize = 16 << 20
+
+const agentCreateBodyTooLargeMsg = "request body exceeds the 16 MiB maximum size (for example, the workspace file manifest is too large)"
+
+// Structural decode limits for POST /api/v1/agents and
+// POST /api/v1/projects/{projectId}/agents (ptone/scion#9658).
+//
+// The 16 MiB outer byte bound (maxAgentCreateBodySize) accommodates large
+// legitimate non-git workspace manifests (~95k-100k transfer.FileInfo entries
+// on their own, or ~70k alongside worst-case create-time secrets), but an
+// unguarded json.Decoder can still amplify dense arrays of empty objects or
+// small strings into many times the raw body size in Go heap allocations.
+//
+// These streaming token-level bounds are enforced before decoding into
+// CreateAgentRequest so pathological structures fail fast with bounded
+// memory while keeping maximal legal 16 MiB payloads comfortably within budget:
+//   - maxAgentCreateJSONDepth (32): CreateAgentRequest nests at most ~6 levels
+//     (e.g. root -> config -> mcp_servers -> <name> -> env -> <key>).
+//   - maxAgentCreateWorkspaceFiles (175,000): strictly above the ~150k-164k
+//     minimal short-path FileInfo entries (mode omitted) that can fit in 16 MiB,
+//     so legitimate over-limit manifests hit the 16 MiB 413 payload_too_large
+//     bound rather than a 400 structural error.
+//   - maxAgentCreateArrayElements (4,096): comfortably above any legal
+//     secrets (50), volumes, command_args, services, skills, or plugin lists.
+//   - maxAgentCreateObjectKeys (4,096): comfortably above any legal labels,
+//     config.env, or mcp_servers map.
+//   - maxAgentCreateTotalValues (1,000,000): a 175k-file manifest uses ~700k-875k
+//     JSON values (1 object + 3-4 fields per FileInfo); this caps nested
+//     container fan-out across the whole document.
+const (
+	maxAgentCreateJSONDepth      = 32
+	maxAgentCreateWorkspaceFiles = 175_000
+	maxAgentCreateArrayElements  = 4_096
+	maxAgentCreateObjectKeys     = 4_096
+	maxAgentCreateTotalValues    = 1_000_000
+)
+
+// errCreateAgentScanAborted is an internal sentinel returned by onProjectID
+// when an HTTP response has already been written (e.g. 403/404) and scanning
+// must stop immediately.
+var errCreateAgentScanAborted = errors.New("create agent scan aborted")
+
+type createAgentJSONScanner struct {
+	dec              *json.Decoder
+	totalValues      int
+	onProjectID      func(projectID string) error
+	seenProjectIDKey bool
+	seenProjectID    bool
+}
+
+func (sc *createAgentJSONScanner) countValue() error {
+	sc.totalValues++
+	if sc.totalValues > maxAgentCreateTotalValues {
+		return fmt.Errorf("JSON payload exceeds maximum element count (%d)", maxAgentCreateTotalValues)
+	}
+	return nil
+}
+
+func (sc *createAgentJSONScanner) scanTopLevel() error {
+	if err := sc.countValue(); err != nil {
+		return err
+	}
+	tok, err := sc.dec.Token()
+	if err != nil {
+		return err
+	}
+	if tok == nil {
+		return nil
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return fmt.Errorf("expected JSON object")
+	}
+	return sc.scanValueAfterToken(tok, 0, maxAgentCreateArrayElements)
+}
+
+func (sc *createAgentJSONScanner) scanValue(depth int, arrayLimit int) error {
+	if err := sc.countValue(); err != nil {
+		return err
+	}
+	tok, err := sc.dec.Token()
+	if err != nil {
+		return err
+	}
+	return sc.scanValueAfterToken(tok, depth, arrayLimit)
+}
+
+func (sc *createAgentJSONScanner) scanValueAfterToken(tok json.Token, depth int, arrayLimit int) error {
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	if depth+1 > maxAgentCreateJSONDepth {
+		return fmt.Errorf("JSON nesting depth exceeds maximum (%d)", maxAgentCreateJSONDepth)
+	}
+	switch delim {
+	case '{':
+		keys := 0
+		for sc.dec.More() {
+			keys++
+			if keys > maxAgentCreateObjectKeys {
+				return fmt.Errorf("JSON object exceeds maximum key count (%d)", maxAgentCreateObjectKeys)
+			}
+			keyTok, err := sc.dec.Token()
+			if err != nil {
+				return err
+			}
+			key, ok := keyTok.(string)
+			if !ok {
+				return fmt.Errorf("expected JSON object key")
+			}
+			if depth == 0 && strings.EqualFold(key, "projectId") && sc.onProjectID != nil {
+				if sc.seenProjectIDKey {
+					return fmt.Errorf("duplicate projectId")
+				}
+				sc.seenProjectIDKey = true
+				if err := sc.countValue(); err != nil {
+					return err
+				}
+				valTok, err := sc.dec.Token()
+				if err != nil {
+					return err
+				}
+				switch v := valTok.(type) {
+				case string:
+					if v != "" {
+						sc.seenProjectID = true
+						if err := sc.onProjectID(v); err != nil {
+							return err
+						}
+					}
+				case nil:
+					// JSON null leaves string field empty in encoding/json.
+				default:
+					return fmt.Errorf("projectId must be a string")
+				}
+				continue
+			}
+			childArrayLimit := maxAgentCreateArrayElements
+			if depth == 0 && strings.EqualFold(key, "workspaceFiles") {
+				childArrayLimit = maxAgentCreateWorkspaceFiles
+			}
+			if err := sc.scanValue(depth+1, childArrayLimit); err != nil {
+				return err
+			}
+		}
+		endTok, err := sc.dec.Token()
+		if err != nil {
+			return err
+		}
+		if endDelim, ok := endTok.(json.Delim); !ok || endDelim != '}' {
+			return fmt.Errorf("expected closing '}'")
+		}
+		return nil
+
+	case '[':
+		elems := 0
+		for sc.dec.More() {
+			elems++
+			if elems > arrayLimit {
+				return fmt.Errorf("JSON array exceeds maximum element count (%d)", arrayLimit)
+			}
+			if err := sc.scanValue(depth+1, maxAgentCreateArrayElements); err != nil {
+				return err
+			}
+		}
+		endTok, err := sc.dec.Token()
+		if err != nil {
+			return err
+		}
+		if endDelim, ok := endTok.(json.Delim); !ok || endDelim != ']' {
+			return fmt.Errorf("expected closing ']'")
+		}
+		return nil
+
+	default:
+		return fmt.Errorf("unexpected JSON delimiter %q", delim)
+	}
+}
+
+// readBoundedCreateAgentRequest enforces both the 16 MiB byte bound and
+// structural element-count/depth bounds before decoding into dst. When
+// onProjectID is non-nil, it is called as soon as the top-level projectId
+// is encountered (rejecting duplicates) so callers can authorize before full
+// decode.
+func readBoundedCreateAgentRequest(
+	w http.ResponseWriter,
+	r *http.Request,
+	dst *CreateAgentRequest,
+	onProjectID func(projectID string) error,
+) bool {
+	if r.Body == nil {
+		BadRequest(w, "Invalid request body: empty request body")
+		return false
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxAgentCreateBodySize)
+
+	var buf bytes.Buffer
+	sc := &createAgentJSONScanner{
+		dec:         json.NewDecoder(io.TeeReader(r.Body, &buf)),
+		onProjectID: onProjectID,
+	}
+	if err := sc.scanTopLevel(); err != nil {
+		if errors.Is(err, errCreateAgentScanAborted) {
+			return false
+		}
+		if isMaxBytesError(err) {
+			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", agentCreateBodyTooLargeMsg, nil)
+			return false
+		}
+		BadRequest(w, "Invalid request body: "+err.Error())
+		return false
+	}
+
+	if onProjectID != nil && !sc.seenProjectID {
+		ValidationError(w, "projectId is required", nil)
+		return false
+	}
+
+	bodyBytes, err := normalizeCreateAgentThinkingLevel(buf.Bytes())
+	if err != nil {
+		BadRequest(w, err.Error())
+		return false
+	}
+
+	if err := json.NewDecoder(bytes.NewReader(bodyBytes)).Decode(dst); err != nil {
+		BadRequest(w, "Invalid request body: "+err.Error())
+		return false
+	}
+	return true
+}
+
+// findJSONObjectKey locates target in m, preferring an exact match and falling
+// back to a case-insensitive match (matching encoding/json struct decoding).
+func findJSONObjectKey(m map[string]json.RawMessage, target string) (string, bool) {
+	if _, ok := m[target]; ok {
+		return target, true
+	}
+	for k := range m {
+		if strings.EqualFold(k, target) {
+			return k, true
+		}
+	}
+	return "", false
+}
+
+// normalizeCreateAgentThinkingLevel rewrites a string config.thinking_level
+// shorthand ("low", "medium", "high", "max", case-insensitive) into its
+// integer value before decoding CreateAgentRequest (ptone/scion#3461).
+// Non-string values (integers, null, etc.) are left untouched so existing
+// decoding and 0-100 range checks behave identically.
+func normalizeCreateAgentThinkingLevel(raw []byte) ([]byte, error) {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &top); err != nil || top == nil {
+		return raw, nil
+	}
+	cfgKey, ok := findJSONObjectKey(top, "config")
+	if !ok {
+		return raw, nil
+	}
+	cfgTrimmed := bytes.TrimSpace(top[cfgKey])
+	if len(cfgTrimmed) == 0 || cfgTrimmed[0] != '{' {
+		return raw, nil
+	}
+	var cfg map[string]json.RawMessage
+	if err := json.Unmarshal(cfgTrimmed, &cfg); err != nil || cfg == nil {
+		return raw, nil
+	}
+	tlKey, ok := findJSONObjectKey(cfg, "thinking_level")
+	if !ok {
+		return raw, nil
+	}
+	tlTrimmed := bytes.TrimSpace(cfg[tlKey])
+	if len(tlTrimmed) == 0 || tlTrimmed[0] != '"' {
+		return raw, nil
+	}
+	var rawName string
+	if err := json.Unmarshal(tlTrimmed, &rawName); err != nil {
+		return raw, nil
+	}
+	level, ok := api.ParseThinkingLevelName(rawName)
+	if !ok {
+		return nil, fmt.Errorf("invalid thinking_level %q: must be an integer from %d to %d or one of %s", rawName, api.ThinkingLevelMin, api.ThinkingLevelMax, api.ThinkingLevelAcceptedNames)
+	}
+	cfg[tlKey] = json.RawMessage(strconv.Itoa(level))
+	rewrittenCfg, err := json.Marshal(cfg)
+	if err != nil {
+		return nil, err
+	}
+	top[cfgKey] = rewrittenCfg
+	return json.Marshal(top)
+}
+
+// readBoundedAgentJSON caps r.Body with http.MaxBytesReader and decodes JSON
+// into dst. On failure it writes 413 payload_too_large (for *http.MaxBytesError)
+// or 400 invalid_request and returns false.
+func readBoundedAgentJSON(w http.ResponseWriter, r *http.Request, maxBytes int64, dst interface{}) bool {
+	return readBoundedAgentJSONWithMessage(w, r, maxBytes, "request body exceeds maximum size", dst)
+}
+
+func readBoundedAgentJSONWithMessage(w http.ResponseWriter, r *http.Request, maxBytes int64, tooLargeMsg string, dst interface{}) bool {
+	return decodeJSONWithLimit(w, r, maxBytes, tooLargeMsg, dst)
 }
 
 type CreateAgentRequest struct {
@@ -292,9 +618,13 @@ type CreateAgentRequest struct {
 	// inherit the parent role. The project maximum caps both paths.
 	AgentRole string `json:"agentRole,omitempty"`
 	// MessageMode specifies the initial message mode for the agent.
-	// Valid values: "none", "lineage", "branch", "project", "hub".
+	// Valid values: "none", "owner", "direct", "tree", "project", "hub".
 	// When omitted, resolved from template, parent inheritance, or "project" default.
 	MessageMode string `json:"messageMode,omitempty"`
+	// SuspendPolicy sets the agent's automatic suspension policy ("auto" or "never").
+	// Setting this field requires the lifecycle.never_suspend experiment; when omitted,
+	// defaults to "auto".
+	SuspendPolicy string `json:"suspendPolicy,omitempty"`
 	// GCPIdentity specifies the GCP identity assignment for the agent.
 	// Controls metadata server behavior and optional service account binding.
 	GCPIdentity *GCPIdentityAssignment `json:"gcp_identity,omitempty"`
@@ -321,6 +651,17 @@ type GCPIdentityAssignment struct {
 type CreateAgentResponse struct {
 	Agent    *store.Agent `json:"agent"`
 	Warnings []string     `json:"warnings,omitempty"`
+	// Provisioned reports whether the runtime broker provisioned the agent on
+	// a provision-only create (ptone/scion#2876). True when provisioning
+	// succeeded, false when the agent record was kept after a broker
+	// provisioning failure (which also adds an api.ProvisionFailedWarningPrefix
+	// warning), and nil when not applicable (full create/start, workspace
+	// bootstrap, or older hubs).
+	Provisioned *bool `json:"provisioned,omitempty"`
+	// AlreadyRunning is true when an explicit resume request targeted an agent
+	// that was already running (for example, auto-woken before the user ran
+	// `scion resume`); no broker dispatch or state mutation occurred.
+	AlreadyRunning bool `json:"alreadyRunning,omitempty"`
 	// UploadURLs is populated during workspace bootstrap (non-git projects).
 	// The CLI uploads files to these URLs, then calls finalize to trigger dispatch.
 	UploadURLs []transfer.UploadURLInfo `json:"uploadUrls,omitempty"`
@@ -329,6 +670,17 @@ type CreateAgentResponse struct {
 	// EnvGather is populated when the broker returns 202, indicating env
 	// vars need to be gathered from the CLI before the agent can start.
 	EnvGather *EnvGatherResponse `json:"envGather,omitempty"`
+	// TrajectoryCapture reports the effective Track 2 capture policy for the
+	// agent's project when experiment tokenomics.trajectory_capture is on.
+	TrajectoryCapture *telemetrycontract.TrajectoryCapturePolicyStatus `json:"trajectory_capture,omitempty"`
+}
+
+func (s *Server) trajectoryCaptureStatusForProject(ctx context.Context, project *store.Project) *telemetrycontract.TrajectoryCapturePolicyStatus {
+	if !s.experimentEnabled(experiments.TokenomicsTrajectoryCapture) || project == nil {
+		return nil
+	}
+	status := s.resolveTrajectoryCapturePolicy(ctx, project)
+	return &status
 }
 
 // EnvGatherResponse contains env requirements relayed from the broker.
@@ -434,6 +786,18 @@ func (s *Server) listAgents(w http.ResponseWriter, r *http.Request) {
 	scopeResult, err := s.authzService.ResolveListScopes(ctx, identity, "agent.list")
 	scopeDone()
 	if err != nil {
+		if errors.Is(err, authz.ErrUnresolvablePrincipalScope) {
+			// ptone/scion#3441: a principal whose ID cannot be resolved in the
+			// local store (e.g. a federated user/agent with an "issuer:subject"
+			// ID) holds no local grants and cannot read any row. Fail closed
+			// with an empty 200 without querying the store, matching listSkills
+			// (ptone/scion#1954). Log principal type only — never raw ID.
+			logAuthzCheckFault(ctx, nil, "list_agents_scope",
+				"listAgents: unresolvable principal scope; failing closed with empty list", err,
+				"principal_type", identity.Type())
+			writeShortCircuit()
+			return
+		}
 		logAuthzCheckFault(ctx, nil, "list_agents_scope",
 			"listAgents: authorization scope resolution failed (fail-closed)", err)
 		writeError(w, http.StatusInternalServerError, ErrCodeInternalError,
@@ -448,7 +812,7 @@ func (s *Server) listAgents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	filter, ok := s.agentListQueryFilter(ctx, w, query, scopeResult.Scopes.Contains)
+	filter, queryScope, ok := s.agentListQueryFilter(ctx, w, query, identity, scopeResult.Scopes.Contains)
 	if !ok {
 		return
 	}
@@ -464,9 +828,32 @@ func (s *Server) listAgents(w http.ResponseWriter, r *http.Request) {
 		filter.ExcludedProjectIDs = canonicalizeStringSlice(append([]string{}, scopeResult.ExcludedProjectIDs...))
 	}
 
+	scopeParam := query.Get("scope")
+	legacyMine := query.Get("mine") == "true"
+	if queryScope != store.AgentQueryScopeNone {
+		effectiveLegacy := scopeParam
+		if effectiveLegacy != "mine" && effectiveLegacy != "shared" {
+			if legacyMine {
+				effectiveLegacy = "mine"
+			} else {
+				effectiveLegacy = ""
+			}
+		}
+		if queryScope == store.AgentQueryScopeConflict || (effectiveLegacy != "" && effectiveLegacy != string(queryScope)) {
+			// Contradictory scope terms (e.g. is:mine -is:mine, or is:mine with legacy scope=shared)
+			// intersect to empty.
+			filter.ProjectID = store.ImpossibleFilterUUID
+			scopeParam = ""
+			legacyMine = false
+		} else {
+			scopeParam = string(queryScope)
+			legacyMine = false
+		}
+	}
+
 	classifyDone := perfPhaseStart(ctx, perfPhaseListScopeAuthz)
 	classification, err := s.resolveProjectListClassification(
-		ctx, identity, query.Get("scope"), query.Get("mine") == "true", scopeResult, "listAgents")
+		ctx, identity, scopeParam, legacyMine, scopeResult, "listAgents")
 	classifyDone()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, ErrCodeInternalError,
@@ -552,7 +939,7 @@ func (s *Server) listAgents(w http.ResponseWriter, r *http.Request) {
 // broker, phase, deleted, attribute, relationship and label filters. It
 // adds no authorization predicate. On a malformed filter it writes the 400
 // and reports false.
-func (s *Server) agentListQueryFilter(ctx context.Context, w http.ResponseWriter, query url.Values, projectInScope func(projectID string) bool) (store.AgentFilter, bool) {
+func (s *Server) agentListQueryFilter(ctx context.Context, w http.ResponseWriter, query url.Values, identity Identity, projectInScope func(projectID string) bool) (store.AgentFilter, store.AgentQueryScope, bool) {
 	// RS2: Slug-to-ID resolution for projectId filter.
 	// If projectId looks like a slug (not a UUID), resolve it to a project ID.
 	// The resolution must not reveal whether a project outside the caller's
@@ -582,7 +969,7 @@ func (s *Server) agentListQueryFilter(ctx context.Context, w http.ResponseWriter
 		if projectID == "" {
 			// Force empty result: filter to an impossible project ID so the
 			// caller cannot infer slug existence from result count changes.
-			projectID = "00000000-0000-0000-0000-000000000000"
+			projectID = store.ImpossibleFilterUUID
 		}
 	}
 
@@ -594,31 +981,98 @@ func (s *Server) agentListQueryFilter(ctx context.Context, w http.ResponseWriter
 	}
 	if err := applyAgentAttributeAndRelationshipFilters(&filter, query); err != nil {
 		BadRequest(w, err.Error())
-		return store.AgentFilter{}, false
+		return store.AgentFilter{}, store.AgentQueryScopeNone, false
 	}
 
 	if labelParams := query["label"]; len(labelParams) > 0 {
 		parsed, err := parseLabelFilters(labelParams)
 		if err != nil {
 			BadRequest(w, err.Error())
-			return store.AgentFilter{}, false
+			return store.AgentFilter{}, store.AgentQueryScopeNone, false
 		}
 		filter.Labels = parsed
 	}
 
-	if rawQ := query.Get("q"); rawQ != "" && s.experimentEnabled(experiments.FiltersQueryDialect) {
+	var queryScope store.AgentQueryScope
+	if rawQ := query.Get("q"); rawQ != "" {
 		parsed, fqErr := filterquery.Parse(rawQ, schemas.Agents.HasKey)
 		if fqErr != nil {
 			writeInvalidFilterQuery(w, fqErr)
-			return store.AgentFilter{}, false
+			return store.AgentFilter{}, store.AgentQueryScopeNone, false
 		}
 		if vErr := schemas.Agents.Validate(parsed); vErr != nil {
 			writeInvalidFilterQuery(w, vErr)
-			return store.AgentFilter{}, false
+			return store.AgentFilter{}, store.AgentQueryScopeNone, false
 		}
-		filter.Query = filterQueryToAgentStoreTerms(parsed)
+		translated := store.TranslateAgentQuery(parsed, s.buildAgentQueryResolver(ctx, identity, projectInScope))
+		filter.Query = translated.Terms
+		queryScope = translated.Scope
 	}
-	return filter, true
+	return filter, queryScope, true
+}
+
+func (s *Server) buildAgentQueryResolver(ctx context.Context, identity Identity, projectInScope func(projectID string) bool) store.AgentQueryResolver {
+	return store.AgentQueryResolver{
+		ResolveProject: func(raw string) (string, bool) {
+			if projectInScope == nil {
+				return "", false
+			}
+			lower := strings.ToLower(raw)
+			if gouuid.Validate(lower) == nil {
+				if projectInScope(lower) {
+					return lower, true
+				}
+				return "", false
+			}
+			project, err := s.store.GetProjectBySlugCaseInsensitive(ctx, lower)
+			if err != nil || project == nil || !projectInScope(project.ID) {
+				return "", false
+			}
+			return project.ID, true
+		},
+		ResolveBroker: func(raw string) ([]string, bool) {
+			if broker, err := s.store.GetRuntimeBroker(ctx, raw); err == nil && broker != nil {
+				return []string{broker.ID}, true
+			}
+			var ids []string
+			cursor := ""
+			for {
+				res, err := s.store.ListRuntimeBrokers(ctx, store.RuntimeBrokerFilter{Name: raw}, store.ListOptions{Limit: 200, Cursor: cursor})
+				if err != nil || res == nil || len(res.Items) == 0 {
+					break
+				}
+				for _, b := range res.Items {
+					ids = append(ids, b.ID)
+				}
+				if res.NextCursor == "" {
+					break
+				}
+				cursor = res.NextCursor
+			}
+			if len(ids) > 0 {
+				sort.Strings(ids)
+				return ids, true
+			}
+			return nil, false
+		},
+		ResolveOwner: func(raw string) (string, bool) {
+			if strings.EqualFold(raw, "me") {
+				if identity != nil && gouuid.Validate(identity.ID()) == nil {
+					return identity.ID(), true
+				}
+				return "", false
+			}
+			if gouuid.Validate(raw) == nil {
+				return raw, true
+			}
+			if strings.Contains(raw, "@") {
+				if user, err := s.store.GetUserByEmail(ctx, raw); err == nil && user != nil && gouuid.Validate(user.ID) == nil {
+					return user.ID, true
+				}
+			}
+			return "", false
+		},
+	}
 }
 
 func writeInvalidFilterQuery(w http.ResponseWriter, fqErr *filterquery.Error) {
@@ -626,72 +1080,6 @@ func writeInvalidFilterQuery(w http.ResponseWriter, fqErr *filterquery.Error) {
 		"offset": fqErr.Offset,
 		"length": fqErr.Length,
 	})
-}
-
-// filterQueryToAgentStoreTerms translates a validated agents filter query into
-// canonicalized store.QueryTerms so cursor bindings are deterministic.
-func filterQueryToAgentStoreTerms(q filterquery.Query) *store.QueryTerms {
-	if q.IsEmpty() {
-		return nil
-	}
-	qt := &store.QueryTerms{
-		Text: q.Text,
-	}
-	if len(q.ExcludeText) > 0 {
-		excl := append([]string(nil), q.ExcludeText...)
-		sort.Strings(excl)
-		qt.ExcludeText = slices.Compact(excl)
-	}
-	if len(q.Terms) > 0 {
-		terms := make([]store.QueryTerm, 0, len(q.Terms))
-		for _, t := range q.Terms {
-			vals := make([]string, len(t.Values))
-			for i, v := range t.Values {
-				if t.Key == "label" {
-					vals[i] = v
-				} else {
-					vals[i] = strings.ToLower(v)
-				}
-			}
-			sort.Strings(vals)
-			vals = slices.Compact(vals)
-
-			op := store.QueryOpEq
-			if t.Key == "label" {
-				allHasKey := true
-				allEq := true
-				for _, v := range vals {
-					if strings.Contains(v, "=") {
-						allHasKey = false
-					} else {
-						allEq = false
-					}
-				}
-				if allHasKey {
-					op = store.QueryOpHasKey
-				} else if allEq {
-					op = store.QueryOpLabelEq
-				}
-			}
-			terms = append(terms, store.QueryTerm{
-				Field:  t.Key,
-				Values: vals,
-				Negate: t.Negate,
-				Op:     op,
-			})
-		}
-		sort.Slice(terms, func(i, j int) bool {
-			if terms[i].Field != terms[j].Field {
-				return terms[i].Field < terms[j].Field
-			}
-			if terms[i].Negate != terms[j].Negate {
-				return !terms[i].Negate
-			}
-			return strings.Join(terms[i].Values, ",") < strings.Join(terms[j].Values, ",")
-		})
-		qt.Terms = terms
-	}
-	return qt
 }
 
 // addAgentCreateIfAnyProjectAllows adds "create" to the agents list's
@@ -821,34 +1209,83 @@ func (s *Server) addAgentCreateIfAnyProjectAllows(
 func (s *Server) createAgent(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
+	// Pre-body authorization for callers whose target project is fixed by their
+	// credential or whose identity kind can never create agents (ptone/scion#9658).
+	// Unauthenticated callers, unknown/broker identities, and unauthorized agent
+	// identities are rejected before reading any bytes from r.Body.
+	var preAuthProjectID string
+	if preProjectID, authorizeNow := preBodyAgentCreateProject(GetIdentityFromContext(ctx)); authorizeNow {
+		if !s.authorizeAgentCreate(w, r, preProjectID) {
+			return
+		}
+		preAuthProjectID = preProjectID
+	}
+
+	resolveProjectID := func(raw string) (string, bool) {
+		if gouuid.Validate(raw) == nil {
+			return raw, true
+		}
+		project, err := s.store.GetProjectBySlug(ctx, raw)
+		if err != nil {
+			if err == store.ErrNotFound {
+				NotFound(w, "Project")
+				return "", false
+			}
+			writeErrorFromErr(w, err, "")
+			return "", false
+		}
+		return project.ID, true
+	}
+
+	// Stream-scan the bounded request body to extract and authorize projectId
+	// before decoding the full CreateAgentRequest object graph. Duplicate
+	// top-level projectId keys are rejected by the scanner, so this callback
+	// executes at most once per request.
+	var authorizedRawProjectID string
+	var authorizedProjectID string
 	var req CreateAgentRequest
-	if err := readJSON(r, &req); err != nil {
-		BadRequest(w, "Invalid request body: "+err.Error())
+	if !readBoundedCreateAgentRequest(w, r, &req, func(rawProjectID string) error {
+		resolvedID, ok := resolveProjectID(rawProjectID)
+		if !ok {
+			return errCreateAgentScanAborted
+		}
+		if resolvedID != preAuthProjectID {
+			if !s.authorizeAgentCreate(w, r, resolvedID) {
+				return errCreateAgentScanAborted
+			}
+		}
+		authorizedRawProjectID = rawProjectID
+		authorizedProjectID = resolvedID
+		return nil
+	}) {
 		return
+	}
+
+	if req.ProjectID == "" {
+		ValidationError(w, "projectId is required", nil)
+		return
+	}
+
+	// Defense in depth: verify the decoded projectId matches the scanned one.
+	if req.ProjectID != authorizedRawProjectID || authorizedProjectID == "" {
+		resolvedID, ok := resolveProjectID(req.ProjectID)
+		if !ok {
+			return
+		}
+		if resolvedID != authorizedProjectID && resolvedID != preAuthProjectID {
+			if !s.authorizeAgentCreate(w, r, resolvedID) {
+				return
+			}
+		}
+		req.ProjectID = resolvedID
+	} else {
+		req.ProjectID = authorizedProjectID
 	}
 
 	// Validate required fields
 	if req.Name == "" {
 		ValidationError(w, "name is required", nil)
 		return
-	}
-	if req.ProjectID == "" {
-		ValidationError(w, "projectId is required", nil)
-		return
-	}
-
-	// Resolve project slug to UUID if needed (mirrors listAgents pattern).
-	if gouuid.Validate(req.ProjectID) != nil {
-		project, err := s.store.GetProjectBySlug(ctx, req.ProjectID)
-		if err != nil {
-			if err == store.ErrNotFound {
-				NotFound(w, "Project")
-				return
-			}
-			writeErrorFromErr(w, err, "")
-			return
-		}
-		req.ProjectID = project.ID
 	}
 
 	if req.CleanupMode != "" && req.CleanupMode != "strict" && req.CleanupMode != "force" {
@@ -882,13 +1319,6 @@ func (s *Server) createAgent(w http.ResponseWriter, r *http.Request) {
 
 	if err := labels.Validate(req.Labels); err != nil {
 		ValidationError(w, "Invalid labels: "+err.Error(), nil)
-		return
-	}
-
-	// Authorization for every caller kind. The branch this replaced had no else,
-	// so a caller that was neither agent nor user fell through ungated (#591).
-	// Do not wrap this in an identity-kind test.
-	if !s.authorizeAgentCreate(w, r, req.ProjectID) {
 		return
 	}
 
@@ -1043,6 +1473,11 @@ func quotaRefusal(limitName string, err error) (string, map[string]interface{}) 
 	}
 	if exceeded.Limit == store.LimitMaxAgentsPerProject && exceeded.ScopeType == store.QuotaScopeProject {
 		return fmt.Sprintf("%s (project %s: %d of %d agents in use); stop or delete an agent in this project to free a slot",
+				quotaExceededMessage(exceeded.Limit), exceeded.ScopeID, exceeded.Count, exceeded.Max),
+			map[string]interface{}{"projectId": exceeded.ScopeID, "count": exceeded.Count, "limit": exceeded.Max}
+	}
+	if exceeded.Limit == store.LimitMaxNeverSuspendAgentsPerProject && exceeded.ScopeType == store.QuotaScopeProject {
+		return fmt.Sprintf("%s (project %s: %d of %d never-suspend agents in use); clear suspendPolicy or delete a never-suspend agent in this project to free a slot",
 				quotaExceededMessage(exceeded.Limit), exceeded.ScopeID, exceeded.Count, exceeded.Max),
 			map[string]interface{}{"projectId": exceeded.ScopeID, "count": exceeded.Count, "limit": exceeded.Max}
 	}
@@ -1632,7 +2067,7 @@ func (s *Server) applyCreateEffectCeiling(
 	identity := GetIdentityFromContext(ctx)
 	resource := Resource{Type: "agent", ParentType: "project", ParentID: projectID}
 
-	ceiling, prov, err := s.authzService.sourceEffectCeiling(ctx, identity)
+	ceiling, prov, err := s.authzService.SourceEffectCeiling(ctx, identity)
 	if err != nil {
 		cause, structural := ceilingDenyCauseForError(err)
 		if !structural {
@@ -1756,6 +2191,21 @@ func (s *Server) createAgentInProject(
 		return
 	}
 
+	// Validate create-time suspendPolicy before any persistence or existing-agent
+	// mutation (ptone/scion#9178). Both create routes reach it here.
+	if req.SuspendPolicy != "" {
+		if !s.experimentEnabled(experiments.NeverSuspend) {
+			writeError(w, http.StatusBadRequest, ErrCodeExperimentDisabled,
+				"experiment_disabled: "+experiments.NeverSuspend+" is off; suspendPolicy cannot be set on this hub",
+				map[string]interface{}{"experiment": experiments.NeverSuspend})
+			return
+		}
+		if !store.IsValidSuspendPolicy(req.SuspendPolicy) {
+			ValidationError(w, "invalid suspend policy: "+req.SuspendPolicy, nil)
+			return
+		}
+	}
+
 	// Normalize bounded legacy Profile == ManagedAgentsProfile ("managed-agents")
 	// into req.ManagedAgent = true (clearing req.Profile) and reject contradictory
 	// managed-agent + Runtime Broker placement combinations before any broker
@@ -1807,6 +2257,25 @@ func (s *Server) createAgentInProject(
 		return
 	}
 
+	// Hosted hubs do not accept caller-supplied absolute workspace paths for
+	// any project type; callers pass a project-relative subdirectory instead.
+	if !s.workstation && req.Workspace != "" && isAbsWorkspace(req.Workspace) {
+		ValidationError(w, "absolute workspace paths are not accepted on this hub; pass a project-relative subdirectory", map[string]interface{}{
+			"field": "workspace",
+		})
+		return
+	}
+
+	// When telemetry is enforced by the hub operator, refuse requester-level
+	// attempts to disable it (config.telemetry.enabled=false or
+	// SCION_TELEMETRY_ENABLED=false) up front at create.
+	if s.telemetryEnforced() {
+		if field, disabled := configDisablesTelemetry(req.Config); disabled {
+			writeTelemetryEnforcedRefusal(w, field)
+			return
+		}
+	}
+
 	// Resolve effective agent role using the authority lattice.
 	// Computed early (before broker resolution) so that fail-loud 403 on
 	// role over-requests fires before resource-intensive operations.
@@ -1814,6 +2283,9 @@ func (s *Server) createAgentInProject(
 	var parentRole AgentRole     // empty for user-created agents; set in agent-caller branch
 	var parentMessageMode string // parent's message_mode for inheritance (D10)
 	var parentGitHubTokenPref string
+	var agentRoleSource string
+	var roleLadder string
+	var tokenSource string
 	requestedRole := AgentRole(req.AgentRole)
 
 	// Read project max agent role from annotations (default: full)
@@ -1853,6 +2325,12 @@ func (s *Server) createAgentInProject(
 		}
 		if parentUsesInst {
 			parentGitHubTokenPref = DispatchAgentGitHubTokenInstallation
+			roleLadder = roleLadderInstallation
+			tokenSource = tokenSourceParentPreference
+		}
+		effectiveMax := projectMax
+		if parentUsesInst {
+			effectiveMax = s.effectiveMaxAgentRole(project)
 		}
 
 		// Log the parent role for audit trail
@@ -1861,10 +2339,21 @@ func (s *Server) createAgentInProject(
 			"parent_role", parentRole,
 			"requested_role", requestedRole,
 			"project_max", projectMax,
+			"effective_max", effectiveMax,
 		)
 
 		if requestedRole == "" {
-			requestedRole = parentRole // default: inherit parent's role
+			if parentUsesInst {
+				// ptone/scion#10515 L-2: interactive sub-agent creation by an
+				// installation-preference parent uses the installation ladder
+				// for defaulted roles without ever raising above parentRole.
+				requestedRole = minRole(parentRole, s.projectDefaultInstallationAgentRole(project))
+				agentRoleSource = AgentRoleSourceInstallationDefault
+			} else {
+				requestedRole = parentRole // default: inherit parent's role
+			}
+		} else if parentUsesInst {
+			agentRoleSource = AgentRoleSourceExplicit
 		}
 
 		// Enforce no-escalation: sub-agent role cannot exceed parent's role.
@@ -1876,8 +2365,14 @@ func (s *Server) createAgentInProject(
 					req.AgentRole, parentRole), nil)
 			return
 		}
+		if parentUsesInst && req.AgentRole != "" && CompareRoles(AgentRole(req.AgentRole), effectiveMax) > 0 {
+			writeError(w, http.StatusForbidden, ErrCodeForbidden,
+				fmt.Sprintf("Cannot grant agent role %q: maximum agent role is %q",
+					req.AgentRole, effectiveMax), nil)
+			return
+		}
 
-		effectiveRole = minRole(requestedRole, parentRole, projectMax)
+		effectiveRole = minRole(requestedRole, parentRole, effectiveMax)
 	} else if userIdent := GetUserIdentityFromContext(ctx); userIdent != nil {
 		// User caller: project max is the creation-time limiter.
 		// The live delegation ceiling (Phase 1G) handles user authority bounding
@@ -2338,7 +2833,9 @@ func (s *Server) createAgentInProject(
 			return
 		}
 	}
-	// A count limit is unset, 0 (no limit) or positive (ptone/scion#5605).
+	// Count limits are unset, 0 (no limit) or positive (ptone/scion#5605), and
+	// max_duration must parse strictly as a non-negative duration ("" or "0"
+	// for unset/no limit) whether or not a hub ceiling is configured.
 	if req.Config != nil {
 		issues := map[string]interface{}{}
 		if err := api.ValidateCountLimit("max_turns", req.Config.MaxTurns); err != nil {
@@ -2350,6 +2847,19 @@ func (s *Server) createAgentInProject(
 		if len(issues) > 0 {
 			ValidationError(w, "Config contains invalid count limits", map[string]interface{}{"fields": issues})
 			return
+		}
+		if err := api.ValidateDurationLimit("max_duration", req.Config.MaxDuration); err != nil {
+			writeError(w, http.StatusUnprocessableEntity, ErrCodeValidationError, err.Error(), map[string]interface{}{
+				"field":  "max_duration",
+				"fields": map[string]interface{}{"max_duration": err.Error()},
+			})
+			return
+		}
+		if ceilings := s.agentLimitCeilings(); !ceilings.IsEmpty() {
+			if v := validateScionConfigAgainstCeilings(req.Config, ceilings); v != nil {
+				writeLimitCeilingRefusal(w, v)
+				return
+			}
 		}
 	}
 
@@ -2379,13 +2889,13 @@ func (s *Server) createAgentInProject(
 	}
 	if req.MessageMode != "" {
 		if !store.IsValidMessageMode(req.MessageMode) {
-			ValidationError(w, "invalid message mode: "+req.MessageMode, nil)
+			ValidationError(w, "invalid message mode: "+req.MessageMode+retiredMessageModeHintSuffix(req.MessageMode, false), nil)
 			return
 		}
 		agent.MessageMode = req.MessageMode
 	} else if templateMessageMode != "" {
 		if !store.IsValidMessageMode(templateMessageMode) {
-			ValidationError(w, "invalid template message mode: "+templateMessageMode, nil)
+			ValidationError(w, "invalid template message mode: "+templateMessageMode+retiredMessageModeHintSuffix(templateMessageMode, true), nil)
 			return
 		}
 		agent.MessageMode = templateMessageMode
@@ -2406,6 +2916,12 @@ func (s *Server) createAgentInProject(
 				"Cannot grant hub message mode: "+decision.Reason, nil)
 			return
 		}
+	}
+
+	if req.SuspendPolicy != "" {
+		agent.SuspendPolicy = req.SuspendPolicy
+	} else {
+		agent.SuspendPolicy = store.SuspendPolicyAuto
 	}
 
 	// Persistence (ptone/scion#7780): resolved and stamped here, before the
@@ -2753,6 +3269,9 @@ func (s *Server) createAgentInProject(
 	// It fails only when workspace storage did not respond; that is answered
 	// with 503 here, before any quota reservation or agent row exists.
 	if err := s.deriveAgentConfig(ctx, agent, project, resolvedTemplate); err != nil {
+		if writeHarnessConfigNotActive(w, err) {
+			return
+		}
 		if errors.Is(err, errNoAuthFallbackRefused) {
 			writeError(w, http.StatusUnprocessableEntity, ErrCodeValidationError, errNoAuthFallbackRefused.Error(), nil)
 			return
@@ -2788,6 +3307,18 @@ func (s *Server) createAgentInProject(
 		saOrigin = ""
 		defaultIdentityTier = nil
 		defaultIdentityMode = ""
+	}
+
+	// Raw-token budget & unmeasured-harness admission gate (Tokenomics P3.2 B1).
+	// Checked before reserving broker/project slots or committing the agent row;
+	// skipped for ProvisionOnly=true since no container is launched yet.
+	if !req.ProvisionOnly {
+		if err := s.checkTokenBudgetAdmission(ctx, agent, project); err != nil {
+			if !writeTokenBudgetAdmissionError(w, err) {
+				writeErrorFromErr(w, err, "")
+			}
+			return
+		}
 	}
 
 	// Quota enforcement, in order:
@@ -2832,10 +3363,28 @@ func (s *Server) createAgentInProject(
 		CanDelegateReason: delegateDecision.Reason,
 		AfterSummary:      createAuditAfterSummaryWithSecrets(validatedSecrets),
 	}
-	if agent.AppliedConfig != nil && agent.AppliedConfig.GitHubTokenPreference != "" {
-		if summaryBytes, mErr := json.Marshal(map[string]string{
-			"github_token_preference": agent.AppliedConfig.GitHubTokenPreference,
-		}); mErr == nil {
+	if (agent.AppliedConfig != nil && agent.AppliedConfig.GitHubTokenPreference != "") ||
+		agentRoleSource != "" || roleLadder != "" || tokenSource != "" {
+		summary := map[string]any{}
+		if createAudit.AfterSummary != "" {
+			_ = json.Unmarshal([]byte(createAudit.AfterSummary), &summary)
+		}
+		if agent.AppliedConfig != nil && agent.AppliedConfig.GitHubTokenPreference != "" {
+			summary["github_token_preference"] = agent.AppliedConfig.GitHubTokenPreference
+		}
+		if effectiveRole != "" {
+			summary["agent_role"] = string(effectiveRole)
+		}
+		if agentRoleSource != "" {
+			summary["agent_role_source"] = agentRoleSource
+		}
+		if roleLadder != "" {
+			summary["role_ladder"] = roleLadder
+		}
+		if tokenSource != "" {
+			summary["token_source"] = tokenSource
+		}
+		if summaryBytes, mErr := json.Marshal(summary); mErr == nil {
 			createAudit.AfterSummary = string(summaryBytes)
 		}
 	}
@@ -2862,6 +3411,10 @@ func (s *Server) createAgentInProject(
 		SAOrigin:     saOrigin,
 	}); err != nil {
 		s.releaseAgentQuotas(ctx, agent.ID, runtimeBrokerID)
+		if errors.Is(err, store.ErrQuotaExceeded) || errors.Is(err, ErrQuotaLockContention) {
+			writeQuotaReserveError(w, store.LimitMaxNeverSuspendAgentsPerProject, err)
+			return
+		}
 		if errors.Is(err, errInvalidDisplayName) {
 			writeError(w, http.StatusBadRequest, "invalid_name", err.Error(), nil)
 			return
@@ -2977,6 +3530,11 @@ func (s *Server) createAgentInProject(
 		req.WorkspaceFiles = nil
 	}
 
+	// Start the optional, fail-open template drift check concurrently so it
+	// overlaps with the remaining create/dispatch work under its 2s budget.
+	driftCh, driftCancel := s.startTemplateDriftCheck(ctx, project, resolvedTemplate, agent.ID)
+	defer driftCancel()
+
 	// Workspace bootstrap mode: if WorkspaceFiles are provided with a task,
 	// generate signed upload URLs instead of dispatching immediately.
 	// The CLI will upload files, then call finalize to trigger dispatch.
@@ -3027,7 +3585,9 @@ func (s *Server) createAgentInProject(
 
 			// Set agent to provisioning phase (not dispatched yet)
 			agent.Phase = string(state.PhaseProvisioning)
-			if err := s.store.UpdateAgent(ctx, agent); err != nil {
+			if err := s.store.UpdateAgentStatus(ctx, agent.ID, store.AgentStatusUpdate{
+				Phase: string(state.PhaseProvisioning),
+			}); err != nil {
 				s.agentLifecycleLog.Warn("Failed to update agent status to provisioning", "agent_id", agent.ID, "error", err)
 			}
 
@@ -3050,11 +3610,45 @@ func (s *Server) createAgentInProject(
 				s.agentLifecycleLog.Debug("Workspace bootstrap: files already in storage", "agent_id", agent.ID, "count", len(existingFiles))
 			}
 
+			if w := awaitTemplateDriftWarning(driftCh); w != "" {
+				warnings = append(warnings, w)
+			}
+
 			writeJSON(w, http.StatusCreated, CreateAgentResponse{
-				Agent:      redactedAgentCopy(ctx, s, agent),
-				Warnings:   warnings,
-				UploadURLs: uploadURLs,
-				Expires:    &expires,
+				Agent:             redactedAgentCopy(ctx, s, agent),
+				Warnings:          warnings,
+				UploadURLs:        uploadURLs,
+				Expires:           &expires,
+				TrajectoryCapture: s.trajectoryCaptureStatusForProject(ctx, project),
+			})
+			return
+		}
+	}
+
+	// Linked non-git projects on a local-backend hub dispatched to a remote
+	// broker without a linked local path require workspace bootstrap upload.
+	// If there is nothing to upload (no workspace files or no task), refuse
+	// before dispatching so no broker-side state is created (ptone/scion#6935).
+	if !req.ManagedAgent && !project.IsEmptyPerAgent() && s.workspaceOnRemoteBrokers(project) &&
+		runtimeBrokerID != "" && !s.isEmbeddedBroker(runtimeBrokerID) &&
+		(len(req.WorkspaceFiles) == 0 || req.Task == "") {
+		hasLocalPath := false
+		if provider, err := s.store.GetProjectProvider(ctx, projectID, runtimeBrokerID); err == nil && provider.LocalPath != "" {
+			hasLocalPath = true
+		}
+		if !hasLocalPath {
+			const msg = "This project is not a git repository and the selected broker has no local copy of it, " +
+				"so the workspace must be uploaded from your machine. " +
+				"Run `scion start <agent> \"<task>\"` from the project directory, " +
+				"link the project on that broker, or use a per-agent workspace mode."
+			s.agentLifecycleLog.Warn("Linked non-git project on remote broker without local path has nothing to upload; failing agent create",
+				"agent_id", agent.ID, "project_id", project.ID, "broker_id", runtimeBrokerID,
+				"has_task", req.Task != "", "workspace_files", len(req.WorkspaceFiles))
+			// The agent row and quotas exist, nothing has been dispatched
+			// (nil DeleteRuntime) and no credential has been minted (no
+			// revoke), as for the other pre-dispatch failures.
+			failCreate(createRollback{Stage: createStageWorkspaceStorage, Cause: errors.New("linked non-git project on remote broker without local path has nothing to upload")}, func() {
+				ValidationError(w, msg, nil)
 			})
 			return
 		}
@@ -3174,8 +3768,14 @@ func (s *Server) createAgentInProject(
 		}
 		s.enrichAgent(ctx, agent, project, nil)
 
+		if w := awaitTemplateDriftWarning(driftCh); w != "" {
+			warnings = append(warnings, w)
+		}
+
 		writeJSON(w, http.StatusCreated, CreateAgentResponse{
-			Agent: redactedAgentCopy(ctx, s, agent),
+			Agent:             redactedAgentCopy(ctx, s, agent),
+			Warnings:          warnings,
+			TrajectoryCapture: s.trajectoryCaptureStatusForProject(ctx, project),
 		})
 		return
 	}
@@ -3208,6 +3808,7 @@ func (s *Server) createAgentInProject(
 	// asynchronous launch; the launch then reports back to the hub, which
 	// handles a delete that won the race (see compensateLandedRun).
 	acceptedLaunch := false
+	var provisioned *bool
 	if dispatcher := s.GetDispatcher(); dispatcher != nil {
 		// A create is a start, unless it only provisions. A create-and-start
 		// runs under a start claim (createUnderClaim), which records run
@@ -3283,6 +3884,15 @@ func (s *Server) createAgentInProject(
 					acceptedLaunch = true
 					warnings = append(warnings, s.adoptAcceptedLaunch(ctx, agent)...)
 				} else if envReqs != nil {
+					if len(envReqs.Needs) > 0 && len(filterInstallationEnvGatherKeys(agent, envReqs.Needs)) == 0 {
+						// Broker answered 202 (agent not started, waiting on finalize-env)
+						// requesting only blocked GitHub token keys for an installation-only
+						// agent. Fail closed rather than returning an empty needs list.
+						failCreate(createRollback{Stage: createStageMissingEnv, Cause: ErrBrokerRequestedBlockedGitHubEnv, RevokeCredentials: true, DeleteRuntime: dispatchDeleteFailedCreate(s.store, dispatcher, agent)}, func() {
+							writeError(w, http.StatusBadGateway, ErrCodeRuntimeError, ErrBrokerRequestedBlockedGitHubEnv.Error(), nil)
+						})
+						return
+					}
 					// Broker returned 202: needs env gather
 					agent.Phase = string(state.PhaseProvisioning)
 					if err := s.updateAgentAfterDispatch(ctx, agent); err != nil {
@@ -3302,10 +3912,15 @@ func (s *Server) createAgentInProject(
 					s.enrichAgent(ctx, agent, project, nil)
 					hubEnvGather := s.buildEnvGatherResponse(ctx, agent, envReqs)
 
+					if w := awaitTemplateDriftWarning(driftCh); w != "" {
+						warnings = append(warnings, w)
+					}
+
 					writeJSON(w, http.StatusAccepted, CreateAgentResponse{
-						Agent:     redactedAgentCopy(ctx, s, agent),
-						Warnings:  append(warnings, dispatchWarns.Warnings()...),
-						EnvGather: hubEnvGather,
+						Agent:             redactedAgentCopy(ctx, s, agent),
+						Warnings:          append(warnings, dispatchWarns.Warnings()...),
+						EnvGather:         hubEnvGather,
+						TrajectoryCapture: s.trajectoryCaptureStatusForProject(ctx, project),
 					})
 					return
 				} else {
@@ -3378,6 +3993,17 @@ func (s *Server) createAgentInProject(
 					acceptedLaunch = true
 					warnings = append(warnings, s.adoptAcceptedLaunch(ctx, agent)...)
 				} else if envReqs != nil && len(envReqs.Needs) > 0 {
+					filteredNeeds := filterInstallationEnvGatherKeys(agent, envReqs.Needs)
+					if len(filteredNeeds) == 0 {
+						// Broker answered 202 (agent not started, waiting on finalize-env)
+						// requesting only blocked GitHub token keys for an installation-only
+						// agent. Fail closed rather than treating the unstarted response as
+						// success; rollback revokes any minted credential and removes the row.
+						failCreate(createRollback{Stage: createStageMissingEnv, Cause: ErrBrokerRequestedBlockedGitHubEnv, RevokeCredentials: true, DeleteRuntime: dispatchDeleteFailedCreate(s.store, dispatcher, agent)}, func() {
+							writeError(w, http.StatusBadGateway, ErrCodeRuntimeError, ErrBrokerRequestedBlockedGitHubEnv.Error(), nil)
+						})
+						return
+					}
 					// Broker reported missing required env vars — fail the dispatch.
 					// Clean up the provisioning agent and its files so orphaned
 					// local state doesn't trigger spurious sync-registration.
@@ -3388,7 +4014,10 @@ func (s *Server) createAgentInProject(
 					// (RevokeCredentials), before the row is deleted
 					// (ptone/scion#1956: a create that fails after the mint must
 					// not leave the credential valid for its full TTL).
-					failCreate(createRollback{Stage: createStageMissingEnv, Cause: errors.New("broker reported missing required environment variables"), RevokeCredentials: true, DeleteRuntime: dispatchDeleteFailedCreate(s.store, dispatcher, agent)}, func() { MissingEnvVars(w, envReqs.Needs, s.buildEnvGatherResponse(ctx, agent, envReqs)) })
+					failCreate(createRollback{Stage: createStageMissingEnv, Cause: errors.New("broker reported missing required environment variables"), RevokeCredentials: true, DeleteRuntime: dispatchDeleteFailedCreate(s.store, dispatcher, agent)}, func() {
+						hubEnvGather := s.buildEnvGatherResponse(ctx, agent, envReqs)
+						MissingEnvVars(w, hubEnvGather.Needs, hubEnvGather)
+					})
 					return
 				} else {
 					if !s.preserveTerminalPhase(ctx, agent) {
@@ -3450,7 +4079,17 @@ func (s *Server) createAgentInProject(
 				// hub's coded message, not the raw broker body
 				// (ptone/scion#4024).
 				warnings = append(warnings, api.ProvisionFailedWarningPrefix+dispatchFailureTextWithDefaultTier(err, defaultIdentityTier, defaultIdentityMode))
+				v := false
+				provisioned = &v
+				if updateErr := s.setAgentProvisionFailed(ctx, agent, true); updateErr != nil {
+					warnings = append(warnings, "Failed to record provision failure: "+updateErr.Error())
+				}
 			} else {
+				v := true
+				provisioned = &v
+				if agent.AppliedConfig != nil {
+					agent.AppliedConfig.ProvisionFailed = false
+				}
 				agent.Phase = string(state.PhaseCreated)
 				if err := s.updateAgentAfterDispatch(ctx, agent); err != nil {
 					warnings = append(warnings, "Failed to update agent phase: "+err.Error())
@@ -3490,9 +4129,15 @@ func (s *Server) createAgentInProject(
 	// Enrich agent with project and broker names for display
 	s.enrichAgent(ctx, agent, project, nil)
 
+	if w := awaitTemplateDriftWarning(driftCh); w != "" {
+		warnings = append(warnings, w)
+	}
+
 	writeJSON(w, http.StatusCreated, CreateAgentResponse{
-		Agent:    redactedAgentCopy(ctx, s, agent),
-		Warnings: append(warnings, dispatchWarns.Warnings()...),
+		Agent:             redactedAgentCopy(ctx, s, agent),
+		Warnings:          append(warnings, dispatchWarns.Warnings()...),
+		Provisioned:       provisioned,
+		TrajectoryCapture: s.trajectoryCaptureStatusForProject(ctx, project),
 	})
 }
 
@@ -3563,30 +4208,61 @@ func (s *Server) preserveTerminalPhase(ctx context.Context, agent *store.Agent) 
 
 func (s *Server) updateAgentAfterDispatch(ctx context.Context, agent *store.Agent) error {
 	ctx = lifecycleDispatchResult(ctx, agent) // WP1 E(iv): the broker's answer about agent's run
+	softDeleted, err := s.persistDispatchedConfig(ctx, agent)
+	if err != nil {
+		return err
+	}
+	if softDeleted {
+		return nil
+	}
+	return s.persistDispatchedStatus(ctx, agent, true)
+}
+
+// persistDispatchedConfig writes the non-status fields echoed by a broker
+// dispatch via UpdateAgent, with one CAS retry on ErrVersionConflict.
+// It returns softDeleted=true when a retry re-read finds a soft-deleted row.
+func (s *Server) persistDispatchedConfig(ctx context.Context, agent *store.Agent) (softDeleted bool, err error) {
 	// One retry is intentional here: we only need to recover the common case
-	// where a single concurrent status update bumps StateVersion while dispatch
+	// where a single concurrent metadata write bumps StateVersion while dispatch
 	// is in flight. If a second write wins the race too, return the conflict to
 	// the caller rather than spinning in a longer CAS loop inside the request.
-	err := s.store.UpdateAgent(ctx, agent)
+	err = s.store.UpdateAgent(ctx, agent)
 	if err == nil || !errors.Is(err, store.ErrVersionConflict) {
-		return err
+		return false, err
 	}
 
 	latest, getErr := s.store.GetAgent(ctx, agent.ID)
 	if getErr != nil {
-		return getErr
+		return false, getErr
 	}
 	if !latest.DeletedAt.IsZero() {
 		// Soft-deleted while the dispatch was in flight: the row belongs to
 		// the delete, so the dispatch result is not written.
-		return nil
+		return true, nil
 	}
 
-	mergeDispatchedAgent(latest, agent)
-	return s.store.UpdateAgent(ctx, latest)
+	mergeDispatchedAgentConfig(latest, agent)
+	return false, s.store.UpdateAgent(ctx, latest)
 }
 
-func mergeDispatchedAgent(dst, src *store.Agent) {
+func (s *Server) persistDispatchedStatus(ctx context.Context, agent *store.Agent, preserveTerminal bool) error {
+	su := store.AgentStatusUpdate{
+		Phase:              agent.Phase,
+		Activity:           agent.Activity,
+		ContainerStatus:    agent.ContainerStatus,
+		RuntimeState:       agent.RuntimeState,
+		Message:            agent.Message,
+		StartWrite:         true,
+		IfNotTerminalPhase: preserveTerminal,
+	}
+	if agent.Phase == string(state.PhaseRunning) {
+		su.ClearExit = true
+		su.ClearTerminalRemnants = true
+	}
+	return s.store.UpdateAgentStatus(ctx, agent.ID, su)
+}
+
+func mergeDispatchedAgentConfig(dst, src *store.Agent) {
 	if src.Template != "" {
 		dst.Template = src.Template
 	}
@@ -3599,53 +4275,8 @@ func mergeDispatchedAgent(dst, src *store.Agent) {
 	if src.AppliedConfig != nil {
 		mergeDispatchedAppliedConfig(dst, src)
 	}
-	if src.Message != "" {
-		dst.Message = src.Message
-	}
 	if src.TaskSummary != "" {
 		dst.TaskSummary = src.TaskSummary
-	}
-
-	if isTerminalAgentPhase(dst.Phase) {
-		return
-	}
-	// A delete holds the re-read row (design ptone/scion#2483 §2.1: phase
-	// writers outside UpdateAgentStatus respect the deletion predicate). Its
-	// claim owns the status fields: copying the dispatch's phase would move
-	// a deleting row on, e.g. created to running, or overwrite the claim's
-	// stopping (ptone/scion#3055). The delete engine works from its claim
-	// snapshot (broker, run ID), and the claim's own state_version bump is
-	// what sends a pre-claim dispatch write here, so skipping the status
-	// fields is enough.
-	if deleteStopNoop(dst) {
-		return
-	}
-	if src.Phase != "" {
-		dst.Phase = src.Phase
-	}
-	if src.Activity != "" {
-		dst.Activity = src.Activity
-	}
-	if src.ContainerStatus != "" {
-		dst.ContainerStatus = src.ContainerStatus
-	}
-	if src.RuntimeState != "" {
-		dst.RuntimeState = src.RuntimeState
-	}
-	// A resume that hit a version conflict re-reads the row as dst and
-	// retries with src (the in-memory agent the dispatch already ran
-	// against, including the caller's clear of a stale exit reason/code
-	// from the prior generation). Carry that clear through for a running
-	// resume, the same as the other running-phase fields above — otherwise
-	// the retry's full-row write would keep dst's stale values instead.
-	if src.Phase == string(state.PhaseRunning) {
-		dst.ExitReason = src.ExitReason
-		dst.ExitCode = src.ExitCode
-		// Likewise the caller's clear of the prior generation's message
-		// and stalled marker (empty values included), so the retry writes
-		// what the first attempt would have (ptone/scion#2014).
-		dst.Message = src.Message
-		dst.StalledFromActivity = src.StalledFromActivity
 	}
 }
 
@@ -3662,40 +4293,57 @@ func mergeDispatchedAgent(dst, src *store.Agent) {
 // the caller's rollback then decides the answer as before. Any other first
 // error, or any error of the retry, is returned as is. There is no loop.
 func (s *Server) updateManagedAgentAfterCreate(ctx context.Context, agent *store.Agent) (*store.Agent, error) {
+	stored := agent
 	err := s.store.UpdateAgent(ctx, agent)
-	if err == nil {
-		return agent, nil
-	}
-	if !errors.Is(err, store.ErrVersionConflict) {
-		return nil, err
+	if err != nil {
+		if !errors.Is(err, store.ErrVersionConflict) {
+			return nil, err
+		}
+
+		fresh, getErr := s.store.GetAgent(ctx, agent.ID)
+		if deleteWonOnRead(fresh, getErr) {
+			return nil, err
+		}
+		if getErr != nil {
+			s.agentLifecycleLog.Warn("failed to re-read managed agent after a conflicting post-create write",
+				"agent_id", agent.ID, "error", getErr)
+			return nil, err
+		}
+
+		mergeManagedCreate(fresh, agent)
+		if err := s.store.UpdateAgent(ctx, fresh); err != nil {
+			return nil, err
+		}
+		stored = fresh
 	}
 
-	fresh, getErr := s.store.GetAgent(ctx, agent.ID)
-	if deleteWonOnRead(fresh, getErr) {
-		return nil, err
+	if err := s.store.UpdateAgentStatus(ctx, stored.ID, store.AgentStatusUpdate{
+		Phase:              agent.Phase,
+		Activity:           agent.Activity,
+		StartWrite:         true,
+		IfNotTerminalPhase: true,
+	}); err != nil {
+		// UpdateAgent already recorded the managed Runtime and interaction ID
+		// on the row, so returning this error would make createAgentInProject
+		// treat the interaction as unrecorded and stop it a second time when a
+		// delete won the race between the two writes. Log and let
+		// publishAgentCreatedIfLive -> compensateManagedCreate(recorded=true)
+		// handle any concurrent delete.
+		s.agentLifecycleLog.Warn("Failed to update managed agent status after create; interaction ID already recorded",
+			"agent_id", stored.ID, "error", err)
 	}
-	if getErr != nil {
-		s.agentLifecycleLog.Warn("failed to re-read managed agent after a conflicting post-create write",
-			"agent_id", agent.ID, "error", getErr)
-		return nil, err
+	if fresh, getErr := s.store.GetAgent(ctx, stored.ID); getErr == nil {
+		return fresh, nil
 	}
-
-	mergeManagedCreate(fresh, agent)
-	if err := s.store.UpdateAgent(ctx, fresh); err != nil {
-		return nil, err
-	}
-	return fresh, nil
+	return stored, nil
 }
 
 // mergeManagedCreate copies onto dst (a fresh, live re-read of the row) the
-// fields the managed create sets after the row is committed: the managed
-// Runtime, its annotations (cloud provider, interaction ID, environment ID;
-// other annotation keys on dst are kept), and the running phase and
-// activity. A phase a concurrent writer moved to error or stopped is newer
-// than the create's assumed running and is kept, as mergeDispatchedAgent
-// does; the Runtime and annotations are still written, so a later stop or
-// delete can find the interaction, and the create then stops the
-// interaction itself, since that writer's stop could not find it.
+// config/metadata fields the managed create sets after the row is committed:
+// the managed Runtime and its annotations (cloud provider, interaction ID,
+// environment ID; other annotation keys on dst are kept). Status fields
+// (phase, activity) are written separately via UpdateAgentStatus with
+// IfNotTerminalPhase so a concurrent stop/error is preserved.
 func mergeManagedCreate(dst, src *store.Agent) {
 	dst.Runtime = src.Runtime
 	for _, key := range []string{annotationCloudProvider, annotationInteractionID, annotationEnvironmentID} {
@@ -3708,11 +4356,6 @@ func mergeManagedCreate(dst, src *store.Agent) {
 		}
 		dst.Annotations[key] = v
 	}
-	if isTerminalAgentPhase(dst.Phase) {
-		return
-	}
-	dst.Phase = src.Phase
-	dst.Activity = src.Activity
 }
 
 func isTerminalAgentPhase(phase string) bool {
@@ -3731,6 +4374,23 @@ func isTerminalAgentPhase(phase string) bool {
 	}
 }
 
+// filterInstallationEnvGatherKeys omits blocked GitHub token keys from an
+// env-gather key slice when agent uses installation-only GitHub tokens so the
+// failure check and the returned EnvGatherResponse agree on the same needs set.
+func filterInstallationEnvGatherKeys(agent *store.Agent, keys []string) []string {
+	if !usesInstallationGitHubToken(agent) || len(keys) == 0 {
+		return keys
+	}
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if isBlockedInstallationGitHubEnvKey(k) {
+			continue
+		}
+		out = append(out, k)
+	}
+	return out
+}
+
 // buildEnvGatherResponse converts a broker's env requirements into the Hub-level
 // response format, enriching it with scope information from the dispatcher.
 func (s *Server) buildEnvGatherResponse(ctx context.Context, agent *store.Agent, brokerReqs *RemoteEnvRequirementsResponse) *EnvGatherResponse {
@@ -3740,11 +4400,13 @@ func (s *Server) buildEnvGatherResponse(ctx context.Context, agent *store.Agent,
 	// TZ is never gathered: never forward it to the CLI as a need, even if
 	// an older broker reported one the dispatcher did not already remove.
 	takeTZGatherNeed(brokerReqs)
+	installationOnly := usesInstallationGitHubToken(agent)
+
 	resp := &EnvGatherResponse{
 		AgentID:   agent.ID,
-		Required:  brokerReqs.Required,
-		BrokerHas: brokerReqs.BrokerHas,
-		Needs:     brokerReqs.Needs,
+		Required:  filterInstallationEnvGatherKeys(agent, brokerReqs.Required),
+		BrokerHas: filterInstallationEnvGatherKeys(agent, brokerReqs.BrokerHas),
+		Needs:     filterInstallationEnvGatherKeys(agent, brokerReqs.Needs),
 	}
 
 	// The env var storage scopes that apply to this agent, in the order the
@@ -3754,12 +4416,15 @@ func (s *Server) buildEnvGatherResponse(ctx context.Context, agent *store.Agent,
 	envFilters := envScopeFilters(agent, s.HubID())
 	// An owner's user row the owner material chain rule withholds at start
 	// neither labels a key "user" or "secret" nor counts as stored (decided
-	// without a report; start_owner_material_chain.go). The check decides
+	// without a report; authz_owner_material_chain.go). The check decides
 	// the agent's chain once for the whole response.
 	ownerRows := newOwnerChainCheck(s.authzService, agent)
 
 	// Label each key the Hub provided with the source whose value won.
 	for _, key := range brokerReqs.HubHas {
+		if installationOnly && isBlockedInstallationGitHubEnvKey(key) {
+			continue
+		}
 		if key == agentTZEnvKey {
 			// TZ is labelled with the rung of the agent TZ chain. The
 			// label is advisory, like envGatherStoredScope: a failed
@@ -3781,11 +4446,17 @@ func (s *Server) buildEnvGatherResponse(ctx context.Context, agent *store.Agent,
 	if len(brokerReqs.SecretInfo) > 0 {
 		resp.SecretInfo = make(map[string]SecretKeyInfo, len(brokerReqs.SecretInfo))
 		for k, v := range brokerReqs.SecretInfo {
+			if installationOnly && isBlockedInstallationGitHubEnvKey(k) {
+				continue
+			}
 			resp.SecretInfo[k] = SecretKeyInfo{
 				Description: v.Description,
 				Source:      v.Source,
 				Type:        v.Type,
 			}
+		}
+		if len(resp.SecretInfo) == 0 {
+			resp.SecretInfo = nil
 		}
 	}
 
@@ -3793,7 +4464,7 @@ func (s *Server) buildEnvGatherResponse(ctx context.Context, agent *store.Agent,
 	// Hub actually has it in storage (env_vars table or secret backend).  If
 	// found, this indicates a resolution mismatch — the dispatch should have
 	// included it but didn't.
-	for _, key := range brokerReqs.Needs {
+	for _, key := range resp.Needs {
 		// Check env_vars table, highest-precedence scope first.
 		// as_needed rows count here: they are the usual reason a stored key
 		// was left out of the first dispatch pass.
@@ -3909,7 +4580,7 @@ func (s *Server) envGatherStoredScope(ctx context.Context, envFilters []store.En
 			if skipAsNeeded && v.InjectionMode == store.InjectionModeAsNeeded {
 				continue
 			}
-			if filter.Scope == store.ScopeUser && !ownerRows.allowsRow(ctx, v.AllowProgeny, envRowOwner(filter, v)) {
+			if filter.Scope == store.ScopeUser && !ownerRows.AllowsRow(ctx, v.AllowProgeny, envRowOwner(filter, v)) {
 				continue
 			}
 			return envScopeSourceLabel(filter.Scope), true
@@ -3931,7 +4602,7 @@ func (s *Server) envGatherUserSecretStored(ctx context.Context, agent *store.Age
 		return false
 	}
 	for _, m := range metas {
-		if ownerRows.allowsSecretRow(ctx, m.AllowProgeny, ownerRowScope(m.ScopeID, agent.OwnerID)) {
+		if ownerRows.AllowsSecretRow(ctx, m.AllowProgeny, ownerRowScope(m.ScopeID, agent.OwnerID)) {
 			return true
 		}
 	}
@@ -3962,8 +4633,7 @@ func (s *Server) submitAgentEnv(w http.ResponseWriter, r *http.Request, projectI
 	ctx := r.Context()
 
 	var req SubmitEnvRequest
-	if err := readJSON(r, &req); err != nil {
-		BadRequest(w, "Invalid request body: "+err.Error())
+	if !readBoundedAgentJSON(w, r, maxSettingsBodySize, &req) {
 		return
 	}
 
@@ -4007,8 +4677,9 @@ func (s *Server) submitAgentEnv(w http.ResponseWriter, r *http.Request, projectI
 		project, _ := s.store.GetProject(ctx, projectID)
 		s.enrichAgent(ctx, agent, project, nil)
 		writeJSON(w, http.StatusOK, CreateAgentResponse{
-			Agent:    redactedAgentCopy(ctx, s, agent),
-			Warnings: []string{launchInFlightInputsWarning},
+			Agent:             redactedAgentCopy(ctx, s, agent),
+			Warnings:          []string{launchInFlightInputsWarning},
+			TrajectoryCapture: s.trajectoryCaptureStatusForProject(ctx, project),
 		})
 		return
 	}
@@ -4026,6 +4697,14 @@ func (s *Server) submitAgentEnv(w http.ResponseWriter, r *http.Request, projectI
 	// start claim against the trigger's own create dispatch.
 	if agentHomeFilesPending(agent) {
 		s.writeStartClaimError(ctx, w, errHomeFilesNotDelivered, agent.ID)
+		return
+	}
+
+	// Raw-token budget & unmeasured-harness admission gate (Tokenomics P3.2 B1).
+	if err := s.checkTokenBudgetAdmission(ctx, agent, nil); err != nil {
+		if !writeTokenBudgetAdmissionError(w, err) {
+			writeErrorFromErr(w, err, "")
+		}
 		return
 	}
 
@@ -4085,13 +4764,21 @@ func (s *Server) submitAgentEnv(w http.ResponseWriter, r *http.Request, projectI
 		if writeSecretResolutionError(w, err) {
 			return
 		}
+		if writeBrokerRecordReadError(w, err) {
+			return
+		}
 		if writeWorkspaceModeCapabilityError(w, err) {
 			return
 		}
 		var stillMissing *ErrEnvStillMissing
 		if errors.As(err, &stillMissing) {
-			MissingEnvVars(w, stillMissing.Requirements.Needs,
-				s.buildEnvGatherResponse(ctx, agent, stillMissing.Requirements))
+			filteredNeeds := filterInstallationEnvGatherKeys(agent, stillMissing.Requirements.Needs)
+			if len(stillMissing.Requirements.Needs) > 0 && len(filteredNeeds) == 0 {
+				writeError(w, http.StatusBadGateway, ErrCodeRuntimeError, ErrBrokerRequestedBlockedGitHubEnv.Error(), nil)
+				return
+			}
+			hubEnvGather := s.buildEnvGatherResponse(ctx, agent, stillMissing.Requirements)
+			MissingEnvVars(w, hubEnvGather.Needs, hubEnvGather)
 			return
 		}
 		if ref := deleteClaimedDuringDispatch(err, agent.ID); ref != nil {
@@ -4150,8 +4837,9 @@ func (s *Server) submitAgentEnv(w http.ResponseWriter, r *http.Request, projectI
 	s.enrichAgent(ctx, agent, project, nil)
 
 	writeJSON(w, http.StatusOK, CreateAgentResponse{
-		Agent:    redactedAgentCopy(ctx, s, agent),
-		Warnings: append(dispatchWarns.Warnings(), warnings...),
+		Agent:             redactedAgentCopy(ctx, s, agent),
+		Warnings:          append(dispatchWarns.Warnings(), warnings...),
+		TrajectoryCapture: s.trajectoryCaptureStatusForProject(ctx, project),
 	})
 }
 
@@ -4255,6 +4943,7 @@ func (s *Server) enrichAgents(ctx context.Context, agents []store.Agent) {
 	// the compact view read the items built here, so the redaction is
 	// upstream of toCompact.
 	seesDeletionDetail := callerSeesDeletionDetail(ctx)
+	holdDetailByProject := make(map[string]bool)
 	// The `suspension` view (ptone/scion#3433), one hold read per project.
 	suspensions := s.agentSuspensionViews(ctx, agents)
 	for i := range agents {
@@ -4262,7 +4951,7 @@ func (s *Server) enrichAgents(ctx context.Context, agents []store.Agent) {
 		// The client-facing `launch` view (design §3.2), computed fresh per response.
 		agents[i].Launch = store.ComputeAgentLaunch(&agents[i], now)
 		// The client-facing `deletion` view (design ptone/scion#2483 §2.2).
-		agents[i].Deletion = deletionViewForCaller(&agents[i], now, seesDeletionDetail)
+		agents[i].Deletion = s.agentDeletionViewForCaller(ctx, &agents[i], now, seesDeletionDetail, holdDetailByProject)
 		agents[i].ProvisionedOnly = store.ComputeAgentProvisionedOnly(&agents[i])
 		// The read-only pinned placement view (flat Runtime Brokers).
 		agents[i].PinnedRuntimeTarget = store.ComputeAgentPinnedRuntimeTarget(&agents[i])
@@ -4313,6 +5002,22 @@ func (s *Server) enrichAgentRuntime(ctx context.Context, agent *store.Agent) {
 	}
 }
 
+// enrichAgentProjectSlug fills agent.ProjectSlug from the project record when
+// none is set. Like enrichAgentRuntime, it is for raw (otherwise unenriched)
+// reads published as SSE events (ptone/scion#3083), since ProjectSlug is not
+// persisted on the agent row.
+func (s *Server) enrichAgentProjectSlug(ctx context.Context, agent *store.Agent) {
+	if agent == nil || agent.ProjectSlug != "" || agent.ProjectID == "" {
+		return
+	}
+	p, err := s.store.GetProject(ctx, agent.ProjectID)
+	if err != nil {
+		s.agentLifecycleLog.Debug("failed to get project for slug enrichment", "agent_id", agent.ID, "project_id", agent.ProjectID, "error", err)
+		return
+	}
+	agent.ProjectSlug = p.Slug
+}
+
 // enrichAgent populates Project, ProjectSlug and RuntimeBrokerName fields for a single agent.
 // project and broker parameters are optional pre-fetched values to avoid redundant lookups.
 func (s *Server) enrichAgent(ctx context.Context, agent *store.Agent, project *store.Project, broker *store.RuntimeBroker) {
@@ -4327,7 +5032,7 @@ func (s *Server) enrichAgent(ctx context.Context, agent *store.Agent, project *s
 	agent.Launch = store.ComputeAgentLaunch(agent, now)
 	// The client-facing `deletion` view (design ptone/scion#2483 §2.2),
 	// with its detail fields for platform admins only (ptone/scion#3122).
-	agent.Deletion = deletionViewForCaller(agent, now, callerSeesDeletionDetail(ctx))
+	agent.Deletion = s.agentDeletionViewForCaller(ctx, agent, now, callerSeesDeletionDetail(ctx))
 	agent.ProvisionedOnly = store.ComputeAgentProvisionedOnly(agent)
 	// The read-only pinned placement view (flat Runtime Brokers).
 	agent.PinnedRuntimeTarget = store.ComputeAgentPinnedRuntimeTarget(agent)
@@ -4469,11 +5174,42 @@ func (s *Server) handleAgentByID(w http.ResponseWriter, r *http.Request) {
 	case AgentRouteMetricsSummary:
 		s.handleAgentMetricsSummary(w, r, id)
 
+	case AgentRouteUsage:
+		s.handleAgentUsage(w, r, id)
+	case AgentRouteUsageEvents:
+		s.handleAgentUsageEvents(w, r, id)
+	case AgentRouteUsageCapabilities:
+		s.handleAgentUsageCapabilities(w, r, id)
+
+	case AgentRouteTrajectoryPrepare:
+		s.handleAgentTrajectorySegmentsPrepare(w, r, id)
+	case AgentRouteTrajectoryCommit:
+		s.handleAgentTrajectorySegmentsCommit(w, r, id)
+	case AgentRouteTrajectorySegments:
+		s.handleAgentTrajectorySegmentsList(w, r, id)
+	case AgentRouteTrajectoryDownload:
+		s.handleAgentTrajectorySegmentDownload(w, r, id, route.Suffix.Param)
+	case AgentRouteTrajectoryContent:
+		s.handleAgentTrajectorySegmentContent(w, r, id, route.Suffix.Param)
+	case AgentRouteTrajectoryRuns:
+		s.handleAgentTrajectoryRunsList(w, r, id)
+	case AgentRouteTrajectoryRunSessions:
+		s.handleAgentTrajectoryRunSessionsList(w, r, id, route.Suffix.Param)
+	case AgentRouteTrajectorySessionDownload:
+		s.handleAgentTrajectorySessionATIFDownload(w, r, id, route.Suffix.Param, route.Suffix.SecondParam)
+	case AgentRouteTrajectorySessionContent:
+		s.handleAgentTrajectorySessionATIFContentRead(w, r, id, route.Suffix.Param, route.Suffix.SecondParam)
+
 	case AgentRouteHoldLift:
 		s.handleAgentHoldLift(w, r, id)
+	case AgentRouteAcknowledgeMounts:
+		s.handleAgentAcknowledgeMounts(w, r, id)
 
 	case AgentRoutePendingConfig:
 		s.handleAgentPendingConfig(w, r, id)
+
+	case AgentRouteLabels:
+		s.handleAgentLabels(w, r, id)
 
 	case AgentRouteDelegations:
 		s.handleAgentDelegations(w, r, id)
@@ -4508,6 +5244,8 @@ func (s *Server) handleAgentByID(w http.ResponseWriter, r *http.Request) {
 		s.handleAgentAction(w, r, id, api.AgentActionTokenRefresh)
 	case AgentRouteActionRefreshToken:
 		s.handleAgentAction(w, r, id, api.AgentActionRefreshToken)
+	case AgentRouteActionJiraToken:
+		s.handleAgentAction(w, r, id, api.AgentActionJiraToken)
 	case AgentRouteActionOutbound:
 		s.handleAgentAction(w, r, id, api.AgentActionOutboundMessage)
 	case AgentRouteActionMetrics:
@@ -4667,18 +5405,49 @@ func (s *Server) writeAgentResponse(w http.ResponseWriter, r *http.Request, agen
 	s.enrichAgent(ctx, agent, nil, nil)
 	s.setDeletionBlocksStart(ctx, agent)
 	resolvedHarness, harnessCaps := s.resolveAgentHarnessCapabilities(ctx, agent)
+	var activitySince *time.Time
+	if agent.ActivitySince != nil {
+		t := agent.ActivitySince.UTC()
+		activitySince = &t
+	}
+	idleSuspendEnabled, idleSuspendAfter := s.idleSuspendSettings()
+	harnessSupportsResume := !isManagedAgentRuntime(agent.Runtime) && harnessCaps.Resume.Support != api.SupportNo
+	idleSuspendAt := computeAgentIdleSuspendView(
+		agent,
+		time.Now(),
+		s.experimentEnabled(experiments.IdleSuspend) && idleSuspendEnabled,
+		idleSuspendAfter,
+		s.neverSuspendActive(agent),
+		harnessSupportsResume,
+	)
+	var lastReincarnatedAt *time.Time
+	if ts, err := s.store.LatestCompletedAgentReincarnationAt(ctx, agent.ID); err != nil {
+		slog.WarnContext(ctx, "agent detail: reading latest completed reincarnation failed; omitting lastReincarnatedAt",
+			"agent_id", agent.ID, "error", err)
+	} else if ts != nil {
+		t := ts.UTC()
+		lastReincarnatedAt = &t
+	}
 
 	// Compute capabilities for this agent
+	identity := GetIdentityFromContext(ctx)
+	canViewClusterIdentity := agent.EffectiveConfig != nil &&
+		agent.EffectiveConfig.KubernetesIdentity != nil &&
+		s.callerCanViewAgentClusterIdentity(ctx, identity, agent)
 	resp := AgentWithCapabilities{
 		Agent:               *agent,
 		ResolvedHarness:     resolvedHarness,
 		HarnessCapabilities: &harnessCaps,
 		HarnessVendor:       harness.Vendor(resolvedHarness),
 		ModelSize:           agentModelSize(agent),
+		EffectiveConfig:     agentEffectiveConfigView(agent, canViewClusterIdentity),
 		CloudLogging:        s.logQueryService != nil,
 		SSHHostKey:          s.agentSSHHostKey(agent),
+		ActivitySince:       activitySince,
+		IdleSuspendAt:       idleSuspendAt,
+		LastReincarnatedAt:  lastReincarnatedAt,
 	}
-	if identity := GetIdentityFromContext(ctx); identity != nil {
+	if identity != nil {
 		resp.Cap = s.authzService.ComputeCapabilities(ctx, identity, agentResource(agent))
 
 		// Compute detailed messageability with reachable counts for the detail endpoint.
@@ -4719,6 +5488,13 @@ func (s *Server) writeAgentResponse(w http.ResponseWriter, r *http.Request, agen
 	// delegated procedure, so the state is left out rather than redacted.
 	if identity := GetIdentityFromContext(ctx); !isDelegatedAgentIdentity(identity) {
 		resp.Authority = s.newAgentAuthorityReader(identity).authority(ctx, agent)
+	}
+
+	if s.experimentEnabled(experiments.TokenomicsTrajectoryCapture) && agent.ProjectID != "" {
+		if project, err := s.store.GetProject(ctx, agent.ProjectID); err == nil && project != nil {
+			status := s.resolveTrajectoryCapturePolicy(ctx, project)
+			resp.TrajectoryCapture = &status
+		}
 	}
 
 	resp.AppliedConfig, resp.PendingConfig = s.redactAgentConfigsForResponse(resp.AppliedConfig, resp.PendingConfig, s.envViewAllowed(ctx, GetIdentityFromContext(ctx), agent, resp.Cap))
@@ -4800,7 +5576,7 @@ func (s *Server) agentEditAccessFor(ctx context.Context, identity Identity, agen
 	// credential scopes must cover the role. A lookup error counts as not
 	// allowed. The role actually requested is checked again, with the
 	// rest of the authority rules, when the reincarnation is asked for.
-	ceiling, prov, err := s.authzService.sourceEffectCeiling(ctx, identity)
+	ceiling, prov, err := s.authzService.SourceEffectCeiling(ctx, identity)
 	if err != nil {
 		return access
 	}
@@ -4829,10 +5605,45 @@ func (s *Server) updateAgent(w http.ResponseWriter, r *http.Request, id string) 
 func (s *Server) applyAgentUpdate(w http.ResponseWriter, r *http.Request, agent *store.Agent) {
 	ctx := r.Context()
 
+	// Agents may never modify agent labels (ptone/scion#9521). Check explicitly
+	// before general authorization when the caller is an agent principal and
+	// the request includes a labels field, without altering non-label behavior.
+	// Bound the pre-auth read with http.MaxBytesReader so an agent caller cannot
+	// force unbounded buffering before authorization runs.
+	var preReadBody []byte
+	var bodyPreRead bool
+	if isAgentDerivedCaller(ctx) && r.Body != nil {
+		var err error
+		preReadBody, err = io.ReadAll(http.MaxBytesReader(w, r.Body, maxSettingsBodySize))
+		if err != nil {
+			if isMaxBytesError(err) {
+				writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large",
+					"request body exceeds maximum size", nil)
+				return
+			}
+			BadRequest(w, "Invalid request body: "+err.Error())
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(preReadBody))
+		bodyPreRead = true
+		if patchBodyHasLabelsField(preReadBody) {
+			writeForbidden(w, errMsgAgentsCannotEditLabels)
+			return
+		}
+	}
+
 	// This handler had no authorization of any kind before #591: any
 	// authenticated caller could rename, relabel and rewrite the config of any
 	// agent on the hub, including its GCP identity.
 	if !s.authorize(w, r, agentResource(agent), ActionUpdate) {
+		return
+	}
+	if agent.IsUnderCaptureHold() {
+		deleteInProgressRefusal(agent.ID).write(w)
+		return
+	}
+	if err := s.checkWorkspaceMigrationClaim(ctx, agent.ProjectID); err != nil {
+		writeErrorFromErr(w, err, "")
 		return
 	}
 
@@ -4852,6 +5663,10 @@ func (s *Server) applyAgentUpdate(w http.ResponseWriter, r *http.Request, agent 
 		// through reincarnate; held role edits are not stored yet).
 		// Without them it is ignored, as before.
 		AgentRole *string `json:"agentRole,omitempty"`
+		// SuspendPolicy sets the agent's automatic suspension policy
+		// ("auto" or "never"). Tier-T0 immediate metadata, gated by the
+		// lifecycle.never_suspend experiment.
+		SuspendPolicy *string `json:"suspendPolicy,omitempty"`
 	}
 
 	// The body is read into a buffer, rather than decoded straight off
@@ -4861,16 +5676,31 @@ func (s *Server) applyAgentUpdate(w http.ResponseWriter, r *http.Request, agent 
 	// decoded to (every ScionConfig field is `omitempty`, so an omitted key
 	// and an explicit zero value are otherwise indistinguishable).
 	var body []byte
-	if r.Body != nil {
+	if bodyPreRead {
+		body = preReadBody
+	} else if r.Body != nil {
 		var err error
-		body, err = io.ReadAll(r.Body)
+		body, err = io.ReadAll(http.MaxBytesReader(w, r.Body, maxSettingsBodySize))
 		if err != nil {
+			if isMaxBytesError(err) {
+				writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large",
+					"request body exceeds maximum size", nil)
+				return
+			}
 			BadRequest(w, "Invalid request body: "+err.Error())
 			return
 		}
 	}
 	if err := json.Unmarshal(body, &updates); err != nil {
 		BadRequest(w, "Invalid request body: "+err.Error())
+		return
+	}
+
+	// Execution containers hold human CLI credentials (ptone/scion#8812 §3.4 S8):
+	// ownership cannot be changed. Refuse any PATCH that attempts to set or
+	// clear ownerId/owner_id on an execution container.
+	if isShellAgent(agent) && patchBodyHasOwnerField(body) {
+		writeForbidden(w, "execution container: ownership cannot be changed")
 		return
 	}
 
@@ -4903,11 +5733,43 @@ func (s *Server) applyAgentUpdate(w http.ResponseWriter, r *http.Request, agent 
 		}
 	}
 
+	// S7 (ptone/scion#8812 §3.4): refuse any harness switch to or from the
+	// reserved built-in "shell" execution container outright, before any
+	// optimistic-lock, phase, or state mutation.
+	if msg := shellPatchHarnessSwitchError(agent, updates.Config, rawFields); msg != "" {
+		ValidationError(w, msg, nil)
+		return
+	}
+
+	// S7 (ptone/scion#8812 §3.4): on a shell execution container, every
+	// top-level PATCH key outside the non-launch metadata allowlist (name,
+	// labels, annotations, taskSummary, stateVersion) requires owner-human
+	// authorization via authorizeAgentTargetAction (ActionAttach), blocking
+	// project admins without attach and all agent principals. Unknown or
+	// future top-level keys fail closed to ActionAttach by default.
+	if isShellAgent(agent) && shellPatchHasNonMetadataKeys(body) {
+		if !s.authorizeAgentLifecycle(w, r, agent, ActionAttach) {
+			return
+		}
+	}
+
 	// Env writes require agent.attach in addition to agent.update
 	// (ptone/scion#5599), matching the env action route (agentActionPermission).
 	// Checked before any optimistic-lock, phase, or state mutation so a caller
 	// without attach is refused and nothing changes.
 	if updates.Config != nil && parseEnvPatch(rawFields).hasEdits() {
+		if !s.authorize(w, r, agentResource(agent), ActionAttach) {
+			return
+		}
+	}
+
+	// Image writes (including setting, echoing, or clearing with "" / null)
+	// require agent.attach in addition to agent.update (ptone/scion#3402):
+	// changing another user's agent image follows the same rule as attaching
+	// to that agent. Checked before any optimistic-lock, phase, or state
+	// mutation so a caller without attach is refused without disclosing
+	// whether the image differs.
+	if updates.Config != nil && (updates.Config.Image != "" || presentConfigKeys["image"]) {
 		if !s.authorize(w, r, agentResource(agent), ActionAttach) {
 			return
 		}
@@ -4926,6 +5788,19 @@ func (s *Server) applyAgentUpdate(w http.ResponseWriter, r *http.Request, agent 
 		return
 	}
 
+	if updates.SuspendPolicy != nil {
+		if !s.experimentEnabled(experiments.NeverSuspend) {
+			writeError(w, http.StatusBadRequest, ErrCodeExperimentDisabled,
+				"experiment_disabled: "+experiments.NeverSuspend+" is off; suspendPolicy cannot be set on this hub",
+				map[string]interface{}{"experiment": experiments.NeverSuspend})
+			return
+		}
+		if !store.IsValidSuspendPolicy(*updates.SuspendPolicy) {
+			ValidationError(w, "invalid suspend policy: "+*updates.SuspendPolicy, map[string]interface{}{"field": "suspendPolicy"})
+			return
+		}
+	}
+
 	// Refuse, before anything is written, a request that names a key the
 	// mutability table locks for this agent (agent_config_mutability.go):
 	// the same rule GET editability reports.
@@ -4934,7 +5809,7 @@ func (s *Server) applyAgentUpdate(w http.ResponseWriter, r *http.Request, agent 
 		resolvedHarness, _ := s.resolveAgentHarnessCapabilities(ctx, agent)
 		appliedFixed = appliedFixedValues(agent, resolvedHarness)
 	}
-	if ref := lockedPatchKeysFor(agent, heldEdits, presentAgentPatchKeys(updates.Name, updates.Labels, updates.Annotations, updates.TaskSummary, updates.GCPIdentity != nil, updates.ExplicitTimezone != nil), rawFields, updates.Config, appliedFixed); ref != nil {
+	if ref := lockedPatchKeysFor(agent, heldEdits, presentAgentPatchKeys(updates.Name, updates.Labels, updates.Annotations, updates.TaskSummary, updates.GCPIdentity != nil, updates.ExplicitTimezone != nil, updates.SuspendPolicy != nil), rawFields, updates.Config, appliedFixed); ref != nil {
 		writePatchRefusal(w, agent, ref, updates.Config != nil)
 		return
 	}
@@ -5248,7 +6123,154 @@ func (s *Server) applyAgentUpdate(w http.ResponseWriter, r *http.Request, agent 
 		timezoneSource = &tz.Source
 	}
 
-	if updates.Name != "" {
+	// SuspendPolicy update: warn if the harness cannot resume (design §4.6),
+	// persist via conditional SetAgentSuspendPolicy with in-transaction
+	// before/after audit when the value actually transitions, and report
+	// suspensionInFlight if a stop or suspend is already in flight (design §4.2
+	// point 3). Always run writeSuspendPolicyTx when updates.SuspendPolicy != nil
+	// rather than trusting the handler-entry snapshot, so concurrent PATCHes
+	// serialize on the row lock and derive audit + disposition from the atomic
+	// transition result.
+	if updates.SuspendPolicy != nil && *updates.SuspendPolicy == store.SuspendPolicyNever {
+		if ok, harnessType, reason := s.harnessSupportsResume(ctx, agent); !ok {
+			switch {
+			case harnessType != "":
+				warnings = append(warnings, fmt.Sprintf("harness %q does not support resume; this agent is never auto-suspended so suspendPolicy=%q has no effect", harnessType, store.SuspendPolicyNever))
+			case reason != "":
+				warnings = append(warnings, fmt.Sprintf("%s; suspendPolicy=%q may have no effect", reason, store.SuspendPolicyNever))
+			default:
+				warnings = append(warnings, fmt.Sprintf("unable to verify whether this agent's harness supports resume; suspendPolicy=%q may have no effect", store.SuspendPolicyNever))
+			}
+		}
+	}
+
+	needsRowUpdate := updates.Name != "" ||
+		updates.Labels != nil ||
+		updates.Annotations != nil ||
+		updates.TaskSummary != "" ||
+		updates.Config != nil ||
+		updates.GCPIdentity != nil ||
+		updates.ExplicitTimezone != nil ||
+		len(pendingExperimentOff) > 0
+
+	var suspensionInFlight bool
+	var suspendPolicyChanged bool
+	writeSuspendPolicyTx := func(tx store.Store, effectiveLimit int64) error {
+		target := *updates.SuspendPolicy
+		changed, err := tx.SetAgentSuspendPolicy(ctx, agent.ID, target)
+		if err != nil {
+			return err
+		}
+		if changed && target == store.SuspendPolicyNever && effectiveLimit > 0 {
+			if err := checkNeverSuspendQuotaAfterWriteInTx(ctx, tx, agent.ProjectID, effectiveLimit); err != nil {
+				return err
+			}
+		}
+		suspendPolicyChanged = changed
+		if changed {
+			// suspend_policy is a binary enum ("auto" / "never"), so a
+			// conditional transition to target came atomically from the other
+			// value.
+			beforePolicy := store.SuspendPolicyAuto
+			if target == store.SuspendPolicyAuto {
+				beforePolicy = store.SuspendPolicyNever
+			}
+			policyAudit := &store.MutationAuditRecord{
+				MutationType:  mutationTypeAgentSuspendPolicySet,
+				TargetType:    "agent",
+				TargetID:      agent.ID,
+				BeforeSummary: beforePolicy,
+				AfterSummary:  target,
+				Timestamp:     time.Now(),
+			}
+			auditActorFromContext(ctx).ApplyActor(policyAudit)
+			applyHubActorFallback(policyAudit)
+			if err := tx.CreateMutationAudit(ctx, policyAudit); err != nil {
+				return fmt.Errorf("agent update suspend policy audit: %w", err)
+			}
+		}
+		if target == store.SuspendPolicyNever {
+			fresh, err := tx.GetAgent(ctx, agent.ID)
+			if err != nil {
+				return err
+			}
+			suspensionInFlight = isAutoSuspendInFlight(fresh)
+		}
+		return nil
+	}
+
+	labelsChanged := updates.Labels != nil && !maps.Equal(before.labels, agent.Labels)
+
+	// Re-check for an active workspace migration claim inside the write
+	// transaction after updating/locking the agent row, preserving the
+	// Agent -> Project lock order used by CommitProjectWorkspaceMigration.
+	checkMigrationClaimTx := func(tx store.Store) error {
+		if agent.ProjectID == "" {
+			return nil
+		}
+		if _, err := tx.GetProjectForUpdate(ctx, agent.ProjectID); err != nil && !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		return checkWorkspaceMigrationClaimInStore(ctx, tx, agent.ProjectID)
+	}
+
+	if updates.SuspendPolicy != nil {
+		runPatchTx := func(effectiveLimit int64) error {
+			return s.store.WithTx(ctx, func(tx store.Store) error {
+				if needsRowUpdate {
+					if err := tx.UpdateAgent(ctx, agent); err != nil {
+						return err
+					}
+					if updates.Name != "" {
+						keys := api.IdentityKeysFor(agent.Slug, agent.Name)
+						if err := tx.ReplaceAgentIdentityKeys(ctx, agent.ID, agent.ProjectID, keys); err != nil {
+							return err
+						}
+					}
+					if saWrite != nil {
+						if err := saWrite.apply(r, tx, agent.ID); err != nil {
+							return err
+						}
+					}
+					if labelsChanged {
+						if err := writeAgentLabelsAuditTx(ctx, tx, agent.ID, before.labels, agent.Labels); err != nil {
+							return err
+						}
+					}
+				}
+				if err := writeSuspendPolicyTx(tx, effectiveLimit); err != nil {
+					return err
+				}
+				return checkMigrationClaimTx(tx)
+			})
+		}
+		var err error
+		if *updates.SuspendPolicy == store.SuspendPolicyNever {
+			err = s.withNeverSuspendQuotaLock(ctx, projectQuotaSubject(agent), agent.ProjectID, runPatchTx)
+		} else {
+			err = runPatchTx(0)
+		}
+		if err != nil {
+			if errors.Is(err, store.ErrQuotaExceeded) || errors.Is(err, ErrQuotaLockContention) {
+				writeQuotaReserveError(w, store.LimitMaxNeverSuspendAgentsPerProject, err)
+				return
+			}
+			writeErrorFromErr(w, err, "")
+			return
+		}
+		agent.SuspendPolicy = *updates.SuspendPolicy
+		// Derive disposition.applied from the store's atomic transition result
+		// rather than the handler-entry snapshot.
+		if suspendPolicyChanged {
+			if *updates.SuspendPolicy == store.SuspendPolicyNever {
+				before.suspendPolicy = store.SuspendPolicyAuto
+			} else {
+				before.suspendPolicy = store.SuspendPolicyNever
+			}
+		} else {
+			before.suspendPolicy = *updates.SuspendPolicy
+		}
+	} else if updates.Name != "" {
 		// Name and its identity key are written in the same transaction:
 		// the key row is what makes the key's per-project uniqueness a
 		// database invariant, so it must never be able to drift from the
@@ -5267,9 +6289,16 @@ func (s *Server) applyAgentUpdate(w http.ResponseWriter, r *http.Request, agent 
 				return err
 			}
 			if saWrite != nil {
-				return saWrite.apply(r, tx, agent.ID)
+				if err := saWrite.apply(r, tx, agent.ID); err != nil {
+					return err
+				}
 			}
-			return nil
+			if labelsChanged {
+				if err := writeAgentLabelsAuditTx(ctx, tx, agent.ID, before.labels, agent.Labels); err != nil {
+					return err
+				}
+			}
+			return checkMigrationClaimTx(tx)
 		})
 		if err != nil {
 			writeErrorFromErr(w, err, "")
@@ -5282,13 +6311,40 @@ func (s *Server) applyAgentUpdate(w http.ResponseWriter, r *http.Request, agent 
 			if err := tx.UpdateAgent(ctx, agent); err != nil {
 				return err
 			}
-			return saWrite.apply(r, tx, agent.ID)
+			if err := saWrite.apply(r, tx, agent.ID); err != nil {
+				return err
+			}
+			if labelsChanged {
+				if err := writeAgentLabelsAuditTx(ctx, tx, agent.ID, before.labels, agent.Labels); err != nil {
+					return err
+				}
+			}
+			return checkMigrationClaimTx(tx)
 		})
 		if err != nil {
 			writeErrorFromErr(w, err, "")
 			return
 		}
-	} else if err := s.store.UpdateAgent(ctx, agent); err != nil {
+	} else if labelsChanged {
+		err := s.store.WithTx(ctx, func(tx store.Store) error {
+			if err := tx.UpdateAgent(ctx, agent); err != nil {
+				return err
+			}
+			if err := writeAgentLabelsAuditTx(ctx, tx, agent.ID, before.labels, agent.Labels); err != nil {
+				return err
+			}
+			return checkMigrationClaimTx(tx)
+		})
+		if err != nil {
+			writeErrorFromErr(w, err, "")
+			return
+		}
+	} else if err := s.store.WithTx(ctx, func(tx store.Store) error {
+		if err := tx.UpdateAgent(ctx, agent); err != nil {
+			return err
+		}
+		return checkMigrationClaimTx(tx)
+	}); err != nil {
 		writeErrorFromErr(w, err, "")
 		return
 	}
@@ -5313,17 +6369,31 @@ func (s *Server) applyAgentUpdate(w http.ResponseWriter, r *http.Request, agent 
 		disposition.Held = configHeld
 	}
 	writeJSON(w, http.StatusOK, agentUpdateResponse{
-		Agent:            redactedAgentCopy(ctx, s, agent),
-		ResolvedTimezone: resolvedTimezone,
-		TimezoneSource:   timezoneSource,
-		Warnings:         warnings,
-		Disposition:      disposition,
+		Agent:              redactedAgentCopy(ctx, s, agent),
+		ResolvedTimezone:   resolvedTimezone,
+		TimezoneSource:     timezoneSource,
+		Warnings:           warnings,
+		Disposition:        disposition,
+		SuspensionInFlight: suspensionInFlight,
 	})
+}
+
+// isAutoSuspendInFlight reports whether a stop or suspend is already in flight
+// on agent a (either an active idle-suspend claim, or a running agent whose
+// run_intent has already been swapped to stopped).
+func isAutoSuspendInFlight(a *store.Agent) bool {
+	if a == nil {
+		return false
+	}
+	if a.IdleSuspendClaimActive {
+		return true
+	}
+	return a.Phase == string(state.PhaseRunning) && a.RunIntent == store.RunIntentStopped
 }
 
 // presentAgentPatchKeys lists the top-level wire keys an agent PATCH names,
 // by the same presence rules applyAgentUpdate writes them with.
-func presentAgentPatchKeys(name string, lbls, annotations map[string]string, taskSummary string, hasGCPIdentity, hasTimezone bool) []string {
+func presentAgentPatchKeys(name string, lbls, annotations map[string]string, taskSummary string, hasGCPIdentity, hasTimezone, hasSuspendPolicy bool) []string {
 	var keys []string
 	if name != "" {
 		keys = append(keys, "name")
@@ -5342,6 +6412,9 @@ func presentAgentPatchKeys(name string, lbls, annotations map[string]string, tas
 	}
 	if hasTimezone {
 		keys = append(keys, "explicitTimezone")
+	}
+	if hasSuspendPolicy {
+		keys = append(keys, "suspendPolicy")
 	}
 	return keys
 }
@@ -5427,11 +6500,16 @@ func removedConfigEntries(old, req *api.ScionConfig, present map[string]bool, ca
 }
 
 // removedEntriesWarnings returns the PATCH warnings naming the entries
-// removedConfigEntries reports.
+// removedConfigEntries reports. Env keys recorded in ClearedFields are removed
+// by the broker at the next start, whereas mcp_servers and volumes remain until
+// the next reincarnation.
 func removedEntriesWarnings(removed map[string][]string) []string {
 	var out []string
+	if r := removed["env"]; len(r) > 0 {
+		out = append(out, "config.env: removed "+strings.Join(r, ", ")+" now; those variables will be removed at the next start")
+	}
 	for _, w := range []struct{ key, what string }{
-		{"env", "variables"}, {"mcp_servers", "MCP servers"}, {"volumes", "volumes"},
+		{"mcp_servers", "MCP servers"}, {"volumes", "volumes"},
 	} {
 		if r := removed[w.key]; len(r) > 0 {
 			out = append(out, "config."+w.key+": removed "+strings.Join(r, ", ")+" now; the agent keeps those "+w.what+" until the next reincarnation (a plain start does not remove them)")
@@ -5455,19 +6533,25 @@ func configPatchPhase(phase string) bool {
 // outside config, as it stood before the PATCH, so the disposition can
 // leave out keys the request echoed unchanged.
 type agentPatchSnapshot struct {
-	name        string
-	labels      map[string]string
-	annotations map[string]string
-	taskSummary string
-	gcpIdentity *store.GCPIdentityConfig
+	name          string
+	labels        map[string]string
+	annotations   map[string]string
+	taskSummary   string
+	gcpIdentity   *store.GCPIdentityConfig
+	suspendPolicy string
 }
 
 func agentPatchSnapshotOf(agent *store.Agent) agentPatchSnapshot {
+	sp := agent.SuspendPolicy
+	if sp == "" {
+		sp = store.SuspendPolicyAuto
+	}
 	snap := agentPatchSnapshot{
-		name:        agent.Name,
-		labels:      maps.Clone(agent.Labels),
-		annotations: maps.Clone(agent.Annotations),
-		taskSummary: agent.TaskSummary,
+		name:          agent.Name,
+		labels:        maps.Clone(agent.Labels),
+		annotations:   maps.Clone(agent.Annotations),
+		taskSummary:   agent.TaskSummary,
+		suspendPolicy: sp,
 	}
 	if agent.AppliedConfig != nil && agent.AppliedConfig.GCPIdentity != nil {
 		id := *agent.AppliedConfig.GCPIdentity
@@ -5515,6 +6599,13 @@ func agentUpdateDisposition(before agentPatchSnapshot, after *store.Agent, confi
 	if timezoneChanged {
 		applied = append(applied, "explicitTimezone")
 	}
+	afterPolicy := after.SuspendPolicy
+	if afterPolicy == "" {
+		afterPolicy = store.SuspendPolicyAuto
+	}
+	if afterPolicy != before.suspendPolicy {
+		applied = append(applied, "suspendPolicy")
+	}
 	sort.Strings(applied)
 	return AgentUpdateDisposition{
 		Applied:            applied,
@@ -5537,6 +6628,11 @@ type agentUpdateResponse struct {
 	// Disposition names the keys the request changed, by when each takes
 	// effect.
 	Disposition AgentUpdateDisposition `json:"disposition"`
+	// SuspensionInFlight is true when a PATCH setting suspendPolicy="never"
+	// committed while a stop or suspend was already in flight (an active
+	// idle-suspend claim, or a running agent whose run_intent is already
+	// stopped); the in-flight operation is not canceled.
+	SuspensionInFlight bool `json:"suspensionInFlight,omitempty"`
 }
 
 // checkBrokerAvailability verifies the agent's runtime broker is reachable.
@@ -5644,14 +6740,38 @@ func (s *Server) performAgentDelete(w http.ResponseWriter, r *http.Request, agen
 		force:        query.Get("force") == "true",
 		requestedBy:  identity.ID(),
 	}
+	// Execution containers hold human CLI credentials in $HOME (ptone/scion#8812
+	// §3.4 I1/S8): a caller holding agent.delete without attach (such as a
+	// project admin/owner) must not be able to preserve the container's files on
+	// delete and inherit $HOME by creating a same-named agent. Force
+	// deleteFiles=true unless the caller passes ActionAttach; if the attach
+	// decision is indeterminate, fail closed with 503 rather than silently
+	// overwriting the caller's deleteFiles=false choice.
+	if isShellAgent(agent) && !params.deleteFiles {
+		if denial := s.authorizeAgentTargetAction(ctx, identity, agent, ActionAttach); denial != nil {
+			if denial.Indeterminate() {
+				writeError(w, http.StatusServiceUnavailable, ErrCodeUnavailable,
+					"Could not verify execution container attach authorization; retry", nil)
+				return
+			}
+			params.deleteFiles = true
+		}
+	}
 
 	for attempt := 0; ; attempt++ {
-		// Idempotency: an already-deleted agent returns 204.
+		// Idempotency: an already-deleted agent returns 204, except when
+		// force=true targets a soft-deleted row whose retained-files purge is
+		// under trajectory capture custody hold (P6.2 R3b/N2).
 		if !agent.DeletedAt.IsZero() {
+			if params.force && agent.IsUnderCaptureHold() {
+				s.forceDeletePurgeHeldAgent(w, r, identity, agent, query.Get("reason"))
+				return
+			}
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		// A live delete: join it rather than starting a second one.
+		// A live delete: join it rather than starting a second one. Never write
+		// a force_delete audit/gap pair here because no forced dispatch is made.
 		if deletionActive(agent) {
 			s.joinAgentDeletion(w, r, agent.ID, agent.DeletionClaim, deadline, isAdmin)
 			return
@@ -5668,6 +6788,27 @@ func (s *Server) performAgentDelete(w http.ResponseWriter, r *http.Request, agen
 			return
 		}
 
+		// Tokenomics P6.2 H4/O5/R1: check project.trajectory.force_delete before
+		// claiming whenever force=true targets an agent already under capture
+		// hold (regardless of deleteFiles), or a non-held agent whose delete
+		// removes files under custody hold. Audit and gap rows are written only
+		// after the claim succeeds so no false gap is recorded on a lost race,
+		// soft-deleted 204, or live-delete join (R3).
+		retention, retainFiles := s.softDeleteSettings()
+		wouldSoft := retention > 0 && !params.force && !params.hard && !agent.IsIncompleteCreate()
+		preRemovesFiles := api.DeleteRemovesAgentFiles(params.deleteFiles, wouldSoft, retainFiles, false, false)
+		if params.force && (agent.IsUnderCaptureHold() || (preRemovesFiles && s.shouldCaptureHold(ctx, agent, false))) {
+			if !s.authorizeTrajectoryForceDelete(ctx, identity, agent) {
+				writeError(w, http.StatusForbidden, ErrCodeCaptureForceDeleteForbidden,
+					"Access denied: project.trajectory.force_delete is required to force-delete an agent under trajectory capture custody hold",
+					map[string]interface{}{
+						"agentId":   agent.ID,
+						"projectId": agent.ProjectID,
+					})
+				return
+			}
+		}
+
 		// Verify the broker is reachable before claiming, to avoid orphaned
 		// containers. Force bypasses this so stuck agents can always be
 		// cleaned up; managed agents have no broker; a created row with no
@@ -5678,6 +6819,18 @@ func (s *Server) performAgentDelete(w http.ResponseWriter, r *http.Request, agen
 		finalizing := agent.DeletionState == store.DeletionStateFinalizing
 		if !isManagedAgentRuntime(agent.Runtime) && !deleteSkipsBrokerCheck(agent) && !finalizing && !params.force && !s.checkBrokerAvailability(w, r, agent) {
 			return
+		}
+		// Tokenomics P6.2 rollout-skew guard (ptone/scion#10610): before
+		// claiming a non-forced delete that would send captureHold=true to a
+		// runtime broker, verify the broker advertises Capabilities.CaptureHold.
+		// An older broker ignores captureHold and deletes files without holding.
+		if !isManagedAgentRuntime(agent.Runtime) && !deleteSkipsBrokerCheck(agent) && !finalizing && !params.force && preRemovesFiles && s.shouldCaptureHold(ctx, agent, false) {
+			if err := s.checkBrokerCaptureHoldCapability(ctx, agent); err != nil {
+				if !writeRuntimeTargetRefusal(w, err) {
+					writeErrorFromErr(w, err, "")
+				}
+				return
+			}
 		}
 
 		plan, err := s.claimAgentDeletion(ctx, agent.ID, params)
@@ -5690,6 +6843,28 @@ func (s *Server) performAgentDelete(w http.ResponseWriter, r *http.Request, agen
 			return
 		}
 		if plan != nil {
+			planRemovesFiles := api.DeleteRemovesAgentFiles(plan.req.DeleteFiles, plan.req.Soft, plan.req.Soft && !plan.req.DeleteFiles, false, false)
+			if plan.req.Force && !plan.skipDispatch && (plan.wasHeld || (planRemovesFiles && s.shouldCaptureHold(ctx, plan.snapshot, false))) {
+				if !s.authorizeTrajectoryForceDelete(ctx, identity, plan.snapshot) {
+					s.restoreClaimedDeletionAfterForceGateFailure(ctx, plan)
+					writeError(w, http.StatusForbidden, ErrCodeCaptureForceDeleteForbidden,
+						"Access denied: project.trajectory.force_delete is required to force-delete an agent under trajectory capture custody hold",
+						map[string]interface{}{
+							"agentId":   plan.snapshot.ID,
+							"projectId": plan.snapshot.ProjectID,
+						})
+					return
+				}
+				if err := s.recordTrajectoryForceDeleteAuditAndGap(ctx, plan.snapshot, query.Get("reason")); err != nil {
+					s.restoreClaimedDeletionAfterForceGateFailure(ctx, plan)
+					s.agentLifecycleLog.Error("agent force_delete: failed to record audit/gap rows before dispatch",
+						"agent_id", plan.snapshot.ID, "project_id", plan.snapshot.ProjectID, "error", err)
+					writeError(w, http.StatusInternalServerError, ErrCodeInternalError,
+						"Failed to record trajectory force-delete audit", nil)
+					return
+				}
+				plan.forceAuditWritten = true
+			}
 			s.events.PublishAgentStatus(ctx, plan.snapshot)
 			done := s.runAgentDeletion(ctx, plan)
 			s.awaitAgentDeletion(w, r, plan, done, deadline, isAdmin)
@@ -5731,13 +6906,15 @@ func (s *Server) awaitAgentDeletion(w http.ResponseWriter, r *http.Request, plan
 		switch out.kind {
 		case deletionOutcomeDeleted:
 			w.WriteHeader(http.StatusNoContent)
+		case deletionOutcomeHeld:
+			s.writeDeleteAccepted(w, r.Context(), plan.snapshot.ID, isAdmin)
 		case deletionOutcomeFailed:
 			writeDeletionFailureWithRefusal(w, plan.snapshot.ID, out.code, out.message, out.retryAfter, out.refusal, isAdmin)
 		default: // lost: someone else holds the row now
 			s.joinAgentDeletion(w, r, plan.snapshot.ID, plan.claim, deadline, isAdmin)
 		}
 	case <-timer.C:
-		s.writeDeleteAccepted(w, plan.snapshot.ID, isAdmin)
+		s.writeDeleteAccepted(w, r.Context(), plan.snapshot.ID, isAdmin)
 	case <-r.Context().Done():
 		// The client went away; the engine keeps running detached.
 	}
@@ -5906,6 +7083,7 @@ func (s *Server) handleAgentAction(w http.ResponseWriter, r *http.Request, id, a
 		action == api.AgentActionMetrics ||
 		action == api.AgentActionTokenRefresh ||
 		action == api.AgentActionRefreshToken ||
+		action == api.AgentActionJiraToken ||
 		action == api.AgentActionOutboundMessage
 
 	// --- set_message_mode action: own permission model (D7) ---
@@ -6066,6 +7244,8 @@ actionDispatch:
 		s.handleAgentTokenRefresh(w, r, id)
 	case api.AgentActionRefreshToken:
 		s.handleAgentGitHubTokenRefresh(w, r, id)
+	case api.AgentActionJiraToken:
+		s.handleAgentJiraTokenRefresh(w, r, id)
 	case api.AgentActionOutboundMessage:
 		s.handleAgentOutboundMessage(w, r, id)
 	case api.AgentActionMetrics:
@@ -6095,8 +7275,7 @@ func (s *Server) handleAgentExec(w http.ResponseWriter, r *http.Request, id stri
 		Command []string `json:"command"`
 		Timeout int      `json:"timeout,omitempty"`
 	}
-	if err := readJSON(r, &req); err != nil {
-		BadRequest(w, "Invalid request body: "+err.Error())
+	if !readBoundedAgentJSON(w, r, maxSettingsBodySize, &req) {
 		return
 	}
 	if len(req.Command) == 0 {
@@ -6273,6 +7452,17 @@ func (s *Server) handleAgentTokenRefresh(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	if agent != nil && agent.Phase == string(state.PhaseSuspended) {
+		logAgentTokenRefusal(r.Context(), s.authConfig.Logger, agentTokenCauseRefreshSuspended,
+			"agent_id", id,
+			"project_id", agent.ProjectID,
+			"phase", agent.Phase,
+			"suspend_reason", agent.SuspendReason,
+		)
+		recordAgentTokenIssueDenied(r.Context(), s.store, agent, &agentTokenIssueError{
+			Site:      mintSiteRefresh,
+			Suspended: true,
+			Err:       errAgentTokenRefreshSuspended,
+		})
 		writeError(w, http.StatusForbidden, ErrCodeForbidden,
 			"agent is suspended", nil)
 		return
@@ -6506,6 +7696,14 @@ func dispatchCreateErrorResponseForBroker(w http.ResponseWriter, err error, agen
 	if writeSecretResolutionError(w, err) {
 		return
 	}
+	if writeBrokerRecordReadError(w, err) {
+		return
+	}
+	// A bound application the broker cannot realize, or one whose apply is
+	// incomplete, is a typed refusal (412 / 409), not a broker failure.
+	if writeAppDispatchError(w, err) {
+		return
+	}
 	// The project's clone URL is one provisioning refuses: 422 with the
 	// refusal's fixed text, as at project create.
 	if writeSharedCloneSourceRefused(w, err) {
@@ -6546,12 +7744,13 @@ func dispatchCreateErrorResponseForBroker(w http.ResponseWriter, err error, agen
 // has a profile list for the target broker (ptone/scion#3817).
 func writeCreateBrokerRuntimeUnavailable(w http.ResponseWriter, err error, runtime string, broker *store.RuntimeBroker) bool {
 	if isBrokerRuntimeUnavailable(err) {
-		if profile, ok := brokerProfileUnresolved(err); ok {
+		if detail, ok := brokerProfileUnresolved(err); ok {
+			msg := brokerCreateProfileUnresolvedMessage(detail)
 			if names := knownBrokerProfileNames(broker); len(names) > 0 {
-				msg := brokerProfileUnresolvedMessage(profile) + " (available profiles: " + strings.Join(names, ", ") + ")"
-				writeError(w, http.StatusServiceUnavailable, brokerCodeRuntimeUnavailable, msg, nil)
-				return true
+				msg += " (available profiles: " + strings.Join(names, ", ") + ")"
 			}
+			writeError(w, http.StatusServiceUnavailable, brokerCodeRuntimeUnavailable, msg, nil)
+			return true
 		}
 	}
 	return writeBrokerRuntimeUnavailable(w, err, runtime)
@@ -6661,10 +7860,10 @@ func relayWorkspaceStorageUnconfigured(w http.ResponseWriter, err error) bool {
 
 // relayBrokerRefusal writes a broker refusal of a dispatch -- 422
 // harness_config_unusable, 422 storage_migration_required, 403 forbidden,
-// 400 validation_error, 409 conflict or 503 project_storage_unavailable --
-// with the broker's status, code and message instead of the generic 502,
-// and reports whether it did. For any other error it writes nothing and
-// returns false.
+// 400 validation_error, 404 not_found, 409 conflict or 503
+// project_storage_unavailable -- with the broker's status, code and message
+// instead of the generic 502, and reports whether it did. For any other error
+// it writes nothing and returns false.
 //
 // The 422 harness_config_unusable and 403 forbidden answers are the broker's
 // refusal of the harness-config a dispatch would run: its provisioner cannot
@@ -6699,7 +7898,19 @@ func relayBrokerRefusalWithDefaultTier(w http.ResponseWriter, err error, tier *d
 	case se.StatusCode == http.StatusBadRequest && code == hostedguard.ErrorCode:
 		// A hosted broker refused member-written config. The broker's
 		// text names the field and entry only, never a host path or value.
+	case se.StatusCode == http.StatusBadRequest && code == api.LaunchCodeAgentPolicyRefused:
+		// A broker policy refused the start (operator agent_policy or
+		// host-networking metadata policy). The broker's text is fixed or
+		// bounded public text, never a host path or raw runtime error.
 	case se.StatusCode == http.StatusPreconditionFailed && code == api.BrokerErrCodeUnsupportedCapability:
+	case se.StatusCode == http.StatusPreconditionFailed &&
+		(code == api.LaunchCodePrivateStatePermissions || code == api.LaunchCodeRetiredProjectLayout):
+		// Broker on-disk layout refusal (ptone/scion#11151, ptone/scion#11152).
+		// Relay only known path-free messages and the allowlisted
+		// details.experiment key so host paths or internal broker markers never
+		// leak to clients.
+		writeError(w, se.StatusCode, code, brokerLayoutRefusalMessage(code, se.brokerErrorMessage()), brokerLayoutClientDetails(se.brokerErrorDetails()))
+		return true
 	case se.StatusCode == http.StatusUnprocessableEntity && code == harnessConfigUnusableErrorCode:
 	case se.StatusCode == http.StatusUnprocessableEntity && code == storageMigrationRequiredErrorCode:
 	case se.StatusCode == http.StatusUnprocessableEntity && code == api.BrokerErrCodeGitConfigRefused:
@@ -6720,6 +7931,11 @@ func relayBrokerRefusalWithDefaultTier(w http.ResponseWriter, err error, tier *d
 		writeError(w, se.StatusCode, code, projectPathRefusalGeneric, nil)
 		return true
 	case se.StatusCode == http.StatusConflict && code == ErrCodeConflict:
+	case se.StatusCode == http.StatusNotFound && code == ErrCodeNotFound:
+		// A configured harness-config or template that did not resolve on the
+		// broker during create, start, or restart (ptone/scion#1316, #5433,
+		// #5682). Matches only ErrCodeNotFound, not agent_not_found or plain
+		// non-JSON 404s.
 	case se.StatusCode == http.StatusForbidden && code == ErrCodeForbidden:
 		// Harness-config policy is today the broker's only producer of a
 		// 403 "forbidden". If the broker ever sends 403 forbidden with a
@@ -6779,6 +7995,42 @@ func skillResolutionClientDetails(details map[string]interface{}) map[string]int
 		}
 	}
 	return out
+}
+
+// brokerLayoutRefusalMessage returns msg when it is one of the Runtime Broker's
+// known path-free refusal texts for a layout refusal code
+// (private_state_permissions or retired_project_layout), and the fixed default
+// text for code otherwise. This guarantees no host path can leak through the
+// Hub even from an unexpected or older broker message.
+func brokerLayoutRefusalMessage(code, msg string) string {
+	switch code {
+	case api.LaunchCodePrivateStatePermissions:
+		const defaultMsg = "broker state directories are group or world writable; run scion doctor on the broker host"
+		disabledMsg := fmt.Sprintf("broker state directories are group or world writable; automatic repair is disabled on this hub (experiment %s); run scion doctor on the broker host", experiments.BrokerLayoutRepair)
+		if msg == defaultMsg || msg == disabledMsg {
+			return msg
+		}
+		return defaultMsg
+	case api.LaunchCodeRetiredProjectLayout:
+		const defaultMsg = "the project directory on this broker uses a retired layout; run scion doctor on the broker host"
+		disabledMsg := fmt.Sprintf("the project directory on this broker uses a retired layout; automatic repair is disabled on this hub (experiment %s); run scion doctor on the broker host", experiments.BrokerLayoutRepair)
+		if msg == defaultMsg || msg == disabledMsg {
+			return msg
+		}
+		return defaultMsg
+	default:
+		return "broker layout check failed; run scion doctor on the broker host"
+	}
+}
+
+// brokerLayoutClientDetails keeps only the allowlisted details.experiment key
+// (when it names experiments.BrokerLayoutRepair) from a broker layout refusal,
+// dropping internal markers such as startAttempted or runId.
+func brokerLayoutClientDetails(details map[string]interface{}) map[string]interface{} {
+	if exp, ok := details["experiment"].(string); ok && exp == experiments.BrokerLayoutRepair {
+		return map[string]interface{}{"experiment": exp}
+	}
+	return nil
 }
 
 // ---------------------------------------------------------------------------

@@ -20,6 +20,8 @@ import (
 	"fmt"
 	"strconv"
 	"time"
+
+	"github.com/GoogleCloudPlatform/scion/pkg/observability/txdiag"
 )
 
 // ReviewSession is the row of one review tab, as its heartbeat last reported it
@@ -122,11 +124,14 @@ func (s *sqlStore) TouchReviewSession(ctx context.Context, rs ReviewSession, edi
 	if rs.ArtifactID == "" || rs.PrincipalKind == "" || rs.PrincipalRef == "" || rs.SessionID == "" {
 		return errors.New("artifacts: TouchReviewSession needs an artifact, a principal and a session id")
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := txdiag.BeginTx(ctx, s.db, nil)
 	if err != nil {
 		return fmt.Errorf("artifacts: begin review session: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := s.lockLiveArtifact(ctx, tx, rs.ArtifactID); err != nil {
+		return err
+	}
 	if s.dialect == dialectPostgres {
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1, hashtext($2))`,
 			reviewSessionLockClass, rs.ArtifactID+"\x1f"+PrincipalRef(rs.PrincipalKind, rs.PrincipalRef)); err != nil {

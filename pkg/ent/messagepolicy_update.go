@@ -100,34 +100,6 @@ func (_u *MessagePolicyUpdate) SetNillableScope(v *store.MessagePolicyScope) *Me
 	return _u
 }
 
-// SetViolationRule sets the "violation_rule" field.
-func (_u *MessagePolicyUpdate) SetViolationRule(v string) *MessagePolicyUpdate {
-	_u.mutation.SetViolationRule(v)
-	return _u
-}
-
-// SetNillableViolationRule sets the "violation_rule" field if the given value is not nil.
-func (_u *MessagePolicyUpdate) SetNillableViolationRule(v *string) *MessagePolicyUpdate {
-	if v != nil {
-		_u.SetViolationRule(*v)
-	}
-	return _u
-}
-
-// SetSystemOneRule sets the "system_one_rule" field.
-func (_u *MessagePolicyUpdate) SetSystemOneRule(v string) *MessagePolicyUpdate {
-	_u.mutation.SetSystemOneRule(v)
-	return _u
-}
-
-// SetNillableSystemOneRule sets the "system_one_rule" field if the given value is not nil.
-func (_u *MessagePolicyUpdate) SetNillableSystemOneRule(v *string) *MessagePolicyUpdate {
-	if v != nil {
-		_u.SetSystemOneRule(*v)
-	}
-	return _u
-}
-
 // SetSystemOneRefs sets the "system_one_refs" field.
 func (_u *MessagePolicyUpdate) SetSystemOneRefs(v []string) *MessagePolicyUpdate {
 	_u.mutation.SetSystemOneRefs(v)
@@ -143,6 +115,12 @@ func (_u *MessagePolicyUpdate) AppendSystemOneRefs(v []string) *MessagePolicyUpd
 // ClearSystemOneRefs clears the value of the "system_one_refs" field.
 func (_u *MessagePolicyUpdate) ClearSystemOneRefs() *MessagePolicyUpdate {
 	_u.mutation.ClearSystemOneRefs()
+	return _u
+}
+
+// SetChain sets the "chain" field.
+func (_u *MessagePolicyUpdate) SetChain(v *store.MessagePolicyChain) *MessagePolicyUpdate {
+	_u.mutation.SetChain(v)
 	return _u
 }
 
@@ -183,34 +161,6 @@ func (_u *MessagePolicyUpdate) SetOnFailedReasons(v map[string]string) *MessageP
 // ClearOnFailedReasons clears the value of the "on_failed_reasons" field.
 func (_u *MessagePolicyUpdate) ClearOnFailedReasons() *MessagePolicyUpdate {
 	_u.mutation.ClearOnFailedReasons()
-	return _u
-}
-
-// SetRejectReason sets the "reject_reason" field.
-func (_u *MessagePolicyUpdate) SetRejectReason(v string) *MessagePolicyUpdate {
-	_u.mutation.SetRejectReason(v)
-	return _u
-}
-
-// SetNillableRejectReason sets the "reject_reason" field if the given value is not nil.
-func (_u *MessagePolicyUpdate) SetNillableRejectReason(v *string) *MessagePolicyUpdate {
-	if v != nil {
-		_u.SetRejectReason(*v)
-	}
-	return _u
-}
-
-// SetRejectRemediation sets the "reject_remediation" field.
-func (_u *MessagePolicyUpdate) SetRejectRemediation(v string) *MessagePolicyUpdate {
-	_u.mutation.SetRejectRemediation(v)
-	return _u
-}
-
-// SetNillableRejectRemediation sets the "reject_remediation" field if the given value is not nil.
-func (_u *MessagePolicyUpdate) SetNillableRejectRemediation(v *string) *MessagePolicyUpdate {
-	if v != nil {
-		_u.SetRejectRemediation(*v)
-	}
 	return _u
 }
 
@@ -322,11 +272,6 @@ func (_u *MessagePolicyUpdate) check() error {
 			return &ValidationError{Name: "mode", err: fmt.Errorf(`ent: validator failed for field "MessagePolicy.mode": %w`, err)}
 		}
 	}
-	if v, ok := _u.mutation.ViolationRule(); ok {
-		if err := messagepolicy.ViolationRuleValidator(v); err != nil {
-			return &ValidationError{Name: "violation_rule", err: fmt.Errorf(`ent: validator failed for field "MessagePolicy.violation_rule": %w`, err)}
-		}
-	}
 	if v, ok := _u.mutation.OnUncertain(); ok {
 		if err := messagepolicy.OnUncertainValidator(v); err != nil {
 			return &ValidationError{Name: "on_uncertain", err: fmt.Errorf(`ent: validator failed for field "MessagePolicy.on_uncertain": %w`, err)}
@@ -372,12 +317,6 @@ func (_u *MessagePolicyUpdate) sqlSave(ctx context.Context) (_node int, err erro
 	if value, ok := _u.mutation.Scope(); ok {
 		_spec.SetField(messagepolicy.FieldScope, field.TypeJSON, value)
 	}
-	if value, ok := _u.mutation.ViolationRule(); ok {
-		_spec.SetField(messagepolicy.FieldViolationRule, field.TypeString, value)
-	}
-	if value, ok := _u.mutation.SystemOneRule(); ok {
-		_spec.SetField(messagepolicy.FieldSystemOneRule, field.TypeString, value)
-	}
 	if value, ok := _u.mutation.SystemOneRefs(); ok {
 		_spec.SetField(messagepolicy.FieldSystemOneRefs, field.TypeJSON, value)
 	}
@@ -388,6 +327,9 @@ func (_u *MessagePolicyUpdate) sqlSave(ctx context.Context) (_node int, err erro
 	}
 	if _u.mutation.SystemOneRefsCleared() {
 		_spec.ClearField(messagepolicy.FieldSystemOneRefs, field.TypeJSON)
+	}
+	if value, ok := _u.mutation.Chain(); ok {
+		_spec.SetField(messagepolicy.FieldChain, field.TypeJSON, value)
 	}
 	if value, ok := _u.mutation.OnUncertain(); ok {
 		_spec.SetField(messagepolicy.FieldOnUncertain, field.TypeString, value)
@@ -400,12 +342,6 @@ func (_u *MessagePolicyUpdate) sqlSave(ctx context.Context) (_node int, err erro
 	}
 	if _u.mutation.OnFailedReasonsCleared() {
 		_spec.ClearField(messagepolicy.FieldOnFailedReasons, field.TypeJSON)
-	}
-	if value, ok := _u.mutation.RejectReason(); ok {
-		_spec.SetField(messagepolicy.FieldRejectReason, field.TypeString, value)
-	}
-	if value, ok := _u.mutation.RejectRemediation(); ok {
-		_spec.SetField(messagepolicy.FieldRejectRemediation, field.TypeString, value)
 	}
 	if value, ok := _u.mutation.Revision(); ok {
 		_spec.SetField(messagepolicy.FieldRevision, field.TypeInt64, value)
@@ -512,34 +448,6 @@ func (_u *MessagePolicyUpdateOne) SetNillableScope(v *store.MessagePolicyScope) 
 	return _u
 }
 
-// SetViolationRule sets the "violation_rule" field.
-func (_u *MessagePolicyUpdateOne) SetViolationRule(v string) *MessagePolicyUpdateOne {
-	_u.mutation.SetViolationRule(v)
-	return _u
-}
-
-// SetNillableViolationRule sets the "violation_rule" field if the given value is not nil.
-func (_u *MessagePolicyUpdateOne) SetNillableViolationRule(v *string) *MessagePolicyUpdateOne {
-	if v != nil {
-		_u.SetViolationRule(*v)
-	}
-	return _u
-}
-
-// SetSystemOneRule sets the "system_one_rule" field.
-func (_u *MessagePolicyUpdateOne) SetSystemOneRule(v string) *MessagePolicyUpdateOne {
-	_u.mutation.SetSystemOneRule(v)
-	return _u
-}
-
-// SetNillableSystemOneRule sets the "system_one_rule" field if the given value is not nil.
-func (_u *MessagePolicyUpdateOne) SetNillableSystemOneRule(v *string) *MessagePolicyUpdateOne {
-	if v != nil {
-		_u.SetSystemOneRule(*v)
-	}
-	return _u
-}
-
 // SetSystemOneRefs sets the "system_one_refs" field.
 func (_u *MessagePolicyUpdateOne) SetSystemOneRefs(v []string) *MessagePolicyUpdateOne {
 	_u.mutation.SetSystemOneRefs(v)
@@ -555,6 +463,12 @@ func (_u *MessagePolicyUpdateOne) AppendSystemOneRefs(v []string) *MessagePolicy
 // ClearSystemOneRefs clears the value of the "system_one_refs" field.
 func (_u *MessagePolicyUpdateOne) ClearSystemOneRefs() *MessagePolicyUpdateOne {
 	_u.mutation.ClearSystemOneRefs()
+	return _u
+}
+
+// SetChain sets the "chain" field.
+func (_u *MessagePolicyUpdateOne) SetChain(v *store.MessagePolicyChain) *MessagePolicyUpdateOne {
+	_u.mutation.SetChain(v)
 	return _u
 }
 
@@ -595,34 +509,6 @@ func (_u *MessagePolicyUpdateOne) SetOnFailedReasons(v map[string]string) *Messa
 // ClearOnFailedReasons clears the value of the "on_failed_reasons" field.
 func (_u *MessagePolicyUpdateOne) ClearOnFailedReasons() *MessagePolicyUpdateOne {
 	_u.mutation.ClearOnFailedReasons()
-	return _u
-}
-
-// SetRejectReason sets the "reject_reason" field.
-func (_u *MessagePolicyUpdateOne) SetRejectReason(v string) *MessagePolicyUpdateOne {
-	_u.mutation.SetRejectReason(v)
-	return _u
-}
-
-// SetNillableRejectReason sets the "reject_reason" field if the given value is not nil.
-func (_u *MessagePolicyUpdateOne) SetNillableRejectReason(v *string) *MessagePolicyUpdateOne {
-	if v != nil {
-		_u.SetRejectReason(*v)
-	}
-	return _u
-}
-
-// SetRejectRemediation sets the "reject_remediation" field.
-func (_u *MessagePolicyUpdateOne) SetRejectRemediation(v string) *MessagePolicyUpdateOne {
-	_u.mutation.SetRejectRemediation(v)
-	return _u
-}
-
-// SetNillableRejectRemediation sets the "reject_remediation" field if the given value is not nil.
-func (_u *MessagePolicyUpdateOne) SetNillableRejectRemediation(v *string) *MessagePolicyUpdateOne {
-	if v != nil {
-		_u.SetRejectRemediation(*v)
-	}
 	return _u
 }
 
@@ -747,11 +633,6 @@ func (_u *MessagePolicyUpdateOne) check() error {
 			return &ValidationError{Name: "mode", err: fmt.Errorf(`ent: validator failed for field "MessagePolicy.mode": %w`, err)}
 		}
 	}
-	if v, ok := _u.mutation.ViolationRule(); ok {
-		if err := messagepolicy.ViolationRuleValidator(v); err != nil {
-			return &ValidationError{Name: "violation_rule", err: fmt.Errorf(`ent: validator failed for field "MessagePolicy.violation_rule": %w`, err)}
-		}
-	}
 	if v, ok := _u.mutation.OnUncertain(); ok {
 		if err := messagepolicy.OnUncertainValidator(v); err != nil {
 			return &ValidationError{Name: "on_uncertain", err: fmt.Errorf(`ent: validator failed for field "MessagePolicy.on_uncertain": %w`, err)}
@@ -814,12 +695,6 @@ func (_u *MessagePolicyUpdateOne) sqlSave(ctx context.Context) (_node *MessagePo
 	if value, ok := _u.mutation.Scope(); ok {
 		_spec.SetField(messagepolicy.FieldScope, field.TypeJSON, value)
 	}
-	if value, ok := _u.mutation.ViolationRule(); ok {
-		_spec.SetField(messagepolicy.FieldViolationRule, field.TypeString, value)
-	}
-	if value, ok := _u.mutation.SystemOneRule(); ok {
-		_spec.SetField(messagepolicy.FieldSystemOneRule, field.TypeString, value)
-	}
 	if value, ok := _u.mutation.SystemOneRefs(); ok {
 		_spec.SetField(messagepolicy.FieldSystemOneRefs, field.TypeJSON, value)
 	}
@@ -830,6 +705,9 @@ func (_u *MessagePolicyUpdateOne) sqlSave(ctx context.Context) (_node *MessagePo
 	}
 	if _u.mutation.SystemOneRefsCleared() {
 		_spec.ClearField(messagepolicy.FieldSystemOneRefs, field.TypeJSON)
+	}
+	if value, ok := _u.mutation.Chain(); ok {
+		_spec.SetField(messagepolicy.FieldChain, field.TypeJSON, value)
 	}
 	if value, ok := _u.mutation.OnUncertain(); ok {
 		_spec.SetField(messagepolicy.FieldOnUncertain, field.TypeString, value)
@@ -842,12 +720,6 @@ func (_u *MessagePolicyUpdateOne) sqlSave(ctx context.Context) (_node *MessagePo
 	}
 	if _u.mutation.OnFailedReasonsCleared() {
 		_spec.ClearField(messagepolicy.FieldOnFailedReasons, field.TypeJSON)
-	}
-	if value, ok := _u.mutation.RejectReason(); ok {
-		_spec.SetField(messagepolicy.FieldRejectReason, field.TypeString, value)
-	}
-	if value, ok := _u.mutation.RejectRemediation(); ok {
-		_spec.SetField(messagepolicy.FieldRejectRemediation, field.TypeString, value)
 	}
 	if value, ok := _u.mutation.Revision(); ok {
 		_spec.SetField(messagepolicy.FieldRevision, field.TypeInt64, value)

@@ -69,15 +69,18 @@ Artifacts require a hub and the hub.artifacts experiment.
 
 Commands:
   scion artifact publish <file|dir> [--title] [--key] [--note] [--entry] [--expires-in]
+  scion artifact publish scion://attachment/<id> [--title] [--project] [--key] [--note] [--expires-in]
   scion artifact publish <file|dir> --version-of <ref> [--note]
   scion artifact publish <file|dir> --review <ref> [--note]
   scion artifact get <ref> [--out <path>] [--clean|--accept] [--kind publish]
   scion artifact versions <ref>                List an artifact's versions
   scion artifact comments <ref>                List a review's comments as entries
   scion artifact list [--mine] [--all]         List the artifacts you can read
+  scion artifact drafts [list|pull|rm]         Manage your saved review drafts
   scion artifact view <ref> [--check] [--show-link]
   scion artifact share <ref> [--ttl 7d]        Create a share link (users only)
   scion artifact grants <ref> [--add|--remove] List or change grants (users only)
+  scion artifact transfer <ref> --to <agent>   Transfer ownership to an agent (users only)
   scion artifact delete <ref> [--yes]          Delete an artifact (users only)`,
 	// Args/Run make this command Runnable so cobra validates subcommand
 	// names, as for "scion hub": an unrecognized subcommand, including one
@@ -96,13 +99,17 @@ Commands:
 }
 
 var artifactPublishCmd = &cobra.Command{
-	Use:   "publish <file|dir>",
-	Short: "Publish a file or folder as an artifact",
-	Long: `Publish a file or a folder as an artifact and print its reference.
+	Use:   "publish <file|dir|scion://attachment/<id>>",
+	Short: "Publish a file, folder, or attachment as an artifact",
+	Long: `Publish a file, a folder, or a message attachment as an artifact and print its reference.
 
 The artifact is owned by you (or by this agent) and is readable by the
 members of the current project. The hub stores the bytes, so readers do not
 need access to your filesystem.
+
+When given a message attachment reference (scion://attachment/<id>), the hub
+creates an artifact version pointing at the attachment's stored bytes without
+uploading or copying anything. The attachment stays on its message unchanged.
 
 A folder is published as a bundle of its regular files (hidden files and
 folders, whose names start with ".", are left out; symbolic links inside
@@ -145,7 +152,8 @@ Examples:
   scion artifact publish design.md --key design --note "round 2"
   scion artifact publish ./site --entry index.html --title "Q3 site"
   scion artifact publish plan.md --version-of scion://artifact/5f1c2d3e-...
-  scion artifact publish plan.md --review scion://artifact/5f1c2d3e-...`,
+  scion artifact publish plan.md --review scion://artifact/5f1c2d3e-...
+  scion artifact publish scion://attachment/5f1c2d3e-... --title "Screenshot" --key shot`,
 	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		settings, client, endpoint, err := requireArtifactHubClient()
@@ -190,6 +198,20 @@ func publishArtifactCmd(cmd *cobra.Command, settings *config.Settings, client hu
 		Title: artifactPublishTitle, Key: artifactPublishKey, Note: artifactPublishNote,
 		Entry: artifactPublishEntry, Scope: artifactPublishScope(settings),
 		ExpiresIn: artifactPublishExpiresIn,
+	}
+	if artifacts.IsAttachmentRef(file) {
+		if artifactPublishReview != "" || artifactPublishOf != "" {
+			return errors.New("--review and --version-of cannot be used with an attachment reference")
+		}
+		if opts.Entry != "" {
+			return errors.New("--entry does not apply when publishing an attachment reference")
+		}
+		if opts.ExpiresIn != "" {
+			if _, _, err := artifacts.ParseExpiresIn(opts.ExpiresIn); err != nil {
+				return fmt.Errorf("--expires-in: %w", err)
+			}
+		}
+		return publishFromAttachment(ctx, client.Artifacts(), cmd.OutOrStdout(), cmd.ErrOrStderr(), endpoint, file, opts)
 	}
 	info, err := os.Stat(file)
 	if err != nil {
@@ -391,6 +413,39 @@ func publishArtifactWith(ctx context.Context, svc hubclient.ArtifactService, out
 	return nil
 }
 
+// publishFromAttachment publishes a message attachment as an artifact by
+// reference (no bytes uploaded) and prints the reference and web page.
+func publishFromAttachment(ctx context.Context, svc hubclient.ArtifactService, out, warn io.Writer, hubEndpoint, ref string, opts bundlePublishOptions) error {
+	attID, err := artifacts.ParseAttachmentRef(ref)
+	if err != nil {
+		return err
+	}
+	resp, err := svc.PublishFromAttachment(ctx, &hubclient.PublishFromAttachmentRequest{
+		FromAttachment: attID,
+		Title:          opts.Title,
+		ScopeRef:       opts.Scope,
+		Key:            opts.Key,
+		Note:           opts.Note,
+		ExpiresIn:      opts.ExpiresIn,
+	})
+	if err != nil {
+		return fmt.Errorf("publish failed: %w%s", err, artifactErrorHint(err, true))
+	}
+	a := resp.Artifact
+	seq := a.CurrentSeq
+	if resp.Version != nil {
+		seq = resp.Version.Seq
+	}
+	_, _ = fmt.Fprintf(out, "%s  (v%d)\n", artifacts.FormatRef(a.ID, 0), seq)
+	if page := artifactPageURL(hubEndpoint, a.ScopeRef, a.ID); page != "" {
+		_, _ = fmt.Fprintln(out, page)
+	}
+	for _, w := range resp.Warnings {
+		_, _ = fmt.Fprintf(warn, "warning: %s\n", w)
+	}
+	return nil
+}
+
 // artifactPageURL is the artifact's page in the hub web UI.
 func artifactPageURL(hubEndpoint, projectID, id string) string {
 	if hubEndpoint == "" || projectID == "" {
@@ -569,7 +624,10 @@ func copyArtifactFile(dst io.Writer, src io.Reader, f hubclient.ArtifactFile, mo
 
 // artifactErrorHint explains the hub's deliberately uniform answers. A read
 // of an artifact the caller may not see is 404, exactly like a missing one,
-// so the hint lists the possible causes without telling them apart.
+// so the hint lists the possible causes without telling them apart. When the
+// hub's artifactsGuard rejects the route itself (hub.artifacts off or
+// artifacts disabled), it answers 404 with "route not found", which is
+// distinguishable from a missing-artifact 404 ("not found").
 func artifactErrorHint(err error, publishing bool) string {
 	var apiErr *apiclient.APIError
 	if !errors.As(err, &apiErr) {
@@ -580,6 +638,8 @@ func artifactErrorHint(err error, publishing bool) string {
 		return missingScopeHint(apiErr.Details)
 	case apiErr.StatusCode == http.StatusUnauthorized:
 		return "\nThe hub did not accept the credential: sign in again; an agent token may be invalid or expired."
+	case isArtifactRouteNotFound(apiErr):
+		return "\nThe hub.artifacts experiment is off or artifacts are disabled on this hub."
 	case apiErr.StatusCode == http.StatusNotFound && !publishing:
 		return "\nThe artifact does not exist, or you cannot read it: it is not shared with you or your project, " +
 			"or (for an agent) the token lacks the project:artifact:read scope. Artifacts also require the hub.artifacts experiment."
@@ -589,6 +649,15 @@ func artifactErrorHint(err error, publishing bool) string {
 		return "\nYou may not publish artifacts in this project, or may not add versions to this artifact."
 	}
 	return ""
+}
+
+// isArtifactRouteNotFound reports whether apiErr is the route-level 404 from
+// the hub's artifactsGuard (NotFound(w, "route") -> "route not found"), as
+// opposed to a resource-level 404 from the artifact service ("not found").
+func isArtifactRouteNotFound(apiErr *apiclient.APIError) bool {
+	return apiErr.StatusCode == http.StatusNotFound &&
+		apiErr.Code == apiclient.ErrCodeNotFound &&
+		strings.EqualFold(strings.TrimSpace(apiErr.Message), "route not found")
 }
 
 // copyVerified copies src to dst and fails unless the bytes are exactly

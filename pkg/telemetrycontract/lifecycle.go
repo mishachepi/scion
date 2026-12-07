@@ -20,9 +20,11 @@ package telemetrycontract
 // labels are always written ([] for none).
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 // Lifecycle transitions (the closed transition enum).
@@ -31,6 +33,7 @@ const (
 	TransitionLaunchAccepted  = "launch_accepted"
 	TransitionConfigured      = "configured"
 	TransitionStarted         = "started"
+	TransitionActivityChanged = "activity_changed"
 	TransitionLaunchFailed    = "launch_failed"
 	TransitionMetadataChanged = "metadata_changed"
 	TransitionStopped         = "stopped"
@@ -39,6 +42,11 @@ const (
 	TransitionDeleted         = "deleted"
 	TransitionRestored        = "restored"
 	TransitionResynced        = "resynced"
+)
+
+// activity values with a defined contract meaning on activity_changed.
+const (
+	ActivityCompleted = "completed"
 )
 
 // stop_kind values.
@@ -94,8 +102,9 @@ const (
 
 var (
 	lifecycleTransitions = setOf(TransitionCreated, TransitionLaunchAccepted, TransitionConfigured,
-		TransitionStarted, TransitionLaunchFailed, TransitionMetadataChanged, TransitionStopped,
-		TransitionHalted, TransitionReincarnated, TransitionDeleted, TransitionRestored, TransitionResynced)
+		TransitionStarted, TransitionActivityChanged, TransitionLaunchFailed, TransitionMetadataChanged,
+		TransitionStopped, TransitionHalted, TransitionReincarnated, TransitionDeleted, TransitionRestored,
+		TransitionResynced)
 	snapshotTransitions = setOf(TransitionCreated, TransitionConfigured, TransitionMetadataChanged,
 		TransitionReincarnated, TransitionDeleted, TransitionRestored, TransitionResynced)
 	stopKinds  = setOf(StopKindStopped, StopKindSuspended, StopKindError, StopKindSuperseded)
@@ -120,9 +129,85 @@ func setOf(vs ...string) map[string]bool {
 	return m
 }
 
+// maxTransitionNameLen bounds well-formed transition names accepted by
+// forward-compatible validation.
+const maxTransitionNameLen = 64
+
 // IsLifecycleTransition reports whether v is a member of the transition
 // enum.
 func IsLifecycleTransition(v string) bool { return lifecycleTransitions[v] }
+
+// IsWellFormedLifecycleTransition reports whether v is a syntactically valid
+// lifecycle transition identifier: a non-empty lowercase ASCII snake_case
+// token starting with a letter ([a-z][a-z0-9_]*, at most 64 bytes).
+func IsWellFormedLifecycleTransition(v string) bool {
+	if len(v) == 0 || len(v) > maxTransitionNameLen {
+		return false
+	}
+	if v[0] < 'a' || v[0] > 'z' {
+		return false
+	}
+	for i := 1; i < len(v); i++ {
+		c := v[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidateLifecyclePayload validates a serialized agent.lifecycle payload for
+// outbox delivery in a forward-compatible way:
+//   - Input bytes must be valid UTF-8 and a valid JSON object obeying the wire
+//     contract (safe integer numbers, exact non-null envelope keys).
+//   - The envelope must be valid with event_type == EventTypeLifecycle.
+//   - If transition is a known transition (IsLifecycleTransition), full
+//     LifecycleEvent.Validate rules apply.
+//   - If transition is unknown, it is accepted when the transition name is
+//     well-formed (IsWellFormedLifecycleTransition) and common lifecycle
+//     invariants hold (transition_revision >= 1, metadata_revision >= 1, valid
+//     metadata labels when present), so an older replica can drain payloads
+//     produced by a newer replica during a rolling upgrade or downgrade.
+func ValidateLifecyclePayload(data []byte) error {
+	if !utf8.Valid(data) {
+		return errors.New("telemetrycontract: event bytes are not valid UTF-8")
+	}
+	var ev LifecycleEvent
+	if err := json.Unmarshal(data, &ev); err != nil {
+		return fmt.Errorf("telemetrycontract: decoding event: %w", err)
+	}
+	if err := ev.AnalyticsEnvelope().Validate(); err != nil {
+		return err
+	}
+	if err := checkWire(data, ev.AnalyticsEnvelope()); err != nil {
+		return err
+	}
+	if IsLifecycleTransition(ev.Transition) {
+		return ev.Validate()
+	}
+	var errs []error
+	if ev.EventType != EventTypeLifecycle {
+		errs = append(errs, fmt.Errorf("event_type = %q, want %q", ev.EventType, EventTypeLifecycle))
+	}
+	if !IsWellFormedLifecycleTransition(ev.Transition) {
+		errs = append(errs, fmt.Errorf("transition %q is not a well-formed lifecycle transition", ev.Transition))
+	}
+	if ev.TransitionRevision < 1 {
+		errs = append(errs, fmt.Errorf("transition_revision = %d, want >= 1", ev.TransitionRevision))
+	}
+	if ev.MetadataRevision < 1 {
+		errs = append(errs, fmt.Errorf("metadata_revision = %d, want >= 1", ev.MetadataRevision))
+	}
+	if ev.Metadata != nil {
+		if err := ev.Metadata.Labels.Validate(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("telemetrycontract: invalid lifecycle event: %w", errors.Join(errs...))
+	}
+	return nil
+}
 
 // IsSnapshotTransition reports whether transition v carries a full
 // metadata snapshot.
@@ -184,11 +269,16 @@ type LifecycleEvent struct {
 	// SegmentMetadataRevision is only on closures of an older segment: the
 	// metadata revision frozen at that segment's started. A reference, not
 	// current state.
-	SegmentMetadataRevision *int64             `json:"segment_metadata_revision,omitempty"`
-	AdoptedFromLaunchID     string             `json:"adopted_from_launch_id,omitempty"`
-	AdoptedAt               string             `json:"adopted_at,omitempty"`
-	AdoptionSource          string             `json:"adoption_source,omitempty"`
-	Metadata                *LifecycleMetadata `json:"metadata,omitempty"`
+	SegmentMetadataRevision *int64 `json:"segment_metadata_revision,omitempty"`
+	AdoptedFromLaunchID     string `json:"adopted_from_launch_id,omitempty"`
+	AdoptedAt               string `json:"adopted_at,omitempty"`
+	AdoptionSource          string `json:"adoption_source,omitempty"`
+	// Activity and PreviousActivity are carried on activity_changed
+	// transitions. Activity is the new agent activity (required on
+	// activity_changed); PreviousActivity is the prior activity when known.
+	Activity         string             `json:"activity,omitempty"`
+	PreviousActivity string             `json:"previous_activity,omitempty"`
+	Metadata         *LifecycleMetadata `json:"metadata,omitempty"`
 }
 
 // LifecycleMetadata is the full metadata snapshot carried by snapshot
@@ -282,6 +372,11 @@ func (e *LifecycleEvent) Validate() error {
 	checkEnum("stop_kind", e.StopKind, TransitionStopped, stopKinds, true)
 	checkEnum("end_reason", e.EndReason, TransitionLaunchFailed, endReasons, true)
 	checkEnum("delete_mode", e.DeleteMode, TransitionDeleted, deleteModes, true)
+	checkEnum("activity", e.Activity, TransitionActivityChanged, nil, true)
+	checkEnum("previous_activity", e.PreviousActivity, TransitionActivityChanged, nil, false)
+	if tr == TransitionActivityChanged && e.Activity != "" && e.PreviousActivity == e.Activity {
+		add("previous_activity %q must differ from activity on %s", e.PreviousActivity, tr)
+	}
 
 	// cause: a fixed set per transition, except launch_failed (broker cause
 	// code, free text).
@@ -374,6 +469,9 @@ func describe(e *LifecycleEvent) string {
 	}
 	if e.Cause != "" {
 		parts = append(parts, "cause="+e.Cause)
+	}
+	if e.Activity != "" {
+		parts = append(parts, e.Activity)
 	}
 	if len(parts) == 0 {
 		return e.Transition

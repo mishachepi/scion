@@ -182,6 +182,7 @@ var agentScopeScheduleActions = []agentScopeScheduleAction{
 	{"history", "/history", http.MethodGet, store.ScheduleStatusActive, http.StatusOK},
 	{"pause", "/pause", http.MethodPost, store.ScheduleStatusActive, http.StatusOK},
 	{"resume", "/resume", http.MethodPost, store.ScheduleStatusPaused, http.StatusOK},
+	{"run", "/run", http.MethodPost, store.ScheduleStatusActive, http.StatusOK},
 	{"delete", "", http.MethodDelete, store.ScheduleStatusActive, http.StatusNoContent},
 }
 
@@ -461,7 +462,7 @@ func TestAgentScheduleScope_HealthSummaryHidesUnheldRows(t *testing.T) {
 	ids := map[agentScopeHolder]string{}
 	for _, h := range agentScopeHolders {
 		sc := storeAgentScopeSchedule(t, s, projectID, "scope-health-"+string(h), h, store.ScheduleStatusActive)
-		require.NoError(t, s.UpdateScheduleAfterRun(ctx, sc.ID, ranAt, ranAt.Add(time.Hour), "run failed"))
+		require.NoError(t, s.UpdateScheduleAfterRun(ctx, sc.ID, ranAt, ranAt.Add(time.Hour), store.ScheduleRunError, "run failed"))
 		ids[h] = sc.ID
 	}
 
@@ -517,7 +518,7 @@ func (c *scheduledDecisionCounter) take() int {
 func countScheduledDecisions(t *testing.T, srv *Server) *scheduledDecisionCounter {
 	t.Helper()
 	c := &scheduledDecisionCounter{}
-	prevEmitter, prevRate := srv.authzService.decisionAuditEmitter, srv.authzService.DecisionAuditSampleRate
+	prevEmitter, prevRate := srv.authzService.DecisionAuditEmitter(), srv.authzService.DecisionAuditSampleRate
 	srv.authzService.SetDecisionAuditEmitter(c)
 	srv.authzService.DecisionAuditSampleRate = 1.0
 	t.Cleanup(func() {
@@ -538,7 +539,7 @@ func TestAgentScheduleScope_UserCallerDecidedOnce(t *testing.T) {
 	var ids []string
 	for _, h := range agentScopeHolders {
 		sc := storeAgentScopeSchedule(t, s, projectID, "scope-once-"+string(h), h, store.ScheduleStatusActive)
-		require.NoError(t, s.UpdateScheduleAfterRun(ctx, sc.ID, ranAt, ranAt.Add(time.Hour), "run failed"))
+		require.NoError(t, s.UpdateScheduleAfterRun(ctx, sc.ID, ranAt, ranAt.Add(time.Hour), store.ScheduleRunError, "run failed"))
 		ids = append(ids, sc.ID)
 	}
 	decisions := countScheduledDecisions(t, srv)
@@ -683,11 +684,11 @@ func TestAgentScheduleScope_HealthScanSkipsUnheldRows(t *testing.T) {
 	ctx := context.Background()
 	base := time.Now().UTC().Add(-time.Hour)
 	held := storeAgentScopeScheduleAt(t, s, projectID, "scope-scan-held", holderCallerAgent, store.ScheduleStatusActive, base)
-	require.NoError(t, s.UpdateScheduleAfterRun(ctx, held.ID, base, base.Add(time.Hour), "run failed"))
+	require.NoError(t, s.UpdateScheduleAfterRun(ctx, held.ID, base, base.Add(time.Hour), store.ScheduleRunError, "run failed"))
 	for i, h := range []agentScopeHolder{holderOtherAgent, holderUser, holderLegacy} {
 		at := base.Add(time.Duration(i+1) * time.Minute)
 		sc := storeAgentScopeScheduleAt(t, s, projectID, "scope-scan-"+string(h), h, store.ScheduleStatusActive, at)
-		require.NoError(t, s.UpdateScheduleAfterRun(ctx, sc.ID, at, at.Add(time.Hour), "run failed"))
+		require.NoError(t, s.UpdateScheduleAfterRun(ctx, sc.ID, at, at.Add(time.Hour), store.ScheduleRunError, "run failed"))
 	}
 	prevScan, prevPage := healthSummaryScheduleScanLimit, healthSummarySchedulePageSize
 	healthSummaryScheduleScanLimit, healthSummarySchedulePageSize = 1, 1
@@ -740,7 +741,7 @@ func TestAgentScheduleScope_RowDecisionHidesRowsStoreReturns(t *testing.T) {
 	evtIDs := map[agentScopeHolder]string{}
 	for _, h := range agentScopeHolders {
 		sc := storeAgentScopeSchedule(t, s, projectID, "scope-wide-"+string(h), h, store.ScheduleStatusActive)
-		require.NoError(t, s.UpdateScheduleAfterRun(ctx, sc.ID, ranAt, ranAt.Add(time.Hour), "run failed"))
+		require.NoError(t, s.UpdateScheduleAfterRun(ctx, sc.ID, ranAt, ranAt.Add(time.Hour), store.ScheduleRunError, "run failed"))
 		ids[h] = sc.ID
 		evtIDs[h] = storeAgentScopeEvent(t, s, projectID, h).ID
 	}

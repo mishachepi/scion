@@ -152,12 +152,18 @@ func checkSeedSubmodules(ctx context.Context, commonDir, workspace, adminName st
 // with host pins, an explicit GIT_DIR and GIT_COMMON_DIR, and no work tree. An
 // absent index lists nothing; a git error refuses.
 func seedGitlinks(ctx context.Context, gitDir, commonDir string) ([]string, error) {
+	ctx, cancel := withHostGitCheckTimeout(ctx)
+	defer cancel()
 	args := append(HostGitArgs(), "ls-files", "--stage", "-z")
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = gitDir
 	cmd.Env = seedGitEnv(gitDir, commonDir)
+	cmd.WaitDelay = hostGitCheckWaitDelay
 	out, err := cmd.Output()
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
+			err = fmt.Errorf("%w: %w", ctxErr, err)
+		}
 		return nil, fmt.Errorf("cannot list the index's submodule entries to check them (refusing): %w", err)
 	}
 	seen := map[string]bool{}
@@ -422,6 +428,12 @@ func checkSeedModuleWorktree(d seedAdminDir, value, ref string, referenced bool,
 // ignoring case and trailing dots and spaces.
 func IsDotGitComponent(c string) bool {
 	return strings.EqualFold(strings.TrimRight(c, ". "), ".git")
+}
+
+// IsDotScionComponent reports whether a single path component names .scion,
+// ignoring case and trailing dots and spaces. It does not match .scion-volumes.
+func IsDotScionComponent(c string) bool {
+	return strings.EqualFold(strings.TrimRight(c, ". "), ".scion")
 }
 
 // canonicalExisting returns EvalSymlinks plus abs of an existing path.

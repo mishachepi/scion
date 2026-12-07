@@ -89,6 +89,8 @@ func (Project) Fields() []ent.Field {
 			Optional(),
 		field.String("github_app_status").
 			Optional(),
+		field.String("github_extra_repos").
+			Optional(),
 		field.String("git_identity").
 			Optional(),
 
@@ -101,6 +103,16 @@ func (Project) Fields() []ent.Field {
 		// Revision counter for optimistic concurrency on policy mutations.
 		field.Int64("cross_project_inbound_revision").
 			Default(1),
+
+		// Revision counter for optimistic concurrency on project settings mutations.
+		field.Int64("settings_revision").
+			Default(1),
+
+		// Per-project System One hub instance allowlist (ptone/scion#8045, D1).
+		// Empty/unset by default on every hub (hosted and workstation); explicit
+		// opt-in by project owner/admin or hub admin.
+		field.JSON("system_one_allowed_instances", []string{}).
+			Optional(),
 	}
 }
 
@@ -108,6 +120,15 @@ func (Project) Fields() []ent.Field {
 func (Project) Edges() []ent.Edge {
 	return []ent.Edge{
 		edge.To("agents", Agent.Type),
+		edge.To("git_ssh_key", ProjectGitSSHKey.Type).
+			Unique().
+			Annotations(entsql.OnDelete(entsql.Cascade)),
+		edge.To("app_binding", ProjectAppBinding.Type).
+			Unique().
+			Annotations(entsql.OnDelete(entsql.Cascade)),
+		edge.To("jira_link", JiraProjectLink.Type).
+			Unique().
+			Annotations(entsql.OnDelete(entsql.Cascade)),
 	}
 }
 

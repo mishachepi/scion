@@ -18,13 +18,15 @@ package hub
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 	"github.com/GoogleCloudPlatform/scion/pkg/messaging"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
@@ -182,13 +184,13 @@ func TestChatHistoryMessageDeleted(t *testing.T) {
 func TestChatSendValidationEnvelope(t *testing.T) {
 	msg := &messages.StructuredMessage{
 		Version: messages.Version, Sender: "user:a", Recipient: "agent:b",
-		Type: messages.TypeInstruction, Channel: "web", ThreadID: "t",
+		Type: messages.TypeInstruction, Channel: "web",
 	}
-	require.Error(t, messaging.ValidateLegacyMessage(chatSendValidationEnvelope(msg, nil)))
+	require.Error(t, messaging.ValidateStructured(chatSendValidationEnvelope(msg, nil)))
 
 	refs := []AttachmentRef{{ID: "att-1"}, {ID: "att-2"}}
 	v := chatSendValidationEnvelope(msg, refs)
-	require.NoError(t, messaging.ValidateLegacyMessage(v))
+	require.NoError(t, messaging.ValidateStructured(v))
 	require.Equal(t, []string{"att-1", "att-2"}, v.Attachments)
 	require.Empty(t, msg.Attachments, "the message itself is not changed")
 
@@ -203,14 +205,14 @@ func TestChatSendValidationEnvelope(t *testing.T) {
 func TestValidationEnvelopeWithAttachmentIDs(t *testing.T) {
 	msg := &messages.StructuredMessage{
 		Version: messages.Version, Sender: "agent:a", Recipient: "agent:b",
-		Type: messages.TypeInstruction, Channel: "web", ThreadID: "t",
+		Type: messages.TypeInstruction, Channel: "web",
 	}
-	require.Error(t, messaging.ValidateLegacyMessage(validationEnvelopeWithAttachmentIDs(msg, nil)))
-	require.Error(t, messaging.ValidateLegacyMessage(validationEnvelopeWithAttachmentIDs(msg, []string{})))
+	require.Error(t, messaging.ValidateStructured(validationEnvelopeWithAttachmentIDs(msg, nil)))
+	require.Error(t, messaging.ValidateStructured(validationEnvelopeWithAttachmentIDs(msg, []string{})))
 
 	ids := []string{"att-1", "att-2"}
 	v := validationEnvelopeWithAttachmentIDs(msg, ids)
-	require.NoError(t, messaging.ValidateLegacyMessage(v))
+	require.NoError(t, messaging.ValidateStructured(v))
 	require.Equal(t, ids, v.Attachments)
 	require.Empty(t, msg.Attachments, "the message itself is not changed")
 
@@ -245,42 +247,18 @@ func TestChatHistory_DeletedAttachmentOnlyMessage(t *testing.T) {
 	require.Equal(t, "[deleted]", h.ReplyPreviews[parent.ID].Content)
 }
 
-// TestBroadcast_EmptyBodyRefused: a project broadcast without text is a
-// 400 on the direct and the message-broker path, for an agent and a user
-// sender, and nothing is stored or dispatched (the messages store accepts
-// an empty body since ptone/scion#6146).
-func TestBroadcast_EmptyBodyRefused(t *testing.T) {
-	f := newSendFixture(t)
-	path := "/api/v1/projects/" + f.projA.ID + "/broadcast"
-	body := BroadcastMessageRequest{StructuredMessage: &messages.StructuredMessage{
-		Version: messages.Version, Timestamp: time.Now().UTC().Format(time.RFC3339), Type: messages.TypeInstruction,
-	}}
-	check := func(rec *httptest.ResponseRecorder) {
-		t.Helper()
-		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
-		require.Contains(t, rec.Body.String(), "msg is required")
-	}
-	check(f.agentRequest(t, f.sender, jsonRequest(t, path, body)))
-	check(doRequestAsUser(t, f.srv, f.ua, http.MethodPost, path, body))
-	f.withBrokerProxy(t)
-	check(f.agentRequest(t, f.sender, jsonRequest(t, path, body)))
-	require.Empty(t, f.disp.getCalls(), "nothing is dispatched")
-	require.Equal(t, 0, f.countStored(t, ""), "nothing is stored")
-}
-
-// TestMentions_NoTextNotCopied: a message without text and without parent
-// attachments is not copied to the agents it mentions explicitly, on both
-// mention paths; each mention reports why, and nothing is dispatched to
-// the mentioned agent.
+// TestMentions_NoTextNotCopied: a message without text and without
+// attachments (neither artifact nor inline) is not copied to the agents it
+// mentions explicitly, on both mention paths; each mention reports why, and
+// nothing is dispatched to the mentioned agent.
 func TestMentions_NoTextNotCopied(t *testing.T) {
 	f := newSendFixture(t)
 	ctx := agentCtx(context.Background(), f.sender)
 	msg := &messages.StructuredMessage{
 		Version: messages.Version, Sender: "agent:" + f.sender.Slug, SenderID: f.sender.ID,
 		Recipient: "agent:" + f.target.Slug, RecipientID: f.target.ID, Type: messages.TypeInstruction,
-		Attachments: []string{"/scratch/shot.png"},
 	}
-	res := f.srv.processMentions(ctx, []string{f.aa.Slug}, f.target, msg, "", "")
+	res := f.srv.processMentions(ctx, []string{f.aa.Slug}, f.target, msg, "")
 	require.Len(t, res, 1)
 	require.Equal(t, f.aa.Slug, res[0].Slug)
 	require.Equal(t, "error", res[0].Status)
@@ -302,7 +280,7 @@ func TestMentions_NoTextNotCopied(t *testing.T) {
 
 	// Control: with text, the mention is not refused for want of text.
 	msg.Msg = "see this"
-	res = f.srv.processMentions(ctx, []string{f.aa.Slug}, f.target, msg, "", "")
+	res = f.srv.processMentions(ctx, []string{f.aa.Slug}, f.target, msg, "")
 	require.Len(t, res, 1)
 	require.NotEqual(t, errMentionCopyNeedsText, res[0].Error)
 }
@@ -379,6 +357,225 @@ func TestAgentSend_AttachmentOnlyWithMention(t *testing.T) {
 	require.Len(t, call.StructuredMessage.AttachmentDeliveries, 1)
 	require.Equal(t, id, call.StructuredMessage.AttachmentDeliveries[0].ArtifactID)
 	require.Equal(t, primary, call.StructuredMessage.AttachmentDeliveries[0].MessageID)
+	require.Equal(t, []string{"/scion-volumes/scratchpad/.attachments/snd/m1/notes.txt"}, call.StructuredMessage.Attachments)
+}
+
+// TestProcessMentions_AttachmentOnlyWithMentions (ptone/scion#6151): a user
+// sends an attachment-only message through POST /api/v1/agents/{id}/message
+// with explicit mentions (exercising processMentions). Each authorized
+// mentioned agent receives the attachment deliveries, plan, and delivered
+// addressee row; unauthorized and unknown mentions behave as before; dispatch
+// failure marks the addressee failed; and inline-only and text+attachment
+// sends also deliver attachments to mentioned agents.
+func TestProcessMentions_AttachmentOnlyWithMentions(t *testing.T) {
+	t.Run("artifact_attachment_only_delivered_to_mentions", func(t *testing.T) {
+		f, c := newMentionFixture(t)
+		hd := &hookDispatcher{}
+		var seenState []string
+		hd.hook = func(agent *store.Agent, msg *messages.StructuredMessage) {
+			if agent.ID != c.ID || msg.Type != messages.TypeMention {
+				return
+			}
+			seenState = append(seenState, addresseeState(t, f.st, msg.Metadata["mention_of"], c))
+		}
+		f.srv.SetDispatcher(hd)
+
+		id := f.uploadAs(t, f.ua, f.projA.ID, "report.txt", "report bytes")
+		body := f.messageBody(f.target, "", []string{id})
+		body.Mentions = []string{c.Slug, f.target.Slug, "no-such-agent"}
+		rec := doRequestAsUser(t, f.srv, f.ua, http.MethodPost, "/api/v1/agents/"+f.target.ID+"/message", body)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+		var resp MessageDeliveryResponse
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+		require.NotEmpty(t, resp.MessageID)
+		got := map[string]messages.MentionResult{}
+		for _, mr := range resp.MentionResults {
+			got[mr.Slug] = mr
+		}
+		require.Len(t, resp.MentionResults, 2, "primary is excluded: %+v", resp.MentionResults)
+		require.Equal(t, "delivered", got[c.Slug].Status, got[c.Slug].Error)
+		require.Equal(t, "not_found", got["no-such-agent"].Status)
+
+		require.Equal(t, []string{addresseePending}, seenState, "pending addressee exists before dispatch")
+		require.Equal(t, addresseeDelivered, addresseeState(t, f.st, resp.MessageID, c))
+
+		var mentionCall *dispatchCall
+		for i := range hd.getCalls() {
+			call := hd.getCalls()[i]
+			if call.Agent != nil && call.Agent.ID == c.ID {
+				mentionCall = &call
+			}
+		}
+		require.NotNil(t, mentionCall, "mentioned agent must receive a dispatch")
+		require.Equal(t, messages.TypeMention, mentionCall.StructuredMessage.Type)
+		require.Equal(t, resp.MessageID, mentionCall.StructuredMessage.Metadata["mention_of"])
+		require.Len(t, mentionCall.StructuredMessage.AttachmentDeliveries, 1)
+		require.Equal(t, id, mentionCall.StructuredMessage.AttachmentDeliveries[0].ArtifactID)
+		require.Equal(t, resp.MessageID, mentionCall.StructuredMessage.AttachmentDeliveries[0].MessageID)
+		require.NotNil(t, mentionCall.StructuredMessage.AttachmentPlan)
+		require.Contains(t, mentionCall.StructuredMessage.DeliveryText, "report.txt")
+
+		svc := f.srv.attachmentService()
+		found, err := svc.MessageAttachments(context.Background(), []string{resp.MessageID})
+		require.NoError(t, err)
+		require.Len(t, found[resp.MessageID], 1)
+		require.True(t, svc.MayReadAttachments(withStandingMemo(storedAgentContext(c)), resp.MessageID, found[resp.MessageID][0].MessageProjectID),
+			"delivered mention recipient may read the primary's attachment")
+	})
+
+	t.Run("unauthorized_mention_denied_and_no_addressee_row", func(t *testing.T) {
+		f, c := newMentionFixture(t)
+		ctx := context.Background()
+		// f.ua owns f.target and c, but cannot message an agent owned by f.ub
+		// with MessageModeNone.
+		denied := &store.Agent{
+			ID: uuid.NewString(), ProjectID: f.projA.ID, Name: "sealed", Slug: "sealed",
+			Phase: "running", OwnerID: f.ub.ID, CreatedBy: f.ub.ID,
+			RuntimeBrokerID: f.brokerID, MessageMode: store.MessageModeNone, Ancestry: []string{f.ub.ID},
+		}
+		require.NoError(t, f.st.CreateAgent(ctx, denied))
+
+		id := f.uploadAs(t, f.ua, f.projA.ID, "secret.txt", "secret bytes")
+		body := f.messageBody(f.target, "", []string{id})
+		body.Mentions = []string{denied.Slug, c.Slug}
+		rec := doRequestAsUser(t, f.srv, f.ua, http.MethodPost, "/api/v1/agents/"+f.target.ID+"/message", body)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+		var resp MessageDeliveryResponse
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+		got := map[string]messages.MentionResult{}
+		for _, mr := range resp.MentionResults {
+			got[mr.Slug] = mr
+		}
+		require.Equal(t, "unauthorized", got[denied.Slug].Status)
+		require.Equal(t, "delivered", got[c.Slug].Status, got[c.Slug].Error)
+
+		require.Equal(t, "", addresseeState(t, f.st, resp.MessageID, denied), "denied mention writes no addressee row")
+		require.Equal(t, addresseeDelivered, addresseeState(t, f.st, resp.MessageID, c))
+		svc := f.srv.attachmentService()
+		found, err := svc.MessageAttachments(ctx, []string{resp.MessageID})
+		require.NoError(t, err)
+		require.False(t, svc.MayReadAttachments(withStandingMemo(storedAgentContext(denied)), resp.MessageID, found[resp.MessageID][0].MessageProjectID),
+			"denied mention recipient must not read the attachment")
+		for _, call := range f.disp.getCalls() {
+			require.False(t, call.Agent != nil && call.Agent.ID == denied.ID, "denied agent must not be dispatched")
+		}
+	})
+
+	t.Run("dispatch_failure_marks_addressee_failed", func(t *testing.T) {
+		f, c := newMentionFixture(t)
+		hd := &hookDispatcher{failFor: map[string]bool{c.ID: true}}
+		f.srv.SetDispatcher(hd)
+
+		id := f.uploadAs(t, f.ua, f.projA.ID, "fail.txt", "fail bytes")
+		body := f.messageBody(f.target, "", []string{id})
+		body.Mentions = []string{c.Slug}
+		rec := doRequestAsUser(t, f.srv, f.ua, http.MethodPost, "/api/v1/agents/"+f.target.ID+"/message", body)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+		var resp MessageDeliveryResponse
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+		require.Len(t, resp.MentionResults, 1)
+		require.Equal(t, "error", resp.MentionResults[0].Status)
+		require.Equal(t, addresseeFailed, addresseeState(t, f.st, resp.MessageID, c))
+
+		svc := f.srv.attachmentService()
+		found, err := svc.MessageAttachments(context.Background(), []string{resp.MessageID})
+		require.NoError(t, err)
+		require.False(t, svc.MayReadAttachments(withStandingMemo(storedAgentContext(c)), resp.MessageID, found[resp.MessageID][0].MessageProjectID),
+			"failed mention copy grants no attachment read")
+	})
+
+	t.Run("text_plus_attachment_and_inline_only", func(t *testing.T) {
+		f, c := newMentionFixture(t)
+		// Text + artifact attachment.
+		id := f.uploadAs(t, f.ua, f.projA.ID, "mix.txt", "mix bytes")
+		body := f.messageBody(f.target, "check this", []string{id})
+		body.Mentions = []string{c.Slug}
+		rec := doRequestAsUser(t, f.srv, f.ua, http.MethodPost, "/api/v1/agents/"+f.target.ID+"/message", body)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		primary := messageIDOf(t, rec)
+		call := f.lastDispatch(t, c)
+		require.Equal(t, "check this", call.StructuredMessage.Msg)
+		require.Len(t, call.StructuredMessage.AttachmentDeliveries, 1)
+		require.Equal(t, id, call.StructuredMessage.AttachmentDeliveries[0].ArtifactID)
+		require.Equal(t, primary, call.StructuredMessage.AttachmentDeliveries[0].MessageID)
+
+		// Inline path attachment only (no text, no artifact IDs) via processMentions.
+		inlineBody := f.messageBody(f.target, "", nil)
+		inlineBody.StructuredMessage.Attachments = []string{"/scratch/shot.png"}
+		inlineBody.Mentions = []string{c.Slug}
+		rec = doRequestAsUser(t, f.srv, f.ua, http.MethodPost, "/api/v1/agents/"+f.target.ID+"/message", inlineBody)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		call = f.lastDispatch(t, c)
+		require.Equal(t, "", call.StructuredMessage.Msg)
+		require.Equal(t, []string{"/scratch/shot.png"}, call.StructuredMessage.Attachments)
+	})
+
+	t.Run("foreign_attachment_and_unpersisted_parent_refused", func(t *testing.T) {
+		f, c := newMentionFixture(t)
+		// Foreign/unauthorized attachment ID is rejected before any mention dispatch.
+		foreign := f.uploadAs(t, f.ub, f.projB.ID, "bob.txt", "bob bytes")
+		body := f.messageBody(f.target, "", []string{foreign})
+		body.Mentions = []string{c.Slug}
+		rec := doRequestAsUser(t, f.srv, f.ua, http.MethodPost, "/api/v1/agents/"+f.target.ID+"/message", body)
+		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		require.Empty(t, f.disp.getCalls())
+
+		// Unpersisted parent (empty parentMessageID) with empty text cannot
+		// deliver artifact attachments and falls back to errMentionCopyNeedsText.
+		ctx := contextWithIdentity(context.Background(), userIdentityFor(f.ua))
+		msg := &messages.StructuredMessage{
+			Version: messages.Version, Sender: "user:" + f.ua.Email, SenderID: f.ua.ID,
+			Recipient: "agent:" + f.target.Slug, RecipientID: f.target.ID, Type: messages.TypeInstruction,
+		}
+		res := f.srv.processMentions(ctx, []string{c.Slug}, f.target, msg, "", mentionParentAttachments{
+			messageID:   "",
+			attachments: []AttachmentRef{{ID: "att-1", Name: "a.txt", artifact: true}},
+		})
+		require.Len(t, res, 1)
+		require.Equal(t, "error", res[0].Status)
+		require.Equal(t, errMentionCopyNeedsText, res[0].Error)
+	})
+}
+
+// TestAgentSend_InlineAttachmentOnlyWithMention (ptone/scion#6151): an agent
+// sends a message with no text and only inline path attachments (no artifact
+// attachment IDs) plus an explicit mention; the mention fan-out copies the
+// inline attachments to the mentioned agent instead of refusing with
+// errMentionCopyNeedsText.
+func TestAgentSend_InlineAttachmentOnlyWithMention(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		messagePolicy bool
+	}{
+		{name: "default", messagePolicy: false},
+		{name: "message_policies_enabled", messagePolicy: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, c := newMentionFixture(t)
+			if tc.messagePolicy {
+				setServerExperimentDefault(t, f.srv, experiments.MessagePolicies, true)
+			}
+			body := f.messageBody(f.target, "", nil)
+			body.StructuredMessage.Attachments = []string{"/scion-volumes/scratchpad/.attachments/snd/m1/shot.png"}
+			body.Mentions = []string{c.Slug}
+			rec := f.agentRequest(t, f.sender, jsonRequest(t, "/api/v1/agents/"+f.target.ID+"/message", body))
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+			var resp MessageDeliveryResponse
+			require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+			require.Len(t, resp.MentionResults, 1)
+			require.Equal(t, c.Slug, resp.MentionResults[0].Slug)
+			require.Equal(t, "delivered", resp.MentionResults[0].Status, resp.MentionResults[0].Error)
+
+			call := f.lastDispatch(t, c)
+			require.Equal(t, messages.TypeMention, call.StructuredMessage.Type)
+			require.Equal(t, "", call.StructuredMessage.Msg)
+			require.Equal(t, []string{"/scion-volumes/scratchpad/.attachments/snd/m1/shot.png"}, call.StructuredMessage.Attachments)
+		})
+	}
 }
 
 // TestAgentMessage_AttachmentIDOnly: an attachment-id-only send (no text, no

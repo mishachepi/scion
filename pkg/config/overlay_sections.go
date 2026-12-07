@@ -172,13 +172,21 @@ func bootstrapSection(k *koanf.Koanf, section string, out any) bool {
 	return true
 }
 
-// LoadServerBootstrapKoanf builds the hub server's bootstrap koanf: the
-// layers of LoadBootstrapKoanfWithConfigPath for serverConfigPath, without
-// the removed profiles.<name>.timezone keys found in the settings file
-// (profileTimezones, from ScanSettingsFileProfileTimezones), so seed material
-// never carries them. The server and the rebuild preflight both use it.
-func LoadServerBootstrapKoanf(serverConfigPath string, profileTimezones []LegacyProfileTimezone) *koanf.Koanf {
-	k := LoadBootstrapKoanfWithConfigPath(serverConfigPath)
+// LoadServerSeedBootstrapKoanf builds the hub server's seed bootstrap koanf:
+// coded defaults → SCION_SEED_* → settings.yaml / --config (no SCION_SERVER_*
+// layer), without the removed profiles.<name>.timezone keys found in the
+// settings file (profileTimezones, from ScanSettingsFileProfileTimezones), so
+// seed material never carries them. The server and the rebuild preflight both
+// use it.
+func LoadServerSeedBootstrapKoanf(serverConfigPath string, profileTimezones []LegacyProfileTimezone) *koanf.Koanf {
+	return LoadServerSeedBootstrapKoanfWithAdminEmails(serverConfigPath, profileTimezones, nil)
+}
+
+// LoadServerSeedBootstrapKoanfWithAdminEmails is LoadServerSeedBootstrapKoanf
+// with optional --admin-emails CLI seed input merged directly above
+// SCION_SEED_* and below settings.yaml / --config.
+func LoadServerSeedBootstrapKoanfWithAdminEmails(serverConfigPath string, profileTimezones []LegacyProfileTimezone, seedAdminEmails []string) *koanf.Koanf {
+	k := loadBootstrapKoanfWithSeedAdminEmails(serverConfigPath, true, true, seedAdminEmails)
 	DeleteLegacyProfileTimezones(k, profileTimezones)
 	return k
 }

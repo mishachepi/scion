@@ -66,9 +66,23 @@ func TestPersistedRowEffectEnumeration(t *testing.T) {
 		// before publish.
 		"notifications.go:createInboxMessage": "CreateMessage error triggers early return before publish",
 
-		// sendAgentRouted primary: CreateMessage error triggers early return
-		// before publish.
-		"handlers_chat_v2.go:sendAgentRouted:primary": "CreateMessage error triggers early return before publish",
+		// sendAgentRouted interrupted (defer fallback if a panic occurs after
+		// the pre-dispatch pending publish): registered only after
+		// CreateMessage succeeded, and gated by pendingPublished after
+		// markFailed has updated the committed row.
+		"handlers_chat_v2.go:sendAgentRouted:interrupted": "Registered after CreateMessage succeeded; gated by pendingPublished after markFailed updates committed row",
+
+		// sendAgentRouted pending (pre-dispatch copy at persist time):
+		// CreateMessage error triggers early return before publish.
+		"handlers_chat_v2.go:sendAgentRouted:pending": "CreateMessage error triggers early return before pre-dispatch pending publish",
+
+		// sendAgentRouted primary (settled state after dispatch/re-read):
+		// CreateMessage error triggers early return before publish.
+		"handlers_chat_v2.go:sendAgentRouted:primary": "CreateMessage error triggers early return before settled primary publish",
+
+		// sendAgentRouted suspended queue-full early return: CreateMessage
+		// error triggers early return before publish (ptone/scion#8363).
+		"handlers_chat_v2.go:sendAgentRouted:queue_full": "CreateMessage error triggers early return before suspended queue-full publish",
 
 		// sendAgentRouted mention fan-out: publish in else branch of
 		// CreateMessage error check.
@@ -126,6 +140,7 @@ func TestPersistedRowEffectEnumeration(t *testing.T) {
 		"decisions_batch.go:publishDecisionResponseSet": "Called only after RecordAnswerSet stored the response row; a RecordAnswerSet error or a replay returns before it",
 
 		"message_delivery_failures.go:notifyStoredMessageSenderDelivered":   "Acts only on already-persisted rows after MarkMessageDelivered / FinishMessageDelivery has committed dispatch_state=delivered; publish mirrors the committed write",
+		"message_delivery_failures.go:notifyStoredMessageSenderPartial":     "Acts only on already-persisted rows after MarkMessageUnconfirmed has committed dispatch_state=partial; publish mirrors the committed write",
 		"message_delivery_failures.go:notifyStoredMessageSenderFailed":      "Acts only on already-persisted rows after FailUndeliveredMessage / ExpireHeldMessages has committed dispatch_state=failed; publish mirrors the committed write",
 		"message_delivery_failures.go:notifyStoredMessageSenderUnconfirmed": "Acts only on already-persisted rows after ExpireAndListStuckPendingMessages / FailUndeliveredMessage has committed dispatch_state=failed; publish mirrors the committed write",
 	}
@@ -491,11 +506,19 @@ func isPublishUserMessageCall(call *ast.CallExpr) bool {
 // mapping is hard-coded for known cases.
 func persistedRowDisambiguationSuffixes(file, fn, target string, idx, total int) []string {
 	switch {
-	case file == "handlers_chat_v2.go" && fn == "sendAgentRouted" && target == "publish" && total == 2:
-		if idx == 0 {
+	case file == "handlers_chat_v2.go" && fn == "sendAgentRouted" && target == "publish" && total == 5:
+		switch idx {
+		case 0:
+			return []string{"interrupted"}
+		case 1:
+			return []string{"pending"}
+		case 2:
+			return []string{"queue_full"}
+		case 3:
 			return []string{"primary"}
+		case 4:
+			return []string{"mention"}
 		}
-		return []string{"mention"}
 	case file == "handlers_agent_messaging.go" && fn == "handleGroupMessage" && target == "publish" && total == 2:
 		if idx == 0 {
 			return []string{"agent"}
@@ -528,7 +551,7 @@ func TestMemberFanoutFollowsPublish(t *testing.T) {
 			return false
 		}
 		switch sel.Sel.Name {
-		case "fanOutThreadMessageToMembersAsync", "recordThreadMembersThenFanOutAsync", "memberFanout":
+		case "fanOutThreadMessageToMembersAsync", "recordThreadMembersThenFanOutAsync", "recordThreadMembersThenFanOutStagedAsync", "memberFanout":
 			return true
 		}
 		return false

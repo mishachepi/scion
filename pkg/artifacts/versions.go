@@ -70,6 +70,14 @@ func (s *Service) handleCreate(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if req.FromAttachment != "" {
+		s.handlePublishFromAttachment(w, r, req)
+		return
+	}
+	if req.ScopeRef != "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "scopeRef applies only with fromAttachment; use scope")
+		return
+	}
 	kind, ref, home, ok := s.host.Principal(ctx)
 	if !ok {
 		if s.writeMissingScope(w, r) {
@@ -148,7 +156,7 @@ func (s *Service) handleCreate(w http.ResponseWriter, r *http.Request) {
 	a := &Artifact{
 		ID: uuid.NewString(), ScopeKind: ScopeKindProject, ScopeRef: scope,
 		OwnerKind: kind, OwnerRef: ref, Key: key, Title: title, CreatedAt: now, UpdatedAt: now,
-		ExpiresAt: retentionExpiry(limits, now),
+		ExpiresAt: expiresAt,
 	}
 	// The delegating user of an agent creating the artifact, resolved by
 	// the host from the agent's delegation chain (ptone/scion#6028); never
@@ -166,7 +174,7 @@ func (s *Service) handleCreate(w http.ResponseWriter, r *http.Request) {
 	if sg, ok := s.sponsorReviewGrant(r, a, now); ok {
 		grants = append(grants, sg)
 	}
-	err := b.store.CreatePending(ctx, a, v, files, grants)
+	err := b.store.CreatePending(ctx, a, v, files, grants, publishExpiryOption(explicitExpiry, expiresAt, kind, ref))
 	if errors.Is(err, ErrConflict) {
 		// Another publish took the key first: append to its artifact.
 		existing, lookErr := b.store.GetArtifactByKey(ctx, ScopeKindProject, scope, kind, ref, key)
@@ -183,13 +191,7 @@ func (s *Service) handleCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if explicitExpiry {
-		updated, err := s.applyPublishExpiry(ctx, r, b, a, expiresAt, kind, ref)
-		if err != nil {
-			slog.ErrorContext(ctx, "artifacts: set publish expiry failed", "error", err)
-			writeError(w, http.StatusInternalServerError, "internal", "could not set the artifact expiry")
-			return
-		}
-		a = updated
+		s.logPublishExpiry(r, a, expiresAt)
 	}
 	s.logAllowed(r, logEntry{action: logActionCreated, artifact: a, seq: v.Seq, authority: logAuthorityOwner})
 	s.logSponsorReviewGrants(r, a, grants)
@@ -200,6 +202,10 @@ func (s *Service) handleCreate(w http.ResponseWriter, r *http.Request) {
 func (s *Service) handleCreateVersion(w http.ResponseWriter, r *http.Request, id string) {
 	req, ok := decodeManifest(w, r)
 	if !ok {
+		return
+	}
+	if req.FromAttachment != "" || req.ScopeRef != "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "fromAttachment and scopeRef apply only on POST /api/v1/artifacts")
 		return
 	}
 	if req.Title != "" || req.Key != "" || req.Scope != "" {
@@ -291,7 +297,7 @@ func (s *Service) appendVersionWithExpiry(w http.ResponseWriter, r *http.Request
 		}
 	}
 	v, files := pendingVersion(a.ID, req, kind, ref, time.Now().UTC(), current)
-	err = b.store.CreateVersion(ctx, v, files, MaxPendingVersions)
+	err = b.store.CreateVersion(ctx, v, files, MaxPendingVersions, publishExpiryOption(explicitExpiry, expiresAt, kind, ref))
 	switch {
 	case errors.Is(err, ErrAttachmentNotShareable):
 		writeAttachmentNotShareable(w)
@@ -310,13 +316,10 @@ func (s *Service) appendVersionWithExpiry(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if explicitExpiry {
-		updated, err := s.applyPublishExpiry(ctx, r, b, a, expiresAt, kind, ref)
-		if err != nil {
-			slog.ErrorContext(ctx, "artifacts: set publish expiry failed", "error", err)
-			writeError(w, http.StatusInternalServerError, "internal", "could not set the artifact expiry")
-			return
-		}
-		a = updated
+		updated := *a
+		updated.ExpiresAt = expiresAt
+		a = &updated
+		s.logPublishExpiry(r, a, expiresAt)
 	}
 	s.logVersion(r, logActionVersionCreated, a, v.Seq, access)
 	writePending(w, a, v, files, warnings...)
@@ -744,6 +747,7 @@ func (s *Service) handlePutFile(w http.ResponseWriter, r *http.Request, id strin
 		writeError(w, http.StatusBadRequest, "size_mismatch", "Content-Length does not match the manifest")
 		return
 	}
+	ExtendUploadDeadlines(ctx, w, f.Size)
 	spool, err := spoolBody(r.Body, f.Size)
 	if errors.Is(err, errTooLarge) {
 		writeError(w, http.StatusBadRequest, "size_mismatch", "the body is larger than the manifest says")
@@ -915,7 +919,13 @@ func (s *Service) handleFinalize(w http.ResponseWriter, r *http.Request, id stri
 		}
 	}
 	extra, warnings := s.finalizeExtras(w, r.WithContext(work), b, v, files)
-	updated, err := b.store.FinalizeVersion(work, a.ID, seq, claim, extra, base)
+	priorWasReview := false
+	if v.Kind == VersionKindPublish && a.OwnerKind == PrincipalKindUser && a.CurrentSeq > 0 && s.inboxHintsActive(work) {
+		if prior, perr := b.store.GetVersion(work, a.ID, a.CurrentSeq); perr == nil && prior.Kind == VersionKindReview {
+			priorWasReview = true
+		}
+	}
+	updated, finEffects, err := b.store.FinalizeVersionWithEffects(work, a.ID, seq, claim, extra, base)
 	if errors.Is(err, ErrStaleBase) {
 		// A version was published between the review check and now.
 		s.discardStaleReview(w, r, b, a, seq, claim)
@@ -960,6 +970,18 @@ func (s *Service) handleFinalize(w http.ResponseWriter, r *http.Request, id stri
 	var delivery *ReviewDeliveryInfo
 	if ready.Kind == VersionKindReview {
 		delivery = s.notifyReviewWithDelivery(ctx, w, updated, ready, access, freq.Wake)
+		if ready.CreatedByKind == PrincipalKindUser && ready.CreatedByRef != "" {
+			if finEffects.FulfilledRequestID != "" {
+				if notifier, ok := s.host.(ReviewRequestNotifier); ok {
+					notifier.RequestClosed(ctx, updated.ID, ready.CreatedByRef)
+				}
+			}
+			if finEffects.FulfilledRequestID != "" || finEffects.DraftDeleted {
+				s.notifyInboxChanged(ctx, ready.CreatedByRef)
+			}
+		}
+	} else if priorWasReview && updated.CurrentSeq == seq && updated.OwnerKind == PrincipalKindUser {
+		s.notifyInboxChanged(ctx, updated.OwnerRef)
 	}
 	writeJSON(w, http.StatusOK, ArtifactResponse{Artifact: artifactInfo(updated), Version: versionInfo(ready, files), Warnings: warnings, ReviewDelivery: delivery})
 }
@@ -1080,7 +1102,7 @@ func (s *Service) handleListVersions(w http.ResponseWriter, r *http.Request, id 
 			resp.Discarded = append(resp.Discarded, discardedVersionInfo(&versions[i]))
 			continue
 		}
-		vi := versionInfo(&versions[i], nil)
+		vi := s.versionInfoForViewer(r.Context(), b, &versions[i], nil)
 		vi.Files = nil
 		resp.Versions = append(resp.Versions, *vi)
 	}
@@ -1117,10 +1139,22 @@ func (s *Service) handleGetVersion(w http.ResponseWriter, r *http.Request, id st
 		writeError(w, http.StatusInternalServerError, "internal", "could not read the version")
 		return
 	}
-	resp := ArtifactResponse{Artifact: artifactInfo(a), Version: versionInfo(v, files), ScopeDeleted: s.scopeDeleted(r.Context(), a)}
+	resp := ArtifactResponse{Artifact: artifactInfo(a), Version: s.versionInfoForViewer(r.Context(), b, v, files), ScopeDeleted: s.scopeDeleted(r.Context(), a)}
 	if !s.capabilities(w, r, b, a, &resp) {
 		return
 	}
+	currentIsReview := false
+	if v.Seq == a.CurrentSeq {
+		currentIsReview = v.Kind == VersionKindReview
+	} else if a.CurrentSeq > 0 {
+		cv, err := b.store.GetVersion(r.Context(), a.ID, a.CurrentSeq)
+		if err == nil && cv != nil {
+			currentIsReview = cv.Kind == VersionKindReview
+		} else if err != nil && !errors.Is(err, ErrNotFound) {
+			slog.WarnContext(r.Context(), "artifacts: get current version for reviewState failed", "artifact", a.ID, "seq", a.CurrentSeq, "error", err)
+		}
+	}
+	s.populateReviewState(r.Context(), b, a, currentIsReview, &resp)
 	resp.Archive = s.archiveInfo(r.Context(), b, files)
 	writeJSON(w, http.StatusOK, resp)
 }

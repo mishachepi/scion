@@ -57,7 +57,7 @@ const (
 // censusVerifiers maps the verified classes to the identifiers the
 // function must reference.
 var censusVerifiers = map[string][]string{
-	censusClamped:                {"clampBindingsForUser", "clampTestIdentityBindings"},
+	censusClamped:                {"clampBindingsForUser", "ClampBindingsForUser", "hubClampBindingsForUser", "clampTestIdentityBindings", "hubClampTestIdentityBindings", "ClampTestIdentityBindings"},
 	censusExcludesTestIdentities: {"IsHumanKind", "reconcileSkipsUser"},
 }
 
@@ -129,102 +129,119 @@ func isRoleBindingRead(method string) bool {
 // class needs no clamp.
 var testAdminAuthorityReadCensus = map[string]string{
 	// The clamps and the perf-trace decorator themselves.
-	"authz_test_fixture_clamp.go:ListRoleBindingsForPrincipal:ListRoleBindingsForPrincipal":   "wrapper: the clamp's own read",
-	"authz_test_fixture_clamp.go:ListRoleBindingsForPrincipals:ListRoleBindingsForPrincipals": "wrapper: the clamp's own read",
-	"perftrace_store.go:GetEffectiveGroups:GetEffectiveGroups":                                "wrapper: perf-trace decorator inside the clamp",
-	"perftrace_store.go:GetEffectiveGroupsForUsers:GetEffectiveGroupsForUsers":                "wrapper: perf-trace decorator inside the clamp",
-	"perftrace_store.go:ListRoleBindingsForPrincipal:ListRoleBindingsForPrincipal":            "wrapper: perf-trace decorator inside the clamp",
-	"perftrace_store.go:ListRoleBindingsForPrincipals:ListRoleBindingsForPrincipals":          "wrapper: perf-trace decorator inside the clamp",
+	"internal/authz/authz_test_fixture_clamp.go:ListRoleBindingsForPrincipal:ListRoleBindingsForPrincipal":   "wrapper: the clamp's own read",
+	"internal/authz/authz_test_fixture_clamp.go:ListRoleBindingsForPrincipals:ListRoleBindingsForPrincipals": "wrapper: the clamp's own read",
+	"perftrace_store.go:GetEffectiveGroups:GetEffectiveGroups":                                               "wrapper: perf-trace decorator inside the clamp",
+	"perftrace_store.go:GetEffectiveGroupsForUsers:GetEffectiveGroupsForUsers":                               "wrapper: perf-trace decorator inside the clamp",
+	"perftrace_store.go:ListRoleBindingsForPrincipal:ListRoleBindingsForPrincipal":                           "wrapper: perf-trace decorator inside the clamp",
+	"perftrace_store.go:ListRoleBindingsForPrincipals:ListRoleBindingsForPrincipals":                         "wrapper: perf-trace decorator inside the clamp",
+
+	// Test-only store wrapper (internal/hubstorefakes.HookStore, scanned
+	// through guardScanSubdirs; testsupport only, never imported by production).
+	"internal/hubstorefakes/hook_store.go:GetEffectiveGroups:GetEffectiveGroups":                       "wrapper: test-only forwarding wrapper (internal/hubstorefakes.HookStore)",
+	"internal/hubstorefakes/hook_store.go:GetEffectiveGroupsForAgent:GetEffectiveGroupsForAgent":       "wrapper: test-only forwarding wrapper (internal/hubstorefakes.HookStore)",
+	"internal/hubstorefakes/hook_store.go:GetGroupMembers:GetGroupMembers":                             "wrapper: test-only forwarding wrapper (internal/hubstorefakes.HookStore)",
+	"internal/hubstorefakes/hook_store.go:GetGroupMembership:GetGroupMembership":                       "wrapper: test-only forwarding wrapper (internal/hubstorefakes.HookStore)",
+	"internal/hubstorefakes/hook_store.go:GetParentGroups:GetParentGroups":                             "wrapper: test-only forwarding wrapper (internal/hubstorefakes.HookStore)",
+	"internal/hubstorefakes/hook_store.go:GetUserGroups:GetUserGroups":                                 "wrapper: test-only forwarding wrapper (internal/hubstorefakes.HookStore)",
+	"internal/hubstorefakes/hook_store.go:ListProjectMembers:ListProjectMembers":                       "wrapper: test-only forwarding wrapper (internal/hubstorefakes.HookStore)",
+	"internal/hubstorefakes/hook_store.go:ListRoleBindingsForPrincipal:ListRoleBindingsForPrincipal":   "wrapper: test-only forwarding wrapper (internal/hubstorefakes.HookStore)",
+	"internal/hubstorefakes/hook_store.go:ListRoleBindingsForPrincipals:ListRoleBindingsForPrincipals": "wrapper: test-only forwarding wrapper (internal/hubstorefakes.HookStore)",
 
 	// Decision sites outside the authorization service: clamped.
-	"access_constraint_governance.go:isConstraintAdmin:GetEffectiveGroups":                          censusClamped,
-	"access_constraint_governance.go:isConstraintAdmin:ListRoleBindingsForPrincipals":               censusClamped,
-	"access_constraint_preview.go:getBasePermissions:ListRoleBindingsForPrincipals":                 censusClamped,
-	"authorize_message.go:checkEffectiveMembership:GetEffectiveGroups":                              censusClamped,
-	"authorize_message.go:checkEffectiveMembership:ListRoleBindingsForPrincipal":                    censusClamped,
-	"authorize_message.go:checkEffectiveMembership:ListRoleBindingsForPrincipals":                   censusClamped,
-	"authz_list_helpers.go:resolveUserOwnerProjectIDsOrError:ListRoleBindingsForPrincipal":          censusClamped,
-	"chat_membership.go:chatMemberProjectIDs:GetEffectiveGroups":                                    censusClamped,
-	"chat_membership.go:chatMemberProjectIDs:ListRoleBindingsForPrincipal":                          censusClamped,
-	"chat_membership.go:chatMemberProjectIDs:ListRoleBindingsForPrincipals":                         censusClamped,
-	"project_deletion_service.go:checkDeletionGovernanceFromStore:ListRoleBindingsForPrincipal":     censusClamped,
-	"project_leave.go:activeGroupProjectBindingGroups:GetEffectiveGroups":                           censusClamped,
-	"project_leave.go:activeGroupProjectBindingGroups:ListRoleBindingsForPrincipals":                censusClamped,
-	"project_membership_service.go:actorHasHubRoleBindingAuthorityTx:GetEffectiveGroups":            censusClamped,
-	"project_membership_service.go:actorHasHubRoleBindingAuthorityTx:ListRoleBindingsForPrincipals": censusClamped,
-	"project_membership_service.go:isActorDirectOwnerFromStore:ListRoleBindingsForPrincipal":        censusClamped,
-	"project_membership_service.go:projectEffectiveRole:GetEffectiveGroups":                         censusClamped,
-	"project_membership_service.go:projectEffectiveRole:ListRoleBindingsForPrincipal":               censusClamped,
-	"project_membership_service.go:projectEffectiveRole:ListRoleBindingsForPrincipals":              censusClamped,
-	"project_membership_service.go:projectEffectiveRoleFromStore:GetEffectiveGroups":                censusClamped,
-	"project_membership_service.go:projectEffectiveRoleFromStore:ListRoleBindingsForPrincipal":      censusClamped,
-	"project_membership_service.go:projectEffectiveRoleFromStore:ListRoleBindingsForPrincipals":     censusClamped,
+	"authz/accessconstraint/access_constraint_governance.go:IsConstraintAdmin:GetEffectiveGroups":            censusClamped,
+	"authz/accessconstraint/access_constraint_governance.go:IsConstraintAdmin:ListRoleBindingsForPrincipals": censusClamped,
+	"authz/accessconstraint/access_constraint_preview.go:getBasePermissions:ListRoleBindingsForPrincipals":   censusClamped,
+	"internal/authorize/authorize_message.go:CheckEffectiveMembershipWith:GetEffectiveGroups":                censusClamped,
+	"internal/authorize/authorize_message.go:CheckEffectiveMembershipWith:ListRoleBindingsForPrincipal":      censusClamped,
+	"internal/authorize/authorize_message.go:CheckEffectiveMembershipWith:ListRoleBindingsForPrincipals":     censusClamped,
+	"server_list_helpers.go:resolveUserOwnerProjectIDsOrError:ListRoleBindingsForPrincipal":                  censusClamped,
+	"chat_membership.go:chatMemberProjectIDs:GetEffectiveGroups":                                             censusClamped,
+	"chat_membership.go:chatMemberProjectIDs:ListRoleBindingsForPrincipal":                                   censusClamped,
+	"chat_membership.go:chatMemberProjectIDs:ListRoleBindingsForPrincipals":                                  censusClamped,
+	"project_deletion_service.go:checkDeletionGovernanceFromStore:ListRoleBindingsForPrincipal":              censusClamped,
+	"project_leave.go:activeGroupProjectBindingGroups:GetEffectiveGroups":                                    censusClamped,
+	"project_leave.go:activeGroupProjectBindingGroups:ListRoleBindingsForPrincipals":                         censusClamped,
+	"project_membership_service.go:actorHasHubRoleBindingAuthorityTx:GetEffectiveGroups":                     censusClamped,
+	"project_membership_service.go:actorHasHubRoleBindingAuthorityTx:ListRoleBindingsForPrincipals":          censusClamped,
+	"project_membership_service.go:isActorDirectOwnerFromStore:ListRoleBindingsForPrincipal":                 censusClamped,
+	"project_membership_service.go:projectEffectiveRole:GetEffectiveGroups":                                  censusClamped,
+	"project_membership_service.go:projectEffectiveRole:ListRoleBindingsForPrincipal":                        censusClamped,
+	"project_membership_service.go:projectEffectiveRole:ListRoleBindingsForPrincipals":                       censusClamped,
+	"project_membership_service.go:projectEffectiveRoleFromStore:GetEffectiveGroups":                         censusClamped,
+	"project_membership_service.go:projectEffectiveRoleFromStore:ListRoleBindingsForPrincipal":               censusClamped,
+	"project_membership_service.go:projectEffectiveRoleFromStore:ListRoleBindingsForPrincipals":              censusClamped,
 
-	"authz.go:activeDirectProjectRoles:ListRoleBindingsForPrincipal": censusClamped,
+	"internal/authz/authz.go:ActiveDirectProjectRoles:ListRoleBindingsForPrincipal": censusClamped,
 
 	// Inside the authorization service: group closures that feed the
 	// clamped binding read with the user principal in the same list (the
 	// clamps' invariant). Group membership itself carries no authority and
 	// no expiry in A1 (group membership expiry is A3).
-	"authz.go:authorizationPrincipals:GetEffectiveGroups":                   "authz: group closure fed to the clamped binding read with the user principal",
-	"authz_preload.go:preloadUserAuthzInputs:GetEffectiveGroupsForUsers":    "authz: batch group closure fed to per-user clampAllWith with the user principal",
-	"authz_preload.go:preloadUserAuthzInputs:ListRoleBindingsForPrincipals": "authz: batch raw binding read partitioned per user and clamped one user at a time via clampAllWith (never multi-user clamped); callers enforce activation via evaluateEffectiveMembership and decide",
-	"authz.go:authorizationPrincipals:GetEffectiveGroupsForAgent":           "authz: agent group closure fed to the clamped binding read",
-	"authz.go:getEffectivePermissions:GetEffectiveGroups":                   "authz: group closure fed to the clamped binding read with the user principal",
-	"authz.go:getEffectivePermissions:GetEffectiveGroupsForAgent":           "authz: agent group closure fed to the clamped binding read",
-	"authz.go:hasActiveSystemRole:GetEffectiveGroups":                       "authz: group closure fed to the clamped binding read with the user principal",
-	"authz.go:isProjectOwnerOrAdmin:GetEffectiveGroups":                     "authz: group closure fed to the clamped binding read with the user principal",
-	"authz_boundary.go:loadPrincipalClosure:GetEffectiveGroups":             "authz: group closure fed to the clamped binding read with the user principal",
-	"authz_boundary.go:loadPrincipalClosure:GetEffectiveGroupsForAgent":     "authz: agent group closure fed to the clamped binding read",
-	"authz_boundary.go:projectScopedGrants:GetEffectiveGroups":              "authz: group closure fed to the clamped binding read with the user principal",
-	"authz_boundary.go:projectScopedGrants:GetEffectiveGroupsForAgent":      "authz: agent group closure fed to the clamped binding read",
-	"authz_candelegate.go:canDelegateGroupMembership:GetParentGroups":       "delegation: the target group's closure, whose bindings the actor must already hold",
-	"authz_candelegate.go:grantPermissionSet:GetParentGroups":               "delegation: the group closure whose role permissions a test admin's grant would confer (test-admin policy check; counts every binding, so it only refuses more)",
-	"authz.go:buildMembershipPathChains:GetGroupMembership":                 "display: decision explain membership paths",
-	"authz.go:buildMembershipPathChains:GetParentGroups":                    "display: decision explain membership paths",
-	"authz.go:buildMembershipPathChains:GetUserGroups":                      "display: decision explain membership paths",
-	"authz.go:isCurrentHubMember:GetGroupMembership":                        "decision: hub-members membership (relationship grant); admin kinds count only while live and enabled (testAdminPrincipalLive)",
+	"internal/authz/authz.go:AuthorizationPrincipals:GetEffectiveGroups":                   "authz: group closure fed to the clamped binding read with the user principal",
+	"internal/authz/authz_preload.go:PreloadUserAuthzInputs:GetEffectiveGroupsForUsers":    "authz: batch group closure fed to per-user clampAllWith with the user principal",
+	"internal/authz/authz_preload.go:PreloadUserAuthzInputs:ListRoleBindingsForPrincipals": "authz: batch raw binding read partitioned per user and clamped one user at a time via clampAllWith (never multi-user clamped); callers enforce activation via evaluateEffectiveMembership and decide",
+	"internal/authz/authz.go:AuthorizationPrincipals:GetEffectiveGroupsForAgent":           "authz: agent group closure fed to the clamped binding read",
+	"internal/authz/authz.go:GetEffectivePermissions:GetEffectiveGroups":                   "authz: group closure fed to the clamped binding read with the user principal",
+	"internal/authz/authz.go:GetEffectivePermissions:GetEffectiveGroupsForAgent":           "authz: agent group closure fed to the clamped binding read",
+	"internal/authz/authz.go:hasActiveSystemRole:GetEffectiveGroups":                       "authz: group closure fed to the clamped binding read with the user principal",
+	"internal/authz/authz.go:IsProjectOwnerOrAdmin:GetEffectiveGroups":                     "authz: group closure fed to the clamped binding read with the user principal",
+	"internal/authz/authz_boundary.go:loadPrincipalClosure:GetEffectiveGroups":             "authz: group closure fed to the clamped binding read with the user principal",
+	"internal/authz/authz_boundary.go:loadPrincipalClosure:GetEffectiveGroupsForAgent":     "authz: agent group closure fed to the clamped binding read",
+	"internal/authz/authz_boundary.go:projectScopedGrants:GetEffectiveGroups":              "authz: group closure fed to the clamped binding read with the user principal",
+	"internal/authz/authz_boundary.go:projectScopedGrants:GetEffectiveGroupsForAgent":      "authz: agent group closure fed to the clamped binding read",
+	"internal/authz/authz_candelegate.go:canDelegateGroupMembership:GetParentGroups":       "delegation: the target group's closure, whose bindings the actor must already hold",
+	"internal/authz/authz_candelegate.go:testAdminDeniedGroupPermissions:GetParentGroups":  "delegation: the group closure whose role permissions a test admin's grant would confer (test-admin policy check; counts every binding, inactive ones included; admits only testAdminGroupGrantableAtProjectScope permissions through project-scope bindings)",
+	"internal/authz/authz.go:buildMembershipPathChains:GetGroupMembership":                 "display: decision explain membership paths",
+	"internal/authz/authz.go:buildMembershipPathChains:GetParentGroups":                    "display: decision explain membership paths",
+	"internal/authz/authz.go:buildMembershipPathChains:GetUserGroups":                      "display: decision explain membership paths",
+	"internal/authz/authz.go:IsCurrentHubMember:GetGroupMembership":                        "decision: hub-members membership (relationship grant); admin kinds count only while live and enabled (testAdminPrincipalLive)",
 
 	// Holder-counting guards: test identities never count.
-	"access_constraint_preview.go:resolveConstraintAdmins:GetEffectiveGroups":                    censusExcludesTestIdentities,
-	"access_constraint_preview.go:resolveConstraintAdmins:GetGroupMembers":                       censusExcludesTestIdentities,
-	"access_constraint_preview.go:resolveConstraintAdmins:ListRoleBindingsForScope":              censusExcludesTestIdentities,
-	"handlers_users_core.go:checkLastSuperAdminTx:ListRoleBindingsForScope":                      censusExcludesTestIdentities,
-	"seed.go:reconcileSuperAdminBindings:ListRoleBindingsForPrincipal":                           censusExcludesTestIdentities,
-	"access_constraint_governance.go:checkConstraintAdminLockout:ListRoleBindingsForScope":       "guard: counts survivors among resolveConstraintAdmins' admin set, which counts only positively human rows (IsHumanKind); a scope binding keeps an admin only when active (isBindingActive) at the check or activation time and it names that admin or one of its groups",
-	"access_constraint_governance.go:checkUserRemovalAdminLockout:GetEffectiveGroups":            "guard: scopes to lockout-check for a user removal; an extra scope only adds a check, never admits",
-	"access_constraint_governance.go:checkUserRemovalAdminLockout:ListRoleBindingsForPrincipals": "guard: scopes to lockout-check for a user removal (clamped, unwired: admin kinds never constraint admins); an extra, even expired, binding only adds a check, never admits",
+	"authz/accessconstraint/access_constraint_preview.go:ResolveConstraintAdmins:GetEffectiveGroups":                    censusExcludesTestIdentities,
+	"authz/accessconstraint/access_constraint_preview.go:ResolveConstraintAdmins:GetGroupMembers":                       censusExcludesTestIdentities,
+	"authz/accessconstraint/access_constraint_preview.go:ResolveConstraintAdmins:ListRoleBindingsForScope":              censusExcludesTestIdentities,
+	"handlers_users_core.go:checkLastSuperAdminTx:ListRoleBindingsForScope":                                             censusExcludesTestIdentities,
+	"seed.go:reconcileSuperAdminBindings:ListRoleBindingsForPrincipal":                                                  censusExcludesTestIdentities,
+	"authz/accessconstraint/access_constraint_governance.go:CheckConstraintAdminLockout:ListRoleBindingsForScope":       "guard: counts survivors among ResolveConstraintAdmins' admin set, which counts only positively human rows (IsHumanKind); a scope binding keeps an admin only when active (BindingActivationOK) at the check or activation time and it names that admin or one of its groups",
+	"authz/accessconstraint/access_constraint_governance.go:CheckUserRemovalAdminLockout:GetEffectiveGroups":            "guard: scopes to lockout-check for a user removal; an extra scope only adds a check, never admits",
+	"authz/accessconstraint/access_constraint_governance.go:CheckUserRemovalAdminLockout:ListRoleBindingsForPrincipals": "guard: scopes to lockout-check for a user removal (clamped, unwired: admin kinds never constraint admins); an extra, even expired, binding only adds a check, never admits",
 
 	// Narrowing only: access-constraint restriction and preview resolution
 	// can only remove authority, never grant it.
-	"access_constraint_capabilities.go:computeRestrictions:GetEffectiveGroups":               "restriction: finds constraints that narrow the principal",
-	"access_constraint_preview.go:resolveAllPrincipals:GetEffectiveGroups":                   "preview: selects principals a constraint would narrow",
-	"access_constraint_preview.go:resolveGroupClosure:GetEffectiveGroups":                    "preview: selects principals a constraint would narrow",
-	"access_constraint_preview.go:resolveGroupClosure:GetGroupMembers":                       "preview: selects principals a constraint would narrow",
-	"access_constraint_preview.go:resolveSinglePrincipal:GetEffectiveGroups":                 "preview: selects principals a constraint would narrow",
-	"handlers_access_constraints.go:buildConstraintPreview:GetGroupMembers":                  "preview: selects principals a constraint would narrow",
-	"membership_loss.go:transitiveGroupMemberUsers:GetGroupMembers":                          "revocation: membership-loss processing only removes access",
-	"handlers_agents_core.go:addAgentCreateIfAnyProjectAllows:GetEffectiveGroups":            "advisory: UI create-button hint; the create path decides",
-	"handlers_agents_core.go:addAgentCreateIfAnyProjectAllows:ListRoleBindingsForPrincipals": "advisory: UI create-button hint; the create path decides",
+	"authz/accessconstraint/access_constraint_capabilities.go:computeRestrictions:GetEffectiveGroups": "restriction: finds constraints that narrow the principal",
+	"authz/accessconstraint/access_constraint_preview.go:resolveAllPrincipals:GetEffectiveGroups":     "preview: selects principals a constraint would narrow",
+	"authz/accessconstraint/access_constraint_preview.go:resolveGroupClosure:GetEffectiveGroups":      "preview: selects principals a constraint would narrow",
+	"authz/accessconstraint/access_constraint_preview.go:resolveGroupClosure:GetGroupMembers":         "preview: selects principals a constraint would narrow",
+	"authz/accessconstraint/access_constraint_preview.go:resolveSinglePrincipal:GetEffectiveGroups":   "preview: selects principals a constraint would narrow",
+	"handlers_access_constraints.go:buildConstraintPreview:GetGroupMembers":                           "preview: selects principals a constraint would narrow",
+	"membership_loss.go:transitiveGroupMemberUsers:GetGroupMembers":                                   "revocation: membership-loss processing only removes access",
+	"handlers_agents_core.go:addAgentCreateIfAnyProjectAllows:GetEffectiveGroups":                     "advisory: UI create-button hint; the create path decides",
+	"handlers_agents_core.go:addAgentCreateIfAnyProjectAllows:ListRoleBindingsForPrincipals":          "advisory: UI create-button hint; the create path decides",
 
 	// Narrowing and governance reads outside the authorization service.
-	"access_constraint_capabilities.go:computeRestrictions:GetEffectiveGroupsForAgent":          "restriction: finds constraints that narrow the principal",
-	"access_constraint_preview.go:resolveAllPrincipals:GetEffectiveGroupsForAgent":              "preview: selects principals a constraint would narrow",
-	"access_constraint_preview.go:resolveAllPrincipals:ListProjectMembers":                      "preview: selects principals a constraint would narrow",
-	"access_constraint_preview.go:resolveGroupClosure:GetEffectiveGroupsForAgent":               "preview: selects principals a constraint would narrow",
-	"access_constraint_preview.go:resolveSinglePrincipal:GetEffectiveGroupsForAgent":            "preview: selects principals a constraint would narrow",
-	"handlers_agent_message_mode.go:handleSetMessageMode:GetProjectMembership":                  "narrowing: denies project admins (D7); can only refuse, never grant",
-	"quota.go:resolveEffectiveLimitWithSource:GetUserGroups":                                    "restriction: quota limits by group",
-	"membership_loss.go:membershipExpiryScan:ListAllRoleBindings":                               "revocation: finds expired bindings to process membership loss",
-	"handlers_groups.go:authorizeGroupMemberGrant:GetGroupMembership":                           "group governance: the caller's group role (not a role binding); the grant itself goes through CanDelegate with the grantee",
-	"handlers_groups.go:removeGroupMember:GetGroupMembership":                                   "group governance: the caller's group role for a removal",
-	"handlers_groups.go:removeGroupMember:CountGroupMembersByRole":                              "guard: last group owner on removal",
-	"handlers_groups.go:groupClosureAuthority:GetParentGroups":                                  "group: the bindings a group closure carries, read to confirm a token's delegation check in the membership transaction; not a user's authority",
-	"invited_hub_role_guard.go:groupClosureCarriesBuiltInHubRole:GetParentGroups":               "guard: refuses built-in hub role or hub-members membership for invited users; can only refuse, never grant",
-	"invited_hub_role_guard.go:groupClosureCarriesBuiltInHubRole:ListRoleBindingsForPrincipals": "guard: refuses built-in hub role or hub-members membership for invited users; can only refuse, never grant",
-	"chat_v2_no_recipient.go:projectHumanMembersStrict:ListProjectMembers":                      "routing: chat recipients of a project; grants nothing",
-	"decisions_bell.go:projectMemberCandidateUserIDs:ListRoleBindingsForScope":                  "routing: candidate project members for decisions bell recompute and conversation participant handle resolution; grants nothing (callers re-evaluate clamped membership per candidate)",
-	"handlers_chat_v2.go:resolveProjectHumanMembers:ListProjectMembers":                         "routing: chat recipients of a project; grants nothing",
+	"authz/accessconstraint/access_constraint_capabilities.go:computeRestrictions:GetEffectiveGroupsForAgent": "restriction: finds constraints that narrow the principal",
+	"authz/accessconstraint/access_constraint_preview.go:resolveAllPrincipals:GetEffectiveGroupsForAgent":     "preview: selects principals a constraint would narrow",
+	"authz/accessconstraint/access_constraint_preview.go:resolveAllPrincipals:ListProjectMembers":             "preview: selects principals a constraint would narrow",
+	"authz/accessconstraint/access_constraint_preview.go:resolveGroupClosure:GetEffectiveGroupsForAgent":      "preview: selects principals a constraint would narrow",
+	"authz/accessconstraint/access_constraint_preview.go:resolveSinglePrincipal:GetEffectiveGroupsForAgent":   "preview: selects principals a constraint would narrow",
+	"handlers_agent_message_mode.go:handleSetMessageMode:GetProjectMembership":                                "narrowing: denies project admins (D7); can only refuse, never grant",
+	"quota.go:resolveEffectiveLimitWithSource:GetUserGroups":                                                  "restriction: quota limits by group",
+	"quota.go:loadSubjectBindings:GetUserGroups":                                                              "restriction: token budget limits by group",
+	"membership_loss.go:membershipExpiryScan:ListAllRoleBindings":                                             "revocation: finds expired bindings to process membership loss",
+	"handlers_groups.go:authorizeGroupMemberGrant:GetGroupMembership":                                         "group governance: the caller's group role (not a role binding); the grant itself goes through CanDelegate with the grantee",
+	"handlers_groups.go:removeGroupMember:GetGroupMembership":                                                 "group governance: the caller's group role for a removal",
+	"handlers_groups.go:removeGroupMember:CountGroupMembersByRole":                                            "guard: last group owner on removal",
+	"handlers_groups.go:groupClosureAuthority:GetParentGroups":                                                "group: the bindings a group closure carries, read to confirm a token's delegation check in the membership transaction; not a user's authority",
+	"invited_hub_role_guard.go:groupClosureCarriesBuiltInHubRole:GetParentGroups":                             "guard: refuses built-in hub role or hub-members membership for invited users; can only refuse, never grant",
+	"invited_hub_role_guard.go:groupClosureCarriesBuiltInHubRole:ListRoleBindingsForPrincipals":               "guard: refuses built-in hub role or hub-members membership for invited users; can only refuse, never grant",
+	"chat_v2_no_recipient.go:projectHumanMembersStrict:ListProjectMembers":                                    "routing: chat recipients of a project; grants nothing",
+	"decisions_bell.go:projectMemberCandidateUserIDs:ListRoleBindingsForScope":                                "routing: candidate project members for decisions bell recompute and conversation participant handle resolution; grants nothing (callers re-evaluate clamped membership per candidate)",
+	"handlers_chat_v2.go:resolveProjectHumanMembers:ListProjectMembers":                                       "routing: chat recipients of a project; grants nothing",
+	"inbox_summary.go:inboxWaitingHintRecipients:ListProjectMembers":                                          "routing: project members receiving content-free waiting inbox invalidation hints ({category:\"waiting\"} only, no agentId or activity); grants nothing",
+	"token_budget_breach.go:findRunningAgentsInScope:GetEffectiveGroups":                                      "restriction: selects running agents in a pooled group's budget scope for suspend_and_pause; grants nothing",
+	"token_budget_breach.go:resolveGroupNotificationRecipients:GetGroupMembers":                               "routing: group owners/admins/members receiving token budget threshold notifications; grants nothing",
+	"token_budget_breach.go:resolveNotificationRecipients:ListProjectMembers":                                 "routing: project owners/admins receiving token budget threshold notifications; grants nothing",
 
 	// Display: returns stored records to an authorized caller; grants nothing.
 	"handlers_admin_effective_access.go:handleAdminEffectiveAccess:GetEffectiveGroups":            "display: effective-access report (bindings read through the clamped authz store)",
@@ -254,16 +271,17 @@ var testAdminAuthorityReadCensus = map[string]string{
 	"handlers_project_visitors.go:handleListProjectVisitors:ListVisitorRoleBindings":              "display: project visitor grant listing for a holder of project.manage_visitors; federated accounts only",
 
 	// Mutation inputs: the bindings being replaced, deleted or migrated.
-	"access_constraint_governance.go:ReplaceRoleBinding:GetRoleBinding":                              "mutation: the binding being replaced",
+	"authz/accessconstraint/access_constraint_governance.go:ReplaceRoleBindingTx:GetRoleBinding":     "mutation: the binding being replaced",
 	"handlers_auth.go:deleteSuperAdminRoleBinding:ListRoleBindingsForPrincipal":                      "mutation: bindings being deleted",
 	"handlers_roles.go:deleteRoleBinding:GetRoleBinding":                                             "mutation: the binding being deleted",
 	"handlers_roles.go:authorizeRoleBindingDelete:GetRoleBinding":                                    "routing: the binding's scope selects the project check; the authorization service decides",
+	"handlers_roles.go:handleAdminRoleBindingsReplace:GetRoleBinding":                                "routing: the binding's scope and role select built-in project vs governed replacement; authorization runs before returning existence",
 	"handlers_users_core.go:deleteSuperAdminBindingTx:ListRoleBindingsForPrincipal":                  "mutation: bindings being deleted",
 	"handlers_users_core.go:guardAndCascadeUserRoleBindingsCheckTx:GetRoleBinding":                   "mutation: user-delete binding cascade",
 	"handlers_users_core.go:guardAndCascadeUserRoleBindingsCheckTx:ListRoleBindingsForPrincipal":     "mutation: user-delete binding cascade",
 	"user_delete_data.go:cleanupOrphanedProvisionedUser:ListRoleBindingsForPrincipal":                "guard: keeps a provisioned user row that gained any binding (any binding only keeps the row; never admits)",
 	"handlers_users_core.go:superAdminBindingStateForUser:ListRoleBindingsForPrincipal":              "mutation: role-change target's own binding state; test identity targets are refused first",
-	"handlers_users_core.go:userHoldsSystemRoleBinding:ListRoleBindingsForPrincipal":                 "guard: a token delete is refused when the target holds a direct system-scope binding (a binding found only refuses; never admits)",
+	"handlers_users_core.go:userHoldsSystemRoleBinding:ListRoleBindingsForPrincipal":                 "guard: checks whether target holds a direct system-scope binding (refuses token delete and SCIM mutations, and identifies privileged targets exempt from scim_managed local-reactivation lock after user.suspend authorization)",
 	"project_leave.go:leaveBindingsFromStore:ListRoleBindingsForPrincipal":                           "mutation: the caller's own bindings removed by a project leave; unclamped so removal sees every binding",
 	"project_membership_service.go:RemoveMember:GetRoleBinding":                                      "mutation: the binding being removed",
 	"project_membership_service.go:UpdateMemberRole:GetRoleBinding":                                  "mutation: the binding being changed",
@@ -287,17 +305,36 @@ var testAdminAuthorityReadCensus = map[string]string{
 	"handlers_auth.go:hasUIPromotedBinding:ListRoleBindingsForPrincipal": "sign-in: admin_emails demotion protection; test identities never sign in",
 
 	// Startup maintenance.
-	"project_membership_service.go:MigrateMultiRoleBindings:ListRoleBindingsForScope": "startup: binding migration",
-	"seed.go:CleanupRedundantHubMemberBindings:GetGroupMembers":                       "startup: redundant hub-member binding cleanup",
-	"seed.go:CleanupRedundantHubMemberBindings:ListRoleBindingsForPrincipal":          "startup: redundant hub-member binding cleanup",
-	"default_user_role.go:roleHasSystemDefaultRoleBindings:ListRoleBindingsForScope":  "guard: refuse-only check preventing #7779 catalog permissions on custom roles held via SystemDefaultRoleCreatedBy bindings; never grants authority",
-	"seed.go:deleteSystemDefaultRoleBindingsTx:ListRoleBindingsForPrincipal":          "mutation: hub grant sync",
-	"seed.go:hasActiveSystemDefaultRoleBinding:ListRoleBindingsForPrincipal":          "mutation: hub grant sync",
-	"seed.go:hubViewerBindingsForUser:ListRoleBindingsForPrincipal":                   "mutation: hub grant sync",
-	"seed.go:projectHasOwnerBinding:ListRoleBindingsForScope":                         "startup: legacy owner backfill",
-	"seed.go:removeProjectMembersGroupRoleBindings:ListRoleBindingsForPrincipal":      "startup: members-group binding cleanup",
-	"seed.go:removeSystemHubMembershipTx:GetGroupMembership":                          "mutation: hub grant sync",
-	"seed.go:warnOwnerOnlyLegacyProject:ListRoleBindingsForScope":                     "startup: legacy owner warning",
+	"project_membership_service.go:MigrateMultiRoleBindings:ListRoleBindingsForScope":               "startup: binding migration",
+	"seed.go:CleanupRedundantHubMemberBindings:GetGroupMembers":                                     "startup: redundant hub-member binding cleanup",
+	"seed.go:CleanupRedundantHubMemberBindings:ListRoleBindingsForPrincipal":                        "startup: redundant hub-member binding cleanup",
+	"default_user_role.go:roleIsBoundToHubMembers:ListRoleBindingsForPrincipal":                     "guard: refuse-only check preventing #7779 catalog write permissions on custom roles bound to hub-members; never grants authority",
+	"default_user_role.go:reconcileHubMembersGroupBindingTx:ListRoleBindingsForPrincipal":           "mutation: hub-members group binding reconciliation for default_user_role",
+	"default_user_role.go:reconcileHubMembersDefaultRoleFor:ListRoleBindingsForPrincipal":           "mutation: hub-members group binding reconciliation on runtime config/experiment apply",
+	"seed.go:migrateSystemDefaultRoleBindings:ListRoleBindingsForScope":                             "startup: legacy system-default-role binding migration",
+	"seed.go:hubViewerBindingsForUser:ListRoleBindingsForPrincipal":                                 "mutation: hub grant sync",
+	"seed.go:projectHasOwnerBinding:ListRoleBindingsForScope":                                       "startup: legacy owner backfill",
+	"seed.go:removeProjectMembersGroupRoleBindings:ListRoleBindingsForPrincipal":                    "startup: members-group binding cleanup",
+	"seed.go:warnOwnerOnlyLegacyProject:ListRoleBindingsForScope":                                   "startup: legacy owner warning",
+	"project_members_group_sync.go:syncProjectMembersGroupPrincipalTx:ListRoleBindingsForPrincipal": "sync: project members collaboration group mirrors active project role bindings (ptone/scion#2723); never decides authority",
+	"project_members_group_sync.go:syncProjectMembersGroupPrincipalTx:GetGroupMembership":           "sync: project members collaboration group mirrors active project role bindings (ptone/scion#2723); never decides authority",
+	"project_members_group_sync.go:reconcileProjectMembersGroup:ListRoleBindingsForScope":           "startup: project members collaboration group reconciliation (ptone/scion#2723); never decides authority",
+	"project_members_group_sync.go:reconcileProjectMembersGroup:GetGroupMembers":                    "startup: project members collaboration group reconciliation (ptone/scion#2723); never decides authority",
+
+	// Tokenomics pooled-group billing read (never grants authorization).
+	"token_budget_groups.go:ResolveForUsers:GetEffectiveGroupsForUsers":                      "billing: billing user's effective groups for pooled-group token budget charging; never grants authorization",
+	"handlers_group_usage_budgets.go:handleGroupUsageBudgets:QueryGroupMemberUsageBreakdown": "display: per-member token usage breakdown for group budgets response; never decides authority",
+	"handlers_group_usage_budgets.go:authorizeGroupUsageBudgets:GetGroupMembership":          "decision: group owner/admin membership for pooled-group budget breakdown; enforces scoped-UAT quota.read ceiling/boundary and testAdminPrincipalLive clamp",
+	"handlers_group_usage_budgets.go:authorizeGroupUsageBudgets:GetEffectiveGroups":          "decision: effective group membership for pooled-group budget pool totals; enforces scoped-UAT quota.read ceiling/boundary and testAdminPrincipalLive clamp",
+
+	// SCIM 2.0 provisioning (AuthTypeSCIM bearer token, never decides caller authorization).
+	"scimserver/groups.go:HandleDeleteGroup:GetGroupMembers":                      "mutation: SCIM group delete removes human members before deleting group; never decides authority",
+	"scimserver/groups.go:applyGroupUpdate:CountGroupMembersByRole":               "guard: checks remaining group owners during SCIM group membership diff; never decides authority",
+	"scimserver/groups.go:applyGroupUpdate:GetGroupMembers":                       "mutation: diffs human group members for SCIM PUT/PATCH; never decides authority",
+	"scimserver/groups.go:buildSCIMGroup:GetGroupMembers":                         "display: renders SCIM group members response; never decides authority",
+	"scimserver/groups.go:checkSCIMGroupGovernance:GetParentGroups":               "guard: refuse-only check blocking SCIM mutations on groups bound to system roles; never grants authority",
+	"scimserver/groups.go:checkSCIMGroupGovernance:ListRoleBindingsForPrincipals": "guard: refuse-only check blocking SCIM mutations on groups bound to system roles; never grants authority",
+	"scimserver/users.go:loadSCIMUserGroupsMap:GetUserGroups":                     "display: renders SCIM user direct groups response; never decides authority",
 }
 
 // testAdminAdminEmailsCensus classifies every function that reads the
@@ -307,6 +344,7 @@ var testAdminAdminEmailsCensus = map[string]string{
 	"admin_settings_db.go:applySnapshotToResponse":        "config: settings plumbing",
 	"admin_settings_db.go:extractKoanfKeysFromRequest":    "config: settings plumbing",
 	"admin_settings_db.go:overlayAccessRequest":           "config: settings plumbing",
+	"handlers_users_core.go:isAdminEmail":                 "guard: target-email check against server.admin_emails for SCIM privilege classification (never grants caller authority)",
 	"handlers_auth.go:getUserRole":                        "sign-in: role at sign-in; test identities never sign in",
 	"handlers_auth.go:signInDenial":                       "sign-in: test identities never sign in",
 	"handlers_auth.go:signInPolicyDeps":                   "sign-in: test identities never sign in",
@@ -316,6 +354,7 @@ var testAdminAdminEmailsCensus = map[string]string{
 	"operational_settings.go:buildSnapshotFromKoanf":      "config: settings plumbing",
 	"server.go:AdminEmails":                               "config: accessor; ReconcileSuperAdminBindings skips test identities",
 	"server.go:New":                                       "config: passed to ReconcileSuperAdminBindings, which skips test identities",
+	"server.go:ReconcileStartupAdminBindings":             "config: passed to reconcileSuperAdminBindings, which skips test identities",
 	"web.go:adminEmails":                                  "sign-in: web sign-in; test identities never sign in",
 
 	// The authorized_domains save check (ptone/scion#6000) reads admin_emails
@@ -358,10 +397,12 @@ var testAdminRoleAdminCensus = map[string]string{
 	"handlers_test_login.go:handleTestLogin":                              "sign-in: test identities are refused before any write (testLoginRefusesUser / isReservedTestIdentityEmail)",
 	"handlers_users_core.go:checkUserPromotePermission":                   "mutation: requested new role; test identity targets are refused first",
 	"handlers_users_core.go:executeRoleTransition":                        "mutation: requested new role; test identity targets are refused",
+	"handlers_users_core.go:isSCIMPrivilegedUser":                         "guard: target-user privilege classification matching scimserver/users.go:isPrivilegedUser; exempts privileged targets from scim_managed local-reactivation lock after user.suspend authorization; never grants caller authority",
 	"handlers_users_core.go:updateUser":                                   "mutation: requested new role; test identity targets are refused",
 	"seed.go:applyDefaultUserRoleGrants":                                  "mutation: hub grant sync; test identities never sign in or receive custom default roles",
 	"seed.go:reconcileSuperAdminBindings":                                 censusExcludesTestIdentities,
 	"seed.go:backfillUserRoleBindings":                                    "startup: a super-admin backfill on an admin-kind row is refused by the store (system bindings on admin kinds are issuance-only)",
+	"scimserver/users.go:isPrivilegedUser":                                "guard: refuse-only SCIM target-user check preventing IdP mutations or offboarding of admin accounts; never grants authority",
 	"internal/principal/identity.go:IsUnscopedLocalPlatformAdmin":         "role gate: admin only (the legacy unscoped admin fast path); a test_super_admin passes it, so each caller is classified as its own gate in testAdminRoleGatePolicy",
 }
 
@@ -375,13 +416,14 @@ type censusFuncSite struct {
 
 // clampCalls is the number of test identity clamp calls in the function.
 func (c *censusFuncSite) clampCalls() int {
-	return c.calls["clampBindingsForUser"] + c.calls["clampTestIdentityBindings"]
+	return c.calls["clampBindingsForUser"] + c.calls["ClampBindingsForUser"] + c.calls["hubClampBindingsForUser"] + c.calls["clampTestIdentityBindings"] + c.calls["hubClampTestIdentityBindings"] + c.calls["ClampTestIdentityBindings"]
 }
 
 // activationFiltered reports whether the function applies the activation
 // filter.
 func (c *censusFuncSite) activationFiltered() bool {
-	return c.refs["isBindingActive"] || c.refs["bindingActivationOK"] || c.refs["evaluateActivation"]
+	return c.refs["isBindingActive"] || c.refs["IsBindingActive"] || c.refs["bindingActivationOK"] || c.refs["evaluateActivation"] ||
+		c.refs["BindingActivationOK"] || c.refs["EvaluateActivation"]
 }
 
 // identCalls counts the calls in fn by called name (identifier or
@@ -594,11 +636,11 @@ func isAdminRoleLiteral(e ast.Expr) bool {
 // keyed "function". Every other authorization-service function that reads
 // role bindings must itself apply the activation filter.
 var testAdminActivationCensus = map[string]string{
-	"Bindings":                   "loader: decide's kernel evaluates activation per candidate (evaluateActivation)",
-	"projectMembershipInputs":    "loader: ProjectMembershipEvidence filters with bindingActivationOK",
-	"projectScopedGrants":        "loader: unionScopedRoleBindingPermissions filters with bindingActivationOK",
-	"canDelegateGroupMembership": "delegation: the group's bindings are what the actor must already hold; an inactive one only makes the check stricter",
-	"grantPermissionSet":         "delegation: permissions a test admin's group grant would confer; inactive bindings are counted on purpose (one becoming active later must not slip past the test-admin policy check), so it only refuses more",
+	"Bindings":                        "loader: decide's kernel evaluates activation per candidate (evaluateActivation)",
+	"projectMembershipInputs":         "loader: ProjectMembershipEvidence filters with bindingActivationOK",
+	"projectScopedGrants":             "loader: unionScopedRoleBindingPermissions filters with bindingActivationOK",
+	"canDelegateGroupMembership":      "delegation: the group's bindings are what the actor must already hold; an inactive one only makes the check stricter",
+	"testAdminDeniedGroupPermissions": "delegation: permissions a test admin's group grant would confer; counts every binding, inactive ones included (one becoming active later must not slip past the test-admin policy check), and admits only testAdminGroupGrantableAtProjectScope permissions through project-scope bindings",
 }
 
 // TestTestAdminDecidePathsApplyActivation (DEC-4 C-b): every binding read
@@ -626,7 +668,7 @@ func TestTestAdminDecidePathsApplyActivation(t *testing.T) {
 				seen[name] = true
 				return true
 			}
-			assert.True(t, refs["isBindingActive"] || refs["bindingActivationOK"] || refs["evaluateActivation"],
+			assert.True(t, refs["isBindingActive"] || refs["IsBindingActive"] || refs["bindingActivationOK"] || refs["BindingActivationOK"] || refs["evaluateActivation"] || refs["EvaluateActivation"],
 				"%s: %s reads role bindings without an activation filter", fset.Position(sel.Pos()), name)
 			return true
 		})

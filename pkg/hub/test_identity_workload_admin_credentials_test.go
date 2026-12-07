@@ -701,7 +701,7 @@ func TestWorkloadAdminCredentials_CallerAdmission(t *testing.T) {
 		c := context.WithValue(context.Background(), userContextKey{}, ident)
 		c = contextWithIdentity(c, ident)
 		c = contextWithCredentialContext(c, cred)
-		c = contextWithWorkloadDelegationState(c, &workloadDelegationState{delegation: dl, sub: sub})
+		c = ContextWithWorkloadDelegationState(c, NewWorkloadDelegationState(dl, sub, time.Time{}, "", nil))
 		r := httptest.NewRequest(http.MethodPost, "/api/v1/test-identities/x/token", nil).WithContext(c)
 		w := httptest.NewRecorder()
 		_, allowed, admitted := e.srv.testIdentityCallerAdmitting(w, r, admit, perms...)
@@ -733,4 +733,26 @@ func TestWorkloadAdminCredentials_CallerAdmission(t *testing.T) {
 		require.True(t, ok, "member scope, admit=%v", admit)
 		assert.Equal(t, map[string]bool{permissionTestIdentityIssue: true}, allowed)
 	}
+}
+
+func TestWorkloadAdminCredentials_ReissueRejectsInactive(t *testing.T) {
+	e := newX4bEnv(t, false, true)
+	ctx := context.Background()
+	grantor := taUser(t, e.s, "x4b-reissue-inactive-grantor", store.SystemRoleSuperAdmin)
+	d := e.delegateScope(t, grantor, testIdentityDelegationAdminScope, nil)
+	id := e.issueThrough(t, d.ID, testAdminRoleHubAdmin).Identity.ID
+
+	// Positive control: active admin-kind identity can re-issue through its delegation.
+	rec := e.reissue(t, d.ID, id, nil)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	// Suspended identity is refused with 409 Conflict before entering the mint transaction.
+	row, err := e.s.GetUser(ctx, id)
+	require.NoError(t, err)
+	row.Status = store.UserStatusSuspended
+	require.NoError(t, e.s.UpdateUser(ctx, row))
+
+	rec = e.reissue(t, d.ID, id, nil)
+	assert.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), "test identity is not active")
 }

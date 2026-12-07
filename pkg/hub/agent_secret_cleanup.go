@@ -223,6 +223,72 @@ func (s *Server) removeAgentScopedSecretsCtx(ctx context.Context, backend secret
 	return ok
 }
 
+// removeProjectScopedSecrets removes project-scope secrets (including internal
+// secrets such as SCION_GIT_SSH_KEY) from the external secret backend after a
+// project hard-delete transaction commits. It uses a detached cleanup context
+// with one retry and logs the backend's external secret name when removal
+// still fails, matching removeAgentScopedSecretsCtx.
+func (s *Server) removeProjectScopedSecrets(ctx context.Context, projectID string, keys []string) bool {
+	if projectID == "" || len(keys) == 0 {
+		return true
+	}
+	backend := s.GetSecretBackend()
+	if backend == nil {
+		return true
+	}
+	return s.removeProjectScopedSecretsCtx(ctx, backend, projectID, keys)
+}
+
+func (s *Server) removeProjectScopedSecretsCtx(ctx context.Context, backend secret.SecretBackend, projectID string, keys []string) bool {
+	cctx, cancel := detachedCleanupContext(ctx, agentScopedSecretCleanupTimeout)
+	defer cancel()
+
+	seen := make(map[string]struct{}, len(keys))
+	unique := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if _, dup := seen[k]; !dup {
+			seen[k] = struct{}{}
+			unique = append(unique, k)
+		}
+	}
+
+	namer, _ := backend.(externalSecretNamer)
+	ok := true
+	removed := 0
+	for _, key := range unique {
+		var delErr error
+		for attempt := 0; attempt < 2; attempt++ {
+			delErr = backend.Delete(cctx, key, secret.ScopeProject, projectID)
+			if delErr == nil || errors.Is(delErr, store.ErrNotFound) {
+				delErr = nil
+				break
+			}
+			if cctx.Err() != nil {
+				break
+			}
+		}
+		if delErr != nil {
+			ok = false
+			attrs := []any{
+				"project_id", projectID,
+				"name", key,
+				"error", delErr,
+			}
+			if namer != nil {
+				attrs = append(attrs, "secret_name", namer.ExternalSecretName(key, secret.ScopeProject, projectID))
+			}
+			slog.Error("project delete: failed to remove project-scope secret from backend after retry; remove manually", attrs...)
+			continue
+		}
+		removed++
+	}
+	if removed > 0 {
+		slog.Info("project delete: removed project-scope secrets from backend",
+			"project_id", projectID, "count", removed)
+	}
+	return ok
+}
+
 // withAgentSecretCleanup runs fn (a hard-delete, purge, env-gather recreate,
 // or create compensation transaction) with an in-transaction key collector
 // attached to txCtx so agentHardDeleteWork captures the exact agent-scope key
@@ -254,14 +320,19 @@ func (s *Server) withAgentSecretCleanupOpts(ctx context.Context, agentID string,
 	}
 	collector := &agentSecretCleanupCollector{}
 	var withdrawn []*store.SecretRequest
+	var withdrawnCmds []*store.CommandRequest
 	txCtx := withAgentSecretCleanupCollector(ctx, collector)
 	txCtx = store.WithWithdrawnSecretRequestsCollector(txCtx, &withdrawn)
+	txCtx = store.WithWithdrawnCommandRequestsCollector(txCtx, &withdrawnCmds)
 	n, err := fn(txCtx)
 	if err == nil && n > 0 {
 		keys := append(preKeys, collector.snapshot()...)
 		s.removeAgentScopedSecrets(ctx, agentID, keys)
 		if len(withdrawn) > 0 {
 			s.emitPostCommitDeletedAgentSecretRequests(ctx, withdrawn)
+		}
+		if len(withdrawnCmds) > 0 {
+			s.emitPostCommitDeletedAgentCommandRequests(ctx, withdrawnCmds)
 		}
 		return n, err
 	}
@@ -295,6 +366,7 @@ func (s *Server) emitPostCommitDeletedAgentSecretRequests(ctx context.Context, r
 	}
 	postCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), agentScopedSecretCleanupTimeout)
 	defer cancel()
+	cleanupHinted := make(map[string]struct{})
 	for _, id := range order {
 		sr := byID[id]
 		if sr.Status != store.SecretRequestStatusWithdrawn ||
@@ -302,7 +374,8 @@ func (s *Server) emitPostCommitDeletedAgentSecretRequests(ctx context.Context, r
 			sr.WithdrawnReason != "agent deleted" {
 			continue
 		}
-		s.publishSecretRequestUpdated(postCtx, sr, nil)
+		chatKey := s.publishSecretRequestRowUpdated(postCtx, sr, nil)
+		s.publishSecretRequestsDMHintsOnce(postCtx, cleanupHinted, sr.MessageID, chatKey)
 		details := map[string]string{"secret_type": sr.SecretType}
 		if sr.Target != "" {
 			details["target"] = sr.Target
@@ -327,6 +400,59 @@ func (s *Server) emitPostCommitDeletedAgentSecretRequests(ctx context.Context, r
 			Timestamp: ts,
 		})
 	}
+}
+
+func (s *Server) emitPostCommitDeletedAgentCommandRequests(ctx context.Context, rows []*store.CommandRequest) {
+	if len(rows) == 0 {
+		return
+	}
+	order := make([]string, 0, len(rows))
+	byID := make(map[string]*store.CommandRequest, len(rows))
+	for _, cr := range rows {
+		if cr == nil || cr.ID == "" {
+			continue
+		}
+		if _, seen := byID[cr.ID]; !seen {
+			order = append(order, cr.ID)
+		}
+		byID[cr.ID] = cr
+	}
+	postCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), agentScopedSecretCleanupTimeout)
+	defer cancel()
+	withdrawn := make([]*store.CommandRequest, 0, len(order))
+	for _, id := range order {
+		cr := byID[id]
+		if cr.Status != store.CommandRequestStatusWithdrawn ||
+			cr.WithdrawnBy != store.CommandRequestWithdrawnBySystem ||
+			cr.WithdrawnReason != "agent deleted" {
+			continue
+		}
+		withdrawn = append(withdrawn, cr)
+		s.publishCommandRequestUpdated(postCtx, cr, nil)
+		ts := time.Now().UTC()
+		if cr.ResolvedAt != nil {
+			ts = *cr.ResolvedAt
+		}
+		s.emitMessageActionEvent(postCtx, &MessageActionEvent{
+			Kind:      msgaction.KindCommandRequest,
+			EventType: MessageActionEventWithdrawn,
+			RowID:     cr.ID,
+			MessageID: cr.MessageID,
+			ProjectID: cr.ProjectID,
+			AgentID:   cr.AgentID,
+			AgentName: cr.AgentName,
+			Key:       cr.Key,
+			Version:   cr.Version,
+			ActorKind: MessageActionActorHub,
+			Reason:    "agent deleted",
+			Details: map[string]string{
+				"command_sha256":   cr.CommandSHA256,
+				"approver_user_id": cr.ApproverUserID,
+			},
+			Timestamp: ts,
+		})
+	}
+	s.publishCommandRequestInboxHintsOnce(postCtx, withdrawn)
 }
 
 // snapshotAgentSecrets reads the metadata and values of all agent-scoped

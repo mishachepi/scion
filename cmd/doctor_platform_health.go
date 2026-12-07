@@ -79,6 +79,7 @@ const (
 	doctorPHReasonPermissionDenied  = "permission_denied"
 	doctorPHReasonNotSupported      = "not_supported"
 	doctorPHReasonHubUnavailable    = "hub_unavailable"
+	doctorPHReasonNotSelected       = "not_selected"
 	doctorPHReasonError             = "error"
 )
 
@@ -299,11 +300,12 @@ func singleLineStrings(v reflect.Value) {
 	}
 }
 
-// singleLine turns CR and LF into spaces and removes every other control
-// character (see stripControlChars).
+// singleLine turns line breaks (CR, LF, NEL U+0085, and Unicode line/paragraph
+// separators U+2028/U+2029) into spaces and removes every other control
+// character and Unicode format/bidi character (see stripControlChars).
 func singleLine(s string) string {
 	return stripControlChars(strings.Map(func(r rune) rune {
-		if r == '\n' || r == '\r' {
+		if r == '\n' || r == '\r' || r == '\u0085' || r == '\u2028' || r == '\u2029' {
 			return ' '
 		}
 		return r
@@ -480,6 +482,9 @@ func healthSummaryIntegrationsLine(s *hubclient.HealthSummary, verbose bool) str
 		}
 		if it.Version != "" {
 			row += ", version " + it.Version
+		}
+		if it.MinScionVersion != "" {
+			row += ", requires scion >=" + it.MinScionVersion
 		}
 		if it.Reason != "" {
 			row += ", " + it.Reason

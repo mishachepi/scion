@@ -77,13 +77,8 @@ type ServerConfigDBResponse struct {
 	// merged value differs from the DB value (managed sections only).
 	SupersededKeys map[string][]SupersededKey `json:"superseded_keys,omitempty"`
 
-	// DeprecatedEnvKeys lists SCION_SERVER_* env vars that target Layer-1
-	// keys and should be migrated to SCION_SEED_* equivalents.
-	DeprecatedEnvKeys []DeprecatedEnvKeyInfo `json:"deprecated_env_keys,omitempty"`
-
-	// PublicURLStatus reports the hub endpoint in effect, where it came
-	// from, and the operator setting that pins it, if any (ptone/scion#3905).
-	// Read-only.
+	// PublicURLStatus reports the hub endpoint in effect and where it came
+	// from (ptone/scion#3905). Read-only.
 	PublicURLStatus *PublicURLStatus `json:"public_url_status,omitempty"`
 
 	// ContentURLStatus reports whether server.hub.content_url is in effect,
@@ -106,6 +101,14 @@ type ServerConfigDBResponse struct {
 	// PlacementPreflight is the read-only Kubernetes placement pre-upgrade
 	// report (counts only). Set by the GET handler only.
 	PlacementPreflight *PlacementPreflightView `json:"placement_preflight,omitempty"`
+
+	// AgentLimits holds Hub-level run-limit ceilings (DB-only opsettings
+	// section agent_limits). Omitted when no ceilings are configured.
+	AgentLimits *opsettings.AgentLimitsSettings `json:"agent_limits,omitempty"`
+
+	// Artifacts holds Hub-level artifact service settings (DB-only opsettings
+	// section artifacts). Omitted when no overrides are configured.
+	Artifacts *opsettings.ArtifactsSettings `json:"artifacts,omitempty"`
 }
 
 // SupersededKey represents a bootstrap-material key whose value in the
@@ -113,14 +116,6 @@ type ServerConfigDBResponse struct {
 type SupersededKey struct {
 	Key    string `json:"key"`
 	Source string `json:"source"` // "seed_env", "yaml", "server_env", or "default"
-}
-
-// DeprecatedEnvKeyInfo represents a SCION_SERVER_* env var that targets a
-// Layer-1 key and should be migrated to the SCION_SEED_* equivalent.
-type DeprecatedEnvKeyInfo struct {
-	EnvVar         string `json:"env_var"`
-	KoanfKey       string `json:"koanf_key"`
-	SeedEquivalent string `json:"seed_equivalent"`
 }
 
 // ServerConfigUpdateDBRequest extends the update request with optional CAS
@@ -143,6 +138,16 @@ type ServerConfigUpdateDBRequest struct {
 	// transaction that also compares the revision of the one the body
 	// leaves out (placementPairForSave).
 	ExpectedRevisions map[string]int64 `json:"expected_revisions,omitempty"`
+
+	// AgentLimits updates the DB-only agent_limits operational settings section
+	// (run-limit ceilings). Omitted = unchanged; empty object or null = clear.
+	AgentLimits *opsettings.AgentLimitsSettings `json:"agent_limits,omitempty"`
+
+	// Artifacts updates the DB-only artifacts operational settings section
+	// (retention, share-link TTLs, size/file limits, remote images). Omitted =
+	// unchanged; sent fields merge onto the current row (null clears a field
+	// to its compiled default); top-level null clears all overrides.
+	Artifacts *opsettings.ArtifactsSettings `json:"artifacts,omitempty"`
 }
 
 // handleGetServerConfigDB handles GET /api/v1/admin/server-config
@@ -235,6 +240,17 @@ func (s *Server) buildServerConfigDBResponse(ctx context.Context, ops *Operation
 	// Overlay Layer-1 fields from the operational settings snapshot.
 	snap := ops.Snapshot()
 	applySnapshotToResponse(&resp.ServerConfigResponse, snap)
+	if al := ops.AgentLimits(); !al.IsEmpty() {
+		resp.AgentLimits = &al
+	}
+	if raw, ok := ops.rawSection("artifacts"); ok && len(bytes.TrimSpace(raw)) > 0 {
+		var art opsettings.ArtifactsSettings
+		if err := json.Unmarshal(raw, &art); err != nil {
+			slog.Warn("GET server-config: failed to parse stored artifacts section", "error", err)
+		} else if art != (opsettings.ArtifactsSettings{}) {
+			resp.Artifacts = &art
+		}
+	}
 	// hub_name: the effective value (DB, else bootstrap), so a client that
 	// echoes this body back sends an unchanged hub_name (ptone/scion#2073).
 	resp.Server.Hub.HubName = effectiveHubName(ops)
@@ -272,19 +288,16 @@ func (s *Server) buildServerConfigDBResponse(ctx context.Context, ops *Operation
 	// Where image_registry comes from (ptone/scion#3916).
 	resp.ImageRegistryProvenance = s.imageRegistryProvenance(ctx, ops)
 
-	// Deprecated env keys (SCION_SERVER_* targeting Layer-1 keys).
-	resp.DeprecatedEnvKeys = s.computeDeprecatedEnvKeys(ops)
-
 	// Built-in profiles and runtimes the co-located broker's overlay retains
 	// (ptone/scion#5113): the overlay-level set, read-only.
 	if overlay, _, _ := s.profileRefs.target(); overlay != nil {
 		resp.RetainedBuiltinProfiles, resp.RetainedBuiltinRuntimes = overlay.RetainedState()
 	}
 
-	// The environment values of the overridden keys and whether each is in
-	// effect, compared with the unmasked view built above.
+	// The environment values of the overridden Layer-0 keys and whether each
+	// is in effect.
 	if ops.envKoanf != nil {
-		resp.EnvValues = s.dbTierEnvValues(ops.envKoanf, resp.EnvOverrides, &resp.ServerConfigResponse, dbStoredValues(fileStored, ops))
+		resp.EnvValues = s.dbTierEnvValues(ops.envKoanf, resp.EnvOverrides, dbStoredValues(fileStored))
 	}
 	// The running values of the keys start-up sets, compared with the
 	// unmasked view (ptone/scion#3722).
@@ -325,7 +338,33 @@ func applySnapshotToResponse(resp *ServerConfigResponse, snap Layer1Snapshot) {
 	resp.DefaultGCPIdentityServiceAccountID = snap.DefaultGCPIdentityServiceAccountID
 
 	// Telemetry — always set from snapshot (nil = no telemetry configured).
-	resp.Telemetry = snap.TelemetryConfig
+	if snap.TelemetryConfig != nil || snap.TelemetryEnforced || snap.TrajectoryAllowProjectOptOut != nil || snap.AnalyticsExport != nil {
+		ts := &opsettings.TelemetrySettings{Enforced: snap.TelemetryEnforced}
+		if snap.TelemetryConfig != nil {
+			ts.V1TelemetryConfig = *snap.TelemetryConfig
+		}
+		if snap.TrajectoryAllowProjectOptOut != nil {
+			ts.Trajectory = &opsettings.TelemetryTrajectorySettings{
+				AllowProjectOptOut: copyBoolPtr(snap.TrajectoryAllowProjectOptOut),
+			}
+		}
+		if snap.AnalyticsExport != nil {
+			aeCopy := *snap.AnalyticsExport
+			if snap.AnalyticsExport.BatchSize != nil {
+				bs := *snap.AnalyticsExport.BatchSize
+				aeCopy.BatchSize = &bs
+			}
+			ts.AnalyticsExport = &aeCopy
+		}
+		resp.Telemetry = ts
+	} else {
+		resp.Telemetry = nil
+	}
+	if snap.TelemetryEnforcedInvalid {
+		resp.TelemetryEnforcedWarning = "stored telemetry settings have enforced=true but failed validation (telemetry.enforced requires telemetry.enabled=true); enforcement is currently inactive until corrected"
+	} else {
+		resp.TelemetryEnforcedWarning = ""
+	}
 
 	// Ensure server sub-structs exist.
 	if resp.Server == nil {
@@ -352,6 +391,8 @@ func applySnapshotToResponse(resp *ServerConfigResponse, snap Layer1Snapshot) {
 	bIdle := snap.AutoSuspendIdle
 	resp.Server.Hub.AutoSuspendIdle = &bIdle
 	resp.Server.Hub.IdleSuspendAfter = snap.IdleSuspendAfter
+	resp.Server.Hub.BackgroundLivenessCapLocal = snap.BackgroundLivenessCapLocal
+	resp.Server.Hub.BackgroundLivenessCapReserved = snap.BackgroundLivenessCapReserved
 	resp.Server.Hub.SoftDeleteRetention = snap.SoftDeleteRetention
 	resp.Server.Hub.StartClaimLeaseTTL = snap.StartClaimLeaseTTL
 	resp.Server.Hub.StartMaxDuration = snap.StartMaxDuration
@@ -381,6 +422,24 @@ func applySnapshotToResponse(resp *ServerConfigResponse, snap Layer1Snapshot) {
 	// Branding: saved or bootstrap value; nil when unset.
 	resp.Server.Hub.Branding = snap.Branding.Clone()
 
+	// Uploads: saved or bootstrap value; nil when unset.
+	resp.Server.Hub.Uploads = nil
+	us := snap.UploadsSettings
+	if !snap.Uploads.IsZero() || us.ChunkBytes != nil || us.SessionIdleTTL != "" ||
+		us.SessionMaxLifetime != "" || us.MaxSessionsPerUser != nil ||
+		us.MaxPendingBytesPerUser != nil || us.MaxPendingBytesHub != nil {
+		resp.Server.Hub.Uploads = &config.V1ServerHubUploadsConfig{
+			MaxAttachmentSize:      snap.Uploads.MaxAttachmentSize,
+			MaxWorkspaceFileSize:   snap.Uploads.MaxWorkspaceFileSize,
+			ChunkBytes:             us.ChunkBytes,
+			SessionIdleTTL:         us.SessionIdleTTL,
+			SessionMaxLifetime:     us.SessionMaxLifetime,
+			MaxSessionsPerUser:     us.MaxSessionsPerUser,
+			MaxPendingBytesPerUser: us.MaxPendingBytesPerUser,
+			MaxPendingBytesHub:     us.MaxPendingBytesHub,
+		}
+	}
+
 	// GitHub App
 	if resp.Server.GitHubApp == nil {
 		resp.Server.GitHubApp = &config.V1GitHubAppConfig{}
@@ -392,6 +451,20 @@ func applySnapshotToResponse(resp *ServerConfigResponse, snap Layer1Snapshot) {
 	resp.Server.GitHubApp.PrivateKeyPath = snap.GitHubPrivateKeyPath
 	resp.Server.GitHubApp.AppSlug = snap.GitHubAppSlug
 	resp.Server.GitHubApp.CommandMentionAliases = slices.Clone(snap.GitHubCommandMentionAliases)
+	resp.Server.GitHubApp.ExtraReposPolicy = snap.GitHubExtraReposPolicy
+
+	// Jira Cloud
+	if snap.JiraSiteURL != "" || snap.JiraCloudID != "" || snap.JiraWebhooksEnabled || snap.JiraMCPEnabled || snap.JiraMCPURL != "" || snap.JiraAPIBaseURL != "" || snap.JiraAuthURL != "" {
+		resp.Server.Jira = &config.V1JiraConfig{
+			SiteURL:         snap.JiraSiteURL,
+			CloudID:         snap.JiraCloudID,
+			WebhooksEnabled: snap.JiraWebhooksEnabled,
+			MCPEnabled:      snap.JiraMCPEnabled,
+			MCPURL:          snap.JiraMCPURL,
+			APIBaseURL:      snap.JiraAPIBaseURL,
+			AuthURL:         snap.JiraAuthURL,
+		}
+	}
 
 	// Notifications — always set from snapshot so an explicit empty DB
 	// value overrides file-loaded channels.
@@ -540,8 +613,6 @@ func (s *Server) computeSupersededKeys(ops *OperationalSettings) map[string][]Su
 		return nil
 	}
 
-	publicURLPinned := s.HubEndpoints().Pin != ""
-
 	// Load individual layers for source attribution.
 	seedEnvK := config.LoadSeedEnvKoanf()
 	serverEnvK := config.LoadEnvKoanf()
@@ -570,20 +641,6 @@ func (s *Server) computeSupersededKeys(ops *OperationalSettings) map[string][]Su
 
 		var superseded []SupersededKey
 		for key, bootstrapVal := range bootstrapMap {
-			if koanfPath := opsettings.KoanfPathFromSectionKey(sec.Name, key); opsettings.IsEnvPinnedLayer1Key(koanfPath) &&
-				koanfPath != config.PublicURLKey && ops.envOverrides[koanfPath] {
-				// A SCION_SERVER_* variable pins this key on this node, so
-				// the database value does not supersede it; the field's
-				// environment badge says so (authorized_domains,
-				// ptone/scion#6000; public_url is handled below).
-				continue
-			}
-			if sec.Name == "endpoints" && key == "public_url" && publicURLPinned {
-				// An operator setting pins the endpoint on this node, so
-				// the database value does not supersede it; the field's
-				// pinned badge says so (ptone/scion#3905).
-				continue
-			}
 			if sec.Name == "endpoints" && key == "public_url" && hasUnseededPublicURL {
 				// Startup's endpoint resolution ignores a seed value, so
 				// compare with the value from the layers it reads
@@ -1089,27 +1146,6 @@ func detectKeySource(seedEnvK, serverEnvK *koanf.Koanf, sectionName, key string)
 	return "yaml"
 }
 
-// computeDeprecatedEnvKeys returns SCION_SERVER_* env vars that target Layer-1
-// keys and should be migrated to SCION_SEED_* equivalents.
-func (s *Server) computeDeprecatedEnvKeys(ops *OperationalSettings) []DeprecatedEnvKeyInfo {
-	if ops.envKoanf == nil {
-		return nil
-	}
-	deprecated := opsettings.DetectDeprecatedServerEnv(ops.envKoanf)
-	if len(deprecated) == 0 {
-		return nil
-	}
-	result := make([]DeprecatedEnvKeyInfo, len(deprecated))
-	for i, d := range deprecated {
-		result[i] = DeprecatedEnvKeyInfo{
-			EnvVar:         d.EnvVar,
-			KoanfKey:       d.KoanfKey,
-			SeedEquivalent: d.SeedEquivalent,
-		}
-	}
-	return result
-}
-
 // handlePutServerConfigDB handles PUT /api/v1/admin/server-config
 // whenever OperationalSettings is wired (any DB driver).
 //
@@ -1196,6 +1232,10 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 	if writeTokenRefusedSettingsKeys(w, r.Context(), tokenRefusedServerConfigKeys(rawBody)) {
 		return
 	}
+	// The scim section has its own write path (PUT /api/v1/admin/scim/config).
+	if rejectSCIMSettingsWrite(w, rawBody) {
+		return
+	}
 	// GCP permission-check keys: a sent key must carry a recognised value.
 	if !validateGCPIAMRequest(w, rawBody) {
 		return
@@ -1214,7 +1254,7 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 	// writes a sent agent_endpoint to settings.yaml, so a save that sends one
 	// is checked against it, as file mode does.
 	dbRequestAgentEndpoint := requestAgentEndpoint(&req.ServerConfigUpdateRequest)
-	if !validateContentURLRequest(w, &req.ServerConfigUpdateRequest, s.HubEndpoints().Public, contentURLAllowSameSiteAfter(&req.ServerConfigUpdateRequest, s.contentURLAllowSameSiteLiveValue()), s.config.AgentEndpoint, dbRequestAgentEndpoint) {
+	if !validateContentURLRequest(w, &req.ServerConfigUpdateRequest, s.HubEndpoints().Public, contentURLAllowSameSiteAfter(&req.ServerConfigUpdateRequest, s.contentURLAllowSameSiteLiveValue()), s.config.PublicIngress.URL, s.config.AgentEndpoint, dbRequestAgentEndpoint) {
 		return
 	}
 	if rejectInvalidThinkingLevel(w, req.DefaultThinkingLevel) {
@@ -1456,17 +1496,14 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 	// A save that sends authorized_domains or admin_emails may not leave
 	// access settings that refuse sign-in for the saving account
 	// (ptone/scion#6000). The check reads the merged access document, so a
-	// value kept from the row counts. It always checks the lists as saved:
-	// they apply on every replica that does not pin the domain list, and
-	// on this node once its pin is removed. When this node pins the list
-	// through SCION_SERVER_*, a save that sends admin_emails is also
-	// checked against the pinned list, which applies here. Either refuses.
+	// value kept from the row counts.
+	var defaultUserRoleSent bool
+	var newDefaultUserRole string
 	if doc, ok := sectionDocs["access"]; ok {
 		fp := sectionBodyPresence("access", rawBody)
 		domainsSent := fp.has("authorized_domains") && !echoedRunning[authorizedDomainsKey]
 		adminsSent := fp.has("admin_emails")
 		defaultRoleSent := fp.has("default_user_role")
-		pinned := slices.Contains(ops.EnvOverriddenKeys(), authorizedDomainsKey)
 		if adminsSent || domainsSent || defaultRoleSent {
 			var merged opsettings.AccessSettings
 			if err := json.Unmarshal(doc, &merged); err != nil {
@@ -1485,17 +1522,13 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 				if !s.validateDefaultUserRoleSave(w, r, merged.DefaultUserRole, storedRole) {
 					return
 				}
+				defaultUserRoleSent = true
+				newDefaultUserRole = merged.DefaultUserRole
 			}
 			if adminsSent || domainsSent {
 				domains, admins := s.accessListsAfterDBSave(merged, false)
 				if s.rejectAuthorizedDomainsLockout(r.Context(), w, updatedBy, domains, admins) {
 					return
-				}
-				if pinned && adminsSent {
-					domains, admins = s.accessListsAfterDBSave(merged, true)
-					if s.rejectAuthorizedDomainsLockout(r.Context(), w, updatedBy, domains, admins) {
-						return
-					}
 				}
 			}
 		}
@@ -1508,6 +1541,7 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 	// copies. A save equal to the filtered base from one row read (that
 	// row's revision is the CAS base) writes nothing (ptone/scion#3916,
 	// ptone/scion#6625).
+	var profilesBefore map[string]config.V1ProfileConfig
 	if doc, ok := sectionDocs["profiles"]; ok {
 		var row *store.HubSetting
 		rev := int64(0)
@@ -1526,6 +1560,13 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 			slog.Error("PUT server-config: failed to decode profiles section", "error", err)
 			writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "Failed to read existing settings", nil)
 			return
+		}
+		// The stored profiles for the placement save checks: the row, or
+		// the effective profiles when there is no row or it is empty (a
+		// bootstrap-origin hub), so a stored value never counts as one
+		// this save sets (ptone/scion#6822).
+		if row == nil || len(bytes.TrimSpace(row.Value)) == 0 || json.Unmarshal(row.Value, &profilesBefore) != nil {
+			profilesBefore = ops.Snapshot().Profiles
 		}
 		// image_tag is refused while its experiment is off: a save that
 		// sets or changes a profile's image_tag gets 412
@@ -1646,7 +1687,7 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 		// that sends an invalid telemetry.cloud member next to a masked
 		// header gets this 400 rather than the validation 400; either way
 		// nothing is written.
-		if len(maskedTelemetryHeaderNames(req.Telemetry)) > 0 {
+		if req.Telemetry != nil && len(maskedTelemetryHeaderNames(&req.Telemetry.V1TelemetryConfig)) > 0 {
 			var restored int
 			merged, restored, err = restoreMaskedTelemetryHeadersInDoc(merged, cur)
 			if err != nil {
@@ -1662,6 +1703,47 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 					[]map[string]interface{}{settingsConflictEntry("telemetry", pinned, rev)},
 					map[string]interface{}{"applied": map[string]int64{}})
 				return
+			}
+		}
+		// telemetry.enforced=true is refused while experiment
+		// agent_policy.telemetry_enforcement is off (412 experiment_disabled;
+		// ptone/scion#9370). Echoing an already-stored true value or clearing
+		// it passes so other telemetry settings can still be saved.
+		if !s.experimentEnabled(experiments.AgentPolicyTelemetryEnforcement) {
+			var candidate opsettings.TelemetrySettings
+			if json.Unmarshal(merged, &candidate) == nil && candidate.Enforced {
+				var existing opsettings.TelemetrySettings
+				storedEnforced := false
+				if len(bytes.TrimSpace(cur)) > 0 && json.Unmarshal(cur, &existing) == nil {
+					storedEnforced = existing.Enforced
+				}
+				if !storedEnforced {
+					writeTelemetryEnforcementExperimentDisabled(w)
+					return
+				}
+			}
+		}
+		// telemetry.trajectory.allow_project_opt_out=false is refused while
+		// experiment tokenomics.trajectory_capture is off (412
+		// experiment_disabled; ptone/scion#9250). Echoing an already-stored
+		// false value or resetting to true passes so other telemetry settings
+		// can still be saved.
+		if !s.experimentEnabled(experiments.TokenomicsTrajectoryCapture) {
+			var candidate opsettings.TelemetrySettings
+			if json.Unmarshal(merged, &candidate) == nil &&
+				candidate.Trajectory != nil &&
+				candidate.Trajectory.AllowProjectOptOut != nil &&
+				!*candidate.Trajectory.AllowProjectOptOut {
+				var existing opsettings.TelemetrySettings
+				storedDisallowed := false
+				if len(bytes.TrimSpace(cur)) > 0 && json.Unmarshal(cur, &existing) == nil &&
+					existing.Trajectory != nil && existing.Trajectory.AllowProjectOptOut != nil {
+					storedDisallowed = !*existing.Trajectory.AllowProjectOptOut
+				}
+				if !storedDisallowed {
+					writeTrajectoryCaptureExperimentDisabled(w, "telemetry.trajectory.allow_project_opt_out")
+					return
+				}
 			}
 		}
 		sectionDocs["telemetry"] = merged
@@ -1680,6 +1762,61 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 		}
 		sectionDocs["agent_defaults"] = merged
 		mergedBaseRevs["agent_defaults"] = rev
+	}
+
+	// agent_limits: DB-only Layer-1 section (no KoanfPaths). When present in
+	// the request body, build its section doc directly; setting or changing
+	// non-empty ceilings is refused while agent_policy.limit_ceilings is off
+	// (412 experiment_disabled), while echoing the stored value or clearing
+	// ceilings passes (matching broker_policy and image_tag).
+	if topFP.has(opsettings.AgentLimitsSectionName) {
+		var candidate opsettings.AgentLimitsSettings
+		if req.AgentLimits != nil {
+			candidate = *req.AgentLimits
+			// Normalize blank/whitespace-only to empty (clear), but preserve
+			// non-blank padded strings (e.g. " 2h", "2h ", "2h\t") so
+			// opsettings.Validate / ParseAgentLimitsDoc refuses them.
+			if strings.TrimSpace(candidate.MaxDuration) == "" {
+				candidate.MaxDuration = ""
+			}
+		}
+		if !s.experimentEnabled(experiments.AgentPolicyLimitCeilings) && !candidate.IsEmpty() {
+			stored := ops.AgentLimits()
+			if row, err := ops.store.GetHubSetting(r.Context(), opsettings.AgentLimitsSectionName); err == nil && len(bytes.TrimSpace(row.Value)) > 0 {
+				if parsed, parseErr := opsettings.ParseAgentLimitsDoc(row.Value); parseErr == nil {
+					stored = parsed
+				}
+			} else if err != nil && !errors.Is(err, store.ErrNotFound) {
+				slog.Error("PUT server-config: failed to read agent_limits section", "error", err)
+				writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "Failed to read existing settings", nil)
+				return
+			}
+			if candidate != stored {
+				writeAgentLimitsExperimentDisabled(w)
+				return
+			}
+		}
+		rawDoc, err := json.Marshal(candidate)
+		if err != nil {
+			slog.Error("PUT server-config: failed to marshal agent_limits document", "error", err)
+			writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "Failed to build section documents", nil)
+			return
+		}
+		sectionDocs[opsettings.AgentLimitsSectionName] = rawDoc
+	}
+
+	// artifacts: DB-only Layer-1 section (no KoanfPaths). When present in the
+	// request body, merge sent fields onto the current row (null clears a field
+	// back to its compiled default; top-level null clears all overrides).
+	if rawArt, ok := findRawSectionFold(topFP, "artifacts"); ok {
+		merged, rev, err := mergeArtifactsSectionOnCurrent(r.Context(), ops, req.Artifacts, rawArt)
+		if err != nil {
+			slog.Error("PUT server-config: failed to build artifacts document", "error", err)
+			writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "Failed to build section documents", nil)
+			return
+		}
+		sectionDocs["artifacts"] = merged
+		mergedBaseRevs["artifacts"] = rev
 	}
 
 	// GCP permission-check section: carry an omitted key forward from the
@@ -1796,7 +1933,9 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 			// Kubernetes placement and identity fields (ptone/scion#6580):
 			// a problem this save causes is refused; one already stored
 			// that the save does not touch is a warning.
-			profilesBefore := snap.Profiles
+			if !hasProfiles {
+				profilesBefore = snap.Profiles
+			}
 			if !hasRuntimes {
 				runtimesBefore = snap.Runtimes
 			}
@@ -1868,11 +2007,17 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 		errs := opsettings.Validate(secName, doc)
 		if secName == "telemetry" {
 			errs = append(errs, telemetryTLSSaveErrors(doc, tlsTouched, slog.Default())...)
+			errs = append(errs, opsettings.ValidateTelemetryRetention(doc)...)
+			errs = append(errs, opsettings.ValidateTelemetryAnalyticsExport(doc)...)
 		}
 		if len(errs) > 0 {
 			allValidationErrors[secName] = errs
 		}
 	}
+	// Validate agent_defaults and agent_limits against each other using the
+	// effective post-request values before writing any section so a violation
+	// returns a clean 422 with no partial writes across sections.
+	validateAgentLimitsSectionDocs(ops, sectionDocs, allValidationErrors)
 	if len(allValidationErrors) > 0 {
 		writeSettingsValidation(w, "", sortedSectionValidationEntries(allValidationErrors), nil)
 		return
@@ -1886,6 +2031,36 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 		var harnessConfigs opsettings.HarnessConfigsSettings
 		if err := json.Unmarshal(doc, &harnessConfigs); err == nil {
 			saveWarnings = append(saveWarnings, harnessArgsIgnoredSaveWarnings(harnessConfigs)...)
+		}
+	}
+
+	// uploads.max_pending_bytes_per_user warning (§3.11): warn (do not reject)
+	// when the per-user pending cap is below the largest effective per-file
+	// upload limit across workspace, attachment, and artifact settings.
+	if doc, ok := sectionDocs[opsettings.UploadsSectionName]; ok {
+		if cfg, err := opsettings.ParseUploadsDoc(doc); err == nil {
+			var us opsettings.UploadsSettings
+			_ = json.Unmarshal(doc, &us)
+			limits := s.ResolvedUploads()
+			if us.MaxAttachmentSize != nil {
+				limits.MaxAttachmentSize = *us.MaxAttachmentSize
+			}
+			if us.MaxWorkspaceFileSize != nil {
+				limits.MaxWorkspaceFileSize = *us.MaxWorkspaceFileSize
+			}
+			largest := max(limits.EffectiveMaxWorkspaceFileSize(), limits.EffectiveMaxAttachmentSize())
+			art := ops.Artifacts()
+			if artDoc, ok := sectionDocs["artifacts"]; ok {
+				if parsed, err := opsettings.ParseArtifactsDoc(artDoc); err == nil {
+					art = parsed
+				}
+			}
+			if art.MaxFileBytes > largest {
+				largest = art.MaxFileBytes
+			}
+			if warn := cfg.PendingBytesWarning(largest); warn != "" {
+				saveWarnings = append(saveWarnings, warn)
+			}
 		}
 	}
 
@@ -2079,6 +2254,12 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 				// section is listed as unchanged, not as written.
 				applied[secName] = rev
 				unchanged = append(unchanged, secName)
+				// Even on an echo save of server.auth.default_user_role where
+				// the access row is unchanged, reconcile hub-members so
+				// re-saving repairs any binding drift.
+				if secName == "access" && defaultUserRoleSent {
+					s.reconcileHubMembersDefaultRoleFor(r.Context(), newDefaultUserRole)
+				}
 				continue
 			}
 		}
@@ -2145,7 +2326,41 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 			}
 		}
 
-		newRev, inEffect, err := ops.update(r.Context(), secName, doc, updatedBy, expectedRev, "managed")
+		// When both agent_defaults and agent_limits are in the same PUT,
+		// validateAgentLimitsSectionDocs already validated the pair upfront.
+		// Skip the intermediate single-section cross-check on agent_defaults
+		// (which runs alphabetically before agent_limits) so simultaneous
+		// raise/lower updates do not trip against the stale cached ceiling;
+		// agent_limits still validates against the newly cached agent_defaults.
+		//
+		// Note: the section write loop is non-transactional. If agent_defaults
+		// commits with the skip and the subsequent agent_limits write fails
+		// (e.g. a stale expected_revisions.agent_limits CAS conflict -> 409, or
+		// a concurrent agent_defaults writer racing between validation and
+		// write -> 500), the stored defaults may temporarily exceed the stored
+		// ceiling until the next edit; broker-side clamping remains the runtime
+		// backstop and any standalone edit of either section gets 422 until the
+		// pair is brought back into compliance.
+		_, hasAgentLimitsInPut := sectionDocs[opsettings.AgentLimitsSectionName]
+		skipCrossSection := secName == "agent_defaults" && hasAgentLimitsInPut
+		var accessTxHook func(ctx context.Context, tx store.Store) error
+		hubMembersBindingChanged := false
+		if secName == "access" && defaultUserRoleSent {
+			actorID := ""
+			if u := GetUserIdentityFromContext(r.Context()); u != nil {
+				actorID = u.ID()
+			}
+			customEnabled := s.experimentEnabled(experiments.CustomDefaultUserRole)
+			accessTxHook = func(ctx context.Context, tx store.Store) error {
+				changed, err := s.syncHubMembersBindingForDefaultRoleTx(ctx, tx, newDefaultUserRole, customEnabled, actorID)
+				if err != nil {
+					return err
+				}
+				hubMembersBindingChanged = changed
+				return nil
+			}
+		}
+		newRev, inEffect, err := ops.updateInternalWithTxHook(r.Context(), secName, doc, updatedBy, expectedRev, "managed", skipCrossSection, accessTxHook)
 		if err != nil {
 			endpointAudits.notApplied(err)
 		}
@@ -2164,11 +2379,23 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 				// Stop writing further sections on CAS conflict.
 				break
 			}
+			if writeConstraintAdminLockoutError(w, err) {
+				fileTxn.abort()
+				return
+			}
+			if errors.Is(err, errHubRoleOnInvitedUser) {
+				fileTxn.abort()
+				Conflict(w, errHubRoleOnInvitedUser.Error())
+				return
+			}
 			slog.Error("Failed to update section", "section", secName, "error", err)
 			fileTxn.abort()
 			writeError(w, http.StatusInternalServerError, ErrCodeInternalError,
 				fmt.Sprintf("Failed to update section %q", secName), nil)
 			return
+		}
+		if hubMembersBindingChanged {
+			s.publishConduitAuthzChanged(conduitAuthzMatch{})
 		}
 		applied[secName] = newRev
 		if !inEffect {
@@ -2275,6 +2502,21 @@ func (s *Server) handlePutServerConfigDB(w http.ResponseWriter, r *http.Request,
 		appliedKeys = append(appliedKeys, live...)
 		fileApplied = live
 		requiresRestart = restart
+	}
+
+	// Warn when newly saved stored profiles omit active_profile, a project's
+	// activeProfile, or saved profiles still referenced by non-deleted agents
+	// on a co-located hub (ptone/scion#5015). Run after fileTxn.commit() so
+	// workstation PUTs that update active_profile and profiles together are
+	// checked against the committed settings.yaml.
+	if _, profilesWritten := written["profiles"]; profilesWritten {
+		if notInEffect["profiles"] {
+			slog.Debug("Skipping missing-profile save check because stored profiles did not take effect")
+		} else {
+			snap := ops.Snapshot()
+			saveWarnings = append(saveWarnings, s.warnMissingStoredProfilesOnSave(
+				r.Context(), snap.Runtimes, snap.Profiles, runtimesBefore, profilesBefore)...)
+		}
 	}
 
 	resp := map[string]interface{}{
@@ -2585,6 +2827,32 @@ func extractKoanfKeysFromRequest(req *ServerConfigUpdateRequest) []string {
 					keys = append(keys, config.HubTracingEnabledKey)
 				}
 			}
+			if u := hub.Uploads; u != nil {
+				if u.MaxAttachmentSize != 0 {
+					keys = append(keys, config.HubUploadsMaxAttachmentSizeKey)
+				}
+				if u.MaxWorkspaceFileSize != 0 {
+					keys = append(keys, config.HubUploadsMaxWorkspaceFileSizeKey)
+				}
+				if u.ChunkBytes != nil {
+					keys = append(keys, config.HubUploadsChunkBytesKey)
+				}
+				if u.SessionIdleTTL != "" {
+					keys = append(keys, config.HubUploadsSessionIdleTTLKey)
+				}
+				if u.SessionMaxLifetime != "" {
+					keys = append(keys, config.HubUploadsSessionMaxLifetimeKey)
+				}
+				if u.MaxSessionsPerUser != nil {
+					keys = append(keys, config.HubUploadsMaxSessionsPerUserKey)
+				}
+				if u.MaxPendingBytesPerUser != nil {
+					keys = append(keys, config.HubUploadsMaxPendingBytesPerUserKey)
+				}
+				if u.MaxPendingBytesHub != nil {
+					keys = append(keys, config.HubUploadsMaxPendingBytesHubKey)
+				}
+			}
 			if len(hub.AdminEmails) > 0 {
 				keys = append(keys, "server.hub.admin_emails")
 			}
@@ -2599,6 +2867,12 @@ func extractKoanfKeysFromRequest(req *ServerConfigUpdateRequest) []string {
 			}
 			if hub.IdleSuspendAfter != "" {
 				keys = append(keys, "server.hub.idle_suspend_after")
+			}
+			if hub.BackgroundLivenessCapLocal != "" {
+				keys = append(keys, "server.hub.background_liveness_cap_local")
+			}
+			if hub.BackgroundLivenessCapReserved != "" {
+				keys = append(keys, "server.hub.background_liveness_cap_reserved")
 			}
 			if hub.SoftDeleteRetention != "" {
 				keys = append(keys, "server.hub.soft_delete_retention")
@@ -2659,6 +2933,9 @@ func extractKoanfKeysFromRequest(req *ServerConfigUpdateRequest) []string {
 			}
 			if hub.LaunchKeepaliveSeconds != nil {
 				keys = append(keys, "server.hub.launch_keepalive_seconds")
+			}
+			if hub.ImportFetchMaxConcurrent != nil {
+				keys = append(keys, "server.hub.import_fetch_max_concurrent")
 			}
 			if hub.AuditRetentionDays != nil {
 				keys = append(keys, "server.hub.audit_retention_days")
@@ -2756,6 +3033,9 @@ func extractKoanfKeysFromRequest(req *ServerConfigUpdateRequest) []string {
 		}
 		if srv.GitHubApp != nil {
 			keys = append(keys, "server.github_app")
+		}
+		if srv.Jira != nil {
+			keys = append(keys, "server.jira")
 		}
 		if len(srv.NotificationChannels) > 0 {
 			keys = append(keys, "server.notification_channels")
@@ -2996,6 +3276,12 @@ func buildSingleSectionDoc(req *ServerConfigUpdateRequest, secName string, fp *f
 			if req.Server.Hub.IdleSuspendAfter != "" {
 				d.IdleSuspendAfter = req.Server.Hub.IdleSuspendAfter
 			}
+			if req.Server.Hub.BackgroundLivenessCapLocal != "" {
+				d.BackgroundLivenessCapLocal = req.Server.Hub.BackgroundLivenessCapLocal
+			}
+			if req.Server.Hub.BackgroundLivenessCapReserved != "" {
+				d.BackgroundLivenessCapReserved = req.Server.Hub.BackgroundLivenessCapReserved
+			}
 			if req.Server.Hub.SoftDeleteRetention != "" {
 				d.SoftDeleteRetention = req.Server.Hub.SoftDeleteRetention
 			}
@@ -3086,6 +3372,28 @@ func buildSingleSectionDoc(req *ServerConfigUpdateRequest, secName string, fp *f
 			if len(ga.CommandMentionAliases) > 0 {
 				d.CommandMentionAliases = slices.Clone(ga.CommandMentionAliases)
 			}
+			d.ExtraReposPolicy = ga.ExtraReposPolicy
+		}
+		doc = d
+
+	case "jira":
+		d := &opsettings.JiraSettings{}
+		if req.Server != nil && req.Server.Jira != nil {
+			jc := req.Server.Jira
+			d.SiteURL = jc.SiteURL
+			d.CloudID = jc.CloudID
+			jp := jiraPresenceFromTop(fp)
+			if v, sent := jp.sentFold("webhooks_enabled"); jc.WebhooksEnabled || (sent && !isJSONNull(v)) {
+				wh := jc.WebhooksEnabled
+				d.WebhooksEnabled = &wh
+			}
+			if v, sent := jp.sentFold("mcp_enabled"); jc.MCPEnabled || (sent && !isJSONNull(v)) {
+				mc := jc.MCPEnabled
+				d.MCPEnabled = &mc
+			}
+			d.MCPURL = jc.MCPURL
+			d.APIBaseURL = jc.APIBaseURL
+			d.AuthURL = jc.AuthURL
 		}
 		doc = d
 
@@ -3120,6 +3428,27 @@ func buildSingleSectionDoc(req *ServerConfigUpdateRequest, secName string, fp *f
 		d := &opsettings.BrandingSettings{}
 		if req.Server != nil && req.Server.Hub != nil && req.Server.Hub.Branding != nil {
 			d.BrandingConfig = req.Server.Hub.Branding.CloneValue()
+		}
+		doc = d
+
+	case opsettings.UploadsSectionName:
+		// handlePutServerConfigDB merges this doc on the current row
+		// (bodyMergedSections): an omitted key keeps its value, null clears it.
+		d := &opsettings.UploadsSettings{}
+		if req.Server != nil && req.Server.Hub != nil && req.Server.Hub.Uploads != nil {
+			u := req.Server.Hub.Uploads
+			if v := u.MaxAttachmentSize; v != 0 {
+				d.MaxAttachmentSize = &v
+			}
+			if v := u.MaxWorkspaceFileSize; v != 0 {
+				d.MaxWorkspaceFileSize = &v
+			}
+			d.ChunkBytes = u.ChunkBytes
+			d.SessionIdleTTL = u.SessionIdleTTL
+			d.SessionMaxLifetime = u.SessionMaxLifetime
+			d.MaxSessionsPerUser = u.MaxSessionsPerUser
+			d.MaxPendingBytesPerUser = u.MaxPendingBytesPerUser
+			d.MaxPendingBytesHub = u.MaxPendingBytesHub
 		}
 		doc = d
 
@@ -3248,27 +3577,13 @@ func (s *Server) handleGetMaintenanceDB(w http.ResponseWriter, ops *OperationalS
 		"enabled": enabled,
 		"message": maintenanceMessageOrDefault(message),
 	}
-	// break_glass: a workstation hub started in admin mode stays in
-	// maintenance whatever the DB row says.
-	if s.maintenanceBreakGlass() {
-		resp["break_glass"] = true
-	}
 	writeJSON(w, http.StatusOK, resp)
 }
 
 // maintenanceBaseline returns the maintenance state the DB-backed handlers
 // report and build a partial PUT on. With a maintenance row that is the row
 // (ApplyMaintenanceFromSnapshot has made it the live state too). With no row
-// (the section is never seeded) the live MaintenanceState is authoritative:
-// it was set at startup from SCION_SERVER_ADMIN_MODE or settings.yaml, and
-// the empty snapshot would wrongly report, and a message-only PUT would
-// wrongly write, admin_mode=false.
-//
-// The PUT baseline is the row even during a workstation break-glass, so a
-// message-only PUT does not copy the forced admin_mode=true into the row
-// (which would keep the hub in maintenance after a restart without the
-// break-glass). With no row, a message-only PUT does persist the live
-// admin_mode (documented in admin-settings.md).
+// (the section is never seeded) the live MaintenanceState is authoritative.
 func (s *Server) maintenanceBaseline(ops *OperationalSettings) (enabled bool, message string) {
 	snap := ops.Snapshot()
 	if s.maintenance != nil && !snap.HasMaintenanceRow {
@@ -3277,13 +3592,8 @@ func (s *Server) maintenanceBaseline(ops *OperationalSettings) (enabled bool, me
 	return snap.AdminMode, snap.MaintenanceMessage
 }
 
-// maintenanceReported is the state GET reports: the live state during a
-// workstation break-glass (the hub is in maintenance whatever the row says),
-// else the PUT baseline.
+// maintenanceReported is the state GET reports.
 func (s *Server) maintenanceReported(ops *OperationalSettings) (enabled bool, message string) {
-	if s.maintenance != nil && s.maintenanceBreakGlass() {
-		return s.maintenance.State()
-	}
 	return s.maintenanceBaseline(ops)
 }
 
@@ -3354,15 +3664,10 @@ func (s *Server) handlePutMaintenanceDB(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	// The Update call already self-applies via ApplySnapshot + ApplyMaintenanceFromSnapshot,
-	// but read the final state from the server's MaintenanceState to reflect
-	// a workstation break-glass.
+	// The Update call already self-applies via ApplySnapshot + ApplyMaintenanceFromSnapshot.
 	resp := map[string]interface{}{
 		"enabled": s.maintenance.IsEnabled(),
 		"message": s.maintenance.Message(),
-	}
-	if s.maintenanceBreakGlass() {
-		resp["break_glass"] = true
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -3610,6 +3915,8 @@ var serverConfigTokenSections = map[string]settingsTokenClass{
 	"access":            settingsTokenRefused,       // administrators, sign-in mode, default user role, sign-in domains
 	"federation":        settingsTokenRefused,       // trusted external issuers
 	"github_app":        settingsTokenRefused,       // the hub's GitHub App credential
+	"jira":              settingsTokenRefused,       // the hub's Jira Cloud site integration
+	"scim":              settingsTokenRefused,       // written through PUT /api/v1/admin/scim/config
 	"agent_secrets":     settingsTokenRefused,       // which secret scopes agents may write
 	"broker_policy":     settingsTokenRefused,       // which Runtime Brokers may register and run agents
 	"auto_expose_ports": settingsTokenRefused,       // whether agent ports are reachable
@@ -3627,13 +3934,17 @@ var serverConfigTokenSections = map[string]settingsTokenClass{
 	"quotas":            settingsTokenConfiguration, // broker quota enforcement switch
 	"hub_observability": settingsTokenRefused,       // where the hub's own metrics and traces go
 	"branding":          settingsTokenRefused,       // unauthenticated /login content, logos, icons and palette
+	"uploads":           settingsTokenConfiguration, // per-file web upload limits and chunked-upload quotas
 	"gcp_iam":           settingsTokenRefused,       // service account permission check
 	"notifications":     settingsTokenConfiguration, // notification channels
 	"project_defaults":  settingsTokenConfiguration, // see projectDefaultsTokenKeys
 	"artifacts":         settingsTokenConfiguration, // artifact limits
 
-	"agent_delegation_policy": settingsTokenRefused, // which permissions may be delegated to agents
-	"chat_retention":          settingsTokenRefused, // written through PUT /api/v1/admin/chat-retention
+	"agent_delegation_policy":           settingsTokenRefused, // which permissions may be delegated to agents
+	"chat_retention":                    settingsTokenRefused, // written through PUT /api/v1/admin/chat-retention
+	"decision_retention":                settingsTokenRefused, // written through PUT /api/v1/admin/decision-retention
+	opsettings.AgentLimitsSectionName:   settingsTokenRefused, // hub-operator run-limit ceilings
+	opsettings.RuleProposalsSectionName: settingsTokenRefused, // agent rule proposal cap and expiry
 }
 
 // serverConfigTokenKeys classifies each key of a settingsTokenPerKey
@@ -3642,6 +3953,7 @@ var serverConfigTokenKeys = map[string]settingsTokenClass{
 	// agent_defaults
 	"default_max_agent_role":                  settingsTokenRefused, // authority granted to agents
 	"default_agent_role":                      settingsTokenRefused, // authority granted to agents
+	"default_installation_agent_role":         settingsTokenRefused, // authority granted to installation agents
 	"default_gcp_identity_mode":               settingsTokenRefused, // cloud identity agents run with
 	"default_gcp_identity_service_account_id": settingsTokenRefused, // cloud identity agents run with
 	"default_template":                        settingsTokenRefused, // code agents run with
@@ -3727,6 +4039,9 @@ func tokenRefusedServerConfigKeys(rawBody []byte) []string {
 		if len(l.path) > 0 && l.path[0] == "expected_revisions" {
 			continue
 		}
+		if len(l.path) > 0 && l.path[0] == "artifacts" && serverConfigTokenSections["artifacts"] == settingsTokenConfiguration {
+			continue
+		}
 		if serverConfigKeyTokenClass(serverConfigBodyKoanfKey(l.path)) != settingsTokenConfiguration {
 			refused[strings.Join(l.path, ".")] = true
 		}
@@ -3734,10 +4049,98 @@ func tokenRefusedServerConfigKeys(rawBody []byte) []string {
 	return sortedSettingsKeys(refused)
 }
 
+// findRawSectionFold looks up a top-level section key in fp case-insensitively
+// (matching encoding/json's struct field decoding).
+func findRawSectionFold(fp *fieldPresence, name string) (json.RawMessage, bool) {
+	if fp == nil {
+		return nil, false
+	}
+	if raw, ok := fp.raw[name]; ok {
+		return raw, true
+	}
+	for k, raw := range fp.raw {
+		if strings.EqualFold(k, name) {
+			return raw, true
+		}
+	}
+	return nil, false
+}
+
+// mergeArtifactsSectionOnCurrent merges the sent fields of the DB-only
+// "artifacts" section onto the current stored row. A top-level null
+// (reqArtifacts == nil) clears the entire section to {}. Otherwise, each
+// present field in rawArtifacts either replaces the stored value (when
+// non-nil) or removes the key (when null, restoring the compiled default).
+// Returns the merged JSON document and the base revision read from the store
+// (0 when no row exists).
+func mergeArtifactsSectionOnCurrent(ctx context.Context, ops *OperationalSettings, reqArtifacts *opsettings.ArtifactsSettings, rawArtifacts json.RawMessage) (json.RawMessage, int64, error) {
+	base := map[string]json.RawMessage{}
+	var baseRev int64
+	row, err := ops.store.GetHubSetting(ctx, "artifacts")
+	switch {
+	case err == nil:
+		baseRev = row.Revision
+		if len(bytes.TrimSpace(row.Value)) > 0 {
+			if unmarshalErr := json.Unmarshal(row.Value, &base); unmarshalErr != nil {
+				// Stored row is malformed; start from empty so an admin save
+				// can overwrite and repair it.
+				base = map[string]json.RawMessage{}
+			}
+		}
+	case errors.Is(err, store.ErrNotFound):
+		baseRev = 0
+	default:
+		return nil, 0, fmt.Errorf("reading artifacts section: %w", err)
+	}
+
+	if reqArtifacts == nil {
+		return json.RawMessage(`{}`), baseRev, nil
+	}
+
+	var sent map[string]json.RawMessage
+	if err := json.Unmarshal(rawArtifacts, &sent); err != nil {
+		return nil, 0, fmt.Errorf("decoding artifacts object: %w", err)
+	}
+	if len(sent) > 0 {
+		nextBytes, err := json.Marshal(reqArtifacts)
+		if err != nil {
+			return nil, 0, fmt.Errorf("marshaling artifacts settings: %w", err)
+		}
+		var next map[string]json.RawMessage
+		if err := json.Unmarshal(nextBytes, &next); err != nil {
+			return nil, 0, fmt.Errorf("decoding marshaled artifacts settings: %w", err)
+		}
+		artType := reflect.TypeOf(opsettings.ArtifactsSettings{})
+		for k := range sent {
+			f, ok := structFieldByJSONName(artType, k)
+			if !ok {
+				continue
+			}
+			canon := strings.Split(f.Tag.Get("json"), ",")[0]
+			if val, present := next[canon]; present {
+				base[canon] = val
+			} else {
+				delete(base, canon)
+			}
+		}
+	}
+
+	if len(base) == 0 {
+		return json.RawMessage(`{}`), baseRev, nil
+	}
+	out, err := json.Marshal(base)
+	if err != nil {
+		return nil, 0, fmt.Errorf("marshaling merged artifacts settings: %w", err)
+	}
+	return out, baseRev, nil
+}
+
 // tokenRefusedProjectDefaultsKeys returns, sorted, the body keys of a
 // project-defaults write that a user access token may not write: every
 // top-level key that is not a configuration key of projectDefaultsTokenKeys.
-// JSON field names match case-insensitively, as the decoder matches them.
+// expected_revision carries the compare-and-set revision, not a setting, and
+// is not classified. JSON field names match case-insensitively, as the decoder
+// matches them.
 func tokenRefusedProjectDefaultsKeys(rawBody []byte) []string {
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(rawBody, &top); err != nil {
@@ -3745,6 +4148,9 @@ func tokenRefusedProjectDefaultsKeys(rawBody []byte) []string {
 	}
 	refused := map[string]bool{}
 	for key := range top {
+		if strings.EqualFold(key, "expected_revision") {
+			continue
+		}
 		allowed := false
 		for name, class := range projectDefaultsTokenKeys {
 			if strings.EqualFold(key, name) && class == settingsTokenConfiguration {

@@ -91,22 +91,45 @@ func newKeysRateLimiterWithClock(ratePerSecond, burst float64, now func() time.T
 // same floor chatSendLimiter uses, since a sub-second Retry-After is not a
 // meaningful backoff signal).
 //
-// Allow is a single-bucket convenience built on reserve; a caller that must
-// check two independent limiters together and consume from neither unless
-// both allow (as ExecuteAgentKeys does for its principal+project and target
-// buckets) should use the package-level allowBoth instead, not two separate
-// Allow calls. Production code never calls Allow directly for that reason --
-// it exists as a test helper (see execute_agent_keys_test.go's
-// TestExecuteAgentKeysAllowBoth_SameLimiterInstance and
-// TestExecuteAgentKeys_TargetSaturationDoesNotChargePrincipal, and
-// keys_rate_limit_test.go's own unit tests), to drain or probe a single
-// bucket without needing a second limiter to pair it with.
+// Allow is a single-bucket convenience built on reserve, used by single-bucket
+// production callers (such as allowMessagePolicyLiveTestN) and by tests to
+// drain or probe a single bucket. A caller that must check two independent
+// limiters together and consume from neither unless both allow (as
+// ExecuteAgentKeys does for its principal+project and target buckets) must use
+// the package-level allowBoth instead, not two separate Allow calls.
 func (l *keysRateLimiter) Allow(key string) (allowed bool, retryAfter time.Duration) {
 	release, retryAfter, ok := l.reserve(key)
 	if !ok {
 		return false, retryAfter
 	}
 	release(true)
+	return true, 0
+}
+
+// AllowN atomically consumes n tokens from key's bucket if available. When
+// refused, zero tokens are consumed and retryAfter reports the wait (floored
+// at one second) until n tokens are available (P4+P5 §1.5).
+func (l *keysRateLimiter) AllowN(key string, n int) (allowed bool, retryAfter time.Duration) {
+	if l == nil || n <= 0 {
+		return true, 0
+	}
+	if n == 1 {
+		return l.Allow(key)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	l.sweepLocked(now)
+	b := l.refillLocked(key, now)
+	need := float64(n)
+	if b.tokens < need {
+		wait := time.Duration((need - b.tokens) / l.ratePerSecond * float64(time.Second))
+		if wait < time.Second {
+			wait = time.Second
+		}
+		return false, wait
+	}
+	b.tokens -= need
 	return true, 0
 }
 

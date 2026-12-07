@@ -258,15 +258,13 @@ call:
 - If the update fails after activation (a plugin cannot be swapped in, or
   the restart cannot be recorded or requested), the Hub goes back to the
   previous release and the previous plugins are put back. If a plugin
-  cannot be put back, its old binary is kept in a
-  `.scion-update-*/old/` directory inside the plugin directory, and the
-  error says so. The next update removes such directories, with a warning
-  in the run log. If such a directory cannot have its applied marker
-  removed, it is renamed to `.scion-plugins-kept-<timestamp>`, which no
-  cleanup removes: the error names it, and you remove it once the plugins
-  work. If that rename fails too, the directory stays marked as applied,
-  and the error asks you to move its backups aside before you restart the
-  Hub; otherwise the next start removes them.
+  cannot be put back, its staging directory is renamed to
+  `.scion-plugins-kept-<timestamp>` (with the old binaries under `old/`),
+  which neither the startup cleanup nor the next update removes: the error
+  names it, and you remove it once the plugins work. If that rename fails,
+  the directory stays under `.scion-update-*` and the error asks you to move
+  its backups aside before the next update (or before restarting the Hub if
+  its applied marker could not be removed either).
 - After a successful update, the downloads in the temporary directory are
   removed before the restart. The previous plugin builds stay in a
   `.scion-update-*/old/` directory, marked as applied, so a failure to
@@ -796,7 +794,9 @@ Key settings:
 - `schema_version` — must be `"1"` (not `settings_version`).
 - `image_registry` — required, even for locally built images. Set to
   `localhost/scion` for local builds, or the registry path for remote images.
-- `hub.hub_name` — display name for the Hub, also reported as the
+- `hub.hub_name` — lowercase DNS label naming the Hub (letters, digits,
+  and hyphens, at most 63 characters, starting with a letter and not
+  ending with a hyphen), used in log labels, secret labels, and the
   `scion.hub.name` telemetry attribute. The name also appears in health
   output and scopes the diagnostics log queries. The deploy script sets
   it to the hub name you deploy with; when unset, the VM host name is
@@ -805,6 +805,11 @@ Key settings:
 - `storage.local_path` — all workspace data stored on the VM's local disk.
 - `secrets.backend: local` — secrets are read from `hub.env` on disk, not from
   GCP Secret Manager.
+- `plugins.broker.<name>` — written only when one or more chat plugins are
+  selected (see [Chat Plugins](#chat-plugins)). Each selected plugin gets an
+  empty map entry (`<name>: {}`) so the Hub discovers and loads its binary from
+  `/home/scion/.scion/plugins/broker/`. Omitted entirely when no chat plugins
+  are selected.
 - `auth.mode: proxy` — the Hub trusts the IAP proxy header for user identity.
 - `auth.proxy.iap.audience` — the IAP audience string, computed automatically
   from the project number, region, and proxy service name.
@@ -918,6 +923,25 @@ installed to `/home/scion/.scion/plugins/broker/`. Each plugin runs as a
 broker plugin within the Hub process. Like the main binary, each plugin
 tarball is verified against the release's `SHA256SUMS` asset before
 installation (see [Quick Start](#quick-start)).
+
+When one or more plugins are selected, `deploy.sh` also registers them under
+`server.plugins.broker` in `/home/scion/.scion/settings.yaml` (in both the
+Phase 3 bootstrap write and the Phase 5 proxy-auth write, idempotently on
+re-runs), for example:
+
+```yaml
+server:
+  plugins:
+    broker:
+      discord: {}
+      slack: {}
+```
+
+When no chat plugins are selected, no `server.plugins` key is written. A
+registered plugin that does not have its credentials configured yet logs a
+configuration error on startup while the Hub continues starting, so you can
+add tokens and configure the integration afterward.
+
 When the Hub later updates itself, it updates these plugins to the same
 release (see [Chat plugins and updates](#chat-plugins-and-updates)).
 

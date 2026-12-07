@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/harnesses"
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
 )
@@ -96,14 +97,15 @@ func TestContainerScriptHarness_BasicGetters(t *testing.T) {
 		t.Errorf("GetCommand=%v want %v", cmd, want)
 	}
 	cmd2 := h.GetCommand("", true, nil)
-	want2 := []string{"testcli", "--resume", "--prompt", "Continue your previous task. Check for pending work or new messages."}
+	want2 := []string{"testcli", "--resume"}
 	if strings.Join(cmd2, " ") != strings.Join(want2, " ") {
 		t.Errorf("GetCommand resume=%v want %v", cmd2, want2)
 	}
 }
 
-func TestContainerScriptHarness_GetCommand_ResumeWithSyntheticPrompt(t *testing.T) {
-	// Harness with task_flag: resume without explicit task injects synthetic prompt.
+func TestContainerScriptHarness_GetCommand_ResumeDoesNotInjectSyntheticPrompt(t *testing.T) {
+	// AgentManager.Start owns resume-prompt selection so message-triggered wakes
+	// can launch promptless. GetCommand must not inject DefaultResumePrompt on its own.
 	dir := t.TempDir()
 	writeFile(t, filepath.Join(dir, "config.yaml"), "harness: resumetest\nimage: scion-test:latest\n")
 	writeFile(t, filepath.Join(dir, "provision.py"), "#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n")
@@ -136,14 +138,14 @@ func TestContainerScriptHarness_GetCommand_ResumeWithSyntheticPrompt(t *testing.
 		t.Errorf("initial start: GetCommand=%v want %v", cmd, want)
 	}
 
-	// Resume without task: synthetic prompt is injected via task_flag.
+	// Resume without task: promptless (no task_flag injected by GetCommand).
 	cmd = h.GetCommand("", true, nil)
-	want = []string{"opencode-launch", "--continue", "--prompt", "Continue your previous task. Check for pending work or new messages."}
+	want = []string{"opencode-launch", "--continue"}
 	if strings.Join(cmd, " ") != strings.Join(want, " ") {
 		t.Errorf("resume without task: GetCommand=%v want %v", cmd, want)
 	}
 
-	// Resume with explicit task: explicit task is used, not synthetic.
+	// Resume with explicit task: explicit task is passed via task_flag.
 	cmd = h.GetCommand("new work", true, nil)
 	want = []string{"opencode-launch", "--continue", "--prompt", "new work"}
 	if strings.Join(cmd, " ") != strings.Join(want, " ") {
@@ -155,8 +157,47 @@ func TestContainerScriptHarness_GetCommand_ResumeWithSyntheticPrompt(t *testing.
 	}
 }
 
+func TestWakeResumeInstruction(t *testing.T) {
+	ts := time.Date(2026, 11, 23, 12, 0, 0, 0, time.UTC)
+	const reset = "The container root filesystem and /tmp were reset (home, workspace, and mounted volumes are preserved)."
+	tests := []struct {
+		name  string
+		prior *api.PriorStatus
+		want  string
+	}{
+		{
+			name:  "nil prior status",
+			prior: nil,
+			want:  "Resumed session after suspension to handle the message above. " + reset + " Respond to the message first, then check for other pending work.",
+		},
+		{
+			name:  "empty activity",
+			prior: &api.PriorStatus{Summary: "ignored"},
+			want:  "Resumed session after suspension to handle the message above. " + reset + " Respond to the message first, then check for other pending work.",
+		},
+		{
+			name:  "completed with timestamp and summary",
+			prior: &api.PriorStatus{Activity: "completed", Summary: "PR #123 opened", At: ts},
+			want:  "Resumed session after suspension to handle the message above. " + reset + " Last reported status: task_completed at 2026-11-23T12:00:00Z (PR #123 opened). Respond to the message first; do not repeat completed work.",
+		},
+		{
+			name:  "idle with timestamp and summary",
+			prior: &api.PriorStatus{Activity: "idle", Summary: "waiting for review", At: ts},
+			want:  "Resumed session after suspension to handle the message above. " + reset + " Last reported status: idle at 2026-11-23T12:00:00Z (waiting for review). Respond to the message first, then check for other pending work.",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := WakeResumeInstruction(tc.prior); got != tc.want {
+				t.Errorf("WakeResumeInstruction() =\n  %q\nwant:\n  %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestResumePromptForPriorStatus(t *testing.T) {
 	ts := time.Date(2026, 11, 23, 12, 0, 0, 0, time.UTC)
+	const reset = "The container root filesystem and /tmp were reset (home, workspace, and mounted volumes are preserved)."
 	tests := []struct {
 		name  string
 		prior *api.PriorStatus
@@ -175,27 +216,27 @@ func TestResumePromptForPriorStatus(t *testing.T) {
 		{
 			name:  "completed with timestamp and summary",
 			prior: &api.PriorStatus{Activity: "completed", Summary: "PR #123 opened", At: ts},
-			want:  "Resumed session. Last reported status: task_completed at 2026-11-23T12:00:00Z (PR #123 opened). Check for new messages; do not repeat completed work.",
+			want:  "Resumed session from suspension. " + reset + " Last reported status: task_completed at 2026-11-23T12:00:00Z (PR #123 opened). Check for new messages; do not repeat completed work.",
 		},
 		{
 			name:  "completed with timestamp only",
 			prior: &api.PriorStatus{Activity: "completed", At: ts},
-			want:  "Resumed session. Last reported status: task_completed at 2026-11-23T12:00:00Z. Check for new messages; do not repeat completed work.",
+			want:  "Resumed session from suspension. " + reset + " Last reported status: task_completed at 2026-11-23T12:00:00Z. Check for new messages; do not repeat completed work.",
 		},
 		{
 			name:  "completed with summary only",
 			prior: &api.PriorStatus{Activity: "COMPLETED", Summary: "done"},
-			want:  "Resumed session. Last reported status: task_completed (done). Check for new messages; do not repeat completed work.",
+			want:  "Resumed session from suspension. " + reset + " Last reported status: task_completed (done). Check for new messages; do not repeat completed work.",
 		},
 		{
 			name:  "completed with neither timestamp nor summary",
 			prior: &api.PriorStatus{Activity: "completed"},
-			want:  "Resumed session. Last reported status: task_completed. Check for new messages; do not repeat completed work.",
+			want:  "Resumed session from suspension. " + reset + " Last reported status: task_completed. Check for new messages; do not repeat completed work.",
 		},
 		{
 			name:  "idle with timestamp and summary",
 			prior: &api.PriorStatus{Activity: "idle", Summary: "waiting for review", At: ts},
-			want:  "Resumed session. Last reported status: idle at 2026-11-23T12:00:00Z (waiting for review). Check for pending work or new messages.",
+			want:  "Resumed session from suspension. " + reset + " Last reported status: idle at 2026-11-23T12:00:00Z (waiting for review). Check for pending work or new messages.",
 		},
 	}
 	for _, tc := range tests {
@@ -205,6 +246,132 @@ func TestResumePromptForPriorStatus(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDefaultResumePrompt_MentionsSuspensionAndTmpReset(t *testing.T) {
+	for _, sub := range []string{"suspension", "/tmp", "root filesystem", "home, workspace, and mounted volumes"} {
+		if !strings.Contains(DefaultResumePrompt, sub) {
+			t.Errorf("DefaultResumePrompt = %q, want substring %q", DefaultResumePrompt, sub)
+		}
+	}
+}
+
+func TestSuspendResetNotice(t *testing.T) {
+	tests := []struct {
+		name        string
+		persistence ResumePersistence
+		wantSub     []string
+		forbidSub   []string
+	}{
+		{
+			name:        "both home and workspace preserved",
+			persistence: ResumePersistence{HomePreserved: true, WorkspacePreserved: true},
+			wantSub:     []string{"root filesystem", "/tmp", "home, workspace, and mounted volumes are preserved"},
+			forbidSub:   []string{"freshly cloned", "unpushed", "session history"},
+		},
+		{
+			name:        "home reset workspace preserved",
+			persistence: ResumePersistence{HomePreserved: false, WorkspacePreserved: true},
+			wantSub:     []string{"root filesystem", "/tmp", "$HOME", "session history", "/workspace and mounted volumes were preserved"},
+			forbidSub:   []string{"home, workspace, and mounted volumes are preserved", "freshly cloned", "unpushed"},
+		},
+		{
+			name:        "home preserved workspace reset fresh clone",
+			persistence: ResumePersistence{HomePreserved: true, WorkspacePreserved: false, FreshClone: true},
+			wantSub:     []string{"root filesystem", "/tmp", "/workspace", "freshly cloned", "unpushed local work was not preserved", "$HOME and mounted volumes were preserved"},
+			forbidSub:   []string{"home, workspace, and mounted volumes are preserved", "session history"},
+		},
+		{
+			name:        "home preserved workspace reset empty",
+			persistence: ResumePersistence{HomePreserved: true, WorkspacePreserved: false, FreshClone: false},
+			wantSub:     []string{"root filesystem", "/tmp", "/workspace", "unpersisted workspace files were not preserved", "$HOME and mounted volumes were preserved"},
+			forbidSub:   []string{"home, workspace, and mounted volumes are preserved", "freshly cloned"},
+		},
+		{
+			name:        "both reset fresh clone",
+			persistence: ResumePersistence{HomePreserved: false, WorkspacePreserved: false, FreshClone: true},
+			wantSub:     []string{"root filesystem", "/tmp", "$HOME", "session history", "/workspace", "freshly cloned", "unpushed local work was not preserved", "mounted shared volumes were preserved"},
+			forbidSub:   []string{"home, workspace, and mounted volumes are preserved"},
+		},
+		{
+			name:        "both reset empty",
+			persistence: ResumePersistence{HomePreserved: false, WorkspacePreserved: false, FreshClone: false},
+			wantSub:     []string{"root filesystem", "/tmp", "$HOME", "session history", "/workspace", "unpersisted workspace files were not preserved", "mounted shared volumes were preserved"},
+			forbidSub:   []string{"home, workspace, and mounted volumes are preserved", "freshly cloned"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := SuspendResetNotice(tc.persistence)
+			for _, sub := range tc.wantSub {
+				if !strings.Contains(got, sub) {
+					t.Errorf("SuspendResetNotice(%+v) = %q, want substring %q", tc.persistence, got, sub)
+				}
+			}
+			for _, sub := range tc.forbidSub {
+				if strings.Contains(got, sub) {
+					t.Errorf("SuspendResetNotice(%+v) = %q, must not contain %q", tc.persistence, got, sub)
+				}
+			}
+		})
+	}
+}
+
+func TestResumeAndWakePromptFor_Persistence(t *testing.T) {
+	ts := time.Date(2026, 11, 23, 12, 0, 0, 0, time.UTC)
+	completed := &api.PriorStatus{Activity: "completed", Summary: "PR #123 opened", At: ts}
+	idle := &api.PriorStatus{Activity: "idle", Summary: "waiting", At: ts}
+	ephemeralClone := ResumePersistence{HomePreserved: false, WorkspacePreserved: false, FreshClone: true}
+	nfsWorkspaceOnly := ResumePersistence{HomePreserved: false, WorkspacePreserved: true}
+
+	t.Run("standalone nil prior fresh clone", func(t *testing.T) {
+		got := ResumePromptFor(nil, ephemeralClone)
+		if !strings.Contains(got, "fresh harness session") {
+			t.Errorf("got %q, want mention of fresh harness session", got)
+		}
+		if !strings.Contains(got, "unpushed local work was not preserved") {
+			t.Errorf("got %q, want unpushed work warning", got)
+		}
+		if strings.Contains(got, "home, workspace, and mounted volumes are preserved") {
+			t.Errorf("got %q, must not falsely claim home/workspace preserved", got)
+		}
+	})
+
+	t.Run("standalone completed prior nfs workspace", func(t *testing.T) {
+		got := ResumePromptFor(completed, nfsWorkspaceOnly)
+		if !strings.Contains(got, "Last reported status: task_completed") {
+			t.Errorf("got %q, want prior status clause", got)
+		}
+		if !strings.Contains(got, "/workspace and mounted volumes were preserved") {
+			t.Errorf("got %q, want workspace preserved notice", got)
+		}
+		if !strings.Contains(got, "do not repeat completed work") {
+			t.Errorf("got %q, want completed work guard", got)
+		}
+	})
+
+	t.Run("wake idle prior fresh clone", func(t *testing.T) {
+		got := WakeResumeInstructionFor(idle, ephemeralClone)
+		if !strings.Contains(got, "handle the message above") {
+			t.Errorf("got %q, want wake prefix", got)
+		}
+		if !strings.Contains(got, "unpushed local work was not preserved") {
+			t.Errorf("got %q, want unpushed work warning", got)
+		}
+		if !strings.Contains(got, "Last reported status: idle") {
+			t.Errorf("got %q, want prior status clause", got)
+		}
+	})
+
+	t.Run("both preserved matches legacy helpers", func(t *testing.T) {
+		both := ResumePersistence{HomePreserved: true, WorkspacePreserved: true}
+		if got, want := ResumePromptFor(completed, both), ResumePromptForPriorStatus(completed); got != want {
+			t.Errorf("ResumePromptFor(both) = %q, want %q", got, want)
+		}
+		if got, want := WakeResumeInstructionFor(idle, both), WakeResumeInstruction(idle); got != want {
+			t.Errorf("WakeResumeInstructionFor(both) = %q, want %q", got, want)
+		}
+	})
 }
 
 func TestContainerScriptHarness_GetCommand_ResumeNoTaskFlag(t *testing.T) {
@@ -238,6 +405,82 @@ func TestContainerScriptHarness_GetCommand_ResumeNoTaskFlag(t *testing.T) {
 	want := []string{"grok", "--yolo", "-c"}
 	if strings.Join(cmd, " ") != strings.Join(want, " ") {
 		t.Errorf("resume no task_flag: GetCommand=%v want %v", cmd, want)
+	}
+}
+
+func TestContainerScriptHarness_ValidateCommand_Hermes(t *testing.T) {
+	dir := t.TempDir()
+	if err := config.SeedHarnessConfigFromDir(dir, harnesses.FS, "hermes", false); err != nil {
+		t.Fatalf("SeedHarnessConfigFromDir(hermes): %v", err)
+	}
+	hcDir, err := config.LoadHarnessConfigDir(dir)
+	if err != nil {
+		t.Fatalf("LoadHarnessConfigDir(hermes): %v", err)
+	}
+	h, err := NewContainerScriptHarness(dir, hcDir.Config)
+	if err != nil {
+		t.Fatalf("NewContainerScriptHarness(hermes): %v", err)
+	}
+
+	// Bundled hermes config allows taskless fresh start and taskless resume.
+	if err := ValidateCommand(h, "", false, nil); err != nil {
+		t.Errorf("ValidateCommand(hermes, taskless fresh) = %v, want nil", err)
+	}
+	if err := ValidateCommand(h, "", true, nil); err != nil {
+		t.Errorf("ValidateCommand(hermes, taskless resume) = %v, want nil", err)
+	}
+	if err := ValidateEntryCommand(config.HarnessConfigSourceBrokerLocal, hcDir.Config, "", false, nil); err != nil {
+		t.Errorf("ValidateEntryCommand(hermes, taskless fresh) = %v, want nil", err)
+	}
+	if err := ValidateEntryCommand(config.HarnessConfigSourceBrokerLocal, hcDir.Config, "", true, nil); err != nil {
+		t.Errorf("ValidateEntryCommand(hermes, taskless resume) = %v, want nil", err)
+	}
+
+	// Bundled hermes config refuses tasked fresh start and resume-with-prompt.
+	if err := ValidateCommand(h, "fix the bug", false, nil); !errors.Is(err, ErrHermesTaskStartUnsupported) {
+		t.Errorf("ValidateCommand(hermes, tasked fresh) = %v, want ErrHermesTaskStartUnsupported", err)
+	}
+	if err := ValidateCommand(h, "continue fixing", true, nil); !errors.Is(err, ErrHermesResumeWithTaskUnsupported) {
+		t.Errorf("ValidateCommand(hermes, tasked resume) = %v, want ErrHermesResumeWithTaskUnsupported", err)
+	}
+	if err := ValidateEntryCommand(config.HarnessConfigSourceBrokerLocal, hcDir.Config, "fix the bug", false, nil); !errors.Is(err, ErrHermesTaskStartUnsupported) {
+		t.Errorf("ValidateEntryCommand(hermes, tasked fresh) = %v, want ErrHermesTaskStartUnsupported", err)
+	}
+	if err := ValidateEntryCommand(config.HarnessConfigSourceBrokerLocal, hcDir.Config, "continue fixing", true, nil); !errors.Is(err, ErrHermesResumeWithTaskUnsupported) {
+		t.Errorf("ValidateEntryCommand(hermes, tasked resume) = %v, want ErrHermesResumeWithTaskUnsupported", err)
+	}
+
+	// Custom hermes config that declares task_flag permits tasked starts/resumes.
+	customEntry := hcDir.Config
+	customCmd := *hcDir.Config.Command
+	customCmd.TaskFlag = "--prompt"
+	customEntry.Command = &customCmd
+	hCustom, err := NewContainerScriptHarness(dir, customEntry)
+	if err != nil {
+		t.Fatalf("NewContainerScriptHarness(hermes custom): %v", err)
+	}
+	if err := ValidateCommand(hCustom, "fix the bug", false, nil); err != nil {
+		t.Errorf("ValidateCommand(hermes with task_flag, fresh) = %v, want nil", err)
+	}
+	if err := ValidateCommand(hCustom, "continue fixing", true, nil); err != nil {
+		t.Errorf("ValidateCommand(hermes with task_flag, resume) = %v, want nil", err)
+	}
+	if err := ValidateEntryCommand(config.HarnessConfigSourceBrokerLocal, customEntry, "fix the bug", false, nil); err != nil {
+		t.Errorf("ValidateEntryCommand(hermes with task_flag, fresh) = %v, want nil", err)
+	}
+
+	// Other container-script harnesses without task_flag (e.g. claude) are unaffected.
+	claudeEntry := hcDir.Config
+	claudeEntry.Harness = "claude"
+	hClaude, err := NewContainerScriptHarness(dir, claudeEntry)
+	if err != nil {
+		t.Fatalf("NewContainerScriptHarness(claude): %v", err)
+	}
+	if err := ValidateCommand(hClaude, "fix the bug", false, nil); err != nil {
+		t.Errorf("ValidateCommand(claude, tasked fresh) = %v, want nil", err)
+	}
+	if err := ValidateEntryCommand(config.HarnessConfigSourceBrokerLocal, claudeEntry, "fix the bug", true, nil); err != nil {
+		t.Errorf("ValidateEntryCommand(claude, tasked resume) = %v, want nil", err)
 	}
 }
 
@@ -680,320 +923,116 @@ func TestContainerScriptHarness_ResolveAuth_NoLocationWhenRegionEmpty(t *testing
 	}
 }
 
-func TestContainerScriptHarness_ResolveAuth_VertexAICredentialTranslation(t *testing.T) {
-	// When the harness is "claude" and auth type is "vertex-ai", ResolveAuth
-	// must translate GCP env vars into Anthropic-specific env vars that Claude
-	// Code requires. This translation is normally done by the Python
-	// provisioner, but when provisioner type is "builtin" (no command), the
-	// Python script never runs and Go must handle it.
-	h := newClaudeHarness(t)
-
-	resolved, err := h.ResolveAuth(api.AuthConfig{
-		SelectedType:       "vertex-ai",
-		GoogleCloudProject: "my-project",
-		GoogleCloudRegion:  "us-central1",
-	})
-	if err != nil {
-		t.Fatalf("ResolveAuth: %v", err)
-	}
-
-	// Must set Anthropic-specific Vertex AI env vars.
-	if got := resolved.EnvVars["ANTHROPIC_VERTEX_PROJECT_ID"]; got != "my-project" {
-		t.Errorf("ANTHROPIC_VERTEX_PROJECT_ID=%q, want %q", got, "my-project")
-	}
-	if got := resolved.EnvVars["CLOUD_ML_REGION"]; got != "us-central1" {
-		t.Errorf("CLOUD_ML_REGION=%q, want %q", got, "us-central1")
-	}
-	if got := resolved.EnvVars["CLAUDE_CODE_USE_VERTEX"]; got != "1" {
-		t.Errorf("CLAUDE_CODE_USE_VERTEX=%q, want %q", got, "1")
-	}
-
-	// Must also still have the raw GCP env vars.
-	if got := resolved.EnvVars["GOOGLE_CLOUD_PROJECT"]; got != "my-project" {
-		t.Errorf("GOOGLE_CLOUD_PROJECT=%q, want %q", got, "my-project")
-	}
-	if got := resolved.EnvVars["GOOGLE_CLOUD_REGION"]; got != "us-central1" {
-		t.Errorf("GOOGLE_CLOUD_REGION=%q, want %q", got, "us-central1")
-	}
-}
-
-func TestContainerScriptHarness_ResolveAuth_VertexAIInferredFromProject(t *testing.T) {
-	// When SelectedType is empty but GoogleCloudProject is set, ResolveAuth
-	// should infer vertex-ai and apply the credential translation.
-	h := newClaudeHarness(t)
-
-	resolved, err := h.ResolveAuth(api.AuthConfig{
-		GoogleCloudProject: "inferred-project",
-		GoogleCloudRegion:  "europe-west1",
-	})
-	if err != nil {
-		t.Fatalf("ResolveAuth: %v", err)
-	}
-
-	if got := resolved.EnvVars["ANTHROPIC_VERTEX_PROJECT_ID"]; got != "inferred-project" {
-		t.Errorf("ANTHROPIC_VERTEX_PROJECT_ID=%q, want %q", got, "inferred-project")
-	}
-	if got := resolved.EnvVars["CLAUDE_CODE_USE_VERTEX"]; got != "1" {
-		t.Errorf("CLAUDE_CODE_USE_VERTEX=%q, want %q", got, "1")
-	}
-}
-
-func TestContainerScriptHarness_ResolveAuth_ProjectWithoutRegionDoesNotInferVertex(t *testing.T) {
-	// provision.py's vertex-ai method requires a project and a region, so a
-	// project alone with no selected type must not infer Vertex AI
-	// (ptone/scion#4557).
-	h := newClaudeHarness(t)
-
-	resolved, err := h.ResolveAuth(api.AuthConfig{GoogleCloudProject: "some-project"})
-	if err != nil {
-		t.Fatalf("ResolveAuth: %v", err)
-	}
-
-	for _, k := range []string{"CLAUDE_CODE_USE_VERTEX", "ANTHROPIC_VERTEX_PROJECT_ID", "CLOUD_ML_REGION"} {
-		if v, ok := resolved.EnvVars[k]; ok {
-			t.Errorf("%s=%q should not be set for a project without a region and no selected type", k, v)
-		}
-	}
-	if got := resolved.EnvVars["GOOGLE_CLOUD_PROJECT"]; got != "some-project" {
-		t.Errorf("GOOGLE_CLOUD_PROJECT=%q, want it still forwarded", got)
-	}
-}
-
-func TestContainerScriptHarness_ResolveAuth_ProjectAndRegionInferVertexWithTranslations(t *testing.T) {
-	h := newClaudeHarness(t)
-
-	resolved, err := h.ResolveAuth(api.AuthConfig{
-		GoogleCloudProject: "inferred-project",
-		GoogleCloudRegion:  "europe-west1",
-	})
-	if err != nil {
-		t.Fatalf("ResolveAuth: %v", err)
-	}
-
-	want := map[string]string{
-		"CLAUDE_CODE_USE_VERTEX":      "1",
-		"ANTHROPIC_VERTEX_PROJECT_ID": "inferred-project",
-		"CLOUD_ML_REGION":             "europe-west1",
-		"GOOGLE_CLOUD_REGION":         "europe-west1",
-		"GOOGLE_CLOUD_LOCATION":       "europe-west1",
-	}
-	for k, v := range want {
-		if got := resolved.EnvVars[k]; got != v {
-			t.Errorf("%s=%q, want %q", k, got, v)
-		}
-	}
-}
-
-func TestContainerScriptHarness_ResolveAuth_VertexRegionFollowsProvisionerPrecedence(t *testing.T) {
-	// provision.py's vertex-ai method accepts GOOGLE_CLOUD_LOCATION, then
-	// GOOGLE_CLOUD_REGION. Either one alone is enough to infer Vertex AI,
-	// and when both are set the location wins for CLOUD_ML_REGION.
-	for _, tc := range []struct {
+func TestContainerScriptHarness_ResolveAuth_NoBuiltinClaudeVertexTranslation(t *testing.T) {
+	// Container-side provisioning (harnesses/claude/provision.py) owns
+	// translating GOOGLE_CLOUD_PROJECT and the Vertex location into
+	// ANTHROPIC_VERTEX_PROJECT_ID / CLOUD_ML_REGION / CLAUDE_CODE_USE_VERTEX
+	// (ptone/scion#4154, ptone/scion#3133). ResolveAuth must forward the
+	// untranslated GCP discovery vars and SCION_HARNESS_SELECTED_AUTH without
+	// synthesising the Anthropic-specific Vertex env vars on the host side.
+	cases := []struct {
 		name string
-		env  map[string]string
-		want string
+		cfg  api.AuthConfig
+		want map[string]string
 	}{
-		{"location only", map[string]string{"GOOGLE_CLOUD_LOCATION": "us-east5"}, "us-east5"},
-		{"region only", map[string]string{"GOOGLE_CLOUD_REGION": "us-central1"}, "us-central1"},
-		{"both", map[string]string{"GOOGLE_CLOUD_LOCATION": "us-east5", "GOOGLE_CLOUD_REGION": "us-central1"}, "us-east5"},
-	} {
+		{
+			name: "explicit vertex-ai with project and region",
+			cfg: api.AuthConfig{
+				SelectedType:       "vertex-ai",
+				GoogleCloudProject: "my-project",
+				GoogleCloudRegion:  "us-central1",
+			},
+			want: map[string]string{
+				"SCION_HARNESS_SELECTED_AUTH": "vertex-ai",
+				"GOOGLE_CLOUD_PROJECT":        "my-project",
+				"GOOGLE_CLOUD_REGION":         "us-central1",
+				"GOOGLE_CLOUD_LOCATION":       "us-central1",
+			},
+		},
+		{
+			name: "unselected with project and region",
+			cfg: api.AuthConfig{
+				GoogleCloudProject: "inferred-project",
+				GoogleCloudRegion:  "europe-west1",
+			},
+			want: map[string]string{
+				"GOOGLE_CLOUD_PROJECT":  "inferred-project",
+				"GOOGLE_CLOUD_REGION":   "europe-west1",
+				"GOOGLE_CLOUD_LOCATION": "europe-west1",
+			},
+		},
+		{
+			name: "explicit vertex-ai without region",
+			cfg: api.AuthConfig{
+				SelectedType:       "vertex-ai",
+				GoogleCloudProject: "some-project",
+			},
+			want: map[string]string{
+				"SCION_HARNESS_SELECTED_AUTH": "vertex-ai",
+				"GOOGLE_CLOUD_PROJECT":        "some-project",
+			},
+		},
+		{
+			name: "explicit vertex-ai with api-key also present",
+			cfg: api.AuthConfig{
+				SelectedType:       "vertex-ai",
+				GoogleCloudProject: "some-project",
+				GoogleCloudRegion:  "us-central1",
+				EnvVars:            map[string]string{"ANTHROPIC_API_KEY": "sk-ant-test"},
+			},
+			want: map[string]string{
+				"SCION_HARNESS_SELECTED_AUTH": "vertex-ai",
+				"GOOGLE_CLOUD_PROJECT":        "some-project",
+				"GOOGLE_CLOUD_REGION":         "us-central1",
+				"GOOGLE_CLOUD_LOCATION":       "us-central1",
+				"ANTHROPIC_API_KEY":           "sk-ant-test",
+			},
+		},
+	}
+
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newClaudeHarness(t)
-			resolved, err := h.ResolveAuth(api.AuthConfig{GoogleCloudProject: "p", EnvVars: tc.env})
+			resolved, err := h.ResolveAuth(tc.cfg)
 			if err != nil {
 				t.Fatalf("ResolveAuth: %v", err)
 			}
-			if got := resolved.EnvVars["CLAUDE_CODE_USE_VERTEX"]; got != "1" {
-				t.Errorf("CLAUDE_CODE_USE_VERTEX=%q, want %q", got, "1")
+			for _, forbidden := range []string{"CLAUDE_CODE_USE_VERTEX", "ANTHROPIC_VERTEX_PROJECT_ID", "CLOUD_ML_REGION"} {
+				if v, ok := resolved.EnvVars[forbidden]; ok {
+					t.Errorf("%s=%q should not be synthesised by ResolveAuth", forbidden, v)
+				}
 			}
-			if got := resolved.EnvVars["CLOUD_ML_REGION"]; got != tc.want {
-				t.Errorf("CLOUD_ML_REGION=%q, want %q", got, tc.want)
+			for k, wantVal := range tc.want {
+				if got := resolved.EnvVars[k]; got != wantVal {
+					t.Errorf("%s=%q, want %q", k, got, wantVal)
+				}
 			}
 		})
 	}
 }
 
-func TestContainerScriptHarness_ResolveAuth_ExplicitVertexWithoutRegionUnchanged(t *testing.T) {
-	// An explicit vertex-ai selection is not blocked by a missing region;
-	// only a warning is logged.
+func TestContainerScriptHarness_ResolveAuth_PreservesExplicitCloudMLRegionEnv(t *testing.T) {
+	// If the caller explicitly provided CLOUD_ML_REGION in auth.EnvVars,
+	// ResolveAuth still forwards it unchanged alongside the GCP discovery vars.
 	h := newClaudeHarness(t)
-
-	resolved, err := h.ResolveAuth(api.AuthConfig{
-		SelectedType:       "vertex-ai",
-		GoogleCloudProject: "some-project",
-	})
-	if err != nil {
-		t.Fatalf("ResolveAuth: %v", err)
-	}
-
-	if got := resolved.EnvVars["CLAUDE_CODE_USE_VERTEX"]; got != "1" {
-		t.Errorf("CLAUDE_CODE_USE_VERTEX=%q, want %q", got, "1")
-	}
-	if got := resolved.EnvVars["ANTHROPIC_VERTEX_PROJECT_ID"]; got != "some-project" {
-		t.Errorf("ANTHROPIC_VERTEX_PROJECT_ID=%q, want %q", got, "some-project")
-	}
-	if got := resolved.EnvVars["SCION_HARNESS_SELECTED_AUTH"]; got != "vertex-ai" {
-		t.Errorf("SCION_HARNESS_SELECTED_AUTH=%q, want %q", got, "vertex-ai")
-	}
-	if v, ok := resolved.EnvVars["CLOUD_ML_REGION"]; ok {
-		t.Errorf("CLOUD_ML_REGION=%q should not be set without a region", v)
-	}
-}
-
-func TestContainerScriptHarness_ResolveAuth_NoVertexTranslationForNonClaude(t *testing.T) {
-	// Vertex AI credential translation must NOT happen for non-Claude harnesses.
-	h, _ := newTestContainerScriptHarness(t) // harness name is "testharness"
 
 	resolved, err := h.ResolveAuth(api.AuthConfig{
 		SelectedType:       "vertex-ai",
 		GoogleCloudProject: "my-project",
 		GoogleCloudRegion:  "us-central1",
+		EnvVars:            map[string]string{"CLOUD_ML_REGION": "europe-west4"},
 	})
 	if err != nil {
 		t.Fatalf("ResolveAuth: %v", err)
 	}
-
-	// Must NOT set Anthropic-specific vars for non-Claude harness.
-	if _, ok := resolved.EnvVars["ANTHROPIC_VERTEX_PROJECT_ID"]; ok {
-		t.Error("ANTHROPIC_VERTEX_PROJECT_ID should not be set for non-Claude harness")
+	if got := resolved.EnvVars["CLOUD_ML_REGION"]; got != "europe-west4" {
+		t.Errorf("CLOUD_ML_REGION=%q, want %q", got, "europe-west4")
 	}
 	if _, ok := resolved.EnvVars["CLAUDE_CODE_USE_VERTEX"]; ok {
-		t.Error("CLAUDE_CODE_USE_VERTEX should not be set for non-Claude harness")
+		t.Error("CLAUDE_CODE_USE_VERTEX should not be synthesised by ResolveAuth")
 	}
-	if _, ok := resolved.EnvVars["CLOUD_ML_REGION"]; ok {
-		t.Error("CLOUD_ML_REGION should not be set for non-Claude harness")
-	}
-}
-
-func TestContainerScriptHarness_ResolveAuth_NoVertexTranslationForAPIKey(t *testing.T) {
-	// When auth type is api-key, Vertex AI translation must not happen
-	// even for Claude harness.
-	h := newClaudeHarness(t)
-
-	resolved, err := h.ResolveAuth(api.AuthConfig{
-		SelectedType: "api-key",
-		EnvVars:      map[string]string{"ANTHROPIC_API_KEY": "sk-ant-test"},
-	})
-	if err != nil {
-		t.Fatalf("ResolveAuth: %v", err)
-	}
-
 	if _, ok := resolved.EnvVars["ANTHROPIC_VERTEX_PROJECT_ID"]; ok {
-		t.Error("ANTHROPIC_VERTEX_PROJECT_ID should not be set for api-key auth")
-	}
-	if _, ok := resolved.EnvVars["CLAUDE_CODE_USE_VERTEX"]; ok {
-		t.Error("CLAUDE_CODE_USE_VERTEX should not be set for api-key auth")
-	}
-}
-
-func TestContainerScriptHarness_ResolveAuth_APIKeyWithProjectDoesNotInferVertex(t *testing.T) {
-	// With an Anthropic API key and a GCP project but no selected type, the
-	// API key wins (matching provision.py AUTH order) and Vertex AI must not
-	// be inferred (ptone/scion#2071).
-	h := newClaudeHarness(t)
-
-	resolved, err := h.ResolveAuth(api.AuthConfig{
-		GoogleCloudProject: "some-project",
-		GoogleCloudRegion:  "us-central1",
-		EnvVars:            map[string]string{"ANTHROPIC_API_KEY": "sk-ant-test"},
-	})
-	if err != nil {
-		t.Fatalf("ResolveAuth: %v", err)
-	}
-
-	for _, k := range []string{"CLAUDE_CODE_USE_VERTEX", "ANTHROPIC_VERTEX_PROJECT_ID", "CLOUD_ML_REGION"} {
-		if v, ok := resolved.EnvVars[k]; ok {
-			t.Errorf("%s=%q should not be set when an API key is present and no type is selected", k, v)
-		}
-	}
-}
-
-func TestContainerScriptHarness_ResolveAuth_OAuthTokenWithProjectDoesNotInferVertex(t *testing.T) {
-	// oauth-token precedes vertex-ai in provision.py AUTH, so an OAuth token
-	// plus a GCP project with no selected type must not infer Vertex AI.
-	h := newClaudeHarness(t)
-
-	resolved, err := h.ResolveAuth(api.AuthConfig{
-		GoogleCloudProject: "some-project",
-		GoogleCloudRegion:  "us-central1",
-		EnvVars:            map[string]string{"CLAUDE_CODE_OAUTH_TOKEN": "oauth-test"},
-	})
-	if err != nil {
-		t.Fatalf("ResolveAuth: %v", err)
-	}
-
-	for _, k := range []string{"CLAUDE_CODE_USE_VERTEX", "ANTHROPIC_VERTEX_PROJECT_ID", "CLOUD_ML_REGION"} {
-		if v, ok := resolved.EnvVars[k]; ok {
-			t.Errorf("%s=%q should not be set when an OAuth token is present and no type is selected", k, v)
-		}
-	}
-}
-
-func TestContainerScriptHarness_ResolveAuth_AuthFileWithProjectDoesNotInferVertex(t *testing.T) {
-	// auth-file precedes vertex-ai in provision.py AUTH, so a Claude auth
-	// file plus a GCP project with no selected type must not infer Vertex AI.
-	h := newClaudeHarness(t)
-
-	resolved, err := h.ResolveAuth(api.AuthConfig{
-		GoogleCloudProject: "some-project",
-		GoogleCloudRegion:  "us-central1",
-		Files:              map[string]string{"ClaudeAuthFile": filepath.Join(t.TempDir(), ".credentials.json")},
-	})
-	if err != nil {
-		t.Fatalf("ResolveAuth: %v", err)
-	}
-
-	for _, k := range []string{"CLAUDE_CODE_USE_VERTEX", "ANTHROPIC_VERTEX_PROJECT_ID", "CLOUD_ML_REGION"} {
-		if v, ok := resolved.EnvVars[k]; ok {
-			t.Errorf("%s=%q should not be set when an auth file is present and no type is selected", k, v)
-		}
-	}
-}
-
-func TestContainerScriptHarness_ResolveAuth_ExplicitVertexWithAPIKey(t *testing.T) {
-	// An explicitly selected vertex-ai type still applies the Vertex
-	// translation even when an Anthropic API key is also present.
-	h := newClaudeHarness(t)
-
-	resolved, err := h.ResolveAuth(api.AuthConfig{
-		SelectedType:       "vertex-ai",
-		GoogleCloudProject: "some-project",
-		GoogleCloudRegion:  "us-central1",
-		EnvVars:            map[string]string{"ANTHROPIC_API_KEY": "sk-ant-test"},
-	})
-	if err != nil {
-		t.Fatalf("ResolveAuth: %v", err)
-	}
-
-	if got := resolved.EnvVars["CLAUDE_CODE_USE_VERTEX"]; got != "1" {
-		t.Errorf("CLAUDE_CODE_USE_VERTEX=%q, want %q", got, "1")
-	}
-	if got := resolved.EnvVars["ANTHROPIC_VERTEX_PROJECT_ID"]; got != "some-project" {
-		t.Errorf("ANTHROPIC_VERTEX_PROJECT_ID=%q, want %q", got, "some-project")
-	}
-}
-
-func TestContainerScriptHarness_ResolveAuth_NonClaudeAPIKeyWithProjectUnchanged(t *testing.T) {
-	// Non-Claude harnesses never receive the Claude Vertex translation,
-	// with or without a selected type.
-	h, _ := newTestContainerScriptHarness(t) // harness name is "testharness"
-
-	resolved, err := h.ResolveAuth(api.AuthConfig{
-		GoogleCloudProject: "some-project",
-		GoogleCloudRegion:  "us-central1",
-		EnvVars:            map[string]string{"ANTHROPIC_API_KEY": "sk-ant-test"},
-	})
-	if err != nil {
-		t.Fatalf("ResolveAuth: %v", err)
-	}
-
-	for _, k := range []string{"CLAUDE_CODE_USE_VERTEX", "ANTHROPIC_VERTEX_PROJECT_ID", "CLOUD_ML_REGION"} {
-		if _, ok := resolved.EnvVars[k]; ok {
-			t.Errorf("%s should not be set for non-Claude harness", k)
-		}
-	}
-	if got := resolved.EnvVars["GOOGLE_CLOUD_PROJECT"]; got != "some-project" {
-		t.Errorf("GOOGLE_CLOUD_PROJECT=%q, want %q", got, "some-project")
+		t.Error("ANTHROPIC_VERTEX_PROJECT_ID should not be synthesised by ResolveAuth")
 	}
 }
 

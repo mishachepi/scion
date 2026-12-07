@@ -24,6 +24,8 @@ import (
 	"testing"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
+	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	scionrt "github.com/GoogleCloudPlatform/scion/pkg/runtime"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/stretchr/testify/assert"
@@ -41,7 +43,9 @@ const (
 	// The broker's git config refusal text (util.RepoConfigRefusals): every
 	// refused key and its remedy, no value or path (ptone/scion#6835).
 	gitConfigRefusedMessage = `agent git config refused: repository config sets 2 keys that are not allowed: core.editor (not on the linked-checkout allow-list), grep.threads (not on the linked-checkout allow-list): remove each from the repository's .git/config. The git-based checks (the cross-check and the submodule check) run once these are fixed and can report more.`
-	projectStorageMessage   = `project storage share is not visible on this broker at its configured mount point: make the share (the same storage the hub uses) available in this broker's container at that path`
+	// The broker's host-networking metadata policy refusal text (ptone/scion#7521).
+	hostNetworkPolicyRefusedMessage = `Failed to start agent: GCP metadata mode "block" is not enforced under host networking, and this broker runs on a detected cloud host; configure a public or bridge-reachable hub URL (SCION_SERVER_BASE_URL) so agents run on bridge networking, and leave SCION_FORCE_HOST_NETWORK unset on the broker, or set SCION_HOST_NETWORK_BLOCK_POLICY to allow on the broker to start anyway`
+	projectStorageMessage           = `project storage share is not visible on this broker at its configured mount point: make the share (the same storage the hub uses) available in this broker's container at that path`
 )
 
 // brokerHarnessConfigErr is a broker error answer as it reaches the hub.
@@ -71,6 +75,9 @@ var brokerRefusals = []struct {
 	// start agent" (ptone/scion#6835).
 	{name: "422 git config refused", status: http.StatusUnprocessableEntity, code: "git_config_refused", message: gitConfigRefusedMessage},
 	{name: "403 policy", status: http.StatusForbidden, code: "forbidden", message: harnessPolicyMessage},
+	// A broker 400 agent_policy_refused (operator agent_policy or host-network
+	// metadata policy, ptone/scion#7521) is relayed with its public text.
+	{name: "400 agent policy refused", status: http.StatusBadRequest, code: api.LaunchCodeAgentPolicyRefused, message: hostNetworkPolicyRefusedMessage},
 	// A broker 400 validation_error is relayed by the same helper
 	// (ptone/scion#2666).
 	{name: "400 validation", status: http.StatusBadRequest, code: "validation_error", message: brokerValidationMessage},
@@ -78,6 +85,9 @@ var brokerRefusals = []struct {
 	// A broker that does not see the project storage share
 	// (ptone/scion#5823): its path-free text and code reach the client.
 	{name: "503 project storage", status: http.StatusServiceUnavailable, code: "project_storage_unavailable", message: projectStorageMessage},
+	// A missing harness-config or template on create, start, or restart
+	// (ptone/scion#5682): relayed as 404 not_found with the broker's message.
+	{name: "404 not_found", status: http.StatusNotFound, code: ErrCodeNotFound, message: `Failed to start agent: harness-config "claude-custom" not found`},
 }
 
 func TestDispatchCreateErrorResponse_RelaysHarnessConfigRefusal(t *testing.T) {
@@ -103,6 +113,7 @@ func TestDispatchCreateErrorResponse_OtherBrokerErrorsStay502(t *testing.T) {
 		{name: "500 storage_migration_required", err: brokerHarnessConfigErr(http.StatusInternalServerError, "storage_migration_required", "boom")},
 		{name: "503 forbidden", err: brokerHarnessConfigErr(http.StatusServiceUnavailable, "forbidden", "boom")},
 		{name: "500 git_config_refused", err: brokerHarnessConfigErr(http.StatusInternalServerError, "git_config_refused", "boom")},
+		{name: "500 agent_policy_refused", err: brokerHarnessConfigErr(http.StatusInternalServerError, api.LaunchCodeAgentPolicyRefused, "boom")},
 		{name: "500 project_storage_unavailable", err: brokerHarnessConfigErr(http.StatusInternalServerError, "project_storage_unavailable", "boom")},
 		{name: "403 without broker envelope", err: &brokerStatusError{StatusCode: http.StatusForbidden, Body: "<html>Forbidden</html>"}},
 		{name: "422 other code", err: brokerHarnessConfigErr(http.StatusUnprocessableEntity, "validation_error", "boom")},
@@ -110,6 +121,7 @@ func TestDispatchCreateErrorResponse_OtherBrokerErrorsStay502(t *testing.T) {
 		{name: "400 other code", err: brokerHarnessConfigErr(http.StatusBadRequest, "bad_request", "boom")},
 		{name: "400 without broker envelope", err: &brokerStatusError{StatusCode: http.StatusBadRequest, Body: "<html>Bad Request</html>"}},
 		{name: "500 validation_error", err: brokerHarnessConfigErr(http.StatusInternalServerError, "validation_error", "boom")},
+		{name: "500 not_found", err: brokerHarnessConfigErr(http.StatusInternalServerError, ErrCodeNotFound, "boom")},
 		{name: "transport error", err: errors.New("dial tcp: connection refused")},
 	}
 	for _, tc := range tests {
@@ -137,6 +149,23 @@ func TestAgentLifecycle_StartRelaysHarnessConfigRefusal(t *testing.T) {
 				assertBrokerRefusalRelayed(t, rec, tc.status, tc.code, tc.message)
 			})
 		}
+	}
+
+	// Only 404 not_found is relayed on start/restart; 404 agent_not_found
+	// keeps the generic 502 runtime_error mapping (ptone/scion#5682).
+	for _, action := range []string{"start", "restart"} {
+		t.Run("404 agent_not_found stays 502/"+action, func(t *testing.T) {
+			disp := &skillFailDispatcher{startErr: brokerHarnessConfigErr(http.StatusNotFound, ErrCodeAgentNotFound, "Agent not found")}
+			srv, s, project := setupCreateAgentServer(t, disp)
+			agent := createLifecycleTestAgent(t, s, project, "lc-anf-"+action, state.PhaseStopped)
+
+			rec := doRequest(t, srv, http.MethodPost, "/api/v1/agents/"+agent.ID+"/"+action, nil)
+
+			require.Equal(t, http.StatusBadGateway, rec.Code, rec.Body.String())
+			var resp ErrorResponse
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+			assert.Equal(t, ErrCodeRuntimeError, resp.Error.Code)
+		})
 	}
 }
 
@@ -233,4 +262,114 @@ func TestDispatchCreateErrorResponse_ProjectStorageMessageFiltered(t *testing.T)
 	assert.Equal(t, "project_storage_unavailable", resp.Error.Code)
 	assert.Equal(t, projectStorageRefusalFallback, resp.Error.Message)
 	assert.NotContains(t, w.Body.String(), "/mnt/nfs", "an older broker's mount path must not reach the client")
+}
+
+func TestDispatchCreateErrorResponse_RelaysBrokerLayoutRefusal(t *testing.T) {
+	makeLayoutErr := func(status int, code, msg string, details map[string]any) error {
+		body, _ := json.Marshal(map[string]any{"error": map[string]any{
+			"code":    code,
+			"message": msg,
+			"details": details,
+		}})
+		return &brokerStatusError{StatusCode: status, Body: string(body)}
+	}
+
+	known := []struct {
+		name string
+		code string
+		msg  string
+	}{
+		{
+			name: "private_state_permissions default",
+			code: api.LaunchCodePrivateStatePermissions,
+			msg:  "broker state directories are group or world writable; run scion doctor on the broker host",
+		},
+		{
+			name: "private_state_permissions repair disabled",
+			code: api.LaunchCodePrivateStatePermissions,
+			msg:  "broker state directories are group or world writable; automatic repair is disabled on this hub (experiment " + experiments.BrokerLayoutRepair + "); run scion doctor on the broker host",
+		},
+		{
+			name: "retired_project_layout default",
+			code: api.LaunchCodeRetiredProjectLayout,
+			msg:  "the project directory on this broker uses a retired layout; run scion doctor on the broker host",
+		},
+		{
+			name: "retired_project_layout repair disabled",
+			code: api.LaunchCodeRetiredProjectLayout,
+			msg:  "the project directory on this broker uses a retired layout; automatic repair is disabled on this hub (experiment " + experiments.BrokerLayoutRepair + "); run scion doctor on the broker host",
+		},
+	}
+
+	for _, tc := range known {
+		t.Run(tc.name, func(t *testing.T) {
+			err := makeLayoutErr(http.StatusPreconditionFailed, tc.code, tc.msg, map[string]any{
+				"experiment":     experiments.BrokerLayoutRepair,
+				"startAttempted": true,
+				"runId":          "run-1",
+				"path":           "/var/secret/host/.scion",
+			})
+			w := httptest.NewRecorder()
+			dispatchCreateErrorResponse(w, err, "")
+			require.Equal(t, http.StatusPreconditionFailed, w.Code, w.Body.String())
+
+			var resp ErrorResponse
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+			assert.Equal(t, tc.code, resp.Error.Code)
+			assert.Equal(t, tc.msg, resp.Error.Message)
+			assert.Equal(t, map[string]any{"experiment": experiments.BrokerLayoutRepair}, resp.Error.Details)
+			assert.NotContains(t, w.Body.String(), "startAttempted")
+			assert.NotContains(t, w.Body.String(), "run-1")
+			assert.NotContains(t, w.Body.String(), "/var/secret/host")
+		})
+	}
+
+	t.Run("unknown message and unknown experiment do not leak host paths", func(t *testing.T) {
+		err := makeLayoutErr(
+			http.StatusPreconditionFailed,
+			api.LaunchCodePrivateStatePermissions,
+			"/home/scion/.scion/project-configs is mode 0775",
+			map[string]any{"experiment": "/secret/exp"},
+		)
+		w := httptest.NewRecorder()
+		dispatchCreateErrorResponse(w, err, "")
+		require.Equal(t, http.StatusPreconditionFailed, w.Code, w.Body.String())
+
+		var resp ErrorResponse
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		assert.Equal(t, api.LaunchCodePrivateStatePermissions, resp.Error.Code)
+		assert.Equal(t, "broker state directories are group or world writable; run scion doctor on the broker host", resp.Error.Message)
+		assert.Nil(t, resp.Error.Details)
+		assert.NotContains(t, w.Body.String(), "/home/scion")
+		assert.NotContains(t, w.Body.String(), "/secret/exp")
+	})
+
+	t.Run("non-412 stays 502", func(t *testing.T) {
+		err := makeLayoutErr(http.StatusInternalServerError, api.LaunchCodePrivateStatePermissions, "boom", map[string]any{
+			"experiment": experiments.BrokerLayoutRepair,
+		})
+		w := httptest.NewRecorder()
+		dispatchCreateErrorResponse(w, err, "")
+		require.Equal(t, http.StatusBadGateway, w.Code, w.Body.String())
+	})
+
+	t.Run("lifecycle start relays 412 with experiment detail", func(t *testing.T) {
+		msg := "broker state directories are group or world writable; run scion doctor on the broker host"
+		disp := &skillFailDispatcher{
+			startErr: makeLayoutErr(http.StatusPreconditionFailed, api.LaunchCodePrivateStatePermissions, msg, map[string]any{
+				"experiment": experiments.BrokerLayoutRepair,
+			}),
+		}
+		srv, s, project := setupCreateAgentServer(t, disp)
+		agent := createLifecycleTestAgent(t, s, project, "lc-layout-412", state.PhaseStopped)
+
+		rec := doRequest(t, srv, http.MethodPost, "/api/v1/agents/"+agent.ID+"/start", nil)
+		require.Equal(t, http.StatusPreconditionFailed, rec.Code, rec.Body.String())
+
+		var resp ErrorResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		assert.Equal(t, api.LaunchCodePrivateStatePermissions, resp.Error.Code)
+		assert.Equal(t, msg, resp.Error.Message)
+		assert.Equal(t, map[string]any{"experiment": experiments.BrokerLayoutRepair}, resp.Error.Details)
+	})
 }

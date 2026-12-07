@@ -85,6 +85,7 @@ type ProjectGitHubTriggerSettingsResponse struct {
 	Readiness             GitHubTriggersProjectReadiness  `json:"readiness"`
 	Routing               ProjectGitHubTriggerRoutingView `json:"routing"`
 	Warnings              []string                        `json:"warnings,omitempty"`
+	Cap                   *Capabilities                   `json:"_capabilities,omitempty"`
 }
 
 // ProjectGitHubTriggerSettingsUpdateRequest is the request body for
@@ -169,17 +170,6 @@ func newGitHubTriggerSettingsAuditRecord(
 	}
 	auditActorFromContext(ctx).ApplyActor(rec)
 	return rec
-}
-
-// handleProjectTriggerSourcesRoutes dispatches /api/v1/projects/{id}/trigger-sources/...
-func (s *Server) handleProjectTriggerSourcesRoutes(w http.ResponseWriter, r *http.Request, projectID, subPath string) {
-	s.requireGitHubTriggers(func(w http.ResponseWriter, r *http.Request) {
-		if subPath != "trigger-sources/github" {
-			NotFound(w, "Trigger source")
-			return
-		}
-		s.handleProjectGitHubTriggerSettings(w, r, projectID)
-	})(w, r)
 }
 
 // handleProjectGitHubTriggerSettings handles GET and PUT
@@ -331,12 +321,17 @@ func (s *Server) buildProjectGitHubTriggerSettingsResponse(
 	if err != nil {
 		return ProjectGitHubTriggerSettingsResponse{}, err
 	}
+	var caps *Capabilities
+	if identity := GetIdentityFromContext(ctx); identity != nil && s.authzService != nil {
+		caps = s.authzService.ComputeCapabilities(ctx, identity, githubTriggerResource(project))
+	}
 	return ProjectGitHubTriggerSettingsResponse{
 		UnmatchedCommandReply: reply,
 		UnmatchedCommandText:  text,
 		Readiness:             readiness,
 		Routing:               routing,
 		Warnings:              warnings,
+		Cap:                   caps,
 	}, nil
 }
 

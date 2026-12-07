@@ -58,7 +58,7 @@ type UsageSourceSelection struct {
 	Settled      bool
 	Source       string // effective SCION_USAGE_SOURCE value, may be "" or unrecognized
 	Origin       string // telemetrycontract.UsageSourceOrigin*
-	NativePolicy string // "enabled", "disabled" or "" (overlay marker)
+	NativePolicy string // "enabled", "disabled", "metering", or "" (overlay marker)
 }
 
 // resolveUsageSelection applies the runtime-env precedence rule of
@@ -125,6 +125,22 @@ func deriveUsageCollection(sel UsageSourceSelection, harness string, nativeActiv
 		return nativeDisabled(telemetrycontract.UsageDisabledDeriverFailed)
 	case telemetrycontract.UsageSourceHooks:
 		return enabledUsage(telemetrycontract.UsageSourceHooks, harness)
+	case telemetrycontract.UsageSourceSQLiteNative:
+		if nativeActive {
+			return enabledUsage(telemetrycontract.UsageSourceSQLiteNative, harness)
+		}
+		if harness != "antigravity" {
+			u := disabled(telemetrycontract.UsageDisabledNoHarnessRule)
+			u.Source = telemetrycontract.UsageSourceSQLiteNative
+			return u
+		}
+		// Keep the 5-value usage_disabled_reason contract: when sqlite_native
+		// is inactive on antigravity (including when analytics is disabled),
+		// report deriver_failed; analytics_state and analytics_disabled_reason
+		// on the same health event give the exact analytics reason.
+		u := disabled(telemetrycontract.UsageDisabledDeriverFailed)
+		u.Source = telemetrycontract.UsageSourceSQLiteNative
+		return u
 	default:
 		return disabled(telemetrycontract.UsageDisabledSourceUnrecognized)
 	}
@@ -142,8 +158,9 @@ var usageCapabilityTable = map[string]struct {
 	"native/gemini-cli": {
 		[]string{"calls", "input", "output", "cache_read", "reasoning"}, telemetrycontract.UsageGranularityRequest,
 	},
-	"native/copilot":    {[]string{"calls", "input", "output", "cache_read", "cache_write"}, telemetrycontract.UsageGranularityInterval},
-	"hooks/antigravity": {[]string{"calls"}, telemetrycontract.UsageGranularityInvocation},
+	"native/copilot":            {[]string{"calls", "input", "output", "cache_read", "cache_write"}, telemetrycontract.UsageGranularityInterval},
+	"hooks/antigravity":         {[]string{"calls"}, telemetrycontract.UsageGranularityInvocation},
+	"sqlite_native/antigravity": {[]string{"calls", "input", "output", "cache_read", "cache_write", "reasoning"}, telemetrycontract.UsageGranularityRequest},
 }
 
 func enabledUsage(source, harness string) usageCollection {
@@ -185,6 +202,7 @@ type healthInputs struct {
 	AnalyticsEnabled        bool
 	AnalyticsDisabledReason string
 	Analytics               telemetrycontract.HealthAnalyticsCounters
+	HubAnalytics            *telemetrycontract.HealthHubAnalytics
 
 	Metrics, Logs DeliverySnapshot
 	Queue         QueueDepth
@@ -290,6 +308,10 @@ func buildHealthEvent(in healthInputs) (*telemetrycontract.HealthEvent, error) {
 		ev.AnalyticsState = telemetrycontract.AnalyticsStateDisabled
 		ev.AnalyticsDisabledReason = in.AnalyticsDisabledReason
 	}
+	if in.HubAnalytics != nil {
+		ha := *in.HubAnalytics
+		ev.HubAnalytics = &ha
+	}
 	ev.LossIndicated = lossIndicated(in)
 	if in.Trigger == telemetrycontract.HealthTriggerFinal {
 		residual := in.FinalResidualRecords
@@ -298,7 +320,11 @@ func buildHealthEvent(in healthInputs) (*telemetrycontract.HealthEvent, error) {
 		// A held outbox (an intent on disk) is not drained even with zero
 		// pending bytes: WP2 writes the intent before the staging line.
 		pending := in.AnalyticsEnabled && (in.Analytics.PendingBytes > 0 || in.Analytics.StatsFailed || in.Analytics.Held)
-		if residual > 0 || in.Queue.Records > 0 || pending {
+		hubPending := in.HubAnalytics != nil && in.HubAnalytics.State != telemetrycontract.HubAnalyticsStateRevoked &&
+			(in.HubAnalytics.StatsFailed ||
+				(in.HubAnalytics.PendingBytes != nil && *in.HubAnalytics.PendingBytes > 0) ||
+				(in.HubAnalytics.Held != nil && *in.HubAnalytics.Held))
+		if residual > 0 || in.Queue.Records > 0 || pending || hubPending {
 			ev.FinalFlushOutcome = telemetrycontract.FinalFlushNotDrained
 		}
 	}
@@ -327,6 +353,18 @@ func lossIndicated(in healthInputs) bool {
 		a.CorruptIntents > 0 || a.Invalid > 0) {
 		return true
 	}
+	if ha := in.HubAnalytics; ha != nil {
+		if ha.DeadLetters > 0 {
+			return true
+		}
+		if !ha.StatsFailed {
+			if (ha.DeadLettersTotal != nil && *ha.DeadLettersTotal > 0) ||
+				(ha.OverflowTotal != nil && *ha.OverflowTotal > 0) ||
+				(ha.AppendFailedTotal != nil && *ha.AppendFailedTotal > 0) {
+				return true
+			}
+		}
+	}
 	for _, s := range []DeliverySnapshot{in.Metrics, in.Logs} {
 		if s.Rejected > 0 || s.Dropped > 0 || s.Unconfirmed > 0 {
 			return true
@@ -338,7 +376,8 @@ func lossIndicated(in healthInputs) bool {
 // countingSend wraps the analytics send function and counts retries: a
 // send of the same bytes as the immediately preceding failed send.
 type countingSend struct {
-	send AnalyticsSendFunc
+	send      AnalyticsSendFunc
+	batchSend AnalyticsBatchSendFunc
 
 	mu         sync.Mutex
 	lastFailed [sha256.Size]byte
@@ -347,6 +386,10 @@ type countingSend struct {
 }
 
 func newCountingSend(send AnalyticsSendFunc) *countingSend { return &countingSend{send: send} }
+
+func newCountingBatchSend(send AnalyticsBatchSendFunc) *countingSend {
+	return &countingSend{batchSend: send}
+}
 
 // Send implements AnalyticsSendFunc.
 func (c *countingSend) Send(ctx context.Context, line []byte) error {
@@ -361,6 +404,27 @@ func (c *countingSend) Send(ctx context.Context, line []byte) error {
 	c.hasFailed, c.lastFailed = err != nil, sum
 	c.mu.Unlock()
 	return err
+}
+
+// SendBatch implements AnalyticsBatchSendFunc, counting batch retries by
+// hashing the first line of each batch.
+func (c *countingSend) SendBatch(ctx context.Context, lines [][]byte) (BatchSendOutcome, error) {
+	var sum [sha256.Size]byte
+	if len(lines) > 0 {
+		sum = sha256.Sum256(lines[0])
+		c.mu.Lock()
+		if c.hasFailed && sum == c.lastFailed {
+			c.retries.Add(1)
+		}
+		c.mu.Unlock()
+	}
+	out, err := c.batchSend(ctx, lines)
+	if len(lines) > 0 {
+		c.mu.Lock()
+		c.hasFailed, c.lastFailed = err != nil, sum
+		c.mu.Unlock()
+	}
+	return out, err
 }
 
 // Retries returns the retry count. Safe on nil.
@@ -415,10 +479,11 @@ type healthEmitter struct {
 // analyticsHandles are the analytics objects the health snapshot reads,
 // captured once at start so later lifecycle changes cannot race them.
 type analyticsHandles struct {
-	native         *UsageAnalytics
-	drainer        *AnalyticsDrainer
-	send           *countingSend
-	disabledReason string
+	native          *UsageAnalytics
+	drainer         *AnalyticsDrainer
+	send            *countingSend
+	disabledReason  string
+	hubOutboxFailed bool
 }
 
 // counters builds the analytics fields from WP2's typed accessors only:
@@ -504,6 +569,8 @@ func outboxSubject(ledger OutboxLedger, observed, verifiedBefore, verifiedAfter 
 		PinnedHubID:           ledger.PinnedHubID,
 		HubMismatchTotal:      ledger.HubMismatchTotal,
 		RelocatedRefusedTotal: ledger.RelocatedRefusedTotal,
+		RelocatedUndelivered:  ledger.RelocatedUndelivered,
+		RelocatedHubCount:     ledger.RelocatedHubCount,
 	}
 	switch {
 	case ledger.RelocatedHubID != "":
@@ -725,8 +792,12 @@ func (p *Pipeline) healthSnapshotInputs(trigger string) healthInputs {
 	h := &p.health
 	h.mu.Lock()
 	h.seq++
+	nowFn := h.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	in := healthInputs{
-		Now:                  h.now(),
+		Now:                  nowFn(),
 		PipelineRunID:        h.runID,
 		Seq:                  h.seq,
 		Trigger:              trigger,
@@ -753,7 +824,16 @@ func (p *Pipeline) healthSnapshotInputs(trigger string) healthInputs {
 	} else if d := p.usageDeriver.Load(); d != nil {
 		usage, nativeActive = d.Diagnostics(), len(d.rules) > 0
 	}
-	in.Usage = deriveUsageCollection(sel, in.Harness, nativeActive, len(rulesForHarness(in.Harness)) > 0)
+	sourceActive := nativeActive
+	if sel.Source == telemetrycontract.UsageSourceSQLiteNative {
+		sourceActive = p.agyTailer.Load() != nil || p.agyActiveAtStop.Load()
+	}
+	in.Usage = deriveUsageCollection(sel, in.Harness, sourceActive, len(rulesForHarness(in.Harness)) > 0)
+	if in.Usage.State == telemetrycontract.UsageCollectionEnabled &&
+		in.Usage.Source == telemetrycontract.UsageSourceSQLiteNative &&
+		p.schemaDriftDetected() {
+		in.Usage.Capabilities = []string{telemetrycontract.UsageCapabilityCalls}
+	}
 	in.SourceOrigin = sel.Origin
 	if !sel.Settled && nativeActive {
 		in.SourceOrigin = telemetrycontract.UsageSourceOriginRuntimeEnv
@@ -773,6 +853,9 @@ func (p *Pipeline) healthSnapshotInputs(trigger string) healthInputs {
 		// A failing producer (outbox unavailable) still counts the usage
 		// events it could not write: that is loss evidence (loss_indicated).
 		in.DisabledProducerInvalid = handles.native.Invalid()
+	}
+	if ha, ok := handles.hubCounters(in.Now); ok {
+		in.HubAnalytics = ha
 	}
 	d := p.Diagnostics()
 	in.Metrics, in.Logs = d["metrics"], d["logs"]
@@ -914,6 +997,117 @@ func (p *Pipeline) AnalyticsDiagnostics() (counters telemetrycontract.HealthAnal
 	return handles.counters(time.Now()), true, ""
 }
 
+// HubAnalyticsDiagnostics returns the Hub usage sink's health, backlog,
+// dead-letter counters, and last successful drain timestamp (including one
+// ledger read on the Hub outbox), or ok=false when the Hub sink is not
+// configured.
+func (p *Pipeline) HubAnalyticsDiagnostics() (telemetrycontract.HealthHubAnalytics, bool) {
+	if p == nil {
+		return telemetrycontract.HealthHubAnalytics{}, false
+	}
+	h := &p.health
+	h.mu.Lock()
+	handles := h.analyticsHandles
+	h.mu.Unlock()
+	ha, ok := handles.hubCounters(time.Now())
+	if !ok || ha == nil {
+		return telemetrycontract.HealthHubAnalytics{}, false
+	}
+	return *ha, true
+}
+
+// hubCounters reads the Hub usage sink's state, in-memory counters, and one
+// locked ledger snapshot. Returns (nil, false) when the Hub sink is not
+// configured.
+func (h analyticsHandles) hubCounters(now time.Time) (*telemetrycontract.HealthHubAnalytics, bool) {
+	state := h.drainer.HubState()
+	if state == "" && !h.hubOutboxFailed {
+		return nil, false
+	}
+	if h.hubOutboxFailed {
+		return &telemetrycontract.HealthHubAnalytics{
+			State:       telemetrycontract.HubAnalyticsStateDegraded,
+			StatsFailed: true,
+		}, true
+	}
+	outbox := h.drainer.HubOutbox()
+	if outbox == nil {
+		return &telemetrycontract.HealthHubAnalytics{
+			State:       state,
+			StatsFailed: true,
+		}, true
+	}
+	s := outbox.MemoryStats()
+	ha := &telemetrycontract.HealthHubAnalytics{
+		State:          state,
+		Delivered:      s.Delivered,
+		SendFailures:   s.SendFailures,
+		DeadLetters:    s.DeadLetters,
+		RetryBackoffMs: h.drainer.HubBackoff().Milliseconds(),
+	}
+	if last := h.drainer.LastHubDrain(); !last.IsZero() {
+		ha.LastDrainAt = telemetrycontract.FormatTS(last)
+	}
+	ledger, err := outbox.LedgerSnapshot()
+	if err != nil {
+		ha.StatsFailed = true
+		return ha, true
+	}
+	pending, retained := ledger.PendingBytes, ledger.RetainedBytes
+	deadTotal, overflowTotal, appendFailedTotal := ledger.DeadLettersTotal, ledger.OverflowTotal, ledger.AppendFailedTotal
+	relocUndelivered, relocHubCount := ledger.RelocatedUndelivered, ledger.RelocatedHubCount
+	held := ledger.Held
+	ha.PendingBytes = &pending
+	ha.RetainedBytes = &retained
+	ha.Held = &held
+	ha.DeadLettersTotal = &deadTotal
+	ha.OverflowTotal = &overflowTotal
+	ha.AppendFailedTotal = &appendFailedTotal
+	ha.RelocatedUndelivered = &relocUndelivered
+	ha.RelocatedHubCount = &relocHubCount
+	if ledger.PendingBytes > 0 && !ledger.OldestPending.IsZero() {
+		age := now.Sub(ledger.OldestPending).Milliseconds()
+		if age < 0 {
+			age = 0
+		}
+		ha.OldestPendingFileAgeMs = &age
+	}
+	return ha, true
+}
+
+// hubAnalyticsMemory is the in-memory Hub analytics view (no outbox lock),
+// for inline diagnostic snapshots.
+type hubAnalyticsMemory struct {
+	State          string
+	LastDrainAt    string
+	Delivered      int64
+	SendFailures   int64
+	DeadLetters    int64
+	RetryBackoffMs int64
+}
+
+func (h analyticsHandles) hubMemory() (hubAnalyticsMemory, bool) {
+	state := h.drainer.HubState()
+	if state == "" && !h.hubOutboxFailed {
+		return hubAnalyticsMemory{}, false
+	}
+	if h.hubOutboxFailed {
+		return hubAnalyticsMemory{State: telemetrycontract.HubAnalyticsStateDegraded}, true
+	}
+	m := hubAnalyticsMemory{
+		State:          state,
+		RetryBackoffMs: h.drainer.HubBackoff().Milliseconds(),
+	}
+	if last := h.drainer.LastHubDrain(); !last.IsZero() {
+		m.LastDrainAt = telemetrycontract.FormatTS(last)
+	}
+	if outbox := h.drainer.HubOutbox(); outbox != nil {
+		s := outbox.MemoryStats()
+		m.Delivered, m.SendFailures, m.DeadLetters = s.Delivered, s.SendFailures, s.DeadLetters
+	}
+	return m, true
+}
+
 // analyticsMemory is the in-memory analytics counter set (no disk values),
 // for local diagnostics only. It is a separate type from
 // HealthAnalyticsCounters so that it can never be serialized into a health
@@ -978,7 +1172,13 @@ func (p *Pipeline) metricRejectReasons(limit int) string {
 
 // handles returns the analytics objects the health snapshot reads.
 func (a *analyticsState) handles() analyticsHandles {
-	return analyticsHandles{native: a.native, drainer: a.drainer, send: a.send, disabledReason: a.disabledReason}
+	return analyticsHandles{
+		native:          a.native,
+		drainer:         a.drainer,
+		send:            a.send,
+		disabledReason:  a.disabledReason,
+		hubOutboxFailed: a.hubOutboxFailed,
+	}
 }
 
 // cachedHubID memoizes the first successful resolution. Each attempt is
@@ -1032,4 +1232,45 @@ func finalHealthBudget(ctx context.Context, now time.Time) time.Duration {
 // disabled reason was recorded.
 func (h analyticsHandles) enabled() bool {
 	return h.native != nil && h.disabledReason == ""
+}
+
+// supportedUsageSignals returns the usage signal categories this pipeline's
+// active usage source and harness can report (from usageCapabilityTable).
+// When schema drift has been latched by a live tailer, tokens are no longer
+// reported and the producer degrades to calls_only (["calls"]).
+func (p *Pipeline) supportedUsageSignals() []string {
+	if p == nil {
+		return nil
+	}
+	if p.schemaDriftDetected() {
+		return []string{"calls"}
+	}
+	p.health.mu.Lock()
+	sel := p.health.selection
+	p.health.mu.Unlock()
+
+	source := sel.Source
+	if !sel.Settled || source == "" {
+		source = os.Getenv("SCION_USAGE_SOURCE")
+	}
+	harness := os.Getenv("SCION_HARNESS")
+	if entry, ok := usageCapabilityTable[source+"/"+harness]; ok {
+		return append([]string(nil), entry.caps...)
+	}
+	return nil
+}
+
+// schemaDriftDetected reports whether any active live tailer (such as the
+// Antigravity SQLite tailer) has latched a schema drift condition.
+func (p *Pipeline) schemaDriftDetected() bool {
+	if p == nil {
+		return false
+	}
+	if p.driftLatched.Load() {
+		return true
+	}
+	if tailer := p.agyTailer.Load(); tailer != nil && tailer.SchemaDriftDetected() {
+		return true
+	}
+	return false
 }

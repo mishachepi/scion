@@ -157,10 +157,11 @@ func TestReplyRecipient_ReplyToHumanMessage_Unchanged(t *testing.T) {
 	}
 }
 
-// TestReplyRecipient_SuspendedSender_Unreachable: replying to a message from
-// an agent that is now suspended reports agent_unreachable, and does not
-// fall back to the thread default.
-func TestReplyRecipient_SuspendedSender_Unreachable(t *testing.T) {
+// TestReplyRecipient_SuspendedSender_QueuedUntilResume: replying to a message
+// from an agent that is now suspended durably queues the reply with
+// hold_kind=suspended instead of failing or falling back to the thread default
+// (ptone/scion#8363).
+func TestReplyRecipient_SuspendedSender_QueuedUntilResume(t *testing.T) {
 	srv, s, wcs, proj, db := setupSendTest(t)
 	ctx := t.Context()
 	dispatcher := &brokerMockDispatcher{}
@@ -186,9 +187,8 @@ func TestReplyRecipient_SuspendedSender_Unreachable(t *testing.T) {
 	origMsgID := seedAgentMessage(t, s, proj, topicID, sender, "original message from sender")
 
 	// Suspend the sender after the original message was sent.
-	sender.Phase = "suspended"
-	if err := s.UpdateAgent(ctx, sender); err != nil {
-		t.Fatalf("UpdateAgent (suspend): %v", err)
+	if err := s.UpdateAgentStatus(ctx, sender.ID, store.AgentStatusUpdate{Phase: "suspended"}); err != nil {
+		t.Fatalf("UpdateAgentStatus (suspend): %v", err)
 	}
 
 	body := map[string]string{"content": "replying to you", "reply_to_id": origMsgID}
@@ -201,11 +201,22 @@ func TestReplyRecipient_SuspendedSender_Unreachable(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("decode response: %v (body=%s)", err, rec.Body.String())
 	}
-	if resp["dispatchState"] != "failed" {
-		t.Fatalf("expected dispatchState=failed, got %v", resp)
+	if resp["dispatchState"] != string(store.MessageDispatchAwaitingSession) {
+		t.Fatalf("expected dispatchState=%s, got %v", store.MessageDispatchAwaitingSession, resp)
 	}
-	if resp["dispatchFailureCode"] != dispatchFailureCodeAgentUnreachable {
-		t.Fatalf("expected dispatchFailureCode=%q, got %v", dispatchFailureCodeAgentUnreachable, resp)
+	if msgID, ok := resp["id"].(string); !ok || msgID == "" {
+		t.Fatalf("expected non-empty message id, got %v", resp)
+	} else {
+		stored, err := s.GetMessage(ctx, msgID)
+		if err != nil {
+			t.Fatalf("GetMessage(%s): %v", msgID, err)
+		}
+		if stored.DispatchState != store.MessageDispatchAwaitingSession {
+			t.Fatalf("expected stored dispatch_state=%s, got %s", store.MessageDispatchAwaitingSession, stored.DispatchState)
+		}
+		if stored.HoldKind != store.MessageHoldKindSuspended {
+			t.Fatalf("expected stored hold_kind=%s, got %s", store.MessageHoldKindSuspended, stored.HoldKind)
+		}
 	}
 	if len(dispatcher.getMessages()) != 0 {
 		t.Fatalf("expected zero dispatches, got %d", len(dispatcher.getMessages()))
@@ -241,17 +252,14 @@ func TestReplyRecipient_DeletedSender_Unreachable(t *testing.T) {
 	origMsgID := seedAgentMessage(t, s, proj, topicID, sender, "original message from sender")
 
 	// Soft-delete the sender after the original message was sent.
-	sender.DeletedAt = time.Now()
-	if err := s.UpdateAgent(ctx, sender); err != nil {
-		t.Fatalf("UpdateAgent (delete): %v", err)
-	}
+	markAgentSoftDeletedAt(t, ctx, s, sender.ID, time.Now())
 
 	// Wire a real ChannelEventPublisher and subscribe to the project chat SSE
 	// subject before posting so we verify the published event carries the
 	// deleted failure reason and code as well.
 	pub := NewChannelEventPublisher()
 	t.Cleanup(pub.Close)
-	srv.events = pub
+	srv.SetEventPublisher(pub)
 	sseCh, sseUnsub := pub.Subscribe("project." + proj.ID + ".chat.message")
 	defer sseUnsub()
 
@@ -498,7 +506,7 @@ func TestReplyRecipient_HardDeletedSender_Unreachable(t *testing.T) {
 	// deleted failure reason and code as well.
 	pub := NewChannelEventPublisher()
 	t.Cleanup(pub.Close)
-	srv.events = pub
+	srv.SetEventPublisher(pub)
 	sseCh, sseUnsub := pub.Subscribe("project." + proj.ID + ".chat.message")
 	defer sseUnsub()
 
@@ -697,10 +705,7 @@ func TestReplyRecipient_SoftDeletedForeignProjectSender_FallsThroughToDefault(t 
 
 	// Soft-delete the foreign sender after the original message was sent, so
 	// resolveReplyTarget's soft-deleted branch (not the live branch) applies.
-	foreignSender.DeletedAt = time.Now()
-	if err := s.UpdateAgent(ctx, foreignSender); err != nil {
-		t.Fatalf("UpdateAgent (delete): %v", err)
-	}
+	markAgentSoftDeletedAt(t, ctx, s, foreignSender.ID, time.Now())
 
 	body := map[string]string{"content": "replying to you", "reply_to_id": origMsgID}
 	rec := doRequest(t, srv, http.MethodPost, "/api/v1/chat/conversations/"+topicID+"/messages", body)
@@ -773,10 +778,7 @@ func TestReplyRecipient_EmptyProjectID_SoftDeletedForeignSender_NotDispatched(t 
 
 	// Soft-delete the foreign sender after the original message was sent, so
 	// resolveReplyTarget's soft-deleted branch (not the live branch) applies.
-	foreignSender.DeletedAt = time.Now()
-	if err := s.UpdateAgent(ctx, foreignSender); err != nil {
-		t.Fatalf("UpdateAgent (delete): %v", err)
-	}
+	markAgentSoftDeletedAt(t, ctx, s, foreignSender.ID, time.Now())
 
 	body := map[string]string{"content": "replying to you", "reply_to_id": origMsgID}
 	rec := doRequest(t, srv, http.MethodPost, "/api/v1/chat/conversations/"+dmKey+"/messages", body)

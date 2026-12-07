@@ -118,32 +118,6 @@ func TestGroupMessage_CarriesMessageIDAndGatesNonRunningMember(t *testing.T) {
 	assert.Contains(t, stoppedResult.Error, "stopped")
 }
 
-func TestBroadcastDirect_CarriesPerAgentMessageID(t *testing.T) {
-	srv, s := testServer(t)
-	projectID, agents := setupGroupTest(t, s, "1839-bcast", map[string]string{
-		"bcast-a": string(state.PhaseRunning),
-		"bcast-b": string(state.PhaseRunning),
-	})
-	dispatcher := &brokerMockDispatcher{}
-	srv.SetDispatcher(dispatcher)
-
-	rec := doRequest(t, srv, http.MethodPost, fmt.Sprintf("/api/v1/projects/%s/broadcast", projectID), map[string]interface{}{
-		"structured_message": &messages.StructuredMessage{
-			Sender: "user:test", Msg: "hello all", Type: messages.TypeInstruction,
-		},
-	})
-	require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
-
-	for slug, a := range agents {
-		rows := rowsByAgent(t, s, a.ID)
-		require.Len(t, rows, 1, slug)
-		got := mockDispatchesTo(dispatcher, slug)
-		require.Len(t, got, 1, slug)
-		assert.Equal(t, rows[0].ID, got[0].messageID,
-			"broadcast dispatch to %s must carry its persisted message ID", slug)
-	}
-}
-
 func TestProcessMentions_CarriesMessageID(t *testing.T) {
 	srv, s := testServer(t)
 	_, agents := setupGroupTest(t, s, "1839-mention", map[string]string{
@@ -165,7 +139,7 @@ func TestProcessMentions_CarriesMessageID(t *testing.T) {
 	}
 	ctx := contextWithIdentity(context.Background(),
 		NewAuthenticatedUser(tid("user-tester"), "tester@example.com", "Tester", "admin", "web"))
-	results := srv.processMentions(ctx, []string{"mention-target"}, primary, orig, "", "")
+	results := srv.processMentions(ctx, []string{"mention-target"}, primary, orig, "")
 	require.Len(t, results, 1)
 	require.Equal(t, "delivered", results[0].Status, "%+v", results[0])
 
@@ -226,16 +200,14 @@ func TestGroupMessage_SuspendedMemberGetsGroupSpecificReason(t *testing.T) {
 	assert.Equal(t, 1, resp.Delivered)
 
 	res := groupResult(t, resp, "agent:grp-suspended")
-	assert.Equal(t, "failed", res.Status)
-	assert.Contains(t, res.Error, "group messages do not wake agents")
-	assert.Contains(t, res.Error, "--wake")
+	assert.Equal(t, "held", res.Status)
+	assert.Empty(t, res.Error)
 
 	assert.Empty(t, mockDispatchesTo(dispatcher, "grp-suspended"))
 	rows := rowsByAgent(t, s, agents["grp-suspended"].ID)
 	require.Len(t, rows, 1)
-	assert.Equal(t, store.MessageDispatchFailed, rows[0].DispatchState)
-	require.NotNil(t, rows[0].DispatchFailureReason)
-	assert.Equal(t, res.Error, *rows[0].DispatchFailureReason)
+	assert.Equal(t, store.MessageDispatchAwaitingSession, rows[0].DispatchState)
+	assert.Equal(t, store.MessageHoldKindSuspended, rows[0].HoldKind)
 
 	// Direct sends keep the generic reason.
 	assert.NotContains(t, validateAgentDeliverable(agents["grp-suspended"]).Message, "group messages")

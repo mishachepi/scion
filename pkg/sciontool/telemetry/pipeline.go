@@ -18,12 +18,14 @@ import (
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/log"
+	"github.com/GoogleCloudPlatform/scion/pkg/telemetrycontract"
 	"go.opentelemetry.io/otel/attribute"
 	otelmetric "go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/metric/noop"
 	colmetricpb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
 	metricpb "go.opentelemetry.io/proto/otlp/metrics/v1"
+	resourcepb "go.opentelemetry.io/proto/otlp/resource/v1"
 	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/grpc/codes"
@@ -39,7 +41,47 @@ const metricFlushInterval = 15 * time.Second
 const (
 	metricMaxAttempts = 20
 	metricMaxAge      = 5 * time.Minute
+
+	// Each async span/log export queue owns at most a quarter of the shared
+	// admissionBudget (entries, records and bytes, including the batch in
+	// flight), so one stalled signal leaves headroom for metrics and the
+	// sibling signal instead of exhausting the whole budget.
+	asyncExportQueueEntries = maxRetainedEntries / 4
+	asyncExportQueueRecords = maxRetainedRecords / 4
+	asyncExportQueueBytes   = maxRetainedBytes / 4
+	asyncExportTimeout      = intakeDeadline
+	// asyncExportMaxAge drops queued batches that waited longer than this
+	// behind a stalled backend, mirroring metricMaxAge.
+	asyncExportMaxAge = metricMaxAge
+	// asyncExportStopBudget caps the share of the Stop deadline spent
+	// draining span/log queues (at most half of the remaining time); the
+	// drain runs concurrently with the final metric flush.
+	asyncExportStopBudget = 5 * time.Second
+	// asyncExportCancelGrace bounds how long Stop waits for workers to unwind
+	// after their export context is canceled. A worker blocked in a call that
+	// ignores its context (Cloud Logging Logger.Flush) leaves Stop incomplete.
+	asyncExportCancelGrace = 200 * time.Millisecond
 )
+
+type spanExportItem struct {
+	spans      []*tracepb.ResourceSpans
+	bytes      int
+	count      int
+	enqueuedAt time.Time
+}
+
+type logExportItem struct {
+	logs       []*logspb.ResourceLogs
+	bytes      int
+	count      int
+	enqueuedAt time.Time
+}
+
+// asyncQueueUsage is one async export queue's share of admissionBudget,
+// counting queued batches and the batch in flight. Guarded by asyncExportMu.
+type asyncQueueUsage struct {
+	bytes, records, entries int
+}
 
 type metricAdmission struct {
 	bytes, records int
@@ -52,28 +94,48 @@ type Pipeline struct {
 	config *Config
 	// loopbackConfig is a copy of config whose GRPCPort/HTTPPort are the
 	// ports the receiver actually bound (they differ when config asks for
-	// port 0). Set by Start once the receiver listens; config itself is
-	// never mutated so a restart re-binds against the configured ports.
-	loopbackConfig   atomic.Pointer[Config]
-	receiver         *Receiver
-	exporter         *CloudExporter
-	policy           *receiverPolicy
-	mu               sync.Mutex
-	running          bool
-	shutdownErr      error        // preserves a completed one-shot SDK shutdown failure
-	deliveryState    atomic.Value // string; readable without taking the lifecycle mutex
-	diagnosticMu     sync.Mutex
-	diagnosticLast   time.Time
-	diagnosticCancel context.CancelFunc
-	diagnosticDone   chan struct{}
-	healthCancel     context.CancelFunc
-	exportErrors     otelmetric.Int64Counter
-	meter            otelmetric.Meter
-	retryConfig      RetryConfig
-	usageDeriver     atomic.Pointer[UsageDeriver]
-	analytics        analyticsState // agent.usage outbox + drainer (analytics_drainer.go)
-	health           healthEmitter  // telemetry.health events (health.go)
-	sessionUsageSink atomic.Pointer[SessionUsageSink]
+	// port 0). Set by Start once the receiver listens; config's ports are
+	// never mutated so a restart re-binds against the configured ports
+	// (Start may clear config.CloudEnabled when cloud export is disabled
+	// or degraded).
+	loopbackConfig     atomic.Pointer[Config]
+	nativeMeteringOnly atomic.Bool // when true, native harness logs/metrics/spans are never forwarded to the cloud exporter
+	receiver           *Receiver
+	exporter           *CloudExporter
+	policy             *receiverPolicy
+	mu                 sync.Mutex
+	running            bool
+	cloudInitDegraded  bool         // true when cloud export failed/misconfigured at Start while Hub usage sink kept the pipeline running
+	shutdownErr        error        // preserves a completed one-shot SDK shutdown failure
+	deliveryState      atomic.Value // string; readable without taking the lifecycle mutex
+	diagnosticMu       sync.Mutex
+	diagnosticLast     time.Time
+	diagnosticCancel   context.CancelFunc
+	diagnosticDone     chan struct{}
+	healthCancel       context.CancelFunc
+	exportErrors       otelmetric.Int64Counter
+	meter              otelmetric.Meter
+	retryConfig        RetryConfig
+	usageDeriver       atomic.Pointer[UsageDeriver]
+	agyTailer          atomic.Pointer[AntigravitySQLiteTailer]
+	agyDetectVersion   func(context.Context) (string, error) // optional override for tests; nil uses detectAgyVersionManaged
+	agyActiveAtStop    atomic.Bool                           // preserved across Pipeline.Stop so emitFinalHealth still reports sqlite_native enabled
+	driftLatched       atomic.Bool                           // preserved across Pipeline.Stop after agyTailer is swapped nil
+	analytics          analyticsState                        // agent.usage outbox + drainer (analytics_drainer.go)
+	health             healthEmitter                         // telemetry.health events (health.go)
+	sessionUsageSink   atomic.Pointer[SessionUsageSink]
+	// suppressDirectOTel is true when the Hub usage sink is active and the Hub
+	// advertised suppress_direct_otel=true (Tokenomics P2.2 D3). When true,
+	// handleMetrics strips gen_ai.api.calls and scion.usage.tokens before
+	// direct export while leaving traces, logs, non-canonical metrics, and raw
+	// native metrics policy unchanged.
+	// suppressMu serializes suppression flips (flush-then-flip) against
+	// UsageDeriver's in-memory recordAnalytics+record pair so increments
+	// derived under one decision are flushed through handleMetrics before the
+	// flag swaps. handleMetrics and any path reachable from a flushed
+	// canonical-counter batch must NEVER acquire suppressMu.
+	suppressMu         sync.RWMutex
+	suppressDirectOTel atomic.Bool
 	// apiOutcomeObserver receives model API outcomes (api_outcome.go).
 	apiOutcomeObserver atomic.Pointer[APIOutcomeObserver]
 	intakeMu           sync.Mutex
@@ -104,6 +166,14 @@ type Pipeline struct {
 	metricExportCnl                                                context.CancelFunc
 	metricLastFlush                                                time.Time
 	metricFlushWg                                                  sync.WaitGroup
+	asyncExportMu                                                  sync.Mutex
+	asyncExportClosed                                              bool
+	asyncExportQueueCap                                            int // optional entry-cap override for tests; 0 uses asyncExportQueueEntries
+	spanExportCh                                                   chan spanExportItem
+	logExportCh                                                    chan logExportItem
+	spanQueueUsage, logQueueUsage                                  asyncQueueUsage
+	asyncExportCnl                                                 context.CancelFunc
+	asyncExportDone                                                chan struct{} // closed when both workers exit; cleared once a Stop observes it
 	budget                                                         admissionBudget
 	spanDiagnostics, metricDiagnostics, logDiagnostics             signalDiagnostics
 	metricDirtyBytes, metricDirtyRecords, metricDirtyEntries       int
@@ -111,6 +181,64 @@ type Pipeline struct {
 	metricBatchSequence, metricPendingSequence                     uint64
 
 	authStandDown authStandDown
+}
+
+var canonicalUsageCounterMetrics = map[string]bool{
+	telemetrycontract.MetricAPICalls:    true,
+	telemetrycontract.MetricUsageTokens: true,
+}
+
+// SuppressDirectOTel reports whether direct container export of the two
+// canonical usage counters (gen_ai.api.calls, scion.usage.tokens) is currently
+// suppressed in favor of Hub OTel re-emission.
+func (p *Pipeline) SuppressDirectOTel() bool {
+	if p == nil {
+		return false
+	}
+	return p.suppressDirectOTel.Load()
+}
+
+func (p *Pipeline) withSuppressReadLock(fn func()) {
+	if p == nil {
+		fn()
+		return
+	}
+	p.suppressMu.RLock()
+	defer p.suppressMu.RUnlock()
+	fn()
+}
+
+func (p *Pipeline) setSuppressDirectOTel(suppress bool) {
+	if p == nil {
+		return
+	}
+	if p.suppressDirectOTel.Load() == suppress {
+		return
+	}
+	p.suppressMu.Lock()
+	defer p.suppressMu.Unlock()
+	if p.suppressDirectOTel.Load() == suppress {
+		return
+	}
+	// Flush-then-flip: force-flush any pending deltas in the usage deriver
+	// through handleMetrics under the OLD suppression decision before swapping
+	// the flag, so increments derived under one decision are neither stripped
+	// nor exported under the other.
+	//
+	// Deadlock invariant: handleMetrics reads suppressDirectOTel atomically
+	// and never acquires suppressMu; ProcessResourceMetrics skips
+	// usageMetricScope batches so flushed canonical counters cannot re-enter
+	// suppressMu.RLock.
+	if deriver := p.usageDeriver.Load(); deriver != nil {
+		flushCtx, cancel := context.WithTimeout(context.Background(), usageDeriverFlushTimeout)
+		if err := deriver.ForceFlush(flushCtx); err != nil {
+			deriver.recordSuppressFlushFailure()
+			log.Warn("Usage deriver flush before suppression switch failed (suppressed=%t): %v", suppress, err)
+		}
+		cancel()
+	}
+	p.suppressDirectOTel.Store(suppress)
+	log.Info("Direct container export of canonical usage counters suppressed=%t", suppress)
 }
 
 func (p *Pipeline) now() time.Time {
@@ -148,14 +276,17 @@ func NewWithConfig(config *Config) *Pipeline {
 
 // UsageActivation is the outcome of Pipeline.ActivateUsageSource. Every
 // value other than UsageActivated names the reason activation was skipped,
-// so callers can explain to operators why native usage stayed off.
+// so callers can explain to operators why pipeline-side usage collection
+// stayed off.
 type UsageActivation string
 
 const (
-	// UsageActivated means a native deriver was built and stored.
+	// UsageActivated means a native deriver or SQLite native tailer was built
+	// and started.
 	UsageActivated UsageActivation = "activated"
-	// UsageActivationNotNative means the requested source is not
-	// UsageSourceNative, so there is nothing for the receiver to do.
+	// UsageActivationNotNative means the requested source is neither
+	// UsageSourceNative nor UsageSourceSQLiteNative, so there is nothing for
+	// the pipeline to activate.
 	UsageActivationNotNative UsageActivation = "source is not native"
 	// UsageActivationRuntimeEnvPrecedence means SCION_USAGE_SOURCE is
 	// present in this process's environment (even if empty), and so wins.
@@ -164,39 +295,46 @@ const (
 	// not been started, has been stopped, or has no bound loopback config
 	// (which cannot happen once Start has succeeded).
 	UsageActivationNotRunning UsageActivation = "telemetry pipeline is not running"
-	// UsageActivationAlreadyActive means a deriver with rules is already in
-	// place and is left untouched.
+	// UsageActivationAlreadyActive means a deriver with rules or an active
+	// SQLite native tailer is already in place and is left untouched.
 	UsageActivationAlreadyActive UsageActivation = "native usage derivation is already active"
-	// UsageActivationNoHarnessRule means SCION_HARNESS has no native rule.
+	// UsageActivationNoHarnessRule means SCION_HARNESS has no matching rule
+	// for the requested usage source (no native rule, or non-antigravity for
+	// sqlite_native).
 	UsageActivationNoHarnessRule UsageActivation = "harness has no native usage rule"
+	// UsageActivationAnalyticsDisabled means sqlite_native could not start
+	// because no analytics outbox sink is active.
+	UsageActivationAnalyticsDisabled UsageActivation = "analytics outbox is not enabled"
 )
 
-// ActivateUsageSource enables native usage derivation on an already-running
-// pipeline when the usage source is selected after Start, e.g. by a
-// container-script provisioner's env overlay, which sciontool init loads only
-// after the receiver is up (ptone/scion#3391). Without this, Start's
-// environment-only check sees the source unset and the deriver stays a no-op
-// for the lifetime of the process.
+// ActivateUsageSource enables pipeline-side usage collection (the native OTLP
+// deriver for UsageSourceNative, or the Antigravity SQLite tailer for
+// UsageSourceSQLiteNative) on an already-running pipeline when the usage
+// source is selected after Start, e.g. by a container-script provisioner's env
+// overlay, which sciontool init loads only after the receiver is up
+// (ptone/scion#3391). Without this, Start's environment-only check sees the
+// source unset and pipeline-side usage collection stays off for the lifetime
+// of the process.
 //
 // It is deliberately narrow:
-//   - only UsageSourceNative activates anything; every other value
-//     (including "hooks", which the hook subprocess handles on its own) is
-//     ignored;
+//   - only UsageSourceNative and UsageSourceSQLiteNative activate anything;
+//     every other value (including "hooks", which the hook subprocess handles
+//     on its own) is ignored;
 //   - if SCION_USAGE_SOURCE is present in this process's environment, even
 //     with an empty value, it wins. This matches the additive overlay merge,
 //     which keeps any existing key for the harness child, so Start has
 //     already made the authoritative choice;
-//   - an already-active deriver is left untouched, so usage is never counted
-//     twice;
-//   - SCION_HARNESS gating still applies: a harness with no native rule stays
-//     a no-op;
+//   - an already-active deriver or tailer is left untouched, so usage is never
+//     counted twice;
+//   - SCION_HARNESS gating still applies: a harness with no matching rule (or
+//     a non-antigravity harness for sqlite_native) stays a no-op;
 //   - activation is refused before Start and after Stop (this assumes Stop
 //     completed; sciontool init activates once, before any Stop).
 //
-// It returns UsageActivated when a new deriver was stored, and otherwise the
-// reason it was skipped.
+// It returns UsageActivated when the deriver or tailer was started, and
+// otherwise the reason it was skipped.
 func (p *Pipeline) ActivateUsageSource(ctx context.Context, source string) (UsageActivation, error) {
-	if source != UsageSourceNative {
+	if source != UsageSourceNative && source != telemetrycontract.UsageSourceSQLiteNative {
 		return UsageActivationNotNative, nil
 	}
 	// Known limitation (predates ptone/scion#3391): the supervisor applies
@@ -218,6 +356,21 @@ func (p *Pipeline) ActivateUsageSource(ctx context.Context, source string) (Usag
 	if !p.running {
 		return UsageActivationNotRunning, nil
 	}
+	if source == telemetrycontract.UsageSourceSQLiteNative {
+		if os.Getenv("SCION_HARNESS") != "antigravity" {
+			return UsageActivationNoHarnessRule, nil
+		}
+		if p.agyTailer.Load() != nil {
+			return UsageActivationAlreadyActive, nil
+		}
+		if p.analytics.sqliteNative == nil {
+			return UsageActivationAnalyticsDisabled, nil
+		}
+		if err := p.startAgySQLiteTailerLocked(ctx); err != nil {
+			return "", fmt.Errorf("starting antigravity sqlite tailer: %w", err)
+		}
+		return UsageActivated, nil
+	}
 	if current := p.usageDeriver.Load(); current != nil && len(current.rules) > 0 {
 		return UsageActivationAlreadyActive, nil
 	}
@@ -232,6 +385,7 @@ func (p *Pipeline) ActivateUsageSource(ctx context.Context, source string) (Usag
 	deriver.sessionUsage = p.forwardSessionUsage
 	deriver.apiOutcome = p.forwardAPIOutcome
 	deriver.analytics = p.analytics.native
+	deriver.suppressGuard = p.withSuppressReadLock
 	if len(deriver.rules) == 0 {
 		return UsageActivationNoHarnessRule, nil
 	}
@@ -241,6 +395,58 @@ func (p *Pipeline) ActivateUsageSource(ctx context.Context, source string) (Usag
 	// in-flight request that loaded the old no-op deriver derives nothing.
 	p.usageDeriver.Store(deriver)
 	return UsageActivated, nil
+}
+
+// SetAgyVersionDetector overrides the agy binary version detector used when
+// this pipeline starts its Antigravity SQLite tailer. Intended for tests that
+// run without a system-installed agy binary; nil restores the default managed
+// detector (detectAgyVersionManaged).
+func (p *Pipeline) SetAgyVersionDetector(fn func(context.Context) (string, error)) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.agyDetectVersion = fn
+	p.mu.Unlock()
+}
+
+// startAgySQLiteTailerLocked starts the Antigravity local SQLite usage tailer
+// whenever an analytics sink (Hub usage outbox and/or GCP analytics) is active.
+// Neither nativeMeteringOnly nor cloudInitDegraded blocks it:
+//   - nativeMeteringOnly only suppresses forwarding non-sciontool OTLP signals
+//     to the cloud exporter; the SQLite tailer emits only sciontool's own
+//     agent.usage metering events, which are intended to flow under metering
+//     policy.
+//   - cloudInitDegraded means cloud export failed/was misconfigured at Start
+//     while the Hub usage sink kept the pipeline running; Hub-only metering
+//     (including sqlite_native) intentionally continues operating while
+//     deliveryState remains "degraded".
+func (p *Pipeline) startAgySQLiteTailerLocked(ctx context.Context) error {
+	if p.analytics.sqliteNative == nil {
+		log.Debug("Antigravity SQLite tailer not started: analytics outbox is disabled")
+		return nil
+	}
+	agentHome := p.analytics.agentHome
+	if agentHome == "" {
+		agentHome, _ = os.UserHomeDir()
+	}
+	hasCloudExporter := p.exporter != nil
+	tailer := NewAntigravitySQLiteTailer(AntigravitySQLiteConfig{
+		AgentHome:      agentHome,
+		WakeOwner:      p.analytics.owner,
+		Analytics:      p.analytics.sqliteNative,
+		LoopbackConfig: p.loopbackConfig.Load(),
+		DetectVersion:  p.agyDetectVersion,
+		OTelExportActive: func() bool {
+			return hasCloudExporter && !p.SuppressDirectOTel()
+		},
+		SessionUsage: p.forwardSessionUsage,
+	})
+	if err := tailer.Start(ctx); err != nil {
+		return err
+	}
+	p.agyTailer.Store(tailer)
+	return nil
 }
 
 // Start starts the telemetry pipeline.
@@ -279,6 +485,7 @@ func (p *Pipeline) Start(ctx context.Context) error {
 		)
 	}
 
+	cloudInitDegraded := false
 	// Create cloud exporter if configured
 	if p.config.IsCloudConfigured() {
 		// Log credential source for diagnostics. ADC (Application Default
@@ -298,13 +505,26 @@ func (p *Pipeline) Start(ctx context.Context) error {
 
 		exporter, err := NewCloudExporter(ctx, p.config)
 		if err != nil {
-			p.deliveryState.Store("failed")
-			p.logDeliverySnapshot(true)
-			return fmt.Errorf("failed to create cloud exporter: %w", err)
+			if p.analytics.hubSinkCfg != nil {
+				// Hub usage metering must not depend on the cloud exporter starting:
+				// disable cloud export, surface degraded delivery state in telemetry
+				// health/diagnostics, and continue starting the Hub usage sink,
+				// outbox, and loopback receiver.
+				cloudInitDegraded = true
+				p.config.CloudEnabled = false
+				slog.Error("telemetry cloud exporter failed to start; continuing with Hub usage metering only",
+					"error", err,
+					"provider", p.config.CloudProvider,
+					"delivery_state", "degraded",
+				)
+			} else {
+				p.deliveryState.Store("failed")
+				p.logDeliverySnapshot(true)
+				return fmt.Errorf("failed to create cloud exporter: %w", err)
+			}
 		} else {
 			p.exporter = exporter
 			p.attachGCPAsyncLogErrorHook(exporter.gcpExporter)
-			p.analytics.start(ctx, exporter.gcpExporter)
 			mode := "OTLP"
 			if p.config.IsGCP() {
 				mode = "GCP-native"
@@ -328,14 +548,33 @@ func (p *Pipeline) Start(ctx context.Context) error {
 				"provider", p.config.CloudProvider,
 			)
 		case p.config.CloudEnabled && p.config.CloudEnabledExplicit:
-			// Cloud export was asked for explicitly but has nowhere to go:
-			// a real misconfiguration, so the pipeline refuses to start.
-			p.deliveryState.Store("failed")
-			p.logDeliverySnapshot(true)
-			if p.config.IsGCP() && p.config.ProjectID == "" {
-				slog.Warn("telemetry cloud export disabled — GCP mode requires a project ID", "env_checked", EnvProjectID)
+			if p.analytics.hubSinkCfg != nil {
+				// Cloud export was asked for explicitly without a destination,
+				// but Hub usage metering is active: surface the misconfiguration
+				// via degraded delivery state and continue running the Hub sink
+				// and loopback receiver.
+				cloudInitDegraded = true
+				p.config.CloudEnabled = false
+				if p.config.IsGCP() && p.config.ProjectID == "" {
+					slog.Warn("telemetry cloud export disabled — GCP mode requires a project ID; continuing with Hub usage metering only",
+						"env_checked", EnvProjectID,
+						"delivery_state", "degraded",
+					)
+				} else {
+					slog.Warn("telemetry cloud export explicitly enabled without a configured destination; continuing with Hub usage metering only",
+						"delivery_state", "degraded",
+					)
+				}
+			} else {
+				// Cloud export was asked for explicitly but has nowhere to go:
+				// a real misconfiguration, so the pipeline refuses to start.
+				p.deliveryState.Store("failed")
+				p.logDeliverySnapshot(true)
+				if p.config.IsGCP() && p.config.ProjectID == "" {
+					slog.Warn("telemetry cloud export disabled — GCP mode requires a project ID", "env_checked", EnvProjectID)
+				}
+				return fmt.Errorf("cloud telemetry enabled but destination is not configured")
 			}
-			return fmt.Errorf("cloud telemetry enabled but destination is not configured")
 		case p.config.CloudEnabled:
 			// Cloud export is on only by default and no destination is
 			// configured: leave it off and run the local pipeline, the
@@ -355,6 +594,25 @@ func (p *Pipeline) Start(ctx context.Context) error {
 		}
 	}
 
+	// Start analytics outbox/drainer whenever either the Hub usage sink or a
+	// GCP exporter is active.
+	var gcpExporter *GCPExporter
+	if p.exporter != nil {
+		gcpExporter = p.exporter.gcpExporter
+	}
+	p.analytics.supportedSignals = p.supportedUsageSignals
+	p.analytics.onSuppressChanged = p.setSuppressDirectOTel
+	p.analytics.isSuppressed = p.SuppressDirectOTel
+	p.analytics.schemaDrift = p.schemaDriftDetected
+	p.analytics.start(ctx, gcpExporter)
+
+	// Start asynchronous span and log export workers before opening intake so
+	// loopback callers (including short-lived hook commands bounded by
+	// HookExportTimeout) are never coupled to remote cloud RPC latency.
+	if p.exporter != nil {
+		p.startAsyncExporters()
+	}
+
 	// Create receiver with span and metric handlers
 	p.intakeMu.Lock()
 	p.intakeClosed = false
@@ -366,6 +624,7 @@ func (p *Pipeline) Start(ctx context.Context) error {
 	if err := p.receiver.Start(ctx); err != nil {
 		p.deliveryState.Store("failed")
 		p.logDeliverySnapshot(true)
+		p.drainAsyncExports(ctx)
 		p.analytics.stop(ctx)
 		if p.exporter != nil {
 			_ = p.exporter.Shutdown(ctx)
@@ -398,16 +657,25 @@ func (p *Pipeline) Start(ctx context.Context) error {
 		deriver.sessionUsage = p.forwardSessionUsage
 		deriver.apiOutcome = p.forwardAPIOutcome
 		deriver.analytics = p.analytics.native
+		deriver.suppressGuard = p.withSuppressReadLock
 		p.usageDeriver.Store(deriver)
 	}
 
+	p.cloudInitDegraded = cloudInitDegraded
+	p.agyActiveAtStop.Store(false)
+	p.driftLatched.Store(false)
 	p.running = true
-	p.deliveryState.Store("running")
-	p.startDiagnosticSnapshots(ctx)
-	var gcpExporter *GCPExporter
-	if p.exporter != nil {
-		gcpExporter = p.exporter.gcpExporter
+	if os.Getenv("SCION_HARNESS") == "antigravity" && os.Getenv("SCION_USAGE_SOURCE") == telemetrycontract.UsageSourceSQLiteNative {
+		if err := p.startAgySQLiteTailerLocked(ctx); err != nil {
+			log.Error("Failed to start antigravity SQLite tailer: %v", err)
+		}
 	}
+	if cloudInitDegraded {
+		p.deliveryState.Store("degraded")
+	} else {
+		p.deliveryState.Store("running")
+	}
+	p.startDiagnosticSnapshots(ctx)
 	p.startHealth(ctx, gcpExporter, p.analytics.handles())
 	// After startHealth, so the first snapshot shows this run's analytics.
 	p.logDeliverySnapshot(true)
@@ -431,6 +699,29 @@ func (p *Pipeline) Start(ctx context.Context) error {
 	log.Info("Telemetry pipeline started (gRPC: %d, HTTP: %d)", grpcPort, httpPort)
 
 	return nil
+}
+
+// FlushSQLiteUsage runs a bounded synchronous final poll and shutdown of the
+// Antigravity SQLite tailer (if active) ahead of Pipeline.Stop, so any final
+// DB rows flushed as the harness exited reach the SessionUsageSink before the
+// init shutdown backstop reports the open session. Safe to call when p is nil
+// or no SQLite tailer is active; idempotent with Pipeline.Stop (which swaps
+// agyTailer to nil and preserves agyActiveAtStop / driftLatched).
+func (p *Pipeline) FlushSQLiteUsage(ctx context.Context) {
+	if p == nil {
+		return
+	}
+	if tailer := p.agyTailer.Swap(nil); tailer != nil {
+		p.agyActiveAtStop.Store(true)
+		pollCtx, cancel := context.WithTimeout(ctx, usageDeriverFlushTimeout)
+		defer cancel()
+		if err := tailer.Stop(pollCtx); err != nil && !errors.Is(err, context.Canceled) {
+			log.Debug("Antigravity SQLite tailer shutdown error: %v", err)
+		}
+		if tailer.SchemaDriftDetected() {
+			p.driftLatched.Store(true)
+		}
+	}
 }
 
 // Stop stops the telemetry pipeline.
@@ -467,6 +758,13 @@ func (p *Pipeline) Stop(ctx context.Context) error {
 		cancel()
 		p.captureFinalUsage(deriver)
 	}
+	// Shut the Antigravity SQLite tailer down before intake/receiver close so
+	// its final PollOnce appends any last DB rows to the still-open analytics
+	// outbox AND flushes any buffered scion.usage.tokens increments over
+	// loopback into the still-open receiver before flushMetricsOnStop runs.
+	// Capture active status and drift latch before clearing agyTailer so the
+	// final health event and heartbeat remain accurate.
+	p.FlushSQLiteUsage(ctx)
 
 	var errs []error
 	intakeDone := p.closeIntake()
@@ -539,7 +837,17 @@ func (p *Pipeline) Stop(ctx context.Context) error {
 			}
 		}
 	}
+	// Drain the span/log export queues concurrently with the final metric
+	// flush (their exporters and state are independent). The drain gets a
+	// capped share of ctx so stalled span/log backends cannot starve metrics,
+	// the analytics drain, final health or exporter shutdown.
+	drainCtx, drainCancel := context.WithTimeout(ctx, asyncExportDrainBudget(ctx, time.Now()))
+	asyncDrained := make(chan bool, 1)
+	go func() { asyncDrained <- p.drainAsyncExports(drainCtx) }()
 	p.flushMetricsOnStop(ctx)
+	asyncComplete := <-asyncDrained
+	asyncDrainErr := drainCtx.Err()
+	drainCancel()
 	p.metricStateMu.Lock()
 	residualPending := len(p.metricPending)
 	residualDirty := 0
@@ -575,10 +883,19 @@ func (p *Pipeline) Stop(ctx context.Context) error {
 	// Final health snapshot: after the final metric flush and analytics
 	// drain (it reports their outcome), before the exporter closes. A stop
 	// that already has errors is reported as degraded (set again below).
-	if len(errs) > 0 {
+	if len(errs) > 0 || !asyncComplete {
 		p.deliveryState.Store("degraded")
 	}
 	p.emitFinalHealth(ctx)
+
+	if !asyncComplete {
+		// A worker is still inside an export call that ignores cancellation
+		// (Cloud Logging Logger.Flush takes no context). Keep the exporter
+		// open and the pipeline running so a later Stop can finish cleanup
+		// once the worker returns, as for an incomplete client Close below.
+		p.logDeliverySnapshot(true)
+		return fmt.Errorf("telemetry shutdown incomplete: %w; async span/log export workers still active", asyncDrainErr)
+	}
 
 	// Shutdown exporter to flush any buffered spans
 	if p.exporter != nil {
@@ -602,7 +919,7 @@ func (p *Pipeline) Stop(ctx context.Context) error {
 	}
 
 	p.running = false
-	if len(errs) > 0 || p.shutdownErr != nil {
+	if len(errs) > 0 || p.shutdownErr != nil || p.cloudInitDegraded {
 		p.deliveryState.Store("degraded")
 	} else {
 		if p.config != nil && !p.config.CloudEnabled {
@@ -687,6 +1004,117 @@ func (p *Pipeline) acceptLogs(ctx context.Context, logs []*logspb.ResourceLogs) 
 	return p.handleLogs(ctx, logs)
 }
 
+// SetNativeMeteringOnly restricts native harness signals (any OTLP resource
+// whose service.name is not "sciontool") to local usage derivation only:
+// after the usage deriver inspects them, native harness logs, metrics, and
+// spans are dropped rather than forwarded to any cloud exporter. sciontool's
+// own spans, logs, metrics, and analytics continue flowing normally.
+func (p *Pipeline) SetNativeMeteringOnly(enabled bool) {
+	if p == nil {
+		return
+	}
+	p.nativeMeteringOnly.Store(enabled)
+}
+
+// NativeMeteringOnly reports whether native harness signals are restricted
+// to local usage metering only (not forwarded to any cloud exporter).
+func (p *Pipeline) NativeMeteringOnly() bool {
+	if p == nil {
+		return false
+	}
+	return p.nativeMeteringOnly.Load()
+}
+
+func isSciontoolResource(res *resourcepb.Resource) bool {
+	if res == nil {
+		return false
+	}
+	for _, kv := range res.GetAttributes() {
+		if kv.GetKey() == "service.name" {
+			return kv.GetValue().GetStringValue() == "sciontool"
+		}
+	}
+	return false
+}
+
+func filterSciontoolSpans(spans []*tracepb.ResourceSpans) []*tracepb.ResourceSpans {
+	out := make([]*tracepb.ResourceSpans, 0, len(spans))
+	for _, rs := range spans {
+		if isSciontoolResource(rs.GetResource()) {
+			out = append(out, rs)
+		}
+	}
+	return out
+}
+
+func filterSciontoolMetrics(metrics []*metricpb.ResourceMetrics) []*metricpb.ResourceMetrics {
+	out := make([]*metricpb.ResourceMetrics, 0, len(metrics))
+	for _, rm := range metrics {
+		if isSciontoolResource(rm.GetResource()) {
+			out = append(out, rm)
+		}
+	}
+	return out
+}
+
+// isGeminiCLINativeMetricResource reports whether res is a native metric
+// resource emitted by Gemini CLI itself (service.name="gemini-cli") inside a
+// gemini-cli agent container (authoritative scion.harness="gemini-cli").
+//
+// Unlike Claude Code and Codex, @google/gemini-cli's OpenTelemetry SDK
+// unconditionally wires a PeriodicExportingMetricReader into NodeSDK whenever
+// OTLP telemetry is enabled, ignoring OTEL_METRICS_EXPORTER=none. Its native
+// metric batches carry Node.js resource attributes (host.*, process.*,
+// service.version, session.id) outside the Cloud Monitoring allowlist.
+// Canonical usage (gen_ai.api.calls and scion.usage.tokens) is derived from
+// Gemini CLI's OTLP log events under service.name="sciontool", so filtering
+// Gemini CLI's native metric batches on GCP avoids periodic InvalidArgument
+// rejections without losing usage or hook metrics. Generic OTLP forwarding is
+// unchanged.
+func isGeminiCLINativeMetricResource(res *resourcepb.Resource) bool {
+	if res == nil {
+		return false
+	}
+	sawServiceName := false
+	sawHarness := false
+	for _, kv := range res.GetAttributes() {
+		switch kv.GetKey() {
+		case "service.name":
+			if kv.GetValue().GetStringValue() != "gemini-cli" {
+				return false
+			}
+			sawServiceName = true
+		case "scion.harness":
+			if kv.GetValue().GetStringValue() != "gemini-cli" {
+				return false
+			}
+			sawHarness = true
+		}
+	}
+	return sawServiceName && sawHarness
+}
+
+func filterGeminiCLINativeMetrics(metrics []*metricpb.ResourceMetrics) []*metricpb.ResourceMetrics {
+	out := make([]*metricpb.ResourceMetrics, 0, len(metrics))
+	for _, rm := range metrics {
+		if isGeminiCLINativeMetricResource(rm.GetResource()) {
+			continue
+		}
+		out = append(out, rm)
+	}
+	return out
+}
+
+func filterSciontoolLogs(logs []*logspb.ResourceLogs) []*logspb.ResourceLogs {
+	out := make([]*logspb.ResourceLogs, 0, len(logs))
+	for _, rl := range logs {
+		if isSciontoolResource(rl.GetResource()) {
+			out = append(out, rl)
+		}
+	}
+	return out
+}
+
 // DeliveryState reports the local destination lifecycle without implying that
 // an intake acknowledgment proves remote delivery.
 func (p *Pipeline) DeliveryState() string {
@@ -739,7 +1167,12 @@ func (p *Pipeline) handleSpans(ctx context.Context, resourceSpans []*tracepb.Res
 		p.spanDiagnostics.rejected.Add(int64(spanCount))
 		return err
 	}
-	defer func() { p.budget.release(bytes, spanCount, 1) }()
+	committed := false
+	defer func() {
+		if !committed {
+			p.budget.release(bytes, spanCount, 1)
+		}
+	}()
 	// Clone and transform at the receiver boundary before any destination sees
 	// the batch. The processed value remains immutable across export retries.
 	decision := p.policy.processSpans(resourceSpans)
@@ -752,6 +1185,13 @@ func (p *Pipeline) handleSpans(ctx context.Context, resourceSpans []*tracepb.Res
 	}
 	filtered := decision.Data
 	p.spanDiagnostics.filtered.Add(decision.Filtered)
+	if p.nativeMeteringOnly.Load() {
+		before := countSpans(filtered)
+		filtered = filterSciontoolSpans(filtered)
+		if dropped := before - countSpans(filtered); dropped > 0 {
+			p.spanDiagnostics.filtered.Add(dropped)
+		}
+	}
 	if len(filtered) == 0 {
 		return nil
 	}
@@ -766,45 +1206,68 @@ func (p *Pipeline) handleSpans(ctx context.Context, resourceSpans []*tracepb.Res
 		return err
 	}
 	bytes, spanCount = processedBytes, processedCount
-	p.spanDiagnostics.accepted.Add(int64(spanCount))
 
 	// Forward to cloud exporter if available.
-	// This retry is bounded to four pipeline exporter calls. Underlying SDK
-	// and transport calls may have their own retry policy within the caller's
-	// context; this count is not a network-attempt guarantee.
+	// When the pipeline's async export workers are active, enqueue onto the
+	// bounded span queue and transfer admission-budget ownership so loopback
+	// intake returns promptly without tying remote RPCs to the caller context.
 	if p.exporter != nil {
-		allow, isProbe := p.allowCloudExport("spans")
-		if !allow {
-			p.spanDiagnostics.dropped.Add(int64(spanCount))
-			return nil
-		}
-		p.spanDiagnostics.queued.Add(int64(spanCount))
-		err := retryExport(ctx, p.retryConfig, "spans", p.spanDiagnostics.countedAttempt(func() error {
-			return p.exporter.ExportProtoSpans(ctx, filtered)
-		}))
+		handled, queued, err := p.tryEnqueueSpanExport(spanExportItem{
+			spans: filtered,
+			bytes: bytes,
+			count: spanCount,
+		})
 		if err != nil {
-			p.spanDiagnostics.failed.Add(1)
-			reason, rejected := terminalExportReason(err)
-			if rejected < 0 {
-				rejected = 0
-			}
-			p.spanDiagnostics.terminal(spanCount, reason, rejected)
-			p.recordExportError(ctx, "spans", err)
-			if !p.recordCloudExportOutcome("spans", err, isProbe) {
-				log.Error("Failed to export spans to cloud: %v", err)
-			}
 			return err
 		}
-		p.recordCloudExportOutcome("spans", nil, isProbe)
-		p.spanDiagnostics.success(spanCount)
-		log.Debug("Exported %d spans to cloud", spanCount)
-	} else {
-		p.spanDiagnostics.dropped.Add(int64(spanCount))
-		p.spansDropWarned.Do(func() {
-			log.Error("Received %d spans but cloud exporter is not configured — spans will be dropped. Set SCION_GCP_PROJECT_ID or configure telemetry.cloud", spanCount)
-		})
+		if handled {
+			committed = queued
+			return nil
+		}
+		p.spanDiagnostics.accepted.Add(int64(spanCount))
+		return p.exportSpansBatch(ctx, filtered, spanCount, false)
 	}
 
+	p.spanDiagnostics.accepted.Add(int64(spanCount))
+	p.spanDiagnostics.dropped.Add(int64(spanCount))
+	p.spansDropWarned.Do(func() {
+		log.Error("Received %d spans but cloud exporter is not configured — spans will be dropped. Set SCION_GCP_PROJECT_ID or configure telemetry.cloud", spanCount)
+	})
+
+	return nil
+}
+
+// exportSpansBatch forwards one policy-processed span batch with bounded
+// pipeline retries. Underlying SDK and transport calls may have their own
+// retry policy within ctx; this count is not a network-attempt guarantee.
+func (p *Pipeline) exportSpansBatch(ctx context.Context, filtered []*tracepb.ResourceSpans, spanCount int, alreadyQueued bool) error {
+	allow, isProbe := p.allowCloudExport("spans")
+	if !allow {
+		p.spanDiagnostics.dropped.Add(int64(spanCount))
+		return nil
+	}
+	if !alreadyQueued {
+		p.spanDiagnostics.queued.Add(int64(spanCount))
+	}
+	err := retryExport(ctx, p.retryConfig, "spans", p.spanDiagnostics.countedAttempt(func() error {
+		return p.exporter.ExportProtoSpans(ctx, filtered)
+	}))
+	if err != nil {
+		p.spanDiagnostics.failed.Add(1)
+		reason, rejected := terminalExportReason(err)
+		if rejected < 0 {
+			rejected = 0
+		}
+		p.spanDiagnostics.terminal(spanCount, reason, rejected)
+		p.recordExportError(ctx, "spans", err)
+		if !p.recordCloudExportOutcome("spans", err, isProbe) {
+			log.Error("Failed to export spans to cloud: %v", err)
+		}
+		return err
+	}
+	p.recordCloudExportOutcome("spans", nil, isProbe)
+	p.spanDiagnostics.success(spanCount)
+	log.Debug("Exported %d spans to cloud", spanCount)
 	return nil
 }
 
@@ -878,6 +1341,34 @@ func (p *Pipeline) handleMetrics(ctx context.Context, resourceMetrics []*metricp
 		// forwarded as-is alongside the canonical counters the deriver just
 		// emitted over loopback.
 		processed = stripMatchedUsageMetrics(processed, matchedUsageMetrics)
+	}
+	if p.config.IsGCP() {
+		// Gemini CLI's NodeSDK has no working native-metrics opt-out and sends
+		// non-allowlisted resource attributes (host.*, process.*,
+		// service.version, session.id) every export interval; drop only its
+		// native metric batches on GCP while preserving sciontool metrics,
+		// generic OTLP forwarding, and admission rejection for other producers.
+		before := countMetricPoints(processed)
+		processed = filterGeminiCLINativeMetrics(processed)
+		if dropped := before - countMetricPoints(processed); dropped > 0 {
+			p.metricDiagnostics.filtered.Add(int64(dropped))
+		}
+	}
+	if p.nativeMeteringOnly.Load() {
+		before := countMetricPoints(processed)
+		processed = filterSciontoolMetrics(processed)
+		if dropped := before - countMetricPoints(processed); dropped > 0 {
+			p.metricDiagnostics.filtered.Add(int64(dropped))
+		}
+	}
+	if p.suppressDirectOTel.Load() {
+		// Tokenomics P2.2 (D3): when the Hub usage sink is active and the Hub
+		// re-emits canonical counters to a configured sink, suppress direct
+		// container export of gen_ai.api.calls and scion.usage.tokens while
+		// keeping traces, logs, non-canonical metrics, and raw native metrics
+		// policy unchanged. Runs after nativeMeteringOnly so sciontool-derived
+		// canonical counters remain subject to suppression in metering-only mode.
+		processed = stripMatchedUsageMetrics(processed, canonicalUsageCounterMetrics)
 	}
 	if len(processed) == 0 {
 		return nil
@@ -1357,7 +1848,12 @@ func (p *Pipeline) handleLogs(ctx context.Context, resourceLogs []*logspb.Resour
 		p.logDiagnostics.rejected.Add(int64(logCount))
 		return err
 	}
-	defer func() { p.budget.release(bytes, logCount, 1) }()
+	committed := false
+	defer func() {
+		if !committed {
+			p.budget.release(bytes, logCount, 1)
+		}
+	}()
 	decision := p.policy.processLogs(resourceLogs)
 	if decision.Reason != "" {
 		p.logDiagnostics.rejected.Add(decision.Rejected)
@@ -1368,6 +1864,13 @@ func (p *Pipeline) handleLogs(ctx context.Context, resourceLogs []*logspb.Resour
 	}
 	processed := decision.Data
 	p.logDiagnostics.filtered.Add(decision.Filtered)
+	if p.nativeMeteringOnly.Load() {
+		before := countLogs(processed)
+		processed = filterSciontoolLogs(processed)
+		if dropped := before - countLogs(processed); dropped > 0 {
+			p.logDiagnostics.filtered.Add(dropped)
+		}
+	}
 	if len(processed) == 0 {
 		return nil
 	}
@@ -1382,42 +1885,296 @@ func (p *Pipeline) handleLogs(ctx context.Context, resourceLogs []*logspb.Resour
 		return err
 	}
 	bytes, logCount = processedBytes, processedCount
-	p.logDiagnostics.accepted.Add(int64(logCount))
 
 	// Forward to cloud exporter if available.
-	// Pipeline-level retry on top of gRPC/SDK transport retry — see
-	// handleSpans for the rationale on intentional double-retry layering.
+	// When the pipeline's async export workers are active, enqueue onto the
+	// bounded log queue and transfer admission-budget ownership so loopback
+	// intake returns promptly without waiting on remote RPCs or logSlot.
 	if p.exporter != nil {
-		allow, isProbe := p.allowCloudExport("logs")
-		if !allow {
-			p.logDiagnostics.dropped.Add(int64(logCount))
-			return nil
-		}
-		p.logDiagnostics.queued.Add(int64(logCount))
-		err := retryExport(ctx, p.retryConfig, "logs", p.logDiagnostics.countedAttempt(func() error {
-			return p.exporter.ExportProtoLogs(ctx, processed)
-		}))
+		handled, queued, err := p.tryEnqueueLogExport(logExportItem{
+			logs:  processed,
+			bytes: bytes,
+			count: logCount,
+		})
 		if err != nil {
-			p.logDiagnostics.failed.Add(1)
-			reason, rejected := terminalExportReason(err)
-			p.logDiagnostics.terminal(logCount, reason, rejected)
-			p.recordExportError(ctx, "logs", err)
-			if !p.recordCloudExportOutcome("logs", err, isProbe) && !p.isAuthStandingDown("logs") {
-				log.Error("Failed to export logs to cloud: %v", err)
-			}
 			return err
 		}
-		p.recordCloudExportOutcome("logs", nil, isProbe)
-		p.logDiagnostics.success(logCount)
-		log.Debug("Exported %d log records to cloud", logCount)
-	} else {
-		p.logDiagnostics.dropped.Add(int64(logCount))
-		p.logsDropWarned.Do(func() {
-			log.Error("Received %d log records but cloud exporter is not configured — logs will be dropped. Set SCION_GCP_PROJECT_ID or configure telemetry.cloud", logCount)
-		})
+		if handled {
+			committed = queued
+			return nil
+		}
+		p.logDiagnostics.accepted.Add(int64(logCount))
+		return p.exportLogsBatch(ctx, processed, logCount, false)
 	}
 
+	p.logDiagnostics.accepted.Add(int64(logCount))
+	p.logDiagnostics.dropped.Add(int64(logCount))
+	p.logsDropWarned.Do(func() {
+		log.Error("Received %d log records but cloud exporter is not configured — logs will be dropped. Set SCION_GCP_PROJECT_ID or configure telemetry.cloud", logCount)
+	})
+
 	return nil
+}
+
+// exportLogsBatch forwards one policy-processed log batch with bounded
+// pipeline retries (see exportSpansBatch for double-retry layering rationale).
+func (p *Pipeline) exportLogsBatch(ctx context.Context, processed []*logspb.ResourceLogs, logCount int, alreadyQueued bool) error {
+	allow, isProbe := p.allowCloudExport("logs")
+	if !allow {
+		p.logDiagnostics.dropped.Add(int64(logCount))
+		return nil
+	}
+	if !alreadyQueued {
+		p.logDiagnostics.queued.Add(int64(logCount))
+	}
+	err := retryExport(ctx, p.retryConfig, "logs", p.logDiagnostics.countedAttempt(func() error {
+		return p.exporter.ExportProtoLogs(ctx, processed)
+	}))
+	if err != nil {
+		p.logDiagnostics.failed.Add(1)
+		reason, rejected := terminalExportReason(err)
+		p.logDiagnostics.terminal(logCount, reason, rejected)
+		p.recordExportError(ctx, "logs", err)
+		if !p.recordCloudExportOutcome("logs", err, isProbe) && !p.isAuthStandingDown("logs") {
+			log.Error("Failed to export logs to cloud: %v", err)
+		}
+		return err
+	}
+	p.recordCloudExportOutcome("logs", nil, isProbe)
+	p.logDiagnostics.success(logCount)
+	log.Debug("Exported %d log records to cloud", logCount)
+	return nil
+}
+
+// asyncQueueEntryCap is the per-signal async export queue entry cap,
+// including the batch in flight.
+func (p *Pipeline) asyncQueueEntryCap() int {
+	if p.asyncExportQueueCap > 0 {
+		return p.asyncExportQueueCap
+	}
+	return asyncExportQueueEntries
+}
+
+// asyncExportDrainBudget is min(asyncExportStopBudget, half of the time left
+// before ctx's deadline), so the span/log drain inside Stop leaves time for
+// the analytics drain, final health and exporter shutdown that follow it.
+func asyncExportDrainBudget(ctx context.Context, now time.Time) time.Duration {
+	budget := asyncExportStopBudget
+	if deadline, ok := ctx.Deadline(); ok {
+		if half := deadline.Sub(now) / 2; half < budget {
+			budget = half
+		}
+	}
+	if budget < 0 {
+		budget = 0
+	}
+	return budget
+}
+
+func (p *Pipeline) startAsyncExporters() {
+	p.asyncExportMu.Lock()
+	defer p.asyncExportMu.Unlock()
+	if p.spanExportCh != nil || p.logExportCh != nil || p.asyncExportDone != nil {
+		return
+	}
+	queueCap := p.asyncQueueEntryCap()
+	spanCh := make(chan spanExportItem, queueCap)
+	logCh := make(chan logExportItem, queueCap)
+	exportCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	var workers sync.WaitGroup
+	workers.Add(2)
+	go p.spanExportLoop(spanCh, exportCtx, &workers)
+	go p.logExportLoop(logCh, exportCtx, &workers)
+	go func() {
+		workers.Wait()
+		close(done)
+	}()
+	p.asyncExportClosed = false
+	p.spanExportCh = spanCh
+	p.logExportCh = logCh
+	p.spanQueueUsage, p.logQueueUsage = asyncQueueUsage{}, asyncQueueUsage{}
+	p.asyncExportCnl = cancel
+	p.asyncExportDone = done
+}
+
+// drainAsyncExports closes the span/log queues and waits until the workers
+// have exported every admitted batch. When ctx ends first, it cancels the
+// export context and gives the workers asyncExportCancelGrace to unwind
+// (remaining queued batches are recorded as canceled). It returns false when
+// a worker is still blocked in an export call that ignores its context; the
+// worker state is kept so a later call can wait for the same worker again.
+func (p *Pipeline) drainAsyncExports(ctx context.Context) bool {
+	p.asyncExportMu.Lock()
+	p.asyncExportClosed = true
+	if p.spanExportCh != nil {
+		close(p.spanExportCh)
+		p.spanExportCh = nil
+	}
+	if p.logExportCh != nil {
+		close(p.logExportCh)
+		p.logExportCh = nil
+	}
+	done, cancel := p.asyncExportDone, p.asyncExportCnl
+	p.asyncExportMu.Unlock()
+	if done == nil {
+		return true
+	}
+
+	select {
+	case <-done:
+	case <-ctx.Done():
+		cancel()
+		grace := time.NewTimer(asyncExportCancelGrace)
+		defer grace.Stop()
+		select {
+		case <-done:
+		case <-grace.C:
+			return false
+		}
+	}
+	cancel()
+	p.asyncExportMu.Lock()
+	if p.asyncExportDone == done {
+		p.asyncExportDone = nil
+		p.asyncExportCnl = nil
+	}
+	p.asyncExportMu.Unlock()
+	return true
+}
+
+// asyncQueueAdmission checks one batch against a signal queue's share of
+// admissionBudget. A batch larger than the whole share can never fit, so it
+// is rejected without RetryInfo. Caller holds asyncExportMu.
+func (p *Pipeline) asyncQueueAdmission(signal string, usage asyncQueueUsage, bytes, records int) error {
+	if bytes > asyncExportQueueBytes || records > asyncExportQueueRecords {
+		return status.Errorf(codes.ResourceExhausted, "telemetry %s batch exceeds export queue budget", signal)
+	}
+	if usage.entries+1 > p.asyncQueueEntryCap() || usage.bytes+bytes > asyncExportQueueBytes || usage.records+records > asyncExportQueueRecords {
+		return transientOverload("telemetry " + signal + " export queue full")
+	}
+	return nil
+}
+
+func (p *Pipeline) tryEnqueueSpanExport(item spanExportItem) (handled, committed bool, err error) {
+	p.asyncExportMu.Lock()
+	defer p.asyncExportMu.Unlock()
+	if p.asyncExportClosed {
+		return true, false, status.Error(codes.Unavailable, "telemetry receiver is stopping")
+	}
+	ch := p.spanExportCh
+	if ch == nil {
+		return false, false, nil
+	}
+	if p.isAuthStandingDown("spans") {
+		p.spanDiagnostics.accepted.Add(int64(item.count))
+		p.spanDiagnostics.dropped.Add(int64(item.count))
+		return true, false, nil
+	}
+	if err := p.asyncQueueAdmission("span", p.spanQueueUsage, item.bytes, item.count); err != nil {
+		p.spanDiagnostics.rejected.Add(int64(item.count))
+		return true, false, err
+	}
+	item.enqueuedAt = p.now()
+	select {
+	case ch <- item:
+	default:
+		p.spanDiagnostics.rejected.Add(int64(item.count))
+		return true, false, transientOverload("telemetry span export queue full")
+	}
+	p.spanQueueUsage.add(item.bytes, item.count)
+	p.spanDiagnostics.accepted.Add(int64(item.count))
+	p.spanDiagnostics.queued.Add(int64(item.count))
+	return true, true, nil
+}
+
+func (p *Pipeline) tryEnqueueLogExport(item logExportItem) (handled, committed bool, err error) {
+	p.asyncExportMu.Lock()
+	defer p.asyncExportMu.Unlock()
+	if p.asyncExportClosed {
+		return true, false, status.Error(codes.Unavailable, "telemetry receiver is stopping")
+	}
+	ch := p.logExportCh
+	if ch == nil {
+		return false, false, nil
+	}
+	if p.isAuthStandingDown("logs") {
+		p.logDiagnostics.accepted.Add(int64(item.count))
+		p.logDiagnostics.dropped.Add(int64(item.count))
+		return true, false, nil
+	}
+	if err := p.asyncQueueAdmission("log", p.logQueueUsage, item.bytes, item.count); err != nil {
+		p.logDiagnostics.rejected.Add(int64(item.count))
+		return true, false, err
+	}
+	item.enqueuedAt = p.now()
+	select {
+	case ch <- item:
+	default:
+		p.logDiagnostics.rejected.Add(int64(item.count))
+		return true, false, transientOverload("telemetry log export queue full")
+	}
+	p.logQueueUsage.add(item.bytes, item.count)
+	p.logDiagnostics.accepted.Add(int64(item.count))
+	p.logDiagnostics.queued.Add(int64(item.count))
+	return true, true, nil
+}
+
+func (u *asyncQueueUsage) add(bytes, records int) {
+	u.bytes += bytes
+	u.records += records
+	u.entries++
+}
+
+// finishAsyncExport returns one exported or discarded batch's share to its
+// queue and to admissionBudget.
+func (p *Pipeline) finishAsyncExport(usage *asyncQueueUsage, bytes, records int) {
+	p.asyncExportMu.Lock()
+	usage.bytes -= bytes
+	usage.records -= records
+	usage.entries--
+	p.asyncExportMu.Unlock()
+	p.budget.release(bytes, records, 1)
+}
+
+// asyncExportDiscard reports whether a dequeued batch must be dropped instead
+// of exported: Stop canceled the workers, or it waited past asyncExportMaxAge.
+func (p *Pipeline) asyncExportDiscard(exportCtx context.Context, enqueuedAt time.Time) (terminalReason, bool) {
+	if exportCtx.Err() != nil {
+		return terminalCanceled, true
+	}
+	if p.now().Sub(enqueuedAt) > asyncExportMaxAge {
+		return terminalAgeLimit, true
+	}
+	return 0, false
+}
+
+func (p *Pipeline) spanExportLoop(ch <-chan spanExportItem, exportCtx context.Context, workers *sync.WaitGroup) {
+	defer workers.Done()
+	for item := range ch {
+		if reason, discard := p.asyncExportDiscard(exportCtx, item.enqueuedAt); discard {
+			p.spanDiagnostics.terminal(item.count, reason, 0)
+		} else {
+			batchCtx, cancel := context.WithTimeout(exportCtx, asyncExportTimeout)
+			_ = p.exportSpansBatch(batchCtx, item.spans, item.count, true)
+			cancel()
+		}
+		p.finishAsyncExport(&p.spanQueueUsage, item.bytes, item.count)
+	}
+}
+
+func (p *Pipeline) logExportLoop(ch <-chan logExportItem, exportCtx context.Context, workers *sync.WaitGroup) {
+	defer workers.Done()
+	for item := range ch {
+		if reason, discard := p.asyncExportDiscard(exportCtx, item.enqueuedAt); discard {
+			p.logDiagnostics.terminal(item.count, reason, 0)
+		} else {
+			batchCtx, cancel := context.WithTimeout(exportCtx, asyncExportTimeout)
+			_ = p.exportLogsBatch(batchCtx, item.logs, item.count, true)
+			cancel()
+		}
+		p.finishAsyncExport(&p.logQueueUsage, item.bytes, item.count)
+	}
 }
 
 // initSelfMetrics creates a minimal MeterProvider for self-monitoring metrics

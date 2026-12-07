@@ -163,7 +163,6 @@ func seedBackfillProjectWithMessage(t *testing.T, ctx context.Context, s store.S
 	err = s.CreateMessage(ctx, &store.Message{
 		ID:          messageID,
 		ProjectID:   projectID,
-		ThreadID:    "thread:" + uuid.NewString(),
 		Msg:         "test message in " + name,
 		Sender:      "user:" + senderID,
 		SenderID:    senderID,
@@ -277,7 +276,6 @@ func TestBootBackfill_RowRefusal_MarkerWritten(t *testing.T) {
 	err = s.CreateMessage(ctx, &store.Message{
 		ID:        msgID,
 		ProjectID: projectID,
-		ThreadID:  "", // no thread ID — forces principal-pair derivation
 		Msg:       "test message with bad principals",
 		Sender:    "user:alice@example.com", // non-UUID principal
 		Recipient: "agent:bob@example.com",  // non-UUID principal
@@ -708,7 +706,6 @@ func TestBootBackfill_PermanentInfoFires(t *testing.T) {
 	err = s.CreateMessage(ctx, &store.Message{
 		ID:        uuid.NewString(),
 		ProjectID: projectID,
-		ThreadID:  "",
 		Msg:       "unattributable message",
 		Sender:    "user:alice@example.com",
 		Recipient: "agent:bot",

@@ -108,6 +108,10 @@ type ProjectDeleteResult struct {
 	// its agent-scoped secrets that were removed in the transaction, for
 	// best-effort post-commit external backend cleanup (removeAgentScopedSecrets).
 	AgentSecretKeys map[string][]string
+	// ProjectSecretKeys lists the key names of project-scoped secrets (including
+	// internal secrets such as SCION_GIT_SSH_KEY) whose DB rows were removed in
+	// the transaction, for best-effort post-commit external backend cleanup.
+	ProjectSecretKeys []string
 }
 
 // CascadeSummary records what was cascade-deleted in the transaction.
@@ -149,6 +153,9 @@ type CascadeSummary struct {
 	// agentSecretKeys maps agent ID -> deleted agent-scope secret keys
 	// (never serialized).
 	agentSecretKeys map[string][]string
+	// projectSecretKeys lists deleted project-scope secret keys (including
+	// internal secrets) for post-commit external backend cleanup (never serialized).
+	projectSecretKeys []string
 }
 
 // ---------------------------------------------------------------------------
@@ -366,6 +373,7 @@ func (svc *ProjectDeletionService) Delete(ctx context.Context, req ProjectDelete
 			CascadeSummary:         cascadeSummary,
 			PendingSecretValueRefs: cascadeSummary.pendingSecretValueRefs,
 			AgentSecretKeys:        cascadeSummary.agentSecretKeys,
+			ProjectSecretKeys:      cascadeSummary.projectSecretKeys,
 		}
 		return nil
 	})
@@ -383,6 +391,14 @@ func (svc *ProjectDeletionService) Delete(ctx context.Context, req ProjectDelete
 				DenialCode: gdErr.decision.DenialCode,
 				Reason:     gdErr.decision.Reason,
 				HTTPStatus: gdErr.decision.HTTPStatus,
+			}
+		}
+		if errors.Is(txErr, store.ErrWorkspaceMigrationInProgress) {
+			return nil, &ProjectDeleteDecision{
+				Allowed:    false,
+				DenialCode: "workspace_migration_in_progress",
+				Reason:     "A workspace migration is in progress for this project; retry after it completes",
+				HTTPStatus: 409,
 			}
 		}
 		svc.logger.Error("project deletion transaction failed",
@@ -429,7 +445,7 @@ func (svc *ProjectDeletionService) checkDeletionGovernance(ctx context.Context, 
 	}
 
 	// Direct project owner check.
-	if svc.authz != nil && svc.authz.isProjectOwner(ctx, actorID, req.ProjectID) {
+	if svc.authz != nil && svc.authz.IsProjectOwner(ctx, actorID, req.ProjectID) {
 		return ProjectDeleteDecision{Allowed: true}
 	}
 
@@ -467,7 +483,7 @@ func (svc *ProjectDeletionService) checkDeletionGovernanceFromStore(ctx context.
 		}
 	}
 	// Unclamped read (the tx store): apply the test identity clamps.
-	if bindings, err = clampBindingsForUser(ctx, tx, svc.authz, actorID, bindings); err != nil {
+	if bindings, err = hubClampBindingsForUser(ctx, tx, svc.authz, actorID, bindings); err != nil {
 		return ProjectDeleteDecision{
 			Allowed:    false,
 			DenialCode: ErrCodeProjectDeleteForbidden,
@@ -583,7 +599,19 @@ func (svc *ProjectDeletionService) cascadeSecurityState(ctx context.Context, tx 
 		}
 	}
 
-	// 3. Secrets — project-scoped secrets.
+	// 3. Secrets — project-scoped secrets (all types, including internal such as
+	// SCION_GIT_SSH_KEY). List key names first so the caller can perform
+	// best-effort post-commit external backend cleanup (e.g. GCP Secret Manager)
+	// after the transaction commits.
+	if projSecRows, err := tx.ListSecrets(ctx, store.SecretFilter{Scope: store.ScopeProject, ScopeID: projectID}); err != nil {
+		return cs, fmt.Errorf("list project secrets for cleanup: %w", err)
+	} else if len(projSecRows) > 0 {
+		keys := make([]string, 0, len(projSecRows))
+		for _, r := range projSecRows {
+			keys = append(keys, r.Key)
+		}
+		cs.projectSecretKeys = keys
+	}
 	if n, err := tx.DeleteSecretsByScope(ctx, store.ScopeProject, projectID); err != nil {
 		return cs, fmt.Errorf("cascade secrets: %w", err)
 	} else {

@@ -26,7 +26,6 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/GoogleCloudPlatform/scion/pkg/artifacts/remotefetch"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/permissions"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/stretchr/testify/assert"
@@ -72,25 +71,13 @@ func bindTemplateHubAdmin(t *testing.T, s store.Store, userID string) *store.Rol
 	return created
 }
 
-type globalTemplateStubSourceFetcher struct {
-	body []byte
-}
-
-func (f *globalTemplateStubSourceFetcher) FetchBytes(ctx context.Context, rawURL string) (*remotefetch.Result, error) {
-	return f.FetchBytesAuthorized(ctx, rawURL, "")
-}
-
-func (f *globalTemplateStubSourceFetcher) FetchBytesAuthorized(_ context.Context, _, _ string) (*remotefetch.Result, error) {
-	return &remotefetch.Result{Body: f.body}, nil
-}
-
 func buildGlobalTemplateArchive(t *testing.T, slug, readme string) []byte {
 	t.Helper()
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gz)
 	entries := map[string]string{
-		"repo-main/templates/" + slug + "/scion-agent.yaml": "schema_version: \"1\"\nharness: claude\n",
+		"repo-main/templates/" + slug + "/scion-agent.yaml": "schema_version: \"1\"\ndefault_harness_config: claude\n",
 		"repo-main/templates/" + slug + "/README.md":        readme,
 	}
 	for path, content := range entries {
@@ -338,9 +325,9 @@ func TestTemplateAuthz_GlobalCRUD_CatalogAuthorAllowed(t *testing.T) {
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &cloned))
 
 	// Reimport global template as Bob.
-	srv.templateSourceFetcher = &globalTemplateStubSourceFetcher{
+	srv.templateGitHubClient = newFakeReimportGitHubClient(t, &fakeReimportGitHub{
 		body: buildGlobalTemplateArchive(t, "gca-global-template", "reimported v2"),
-	}
+	})
 	rec = doRequestAsUser(t, srv, bob, http.MethodPost, byID+"/reimport", map[string]string{
 		"sourceUrl": "https://github.com/acme/repo/tree/main/templates",
 	})
@@ -532,9 +519,9 @@ func TestGlobalTemplateCreate_StampsCreatedByNotOwner(t *testing.T) {
 	// 3. Resource pipeline templatePersistence.Create with authenticated user in context.
 	userIdent := NewAuthenticatedUser(author.ID, author.Email, author.DisplayName, author.Role, "api")
 	importCtx := contextWithIdentity(ctx, userIdent)
-	srv.templateSourceFetcher = &globalTemplateStubSourceFetcher{
+	srv.templateGitHubClient = newFakeReimportGitHubClient(t, &fakeReimportGitHub{
 		body: buildGlobalTemplateArchive(t, "prov-imported-global", "# Imported\n"),
-	}
+	})
 	importedDir := writeTemplateDir(t, t.TempDir(), "prov-imported-global", map[string]string{
 		"scion-agent.yaml": "default_harness_config: claude\n",
 		"README.md":        "# Imported\n",
@@ -706,13 +693,12 @@ func TestGlobalTemplate_PlainPermissionsDeniedOnGlobalAllowedOnProject(t *testin
 
 	charlie := createNamedTestUser(t, s, "tmpl-plain-sys-charlie", store.UserRoleMember)
 	ensureHubMembership(ctx, s, charlie.ID)
-	createTestUserWithProjectRole(t, s, charlie.ID, charlie.Email, project.ID, store.ProjectRoleViewer)
 
 	customRole := &store.RoleDefinition{
 		ID:          tid("custom-plain-tmpl-crud"),
 		Name:        "custom-plain-tmpl-crud",
-		ScopeType:   store.RoleScopeSystem,
-		Permissions: []string{"template.create", "template.update", "template.delete"},
+		ScopeType:   store.RoleScopeProject,
+		Permissions: []string{"project.read", "template.read", "template.list", "template.create", "template.update", "template.delete"},
 	}
 	_, err := s.CreateRoleDefinition(ctx, customRole)
 	require.NoError(t, err)
@@ -720,7 +706,8 @@ func TestGlobalTemplate_PlainPermissionsDeniedOnGlobalAllowedOnProject(t *testin
 		RoleDefinitionID: customRole.ID,
 		PrincipalType:    store.RoleBindingPrincipalUser,
 		PrincipalID:      charlie.ID,
-		ScopeType:        store.RoleScopeSystem,
+		ScopeType:        store.RoleScopeProject,
+		ScopeID:          project.ID,
 		CreatedBy:        alice.ID,
 	})
 	require.NoError(t, err)

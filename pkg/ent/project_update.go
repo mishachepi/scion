@@ -10,10 +10,14 @@ import (
 
 	"entgo.io/ent/dialect/sql"
 	"entgo.io/ent/dialect/sql/sqlgraph"
+	"entgo.io/ent/dialect/sql/sqljson"
 	"entgo.io/ent/schema/field"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/agent"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/jiraprojectlink"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/predicate"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/project"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/projectappbinding"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/projectgitsshkey"
 	"github.com/google/uuid"
 )
 
@@ -235,6 +239,26 @@ func (_u *ProjectUpdate) ClearGithubAppStatus() *ProjectUpdate {
 	return _u
 }
 
+// SetGithubExtraRepos sets the "github_extra_repos" field.
+func (_u *ProjectUpdate) SetGithubExtraRepos(v string) *ProjectUpdate {
+	_u.mutation.SetGithubExtraRepos(v)
+	return _u
+}
+
+// SetNillableGithubExtraRepos sets the "github_extra_repos" field if the given value is not nil.
+func (_u *ProjectUpdate) SetNillableGithubExtraRepos(v *string) *ProjectUpdate {
+	if v != nil {
+		_u.SetGithubExtraRepos(*v)
+	}
+	return _u
+}
+
+// ClearGithubExtraRepos clears the value of the "github_extra_repos" field.
+func (_u *ProjectUpdate) ClearGithubExtraRepos() *ProjectUpdate {
+	_u.mutation.ClearGithubExtraRepos()
+	return _u
+}
+
 // SetGitIdentity sets the "git_identity" field.
 func (_u *ProjectUpdate) SetGitIdentity(v string) *ProjectUpdate {
 	_u.mutation.SetGitIdentity(v)
@@ -290,6 +314,45 @@ func (_u *ProjectUpdate) AddCrossProjectInboundRevision(v int64) *ProjectUpdate 
 	return _u
 }
 
+// SetSettingsRevision sets the "settings_revision" field.
+func (_u *ProjectUpdate) SetSettingsRevision(v int64) *ProjectUpdate {
+	_u.mutation.ResetSettingsRevision()
+	_u.mutation.SetSettingsRevision(v)
+	return _u
+}
+
+// SetNillableSettingsRevision sets the "settings_revision" field if the given value is not nil.
+func (_u *ProjectUpdate) SetNillableSettingsRevision(v *int64) *ProjectUpdate {
+	if v != nil {
+		_u.SetSettingsRevision(*v)
+	}
+	return _u
+}
+
+// AddSettingsRevision adds value to the "settings_revision" field.
+func (_u *ProjectUpdate) AddSettingsRevision(v int64) *ProjectUpdate {
+	_u.mutation.AddSettingsRevision(v)
+	return _u
+}
+
+// SetSystemOneAllowedInstances sets the "system_one_allowed_instances" field.
+func (_u *ProjectUpdate) SetSystemOneAllowedInstances(v []string) *ProjectUpdate {
+	_u.mutation.SetSystemOneAllowedInstances(v)
+	return _u
+}
+
+// AppendSystemOneAllowedInstances appends value to the "system_one_allowed_instances" field.
+func (_u *ProjectUpdate) AppendSystemOneAllowedInstances(v []string) *ProjectUpdate {
+	_u.mutation.AppendSystemOneAllowedInstances(v)
+	return _u
+}
+
+// ClearSystemOneAllowedInstances clears the value of the "system_one_allowed_instances" field.
+func (_u *ProjectUpdate) ClearSystemOneAllowedInstances() *ProjectUpdate {
+	_u.mutation.ClearSystemOneAllowedInstances()
+	return _u
+}
+
 // AddAgentIDs adds the "agents" edge to the Agent entity by IDs.
 func (_u *ProjectUpdate) AddAgentIDs(ids ...uuid.UUID) *ProjectUpdate {
 	_u.mutation.AddAgentIDs(ids...)
@@ -303,6 +366,63 @@ func (_u *ProjectUpdate) AddAgents(v ...*Agent) *ProjectUpdate {
 		ids[i] = v[i].ID
 	}
 	return _u.AddAgentIDs(ids...)
+}
+
+// SetGitSSHKeyID sets the "git_ssh_key" edge to the ProjectGitSSHKey entity by ID.
+func (_u *ProjectUpdate) SetGitSSHKeyID(id uuid.UUID) *ProjectUpdate {
+	_u.mutation.SetGitSSHKeyID(id)
+	return _u
+}
+
+// SetNillableGitSSHKeyID sets the "git_ssh_key" edge to the ProjectGitSSHKey entity by ID if the given value is not nil.
+func (_u *ProjectUpdate) SetNillableGitSSHKeyID(id *uuid.UUID) *ProjectUpdate {
+	if id != nil {
+		_u = _u.SetGitSSHKeyID(*id)
+	}
+	return _u
+}
+
+// SetGitSSHKey sets the "git_ssh_key" edge to the ProjectGitSSHKey entity.
+func (_u *ProjectUpdate) SetGitSSHKey(v *ProjectGitSSHKey) *ProjectUpdate {
+	return _u.SetGitSSHKeyID(v.ID)
+}
+
+// SetAppBindingID sets the "app_binding" edge to the ProjectAppBinding entity by ID.
+func (_u *ProjectUpdate) SetAppBindingID(id uuid.UUID) *ProjectUpdate {
+	_u.mutation.SetAppBindingID(id)
+	return _u
+}
+
+// SetNillableAppBindingID sets the "app_binding" edge to the ProjectAppBinding entity by ID if the given value is not nil.
+func (_u *ProjectUpdate) SetNillableAppBindingID(id *uuid.UUID) *ProjectUpdate {
+	if id != nil {
+		_u = _u.SetAppBindingID(*id)
+	}
+	return _u
+}
+
+// SetAppBinding sets the "app_binding" edge to the ProjectAppBinding entity.
+func (_u *ProjectUpdate) SetAppBinding(v *ProjectAppBinding) *ProjectUpdate {
+	return _u.SetAppBindingID(v.ID)
+}
+
+// SetJiraLinkID sets the "jira_link" edge to the JiraProjectLink entity by ID.
+func (_u *ProjectUpdate) SetJiraLinkID(id uuid.UUID) *ProjectUpdate {
+	_u.mutation.SetJiraLinkID(id)
+	return _u
+}
+
+// SetNillableJiraLinkID sets the "jira_link" edge to the JiraProjectLink entity by ID if the given value is not nil.
+func (_u *ProjectUpdate) SetNillableJiraLinkID(id *uuid.UUID) *ProjectUpdate {
+	if id != nil {
+		_u = _u.SetJiraLinkID(*id)
+	}
+	return _u
+}
+
+// SetJiraLink sets the "jira_link" edge to the JiraProjectLink entity.
+func (_u *ProjectUpdate) SetJiraLink(v *JiraProjectLink) *ProjectUpdate {
+	return _u.SetJiraLinkID(v.ID)
 }
 
 // Mutation returns the ProjectMutation object of the builder.
@@ -329,6 +449,24 @@ func (_u *ProjectUpdate) RemoveAgents(v ...*Agent) *ProjectUpdate {
 		ids[i] = v[i].ID
 	}
 	return _u.RemoveAgentIDs(ids...)
+}
+
+// ClearGitSSHKey clears the "git_ssh_key" edge to the ProjectGitSSHKey entity.
+func (_u *ProjectUpdate) ClearGitSSHKey() *ProjectUpdate {
+	_u.mutation.ClearGitSSHKey()
+	return _u
+}
+
+// ClearAppBinding clears the "app_binding" edge to the ProjectAppBinding entity.
+func (_u *ProjectUpdate) ClearAppBinding() *ProjectUpdate {
+	_u.mutation.ClearAppBinding()
+	return _u
+}
+
+// ClearJiraLink clears the "jira_link" edge to the JiraProjectLink entity.
+func (_u *ProjectUpdate) ClearJiraLink() *ProjectUpdate {
+	_u.mutation.ClearJiraLink()
+	return _u
 }
 
 // Save executes the query and returns the number of nodes affected by the update operation.
@@ -474,6 +612,12 @@ func (_u *ProjectUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	if _u.mutation.GithubAppStatusCleared() {
 		_spec.ClearField(project.FieldGithubAppStatus, field.TypeString)
 	}
+	if value, ok := _u.mutation.GithubExtraRepos(); ok {
+		_spec.SetField(project.FieldGithubExtraRepos, field.TypeString, value)
+	}
+	if _u.mutation.GithubExtraReposCleared() {
+		_spec.ClearField(project.FieldGithubExtraRepos, field.TypeString)
+	}
 	if value, ok := _u.mutation.GitIdentity(); ok {
 		_spec.SetField(project.FieldGitIdentity, field.TypeString, value)
 	}
@@ -488,6 +632,23 @@ func (_u *ProjectUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if value, ok := _u.mutation.AddedCrossProjectInboundRevision(); ok {
 		_spec.AddField(project.FieldCrossProjectInboundRevision, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.SettingsRevision(); ok {
+		_spec.SetField(project.FieldSettingsRevision, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.AddedSettingsRevision(); ok {
+		_spec.AddField(project.FieldSettingsRevision, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.SystemOneAllowedInstances(); ok {
+		_spec.SetField(project.FieldSystemOneAllowedInstances, field.TypeJSON, value)
+	}
+	if value, ok := _u.mutation.AppendedSystemOneAllowedInstances(); ok {
+		_spec.AddModifier(func(u *sql.UpdateBuilder) {
+			sqljson.Append(u, project.FieldSystemOneAllowedInstances, value)
+		})
+	}
+	if _u.mutation.SystemOneAllowedInstancesCleared() {
+		_spec.ClearField(project.FieldSystemOneAllowedInstances, field.TypeJSON)
 	}
 	if _u.mutation.AgentsCleared() {
 		edge := &sqlgraph.EdgeSpec{
@@ -527,6 +688,93 @@ func (_u *ProjectUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 			Bidi:    false,
 			Target: &sqlgraph.EdgeTarget{
 				IDSpec: sqlgraph.NewFieldSpec(agent.FieldID, field.TypeUUID),
+			},
+		}
+		for _, k := range nodes {
+			edge.Target.Nodes = append(edge.Target.Nodes, k)
+		}
+		_spec.Edges.Add = append(_spec.Edges.Add, edge)
+	}
+	if _u.mutation.GitSSHKeyCleared() {
+		edge := &sqlgraph.EdgeSpec{
+			Rel:     sqlgraph.O2O,
+			Inverse: false,
+			Table:   project.GitSSHKeyTable,
+			Columns: []string{project.GitSSHKeyColumn},
+			Bidi:    false,
+			Target: &sqlgraph.EdgeTarget{
+				IDSpec: sqlgraph.NewFieldSpec(projectgitsshkey.FieldID, field.TypeUUID),
+			},
+		}
+		_spec.Edges.Clear = append(_spec.Edges.Clear, edge)
+	}
+	if nodes := _u.mutation.GitSSHKeyIDs(); len(nodes) > 0 {
+		edge := &sqlgraph.EdgeSpec{
+			Rel:     sqlgraph.O2O,
+			Inverse: false,
+			Table:   project.GitSSHKeyTable,
+			Columns: []string{project.GitSSHKeyColumn},
+			Bidi:    false,
+			Target: &sqlgraph.EdgeTarget{
+				IDSpec: sqlgraph.NewFieldSpec(projectgitsshkey.FieldID, field.TypeUUID),
+			},
+		}
+		for _, k := range nodes {
+			edge.Target.Nodes = append(edge.Target.Nodes, k)
+		}
+		_spec.Edges.Add = append(_spec.Edges.Add, edge)
+	}
+	if _u.mutation.AppBindingCleared() {
+		edge := &sqlgraph.EdgeSpec{
+			Rel:     sqlgraph.O2O,
+			Inverse: false,
+			Table:   project.AppBindingTable,
+			Columns: []string{project.AppBindingColumn},
+			Bidi:    false,
+			Target: &sqlgraph.EdgeTarget{
+				IDSpec: sqlgraph.NewFieldSpec(projectappbinding.FieldID, field.TypeUUID),
+			},
+		}
+		_spec.Edges.Clear = append(_spec.Edges.Clear, edge)
+	}
+	if nodes := _u.mutation.AppBindingIDs(); len(nodes) > 0 {
+		edge := &sqlgraph.EdgeSpec{
+			Rel:     sqlgraph.O2O,
+			Inverse: false,
+			Table:   project.AppBindingTable,
+			Columns: []string{project.AppBindingColumn},
+			Bidi:    false,
+			Target: &sqlgraph.EdgeTarget{
+				IDSpec: sqlgraph.NewFieldSpec(projectappbinding.FieldID, field.TypeUUID),
+			},
+		}
+		for _, k := range nodes {
+			edge.Target.Nodes = append(edge.Target.Nodes, k)
+		}
+		_spec.Edges.Add = append(_spec.Edges.Add, edge)
+	}
+	if _u.mutation.JiraLinkCleared() {
+		edge := &sqlgraph.EdgeSpec{
+			Rel:     sqlgraph.O2O,
+			Inverse: false,
+			Table:   project.JiraLinkTable,
+			Columns: []string{project.JiraLinkColumn},
+			Bidi:    false,
+			Target: &sqlgraph.EdgeTarget{
+				IDSpec: sqlgraph.NewFieldSpec(jiraprojectlink.FieldID, field.TypeUUID),
+			},
+		}
+		_spec.Edges.Clear = append(_spec.Edges.Clear, edge)
+	}
+	if nodes := _u.mutation.JiraLinkIDs(); len(nodes) > 0 {
+		edge := &sqlgraph.EdgeSpec{
+			Rel:     sqlgraph.O2O,
+			Inverse: false,
+			Table:   project.JiraLinkTable,
+			Columns: []string{project.JiraLinkColumn},
+			Bidi:    false,
+			Target: &sqlgraph.EdgeTarget{
+				IDSpec: sqlgraph.NewFieldSpec(jiraprojectlink.FieldID, field.TypeUUID),
 			},
 		}
 		for _, k := range nodes {
@@ -759,6 +1007,26 @@ func (_u *ProjectUpdateOne) ClearGithubAppStatus() *ProjectUpdateOne {
 	return _u
 }
 
+// SetGithubExtraRepos sets the "github_extra_repos" field.
+func (_u *ProjectUpdateOne) SetGithubExtraRepos(v string) *ProjectUpdateOne {
+	_u.mutation.SetGithubExtraRepos(v)
+	return _u
+}
+
+// SetNillableGithubExtraRepos sets the "github_extra_repos" field if the given value is not nil.
+func (_u *ProjectUpdateOne) SetNillableGithubExtraRepos(v *string) *ProjectUpdateOne {
+	if v != nil {
+		_u.SetGithubExtraRepos(*v)
+	}
+	return _u
+}
+
+// ClearGithubExtraRepos clears the value of the "github_extra_repos" field.
+func (_u *ProjectUpdateOne) ClearGithubExtraRepos() *ProjectUpdateOne {
+	_u.mutation.ClearGithubExtraRepos()
+	return _u
+}
+
 // SetGitIdentity sets the "git_identity" field.
 func (_u *ProjectUpdateOne) SetGitIdentity(v string) *ProjectUpdateOne {
 	_u.mutation.SetGitIdentity(v)
@@ -814,6 +1082,45 @@ func (_u *ProjectUpdateOne) AddCrossProjectInboundRevision(v int64) *ProjectUpda
 	return _u
 }
 
+// SetSettingsRevision sets the "settings_revision" field.
+func (_u *ProjectUpdateOne) SetSettingsRevision(v int64) *ProjectUpdateOne {
+	_u.mutation.ResetSettingsRevision()
+	_u.mutation.SetSettingsRevision(v)
+	return _u
+}
+
+// SetNillableSettingsRevision sets the "settings_revision" field if the given value is not nil.
+func (_u *ProjectUpdateOne) SetNillableSettingsRevision(v *int64) *ProjectUpdateOne {
+	if v != nil {
+		_u.SetSettingsRevision(*v)
+	}
+	return _u
+}
+
+// AddSettingsRevision adds value to the "settings_revision" field.
+func (_u *ProjectUpdateOne) AddSettingsRevision(v int64) *ProjectUpdateOne {
+	_u.mutation.AddSettingsRevision(v)
+	return _u
+}
+
+// SetSystemOneAllowedInstances sets the "system_one_allowed_instances" field.
+func (_u *ProjectUpdateOne) SetSystemOneAllowedInstances(v []string) *ProjectUpdateOne {
+	_u.mutation.SetSystemOneAllowedInstances(v)
+	return _u
+}
+
+// AppendSystemOneAllowedInstances appends value to the "system_one_allowed_instances" field.
+func (_u *ProjectUpdateOne) AppendSystemOneAllowedInstances(v []string) *ProjectUpdateOne {
+	_u.mutation.AppendSystemOneAllowedInstances(v)
+	return _u
+}
+
+// ClearSystemOneAllowedInstances clears the value of the "system_one_allowed_instances" field.
+func (_u *ProjectUpdateOne) ClearSystemOneAllowedInstances() *ProjectUpdateOne {
+	_u.mutation.ClearSystemOneAllowedInstances()
+	return _u
+}
+
 // AddAgentIDs adds the "agents" edge to the Agent entity by IDs.
 func (_u *ProjectUpdateOne) AddAgentIDs(ids ...uuid.UUID) *ProjectUpdateOne {
 	_u.mutation.AddAgentIDs(ids...)
@@ -827,6 +1134,63 @@ func (_u *ProjectUpdateOne) AddAgents(v ...*Agent) *ProjectUpdateOne {
 		ids[i] = v[i].ID
 	}
 	return _u.AddAgentIDs(ids...)
+}
+
+// SetGitSSHKeyID sets the "git_ssh_key" edge to the ProjectGitSSHKey entity by ID.
+func (_u *ProjectUpdateOne) SetGitSSHKeyID(id uuid.UUID) *ProjectUpdateOne {
+	_u.mutation.SetGitSSHKeyID(id)
+	return _u
+}
+
+// SetNillableGitSSHKeyID sets the "git_ssh_key" edge to the ProjectGitSSHKey entity by ID if the given value is not nil.
+func (_u *ProjectUpdateOne) SetNillableGitSSHKeyID(id *uuid.UUID) *ProjectUpdateOne {
+	if id != nil {
+		_u = _u.SetGitSSHKeyID(*id)
+	}
+	return _u
+}
+
+// SetGitSSHKey sets the "git_ssh_key" edge to the ProjectGitSSHKey entity.
+func (_u *ProjectUpdateOne) SetGitSSHKey(v *ProjectGitSSHKey) *ProjectUpdateOne {
+	return _u.SetGitSSHKeyID(v.ID)
+}
+
+// SetAppBindingID sets the "app_binding" edge to the ProjectAppBinding entity by ID.
+func (_u *ProjectUpdateOne) SetAppBindingID(id uuid.UUID) *ProjectUpdateOne {
+	_u.mutation.SetAppBindingID(id)
+	return _u
+}
+
+// SetNillableAppBindingID sets the "app_binding" edge to the ProjectAppBinding entity by ID if the given value is not nil.
+func (_u *ProjectUpdateOne) SetNillableAppBindingID(id *uuid.UUID) *ProjectUpdateOne {
+	if id != nil {
+		_u = _u.SetAppBindingID(*id)
+	}
+	return _u
+}
+
+// SetAppBinding sets the "app_binding" edge to the ProjectAppBinding entity.
+func (_u *ProjectUpdateOne) SetAppBinding(v *ProjectAppBinding) *ProjectUpdateOne {
+	return _u.SetAppBindingID(v.ID)
+}
+
+// SetJiraLinkID sets the "jira_link" edge to the JiraProjectLink entity by ID.
+func (_u *ProjectUpdateOne) SetJiraLinkID(id uuid.UUID) *ProjectUpdateOne {
+	_u.mutation.SetJiraLinkID(id)
+	return _u
+}
+
+// SetNillableJiraLinkID sets the "jira_link" edge to the JiraProjectLink entity by ID if the given value is not nil.
+func (_u *ProjectUpdateOne) SetNillableJiraLinkID(id *uuid.UUID) *ProjectUpdateOne {
+	if id != nil {
+		_u = _u.SetJiraLinkID(*id)
+	}
+	return _u
+}
+
+// SetJiraLink sets the "jira_link" edge to the JiraProjectLink entity.
+func (_u *ProjectUpdateOne) SetJiraLink(v *JiraProjectLink) *ProjectUpdateOne {
+	return _u.SetJiraLinkID(v.ID)
 }
 
 // Mutation returns the ProjectMutation object of the builder.
@@ -853,6 +1217,24 @@ func (_u *ProjectUpdateOne) RemoveAgents(v ...*Agent) *ProjectUpdateOne {
 		ids[i] = v[i].ID
 	}
 	return _u.RemoveAgentIDs(ids...)
+}
+
+// ClearGitSSHKey clears the "git_ssh_key" edge to the ProjectGitSSHKey entity.
+func (_u *ProjectUpdateOne) ClearGitSSHKey() *ProjectUpdateOne {
+	_u.mutation.ClearGitSSHKey()
+	return _u
+}
+
+// ClearAppBinding clears the "app_binding" edge to the ProjectAppBinding entity.
+func (_u *ProjectUpdateOne) ClearAppBinding() *ProjectUpdateOne {
+	_u.mutation.ClearAppBinding()
+	return _u
+}
+
+// ClearJiraLink clears the "jira_link" edge to the JiraProjectLink entity.
+func (_u *ProjectUpdateOne) ClearJiraLink() *ProjectUpdateOne {
+	_u.mutation.ClearJiraLink()
+	return _u
 }
 
 // Where appends a list predicates to the ProjectUpdate builder.
@@ -1028,6 +1410,12 @@ func (_u *ProjectUpdateOne) sqlSave(ctx context.Context) (_node *Project, err er
 	if _u.mutation.GithubAppStatusCleared() {
 		_spec.ClearField(project.FieldGithubAppStatus, field.TypeString)
 	}
+	if value, ok := _u.mutation.GithubExtraRepos(); ok {
+		_spec.SetField(project.FieldGithubExtraRepos, field.TypeString, value)
+	}
+	if _u.mutation.GithubExtraReposCleared() {
+		_spec.ClearField(project.FieldGithubExtraRepos, field.TypeString)
+	}
 	if value, ok := _u.mutation.GitIdentity(); ok {
 		_spec.SetField(project.FieldGitIdentity, field.TypeString, value)
 	}
@@ -1042,6 +1430,23 @@ func (_u *ProjectUpdateOne) sqlSave(ctx context.Context) (_node *Project, err er
 	}
 	if value, ok := _u.mutation.AddedCrossProjectInboundRevision(); ok {
 		_spec.AddField(project.FieldCrossProjectInboundRevision, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.SettingsRevision(); ok {
+		_spec.SetField(project.FieldSettingsRevision, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.AddedSettingsRevision(); ok {
+		_spec.AddField(project.FieldSettingsRevision, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.SystemOneAllowedInstances(); ok {
+		_spec.SetField(project.FieldSystemOneAllowedInstances, field.TypeJSON, value)
+	}
+	if value, ok := _u.mutation.AppendedSystemOneAllowedInstances(); ok {
+		_spec.AddModifier(func(u *sql.UpdateBuilder) {
+			sqljson.Append(u, project.FieldSystemOneAllowedInstances, value)
+		})
+	}
+	if _u.mutation.SystemOneAllowedInstancesCleared() {
+		_spec.ClearField(project.FieldSystemOneAllowedInstances, field.TypeJSON)
 	}
 	if _u.mutation.AgentsCleared() {
 		edge := &sqlgraph.EdgeSpec{
@@ -1081,6 +1486,93 @@ func (_u *ProjectUpdateOne) sqlSave(ctx context.Context) (_node *Project, err er
 			Bidi:    false,
 			Target: &sqlgraph.EdgeTarget{
 				IDSpec: sqlgraph.NewFieldSpec(agent.FieldID, field.TypeUUID),
+			},
+		}
+		for _, k := range nodes {
+			edge.Target.Nodes = append(edge.Target.Nodes, k)
+		}
+		_spec.Edges.Add = append(_spec.Edges.Add, edge)
+	}
+	if _u.mutation.GitSSHKeyCleared() {
+		edge := &sqlgraph.EdgeSpec{
+			Rel:     sqlgraph.O2O,
+			Inverse: false,
+			Table:   project.GitSSHKeyTable,
+			Columns: []string{project.GitSSHKeyColumn},
+			Bidi:    false,
+			Target: &sqlgraph.EdgeTarget{
+				IDSpec: sqlgraph.NewFieldSpec(projectgitsshkey.FieldID, field.TypeUUID),
+			},
+		}
+		_spec.Edges.Clear = append(_spec.Edges.Clear, edge)
+	}
+	if nodes := _u.mutation.GitSSHKeyIDs(); len(nodes) > 0 {
+		edge := &sqlgraph.EdgeSpec{
+			Rel:     sqlgraph.O2O,
+			Inverse: false,
+			Table:   project.GitSSHKeyTable,
+			Columns: []string{project.GitSSHKeyColumn},
+			Bidi:    false,
+			Target: &sqlgraph.EdgeTarget{
+				IDSpec: sqlgraph.NewFieldSpec(projectgitsshkey.FieldID, field.TypeUUID),
+			},
+		}
+		for _, k := range nodes {
+			edge.Target.Nodes = append(edge.Target.Nodes, k)
+		}
+		_spec.Edges.Add = append(_spec.Edges.Add, edge)
+	}
+	if _u.mutation.AppBindingCleared() {
+		edge := &sqlgraph.EdgeSpec{
+			Rel:     sqlgraph.O2O,
+			Inverse: false,
+			Table:   project.AppBindingTable,
+			Columns: []string{project.AppBindingColumn},
+			Bidi:    false,
+			Target: &sqlgraph.EdgeTarget{
+				IDSpec: sqlgraph.NewFieldSpec(projectappbinding.FieldID, field.TypeUUID),
+			},
+		}
+		_spec.Edges.Clear = append(_spec.Edges.Clear, edge)
+	}
+	if nodes := _u.mutation.AppBindingIDs(); len(nodes) > 0 {
+		edge := &sqlgraph.EdgeSpec{
+			Rel:     sqlgraph.O2O,
+			Inverse: false,
+			Table:   project.AppBindingTable,
+			Columns: []string{project.AppBindingColumn},
+			Bidi:    false,
+			Target: &sqlgraph.EdgeTarget{
+				IDSpec: sqlgraph.NewFieldSpec(projectappbinding.FieldID, field.TypeUUID),
+			},
+		}
+		for _, k := range nodes {
+			edge.Target.Nodes = append(edge.Target.Nodes, k)
+		}
+		_spec.Edges.Add = append(_spec.Edges.Add, edge)
+	}
+	if _u.mutation.JiraLinkCleared() {
+		edge := &sqlgraph.EdgeSpec{
+			Rel:     sqlgraph.O2O,
+			Inverse: false,
+			Table:   project.JiraLinkTable,
+			Columns: []string{project.JiraLinkColumn},
+			Bidi:    false,
+			Target: &sqlgraph.EdgeTarget{
+				IDSpec: sqlgraph.NewFieldSpec(jiraprojectlink.FieldID, field.TypeUUID),
+			},
+		}
+		_spec.Edges.Clear = append(_spec.Edges.Clear, edge)
+	}
+	if nodes := _u.mutation.JiraLinkIDs(); len(nodes) > 0 {
+		edge := &sqlgraph.EdgeSpec{
+			Rel:     sqlgraph.O2O,
+			Inverse: false,
+			Table:   project.JiraLinkTable,
+			Columns: []string{project.JiraLinkColumn},
+			Bidi:    false,
+			Target: &sqlgraph.EdgeTarget{
+				IDSpec: sqlgraph.NewFieldSpec(jiraprojectlink.FieldID, field.TypeUUID),
 			},
 		}
 		for _, k := range nodes {

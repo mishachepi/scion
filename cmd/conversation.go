@@ -27,7 +27,9 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/apiclient"
 	"github.com/GoogleCloudPlatform/scion/pkg/clitime"
+	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/hubclient"
+	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 	"github.com/GoogleCloudPlatform/scion/pkg/messaging"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/google/uuid"
@@ -35,29 +37,31 @@ import (
 )
 
 var (
-	convKind    string
-	convSurface string
-	convProject string
-	convJSON    bool
-	convLimit   int
-	convAll     bool
+	convKind            string
+	convSurface         string
+	convProject         string
+	convLimit           int
+	convAll             bool
+	convArchivedOnly    bool
+	convIncludeArchived bool
+
+	convCreateParticipants []string
 
 	convMsgLimit  int
+	convMsgAll    bool
 	convMsgBefore string
 	convMsgAfter  string
-	convMsgJSON   bool
 	convMsgFull   bool
 
-	convCreateJSON bool
-
-	convGetJSON        bool
-	convGetMessageJSON bool
-	convGetMessageBody bool
-
-	convParticipantsJSON bool
+	convGetMessageBody             bool
+	convGetMessageSaveAttachments  string
+	convGetMessageAttachments      []string
+	convGetMessageForce            bool
+	convGetMessageIncludePublished bool
 
 	convCatchUpSince string
-	convCatchUpJSON  bool
+	convCatchUpLimit int
+	convCatchUpAll   bool
 	convCatchUpFull  bool
 )
 
@@ -77,13 +81,15 @@ Commands:
   scion conversation messages <conv-ref>        View messages in a conversation
   scion conversation get <conv-ref>             Get conversation details
   scion conversation get-message <ref> <msg-id> Get a message from a conversation
+  scion conversation link <ref> [<msg-id>]      Print a web permalink for a conversation or message
   scion conversation create <name>              Create a new group conversation
+  scion conversation delete <ref>...            Delete one or more conversations
   scion conversation set-default <ref> <agent>  Set default agent for a conversation
   scion conversation group ...                  Manage project thread groups
 
 Conversation references:
-  conv:<uuid>     Direct conversation ID (full 36-character UUID)
-  <uuid>          Bare 36-character conversation ID
+  conv:<uuid>     Direct conversation ID (full 36-character UUID or unique prefix of at least 8 hex characters)
+  <uuid>          Bare conversation ID (full 36-character UUID or unique prefix of at least 8 hex characters)
   @<agent-name>   Agent DM conversation
   #<thread-name>  Named thread conversation`,
 	Args: cobra.NoArgs,
@@ -115,8 +121,8 @@ var conversationMessagesCmd = &cobra.Command{
 Pass --full to print complete untruncated message bodies and message IDs.
 
 Conversation references:
-  conv:<uuid>     Direct conversation ID (full 36-character UUID)
-  <uuid>          Bare 36-character conversation ID
+  conv:<uuid>     Direct conversation ID (full 36-character UUID or unique prefix of at least 8 hex characters)
+  <uuid>          Bare conversation ID (full 36-character UUID or unique prefix of at least 8 hex characters)
   @<agent-name>   Agent DM conversation
   #<thread-name>  Named thread conversation
 
@@ -144,9 +150,17 @@ Examples:
   scion conversation create "Sprint Planning" --project <project-id>
   scion conversation create "Debug Thread" --json
   scion conversation create "release-notes" --group Release
+  scion conversation create "team-sync" --participant agent:my-agent --participant user:alice@example.com
+  scion conversation create "team-sync" --participant @my-agent --participant user:alice-smith
 
 --group files the new conversation into a thread group of the same project
-(a group ID, or a name resolved within the project).`,
+(a group ID, or a name resolved within the project).
+
+--participant adds initial participants when creating the conversation
+(repeatable). Specify agent:<ref> (or @<agent>) for an agent ID, slug, or name,
+and user:<ref> (or <email>) for a user ID, email, or handle (display name,
+hyphenated display-name slug, or email local part). Unknown or inaccessible
+participants are rejected before the conversation is created.`,
 	Args: cobra.ExactArgs(1),
 	RunE: runConversationCreate,
 }
@@ -289,54 +303,45 @@ func init() {
 		cmd.Flags().StringVar(&convKind, "kind", "", "Filter by kind (direct, group)")
 		cmd.Flags().StringVar(&convSurface, "surface", "", "Filter by surface (native, discord, slack, etc.)")
 		cmd.Flags().StringVar(&convProject, "project", "", "Filter by project (slug, name or ID)")
-		cmd.Flags().BoolVar(&convJSON, "json", false, "Output in JSON format")
 		cmd.Flags().IntVar(&convLimit, "limit", 50, "Maximum number of conversations to show")
 		cmd.Flags().BoolVar(&convAll, "all", false, "Return all conversations without a limit")
+		cmd.Flags().BoolVar(&convArchivedOnly, "archived", false, "Show only archived conversations (ignored on hubs without hub.conversation_lifecycle, where active conversations are listed)")
+		cmd.Flags().BoolVar(&convIncludeArchived, "include-archived", false, "Include archived conversations in the list (ignored on hubs without hub.conversation_lifecycle, where active conversations are listed)")
 	}
 
 	// Messages flags
 	conversationMessagesCmd.Flags().IntVar(&convMsgLimit, "limit", 25, "Maximum number of messages to show")
+	conversationMessagesCmd.Flags().BoolVar(&convMsgAll, "all", false, "Return all messages without a limit")
 	conversationMessagesCmd.Flags().StringVar(&convMsgBefore, "before", "", "Show messages before this time (RFC3339)")
 	conversationMessagesCmd.Flags().StringVar(&convMsgAfter, "after", "", "Show messages after this time (RFC3339)")
-	conversationMessagesCmd.Flags().BoolVar(&convMsgJSON, "json", false, "Output in JSON format")
 	conversationMessagesCmd.Flags().BoolVar(&convMsgFull, "full", false, "Show full untruncated message text and message IDs")
 
 	// Create flags
 	conversationCreateCmd.Flags().StringVar(&convProject, "project", "", "Project slug, name or ID (defaults to current project)")
-	conversationCreateCmd.Flags().BoolVar(&convCreateJSON, "json", false, "Output in JSON format")
+	conversationCreateCmd.Flags().StringArrayVar(&convCreateParticipants, "participant", nil, "Initial participant to add (agent:<ref>, user:<ref>, @<agent>, or <email>; repeatable)")
 
 	// Get flags
-	conversationGetCmd.Flags().BoolVar(&convGetJSON, "json", false, "Output in JSON format")
-	conversationGetMessageCmd.Flags().BoolVar(&convGetMessageJSON, "json", false, "Output in JSON format")
 	conversationGetMessageCmd.Flags().BoolVar(&convGetMessageBody, "body", false, "Print only the message body to stdout (no added bytes)")
+	conversationGetMessageCmd.Flags().StringVar(&convGetMessageSaveAttachments, "save-attachments", "", "Save message attachments into this directory")
+	conversationGetMessageCmd.Flags().StringArrayVar(&convGetMessageAttachments, "attachment", nil, "Save only the named attachment (exact ID or name; repeatable)")
+	conversationGetMessageCmd.Flags().BoolVar(&convGetMessageForce, "force", false, "Overwrite existing files when saving attachments")
+	conversationGetMessageCmd.Flags().BoolVar(&convGetMessageIncludePublished, "include-published", false, "Download attachments even when already published as an artifact")
 
 	// Participants flags
-	conversationParticipantsCmd.Flags().BoolVar(&convParticipantsJSON, "json", false, "Output in JSON format")
 
 	// Catch-up flags
 	conversationCatchUpCmd.Flags().StringVar(&convCatchUpSince, "since", "1h", "Show messages from this duration ago (e.g. 30m, 2h)")
-	conversationCatchUpCmd.Flags().BoolVar(&convCatchUpJSON, "json", false, "Output in JSON format")
+	conversationCatchUpCmd.Flags().IntVar(&convCatchUpLimit, "limit", 50, "Maximum number of messages to show")
+	conversationCatchUpCmd.Flags().BoolVar(&convCatchUpAll, "all", false, "Return all messages without a limit")
 	conversationCatchUpCmd.Flags().BoolVar(&convCatchUpFull, "full", false, "Show full untruncated message text and message IDs")
 }
 
-func printConversationTruncationNotice(result *hubclient.ConversationListResult) {
-	if result == nil || !result.Truncated {
-		return
-	}
-	fmt.Fprintf(os.Stderr, "Showing %d of %d conversations; use --limit or --all to see more.\n",
-		len(result.Conversations), result.Total)
-}
-
 func runConversationList(cmd *cobra.Command, args []string) error {
-	if convAll && cmd.Flags().Changed("limit") {
-		return fmt.Errorf("cannot use --all together with --limit")
+	if err := validateListLimitFlags(cmd, convLimit, convAll, "limit", "all"); err != nil {
+		return err
 	}
-	if !convAll && convLimit <= 0 {
-		return fmt.Errorf("--limit must be a positive integer (got %d); use --all to list all conversations", convLimit)
-	}
-
-	if convJSON {
-		outputFormat = "json"
+	if convArchivedOnly && convIncludeArchived {
+		return fmt.Errorf("--archived and --include-archived are mutually exclusive")
 	}
 
 	settings, client, uat, err := requireHubClientUAT()
@@ -344,7 +349,7 @@ func runConversationList(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
+	ctx, cancel := listRequestContext(cmdContext(cmd), convAll)
 	defer cancel()
 
 	limit := convLimit
@@ -352,10 +357,18 @@ func runConversationList(cmd *cobra.Command, args []string) error {
 		limit = 0
 	}
 
+	archivedFilter := ""
+	if convArchivedOnly {
+		archivedFilter = "only"
+	} else if convIncludeArchived {
+		archivedFilter = "include"
+	}
+
 	opts := &hubclient.ListConversationsOptions{
-		Kind:    convKind,
-		Surface: convSurface,
-		Limit:   limit,
+		Kind:     convKind,
+		Surface:  convSurface,
+		Archived: archivedFilter,
+		Limit:    limit,
 	}
 
 	// Review round 1 finding #2 / design §3.2 addendum: project_id keeps
@@ -391,7 +404,7 @@ func runConversationList(cmd *cobra.Command, args []string) error {
 		if err := outputJSON(result); err != nil {
 			return err
 		}
-		printConversationTruncationNotice(result)
+		printListTruncationNotice(os.Stderr, len(result.Conversations), result.Total, result.Truncated, "conversations", "limit", "all")
 		return nil
 	}
 
@@ -417,71 +430,79 @@ func runConversationList(cmd *cobra.Command, args []string) error {
 	if err := tw.Flush(); err != nil {
 		return err
 	}
-	printConversationTruncationNotice(result)
+	printListTruncationNotice(os.Stderr, len(result.Conversations), result.Total, result.Truncated, "conversations", "limit", "all")
 	return nil
 }
 
 func runConversationMessages(cmd *cobra.Command, args []string) error {
-	if convMsgJSON {
-		outputFormat = "json"
+	if err := validateListLimitFlags(cmd, convMsgLimit, convMsgAll, "limit", "all"); err != nil {
+		return err
 	}
 
-	_, client, err := requireHubClient()
+	settings, client, err := requireHubClient()
 	if err != nil {
 		return err
 	}
 
-	ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
+	ctx, cancel := listRequestContext(cmdContext(cmd), convMsgAll)
 	defer cancel()
 
-	conversationID, err := resolveConversationRef(ctx, client, args[0])
+	conversationID, err := resolveConversationRef(ctx, client, optionalProjectID(settings), args[0])
 	if err != nil {
 		return err
 	}
 
-	opts := &hubclient.ConversationMessagesOptions{
-		Limit:  convMsgLimit,
-		Before: convMsgBefore,
-		After:  convMsgAfter,
-	}
-
-	result, err := client.Conversations().ListMessages(ctx, conversationID, opts)
+	pageRes, err := fetchListPages(ctx, convMsgLimit, convMsgAll, 200, func(ctx context.Context, pageLimit int, cursor string) ([]store.Message, string, int, error) {
+		opts := &hubclient.ConversationMessagesOptions{
+			Limit:  pageLimit,
+			Cursor: cursor,
+			Before: convMsgBefore,
+			After:  convMsgAfter,
+		}
+		res, err := client.Conversations().ListMessages(ctx, conversationID, opts)
+		if err != nil {
+			return nil, "", 0, err
+		}
+		return res.Items, res.NextCursor, res.TotalCount, nil
+	})
 	if err != nil {
-		return fmt.Errorf("failed to list messages: %w", err)
+		return formatConversationAccessError(conversationID, "list messages", err)
 	}
 
 	if isJSONOutput() {
-		return outputJSON(result)
+		populateDeliveryStatuses(pageRes.Items)
+		if err := outputJSON(messageListJSONOutput(pageRes)); err != nil {
+			return err
+		}
+		printListTruncationNotice(os.Stderr, len(pageRes.Items), pageRes.TotalCount, pageRes.Truncated, "messages", "limit", "all")
+		return nil
 	}
 
-	if len(result.Items) == 0 {
+	if len(pageRes.Items) == 0 {
 		fmt.Println("No messages found.")
 		return nil
 	}
 
-	items := chronologicalMessages(result.Items)
+	items := chronologicalMessages(pageRes.Items)
 	label := newUserLabeler(ctx, client)
 	if convMsgFull {
-		return writeConversationMessagesFull(os.Stdout, items, label)
-	}
-	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "TIME\tFROM\tMESSAGE")
-	for i := range items {
-		msg := &items[i]
-		timeStr := clitime.Format(msg.CreatedAt, clitime.Clock)
-		from := truncateRunes(msg.Sender, 20, true)
-		body := truncateRunes(msg.Msg, 60, true)
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\n", timeStr, from, body)
-		if authorizedBy := messageAuthorizedBy(msg, label); authorizedBy != "" {
-			_, _ = fmt.Fprintf(tw, "\t\t%s\n", authorizedBy)
+		if err := writeConversationMessagesFull(os.Stdout, items, label); err != nil {
+			return err
 		}
+		printListTruncationNotice(os.Stderr, len(pageRes.Items), pageRes.TotalCount, pageRes.Truncated, "messages", "limit", "all")
+		return nil
 	}
-	return tw.Flush()
+	if err := writeConversationMessagesTable(os.Stdout, items, label, false); err != nil {
+		return err
+	}
+	printListTruncationNotice(os.Stderr, len(pageRes.Items), pageRes.TotalCount, pageRes.Truncated, "messages", "limit", "all")
+	return nil
 }
 
 func runConversationCreate(cmd *cobra.Command, args []string) error {
-	if convCreateJSON {
-		outputFormat = "json"
+	participants, err := parseConversationCreateParticipants(convCreateParticipants)
+	if err != nil {
+		return err
 	}
 
 	settings, client, uat, err := requireHubClientUAT()
@@ -520,9 +541,10 @@ func runConversationCreate(cmd *cobra.Command, args []string) error {
 	}
 
 	req := &hubclient.CreateConversationRequest{
-		DisplayName: args[0],
-		ProjectID:   convProject,
-		Kind:        "group",
+		DisplayName:  args[0],
+		ProjectID:    convProject,
+		Kind:         "group",
+		Participants: participants,
 	}
 
 	// --group resolves within the same project the conversation is created
@@ -579,7 +601,79 @@ func runConversationCreate(cmd *cobra.Command, args []string) error {
 	if group != nil {
 		fmt.Printf("  Group:   %s\n", group.Name)
 	}
+	if len(participants) > 0 && len(conv.Participants) > 0 {
+		writeConversationGetParticipants(os.Stdout, conv.Participants)
+	}
 	return nil
+}
+
+// parseConversationCreateParticipants parses repeatable --participant flag
+// values into AddParticipantRequest entries. Accepted forms:
+//   - agent:<principal> (or agent:@<principal>)
+//   - user:<principal>  (or user:@<principal>)
+//   - @<agent>          (agent reference, no second '@')
+//   - <email> / @<email> (user email, contains '@')
+func parseConversationCreateParticipants(rawValues []string) ([]hubclient.AddParticipantRequest, error) {
+	if len(rawValues) == 0 {
+		return nil, nil
+	}
+	out := make([]hubclient.AddParticipantRequest, 0, len(rawValues))
+	for _, raw := range rawValues {
+		p, err := parseConversationCreateParticipant(raw)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+func parseConversationCreateParticipant(raw string) (hubclient.AddParticipantRequest, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return hubclient.AddParticipantRequest{}, newUsageError("invalid --participant %q: value cannot be empty (expected agent:<principal> or user:<principal>)", raw)
+	}
+
+	if kind, ref, ok := strings.Cut(trimmed, ":"); ok {
+		kind = strings.ToLower(strings.TrimSpace(kind))
+		ref = strings.TrimPrefix(strings.TrimSpace(ref), "@")
+		if kind != "agent" && kind != "user" {
+			return hubclient.AddParticipantRequest{}, newUsageError("invalid --participant %q: principal kind must be 'agent' or 'user' (expected agent:<principal> or user:<principal>)", raw)
+		}
+		if ref == "" {
+			return hubclient.AddParticipantRequest{}, newUsageError("invalid --participant %q: principal cannot be empty (expected %s:<principal>)", raw, kind)
+		}
+		return hubclient.AddParticipantRequest{
+			PrincipalKind: kind,
+			PrincipalID:   ref,
+		}, nil
+	}
+
+	if strings.HasPrefix(trimmed, "@") {
+		val := strings.TrimPrefix(trimmed, "@")
+		if val == "" {
+			return hubclient.AddParticipantRequest{}, newUsageError("invalid --participant %q: principal cannot be empty (expected @<agent>, agent:<principal>, or user:<principal>)", raw)
+		}
+		if strings.Contains(val, "@") {
+			return hubclient.AddParticipantRequest{
+				PrincipalKind: "user",
+				PrincipalID:   val,
+			}, nil
+		}
+		return hubclient.AddParticipantRequest{
+			PrincipalKind: "agent",
+			PrincipalID:   val,
+		}, nil
+	}
+
+	if strings.Contains(trimmed, "@") {
+		return hubclient.AddParticipantRequest{
+			PrincipalKind: "user",
+			PrincipalID:   trimmed,
+		}, nil
+	}
+
+	return hubclient.AddParticipantRequest{}, newUsageError("invalid --participant %q: specify kind as agent:<principal> or user:<principal> (or @<agent> / <email>)", raw)
 }
 
 // isThreadGroupsDisabledCreateError reports whether err is an older hub's
@@ -594,11 +688,8 @@ func isThreadGroupsDisabledCreateError(err error) bool {
 }
 
 func runConversationGet(cmd *cobra.Command, args []string) error {
-	if convGetJSON {
-		outputFormat = "json"
-	}
 
-	_, client, err := requireHubClient()
+	settings, client, err := requireHubClient()
 	if err != nil {
 		return err
 	}
@@ -606,14 +697,14 @@ func runConversationGet(cmd *cobra.Command, args []string) error {
 	ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
 	defer cancel()
 
-	conversationID, err := resolveConversationRef(ctx, client, args[0])
+	conversationID, err := resolveConversationRef(ctx, client, optionalProjectID(settings), args[0])
 	if err != nil {
 		return err
 	}
 
 	conv, err := client.Conversations().Get(ctx, conversationID)
 	if err != nil {
-		return fmt.Errorf("failed to get conversation: %w", err)
+		return formatConversationAccessError(conversationID, "get conversation", err)
 	}
 
 	if isJSONOutput() {
@@ -629,6 +720,9 @@ func runConversationGet(cmd *cobra.Command, args []string) error {
 	}
 	fmt.Printf("Created:        %s\n", clitime.Format(conv.CreatedAt, clitime.Full))
 	fmt.Printf("Last Activity:  %s\n", clitime.Format(conv.LastActivityAt, clitime.Full))
+	if conv.ArchivedAt != nil {
+		fmt.Printf("Archived:       %s\n", clitime.Format(*conv.ArchivedAt, clitime.Full))
+	}
 
 	writeConversationGetParticipants(os.Stdout, conv.Participants)
 	return nil
@@ -697,36 +791,85 @@ func writeMessageBody(w io.Writer, msg *store.Message) error {
 }
 
 func runConversationGetMessage(cmd *cobra.Command, args []string) error {
-	if convGetMessageJSON {
-		outputFormat = "json"
+	if convGetMessageBody && convGetMessageSaveAttachments != "" {
+		return errors.New("--body cannot be combined with --save-attachments")
+	}
+	if len(convGetMessageAttachments) > 0 && convGetMessageSaveAttachments == "" {
+		return errors.New("--attachment requires --save-attachments")
+	}
+	if convGetMessageForce && convGetMessageSaveAttachments == "" {
+		return errors.New("--force requires --save-attachments")
+	}
+	if convGetMessageIncludePublished && convGetMessageSaveAttachments == "" {
+		return errors.New("--include-published requires --save-attachments")
 	}
 
-	_, client, err := requireHubClient()
+	settings, client, err := requireHubClient()
 	if err != nil {
 		return err
 	}
 
-	ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
+	timeout := 30 * time.Second
+	if convGetMessageSaveAttachments != "" {
+		timeout = 5 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(cmdContext(cmd), timeout)
 	defer cancel()
 
-	conversationID, err := resolveConversationRef(ctx, client, args[0])
+	conversationID, err := resolveConversationRef(ctx, client, optionalProjectID(settings), args[0])
 	if err != nil {
 		return err
 	}
 
 	msg, err := client.Conversations().GetMessage(ctx, conversationID, args[1])
 	if err != nil {
-		return fmt.Errorf("failed to get message: %w", err)
+		var apiErr *apiclient.APIError
+		if errors.As(err, &apiErr) && apiErr.IsNotFound() && looksLikeTruncatedUUID(args[1]) {
+			return fmt.Errorf("failed to get message: message %q not found (a full 36-character message ID is required; use 'scion conversation messages %s --full' to list full message IDs): %w", args[1], conversationID, err)
+		}
+		return formatConversationAccessError(conversationID, "get message", err)
 	}
 
 	if convGetMessageBody {
-		return writeMessageBody(os.Stdout, msg)
+		return writeMessageBody(cmd.OutOrStdout(), msg)
+	}
+
+	var saveAnnotations []messageAttachmentJSON
+	var saveErr error
+	if convGetMessageSaveAttachments != "" {
+		saveAnnotations, saveErr = saveMessageAttachments(
+			ctx,
+			client.Conversations(),
+			cmd.ErrOrStderr(),
+			conversationID,
+			msg,
+			convGetMessageSaveAttachments,
+			convGetMessageAttachments,
+			convGetMessageForce,
+			convGetMessageIncludePublished,
+		)
 	}
 
 	if isJSONOutput() {
+		if convGetMessageSaveAttachments != "" && saveAnnotations != nil {
+			if jerr := outputMessageWithSaveJSON(cmd.OutOrStdout(), msg, saveAnnotations); jerr != nil {
+				return jerr
+			}
+			return saveErr
+		}
+		if saveErr != nil {
+			return saveErr
+		}
 		return outputJSON(msg)
 	}
 
+	if err := writeGetMessageText(ctx, client, cmd.OutOrStdout(), msg); err != nil {
+		return err
+	}
+	return saveErr
+}
+
+func writeGetMessageText(ctx context.Context, client hubclient.Client, out io.Writer, msg *store.Message) error {
 	senderProjectID := ""
 	if msg.SenderProjectID != nil {
 		senderProjectID = *msg.SenderProjectID
@@ -744,7 +887,7 @@ func runConversationGetMessage(cmd *cobra.Command, args []string) error {
 		dispatchFailureReason = *msg.DispatchFailureReason
 	}
 
-	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 	_, _ = fmt.Fprintf(tw, "ID\t%s\n", msg.ID)
 	_, _ = fmt.Fprintf(tw, "CONVERSATION ID\t%s\n", msg.ConversationID)
 	_, _ = fmt.Fprintf(tw, "PROJECT ID\t%s\n", msg.ProjectID)
@@ -769,16 +912,38 @@ func runConversationGetMessage(cmd *cobra.Command, args []string) error {
 	_, _ = fmt.Fprintf(tw, "READ\t%t\n", msg.Read)
 	_, _ = fmt.Fprintf(tw, "GROUP ID\t%s\n", msg.GroupID)
 	_, _ = fmt.Fprintf(tw, "CHANNEL\t%s\n", msg.Channel)
-	_, _ = fmt.Fprintf(tw, "THREAD ID\t%s\n", msg.ThreadID)
 	_, _ = fmt.Fprintf(tw, "CREATED\t%s\n", clitime.Format(msg.CreatedAt, clitime.Full))
+	if msg.EditedAt != nil {
+		_, _ = fmt.Fprintf(tw, "EDITED AT\t%s\n", clitime.Format(*msg.EditedAt, clitime.Full))
+	}
+	if isReactionHistoryMessage(msg) {
+		_, _ = fmt.Fprintf(tw, "REACTION\t%s\n", formatReactionHistoryLine(msg))
+	}
+	if summary := formatReactionSummaryLine(msg.Reactions); summary != "" {
+		_, _ = fmt.Fprintf(tw, "REACTIONS\t%s\n", strings.TrimPrefix(summary, "reactions: "))
+	}
+	deliveredAt := "-"
+	if msg.DeliveredAt != nil {
+		deliveredAt = clitime.Format(*msg.DeliveredAt, clitime.Full)
+	}
+	var verifiedPtr *bool
+	if msg.DeliveryOutcome != nil {
+		verifiedPtr = msg.DeliveryOutcome.Verified
+	}
+	deliveryStatus := messageDeliveryStatus(msg)
 	_, _ = fmt.Fprintf(tw, "DISPATCH STATE\t%s\n", msg.DispatchState)
 	_, _ = fmt.Fprintf(tw, "DISPATCHED AT\t%s\n", dispatchedAt)
+	_, _ = fmt.Fprintf(tw, "DELIVERED AT\t%s\n", deliveredAt)
+	_, _ = fmt.Fprintf(tw, "VERIFIED\t%s\n", formatVerifiedStatus(verifiedPtr, deliveryStatus))
 	_, _ = fmt.Fprintf(tw, "DISPATCH FAILURE REASON\t%s\n", dispatchFailureReason)
-	return tw.Flush()
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	return writeMessageAttachmentsText(out, msg.Attachments)
 }
 
 func runConversationSetDefault(cmd *cobra.Command, args []string) error {
-	_, client, err := requireHubClient()
+	settings, client, err := requireHubClient()
 	if err != nil {
 		return err
 	}
@@ -786,7 +951,7 @@ func runConversationSetDefault(cmd *cobra.Command, args []string) error {
 	ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
 	defer cancel()
 
-	conversationID, err := resolveConversationRef(ctx, client, args[0])
+	conversationID, err := resolveConversationRef(ctx, client, optionalProjectID(settings), args[0])
 	if err != nil {
 		return err
 	}
@@ -802,11 +967,8 @@ func runConversationSetDefault(cmd *cobra.Command, args []string) error {
 }
 
 func runConversationParticipants(cmd *cobra.Command, args []string) error {
-	if convParticipantsJSON {
-		outputFormat = "json"
-	}
 
-	_, client, err := requireHubClient()
+	settings, client, err := requireHubClient()
 	if err != nil {
 		return err
 	}
@@ -814,14 +976,14 @@ func runConversationParticipants(cmd *cobra.Command, args []string) error {
 	ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
 	defer cancel()
 
-	conversationID, err := resolveConversationRef(ctx, client, args[0])
+	conversationID, err := resolveConversationRef(ctx, client, optionalProjectID(settings), args[0])
 	if err != nil {
 		return err
 	}
 
 	conv, err := client.Conversations().Get(ctx, conversationID)
 	if err != nil {
-		return fmt.Errorf("failed to get conversation: %w", err)
+		return formatConversationAccessError(conversationID, "get conversation", err)
 	}
 
 	if isJSONOutput() {
@@ -837,7 +999,7 @@ func runConversationParticipants(cmd *cobra.Command, args []string) error {
 }
 
 func runConversationJoin(cmd *cobra.Command, args []string) error {
-	_, client, err := requireHubClient()
+	settings, client, err := requireHubClient()
 	if err != nil {
 		return err
 	}
@@ -845,7 +1007,7 @@ func runConversationJoin(cmd *cobra.Command, args []string) error {
 	ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
 	defer cancel()
 
-	conversationID, err := resolveConversationRef(ctx, client, args[0])
+	conversationID, err := resolveConversationRef(ctx, client, optionalProjectID(settings), args[0])
 	if err != nil {
 		return err
 	}
@@ -869,7 +1031,7 @@ func runConversationJoin(cmd *cobra.Command, args []string) error {
 }
 
 func runConversationLeave(cmd *cobra.Command, args []string) error {
-	_, client, err := requireHubClient()
+	settings, client, err := requireHubClient()
 	if err != nil {
 		return err
 	}
@@ -877,7 +1039,7 @@ func runConversationLeave(cmd *cobra.Command, args []string) error {
 	ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
 	defer cancel()
 
-	conversationID, err := resolveConversationRef(ctx, client, args[0])
+	conversationID, err := resolveConversationRef(ctx, client, optionalProjectID(settings), args[0])
 	if err != nil {
 		return err
 	}
@@ -891,19 +1053,19 @@ func runConversationLeave(cmd *cobra.Command, args []string) error {
 }
 
 func runConversationCatchUp(cmd *cobra.Command, args []string) error {
-	if convCatchUpJSON {
-		outputFormat = "json"
+	if err := validateListLimitFlags(cmd, convCatchUpLimit, convCatchUpAll, "limit", "all"); err != nil {
+		return err
 	}
 
-	_, client, err := requireHubClient()
+	settings, client, err := requireHubClient()
 	if err != nil {
 		return err
 	}
 
-	ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
+	ctx, cancel := listRequestContext(cmdContext(cmd), convCatchUpAll)
 	defer cancel()
 
-	conversationID, err := resolveConversationRef(ctx, client, args[0])
+	conversationID, err := resolveConversationRef(ctx, client, optionalProjectID(settings), args[0])
 	if err != nil {
 		return err
 	}
@@ -915,48 +1077,50 @@ func runConversationCatchUp(cmd *cobra.Command, args []string) error {
 
 	afterTime := time.Now().UTC().Add(-since).Format(time.RFC3339)
 
-	opts := &hubclient.ConversationMessagesOptions{
-		After: afterTime,
-	}
-
-	result, err := client.Conversations().ListMessages(ctx, conversationID, opts)
+	pageRes, err := fetchListPages(ctx, convCatchUpLimit, convCatchUpAll, 200, func(ctx context.Context, pageLimit int, cursor string) ([]store.Message, string, int, error) {
+		opts := &hubclient.ConversationMessagesOptions{
+			Limit:  pageLimit,
+			Cursor: cursor,
+			After:  afterTime,
+		}
+		res, err := client.Conversations().ListMessages(ctx, conversationID, opts)
+		if err != nil {
+			return nil, "", 0, err
+		}
+		return res.Items, res.NextCursor, res.TotalCount, nil
+	})
 	if err != nil {
-		return fmt.Errorf("failed to list messages: %w", err)
+		return formatConversationAccessError(conversationID, "list messages", err)
 	}
 
 	if isJSONOutput() {
-		return outputJSON(result)
+		populateDeliveryStatuses(pageRes.Items)
+		if err := outputJSON(messageListJSONOutput(pageRes)); err != nil {
+			return err
+		}
+		printListTruncationNotice(os.Stderr, len(pageRes.Items), pageRes.TotalCount, pageRes.Truncated, "messages", "limit", "all")
+		return nil
 	}
 
-	if len(result.Items) == 0 {
+	if len(pageRes.Items) == 0 {
 		fmt.Printf("No messages in the last %s.\n", convCatchUpSince)
 		return nil
 	}
 
-	items := chronologicalMessages(result.Items)
+	items := chronologicalMessages(pageRes.Items)
 	label := newUserLabeler(ctx, client)
 	if convCatchUpFull {
-		return writeConversationMessagesFull(os.Stdout, items, label)
-	}
-	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "TIME\tFROM\tMESSAGE")
-	for i := range items {
-		msg := &items[i]
-		timeStr := clitime.Format(msg.CreatedAt, clitime.Clock)
-		from := truncateRunes(msg.Sender, 20, true)
-		body := truncateRunes(msg.Msg, 60, true)
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\n", timeStr, from, body)
-		if authorizedBy := messageAuthorizedBy(msg, label); authorizedBy != "" {
-			_, _ = fmt.Fprintf(tw, "\t\t%s\n", authorizedBy)
+		if err := writeConversationMessagesFull(os.Stdout, items, label); err != nil {
+			return err
 		}
-		// A deferred message was never dispatched, so its attachments never
-		// reached this agent's home (ptone/scion#4596). The hub lists them
-		// only to a reader.
-		for _, a := range msg.DeferredAttachments {
-			_, _ = fmt.Fprintf(tw, "\t\t%s\n", messaging.AttachmentNotDeliveredLine(a.Name, a.Size, "the message was deferred"))
-		}
+		printListTruncationNotice(os.Stderr, len(pageRes.Items), pageRes.TotalCount, pageRes.Truncated, "messages", "limit", "all")
+		return nil
 	}
-	return tw.Flush()
+	if err := writeConversationMessagesTable(os.Stdout, items, label, true); err != nil {
+		return err
+	}
+	printListTruncationNotice(os.Stderr, len(pageRes.Items), pageRes.TotalCount, pageRes.Truncated, "messages", "limit", "all")
+	return nil
 }
 
 // chronologicalMessages returns a copy of msgs sorted from oldest to newest
@@ -969,9 +1133,50 @@ func chronologicalMessages(msgs []store.Message) []store.Message {
 	return sorted
 }
 
+// writeConversationMessagesTable writes conversation messages in table format
+// with TIME, FROM, ATT (attachment count, blank when 0), and MESSAGE columns.
+func writeConversationMessagesTable(w io.Writer, items []store.Message, label func(string) string, showDeferred bool) error {
+	caller := currentConversationCaller()
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	_, _ = fmt.Fprintln(tw, "TIME\tFROM\tATT\tMESSAGE")
+	for i := range items {
+		msg := &items[i]
+		timeStr := clitime.Format(msg.CreatedAt, clitime.Clock)
+		from := truncateRunes(msg.Sender, 20, true)
+		attCount := ""
+		if len(msg.Attachments) > 0 {
+			attCount = fmt.Sprintf("%d", len(msg.Attachments))
+		}
+		body := truncateRunes(msg.Msg, 60, true)
+		if isReactionHistoryMessage(msg) {
+			body = formatReactionHistoryLine(msg)
+		}
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", timeStr, from, attCount, body)
+		if summary := formatReactionSummaryLine(msg.Reactions); summary != "" {
+			_, _ = fmt.Fprintf(tw, "\t\t\t%s\n", summary)
+		}
+		if pendingNote := pendingDeliveryNotice(msg, caller); pendingNote != "" {
+			_, _ = fmt.Fprintf(tw, "\t\t\t%s\n", pendingNote)
+		}
+		if authorizedBy := messageAuthorizedBy(msg, label); authorizedBy != "" {
+			_, _ = fmt.Fprintf(tw, "\t\t\t%s\n", authorizedBy)
+		}
+		if showDeferred {
+			// A deferred message was never dispatched, so its attachments never
+			// reached this agent's home (ptone/scion#4596). The hub lists them
+			// only to a reader.
+			for _, a := range msg.DeferredAttachments {
+				_, _ = fmt.Fprintf(tw, "\t\t\t%s\n", messaging.AttachmentNotDeliveredLine(a.Name, a.Size, "the message was deferred"))
+			}
+		}
+	}
+	return tw.Flush()
+}
+
 // writeConversationMessagesFull prints full untruncated messages in
 // chronological order (ptone/scion#8469).
 func writeConversationMessagesFull(w io.Writer, items []store.Message, label func(string) string) error {
+	caller := currentConversationCaller()
 	for i := range items {
 		if i > 0 {
 			if _, err := fmt.Fprintln(w); err != nil {
@@ -983,6 +1188,9 @@ func writeConversationMessagesFull(w io.Writer, items []store.Message, label fun
 		if msg.ID != "" {
 			header += fmt.Sprintf(" (id: %s)", msg.ID)
 		}
+		if pendingNote := pendingDeliveryNotice(msg, caller); pendingNote != "" {
+			header += " " + pendingNote
+		}
 		if _, err := fmt.Fprintln(w, header); err != nil {
 			return err
 		}
@@ -991,7 +1199,19 @@ func writeConversationMessagesFull(w io.Writer, items []store.Message, label fun
 				return err
 			}
 		}
-		if _, err := fmt.Fprintln(w, msg.Msg); err != nil {
+		body := msg.Msg
+		if isReactionHistoryMessage(msg) {
+			body = formatReactionHistoryLine(msg)
+		}
+		if _, err := fmt.Fprintln(w, body); err != nil {
+			return err
+		}
+		if summary := formatReactionSummaryLine(msg.Reactions); summary != "" {
+			if _, err := fmt.Fprintf(w, "  %s\n", summary); err != nil {
+				return err
+			}
+		}
+		if err := writeMessageAttachmentsText(w, msg.Attachments); err != nil {
 			return err
 		}
 		for _, a := range msg.DeferredAttachments {
@@ -1001,6 +1221,117 @@ func writeConversationMessagesFull(w io.Writer, items []store.Message, label fun
 		}
 	}
 	return nil
+}
+
+// conversationCaller identifies the current agent caller from environment
+// variables so `scion conversation catch-up` and `scion conversation messages`
+// can mark in-flight rows addressed to this caller (ptone/scion#10323, D7-A).
+type conversationCaller struct {
+	agentID   string
+	agentSlug string
+	agentName string
+}
+
+func currentConversationCaller() conversationCaller {
+	return conversationCaller{
+		agentID:   strings.TrimSpace(os.Getenv("SCION_AGENT_ID")),
+		agentSlug: strings.TrimSpace(os.Getenv("SCION_AGENT_SLUG")),
+		agentName: strings.TrimSpace(os.Getenv("SCION_AGENT_NAME")),
+	}
+}
+
+func (c conversationCaller) isEmpty() bool {
+	return c.agentID == "" && c.agentSlug == "" && c.agentName == ""
+}
+
+func (c conversationCaller) matchesRecipient(msg *store.Message) bool {
+	if msg == nil || c.isEmpty() {
+		return false
+	}
+	if c.agentID != "" && msg.RecipientID != "" {
+		return msg.RecipientID == c.agentID
+	}
+	if msg.Recipient != "" {
+		if c.agentSlug != "" && msg.Recipient == "agent:"+c.agentSlug {
+			return true
+		}
+		if c.agentName != "" && msg.Recipient == "agent:"+c.agentName {
+			return true
+		}
+	}
+	return false
+}
+
+// messageDeliveryStatus returns msg.DeliveryStatus when populated, falling back
+// to store.DeriveMessageDeliveryStatus(msg.Type, msg.DispatchState).
+func messageDeliveryStatus(msg *store.Message) string {
+	if msg == nil {
+		return ""
+	}
+	if msg.DeliveryStatus != "" {
+		return msg.DeliveryStatus
+	}
+	return store.DeriveMessageDeliveryStatus(msg.Type, msg.DispatchState)
+}
+
+func populateDeliveryStatuses(items []store.Message) {
+	for i := range items {
+		if items[i].DeliveryStatus == "" {
+			items[i].DeliveryStatus = store.DeriveMessageDeliveryStatus(items[i].Type, items[i].DispatchState)
+		}
+	}
+}
+
+// isPendingDeliveryState reports whether dispatchState represents a message
+// that is still in flight toward a delivery attempt (ptone/scion#10323, D7-A).
+// Deliberately excludes store.MessageDispatchDeferred (saved for catch-up
+// during reincarnation) and store.MessageDispatchNotApplicable (recorded
+// without live delivery, ptone/scion#10525).
+func isPendingDeliveryState(dispatchState string) bool {
+	switch dispatchState {
+	case store.MessageDispatchPending,
+		store.MessageDispatchDispatched,
+		store.MessageDispatchDelivering,
+		store.MessageDispatchAwaitingSession:
+		return true
+	default:
+		return false
+	}
+}
+
+// pendingDeliveryNotice returns "(pending delivery to <recipient>)" when msg
+// is addressed to caller and its dispatchState is in flight (pending,
+// dispatched, delivering, or awaiting_session; ptone/scion#10323, D7-A).
+// Deferred rows are never annotated because they are never dispatched.
+// Returns "" otherwise.
+func pendingDeliveryNotice(msg *store.Message, caller conversationCaller) string {
+	if !caller.matchesRecipient(msg) {
+		return ""
+	}
+	if !isPendingDeliveryState(msg.DispatchState) {
+		return ""
+	}
+	// Legacy comment-free decision confirmations written before
+	// store.MessageDispatchNotApplicable (ptone/scion#10525) were stored with
+	// DispatchState=dispatched and DispatchedAt=nil and never handed to a
+	// dispatcher. Keep skipping them so historical rows do not show a permanent
+	// "(pending delivery ...)" note; if a real decision answer arrives later,
+	// message_id deduplication handles the repeat (ptone/scion#10323).
+	if msg.Type == messages.TypeDecisionResponse && msg.DispatchState == store.MessageDispatchDispatched && msg.DispatchedAt == nil {
+		return ""
+	}
+	recipient := msg.Recipient
+	if recipient == "" {
+		switch {
+		case caller.agentSlug != "":
+			recipient = "agent:" + caller.agentSlug
+		case caller.agentName != "":
+			recipient = "agent:" + caller.agentName
+		default:
+			recipient = msg.RecipientID
+		}
+	}
+	return fmt.Sprintf("(pending delivery to %s)", recipient)
 }
 
 // conversationListName is the NAME column of conversation list
@@ -1019,10 +1350,59 @@ func conversationListName(conv hubclient.ConversationDetail) string {
 	return "-"
 }
 
+// optionalProjectID returns the resolved project ID from settings or "" if no
+// project context is configured. Commands that also work in agent mode (where
+// the hub infers the caller's project from its token) or via DM list fallback
+// use this instead of failing early on an unresolved local project.
+func optionalProjectID(settings *config.Settings) string {
+	projectID, err := resolveProjectID(settings, "")
+	if err != nil {
+		return ""
+	}
+	return projectID
+}
+
+const (
+	// minConversationIDPrefixHex is the minimum number of hex characters required
+	// to resolve a shortened conversation ID prefix against visible conversations.
+	minConversationIDPrefixHex = 8
+
+	// conversationPrefixScanMaxPages bounds how many pages prefix resolution will
+	// scan before failing closed as truncated.
+	conversationPrefixScanMaxPages = 20
+)
+
+// conversationResolveStderr overrides os.Stderr for informational resolution
+// notes (such as explaining when a resolved conversation is archived) in tests.
+var conversationResolveStderr io.Writer
+
+func resolveStderr() io.Writer {
+	if conversationResolveStderr != nil {
+		return conversationResolveStderr
+	}
+	return os.Stderr
+}
+
+// formatConversationAccessError enriches Hub 403 Forbidden responses on
+// conversation reads with an actionable explanation without disclosing
+// anything the Hub itself did not return.
+func formatConversationAccessError(conversationID, action string, err error) error {
+	var apiErr *apiclient.APIError
+	if errors.As(err, &apiErr) && apiErr.IsForbidden() {
+		return fmt.Errorf("failed to %s: access denied for conversation %s — you are not a participant or lack permission to access it (for direct messages with a user, address user:<email> rather than another agent's DM conversation ID): %w", action, conversationID, err)
+	}
+	return fmt.Errorf("failed to %s: %w", action, err)
+}
+
 // resolveConversationRef resolves a conversation reference string to a conversation ID.
-// Supports conv:<uuid> and bare 36-character <uuid> directly. For @agent and
-// #thread, it first lists the caller's conversations and tries to match.
-func resolveConversationRef(ctx context.Context, client hubclient.Client, refStr string) (string, error) {
+// Supports conv:<uuid> and bare 36-character <uuid> directly, and unique hex ID
+// prefixes of at least 8 hex characters (conv:<prefix> or <prefix>) matched
+// against conversations visible to the caller (including archived ones). For
+// @agent it uses the hub's canonical conversation resolution endpoint, falling
+// back to direct-conversation listing by DMPeer only when no project context is
+// set (a human caller outside a linked project). For #thread it lists group
+// conversations and matches by display name.
+func resolveConversationRef(ctx context.Context, client hubclient.Client, projectID, refStr string) (string, error) {
 	if len(refStr) == 36 {
 		if id, err := uuid.Parse(refStr); err == nil {
 			return id.String(), nil
@@ -1031,8 +1411,12 @@ func resolveConversationRef(ctx context.Context, client hubclient.Client, refStr
 
 	ref, err := messaging.ParseReference(refStr)
 	if err != nil {
-		if looksLikeTruncatedUUID(refStr) {
-			return "", newUsageError("invalid conversation reference %q: truncated conversation IDs do not resolve; use a full 36-character UUID (conv:<uuid> or <uuid>): %w", refStr, err)
+		prefix, handled, prefixErr := parseConversationIDPrefix(refStr)
+		if prefixErr != nil {
+			return "", prefixErr
+		}
+		if handled {
+			return resolveConversationIDPrefix(ctx, client, projectID, refStr, prefix)
 		}
 		return "", newUsageError("invalid conversation reference %q: %w", refStr, err)
 	}
@@ -1043,20 +1427,7 @@ func resolveConversationRef(ctx context.Context, client hubclient.Client, refStr
 		return ref.Value, nil
 
 	case messaging.RefAgent:
-		// @<agent-name> — find direct conversation with this agent
-		convs, listErr := client.Conversations().List(ctx, &hubclient.ListConversationsOptions{
-			Kind: "direct",
-		})
-		if listErr != nil {
-			return "", fmt.Errorf("failed to list conversations for reference resolution: %w", listErr)
-		}
-		// Look for a conversation that matches this agent name in participants or display name
-		for _, conv := range convs.Conversations {
-			if conv.DisplayName == ref.Value || conv.DisplayName == "@"+ref.Value {
-				return conv.ID, nil
-			}
-		}
-		return "", fmt.Errorf("no conversation found for @%s", ref.Value)
+		return resolveAgentConversationRef(ctx, client, projectID, ref)
 
 	case messaging.RefThread:
 		// #<thread-name> — find group conversation by name
@@ -1075,6 +1446,263 @@ func resolveConversationRef(ctx context.Context, client hubclient.Client, refStr
 
 	default:
 		return "", newUsageError("unsupported conversation reference type: %s", refStr)
+	}
+}
+
+// isUUIDHyphenPos reports whether idx is a canonical UUID hyphen position
+// (8-4-4-4-12 layout: indices 8, 13, 18, 23).
+func isUUIDHyphenPos(idx int) bool {
+	return idx == 8 || idx == 13 || idx == 18 || idx == 23
+}
+
+// isASCIIHex reports whether c is an ASCII hexadecimal digit.
+func isASCIIHex(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+// parseConversationIDPrefix classifies refStr when messaging.ParseReference
+// rejects it. It returns (normalizedPrefix, true, nil) for a valid UUID prefix
+// with at least 8 hex characters (with or without a "conv:" prefix), a usage
+// error for invalid/too-short conversation ID prefixes, or ("", false, nil)
+// when refStr does not look like a conversation ID prefix at all.
+func parseConversationIDPrefix(refStr string) (string, bool, error) {
+	hasConvPrefix := strings.HasPrefix(refStr, "conv:")
+	raw := strings.TrimPrefix(refStr, "conv:")
+
+	if !hasConvPrefix && !looksLikeTruncatedUUID(raw) {
+		return "", false, nil
+	}
+
+	if raw == "" {
+		return "", false, newUsageError("invalid conversation reference %q: expected a full 36-character UUID (conv:<uuid> or <uuid>) or a hex prefix of at least %d hex characters", refStr, minConversationIDPrefixHex)
+	}
+
+	if len(raw) >= 36 {
+		return "", false, newUsageError("invalid conversation reference %q: expected a full 36-character UUID (conv:<uuid> or <uuid>) or a hex prefix of at least %d hex characters", refStr, minConversationIDPrefixHex)
+	}
+
+	hexCount := 0
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		switch {
+		case isASCIIHex(c):
+			if isUUIDHyphenPos(i) {
+				return "", false, newUsageError("invalid conversation reference %q: expected canonical UUID hyphenation (xxxxxxxx-xxxx-...) or an 8-character hex prefix (conv:<uuid> or <uuid>)", refStr)
+			}
+			hexCount++
+		case c == '-':
+			if !isUUIDHyphenPos(i) {
+				return "", false, newUsageError("invalid conversation reference %q: non-hex or misplaced hyphen in conversation ID prefix; use at least %d hex characters or a full 36-character UUID (conv:<uuid> or <uuid>)", refStr, minConversationIDPrefixHex)
+			}
+		default:
+			return "", false, newUsageError("invalid conversation reference %q: conversation ID prefix must contain only hex characters (and canonical UUID hyphens); use at least %d hex characters or a full 36-character UUID (conv:<uuid> or <uuid>)", refStr, minConversationIDPrefixHex)
+		}
+	}
+
+	if hexCount < minConversationIDPrefixHex {
+		return "", false, newUsageError("invalid conversation reference %q: conversation ID prefix must be at least %d hex characters (or use a full 36-character UUID, conv:<uuid> or <uuid>)", refStr, minConversationIDPrefixHex)
+	}
+
+	return strings.ToLower(raw), true, nil
+}
+
+// listVisibleConversationsForPrefix retrieves conversations visible to the
+// caller (including archived ones and readable project groups when projectID is
+// set), following cursor pagination and limit-truncation fallbacks up to
+// conversationPrefixScanMaxPages pages. Visibility is enforced exclusively by
+// the Hub's GET /api/v1/conversations endpoint. It returns truncated=true when
+// the scan did not complete (page cap reached, repeated cursor, or server
+// truncation that did not clear) so callers fail closed rather than acting on a
+// partial scan.
+func listVisibleConversationsForPrefix(ctx context.Context, client hubclient.Client, projectID string) ([]hubclient.ConversationDetail, bool, error) {
+	var (
+		all         []hubclient.ConversationDetail
+		seenIDs     = make(map[string]struct{})
+		seenCursors = make(map[string]struct{})
+		cursor      string
+		limit       int
+		truncated   bool
+	)
+
+	for pagesScanned := 0; ; pagesScanned++ {
+		if pagesScanned >= conversationPrefixScanMaxPages {
+			truncated = true
+			break
+		}
+		res, err := client.Conversations().List(ctx, &hubclient.ListConversationsOptions{
+			Archived:             "include",
+			IncludeProjectGroups: projectID,
+			Cursor:               cursor,
+			Limit:                limit,
+		})
+		if err != nil {
+			return nil, false, fmt.Errorf("failed to list conversations for prefix resolution: %w", err)
+		}
+		for _, conv := range res.Conversations {
+			if _, exists := seenIDs[conv.ID]; exists {
+				continue
+			}
+			seenIDs[conv.ID] = struct{}{}
+			all = append(all, conv)
+		}
+
+		if res.Cursor != "" {
+			if _, seen := seenCursors[res.Cursor]; seen {
+				truncated = true
+				break
+			}
+			seenCursors[res.Cursor] = struct{}{}
+			cursor = res.Cursor
+			continue
+		}
+		if res.Truncated {
+			if res.Total > len(all) && limit < res.Total {
+				limit = res.Total
+				continue
+			}
+			truncated = true
+			break
+		}
+		break
+	}
+
+	return all, truncated, nil
+}
+
+// conversationCandidateTitle returns the caller-visible title for a listed
+// conversation, or "" if none is present.
+func conversationCandidateTitle(conv hubclient.ConversationDetail) string {
+	if conv.Kind == "direct" && conv.DMPeer != nil && conv.DMPeer.Name != "" {
+		return "DM:" + conv.DMPeer.Name
+	}
+	if conv.DisplayName != "" {
+		return conv.DisplayName
+	}
+	if conv.ThreadName != "" {
+		return conv.ThreadName
+	}
+	return ""
+}
+
+func formatConversationCandidate(conv hubclient.ConversationDetail) string {
+	title := conversationCandidateTitle(conv)
+	archived := conv.ArchivedAt != nil
+	switch {
+	case title != "" && archived:
+		return fmt.Sprintf("conv:%s (%q, archived)", conv.ID, title)
+	case title != "":
+		return fmt.Sprintf("conv:%s (%q)", conv.ID, title)
+	case archived:
+		return fmt.Sprintf("conv:%s (archived)", conv.ID)
+	default:
+		return "conv:" + conv.ID
+	}
+}
+
+func resolveConversationIDPrefix(ctx context.Context, client hubclient.Client, projectID, refStr, prefix string) (string, error) {
+	if client == nil {
+		return "", fmt.Errorf("cannot resolve conversation prefix %q without a hub client", refStr)
+	}
+
+	convs, truncated, err := listVisibleConversationsForPrefix(ctx, client, projectID)
+	if err != nil {
+		return "", err
+	}
+
+	var matches []hubclient.ConversationDetail
+	for _, conv := range convs {
+		if strings.HasPrefix(strings.ToLower(conv.ID), prefix) {
+			matches = append(matches, conv)
+		}
+	}
+
+	switch len(matches) {
+	case 0:
+		if truncated {
+			return "", fmt.Errorf("conversation prefix %q not found in the first %d visible conversations (not all conversations were scanned); pass a full 36-character UUID", refStr, len(convs))
+		}
+		return "", fmt.Errorf("no conversation matching prefix %q (conversation may not exist, or you may not have access to it; use 'scion conversation list --include-archived' or pass a full 36-character UUID)", refStr)
+	case 1:
+		match := matches[0]
+		if truncated {
+			return "", fmt.Errorf("conversation prefix %q matched conv:%s within the first %d visible conversations, but not all conversations were scanned; pass a full 36-character UUID", refStr, match.ID, len(convs))
+		}
+		if match.ArchivedAt != nil {
+			_, _ = fmt.Fprintf(resolveStderr(), "Note: conversation %s is archived (hidden from default 'scion conversation list'; use --include-archived to list it).\n", match.ID)
+		}
+		return match.ID, nil
+	default:
+		slices.SortFunc(matches, func(a, b hubclient.ConversationDetail) int {
+			return strings.Compare(a.ID, b.ID)
+		})
+		candidates := make([]string, 0, len(matches))
+		for _, m := range matches {
+			candidates = append(candidates, formatConversationCandidate(m))
+		}
+		if truncated {
+			return "", fmt.Errorf("ambiguous: at least %d matches for %q (not all conversations were scanned): %s (specify a longer prefix or full 36-character UUID)", len(matches), refStr, strings.Join(candidates, ", "))
+		}
+		return "", fmt.Errorf("ambiguous: %d matches for %q: %s (specify a longer prefix or full 36-character UUID)", len(matches), refStr, strings.Join(candidates, ", "))
+	}
+}
+
+// resolveAgentConversationRef resolves an @<agent> reference to the caller's
+// direct conversation with that agent. It queries the hub's canonical read-only
+// GET /api/v1/conversations/resolve endpoint (the same canonical agent + DM-key
+// resolution path used by messaging). When a project context is in scope (either
+// projectID or an agent caller's token project), a not-found result from resolve
+// is authoritative and does not fall back to cross-project listing. Only when
+// the hub reports that a project ID is required (a human caller outside a linked
+// project) does it fall back to matching direct conversations by DMPeer (and
+// DisplayName) from Conversations().List.
+func resolveAgentConversationRef(ctx context.Context, client hubclient.Client, projectID string, ref *messaging.Reference) (string, error) {
+	res, err := client.Messaging().ResolveConversation(ctx, ref.Raw, projectID)
+	if err == nil {
+		if res != nil && res.Exists && res.Conversation != nil && res.Conversation.ID != "" {
+			return res.Conversation.ID, nil
+		}
+		if res != nil && !res.Exists && res.PeerAgent != nil {
+			return "", fmt.Errorf("no direct conversation exists with @%s yet; send a message with 'scion message @%s ...' to start one, or run 'scion conversation list' to see existing conversations", ref.Value, ref.Value)
+		}
+		return "", fmt.Errorf("no direct conversation found for @%s (run 'scion conversation list' to see existing conversations, or pass conv:<uuid>)", ref.Value)
+	}
+
+	var apiErr *apiclient.APIError
+	if errors.As(err, &apiErr) && apiErr.IsBadRequest() && strings.Contains(apiErr.Message, "Project ID is required") {
+		return resolveAgentDMFromList(ctx, client, ref.Value)
+	}
+	return "", fmt.Errorf("failed to resolve conversation for @%s: %w", ref.Value, err)
+}
+
+func resolveAgentDMFromList(ctx context.Context, client hubclient.Client, agentRef string) (string, error) {
+	convs, listErr := client.Conversations().List(ctx, &hubclient.ListConversationsOptions{
+		Kind: "direct",
+	})
+	if listErr != nil {
+		return "", fmt.Errorf("failed to list conversations for reference resolution: %w", listErr)
+	}
+
+	var matches []hubclient.ConversationDetail
+	for _, conv := range convs.Conversations {
+		peerMatch := conv.DMPeer != nil && conv.DMPeer.Kind == "agent" &&
+			(conv.DMPeer.Name == agentRef || conv.DMPeer.ID == agentRef)
+		displayMatch := conv.DisplayName == agentRef || conv.DisplayName == "@"+agentRef
+		if peerMatch || displayMatch {
+			matches = append(matches, conv)
+		}
+	}
+
+	switch len(matches) {
+	case 1:
+		return matches[0].ID, nil
+	case 0:
+		return "", fmt.Errorf("no direct conversation found for @%s (specify --project <id> or pass conv:<uuid> from 'scion conversation list')", agentRef)
+	default:
+		ids := make([]string, 0, len(matches))
+		for _, m := range matches {
+			ids = append(ids, "conv:"+m.ID)
+		}
+		return "", fmt.Errorf("multiple direct conversations match @%s (%s); pass conv:<uuid> explicitly or specify --project", agentRef, strings.Join(ids, ", "))
 	}
 }
 

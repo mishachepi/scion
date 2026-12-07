@@ -180,17 +180,17 @@ const (
 // classifyReplyRow returns how a message from the agent counts for reply
 // selection. The message types are the closed list of pkg/messages.
 //
-// An input-needed message is a question only when it carries a thread ID:
+// An input-needed message is a question only when it carries a channel:
 // the agent's own outbound messages filed in a direct conversation always
-// do, while the hub's subscriber notifications (sent on WAITING_FOR_INPUT
-// to every subscriber of the agent, whatever conversation it came from) do
-// not, and are skipped.
+// set Channel (e.g. "web" or an external surface), while the hub's subscriber
+// notifications (sent on WAITING_FOR_INPUT to every subscriber of the agent,
+// whatever conversation it came from) leave Channel empty and are skipped.
 func classifyReplyRow(m *hubstore.Message) replyRowKind {
 	switch m.Type {
 	case "", messages.TypeInstruction, messages.TypeReply, messages.TypeChat, messages.TypeGroupSet:
 		return replyRowAnswer
 	case messages.TypeInputNeeded:
-		if m.ThreadID != "" {
+		if m.Channel != "" {
 			return replyRowQuestion
 		}
 		return replyRowSkip
@@ -306,10 +306,14 @@ func replyPreflight(ctx context.Context, reader replyReader, agentID string, now
 // replyWaitKey is the same-caller key of a call: the principal whose
 // conversation is read, and the agent. That is the caller's user ID for a
 // user caller and the admin topic user for a call without a caller.
+// Returns "" if either the principal or agentID is empty (fail closed).
 func replyWaitKey(caller *CallerIdentity, adminUserID, agentID string) string {
 	principal := adminUserID
 	if caller != nil {
 		principal = caller.UserID
+	}
+	if principal == "" || agentID == "" {
+		return ""
 	}
 	return principal + "\x00" + agentID
 }
@@ -578,6 +582,32 @@ func (b *Bridge) standaloneAppendFence(taskID string) func(ctx context.Context) 
 			return false
 		}
 		return b.sdkTaskStore.HeartbeatExecution(ctx, taskID, OwnerID()) == nil
+	}
+}
+
+// replyAppendFence builds the poller append fence for standalone / shared-lease
+// mode: when sdkTaskStore is wired, the SDK task must be non-terminal and its
+// execution lease held; when replyWaitStore is wired, this call must still hold
+// its same-caller reply-wait lease. Returns nil in plugin mode (neither store
+// wired).
+func (b *Bridge) replyAppendFence(taskID, waitKey, waitHolder string, waitTTL time.Duration) func(ctx context.Context) bool {
+	if b.sdkTaskStore == nil && b.replyWaitStore == nil {
+		return nil
+	}
+	var sdkFence func(context.Context) bool
+	if b.sdkTaskStore != nil {
+		sdkFence = b.standaloneAppendFence(taskID)
+	}
+	return func(ctx context.Context) bool {
+		if sdkFence != nil && !sdkFence(ctx) {
+			return false
+		}
+		if b.replyWaitStore != nil {
+			if err := b.heartbeatReplyWait(ctx, waitKey, waitHolder, waitTTL); err != nil {
+				return false
+			}
+		}
+		return true
 	}
 }
 

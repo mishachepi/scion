@@ -419,8 +419,6 @@ func (s *Server) fallbackConversationsForDecisions(ctx context.Context, ds []*st
 		}
 		if m.ConversationID != "" {
 			out[id] = m.ConversationID
-		} else {
-			out[id] = m.ThreadID
 		}
 	}
 	return out
@@ -556,6 +554,16 @@ func (s *Server) handleAgentDecisionInterpreted(w http.ResponseWriter, r *http.R
 			map[string]interface{}{"keys": missingKeys})
 		return
 	}
+	// O-5 (ptone/scion#10465): agents cannot record interpreted answers for
+	// rule-proposal decision cards (would hide the card while leaving the
+	// proposal pending).
+	for _, d := range resolved {
+		if _, isRP := isRuleProposalChatKey(d.ChatKey); isRP {
+			writeError(w, http.StatusConflict, ErrCodeConflict,
+				"agents cannot record interpreted answers for rule-proposal decision cards", nil)
+			return
+		}
+	}
 
 	// Step 3: source message validation (exists, not soft-deleted, & same
 	// conversation -> 400 source_wrong_conversation; user sender -> 400
@@ -601,11 +609,11 @@ func (s *Server) handleAgentDecisionInterpreted(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	var commonThreadID string
+	var commonConvID string
 	var firstPrompt *store.Message
 	for _, d := range resolved {
 		prompt := promptsByID[d.MessageID]
-		if prompt == nil || prompt.ThreadID == "" {
+		if prompt == nil || prompt.ConversationID == "" {
 			writeError(w, http.StatusBadRequest, ErrCodeSourceWrongConversation,
 				fmt.Sprintf("%s: prompt message has no conversation", d.Key),
 				map[string]interface{}{"key": d.Key})
@@ -613,14 +621,14 @@ func (s *Server) handleAgentDecisionInterpreted(w http.ResponseWriter, r *http.R
 		}
 		if firstPrompt == nil {
 			firstPrompt = prompt
-			commonThreadID = prompt.ThreadID
-		} else if prompt.ThreadID != commonThreadID {
+			commonConvID = prompt.ConversationID
+		} else if prompt.ConversationID != commonConvID {
 			writeError(w, http.StatusBadRequest, ErrCodeSourceWrongConversation,
 				fmt.Sprintf("%s: decisions span different conversations", d.Key),
 				map[string]interface{}{"key": d.Key})
 			return
 		}
-		if sourceMsg.ThreadID == "" || sourceMsg.ThreadID != prompt.ThreadID {
+		if !sameConversation(sourceMsg, commonConvID) {
 			writeError(w, http.StatusBadRequest, ErrCodeSourceWrongConversation,
 				fmt.Sprintf("%s: source message is not in the decision's conversation", d.Key),
 				map[string]interface{}{"key": d.Key})
@@ -632,6 +640,17 @@ func (s *Server) handleAgentDecisionInterpreted(w http.ResponseWriter, r *http.R
 				map[string]interface{}{"key": d.Key})
 			return
 		}
+	}
+	commonChatKey, err := s.chatKeyForConversationID(ctx, commonConvID)
+	if err != nil {
+		writeErrorFromErr(w, err, "")
+		return
+	}
+	if commonChatKey == "" {
+		writeError(w, http.StatusBadRequest, ErrCodeSourceWrongConversation,
+			fmt.Sprintf("%s: prompt message has no conversation", resolved[0].Key),
+			map[string]interface{}{"key": resolved[0].Key})
+		return
 	}
 
 	if !strings.HasPrefix(sourceMsg.Sender, "user:") || sourceMsg.SenderID == "" || strings.HasPrefix(sourceMsg.Sender, "agent:") {
@@ -650,18 +669,18 @@ func (s *Server) handleAgentDecisionInterpreted(w http.ResponseWriter, r *http.R
 		}
 	}
 
-	// Step 4: source author permission — authorizeChatSend(author, threadKey)
+	// Step 4: source author permission — authorizeChatSend(author, chatKey)
 	// and, for a user-addressed DM row, author == addressed user.
 	authorIdent, ok := s.loadSourceAuthorIdentity(w, ctx, sourceMsg.SenderID)
 	if !ok {
 		return
 	}
-	if strings.HasPrefix(commonThreadID, "dm:") && !isDMParticipant(commonThreadID, authorIdent.ID()) {
+	if strings.HasPrefix(commonChatKey, "dm:") && !isDMParticipant(commonChatKey, authorIdent.ID()) {
 		writeError(w, http.StatusForbidden, ErrCodeSourceAuthorNotAllowed,
 			"source message author is not the addressed user of this decision", nil)
 		return
 	}
-	if _, serr := s.authorizeChatSend(ctx, authorIdent, commonThreadID); serr != nil {
+	if _, serr := s.authorizeChatSend(ctx, authorIdent, commonChatKey); serr != nil {
 		if serr.Status >= 500 {
 			serr.write(w)
 			return
@@ -701,7 +720,6 @@ func (s *Server) handleAgentDecisionInterpreted(w http.ResponseWriter, r *http.R
 		Type:           messages.TypeDecisionResponse,
 		AgentID:        agentID,
 		Channel:        "web",
-		ThreadID:       commonThreadID,
 		ConversationID: convID,
 		DispatchState:  store.MessageDispatchDispatched,
 		CreatedAt:      time.Now().UTC(),
@@ -809,21 +827,15 @@ func (s *Server) loadSourceAuthorIdentity(w http.ResponseWriter, ctx context.Con
 		writeErrorFromErr(w, err, "")
 		return nil, false
 	}
+	// Kept inline rather than userAccountActive: empty status is intentionally
+	// treated as active here for legacy/partial user records.
 	if (u.Status != "" && u.Status != store.UserStatusActive) || (u.ExpiresAt != nil && !u.ExpiresAt.After(time.Now())) {
 		writeError(w, http.StatusForbidden, ErrCodeSourceAuthorNotAllowed,
 			"source message author is not allowed to answer in this conversation", nil)
 		return nil, false
 	}
 	if u.IsFederated() {
-		email := u.Email
-		if u.FederatedEmail != nil && *u.FederatedEmail != "" {
-			email = *u.FederatedEmail
-		}
-		issuer := ""
-		if u.HomeIssuer != nil {
-			issuer = *u.HomeIssuer
-		}
-		return NewVisitorIdentity(u.ID, issuer, u.ID, email, u.DisplayName), true
+		return s.visitorIdentityFromUser(u), true
 	}
 	return applyViewAsMemberFromContext(ctx, NewAuthenticatedUser(u.ID, u.Email, u.DisplayName, u.Role, string(ClientTypeWeb))), true
 }
@@ -1025,6 +1037,20 @@ func (s *Server) handleAgentDecisionWithdraw(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	// O-5 (ptone/scion#10465): agents cannot withdraw rule-proposal decision
+	// cards directly via the decisions API (must withdraw the proposal itself).
+	for _, key := range parsed.Keys {
+		if versions, gerr := s.store.GetAgentDecisionVersions(ctx, agentID, key); gerr == nil {
+			for _, v := range versions {
+				if _, isRP := isRuleProposalChatKey(v.ChatKey); isRP {
+					writeError(w, http.StatusConflict, ErrCodeConflict,
+						"rule-proposal decision cards cannot be withdrawn via the decisions API; withdraw the proposal instead", nil)
+					return
+				}
+			}
+		}
+	}
+
 	res, err := s.store.WithdrawDecisions(ctx, &store.WithdrawDecisionsInput{
 		AskerAgentID: agentID,
 		Keys:         parsed.Keys,
@@ -1070,12 +1096,15 @@ func (s *Server) publishWithdrawnDecisions(ctx context.Context, rows []*store.De
 				chatKey, cached = promptsByID[d.MessageID]
 			}
 			if !cached {
-				prompt, err := s.store.GetMessage(ctx, d.MessageID)
-				if err != nil {
-					s.messageLog.Warn("decisions: withdrawn decision's prompt not found for decision.updated", "row_id", d.ID, "message_id", d.MessageID, "error", err)
-					continue
+				convID := d.ConversationID
+				if convID == "" {
+					if prompt, err := s.store.GetMessage(ctx, d.MessageID); err == nil && prompt != nil {
+						convID = prompt.ConversationID
+					}
 				}
-				chatKey = prompt.ThreadID
+				if convID != "" {
+					chatKey, _ = s.chatKeyForConversationID(ctx, convID)
+				}
 				if promptsByID == nil {
 					promptsByID = make(map[string]string)
 				}

@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agentcontrol"
@@ -28,6 +27,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/hubfire"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/trigger"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/google/uuid"
 )
 
 // Security inventory for trigger-routed exec (Stage 2 P8, ptone/scion#8241):
@@ -59,11 +59,14 @@ import (
 //  5. Attach target (agentId / launch_id): resolved to authoritative UUID agentId
 //     at authoring (never falls back to agentName at fire) and pinned to
 //     target.RunID via callAgentControlPinned.
-//  6. Overlap & subject claim: overlap_key="trigger:<triggerID>" (never
-//     schedule_id) in DB + ExecStartRequest.ScheduleID=triggerID in sciontool;
-//     subject mode "reuse" refused at authoring; "skip" acquires a
-//     trigger_subject_claims row bound to target.ID at admission and held until
-//     FinishScheduledExecRun finishes the run in the same transaction.
+//  6. Overlap & subject claim: overlap_key="trigger:<triggerID>:<actionIndex>"
+//     (never schedule_id) in DB + ExecStartRequest.ScheduleID in sciontool
+//     (triggerID for actionIndex 0; deterministic UUID v5 derived from overlap_key
+//     for actionIndex > 0 so sibling exec actions targeting the same agent do not
+//     collide on agent_overlap); subject mode "reuse" refused at authoring;
+//     "skip" acquires a trigger_subject_claims row keyed by
+//     (trigger_id, action_index, subject), bound to target.ID at admission and
+//     held until FinishScheduledExecRun finishes the run in the same transaction.
 //
 // B. Every authority check:
 //  1. Authoring (POST/PATCH /triggers, POST /triggers/{id}/resume):
@@ -141,6 +144,9 @@ func (a *execAction) ValidatePayload(req hubfire.FireRequest) error {
 }
 
 func (a *execAction) skipExecFire(ctx context.Context, req hubfire.FireRequest, p *scheduledExecPayload, reason, detail string) error {
+	if isDryRunPreview(ctx) {
+		return skipScheduledFire(reason)
+	}
 	if a != nil && a.srv != nil {
 		auditRec := newExecFireAudit(ctx, ScheduledExecAuditSkipped, req, p)
 		auditRec.Reason = detail
@@ -160,6 +166,9 @@ func (a *execAction) skipExecFire(ctx context.Context, req hubfire.FireRequest, 
 }
 
 func (a *execAction) refuseExecFire(ctx context.Context, req hubfire.FireRequest, auth FireAuthority, p *scheduledExecPayload, err error) {
+	if isDryRunPreview(ctx) {
+		return
+	}
 	if a != nil && a.srv != nil {
 		auditRec := newExecFireAudit(ctx, ScheduledExecAuditRefused, req, p)
 		auditRec.Reason = err.Error()
@@ -196,25 +205,17 @@ func (a *execAction) Preauthorize(ctx context.Context, req hubfire.FireRequest) 
 			a.refuseExecFire(ctx, req, FireAuthority{}, p, errors.New("missing trigger event"))
 			return &FireRefusal{Reason: execReasonRefused}, nil
 		}
-		var ep *store.WebhookEndpoint
-		if req.Event.SourceKind == store.TriggerSourceKindWebhook {
-			loaded, epErr := a.srv.store.GetWebhookEndpoint(ctx, req.Event.SourceID)
-			if epErr != nil {
-				if errors.Is(epErr, store.ErrNotFound) || errors.Is(epErr, store.ErrInvalidInput) {
-					a.refuseExecFire(ctx, req, FireAuthority{}, p, errors.New(execReasonSourceNotReplayProtected))
-					return &FireRefusal{Reason: execReasonSourceNotReplayProtected}, nil
-				}
-				return nil, fmt.Errorf("exec trigger fire: load webhook endpoint: %w", epErr)
+		_, replayRefusal, replayErr := a.srv.checkTriggerFireReplaySafety(ctx, req.Event)
+		if replayErr != nil {
+			return nil, fmt.Errorf("exec trigger fire: %w", replayErr)
+		}
+		if replayRefusal != nil {
+			execReason := execReasonSourceNotReplayProtected
+			if replayRefusal.Reason == trigger.FireReplayReasonMissingDeliveryID {
+				execReason = execReasonMissingDeliveryID
 			}
-			ep = loaded
-		}
-		if !trigger.SourceReplayProtected(req.Event.SourceKind, ep) {
-			a.refuseExecFire(ctx, req, FireAuthority{}, p, errors.New(execReasonSourceNotReplayProtected))
-			return &FireRefusal{Reason: execReasonSourceNotReplayProtected}, nil
-		}
-		if !execWebhookDeliveryProtected(req.Event) {
-			a.refuseExecFire(ctx, req, FireAuthority{}, p, errors.New(execReasonMissingDeliveryID))
-			return &FireRefusal{Reason: execReasonMissingDeliveryID}, nil
+			a.refuseExecFire(ctx, req, FireAuthority{}, p, errors.New(execReason))
+			return &FireRefusal{Reason: execReason}, nil
 		}
 		return nil, nil
 	}
@@ -222,18 +223,6 @@ func (a *execAction) Preauthorize(ctx context.Context, req hubfire.FireRequest) 
 		return nil, a.skipExecFire(ctx, req, p, execReasonMissedWindow, "missed_window")
 	}
 	return nil, nil
-}
-
-// execWebhookDeliveryProtected enforces the M1 replay rule for webhook-sourced
-// exec fires: a webhook delivery must carry a non-empty delivery id
-// (ev.Attributes["delivery"]). P4a will consolidate this into a shared helper
-// alongside dispatch_agent and exempt auth_mode == "hub_token" when auth_mode
-// lands.
-func execWebhookDeliveryProtected(ev *hubfire.FireEvent) bool {
-	if ev == nil || ev.SourceKind != store.TriggerSourceKindWebhook {
-		return true
-	}
-	return strings.TrimSpace(ev.Attributes["delivery"]) != ""
 }
 
 func (a *execAction) OnAuthorityRefused(ctx context.Context, req hubfire.FireRequest, err error) string {
@@ -286,7 +275,7 @@ func (s *Server) authorizeExecFire(
 		return target, fmt.Errorf("%w: revision ceiling does not allow %s", errScheduledAuthorityDenied, scheduledExecPermission)
 	}
 	if denial := s.authorizeAgentTargetAction(ctx, identity, target, ActionAttach); denial != nil {
-		return target, fmt.Errorf("%w: %s", errScheduledAuthorityDenied, denial.reason)
+		return target, fmt.Errorf("%w: %s", errScheduledAuthorityDenied, denial.Reason())
 	}
 	if err := s.fireStanding(ctx, auth, target); err != nil {
 		return target, fmt.Errorf("%w: standing: %v", errScheduledAuthorityDenied, err)
@@ -336,19 +325,27 @@ func (a *execAction) Authorize(
 		}
 		triggerCtx = built
 
-		// Per-trigger exec fire rate cap (own cap, separate from schedule quotas).
+		// Per-trigger exec fire rate cap (cap = 30 exec rows from other events per minute,
+		// separate from schedule quotas and from the event-level max_fires_per_minute).
+		// Count only exec rows from other events so non-exec siblings and earlier
+		// exec actions of the same matched event never rate-limit later exec siblings (O-c).
 		if req.Authority.DefinitionID != "" {
-			recentCount, countErr := a.srv.store.CountTriggerFiresSince(
+			excludeEventID := ""
+			if req.Event != nil {
+				excludeEventID = req.Event.ID
+			}
+			recentCount, countErr := a.srv.store.CountTriggerActionFiresSince(
 				ctx,
 				req.Authority.DefinitionID,
+				store.TriggerActionExec,
+				excludeEventID,
 				time.Now().Add(-time.Minute),
 				store.TriggerFireStatusSkipped,
 			)
 			if countErr != nil {
 				return nil, nil, fmt.Errorf("exec trigger fire: count recent fires: %w", countErr)
 			}
-			// The current firing row is already persisted in trigger_fires.
-			if recentCount > triggerExecMaxFiresPerMinute {
+			if recentCount >= triggerExecMaxFiresPerMinute {
 				return nil, nil, a.skipExecFire(ctx, req, p, execReasonRateLimit, "rate_limit")
 			}
 		}
@@ -387,8 +384,20 @@ func (a *execAction) dispatchExecAction(ctx context.Context, req hubfire.FireReq
 	var sciontoolScopeID string
 	if isTrigger {
 		if req.Authority.DefinitionID != "" {
-			overlapKey = "trigger:" + req.Authority.DefinitionID
-			sciontoolScopeID = req.Authority.DefinitionID
+			actionIdx := 0
+			if req.Event != nil && req.Event.Trigger != nil && req.Event.Trigger.ActionIndex >= 0 {
+				actionIdx = req.Event.Trigger.ActionIndex
+			}
+			overlapKey = fmt.Sprintf("trigger:%s:%d", req.Authority.DefinitionID, actionIdx)
+			if actionIdx == 0 {
+				sciontoolScopeID = req.Authority.DefinitionID
+			} else {
+				// sciontool requires ScheduleID to be a valid UUID; derive a
+				// deterministic per-(trigger, action_index) UUID so sibling exec
+				// actions targeting the same agent do not collide on agent_overlap,
+				// while repeated fires of the same action index still do (R1).
+				sciontoolScopeID = uuid.NewSHA1(uuid.NameSpaceOID, []byte(overlapKey)).String()
+			}
 		}
 	} else if req.Authority.DefinitionKind == hubfire.DefinitionKindSchedule {
 		scheduleID = req.Authority.DefinitionID
@@ -414,6 +423,7 @@ func (a *execAction) dispatchExecAction(ctx context.Context, req hubfire.FireReq
 		claimed, existing, claimErr := s.store.ClaimTriggerSubject(
 			ctx,
 			req.Authority.DefinitionID,
+			req.Event.Trigger.ActionIndex,
 			fireSubject,
 			req.Event.ID,
 			fireID,
@@ -428,6 +438,9 @@ func (a *execAction) dispatchExecAction(ctx context.Context, req hubfire.FireReq
 			return hubfire.FireOutcome{}, a.skipExecFire(ctx, req, p, execReasonSubjectBusy, "subject_busy")
 		}
 		heldClaim = claimed
+		if heldClaim != nil {
+			serverTriggerMetrics{srv: s}.RecordSubjectClaim(SubjectClaimStateActive, 1)
+		}
 	}
 	releaseUnboundClaim := func() {
 		if heldClaim == nil {
@@ -435,7 +448,11 @@ func (a *execAction) dispatchExecAction(ctx context.Context, req hubfire.FireReq
 		}
 		relCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), scheduledEventRecordTimeout)
 		defer cancel()
-		_, _ = s.store.ReleaseTriggerSubjectClaim(relCtx, heldClaim.ID, heldClaim.FireID, time.Now().UTC())
+		if released, _ := s.store.ReleaseTriggerSubjectClaim(relCtx, heldClaim.ID, heldClaim.FireID, time.Now().UTC()); released {
+			m := serverTriggerMetrics{srv: s}
+			m.RecordSubjectClaim(SubjectClaimStateActive, -1)
+			m.RecordSubjectClaim(SubjectClaimStateReleased, 1)
+		}
 	}
 
 	// Admission: the replica's tracked-run bound (never waits) and the
@@ -488,21 +505,47 @@ func (a *execAction) dispatchExecAction(ctx context.Context, req hubfire.FireReq
 	}
 	if isTrigger {
 		run.FireID = fireID
+		run.ExpectedFireAttempts = req.FireAttempts
 	} else {
 		run.EventID = fireID
 	}
-	if err := s.store.CreateScheduledExecRun(ctx, &run); err != nil {
+	// Q2 binding action-time M1/D2 re-check (ptone/scion#10466): for
+	// agent-recorded System One triggers, verify authority in the same tx as
+	// CreateScheduledExecRun so revocation rolls back with zero effect.
+	var createRunErr error
+	if isTrigger && (attr.InitiatorPrincipalKind == store.DelegationPrincipalAgent || attr.InitiatorCredentialKind == store.InitiatorCredentialKindAgent) {
+		createRunErr = s.store.WithTx(ctx, func(tx store.Store) error {
+			refused, rErr := s.recheckActionSystemOneAuthority(ctx, tx, req)
+			if rErr != nil {
+				return rErr
+			}
+			if refused {
+				return errActionRecordedAuthorityRefused
+			}
+			return tx.CreateScheduledExecRun(ctx, &run)
+		})
+	} else {
+		createRunErr = s.store.CreateScheduledExecRun(ctx, &run)
+	}
+	if createRunErr != nil {
 		releaseUnboundClaim()
-		if errors.Is(err, store.ErrScheduledExecOverlap) {
+		if errors.Is(createRunErr, errActionRecordedAuthorityRefused) {
+			return hubfire.FireOutcome{
+				Status: hubfire.FireStatusRefused,
+				Error:  trigger.ErrFireRecordedAuthorityRefused,
+			}, nil
+		}
+		if errors.Is(createRunErr, store.ErrScheduledExecOverlap) {
 			return hubfire.FireOutcome{}, a.skipExecFire(ctx, req, p, execReasonOverlap, "db_overlap_lease")
 		}
-		if errors.Is(err, store.ErrScheduledExecEventClosed) {
-			// Unadmitted-event recovery or shutdown already closed this event
-			// (and recorded its outcome on any parent schedule); send nothing
-			// and do not overwrite the recorded outcome (ptone/scion#8210).
+		if errors.Is(createRunErr, store.ErrScheduledExecEventClosed) {
+			// Unadmitted-event recovery, shutdown, or stale-attempt N10 fence
+			// already closed this event/fire; send nothing, do not overwrite
+			// the recorded outcome, and report content-free LeaseLost rather
+			// than a false Fired (ptone/scion#8210, ptone/scion#10778).
 			log.Warn("Scheduler: exec event already closed before run admission; nothing started")
 			return hubfire.FireOutcome{
-				Status:        hubfire.FireStatusFired,
+				Status:        hubfire.FireStatusLeaseLost,
 				ResultRef:     fireID,
 				TargetAgentID: target.ID,
 				Detached:      true,
@@ -510,7 +553,7 @@ func (a *execAction) dispatchExecAction(ctx context.Context, req hubfire.FireReq
 		}
 		// Nothing was sent. An existing run means this event was admitted
 		// before: it is never started again.
-		log.Error("Scheduler: exec run record not written; nothing started", "error", err)
+		log.Error("Scheduler: exec run record not written; nothing started", "error", createRunErr)
 		return hubfire.FireOutcome{}, errors.New(execReasonDispatchFailed)
 	}
 	s.auditScheduledExec(ctx, newExecFireAudit(ctx, ScheduledExecAuditAdmit, req, p))
@@ -570,8 +613,23 @@ func (a *execAction) dispatchExecAction(ctx context.Context, req hubfire.FireReq
 		return failRun(execReasonDispatchFailed)
 	case current.FinishedAt != nil:
 		log.Warn("Scheduler: exec run already finished before dispatch; nothing sent", "outcome", current.Outcome)
+		fireStatus, errReason := scheduledExecOutcomeToFireStatus(current.Outcome)
+		if errReason == "" {
+			reasonCtx, cancelReason := context.WithTimeout(context.WithoutCancel(ctx), scheduledEventRecordTimeout)
+			if isTrigger {
+				if tf, gErr := s.store.GetTriggerFire(reasonCtx, fireID); gErr == nil && tf != nil {
+					errReason = tf.Error
+				}
+			} else {
+				if ev, gErr := s.store.GetScheduledEvent(reasonCtx, fireID); gErr == nil && ev != nil {
+					errReason = ev.Error
+				}
+			}
+			cancelReason()
+		}
 		return hubfire.FireOutcome{
-			Status:        hubfire.FireStatusFired,
+			Status:        fireStatus,
+			Error:         errReason,
 			ResultRef:     fireID,
 			TargetAgentID: target.ID,
 			Detached:      true,
@@ -588,7 +646,7 @@ func (a *execAction) dispatchExecAction(ctx context.Context, req hubfire.FireReq
 	// result is only ever polled.
 	startCtx, cancelStart := context.WithCancel(context.WithoutCancel(ctx))
 	stopStart := context.AfterFunc(workCtx, cancelStart)
-	res, startErr := s.StartAgentExecRun(startCtx, target.ID, target.RunID, agentcontrol.ExecStartRequest{
+	res, startErr := s.StartAgentExecRun(startCtx, execOwnerScheduled, target.ID, target.RunID, agentcontrol.ExecStartRequest{
 		RunID:          fireID,
 		ScheduleID:     sciontoolScopeID,
 		Argv:           p.Command,

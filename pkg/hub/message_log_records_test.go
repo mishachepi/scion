@@ -28,7 +28,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -41,6 +40,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/artifacts"
 	"github.com/GoogleCloudPlatform/scion/pkg/eventbus"
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
+	"github.com/GoogleCloudPlatform/scion/pkg/messaging"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/util/logging"
 	"github.com/go-jose/go-jose/v4/jwt"
@@ -404,7 +404,7 @@ func TestMessageLog_ProcessMentions_OneRecord(t *testing.T) {
 	}
 	ctx := contextWithIdentity(context.Background(),
 		NewAuthenticatedUser(tid("user-tester"), "tester@example.com", "Tester", "admin", "web"))
-	results := srv.processMentions(ctx, []string{"rec-mention-target"}, primary, orig, "", "")
+	results := srv.processMentions(ctx, []string{"rec-mention-target"}, primary, orig, "")
 	require.Len(t, results, 1)
 	require.Equal(t, "delivered", results[0].Status, "%+v", results[0])
 
@@ -569,100 +569,6 @@ func TestMessageLog_DeliveryNotices_OneRecordEach(t *testing.T) {
 	assert.Contains(t, recs[1]["message_content"], "reincarnating")
 }
 
-// postBroadcast sends a project broadcast as the dev user.
-func postBroadcast(t *testing.T, srv *Server, projectID, body string) {
-	t.Helper()
-	rec := doRequest(t, srv, http.MethodPost, fmt.Sprintf("/api/v1/projects/%s/broadcast", projectID), map[string]interface{}{
-		"structured_message": &messages.StructuredMessage{
-			Sender: "user:test", Msg: body, Type: messages.TypeInstruction,
-		},
-	})
-	require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
-}
-
-// Direct broadcast: one record per recipient; the summary is an event.
-func TestMessageLog_BroadcastDirect_RecordPerRecipient(t *testing.T) {
-	srv, s := testServer(t)
-	projectID, _ := setupGroupTest(t, s, "3852-bcast", map[string]string{
-		"rec-bcast-a": string(state.PhaseRunning),
-		"rec-bcast-b": string(state.PhaseRunning),
-	})
-	srv.SetDispatcher(&brokerMockDispatcher{})
-	logger, buf := newJSONMessageLogger()
-	srv.SetMessageLogger(logger)
-
-	postBroadcast(t, srv, projectID, "records broadcast")
-
-	entries := messageLogEntries(t, buf)
-	assert.Len(t, recordsForRecipient(t, entries, "agent:rec-bcast-a"), 1, "%v", entries)
-	assert.Len(t, recordsForRecipient(t, entries, "agent:rec-bcast-b"), 1, "%v", entries)
-	assert.Len(t, messageRecords(t, entries), 2, "no summary record: %v", entries)
-	summary := findMessageLogEntry(t, entries, "broadcast message published")
-	assert.Equal(t, logging.LogKindEvent, summary[logging.AttrLogKind])
-}
-
-// A broadcast that reaches no recipient still appears once: the summary
-// is its record.
-func TestMessageLog_Broadcast_NoRecipients_SummaryIsRecord(t *testing.T) {
-	srv, s := testServer(t)
-	projectID, _ := setupGroupTest(t, s, "3852-bcast-none", map[string]string{
-		"rec-bcast-stopped": string(state.PhaseStopped),
-	})
-	srv.SetDispatcher(&brokerMockDispatcher{})
-	logger, buf := newJSONMessageLogger()
-	srv.SetMessageLogger(logger)
-
-	postBroadcast(t, srv, projectID, "records broadcast none")
-
-	recs := messageRecords(t, messageLogEntries(t, buf))
-	require.Len(t, recs, 1)
-	assert.Equal(t, "broadcast message published", recs[0]["msg"])
-}
-
-// Broadcast through the broker proxy: one record per recipient from the
-// proxy's delivery; the summary is an event.
-func TestMessageLog_BroadcastProxy_RecordPerRecipient(t *testing.T) {
-	srv, s := testServer(t)
-	projectID, agents := setupGroupTest(t, s, "3852-bcast-proxy", map[string]string{
-		"rec-bproxy-a": string(state.PhaseRunning),
-		"rec-bproxy-b": string(state.PhaseRunning),
-	})
-	dispatcher := &brokerMockDispatcher{}
-	srv.SetDispatcher(dispatcher)
-	events := NewChannelEventPublisher()
-	t.Cleanup(events.Close)
-	bus := eventbus.NewInProcessEventBus(slog.Default())
-	t.Cleanup(func() { _ = bus.Close() })
-	proxy := NewMessageBrokerProxy(bus, s, events, func() AgentDispatcher { return dispatcher }, slog.Default())
-	logger, buf := newJSONMessageLogger()
-	proxy.messageLog = logger
-	proxy.Start()
-	t.Cleanup(proxy.Stop)
-	srv.SetMessageBrokerProxy(proxy)
-	srv.SetMessageLogger(logger)
-	for slug := range agents {
-		proxy.subscribeAgent(projectID, slug)
-	}
-
-	postBroadcast(t, srv, projectID, "records broadcast proxy")
-
-	require.Eventually(t, func() bool {
-		entries := messageLogEntries(t, buf)
-		return len(recordsForRecipient(t, entries, "agent:rec-bproxy-a")) >= 1 &&
-			len(recordsForRecipient(t, entries, "agent:rec-bproxy-b")) >= 1
-	}, 5*time.Second, 10*time.Millisecond, "per-recipient records not written")
-	// No late duplicate or summary record may follow.
-	require.Never(t, func() bool {
-		return len(messageRecords(t, messageLogEntries(t, buf))) > 2
-	}, 200*time.Millisecond, 10*time.Millisecond, "an extra message record was written")
-	entries := messageLogEntries(t, buf)
-	assert.Len(t, recordsForRecipient(t, entries, "agent:rec-bproxy-a"), 1, "%v", entries)
-	assert.Len(t, recordsForRecipient(t, entries, "agent:rec-bproxy-b"), 1, "%v", entries)
-	assert.Len(t, messageRecords(t, entries), 2, "no summary record: %v", entries)
-	summary := findMessageLogEntry(t, entries, "broadcast message published")
-	assert.Equal(t, logging.LogKindEvent, summary[logging.AttrLogKind])
-}
-
 // newRecordTestProxy builds a broker proxy whose message log is captured.
 func newRecordTestProxy(t *testing.T, s store.Store, dispatcher AgentDispatcher) (*MessageBrokerProxy, *syncBuffer) {
 	t.Helper()
@@ -754,7 +660,9 @@ func TestMessageLog_BrokerInbound_OneRecord(t *testing.T) {
 			rec := f.sendBrokerInbound(t, msg, "discord", "discord:chan:inbound-rec", "")
 			require.Equal(t, tc.wantCode, rec.Code, "body: %s", rec.Body.String())
 
-			conv, convErr := f.store.GetConversationByExternalRef(context.Background(), "discord", "discord:chan:inbound-rec")
+			wantExtRef, keyErr := messaging.ThreadConversationExternalRef(f.project.ID, "discord:chan:inbound-rec")
+			require.NoError(t, keyErr)
+			conv, convErr := f.store.GetConversationByExternalRef(context.Background(), "discord", wantExtRef)
 			require.NoError(t, convErr)
 			require.NotNil(t, conv)
 			require.NotEmpty(t, conv.ID)
@@ -881,7 +789,6 @@ func TestMessageLog_DeliverToUser_NotPersisted_OneRecord(t *testing.T) {
 	projectID := setupBrokerTestProject(t, s)
 	sender := setupBrokerTestAgent(t, s, projectID, "rec-dtu-sender", "running")
 	proxy, buf := newRecordTestProxy(t, s, &brokerMockDispatcher{})
-	proxy.writeDenyEnabled = func() bool { return true }
 
 	msg := messages.NewInstruction("agent:"+sender.Slug, "user:alice", "records not persisted")
 	msg.SenderID = sender.ID
@@ -955,9 +862,6 @@ func TestMessageLog_UserNotification_DirectInbox_OneRecord(t *testing.T) {
 		const userID = "fed-rec-user"
 		env.useUserSubscription(t, userID, "COMPLETED")
 		_ = env.startRealBrokerProxy(t)
-		writeDeny := func() bool { return true }
-		env.nd.writeDenyEnabled = writeDeny
-		env.nd.brokerProxy.writeDenyEnabled = writeDeny
 
 		logger, buf := newJSONMessageLogger()
 		env.nd.messageLog = logger
@@ -1053,6 +957,7 @@ func TestMessageLog_HandleAgentMessage_Refused_LogsRefusalNotReceived(t *testing
 		srv, s, _, sender, target, _, _, _ := paritySetup(t)
 		target.Phase = string(state.PhaseStopped)
 		require.NoError(t, s.UpdateAgent(context.Background(), target))
+		require.NoError(t, s.UpdateAgentStatus(context.Background(), target.ID, store.AgentStatusUpdate{Phase: string(state.PhaseStopped)}))
 
 		logger, buf := newJSONMessageLogger()
 		srv.SetMessageLogger(logger)
@@ -1099,6 +1004,7 @@ func TestMessageLog_HandleAgentMessage_Refused_LogsRefusalNotReceived(t *testing
 		srv, s, _, _, target, _, _, _ := paritySetup(t)
 		target.Phase = string(state.PhaseStopped)
 		require.NoError(t, s.UpdateAgent(context.Background(), target))
+		require.NoError(t, s.UpdateAgentStatus(context.Background(), target.ID, store.AgentStatusUpdate{Phase: string(state.PhaseStopped)}))
 
 		logger, buf := newJSONMessageLogger()
 		srv.SetMessageLogger(logger)

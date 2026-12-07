@@ -28,6 +28,7 @@ import (
 	"entgo.io/ent/dialect"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/testutil"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -146,8 +147,7 @@ func TestAgentStore_MarkAgentContainerMissing(t *testing.T) {
 			require.NoError(t, s.UpdateAgent(ctx, a))
 		}},
 		{name: "soft deleted", broker: "broker-1", after: func(t *testing.T, a *store.Agent) {
-			a.DeletedAt = time.Now()
-			require.NoError(t, s.UpdateAgent(ctx, a))
+			softDeleteAgentAt(t, ctx, s, a.ID, time.Now())
 		}},
 	}
 	for _, stored := range []string{"", "preempted"} {
@@ -272,7 +272,7 @@ func TestAgentStore_ClearAgentRuntimeTarget(t *testing.T) {
 		assert.Empty(t, got.AppliedConfig.RuntimeTargetPending, "without recordPending no pending target is recorded")
 		assert.Equal(t, "example/image:1", got.AppliedConfig.Image)
 		assert.Equal(t, "remote", got.AppliedConfig.Profile)
-		assert.Equal(t, map[string]string{"A": "1"}, got.AppliedConfig.Env)
+		testutil.AssertEnvMapEqual(t, map[string]string{"A": "1"}, got.AppliedConfig.Env)
 		assert.Equal(t, newVersion, got.StateVersion)
 
 		// A full update by a holder of the pre-clear read must not write the
@@ -477,7 +477,7 @@ func TestAgentStore_SetAgentRuntimeTarget(t *testing.T) {
 		assert.Equal(t, "kubernetes|context=c|namespace=n", got.AppliedConfig.RuntimeTargetCandidate)
 		assert.Equal(t, "example/image:1", got.AppliedConfig.Image)
 		assert.Equal(t, "remote", got.AppliedConfig.Profile)
-		assert.Equal(t, map[string]string{"A": "1"}, got.AppliedConfig.Env)
+		testutil.AssertEnvMapEqual(t, map[string]string{"A": "1"}, got.AppliedConfig.Env)
 
 		// Empty values remove the keys.
 		written, err = s.SetAgentRuntimeTarget(ctx, a.ID, a.StateVersion, "kubernetes|context=c|namespace=n", "")

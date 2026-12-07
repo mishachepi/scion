@@ -24,10 +24,10 @@ Every timestamp the Hub returns, over REST, SSE and the Hub↔broker wire, is an
 
 Each user picks a zone with the **Display timezone** card on the profile settings page (see [Web Dashboard](/scion/workstation/dashboard/#display-timezone--clock)).
 
-- **Auto**, the default, follows the browser's zone for display only; the browser-detected zone stays in the browser and is not shared with agents.
+- **Auto**, the default, follows the browser's zone for display and sends the browser-detected IANA zone with messages to agents so the Hub can stamp `sender_timezone` (marked with `sender_timezone_source: "auto"`).
 - The value is stored as the `timezone` user preference, an IANA name; empty means Auto. `PATCH /api/v1/users/:id` with an invalid name returns `400` (see the [Users API](/scion/reference/api/)).
 - The display zone never changes an agent's `TZ`.
-- Only a pinned (non-empty) `timezone` preference is shared with agents you message: when you send a message to an agent, the Hub attaches it as `sender_timezone` in the message's `metadata`, whereas **Auto** sends no `sender_timezone` (see [Inbound Message Type Discrimination](/scion/hosted/user/messaging/#3-inbound-message-type-discrimination)).
+- A pinned (non-empty) `timezone` preference always takes precedence and is attached as `sender_timezone` in message `metadata`; when set to **Auto**, the client's detected IANA zone is validated by the Hub and stamped as `sender_timezone` with `sender_timezone_source: "auto"`, while invalid client values are ignored (see [Inbound Message Type Discrimination](/scion/hosted/user/messaging/#3-inbound-message-type-discrimination)).
 
 ### Metrics dashboard day buckets
 
@@ -52,7 +52,8 @@ The CLI shows times in the local zone of the machine it runs on. Inside an agent
 - The two flags are mutually exclusive.
 - `--tz Local` and names that are not IANA zones are rejected.
 - JSON output (`--format json`) is unchanged by either flag; it always carries UTC `Z` timestamps.
-- There is no environment-variable override. The CLI does not read the Hub display preference.
+- There is no environment-variable override for CLI display formatting. The CLI does not read the Hub display preference.
+- When you send a message from the CLI (`scion message`) and have no pinned profile time zone, the CLI sends the host's local IANA zone (from `TZ` or the system zone) so the Hub can stamp `sender_timezone` with `sender_timezone_source: "auto"`. A pinned profile time zone still takes precedence.
 
 ### 24-hour clock
 
@@ -74,7 +75,7 @@ If the Hub cannot read the environment-variable store for steps 2 or 3, it does 
 
 ### Hub default timezone
 
-Admins set it in the web dashboard under **Admin → Server Config**, in the **Agent Defaults** card (field **Default Timezone**), or through `PUT /api/v1/admin/server-config` with the top-level field `default_timezone` (stored as the Layer-1 key `agent_defaults.default_timezone`).
+Admins set it in the web dashboard under **Admin → Server Config → Agent Defaults** (field **Default Timezone**), or through `PUT /api/v1/admin/server-config` with the top-level field `default_timezone` (stored as the Layer-1 key `agent_defaults.default_timezone`).
 
 - An invalid name, or `Local`, is rejected with `422`.
 - Empty means no Hub default.
@@ -112,7 +113,7 @@ A pin is the agent's explicit timezone. It is set in three ways:
   The field is accepted in any phase except on a deleted agent (`409`). A running container keeps its `TZ` until the next start, and the response warns `explicitTimezone applies at the agent's next start`. When the caller can view the agent's env, the response also carries `resolvedTimezone` (the `TZ` the next start sends, `""` when none) and `timezoneSource` (the step in the table above), as `GET /api/v1/agents/:id` does, since the zone can come from a `TZ` environment variable. See the [Agents API](/scion/reference/api/).
 - **Later, in the web dashboard.** The agent's **Edit** page has a **Timezone** field (in the **General** section of the by-function view). Pick a zone to pin it, or press **Clear** to unpin it; either is saved with the page's **Save**, like any other field, and applies at the agent's next start.
 
-An agent created by an older Hub may have a `TZ` saved in its applied config env. The Hub converts that value to a pin (source `legacy`) the first time it reads the agent's timezone. The `applied-config-tz-cleanup` operation does the same for every agent in one pass (see [Operator steps](#operator-steps)).
+An agent created by an older Hub may have a `TZ` saved in its applied config env. The Hub converts that value to a pin (source `legacy`) the first time it reads the agent's timezone.
 
 ### Reincarnate
 
@@ -134,14 +135,10 @@ See [Scheduling](/scion/hosted/user/scheduling/#schedules-paused-by-the-hub).
 
 ## Operator steps
 
-Two maintenance migrations relate to times. An admin runs them from **Admin → Maintenance** in the web dashboard, which offers a dry run, or with `POST /api/v1/admin/maintenance/migrations/<key>/run`. On SQLite, the Hub also runs `utc-timestamp-normalize` by itself at start when it is needed (see below); nothing runs `applied-config-tz-cleanup` automatically.
+Timestamp normalization (`utc-timestamp-normalize`) runs automatically at Hub start on both SQLite and Postgres, and no longer has a manual card on **Admin → Maintenance**:
 
-| Key | What it does | When to run it |
-| :--- | :--- | :--- |
-| `utc-timestamp-normalize` | Rewrites stored timestamps to canonical UTC, so that ordering and paging are exact. On SQLite it covers every table time column and the times inside JSON fields; on Postgres, the times inside JSON fields. On SQLite, rows that the database driver cannot read are repaired automatically before the Hub uses the database, after a database snapshot. Such rows come from a Hub running in a zone that has no letter abbreviation and an offset that is not a whole hour (for example `Asia/Kathmandu`). For such a zone Go prints the four-digit numeric offset in place of the abbreviation, so the stored value contains `+0545 +0545`. On SQLite, the Hub also runs the whole operation once at start, in the background and after the same snapshot, when its startup check finds other values that are not canonical; the run is recorded on the operation's row (started by `system:hub-start`) with its run log. | On SQLite, nothing to do: the Hub runs it at start. If that run fails, the Hub logs an error naming the tables and retries at the next start; run it by hand to fix them sooner. Postgres has no startup check, so run it once after upgrading, after a backup. Safe to re-run, and it can run again after it completes. |
-| `applied-config-tz-cleanup` | Converts `TZ` values that older Hubs saved in agents' applied config env into `legacy` pins, in one pass, and reports how many agents it converted. | Optional, because the Hub already converts each agent lazily. Run it **before** `applied-config-env-cleanup` to keep every saved `TZ` as a pin; if the env cleanup runs first, saved values with no live source are removed and those agents follow the chain instead. Safe to re-run, and it can run again after it completes; a second run converts 0. |
-
-The Maintenance page offers **Run** for a pending migration and **Retry** for a failed one, and no button once a migration has completed. To re-run one of these after it has completed, use `POST /api/v1/admin/maintenance/migrations/<key>/run`.
+- **SQLite:** Rows that the database driver cannot read (written in a zone with a four-digit numeric offset abbreviation, such as `Asia/Kathmandu` `+0545 +0545`) are repaired automatically before the Hub uses the database, after a one-time database snapshot (`<db>.pre-utc-timestamp-normalize-<time>.bak`). On startup, the Hub also checks scalar ent time columns and JSON-embedded times in the background and, if any non-canonical values remain, runs the normalizer once after taking or reusing the same snapshot. If that run fails or is interrupted, the Hub logs an error naming the tables and retries on the next start.
+- **Postgres:** Scalar time columns are `timestamptz`. On startup, the Hub checks JSON-embedded timestamps (`agents.exposed_ports`, `access_policies.conditions`) in the background and rewrites any non-canonical values to UTC automatically.
 
 ## Related
 

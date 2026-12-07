@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
@@ -500,6 +501,7 @@ func (s *Server) handleNotificationRoutes(w http.ResponseWriter, r *http.Request
 					return
 				}
 			}
+			s.publishInboxHint(r.Context(), caller.ID, InboxHint{Category: InboxCategoryNotifications})
 			writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 			return
 		}
@@ -507,6 +509,7 @@ func (s *Server) handleNotificationRoutes(w http.ResponseWriter, r *http.Request
 			writeErrorFromErr(w, err, "")
 			return
 		}
+		s.publishInboxHint(r.Context(), caller.ID, InboxHint{Category: InboxCategoryNotifications})
 		slog.Info("All notifications acknowledged", "subscriberType", caller.Type, "subscriberID", caller.ID)
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 		return
@@ -542,6 +545,40 @@ func (s *Server) handleNotificationRoutes(w http.ResponseWriter, r *http.Request
 			writeErrorFromErr(w, err, "Notification")
 			return
 		}
+		if !caller.isAgent() &&
+			s.experimentEnabled(experiments.InboxDashboard) &&
+			notif.Status == store.NotificationStatusArtifactReviewRequested &&
+			notif.ResourceID != "" &&
+			(notif.ResourceType == "" || notif.ResourceType == store.NotificationResourceArtifact) {
+			// Inbox reviews deduplicates ARTIFACT_REVIEW_REQUESTED rows per
+			// artifact (keeping the newest). Best-effort ack any older unacked
+			// duplicates for the same user and artifact so Dismiss sticks and
+			// the bell list stays consistent.
+			siblings, sErr := s.store.GetNotifications(r.Context(), caller.Type, caller.ID, true)
+			if sErr != nil {
+				slog.Warn("Failed to list sibling review-request notifications for ack",
+					"notificationID", id, "resourceID", notif.ResourceID, "error", sErr)
+			} else {
+				if caller.Token != nil {
+					siblings = scopeNotificationsForToken(s.tokenRowCheck(r.Context(), caller, permInboxWrite), siblings)
+				}
+				for _, n := range siblings {
+					if n.ID == notif.ID || n.Status != store.NotificationStatusArtifactReviewRequested || n.ResourceID != notif.ResourceID {
+						continue
+					}
+					if n.ResourceType != "" && n.ResourceType != store.NotificationResourceArtifact {
+						continue
+					}
+					if aErr := s.store.AcknowledgeNotification(r.Context(), n.ID); aErr != nil {
+						slog.Warn("Failed to acknowledge sibling review-request notification",
+							"notificationID", id, "siblingID", n.ID, "resourceID", notif.ResourceID, "error", aErr)
+					}
+				}
+			}
+		}
+		if !caller.isAgent() {
+			s.publishInboxHint(r.Context(), caller.ID, InboxHint{Category: InboxCategoryNotifications})
+		}
 		slog.Info("Notification acknowledged", "notificationID", id, "subscriberType", caller.Type, "subscriberID", caller.ID)
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 		return
@@ -565,6 +602,8 @@ var allowedTriggerActivities = []string{
 	"STALLED",
 	"ERROR",
 	NotificationStatusHarnessError,
+	NotificationStatusQuotaExhausted,
+	NotificationStatusDegenerateOutput,
 	NotificationStatusHalted,
 	"SUSPENDED",
 	"STOPPED",
@@ -931,7 +970,7 @@ func (s *Server) handleSubscriptionRoutes(w http.ResponseWriter, r *http.Request
 			if !caller.ownsSubscription(sub) {
 				continue
 			}
-			if rows != nil && !rows.allows(sub.ProjectID) {
+			if rows != nil && !rows.Allows(sub.ProjectID) {
 				continue
 			}
 			if err := s.store.DeleteNotificationSubscription(ctx, id); err != nil {
@@ -1133,7 +1172,7 @@ func (s *Server) readableSubscriptionTemplates(ctx context.Context, caller *noti
 	readable := map[string]bool{}
 	out := make([]store.SubscriptionTemplate, 0, len(templates))
 	for _, tmpl := range templates {
-		if rows != nil && !rows.allows(tmpl.ProjectID) {
+		if rows != nil && !rows.Allows(tmpl.ProjectID) {
 			continue
 		}
 		if tmpl.ProjectID != "" {

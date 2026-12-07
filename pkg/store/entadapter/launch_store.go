@@ -30,6 +30,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/entc"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/limitdefinition"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/usagereservation"
+	"github.com/GoogleCloudPlatform/scion/pkg/observability/txdiag"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
@@ -109,7 +110,7 @@ func (s *AgentStore) beginLaunchTx(ctx context.Context) (*launchTx, error) {
 	if db == nil {
 		return nil, fmt.Errorf("launch store: not backed by a *sql.DB")
 	}
-	conn, err := db.Conn(ctx)
+	conn, err := txdiag.Conn(ctx, db)
 	if err != nil {
 		return nil, fmt.Errorf("launch store: acquiring connection: %w", err)
 	}
@@ -284,6 +285,11 @@ func (s *AgentStore) beginLaunch(ctx context.Context, agentID, kind string, time
 	if err != nil {
 		return "", mapError(err)
 	}
+	if s.runAttribution.load() != nil && updated.LaunchRunID != "" {
+		if err := fillRunAttributionLaunchIDTx(ctx, ltx.client, updated.LaunchRunID, newID); err != nil {
+			return "", err
+		}
+	}
 	// Observed for the fingerprint only: beginning a launch is not a
 	// transition (design 2.1).
 	var hooks commitHooks
@@ -347,7 +353,11 @@ func (s *AgentStore) MarkLaunchAccepted(ctx context.Context, agentID, launchID, 
 		upd.SetLaunchOwner(owner)
 	}
 	if state.Phase(current.Phase) == state.PhaseCreated {
-		upd.SetPhase(string(state.PhaseProvisioning))
+		// Moving phase created -> provisioning must bump state_version so a
+		// concurrent stale UpdateAgent gets ErrVersionConflict instead of
+		// rewinding Phase back to created (ptone/scion#10606 D4).
+		upd.SetPhase(string(state.PhaseProvisioning)).
+			SetStateVersion(current.StateVersion + 1)
 	}
 	updated, err := upd.Save(ctx)
 	if err != nil {

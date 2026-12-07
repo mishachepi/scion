@@ -75,6 +75,13 @@ func (p *purgeCountingStore) PurgeOldTriggerHistory(_ context.Context, _ time.Ti
 	return 0, 0, nil
 }
 
+func (p *purgeCountingStore) PurgeOldTriggerHistoryWithPayloadRefs(_ context.Context, _ time.Time) (int, int, []string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.triggerHistoryPurgeCall++
+	return 0, 0, nil, nil
+}
+
 func (p *purgeCountingStore) ReleaseTerminalTriggerSubjectClaims(_ context.Context, _ time.Time) (int, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -87,6 +94,25 @@ func (p *purgeCountingStore) PurgeOldTriggerSubjectClaims(_ context.Context, _ t
 	defer p.mu.Unlock()
 	p.triggerClaimPurgeCalls++
 	return 0, nil
+}
+
+func (p *purgeCountingStore) PurgeExpiredRotatedWebhookSecrets(_ context.Context, _ time.Time, _ time.Duration) (int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return 0, nil
+}
+
+func (p *purgeCountingStore) ListOrphanedBoundWebhookEndpoints(_ context.Context, _ int) ([]store.WebhookEndpoint, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return nil, nil
+}
+
+// ChatTriggerBindingStore implements store.ChatTriggerBindingStoreProvider so
+// trigger maintenance observes that this partial test double has no backing
+// chat-binding store instead of calling through the nil embedded store.Store.
+func (p *purgeCountingStore) ChatTriggerBindingStore() store.ChatTriggerBindingStore {
+	return nil
 }
 
 func (p *purgeCountingStore) counts() (agents, events int) {

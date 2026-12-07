@@ -42,6 +42,8 @@ var _ store.DurableQueuePendingCounter = (*CompositeStore)(nil)
 var _ store.DurableQueuePendingCounter = (*DurableQueueStore)(nil)
 var _ store.DurableQueueFairClaimer = (*CompositeStore)(nil)
 var _ store.DurableQueueFairClaimer = (*DurableQueueStore)(nil)
+var _ store.DurableQueueBatchCompleter = (*CompositeStore)(nil)
+var _ store.DurableQueueBatchCompleter = (*DurableQueueStore)(nil)
 
 // durableQueueDeleteBatch bounds the IN lists of durable queue queries and
 // mutations (such as trim deletes and nudge updates).
@@ -228,7 +230,7 @@ func (s *DurableQueueStore) EnqueueDurableItem(ctx context.Context, tx store.Tx,
 }
 
 // ClaimDurableItems implements store.DurableQueueStore.
-func (s *DurableQueueStore) ClaimDurableItems(ctx context.Context, kind, owner string, now, leaseUntil time.Time, limit int) ([]store.DurableQueueRow, error) {
+func (s *DurableQueueStore) ClaimDurableItems(ctx context.Context, kind, owner string, now, leaseUntil time.Time, limit, maxPermanent int) ([]store.DurableQueueRow, error) {
 	if err := store.ValidateDurableQueueKind(kind); err != nil {
 		return nil, err
 	}
@@ -243,12 +245,16 @@ func (s *DurableQueueStore) ClaimDurableItems(ctx context.Context, kind, owner s
 
 	var out []store.DurableQueueRow
 	err := runInEntTx(ctx, s.client, s.inTx, func(client *ent.Client) error {
+		selectPreds := []predicate.DurableQueueItem{
+			durablequeueitem.KindEQ(kind),
+			durablequeueitem.NextAttemptAtLTE(now),
+			queueItemUnleased(now),
+		}
+		if maxPermanent > 0 {
+			selectPreds = append(selectPreds, durablequeueitem.PermanentFailuresLT(maxPermanent))
+		}
 		q := client.DurableQueueItem.Query().
-			Where(
-				durablequeueitem.KindEQ(kind),
-				durablequeueitem.NextAttemptAtLTE(now),
-				queueItemUnleased(now),
-			).
+			Where(selectPreds...).
 			Order(
 				ent.Asc(durablequeueitem.FieldNextAttemptAt),
 				ent.Asc(durablequeueitem.FieldID),
@@ -261,12 +267,16 @@ func (s *DurableQueueStore) ClaimDurableItems(ctx context.Context, kind, owner s
 		if err != nil || len(ids) == 0 {
 			return err
 		}
+		updatePreds := []predicate.DurableQueueItem{
+			durablequeueitem.IDIn(ids...),
+			durablequeueitem.KindEQ(kind),
+			queueItemUnleased(now),
+		}
+		if maxPermanent > 0 {
+			updatePreds = append(updatePreds, durablequeueitem.PermanentFailuresLT(maxPermanent))
+		}
 		if _, err := client.DurableQueueItem.Update().
-			Where(
-				durablequeueitem.IDIn(ids...),
-				durablequeueitem.KindEQ(kind),
-				queueItemUnleased(now),
-			).
+			Where(updatePreds...).
 			SetLeaseOwner(owner).
 			SetLeaseUntil(leaseUntil).
 			Save(ctx); err != nil {
@@ -316,7 +326,7 @@ const (
 // project (with FOR UPDATE SKIP LOCKED on PostgreSQL), topped up if an earlier
 // project met its quota and slots remain, interleaved round-robin across
 // projects, and leased via the unleased CAS UPDATE.
-func (s *DurableQueueStore) ClaimDurableItemsFair(ctx context.Context, kind, owner, afterProjectID string, now, leaseUntil time.Time, limit int) (store.DurableQueueFairClaimResult, error) {
+func (s *DurableQueueStore) ClaimDurableItemsFair(ctx context.Context, kind, owner, afterProjectID string, now, leaseUntil time.Time, limit, maxPermanent int) (store.DurableQueueFairClaimResult, error) {
 	if err := store.ValidateDurableQueueKind(kind); err != nil {
 		return store.DurableQueueFairClaimResult{NextCursor: afterProjectID}, err
 	}
@@ -332,7 +342,7 @@ func (s *DurableQueueStore) ClaimDurableItemsFair(ctx context.Context, kind, own
 	result := store.DurableQueueFairClaimResult{NextCursor: afterProjectID}
 	err := runInEntTx(ctx, s.client, s.inTx, func(client *ent.Client) error {
 		probeBudget := max(limit*durableQueueFairProbeMultiplier, durableQueueFairMinProbeBudget)
-		projects, resumeCursor, exhausted, wrapped, err := discoverDueQueueProjects(ctx, client, kind, afterProjectID, now, limit, probeBudget)
+		projects, resumeCursor, exhausted, wrapped, err := discoverDueQueueProjects(ctx, client, kind, afterProjectID, now, limit, probeBudget, maxPermanent)
 		if err != nil {
 			return err
 		}
@@ -345,7 +355,7 @@ func (s *DurableQueueStore) ClaimDurableItemsFair(ctx context.Context, kind, own
 				// due unleased rows exist anywhere in the kind, clear Exhausted
 				// so an idle hub with many backoff-only projects stops after a
 				// single claim call instead of sweeping further.
-				anyDue, err := hasAnyDueQueueRow(ctx, client, kind, now)
+				anyDue, err := hasAnyDueQueueRow(ctx, client, kind, now, maxPermanent)
 				if err != nil {
 					return err
 				}
@@ -360,6 +370,9 @@ func (s *DurableQueueStore) ClaimDurableItemsFair(ctx context.Context, kind, own
 				durablequeueitem.ProjectIDEQ(proj),
 				durablequeueitem.NextAttemptAtLTE(now),
 				queueItemUnleased(now),
+			}
+			if maxPermanent > 0 {
+				preds = append(preds, durablequeueitem.PermanentFailuresLT(maxPermanent))
 			}
 			if len(exclude) > 0 {
 				preds = append(preds, durablequeueitem.IDNotIn(exclude...))
@@ -426,12 +439,16 @@ func (s *DurableQueueStore) ClaimDurableItemsFair(ctx context.Context, kind, own
 			return nil
 		}
 
+		updatePreds := []predicate.DurableQueueItem{
+			durablequeueitem.IDIn(orderedIDs...),
+			durablequeueitem.KindEQ(kind),
+			queueItemUnleased(now),
+		}
+		if maxPermanent > 0 {
+			updatePreds = append(updatePreds, durablequeueitem.PermanentFailuresLT(maxPermanent))
+		}
 		if _, err := client.DurableQueueItem.Update().
-			Where(
-				durablequeueitem.IDIn(orderedIDs...),
-				durablequeueitem.KindEQ(kind),
-				queueItemUnleased(now),
-			).
+			Where(updatePreds...).
 			SetLeaseOwner(owner).
 			SetLeaseUntil(leaseUntil).
 			Save(ctx); err != nil {
@@ -465,19 +482,23 @@ func (s *DurableQueueStore) ClaimDurableItemsFair(ctx context.Context, kind, own
 	return result, nil
 }
 
-func discoverDueQueueProjects(ctx context.Context, client *ent.Client, kind, afterProjectID string, now time.Time, limit, probeBudget int) (projects []string, lastProbed string, exhausted, wrapped bool, err error) {
+func discoverDueQueueProjects(ctx context.Context, client *ent.Client, kind, afterProjectID string, now time.Time, limit, probeBudget, maxPermanent int) (projects []string, lastProbed string, exhausted, wrapped bool, err error) {
 	projects = make([]string, 0, limit)
 	probes := 0
 	lastProbed = afterProjectID
 
 	hasDueRow := func(proj string) (bool, error) {
+		preds := []predicate.DurableQueueItem{
+			durablequeueitem.KindEQ(kind),
+			durablequeueitem.ProjectIDEQ(proj),
+			durablequeueitem.NextAttemptAtLTE(now),
+			queueItemUnleased(now),
+		}
+		if maxPermanent > 0 {
+			preds = append(preds, durablequeueitem.PermanentFailuresLT(maxPermanent))
+		}
 		ids, err := client.DurableQueueItem.Query().
-			Where(
-				durablequeueitem.KindEQ(kind),
-				durablequeueitem.ProjectIDEQ(proj),
-				durablequeueitem.NextAttemptAtLTE(now),
-				queueItemUnleased(now),
-			).
+			Where(preds...).
 			Order(
 				ent.Asc(durablequeueitem.FieldNextAttemptAt),
 				ent.Asc(durablequeueitem.FieldID),
@@ -582,13 +603,17 @@ func discoverDueQueueProjects(ctx context.Context, client *ent.Client, kind, aft
 	return projects, lastProbed, exhausted, wrapped, nil
 }
 
-func hasAnyDueQueueRow(ctx context.Context, client *ent.Client, kind string, now time.Time) (bool, error) {
+func hasAnyDueQueueRow(ctx context.Context, client *ent.Client, kind string, now time.Time, maxPermanent int) (bool, error) {
+	preds := []predicate.DurableQueueItem{
+		durablequeueitem.KindEQ(kind),
+		durablequeueitem.NextAttemptAtLTE(now),
+		queueItemUnleased(now),
+	}
+	if maxPermanent > 0 {
+		preds = append(preds, durablequeueitem.PermanentFailuresLT(maxPermanent))
+	}
 	ids, err := client.DurableQueueItem.Query().
-		Where(
-			durablequeueitem.KindEQ(kind),
-			durablequeueitem.NextAttemptAtLTE(now),
-			queueItemUnleased(now),
-		).
+		Where(preds...).
 		Order(
 			ent.Asc(durablequeueitem.FieldNextAttemptAt),
 			ent.Asc(durablequeueitem.FieldID),
@@ -661,6 +686,80 @@ func (s *DurableQueueStore) FailDurableItem(ctx context.Context, seq int64, owne
 		return false, markTransient(mapError(err))
 	}
 	return n > 0, nil
+}
+
+// CompleteDurableItemsBatch implements store.DurableQueueBatchCompleter.
+func (s *DurableQueueStore) CompleteDurableItemsBatch(ctx context.Context, seqs []int64, owner string) (int, error) {
+	if owner == "" {
+		return 0, fmt.Errorf("%w: durable queue lease owner is required", store.ErrInvalidInput)
+	}
+	if len(seqs) == 0 {
+		return 0, nil
+	}
+	total := 0
+	err := runInEntTx(ctx, s.client, s.inTx, func(client *ent.Client) error {
+		for start := 0; start < len(seqs); start += durableQueueDeleteBatch {
+			chunk := seqs[start:min(len(seqs), start+durableQueueDeleteBatch)]
+			n, err := client.DurableQueueItem.Delete().
+				Where(
+					durablequeueitem.IDIn(chunk...),
+					durablequeueitem.LeaseOwnerEQ(owner),
+				).
+				Exec(ctx)
+			if err != nil {
+				return err
+			}
+			total += n
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, markTransient(mapError(err))
+	}
+	return total, nil
+}
+
+// FailDurableItemsBatch implements store.DurableQueueBatchCompleter.
+func (s *DurableQueueStore) FailDurableItemsBatch(ctx context.Context, seqs []int64, owner string, f store.DurableQueueFailure) (int, error) {
+	if owner == "" {
+		return 0, fmt.Errorf("%w: durable queue lease owner is required", store.ErrInvalidInput)
+	}
+	if len(seqs) == 0 {
+		return 0, nil
+	}
+	nextAttempt := f.NextAttemptAt.UTC()
+	lastErr := truncateUTF8Bytes(f.LastError, store.MaxDurableQueueLastErrorBytes)
+	total := 0
+	err := runInEntTx(ctx, s.client, s.inTx, func(client *ent.Client) error {
+		for start := 0; start < len(seqs); start += durableQueueDeleteBatch {
+			chunk := seqs[start:min(len(seqs), start+durableQueueDeleteBatch)]
+			upd := client.DurableQueueItem.Update().
+				Where(
+					durablequeueitem.IDIn(chunk...),
+					durablequeueitem.LeaseOwnerEQ(owner),
+				).
+				SetNextAttemptAt(nextAttempt).
+				SetLastError(lastErr).
+				SetLeaseOwner("").
+				ClearLeaseUntil()
+			if f.CountAttempt {
+				upd = upd.AddAttempts(1)
+			}
+			if f.Permanent {
+				upd = upd.AddPermanentFailures(1)
+			}
+			n, err := upd.Save(ctx)
+			if err != nil {
+				return err
+			}
+			total += n
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, markTransient(mapError(err))
+	}
+	return total, nil
 }
 
 func entDurableQueueTrimItemToStore(r *ent.DurableQueueItem) store.DurableQueueRow {
@@ -1048,7 +1147,7 @@ func (s *DurableQueueStore) DurableQueueStats(ctx context.Context, kind, project
 }
 
 // NudgeDurableItems implements store.DurableQueueStore.
-func (s *DurableQueueStore) NudgeDurableItems(ctx context.Context, kind string, dedupKeys []string, now time.Time) (int, error) {
+func (s *DurableQueueStore) NudgeDurableItems(ctx context.Context, kind string, dedupKeys []string, now time.Time, maxPermanent int) (int, error) {
 	if err := store.ValidateDurableQueueKind(kind); err != nil {
 		return 0, err
 	}
@@ -1078,13 +1177,17 @@ func (s *DurableQueueStore) NudgeDurableItems(ctx context.Context, kind string, 
 	total := 0
 	for start := 0; start < len(unique); start += durableQueueDeleteBatch {
 		chunk := unique[start:min(len(unique), start+durableQueueDeleteBatch)]
+		preds := []predicate.DurableQueueItem{
+			durablequeueitem.KindEQ(kind),
+			durablequeueitem.DedupKeyIn(chunk...),
+			queueItemUnleased(now),
+			durablequeueitem.NextAttemptAtGT(now),
+		}
+		if maxPermanent > 0 {
+			preds = append(preds, durablequeueitem.PermanentFailuresLT(maxPermanent))
+		}
 		n, err := s.client.DurableQueueItem.Update().
-			Where(
-				durablequeueitem.KindEQ(kind),
-				durablequeueitem.DedupKeyIn(chunk...),
-				queueItemUnleased(now),
-				durablequeueitem.NextAttemptAtGT(now),
-			).
+			Where(preds...).
 			SetNextAttemptAt(now).
 			Save(ctx)
 		if err != nil {

@@ -29,7 +29,6 @@ import (
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
 	metricpb "go.opentelemetry.io/proto/otlp/metrics/v1"
-	"golang.org/x/sys/unix"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -297,6 +296,9 @@ func TestDeriveUsageCollection(t *testing.T) {
 		{"runtime native before settle", UsageSourceSelection{}, "codex", true, true, "enabled", "", "calls,input,output,cache_read,cache_write,reasoning", "static_table", "request", false},
 		{"hooks antigravity", UsageSourceSelection{Settled: true, Source: "hooks"}, "antigravity", false, false, "enabled", "", "calls", "static_table", "invocation", false},
 		{"hooks other", UsageSourceSelection{Settled: true, Source: "hooks"}, "opencode", false, false, "enabled", "", "", "unknown", "invocation", true},
+		{"sqlite_native antigravity active", UsageSourceSelection{Settled: true, Source: "sqlite_native"}, "antigravity", true, false, "enabled", "", "calls,input,output,cache_read,cache_write,reasoning", "static_table", "request", false},
+		{"sqlite_native non-antigravity harness", UsageSourceSelection{Settled: true, Source: "sqlite_native"}, "claude", false, true, "disabled", "no_harness_rule", "", "", "", false},
+		{"sqlite_native antigravity inactive", UsageSourceSelection{Settled: true, Source: "sqlite_native"}, "antigravity", false, false, "disabled", "deriver_failed", "", "", "", false},
 	}
 	for _, c := range cases {
 		got := deriveUsageCollection(c.sel, c.harness, c.active, c.hasRul)
@@ -1660,15 +1662,7 @@ func TestHealthLedgerMatchesWP2WritePaths(t *testing.T) {
 func TestAnalyticsLedgerLockTimeoutIsStatsFailure(t *testing.T) {
 	setAnalyticsEnv(t, "claude")
 	o := testOutbox(t)
-	f, err := os.OpenFile(filepath.Join(o.Dir(), "lock"), os.O_RDWR, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = f.Close() }()
-	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = unix.Flock(int(f.Fd()), unix.LOCK_UN) }()
+	holdOutboxLock(t, o.Dir())
 	o.lockWait = 50 * time.Millisecond
 	c := analyticsHandles{native: NewUsageAnalytics(o, telemetrycontract.UsageSourceNative)}.counters(time.Now())
 	if !c.StatsFailed {
@@ -1720,20 +1714,7 @@ func TestDegradedSnapshotNeverWaitsOnOutboxLock(t *testing.T) {
 	o := testOutbox(t)
 	p := NewWithConfig(&Config{Enabled: true})
 	p.health.analyticsHandles = analyticsHandles{native: NewUsageAnalytics(o, telemetrycontract.UsageSourceNative), send: newCountingSend(nil)}
-	f, err := os.OpenFile(filepath.Join(o.Dir(), "lock"), os.O_RDWR, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = f.Close() }()
-	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX); err != nil {
-		t.Fatal(err)
-	}
-	unlocked := false
-	defer func() {
-		if !unlocked {
-			_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
-		}
-	}()
+	release := holdOutboxLock(t, o.Dir())
 
 	// A periodic snapshot blocked on the ledger read (outside diagnosticMu).
 	periodicDone := make(chan struct{})
@@ -1761,8 +1742,7 @@ func TestDegradedSnapshotNeverWaitsOnOutboxLock(t *testing.T) {
 		t.Fatal("the periodic snapshot finished early; the overlap was not exercised")
 	default:
 	}
-	_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
-	unlocked = true
+	release()
 	<-periodicDone
 }
 
@@ -1849,5 +1829,68 @@ func TestDisabledAnalyticsLossFlagTransition(t *testing.T) {
 	}
 	if earlier.AnalyticsDelivered == nil || *earlier.AnalyticsDelivered == 0 || earlier.PipelineRunID == after.PipelineRunID {
 		t.Fatalf("earlier run's delivered usage must stay its own independent row")
+	}
+}
+
+// When an Antigravity SQLite tailer latches schema drift, telemetry.health
+// degrades usage_capabilities to ["calls"] (matching supportedUsageSignals on
+// heartbeats) both while the tailer is running and in the final snapshot after
+// Stop() clears agyTailer and retains the latched drift flag.
+func TestHealthSnapshotCapabilitiesDegradeOnDrift(t *testing.T) {
+	setAnalyticsEnv(t, "antigravity")
+	setTestVersion(t)
+
+	p := NewWithConfig(&Config{Enabled: true})
+	p.health.now = time.Now
+	p.health.runID = "drift-health-run"
+	p.health.analyticsHandles = analyticsHandles{disabledReason: telemetrycontract.AnalyticsDisabledNoGCPExporter}
+	p.health.selection = UsageSourceSelection{
+		Settled: true,
+		Source:  telemetrycontract.UsageSourceSQLiteNative,
+		Origin:  telemetrycontract.UsageSourceOriginOverlay,
+	}
+
+	tailer := NewAntigravitySQLiteTailer(AntigravitySQLiteConfig{
+		ConversationsDir: t.TempDir(),
+		StatePath:        filepath.Join(t.TempDir(), "state.json"),
+	})
+	p.agyTailer.Store(tailer)
+
+	snapshotCaps := func(trigger string) []string {
+		t.Helper()
+		in := p.healthSnapshotInputs(trigger)
+		ev, err := buildHealthEvent(in)
+		if err != nil {
+			t.Fatalf("buildHealthEvent: %v", err)
+		}
+		ev.HubID = "hub-1"
+		if _, err := telemetrycontract.Marshal(ev); err != nil {
+			t.Fatalf("telemetrycontract.Marshal: %v", err)
+		}
+		return ev.UsageCapabilities
+	}
+
+	// Before drift: full sqlite_native/antigravity capabilities.
+	before := snapshotCaps(telemetrycontract.HealthTriggerStart)
+	wantFull := "calls,input,output,cache_read,cache_write,reasoning"
+	if got := strings.Join(before, ","); got != wantFull {
+		t.Fatalf("capabilities before drift = %q, want %q", got, wantFull)
+	}
+
+	// While tailer is running with schema drift latched.
+	tailer.driftLatched.Store(true)
+	during := snapshotCaps(telemetrycontract.HealthTriggerPeriodic)
+	if got := strings.Join(during, ","); got != telemetrycontract.UsageCapabilityCalls {
+		t.Fatalf("capabilities during drift = %v, want [%s]", during, telemetrycontract.UsageCapabilityCalls)
+	}
+
+	// Final snapshot after Stop(): tailer is cleared, agyActiveAtStop and
+	// p.driftLatched preserve the state.
+	p.agyTailer.Store(nil)
+	p.agyActiveAtStop.Store(true)
+	p.driftLatched.Store(true)
+	final := snapshotCaps(telemetrycontract.HealthTriggerFinal)
+	if got := strings.Join(final, ","); got != telemetrycontract.UsageCapabilityCalls {
+		t.Fatalf("capabilities on final snapshot after drift = %v, want [%s]", final, telemetrycontract.UsageCapabilityCalls)
 	}
 }

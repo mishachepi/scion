@@ -34,6 +34,7 @@ import { devices, expect, test } from '@playwright/test';
 import type { Locator, Page } from '@playwright/test';
 
 import {
+  admin,
   createProject,
   editorText,
   openArtifact,
@@ -449,6 +450,146 @@ async function pinnedJourney(page: Page, title: string, touch: boolean): Promise
   await expect(toolbar(page)).toBeInViewport();
 }
 
+type VisualViewportWindow = Window & {
+  __setReviewVisualViewport?: (height: number | null, offsetTop?: number) => void;
+};
+
+/**
+ * Installs a controllable `window.visualViewport` before the page loads so
+ * mobile-keyboard resize and offsetTop panning can be exercised in Chromium.
+ */
+async function installControllableVisualViewport(page: Page): Promise<void> {
+  await page.addInitScript(() => {
+    const vv = Object.assign(new EventTarget(), {
+      scale: 1,
+      offsetTop: 0,
+      offsetLeft: 0,
+      pageTop: 0,
+      pageLeft: 0,
+      width: window.innerWidth,
+      height: window.innerHeight,
+    });
+    Object.defineProperty(window, 'visualViewport', { configurable: true, get: () => vv });
+    (window as unknown as VisualViewportWindow).__setReviewVisualViewport = (
+      height,
+      offsetTop = 0
+    ): void => {
+      vv.height = height ?? window.innerHeight;
+      vv.offsetTop = offsetTop;
+      vv.dispatchEvent(new Event('resize'));
+      vv.dispatchEvent(new Event('scroll'));
+    };
+  });
+}
+
+/**
+ * Opens the Add comment dialog on a mobile viewport, simulates an on-screen
+ * keyboard reducing `window.visualViewport.height` (and shifting `offsetTop`),
+ * and verifies that the entire dialog (panel, textarea, hint row, actions)
+ * stays inside the visual viewport above the keyboard.
+ */
+async function noteDialogKeyboardJourney(page: Page, title: string): Promise<void> {
+  await installControllableVisualViewport(page);
+  const a = await publish({
+    project,
+    title,
+    entry: 'index.md',
+    files: { 'index.md': Buffer.from(DOC) },
+  });
+  await openArtifact(page, project, a.id);
+  await startGraphicalReview(page);
+
+  await scrollUnderToolbar(page, 10);
+  const target = await firstClear(page, 11);
+  const word = await textBox(page, `Paragraph ${target} line.`);
+  await page.touchscreen.tap(word.x, word.y);
+  await expect(editor(page)).toBeFocused();
+  await settleAfterFocus(page);
+  await page.keyboard.press('Home');
+  for (let i = 0; i < 'Paragraph'.length; i++) await page.keyboard.press('Shift+ArrowRight');
+  await toolbar(page).locator('sl-button.comment').tap();
+
+  const dialog = page.locator('scion-review-note-dialog sl-dialog');
+  await expect(dialog).toHaveAttribute('open', '');
+  const note = page.locator('scion-review-note-dialog textarea');
+  await expect(note).toBeFocused();
+  await note.fill('Mobile keyboard comment');
+
+  const measureDialog = (): Promise<{
+    panelTop: number;
+    panelBottom: number;
+    bodyTop: number;
+    bodyBottom: number;
+    textareaTop: number;
+    textareaBottom: number;
+    helpTop: number;
+    helpBottom: number;
+    footerTop: number;
+    footerBottom: number;
+  }> =>
+    page.locator('scion-review-note-dialog').evaluate((host) => {
+      const slDialog = host.shadowRoot!.querySelector('sl-dialog')!;
+      const panel = slDialog.shadowRoot!.querySelector('[part="panel"]')!.getBoundingClientRect();
+      const body = slDialog.shadowRoot!.querySelector('[part="body"]')!.getBoundingClientRect();
+      const textarea = host.shadowRoot!.querySelector('textarea')!.getBoundingClientRect();
+      const help = host.shadowRoot!.querySelector('.help')!.getBoundingClientRect();
+      const footer = host.shadowRoot!.querySelector('.footer')!.getBoundingClientRect();
+      return {
+        panelTop: panel.top,
+        panelBottom: panel.bottom,
+        bodyTop: body.top,
+        bodyBottom: body.bottom,
+        textareaTop: textarea.top,
+        textareaBottom: textarea.bottom,
+        helpTop: help.top,
+        helpBottom: help.bottom,
+        footerTop: footer.top,
+        footerBottom: footer.bottom,
+      };
+    });
+
+  // 1. Typical iOS/Android keyboard open (370px visual viewport above keyboard).
+  await page.evaluate(() =>
+    (window as unknown as VisualViewportWindow).__setReviewVisualViewport?.(370, 0)
+  );
+  const normalKb = await measureDialog();
+  expect(normalKb.panelTop).toBeGreaterThanOrEqual(0);
+  expect(normalKb.panelBottom).toBeLessThanOrEqual(370);
+  expect(normalKb.textareaBottom).toBeLessThanOrEqual(370);
+  expect(normalKb.helpBottom).toBeLessThanOrEqual(370);
+  expect(normalKb.footerBottom).toBeLessThanOrEqual(370);
+
+  // 2. Visual viewport panned down by Safari (non-zero offsetTop).
+  await page.evaluate(() =>
+    (window as unknown as VisualViewportWindow).__setReviewVisualViewport?.(350, 44)
+  );
+  const pannedKb = await measureDialog();
+  expect(pannedKb.panelTop).toBeGreaterThanOrEqual(44);
+  expect(pannedKb.panelBottom).toBeLessThanOrEqual(394);
+  expect(pannedKb.footerBottom).toBeLessThanOrEqual(394);
+
+  // 3. Very short visual viewport (e.g. landscape / small phone): panel clamps,
+  //    footer remains above keyboard, and focused textarea is scrolled into view.
+  await page.evaluate(() =>
+    (window as unknown as VisualViewportWindow).__setReviewVisualViewport?.(240, 0)
+  );
+  const shortKb = await measureDialog();
+  expect(shortKb.panelTop).toBeGreaterThanOrEqual(0);
+  expect(shortKb.panelBottom).toBeLessThanOrEqual(240);
+  expect(shortKb.footerBottom).toBeLessThanOrEqual(240);
+  expect(shortKb.textareaTop).toBeGreaterThanOrEqual(shortKb.bodyTop - 1);
+  expect(shortKb.textareaBottom).toBeLessThanOrEqual(shortKb.bodyBottom + 1);
+
+  // Closing clears inline visual-viewport CSS properties.
+  await page.keyboard.press('Escape');
+  await expect(dialog.locator('div.dialog[part="base"]')).toBeHidden();
+  const clearedVars = await page.locator('scion-review-note-dialog').evaluate((host) => ({
+    h: (host as HTMLElement).style.getPropertyValue('--scion-dialog-vv-height'),
+    t: (host as HTMLElement).style.getPropertyValue('--scion-dialog-vv-top'),
+  }));
+  expect(clearedVars).toEqual({ h: '', t: '' });
+}
+
 for (const device of ['Pixel 7', 'iPhone 13']) {
   test.describe(device, () => {
     const emulated = phone(device);
@@ -472,6 +613,10 @@ for (const device of ['Pixel 7', 'iPhone 13']) {
     }) => {
       await keyboardHideJourney(page, `Keyboard ${device}`, browserName);
     });
+
+    test('the Add comment dialog stays above the simulated mobile keyboard', async ({ page }) => {
+      await noteDialogKeyboardJourney(page, `NoteDialogKeyboard ${device}`);
+    });
   });
 }
 
@@ -479,4 +624,300 @@ test.describe('desktop width', () => {
   test('the review toolbar stays pinned flush with the top', async ({ page }) => {
     await pinnedJourney(page, 'Desktop', false);
   });
+
+  test('the Add comment dialog keeps standard centered desktop layout', async ({ page }) => {
+    await installControllableVisualViewport(page);
+    const a = await publish({
+      project,
+      title: 'Desktop NoteDialog',
+      entry: 'index.md',
+      files: { 'index.md': Buffer.from(DOC) },
+    });
+    await openArtifact(page, project, a.id);
+    await startGraphicalReview(page);
+
+    const word = await textBox(page, 'Paragraph 1 line.');
+    await page.mouse.click(word.x, word.y);
+    await expect(editor(page)).toBeFocused();
+    await settleAfterFocus(page);
+    await page.keyboard.press('Home');
+    for (let i = 0; i < 'Paragraph'.length; i++) await page.keyboard.press('Shift+ArrowRight');
+    await toolbar(page).locator('sl-button.comment').click();
+
+    const dialog = page.locator('scion-review-note-dialog sl-dialog');
+    await expect(dialog).toHaveAttribute('open', '');
+    const note = page.locator('scion-review-note-dialog textarea');
+    await expect(note).toBeFocused();
+
+    // Even if visualViewport shrinks on desktop, desktop CSS ignores mobile
+    // --scion-dialog-vv-* rules so sl-dialog::part(base) stays full-viewport centered.
+    await page.evaluate(() =>
+      (window as unknown as VisualViewportWindow).__setReviewVisualViewport?.(400, 50)
+    );
+    const desktopMetrics = await page.locator('scion-review-note-dialog').evaluate((host) => {
+      const slDialog = host.shadowRoot!.querySelector('sl-dialog')!;
+      const base = slDialog.shadowRoot!.querySelector('[part="base"]')!.getBoundingClientRect();
+      const panel = slDialog.shadowRoot!.querySelector('[part="panel"]')!.getBoundingClientRect();
+      return {
+        innerHeight: window.innerHeight,
+        baseTop: Math.round(base.top),
+        baseHeight: Math.round(base.height),
+        panelCenterY: Math.round((panel.top + panel.bottom) / 2),
+      };
+    });
+    expect(desktopMetrics.baseTop).toBe(0);
+    expect(desktopMetrics.baseHeight).toBe(desktopMetrics.innerHeight);
+    expect(Math.abs(desktopMetrics.panelCenterY - desktopMetrics.innerHeight / 2)).toBeLessThan(20);
+
+    await page.keyboard.press('Escape');
+    await expect(dialog.locator('div.dialog[part="base"]')).toBeHidden();
+  });
+});
+
+const REVIEW_DRAFTS_FLAG = 'hub.artifacts_review_drafts';
+
+async function setReviewDrafts(value: boolean | null): Promise<void> {
+  const read = await admin('GET', '/api/v1/admin/experiments');
+  expect(read.status).toBe(200);
+  const revision = (read.body as { revision: number }).revision;
+  const res = await admin('PUT', '/api/v1/admin/experiments', {
+    overrides: { [REVIEW_DRAFTS_FLAG]: value },
+    expected_revision: revision,
+  });
+  expect(res.status).toBe(200);
+}
+
+/**
+ * Verifies real browser geometry of the sticky review toolbar on phone widths
+ * (ptone/scion#9488, ptone/scion#11079): wraps cleanly (`flex-wrap: wrap`),
+ * no horizontal overflow (`scrollWidth <= clientWidth`), every toolbar button
+ * meets the 44x44 CSS px minimum touch target with consistent height, buttons
+ * within each group share vertical alignment, and every control sits
+ * completely inside the toolbar and viewport.
+ */
+async function assertStickyToolbarMobileLayout(page: Page, contextLabel: string): Promise<void> {
+  const bar = toolbar(page);
+  await expect(bar).toBeVisible();
+  const metrics = await bar.evaluate((el) => {
+    const cs = getComputedStyle(el);
+    const barRect = el.getBoundingClientRect();
+    const toBox = (
+      node: Element
+    ): {
+      cls: string;
+      left: number;
+      right: number;
+      top: number;
+      bottom: number;
+      width: number;
+      height: number;
+      midY: number;
+    } => {
+      const r = node.getBoundingClientRect();
+      return {
+        cls:
+          node.className || node.getAttribute('label') || node.textContent?.trim() || node.tagName,
+        left: r.left,
+        right: r.right,
+        top: r.top,
+        bottom: r.bottom,
+        width: r.width,
+        height: r.height,
+        midY: (r.top + r.bottom) / 2,
+      };
+    };
+    const actions = Array.from(el.querySelectorAll('.g-review-actions sl-button')).map(toBox);
+    const actionGroup = Array.from(
+      el.querySelectorAll('.g-review-actions sl-button, .g-review-actions sl-icon-button')
+    )
+      .map(toBox)
+      .filter((r) => r.width > 0 && r.height > 0);
+    const viewGroup = Array.from(el.querySelectorAll('.view-toggle sl-radio-button'))
+      .map(toBox)
+      .filter((r) => r.width > 0 && r.height > 0);
+    const visibleControls = Array.from(
+      el.querySelectorAll('sl-button, sl-radio-button, sl-icon-button')
+    )
+      .map(toBox)
+      .filter((r) => r.width > 0 && r.height > 0);
+    return {
+      flexWrap: cs.flexWrap,
+      clientWidth: el.clientWidth,
+      scrollWidth: el.scrollWidth,
+      barLeft: barRect.left,
+      barRight: barRect.right,
+      barTop: barRect.top,
+      barBottom: barRect.bottom,
+      viewportWidth: window.innerWidth,
+      actions,
+      actionGroup,
+      viewGroup,
+      visibleControls,
+    };
+  });
+
+  expect(metrics.flexWrap, `${contextLabel}: flex-wrap`).toBe('wrap');
+  expect(metrics.scrollWidth, `${contextLabel}: scrollWidth <= clientWidth`).toBeLessThanOrEqual(
+    metrics.clientWidth
+  );
+  expect(metrics.actions.length, `${contextLabel}: sticky review actions count`).toBe(3);
+
+  const heights = metrics.visibleControls.map((c) => c.height);
+  expect(
+    Math.max(...heights) - Math.min(...heights),
+    `${contextLabel}: consistent control height`
+  ).toBeLessThanOrEqual(1);
+
+  for (const [groupName, group] of [
+    ['g-review-actions', metrics.actionGroup],
+    ['view-toggle', metrics.viewGroup],
+  ] as const) {
+    if (group.length > 1) {
+      const midYs = group.map((c) => c.midY);
+      expect(
+        Math.max(...midYs) - Math.min(...midYs),
+        `${contextLabel} (${groupName}): vertical alignment`
+      ).toBeLessThanOrEqual(2);
+    }
+  }
+
+  for (const btn of metrics.visibleControls) {
+    expect(btn.width, `${contextLabel} (${btn.cls}): min touch width`).toBeGreaterThanOrEqual(43.5);
+    expect(btn.height, `${contextLabel} (${btn.cls}): min touch height`).toBeGreaterThanOrEqual(
+      43.5
+    );
+    expect(btn.left, `${contextLabel} (${btn.cls}): inside toolbar left`).toBeGreaterThanOrEqual(
+      metrics.barLeft - 0.5
+    );
+    expect(btn.right, `${contextLabel} (${btn.cls}): inside toolbar right`).toBeLessThanOrEqual(
+      metrics.barRight + 0.5
+    );
+    expect(btn.top, `${contextLabel} (${btn.cls}): inside toolbar top`).toBeGreaterThanOrEqual(
+      metrics.barTop - 0.5
+    );
+    expect(btn.bottom, `${contextLabel} (${btn.cls}): inside toolbar bottom`).toBeLessThanOrEqual(
+      metrics.barBottom + 0.5
+    );
+    expect(btn.left, `${contextLabel} (${btn.cls}): inside viewport left`).toBeGreaterThanOrEqual(
+      0
+    );
+    expect(btn.right, `${contextLabel} (${btn.cls}): inside viewport right`).toBeLessThanOrEqual(
+      metrics.viewportWidth + 0.5
+    );
+  }
+}
+
+test.describe('sticky review toolbar touch-target geometry on phone widths', () => {
+  test.beforeAll(async () => {
+    await setReviewDrafts(true);
+  });
+
+  test.afterAll(async () => {
+    await setReviewDrafts(null);
+  });
+
+  for (const width of [320, 375, 414]) {
+    test(`wraps cleanly with >=44px touch targets and no overflow at ${width}px in graphical and source views`, async ({
+      page,
+    }) => {
+      await page.setViewportSize({ width, height: 740 });
+      const a = await publish({
+        project,
+        title: `Sticky Toolbar ${width}px`,
+        entry: 'index.md',
+        files: { 'index.md': Buffer.from(DOC) },
+      });
+      await openArtifact(page, project, a.id);
+      await startGraphicalReview(page);
+
+      // Graphical view with drafts enabled.
+      await assertStickyToolbarMobileLayout(page, `${width}px graphical`);
+
+      // Switch to Source view and re-verify geometry.
+      await page
+        .locator('scion-page-artifact-detail .view-toggle sl-radio-button[value="source"]')
+        .click();
+      await expect(
+        page.locator('scion-page-artifact-detail scion-code-editor.review-editor')
+      ).toBeVisible();
+      await assertStickyToolbarMobileLayout(page, `${width}px source`);
+
+      // Trigger a source-view reviewHint (Delete with no selection) and verify
+      // it renders in .hint-strip without overflowing .g-toolbar.
+      await toolbar(page).locator('sl-button', { hasText: 'Delete' }).click();
+      await expect(hint(page)).toBeVisible();
+      await assertStickyToolbarMobileLayout(page, `${width}px source + reviewHint`);
+    });
+  }
+
+  for (const draftCase of [
+    {
+      name: 'too_large',
+      status: 413,
+      body: { code: 'draft_too_large', error: 'draft too large' },
+    },
+    {
+      name: 'no_access',
+      status: 403,
+      body: { error: 'forbidden' },
+    },
+  ]) {
+    test(`wraps cleanly with >=44px touch targets in ${draftCase.name} draft state at 320px, 375px, and 414px`, async ({
+      page,
+    }) => {
+      await page.setViewportSize({ width: 320, height: 740 });
+      const a = await publish({
+        project,
+        title: `Sticky Toolbar ${draftCase.name}`,
+        entry: 'index.md',
+        files: { 'index.md': Buffer.from(DOC) },
+      });
+      await openArtifact(page, project, a.id);
+      await startGraphicalReview(page);
+
+      await page.route('**/review-draft*', async (route) => {
+        if (route.request().method() === 'PUT') {
+          await route.fulfill({
+            status: draftCase.status,
+            contentType: 'application/json',
+            body: JSON.stringify(draftCase.body),
+          });
+          return;
+        }
+        await route.continue();
+      });
+
+      const word = await textBox(page, 'Paragraph 1 line.');
+      await page.mouse.click(word.x, word.y);
+      await expect(editor(page)).toBeFocused();
+      await settleAfterFocus(page);
+      await page.keyboard.type('X');
+
+      const saveBtn = toolbar(page).locator('.g-review-actions sl-button.save-draft-btn');
+      await expect(saveBtn).not.toHaveAttribute('disabled', '');
+      await saveBtn.click();
+
+      const downloadBtn = toolbar(page).locator('sl-button.draft-download-btn');
+      await expect(downloadBtn).toBeVisible();
+
+      for (const width of [320, 375, 414]) {
+        await page.setViewportSize({ width, height: 740 });
+        await expect(downloadBtn).toBeVisible();
+        await assertStickyToolbarMobileLayout(page, `${width}px ${draftCase.name} graphical`);
+      }
+
+      await page
+        .locator('scion-page-artifact-detail .view-toggle sl-radio-button[value="source"]')
+        .click();
+      await expect(
+        page.locator('scion-page-artifact-detail scion-code-editor.review-editor')
+      ).toBeVisible();
+
+      for (const width of [320, 375, 414]) {
+        await page.setViewportSize({ width, height: 740 });
+        await expect(downloadBtn).toBeVisible();
+        await assertStickyToolbarMobileLayout(page, `${width}px ${draftCase.name} source`);
+      }
+    });
+  }
 });

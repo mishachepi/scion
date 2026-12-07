@@ -37,6 +37,10 @@ type ArtifactService interface {
 	// first version.
 	Publish(ctx context.Context, req *PublishArtifactRequest) (*ArtifactResponse, error)
 
+	// PublishFromAttachment publishes an existing message attachment as an
+	// artifact version by reference with no bytes uploaded (ptone/scion#4599).
+	PublishFromAttachment(ctx context.Context, req *PublishFromAttachmentRequest) (*ArtifactResponse, error)
+
 	// Get returns an artifact and its current version.
 	Get(ctx context.Context, id string) (*ArtifactResponse, error)
 
@@ -109,6 +113,50 @@ type ArtifactService interface {
 
 	// DeleteGrant removes a grant (DELETE /api/v1/artifacts/{id}/grants/{grantId}).
 	DeleteGrant(ctx context.Context, id, grantID string) error
+
+	// Transfer transfers ownership of an agent-owned artifact to another
+	// eligible agent in the same project (POST /api/v1/artifacts/{id}/transfer).
+	Transfer(ctx context.Context, id string, req *ArtifactTransferRequest) (*ArtifactTransferResponse, error)
+
+	// TransferTargets lists eligible target agents for ownership transfer
+	// (GET /api/v1/artifacts/{id}/transfer-targets).
+	TransferTargets(ctx context.Context, id string) (*ArtifactTransferTargetsResponse, error)
+
+	// RequestReview requests or reminds a review of artifact id from one or
+	// more users (POST /api/v1/artifacts/{id}/review-requests).
+	RequestReview(ctx context.Context, id string, req *ArtifactReviewRequestsInput) (*ArtifactReviewRequestsResponse, error)
+
+	// ListReviewRequests lists review requests on artifact id
+	// (GET /api/v1/artifacts/{id}/review-requests).
+	ListReviewRequests(ctx context.Context, id string) (*ArtifactListReviewRequestsResponse, error)
+
+	// WithdrawReviewRequest withdraws an open review request on artifact id
+	// (POST /api/v1/artifacts/{id}/review-requests/{rid}/withdraw).
+	WithdrawReviewRequest(ctx context.Context, id, requestID string) (*ArtifactWithdrawReviewRequestResponse, error)
+
+	// DismissReviewRequest dismisses the caller's open review request on
+	// artifact id with an optional note (POST /api/v1/artifacts/{id}/review-request/dismiss).
+	DismissReviewRequest(ctx context.Context, id, note string) (*ArtifactDismissReviewRequestResponse, error)
+
+	// ListReviewDrafts lists metadata for the caller's own saved review drafts
+	// on artifacts they can still read and review
+	// (GET /api/v1/artifacts/review-drafts). Draft bodies and notes are never
+	// included.
+	ListReviewDrafts(ctx context.Context) (*ArtifactReviewDraftListResponse, error)
+
+	// GetReviewDraft returns the caller's saved review draft for artifact id
+	// (GET /api/v1/artifacts/{id}/review-draft). Draft is nil when none exists.
+	GetReviewDraft(ctx context.Context, id string) (*ArtifactReviewDraftResponse, error)
+
+	// DeleteReviewDraft deletes the caller's saved review draft for artifact id
+	// (DELETE /api/v1/artifacts/{id}/review-draft). When expectRev > 0, passes
+	// ?rev=<expectRev> for optimistic concurrency control.
+	DeleteReviewDraft(ctx context.Context, id string, expectRev int) error
+
+	// BackfillAttachments runs the admin-only legacy local-disk chat attachment
+	// backfill into the artifact service (POST /api/v1/admin/attachments/backfill,
+	// ptone/scion#4600).
+	BackfillAttachments(ctx context.Context, req *AttachmentsBackfillRequest) (*AttachmentsBackfillResult, error)
 }
 
 // ArtifactLink describes a share link. It never carries the token.
@@ -183,12 +231,30 @@ type PublishArtifactRequest struct {
 	ExpiresIn string
 }
 
+// PublishFromAttachmentRequest is the JSON body of POST /api/v1/artifacts when
+// publishing an existing attachment as an artifact by reference.
+type PublishFromAttachmentRequest struct {
+	FromAttachment string `json:"fromAttachment"`
+	Title          string `json:"title,omitempty"`
+	ScopeRef       string `json:"scopeRef,omitempty"`
+	Key            string `json:"key,omitempty"`
+	Note           string `json:"note,omitempty"`
+	ExpiresIn      string `json:"expiresIn,omitempty"`
+}
+
 // ListArtifactsOptions filters and pages List.
 type ListArtifactsOptions struct {
-	// Query keeps artifacts whose title or key contains it.
+	// Query is a unified filter query (see docs reference/filter-queries.md:
+	// `is:`, `project:`, `-` negation, or plain title/key text). Subject to the
+	// dialect limits (512 bytes raw, 200 runes text, 20 distinct project values);
+	// invalid queries return 400 invalid_filter_query.
 	Query string
-	// ReviewPending keeps artifacts whose current version is a review.
-	ReviewPending bool
+	// ReviewOnLatest keeps artifacts whose current version is a review.
+	ReviewOnLatest bool
+	// Requested keeps artifacts where the caller has an open review request.
+	Requested bool
+	// Drafts keeps artifacts where the caller has a saved review draft.
+	Drafts bool
 	// OwnedOnly keeps artifacts the caller owns.
 	OwnedOnly bool
 	// Limit is the page size (0 = the hub's default).
@@ -213,7 +279,9 @@ type ArtifactListResponse struct {
 // ArtifactListItem is one listed artifact.
 type ArtifactListItem struct {
 	Artifact
-	ReviewPending bool `json:"reviewPending"`
+	ReviewOnLatest  bool `json:"reviewOnLatest"`
+	ReviewRequested bool `json:"reviewRequested,omitempty"`
+	ReviewInDraft   bool `json:"reviewInDraft,omitempty"`
 	// Access is why the caller sees the artifact: "owned", "project" or
 	// "shared".
 	Access string `json:"access,omitempty"`
@@ -282,9 +350,125 @@ type ArtifactGrantResult struct {
 
 // ArtifactResponse mirrors the hub's artifact response body.
 type ArtifactResponse struct {
-	Artifact Artifact         `json:"artifact"`
-	Version  *ArtifactVersion `json:"version,omitempty"`
-	Warnings []string         `json:"warnings,omitempty"`
+	Artifact    Artifact             `json:"artifact"`
+	Version     *ArtifactVersion     `json:"version,omitempty"`
+	Warnings    []string             `json:"warnings,omitempty"`
+	CanTransfer bool                 `json:"canTransfer,omitempty"`
+	ReviewState *ArtifactReviewState `json:"reviewState,omitempty"`
+}
+
+// ArtifactTransferRequest is the body of POST /api/v1/artifacts/{id}/transfer.
+type ArtifactTransferRequest struct {
+	To          string `json:"to"`
+	ExpectOwner string `json:"expectOwner"`
+	ClearKey    bool   `json:"clearKey,omitempty"`
+}
+
+// ArtifactTransferNoticeResult reports whether best-effort transfer notices
+// were delivered.
+type ArtifactTransferNoticeResult struct {
+	NewOwner    bool `json:"newOwner"`
+	FormerOwner bool `json:"formerOwner"`
+}
+
+// ArtifactTransferResponse is the body of POST /api/v1/artifacts/{id}/transfer.
+type ArtifactTransferResponse struct {
+	Artifact ArtifactResponse             `json:"artifact"`
+	Notified ArtifactTransferNoticeResult `json:"notified"`
+}
+
+// ArtifactTransferCandidate is one eligible target agent returned by
+// GET /api/v1/artifacts/{id}/transfer-targets.
+type ArtifactTransferCandidate struct {
+	ID    string `json:"id"`
+	Slug  string `json:"slug"`
+	Name  string `json:"name"`
+	Phase string `json:"phase"`
+}
+
+// ArtifactTransferTargetsResponse is the body of
+// GET /api/v1/artifacts/{id}/transfer-targets.
+type ArtifactTransferTargetsResponse struct {
+	Agents    []ArtifactTransferCandidate `json:"agents"`
+	Truncated bool                        `json:"truncated"`
+}
+
+// ArtifactReviewDraftSummary mirrors reviewState.myDraft on ArtifactResponse.
+type ArtifactReviewDraftSummary struct {
+	Base    int       `json:"base"`
+	SavedAt time.Time `json:"savedAt"`
+}
+
+// ArtifactReviewState mirrors reviewState on ArtifactResponse.
+type ArtifactReviewState struct {
+	ReviewOnLatest   bool                        `json:"reviewOnLatest"`
+	RequestedOfMe    *ArtifactReviewRequest      `json:"requestedOfMe,omitempty"`
+	MyDraft          *ArtifactReviewDraftSummary `json:"myDraft,omitempty"`
+	DraftsInProgress int                         `json:"draftsInProgress,omitempty"`
+}
+
+// ArtifactReviewRequestPrincipal identifies a reviewer or requester.
+type ArtifactReviewRequestPrincipal struct {
+	Kind        string `json:"kind,omitempty"`
+	Ref         string `json:"ref"`
+	DisplayName string `json:"displayName,omitempty"`
+}
+
+// ArtifactReviewRequest mirrors ReviewRequestInfo from the hub.
+type ArtifactReviewRequest struct {
+	ID                string                         `json:"id"`
+	Reviewer          ArtifactReviewRequestPrincipal `json:"reviewer"`
+	Requester         ArtifactReviewRequestPrincipal `json:"requester"`
+	RequestedSeq      int                            `json:"requestedSeq"`
+	Note              string                         `json:"note,omitempty"`
+	Access            string                         `json:"access"`
+	State             string                         `json:"state"`
+	ResponseNote      string                         `json:"responseNote,omitempty"`
+	ResolvedSeq       *int                           `json:"resolvedSeq,omitempty"`
+	CreatedAt         time.Time                      `json:"createdAt"`
+	RemindedAt        *time.Time                     `json:"remindedAt,omitempty"`
+	ResolvedAt        *time.Time                     `json:"resolvedAt,omitempty"`
+	ReviewerCanReview *bool                          `json:"reviewerCanReview,omitempty"`
+	InDraft           bool                           `json:"inDraft,omitempty"`
+}
+
+// ArtifactListReviewRequestsResponse mirrors GET /api/v1/artifacts/{id}/review-requests.
+type ArtifactListReviewRequestsResponse struct {
+	Requests []ArtifactReviewRequest `json:"requests"`
+}
+
+// ArtifactWithdrawReviewRequestResponse mirrors POST /api/v1/artifacts/{id}/review-requests/{rid}/withdraw.
+type ArtifactWithdrawReviewRequestResponse struct {
+	Request ArtifactReviewRequest `json:"request"`
+}
+
+// ArtifactReviewRequestsInput is the body of POST /api/v1/artifacts/{id}/review-requests.
+type ArtifactReviewRequestsInput struct {
+	Reviewers []string `json:"reviewers"`
+	Delegator bool     `json:"delegator,omitempty"`
+	Note      string   `json:"note,omitempty"`
+}
+
+// ArtifactReviewRequestResult is one reviewer's outcome in ArtifactReviewRequestsResponse.
+type ArtifactReviewRequestResult struct {
+	Reviewer      string                 `json:"reviewer"`
+	Outcome       string                 `json:"outcome"`
+	Code          string                 `json:"code,omitempty"`
+	Access        string                 `json:"access,omitempty"`
+	Request       *ArtifactReviewRequest `json:"request,omitempty"`
+	Notified      bool                   `json:"notified"`
+	NotifySkipped string                 `json:"notifySkipped,omitempty"`
+}
+
+// ArtifactReviewRequestsResponse mirrors the body of POST /api/v1/artifacts/{id}/review-requests.
+type ArtifactReviewRequestsResponse struct {
+	Requests []ArtifactReviewRequestResult `json:"requests"`
+}
+
+// ArtifactDismissReviewRequestResponse mirrors the body of POST /api/v1/artifacts/{id}/review-request/dismiss.
+type ArtifactDismissReviewRequestResponse struct {
+	Request        ArtifactReviewRequest `json:"request"`
+	AuthorNotified bool                  `json:"authorNotified"`
 }
 
 // Artifact describes an artifact.
@@ -302,23 +486,30 @@ type Artifact struct {
 	CreatedAt  time.Time  `json:"createdAt"`
 	UpdatedAt  time.Time  `json:"updatedAt"`
 	// OwnerDeleted is true when the hub found the artifact's owner gone.
-	OwnerDeleted bool `json:"ownerDeleted,omitempty"`
+	OwnerDeleted    bool       `json:"ownerDeleted,omitempty"`
+	FormerOwnerKind string     `json:"formerOwnerKind,omitempty"`
+	FormerOwnerRef  string     `json:"formerOwnerRef,omitempty"`
+	TransferredAt   *time.Time `json:"transferredAt,omitempty"`
 }
 
 // ArtifactVersion describes one version of an artifact.
 type ArtifactVersion struct {
-	Seq           int            `json:"seq"`
-	Ref           string         `json:"ref"`
-	Kind          string         `json:"kind"`
-	EntryPath     string         `json:"entryPath"`
-	Note          string         `json:"note,omitempty"`
-	TotalBytes    int64          `json:"totalBytes"`
-	FileCount     int            `json:"fileCount"`
-	CreatedByKind string         `json:"createdByKind,omitempty"`
-	CreatedByRef  string         `json:"createdByRef,omitempty"`
-	CreatedAt     time.Time      `json:"createdAt"`
-	State         string         `json:"state"`
-	Files         []ArtifactFile `json:"files"`
+	Seq                   int            `json:"seq"`
+	Ref                   string         `json:"ref"`
+	Kind                  string         `json:"kind"`
+	EntryPath             string         `json:"entryPath"`
+	Note                  string         `json:"note,omitempty"`
+	TotalBytes            int64          `json:"totalBytes"`
+	FileCount             int            `json:"fileCount"`
+	CreatedByKind         string         `json:"createdByKind,omitempty"`
+	CreatedByRef          string         `json:"createdByRef,omitempty"`
+	CreatedAt             time.Time      `json:"createdAt"`
+	State                 string         `json:"state"`
+	Files                 []ArtifactFile `json:"files"`
+	SourceAttachmentID    string         `json:"sourceAttachmentId,omitempty"`
+	SourceMessageID       string         `json:"sourceMessageId,omitempty"`
+	SourceConversationKey string         `json:"sourceConversationKey,omitempty"`
+	SourceProjectID       string         `json:"sourceProjectId,omitempty"`
 }
 
 // ArtifactDiscardedVersion is a discarded version as the versions list
@@ -389,6 +580,16 @@ func (s *artifactService) Publish(ctx context.Context, req *PublishArtifactReque
 	return apiclient.DecodeRequired[ArtifactResponse](resp)
 }
 
+// PublishFromAttachment implements ArtifactService. It is sent once, never
+// retried, because a replay would create a second artifact.
+func (s *artifactService) PublishFromAttachment(ctx context.Context, req *PublishFromAttachmentRequest) (*ArtifactResponse, error) {
+	resp, err := s.longTransport().PostNoRetry(ctx, "/api/v1/artifacts", req, nil)
+	if err != nil {
+		return nil, err
+	}
+	return apiclient.DecodeRequired[ArtifactResponse](resp)
+}
+
 // Get implements ArtifactService.
 func (s *artifactService) Get(ctx context.Context, id string) (*ArtifactResponse, error) {
 	resp, err := s.c.get(ctx, "/api/v1/artifacts/"+url.PathEscape(id), nil)
@@ -406,8 +607,14 @@ func (s *artifactService) List(ctx context.Context, opts *ListArtifactsOptions) 
 		if opts.Query != "" {
 			q.Set("q", opts.Query)
 		}
-		if opts.ReviewPending {
-			q.Set("review_pending", "1")
+		if opts.ReviewOnLatest {
+			q.Set("review_on_latest", "1")
+		}
+		if opts.Requested {
+			q.Set("requested", "1")
+		}
+		if opts.Drafts {
+			q.Set("drafts", "1")
 		}
 		if opts.OwnedOnly {
 			q.Set("owner", "me")
@@ -473,8 +680,16 @@ func (s *artifactService) OpenFile(ctx context.Context, id string, seq int, file
 // followed, unless the hub itself is reached over plain http (a local
 // development hub), matching fetchRedirect's contract.
 func (s *artifactService) fetchObject(ctx context.Context, signedURL string) (io.ReadCloser, error) {
+	return s.c.fetchObject(ctx, signedURL, s.objectClient)
+}
+
+// fetchObject downloads signedURL, an object-store URL, with a client that
+// carries no credential and follows no further redirect. Only https is
+// followed, unless the hub itself is reached over plain http (a local
+// development hub), matching fetchRedirect's contract.
+func (c *client) fetchObject(ctx context.Context, signedURL string, customClient *http.Client) (io.ReadCloser, error) {
 	u, err := url.Parse(signedURL)
-	allowHTTP := strings.HasPrefix(s.c.transport.BaseURL, "http://")
+	allowHTTP := strings.HasPrefix(c.transport.BaseURL, "http://")
 	if err != nil || (u.Scheme != "https" && (u.Scheme != "http" || !allowHTTP)) || u.Host == "" {
 		return nil, errArtifactRedirect
 	}
@@ -482,7 +697,7 @@ func (s *artifactService) fetchObject(ctx context.Context, signedURL string) (io
 	if err != nil {
 		return nil, fmt.Errorf("create object request: %w", err)
 	}
-	hc := s.objectClient
+	hc := customClient
 	if hc == nil {
 		// No whole-exchange timeout: the caller's context bounds it.
 		// An object-store URL follows no further redirect.
@@ -514,7 +729,11 @@ func artifactPath(id string) string { return "/api/v1/artifacts/" + url.PathEsca
 // out on the client while the hub completed it would invite a retry that
 // creates a second artifact or version.
 func (s *artifactService) longTransport() *apiclient.Transport {
-	t := *s.c.transport
+	return s.c.longTransport()
+}
+
+func (c *client) longTransport() *apiclient.Transport {
+	t := *c.transport
 	hc := http.Client{}
 	if t.HTTPClient != nil {
 		hc = *t.HTTPClient
@@ -706,4 +925,185 @@ func (s *artifactService) DeleteGrant(ctx context.Context, id, grantID string) e
 		return err
 	}
 	return apiclient.CheckResponse(resp)
+}
+
+// Transfer implements ArtifactService. Sent once without retries.
+func (s *artifactService) Transfer(ctx context.Context, id string, req *ArtifactTransferRequest) (*ArtifactTransferResponse, error) {
+	resp, err := s.c.postNoRetry(ctx, artifactPath(id)+"/transfer", req, nil)
+	if err != nil {
+		return nil, err
+	}
+	return apiclient.DecodeRequired[ArtifactTransferResponse](resp)
+}
+
+// TransferTargets implements ArtifactService.
+func (s *artifactService) TransferTargets(ctx context.Context, id string) (*ArtifactTransferTargetsResponse, error) {
+	resp, err := s.c.get(ctx, artifactPath(id)+"/transfer-targets", nil)
+	if err != nil {
+		return nil, err
+	}
+	return apiclient.DecodeRequired[ArtifactTransferTargetsResponse](resp)
+}
+
+// RequestReview implements ArtifactService.
+func (s *artifactService) RequestReview(ctx context.Context, id string, req *ArtifactReviewRequestsInput) (*ArtifactReviewRequestsResponse, error) {
+	resp, err := s.c.postNoRetry(ctx, artifactPath(id)+"/review-requests", req, nil)
+	if err != nil {
+		return nil, err
+	}
+	return apiclient.DecodeRequired[ArtifactReviewRequestsResponse](resp)
+}
+
+// ListReviewRequests implements ArtifactService.
+func (s *artifactService) ListReviewRequests(ctx context.Context, id string) (*ArtifactListReviewRequestsResponse, error) {
+	resp, err := s.c.transport.Get(ctx, artifactPath(id)+"/review-requests", nil)
+	if err != nil {
+		return nil, err
+	}
+	return apiclient.DecodeRequired[ArtifactListReviewRequestsResponse](resp)
+}
+
+// WithdrawReviewRequest implements ArtifactService.
+func (s *artifactService) WithdrawReviewRequest(ctx context.Context, id, requestID string) (*ArtifactWithdrawReviewRequestResponse, error) {
+	resp, err := s.c.postNoRetry(ctx, artifactPath(id)+"/review-requests/"+url.PathEscape(requestID)+"/withdraw", nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	return apiclient.DecodeRequired[ArtifactWithdrawReviewRequestResponse](resp)
+}
+
+// DismissReviewRequest implements ArtifactService.
+func (s *artifactService) DismissReviewRequest(ctx context.Context, id, note string) (*ArtifactDismissReviewRequestResponse, error) {
+	body := struct {
+		Note string `json:"note,omitempty"`
+	}{Note: note}
+	resp, err := s.c.postNoRetry(ctx, artifactPath(id)+"/review-request/dismiss", body, nil)
+	if err != nil {
+		return nil, err
+	}
+	return apiclient.DecodeRequired[ArtifactDismissReviewRequestResponse](resp)
+}
+
+// ArtifactReviewDraftListResponse is the response of ListReviewDrafts
+// (GET /api/v1/artifacts/review-drafts).
+type ArtifactReviewDraftListResponse struct {
+	Drafts []ArtifactReviewDraftListItem `json:"drafts"`
+}
+
+// ArtifactReviewDraftListItem is one metadata-only entry in
+// ArtifactReviewDraftListResponse.
+type ArtifactReviewDraftListItem struct {
+	ArtifactID string    `json:"artifactId"`
+	Title      string    `json:"title,omitempty"`
+	ScopeRef   string    `json:"scopeRef,omitempty"`
+	CurrentSeq int       `json:"currentSeq"`
+	Rev        int       `json:"rev"`
+	Base       int       `json:"base"`
+	Entry      string    `json:"entry"`
+	HasCarried bool      `json:"hasCarried,omitempty"`
+	SavedAt    time.Time `json:"savedAt"`
+	CreatedAt  time.Time `json:"createdAt"`
+}
+
+// ArtifactReviewDraftResponse is the response of GetReviewDraft
+// (GET /api/v1/artifacts/{id}/review-draft).
+type ArtifactReviewDraftResponse struct {
+	Draft      *ArtifactReviewDraft `json:"draft"`
+	CurrentSeq int                  `json:"currentSeq"`
+}
+
+// ArtifactReviewDraft is the caller's saved review draft for one artifact.
+type ArtifactReviewDraft struct {
+	Rev       int                         `json:"rev"`
+	Base      int                         `json:"base"`
+	Entry     string                      `json:"entry"`
+	Body      string                      `json:"body"`
+	Note      string                      `json:"note"`
+	Carried   *ArtifactCarriedReviewDraft `json:"carried"`
+	SavedAt   time.Time                   `json:"savedAt"`
+	CreatedAt time.Time                   `json:"createdAt"`
+}
+
+// ArtifactCarriedReviewDraft holds read-only earlier review text kept when a
+// draft was moved from an older base version.
+type ArtifactCarriedReviewDraft struct {
+	Base int    `json:"base"`
+	Body string `json:"body"`
+}
+
+// ListReviewDrafts implements ArtifactService.
+func (s *artifactService) ListReviewDrafts(ctx context.Context) (*ArtifactReviewDraftListResponse, error) {
+	resp, err := s.c.get(ctx, "/api/v1/artifacts/review-drafts", nil)
+	if err != nil {
+		return nil, err
+	}
+	return apiclient.DecodeRequired[ArtifactReviewDraftListResponse](resp)
+}
+
+// GetReviewDraft implements ArtifactService.
+func (s *artifactService) GetReviewDraft(ctx context.Context, id string) (*ArtifactReviewDraftResponse, error) {
+	resp, err := s.c.get(ctx, artifactPath(id)+"/review-draft", nil)
+	if err != nil {
+		return nil, err
+	}
+	return apiclient.DecodeRequired[ArtifactReviewDraftResponse](resp)
+}
+
+// DeleteReviewDraft implements ArtifactService.
+func (s *artifactService) DeleteReviewDraft(ctx context.Context, id string, expectRev int) error {
+	p := artifactPath(id) + "/review-draft"
+	if expectRev > 0 {
+		p += "?rev=" + strconv.Itoa(expectRev)
+	}
+	resp, err := s.c.delete(ctx, p, nil)
+	if err != nil {
+		return err
+	}
+	return apiclient.CheckResponse(resp)
+}
+
+// AttachmentsBackfillRequest is the request body for
+// POST /api/v1/admin/attachments/backfill (ptone/scion#4600).
+type AttachmentsBackfillRequest struct {
+	DryRun    bool `json:"dry_run"`
+	BatchSize int  `json:"batch_size,omitempty"`
+}
+
+// AttachmentsBackfillItemError reports one per-attachment or per-link error
+// encountered during backfill without aborting the run.
+type AttachmentsBackfillItemError struct {
+	AttachmentID string `json:"attachment_id"`
+	MessageID    string `json:"message_id,omitempty"`
+	Error        string `json:"error"`
+}
+
+// AttachmentsBackfillResult summarizes one run (or dry-run) of the legacy
+// chat attachment backfill into the artifact service (ptone/scion#4600).
+type AttachmentsBackfillResult struct {
+	DryRun                 bool                           `json:"dry_run"`
+	AttachmentsScanned     int                            `json:"attachments_scanned"`
+	AttachmentsBackfilled  int                            `json:"attachments_backfilled"`
+	MessagesLinked         int                            `json:"messages_linked"`
+	ArtifactsCreated       int                            `json:"artifacts_created"`
+	Bytes                  int64                          `json:"bytes"`
+	AlreadyBackfilled      int                            `json:"already_backfilled"`
+	Skipped                int                            `json:"skipped"`
+	SkippedUnlinkedStale   int                            `json:"skipped_unlinked_stale"`
+	SkippedUnlinkedRecent  int                            `json:"skipped_unlinked_recent"`
+	SkippedMissing         int                            `json:"skipped_missing"`
+	SkippedDeletedMessages int                            `json:"skipped_deleted_messages"`
+	Failed                 int                            `json:"failed"`
+	Errors                 []AttachmentsBackfillItemError `json:"errors,omitempty"`
+}
+
+// BackfillAttachments implements ArtifactService.
+func (s *artifactService) BackfillAttachments(ctx context.Context, req *AttachmentsBackfillRequest) (*AttachmentsBackfillResult, error) {
+	if req == nil {
+		req = &AttachmentsBackfillRequest{}
+	}
+	resp, err := s.c.post(ctx, "/api/v1/admin/attachments/backfill", req, nil)
+	if err != nil {
+		return nil, err
+	}
+	return apiclient.DecodeRequired[AttachmentsBackfillResult](resp)
 }

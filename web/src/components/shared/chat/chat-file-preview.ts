@@ -39,6 +39,7 @@ import { apiFetch, extractApiError } from '../../../client/api.js';
 import { getLanguageFromPath } from '../code-editor.js';
 import {
   buildAttachmentApiUrl,
+  buildAttachmentDownloadUrl,
   buildFileApiUrl,
   buildGcsObjectApiUrl,
   buildCloudConsoleUrl,
@@ -54,11 +55,14 @@ import {
   type PathLinkTarget,
 } from '../../../utils/chat-file-links.js';
 import {
+  ARTIFACTS_FLAG,
+  ATTACHMENT_ARTIFACTS_FLAG,
   artifactDownloadUrl,
   artifactFileUrl,
   artifactPagePath,
   baseName,
   formatArtifactRef,
+  formatAttachmentRef,
   isInlineType,
   isRemoteFile,
   rendererFor,
@@ -66,6 +70,7 @@ import {
   type ArtifactResponse,
   type ViewResponse,
 } from '../../../client/artifacts.js';
+import { isFeatureEnabled } from '../../../utils/feature-flags.js';
 import { principalLabel, principalName, projectName } from '../../../client/principal-names.js';
 import '../code-editor.js';
 import '../markdown-preview.js';
@@ -160,7 +165,13 @@ interface ArtifactInfo {
    * minted for the version, in the artifact page's own untrusted view frame
    * (shared/untrusted-view-frame.ts); its bytes are never fetched here.
    */
-  htmlView?: { url: string; remoteImages: boolean };
+  htmlView?: {
+    id: string;
+    seq: number;
+    url: string;
+    expiresAt: string;
+    remoteImages: boolean;
+  };
   /**
    * Set when previewing a specific file of the artifact (Files tab), so the
    * footer offers raw/download actions for that file rather than "Open in
@@ -173,6 +184,9 @@ interface ArtifactInfo {
     inline: boolean;
   };
 }
+
+/** Maximum delay `setTimeout` accepts before overflowing 32-bit signed int and firing immediately. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
 
 /** Image MIME types rendered inline (mirrors chat-message.ts's IMAGE_MIMES). */
 const IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp']);
@@ -223,16 +237,32 @@ const IDLE_STATE: LoadState = {
 };
 
 /**
- * The URL used to fetch/download a target's raw bytes (no `?view=` /
- * `?format=` suffix). Throws for an unsafe target — see
+ * The base API URL used to fetch a target's raw bytes (no `?view=` /
+ * `?format=` / `?download=` suffix). Throws for an unsafe target — see
  * `buildAttachmentApiUrl`/`buildFileApiUrl`/`buildGcsObjectApiUrl` — so every
  * caller must be prepared for that, not just the ones already inside a
  * try/catch.
  */
+function apiUrlFor(target: PreviewTarget): string {
+  if (target.kind === 'artifact')
+    throw new Error('apiUrlFor: artifact targets load their own URLs');
+  if (target.kind === 'attachment') return buildAttachmentApiUrl(target.id);
+  if (target.kind === 'gcs')
+    return buildGcsObjectApiUrl(target.messageId, target.bucket, target.object);
+  return buildFileApiUrl(target.projectId, target.location);
+}
+
+/**
+ * The forced-attachment download URL for a target's Download button.
+ * Attachment targets carry `?download=1` so the hub responds with
+ * `Content-Disposition: attachment` (including on cross-origin object-storage
+ * redirects, ptone/scion#9913); gcs and workspace/shared-dir routes already
+ * send `Content-Disposition: attachment` by default.
+ */
 function downloadUrlFor(target: PreviewTarget): string {
   if (target.kind === 'artifact')
     throw new Error('downloadUrlFor: artifact targets load their own URLs');
-  if (target.kind === 'attachment') return buildAttachmentApiUrl(target.id);
+  if (target.kind === 'attachment') return buildAttachmentDownloadUrl(target.id);
   if (target.kind === 'gcs')
     return buildGcsObjectApiUrl(target.messageId, target.bucket, target.object);
   return buildFileApiUrl(target.projectId, target.location);
@@ -324,8 +354,27 @@ export class ScionChatFilePreview extends LitElement {
   @property()
   currentUserId = '';
 
+  /**
+   * Opt-in flag enabling the "Save as artifact…" footer action for attachment
+   * targets. Defaults to false so standalone previews (e.g. quick-palette
+   * recent files in chat.ts) without a save dialog host never render a dead
+   * button (ptone/scion#4599).
+   */
+  @property({ type: Boolean })
+  allowSaveAsArtifact = false;
+
+  /** Whether the caller has publish rights for "Save as artifact…". */
+  @property({ type: Boolean })
+  canPublishArtifacts = true;
+
   /** Display names of the open artifact's owner and home project, once looked up. */
   @state() private artifactNames = { owner: '', project: '' };
+
+  /** Whether the current HTML artifact view's short-lived URL has expired. */
+  @state() private viewExpired = false;
+
+  /** Whether a Reload view request is currently in flight. */
+  @state() private reloadingView = false;
 
   /** Bumped on every target change; a response is applied only if it still matches. */
   private generation = 0;
@@ -333,6 +382,8 @@ export class ScionChatFilePreview extends LitElement {
   private controller: AbortController | null = null;
 
   private copyTimer: ReturnType<typeof setTimeout> | null = null;
+
+  private viewTimer: ReturnType<typeof setTimeout> | null = null;
 
   /**
    * Set when a disconnect invalidated the loaded state (revoked its object
@@ -344,7 +395,11 @@ export class ScionChatFilePreview extends LitElement {
 
   override connectedCallback(): void {
     super.connectedCallback();
-    if (this.reloadOnConnect) this.requestUpdate();
+    if (this.reloadOnConnect) {
+      this.requestUpdate();
+    } else if (this.loadState.status === 'ready' && this.loadState.artifact?.htmlView) {
+      this.scheduleViewExpiry(this.loadState.artifact.htmlView.expiresAt, this.generation);
+    }
   }
 
   override willUpdate(changed: PropertyValues<this>): void {
@@ -369,15 +424,19 @@ export class ScionChatFilePreview extends LitElement {
     super.disconnectedCallback();
     // Revoking/aborting leaves nothing usable to show, so drop the state and
     // reload it if this instance is ever reconnected.
-    const invalidated = !!this.loadState.objectUrl || this.loadState.status === 'loading';
+    const invalidated =
+      !!this.loadState.objectUrl || this.loadState.status === 'loading' || this.reloadingView;
     this.controller?.abort();
     this.revokeObjectUrl();
+    this.clearViewTimer();
     if (invalidated) {
       // Discard any in-flight load: a blob() continuation already queued
       // would otherwise create an object URL nothing ever revokes.
       this.generation++;
       this.reloadOnConnect = this.target !== null;
       this.loadState = IDLE_STATE;
+      this.viewExpired = false;
+      this.reloadingView = false;
     }
     // A copy-feedback timer is a plain JS timer, not tied to the element's
     // connection state, so it keeps running after disconnect regardless.
@@ -404,9 +463,46 @@ export class ScionChatFilePreview extends LitElement {
     }
   }
 
+  private clearViewTimer(): void {
+    if (this.viewTimer) {
+      clearTimeout(this.viewTimer);
+      this.viewTimer = null;
+    }
+  }
+
+  /**
+   * Tracks when an HTML artifact's short-lived view URL expires: marks it
+   * expired once `expiresAt` passes so the dialog offers Reload view without
+   * automatically reloading a page the reader may be interacting with.
+   */
+  private scheduleViewExpiry(expiresAt: string, gen: number): void {
+    this.clearViewTimer();
+    const left = Date.parse(expiresAt) - Date.now();
+    // setTimeout fires at once for delays over 2^31-1 ms; views last far
+    // less than that, so a longer delay is simply not scheduled.
+    if (!Number.isFinite(left) || left > MAX_TIMER_MS) {
+      this.viewExpired = false;
+      return;
+    }
+    if (left <= 0) {
+      this.viewExpired = true;
+      return;
+    }
+    this.viewExpired = false;
+    this.viewTimer = setTimeout(() => {
+      this.viewTimer = null;
+      if (gen === this.generation) {
+        this.viewExpired = true;
+      }
+    }, left);
+  }
+
   private async load(): Promise<void> {
     this.controller?.abort();
     this.revokeObjectUrl();
+    this.clearViewTimer();
+    this.viewExpired = false;
+    this.reloadingView = false;
     const gen = ++this.generation;
     const target = this.target;
 
@@ -456,7 +552,7 @@ export class ScionChatFilePreview extends LitElement {
     // either.
     let baseUrl: string;
     try {
-      baseUrl = downloadUrlFor(target);
+      baseUrl = apiUrlFor(target);
     } catch {
       this.loadState = {
         status: 'error',
@@ -729,7 +825,7 @@ export class ScionChatFilePreview extends LitElement {
         title: requestedPath ? baseName(entry.path) : data.artifact.title,
         version: version.seq,
         entry: entry.path,
-        pageUrl: artifactPagePath(data.artifact),
+        pageUrl: artifactPagePath(data.artifact, target.seq),
         current: version.seq === data.artifact.currentSeq,
         ownerKind: data.artifact.ownerKind,
         ownerRef: data.artifact.ownerRef,
@@ -748,7 +844,14 @@ export class ScionChatFilePreview extends LitElement {
       const renderer = rendererFor(entry.mediaType);
       if (renderer === 'html') {
         if (entry.path === version.entryPath) {
-          await this.loadArtifactView(data, version.seq, artifact, base, gen, controller);
+          await this.loadArtifactView(
+            data.artifact.id,
+            version.seq,
+            artifact,
+            base,
+            gen,
+            controller
+          );
         } else {
           this.loadState = {
             ...base,
@@ -835,17 +938,19 @@ export class ScionChatFilePreview extends LitElement {
    * version is the same "unavailable" state as every other path.
    */
   private async loadArtifactView(
-    data: ArtifactResponse,
+    artifactId: string,
     seq: number,
     artifact: ArtifactInfo,
     base: LoadState,
     gen: number,
     controller: AbortController
   ): Promise<void> {
-    const viewUrl = `/api/v1/artifacts/${encodeURIComponent(data.artifact.id)}/versions/${seq}/view`;
+    const viewUrl = `/api/v1/artifacts/${encodeURIComponent(artifactId)}/versions/${seq}/view`;
     const res = await apiFetch(viewUrl, { method: 'POST', signal: controller.signal });
     if (gen !== this.generation) return;
     if (res.status === 403 || res.status === 404) {
+      this.clearViewTimer();
+      this.viewExpired = false;
       this.loadState = {
         ...base,
         status: 'error',
@@ -855,6 +960,8 @@ export class ScionChatFilePreview extends LitElement {
       return;
     }
     if (!res.ok) {
+      this.clearViewTimer();
+      this.viewExpired = false;
       this.loadState = {
         ...base,
         status: 'error',
@@ -870,14 +977,67 @@ export class ScionChatFilePreview extends LitElement {
       status: 'ready',
       artifact: {
         ...artifact,
-        htmlView: { url: view.url, remoteImages: view.remoteImages === true },
+        htmlView: {
+          id: artifactId,
+          seq,
+          url: view.url,
+          expiresAt: view.expiresAt,
+          remoteImages: view.remoteImages === true,
+        },
       },
     };
+    this.scheduleViewExpiry(view.expiresAt, gen);
+  }
+
+  /**
+   * Mints a fresh view for the open HTML artifact without re-fetching metadata
+   * or closing the dialog, mirroring the artifact page's Reload view action.
+   */
+  private async reloadArtifactView(): Promise<void> {
+    const artifact = this.loadState.artifact;
+    const htmlView = artifact?.htmlView;
+    if (!artifact || !htmlView) return;
+    this.controller?.abort();
+    this.clearViewTimer();
+    const gen = ++this.generation;
+    const controller = new AbortController();
+    this.controller = controller;
+    this.reloadingView = true;
+    const { htmlView: _prevView, ...artifactWithoutView } = artifact;
+    const base: LoadState = {
+      status: 'loading',
+      isImage: false,
+      isMarkdown: false,
+      isBinary: false,
+    };
+    try {
+      await this.loadArtifactView(
+        htmlView.id,
+        htmlView.seq,
+        artifactWithoutView,
+        base,
+        gen,
+        controller
+      );
+    } catch {
+      if (gen !== this.generation || controller.signal.aborted) return;
+      this.viewExpired = false;
+      this.loadState = {
+        ...base,
+        status: 'error',
+        error: 'Could not open the view.',
+        artifact: artifactWithoutView,
+      };
+    } finally {
+      if (gen === this.generation) {
+        this.reloadingView = false;
+      }
+    }
   }
 
   /**
    * An HTML entry: the untrusted view frame the artifact page renders
-   * (renderUntrustedViewFrame), under the same remote-images notice.
+   * (renderUntrustedViewFrame), under the same remote-images and expiry notices.
    */
   private renderArtifactHtml(info: ArtifactInfo, view: NonNullable<ArtifactInfo['htmlView']>) {
     const owner = principalLabel(
@@ -891,6 +1051,18 @@ export class ScionChatFilePreview extends LitElement {
         ? html`<sl-alert class="notice" variant="warning" open>
             <sl-icon slot="icon" name="exclamation-triangle"></sl-icon>
             Remote images are not loaded in HTML artifacts; include them in the bundle.
+          </sl-alert>`
+        : nothing}
+      ${this.viewExpired
+        ? html`<sl-alert class="notice expired" variant="neutral" open>
+            <sl-icon slot="icon" name="clock-history"></sl-icon>
+            This view has expired.
+            <sl-button
+              size="small"
+              ?loading=${this.reloadingView}
+              @click=${(): void => void this.reloadArtifactView()}
+              >Reload view</sl-button
+            >
           </sl-alert>`
         : nothing}
       ${renderUntrustedViewFrame({ url: view.url, title: info.title, owner })}
@@ -934,6 +1106,31 @@ export class ScionChatFilePreview extends LitElement {
   /** Copies the artifact's reference (scion://artifact/<id>[@<seq>]). */
   private async copyArtifactRef(target: ArtifactPreviewTarget): Promise<void> {
     await this.copyText(formatArtifactRef(target.id, target.seq));
+  }
+
+  /** Copies the attachment's reference (scion://attachment/<id>). */
+  private async copyAttachmentRef(target: AttachmentPreviewTarget): Promise<void> {
+    await this.copyText(formatAttachmentRef(target.id));
+  }
+
+  /** Requests the parent to open the Save as artifact dialog for this attachment. */
+  private requestSaveAsArtifact(target: AttachmentPreviewTarget): void {
+    if (!this.allowSaveAsArtifact || !this.canPublishArtifacts) return;
+    this.dispatchEvent(
+      new CustomEvent('save-attachment-as-artifact', {
+        detail: {
+          attachment: {
+            id: target.id,
+            name: target.name,
+            mime: target.mime,
+            size: target.size,
+          },
+        },
+        bubbles: true,
+        composed: true,
+      })
+    );
+    this.close();
   }
 
   private retry(): void {
@@ -1055,6 +1252,7 @@ export class ScionChatFilePreview extends LitElement {
     if (state.isMarkdown && !this.showSource) {
       return html`<scion-markdown-preview
         .content=${state.content ?? ''}
+        same-origin-images
       ></scion-markdown-preview>`;
     }
     if (state.artifact?.htmlView) {
@@ -1136,6 +1334,34 @@ export class ScionChatFilePreview extends LitElement {
                 </sl-button>
               `
             : nothing}
+          ${target.kind === 'attachment' && isFeatureEnabled(ATTACHMENT_ARTIFACTS_FLAG)
+            ? html`
+                ${this.allowSaveAsArtifact && isFeatureEnabled(ARTIFACTS_FLAG)
+                  ? html`
+                      <sl-button
+                        class="save-as-artifact-btn"
+                        size="small"
+                        ?disabled=${!this.canPublishArtifacts}
+                        title=${this.canPublishArtifacts
+                          ? 'Save as artifact'
+                          : "You don't have permission to publish artifacts"}
+                        @click=${() => this.requestSaveAsArtifact(target)}
+                      >
+                        <sl-icon slot="prefix" name="file-earmark-plus"></sl-icon>
+                        Save as artifact…
+                      </sl-button>
+                    `
+                  : nothing}
+                <sl-button
+                  class="copy-attachment-ref-btn"
+                  size="small"
+                  @click=${() => void this.copyAttachmentRef(target)}
+                >
+                  <sl-icon slot="prefix" name=${this.copied ? 'check2' : 'clipboard'}></sl-icon>
+                  ${this.copied ? 'Copied!' : 'Copy reference'}
+                </sl-button>
+              `
+            : nothing}
           ${downloadUrl !== null && !suppressDownload
             ? html`
                 <sl-button href=${downloadUrl} download=${target.name} size="small">
@@ -1197,15 +1423,17 @@ export class ScionChatFilePreview extends LitElement {
                 ${info?.fileMode && !state.unavailable
                   ? html`
                       ${info.htmlView
-                        ? html`<sl-button
-                            size="small"
-                            href=${info.htmlView.url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                          >
-                            <sl-icon slot="prefix" name="box-arrow-up-right"></sl-icon>
-                            Open in new tab
-                          </sl-button>`
+                        ? this.viewExpired
+                          ? nothing
+                          : html`<sl-button
+                              size="small"
+                              href=${info.htmlView.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                            >
+                              <sl-icon slot="prefix" name="box-arrow-up-right"></sl-icon>
+                              Open in new tab
+                            </sl-button>`
                         : info.fileMode.inline
                           ? html`<sl-button
                               size="small"

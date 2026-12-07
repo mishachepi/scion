@@ -469,9 +469,6 @@ type EmbeddedFlatRegistrationOptions struct {
 	HostIdentity *store.HostIdentityObservation
 }
 
-// embeddedGlobalProjectSlug is the slug of the Hub's global project.
-const embeddedGlobalProjectSlug = "global"
-
 // RegisterEmbeddedFlatRuntimeBroker is the embedded (co-located) flat
 // Runtime Broker registration (R7, R10). It applies the shared registration
 // rules in-process and returns the stored row. The instance is activated only
@@ -609,7 +606,7 @@ func (s *Server) registerEmbeddedFlat(ctx context.Context, id *brokeridentity.Id
 // missing, as the legacy embedded registration does. It sets no default
 // Runtime Broker and writes no provider link.
 func (s *Server) ensureEmbeddedGlobalProject(ctx context.Context) error {
-	_, err := s.store.GetProjectBySlug(ctx, embeddedGlobalProjectSlug)
+	_, err := s.store.GetProjectBySlug(ctx, config.GlobalProjectSlug)
 	if err == nil {
 		return nil
 	}
@@ -619,7 +616,7 @@ func (s *Server) ensureEmbeddedGlobalProject(ctx context.Context) error {
 	p := &store.Project{
 		ID:   api.NewUUID(),
 		Name: "Global",
-		Slug: embeddedGlobalProjectSlug,
+		Slug: config.GlobalProjectSlug,
 		Labels: map[string]string{
 			store.LabelSystemProject: "true",
 			store.LabelGlobalProject: "true",
@@ -1056,7 +1053,8 @@ func brokerRuntimeTargetRefusal(err error) (*brokerStatusError, string, map[stri
 // restart error switch passes through verbatim instead of mapping them to
 // 502: flat Runtime Broker refusals and required-skill resolution failures.
 func relayDispatchRefusal(w http.ResponseWriter, err error) bool {
-	if errors.Is(err, ErrBrokerLacksHomeFiles) || errors.Is(err, ErrHomeFilesEnvGatherDeferred) ||
+	if errors.Is(err, ErrBrokerLacksHomeFiles) || errors.Is(err, ErrBrokerLacksGitHubTokenInstallationOnly) ||
+		errors.Is(err, ErrHomeFilesEnvGatherDeferred) ||
 		errors.Is(err, ErrHomeFilesCreateNotDeferrable) {
 		writeError(w, http.StatusUnprocessableEntity, ErrCodeValidationError, err.Error(), nil)
 		return true

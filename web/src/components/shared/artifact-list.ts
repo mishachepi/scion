@@ -28,7 +28,7 @@ import { LitElement, html, css, nothing } from 'lit';
 import type { TemplateResult } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 
-import { navigateTo } from '../../client/navigation.js';
+import { navigateTo, replaceSearch } from '../../client/navigation.js';
 import { formatInstant } from '../../utils/time.js';
 import { artifactPagePath, listProjectArtifacts } from '../../client/artifacts.js';
 import {
@@ -38,36 +38,57 @@ import {
   shortId,
 } from '../../client/principal-names.js';
 import type { ArtifactListItem, ArtifactResponse } from '../../client/artifacts.js';
+import {
+  getViewSchema,
+  hasIsFlagInQuery,
+  knownKeysFor,
+  parse as parseFilterQuery,
+  serverSubset,
+  toggleIsFlagInQueryWithNotice,
+  validate as validateFilterQuery,
+  type ViewSchema,
+} from '../../shared/filter-query/index.js';
+import {
+  ARTIFACTS_REVIEW_DRAFTS_FLAG,
+  ARTIFACTS_REVIEW_REQUESTS_FLAG,
+  isFeatureEnabled,
+} from '../../utils/feature-flags.js';
+import type { FilterCommitDetail, FilterInputDetail } from './filter-box/filter-box.js';
+import './filter-box/filter-box.js';
 import { ownerDeletedBadge, ownerDeletedStyles } from './artifact-owner-deleted.js';
 import './artifact-publish-dialog.js';
 
-/** Delay before a search runs, so typing does not send a request per key. */
-const SEARCH_DELAY_MS = 300;
-
 /** Most pages one load follows past empty pages before showing what it has. */
 const MAX_EMPTY_FOLLOWS = 10;
+
+const PROJECT_ARTIFACTS_SCHEMA: ViewSchema = getViewSchema('artifacts-project') ?? {
+  view: 'artifacts-project',
+  keys: [],
+  textHelp: 'Matches artifact title or key',
+};
 
 @customElement('scion-artifact-list')
 export class ScionArtifactList extends LitElement {
   @property({ type: String }) projectId = '';
   /** The signed-in user, shown as "You" in the Owner column. */
   @property({ type: String }) currentUserId = '';
+  /** URL query parameter used to persist the filter query (defaults to `q`). */
+  @property({ type: String }) urlParam = 'q';
 
   @state() private items: ArtifactListItem[] = [];
   @state() private cursor = '';
   @state() private loading = true;
   @state() private loadingMore = false;
   @state() private error: string | null = null;
-  @state() private query = '';
-  /** Only artifacts homed elsewhere and shared with this project. */
-  @state() private sharedOnly = false;
+  @state() private filterQueryText = '';
+  @state() private filterNotice = '';
+  private committedServerQ = '';
   @state() private publishOpen = false;
   /** The caller may publish here: canCreate on the list (ptone/scion#4584). */
   @state() private canCreate = false;
   /** Owner display names by "kind:id"; missing while unknown. */
   @state() private names = new Map<string, string>();
 
-  private searchTimer: ReturnType<typeof setTimeout> | null = null;
   private abort: AbortController | null = null;
 
   static override styles = css`
@@ -77,16 +98,39 @@ export class ScionArtifactList extends LitElement {
     }
     .toolbar {
       display: flex;
+      flex-wrap: wrap;
       gap: 0.75rem;
       align-items: center;
       margin-bottom: 0.75rem;
     }
-    .toolbar sl-input {
-      flex: 1;
-      max-width: 22rem;
-    }
     .toolbar .spacer {
       flex: 1;
+    }
+    .filter-chip {
+      appearance: none;
+      border: 1px solid var(--scion-border);
+      background: var(--scion-surface);
+      color: var(--scion-text-secondary);
+      border-radius: var(--scion-radius);
+      padding: 0.3125rem 0.625rem;
+      font: inherit;
+      font-size: 0.8125rem;
+      line-height: 1.25;
+      cursor: pointer;
+      transition:
+        background-color 120ms ease,
+        border-color 120ms ease,
+        color 120ms ease;
+    }
+    .filter-chip:hover {
+      background: var(--scion-bg-subtle);
+      color: var(--scion-text);
+    }
+    .filter-chip.active {
+      background: var(--scion-primary-tint);
+      border-color: var(--scion-primary);
+      color: var(--scion-primary);
+      font-weight: 500;
     }
     table {
       width: 100%;
@@ -200,21 +244,58 @@ export class ScionArtifactList extends LitElement {
     }
   `;
 
+  private get reviewRequestsEnabled(): boolean {
+    return isFeatureEnabled(ARTIFACTS_REVIEW_REQUESTS_FLAG);
+  }
+
+  private get reviewDraftsEnabled(): boolean {
+    return isFeatureEnabled(ARTIFACTS_REVIEW_DRAFTS_FLAG);
+  }
+
   override connectedCallback(): void {
     super.connectedCallback();
+    const params = new URLSearchParams(window.location.search);
+    const reviewParam = params.get('review_on_latest') ?? params.get('review_pending');
+    const requestedParam = params.get('requested');
+    const hasLegacyReview = reviewParam === '1' || reviewParam === 'true';
+    const hasLegacyRequested =
+      this.reviewRequestsEnabled && (requestedParam === '1' || requestedParam === 'true');
+    const draftsParam = params.get('drafts');
+    const hasLegacyDrafts =
+      this.reviewDraftsEnabled && (draftsParam === '1' || draftsParam === 'true');
+    let urlQ = params.get(this.urlParam) ?? '';
+    let migratedLegacy = false;
+    if (!urlQ && (hasLegacyReview || hasLegacyRequested || hasLegacyDrafts)) {
+      const migrated: string[] = [];
+      if (hasLegacyReview) migrated.push('is:reviewed');
+      if (hasLegacyRequested) migrated.push('is:requested');
+      if (hasLegacyDrafts) migrated.push('is:draft');
+      urlQ = migrated.join(' ');
+      migratedLegacy = true;
+    }
+    if (urlQ) {
+      this.filterQueryText = urlQ;
+      const parsed = parseFilterQuery(urlQ, knownKeysFor(PROJECT_ARTIFACTS_SCHEMA));
+      if (!parsed.error && parsed.query) {
+        const v = validateFilterQuery(parsed.query, PROJECT_ARTIFACTS_SCHEMA, urlQ);
+        if (!v.error) {
+          this.committedServerQ = serverSubset(parsed.query, PROJECT_ARTIFACTS_SCHEMA);
+        }
+      }
+      if (migratedLegacy) {
+        this.syncQueryToUrl(urlQ);
+      }
+    }
     void this.load();
   }
 
   override disconnectedCallback(): void {
     super.disconnectedCallback();
-    if (this.searchTimer) clearTimeout(this.searchTimer);
     this.abort?.abort();
   }
 
   private async load(more = false): Promise<void> {
     if (!this.projectId) return;
-    if (this.searchTimer) clearTimeout(this.searchTimer);
-    this.searchTimer = null;
     this.abort?.abort();
     const abort = new AbortController();
     this.abort = abort;
@@ -234,10 +315,9 @@ export class ScionArtifactList extends LitElement {
       // it until there is a row to show or the walk ends.
       for (let follow = 0; follow < MAX_EMPTY_FOLLOWS; follow++) {
         const page = await listProjectArtifacts(this.projectId, {
-          q: this.query.trim(),
+          q: this.committedServerQ,
           cursor,
           signal: abort.signal,
-          sharedOnly: this.sharedOnly,
         });
         if (abort.signal.aborted) return;
         items = [...items, ...page.artifacts];
@@ -259,17 +339,6 @@ export class ScionArtifactList extends LitElement {
     }
   }
 
-  private onSearch = (e: Event): void => {
-    this.query = (e.target as HTMLInputElement).value;
-    // The cursor belongs to the previous query; Load more waits for the
-    // search, and a page still loading for the old query is dropped.
-    this.cursor = '';
-    this.abort?.abort();
-    this.loadingMore = false;
-    if (this.searchTimer) clearTimeout(this.searchTimer);
-    this.searchTimer = setTimeout(() => void this.load(), SEARCH_DELAY_MS);
-  };
-
   private open(item: ArtifactListItem): void {
     navigateTo(artifactPagePath({ id: item.id, scopeRef: item.scopeRef || this.projectId }));
   }
@@ -280,11 +349,65 @@ export class ScionArtifactList extends LitElement {
     navigateTo(artifactPagePath({ id: a.id, scopeRef: a.scopeRef || this.projectId }));
   };
 
-  private onSharedOnly = (e: Event): void => {
-    this.sharedOnly = (e.target as HTMLInputElement).checked;
+  private syncQueryToUrl(raw: string): void {
+    const params = new URLSearchParams(window.location.search);
+    const trimmed = raw.trim();
+    if (trimmed) {
+      params.set(this.urlParam, trimmed);
+    } else {
+      params.delete(this.urlParam);
+    }
+    params.delete('review_on_latest');
+    params.delete('review_pending');
+    params.delete('requested');
+    params.delete('drafts');
+    replaceSearch(params);
+  }
+
+  private onFilterInput = (e: CustomEvent<FilterInputDetail>): void => {
+    this.filterNotice = '';
+    this.filterQueryText = e.detail.value;
+  };
+
+  private onFilterCommit = (e: CustomEvent<FilterCommitDetail>): void => {
+    this.filterNotice = '';
+    this.filterQueryText = e.detail.value;
+    this.syncQueryToUrl(e.detail.value);
+    if (e.detail.serverQ === this.committedServerQ) return;
+    this.committedServerQ = e.detail.serverQ;
     this.cursor = '';
+    this.abort?.abort();
+    this.loadingMore = false;
     void this.load();
   };
+
+  private onFlagChipClick(flag: 'shared' | 'reviewed' | 'requested' | 'draft'): void {
+    const edit = toggleIsFlagInQueryWithNotice(
+      this.filterQueryText,
+      flag,
+      [],
+      PROJECT_ARTIFACTS_SCHEMA
+    );
+    const next = edit.value;
+    this.filterNotice = edit.notice ?? '';
+    if (next === this.filterQueryText) return;
+    this.filterQueryText = next;
+    this.syncQueryToUrl(next);
+    const parsed = parseFilterQuery(next, knownKeysFor(PROJECT_ARTIFACTS_SCHEMA));
+    if (!parsed.error && parsed.query) {
+      const v = validateFilterQuery(parsed.query, PROJECT_ARTIFACTS_SCHEMA, next);
+      if (!v.error) {
+        const nextQ = serverSubset(parsed.query, PROJECT_ARTIFACTS_SCHEMA);
+        if (nextQ !== this.committedServerQ) {
+          this.committedServerQ = nextQ;
+          this.cursor = '';
+          this.abort?.abort();
+          this.loadingMore = false;
+          void this.load();
+        }
+      }
+    }
+  }
 
   private resolveNames(items: ArtifactListItem[]): void {
     for (const item of items) {
@@ -339,13 +462,8 @@ export class ScionArtifactList extends LitElement {
   }
 
   private renderEmpty(): TemplateResult {
-    if (this.query.trim()) {
-      return html`<div class="empty">No artifacts match "${this.query.trim()}".</div>`;
-    }
-    if (this.sharedOnly) {
-      return html`<div class="empty">
-        No artifacts from other projects are shared with this project.
-      </div>`;
+    if (this.committedServerQ.trim()) {
+      return html`<div class="empty">No artifacts match "${this.committedServerQ.trim()}".</div>`;
     }
     return html`
       <div class="empty">
@@ -419,8 +537,14 @@ export class ScionArtifactList extends LitElement {
                 <td class="muted">${formatInstant(item.updatedAt)}</td>
                 <td>
                   ${item.ownerDeleted ? ownerDeletedBadge(item.ownerKind) : nothing}
-                  ${item.reviewPending
-                    ? html`<sl-badge pill variant="warning">Review pending</sl-badge>`
+                  ${item.reviewOnLatest
+                    ? html`<sl-badge pill variant="warning">Review on latest</sl-badge>`
+                    : nothing}
+                  ${item.reviewRequested
+                    ? html`<sl-badge pill variant="primary">Review requested</sl-badge>`
+                    : nothing}
+                  ${item.reviewInDraft
+                    ? html`<sl-badge pill variant="neutral">Review in draft</sl-badge>`
                     : nothing}
                 </td>
               </tr>
@@ -455,21 +579,66 @@ export class ScionArtifactList extends LitElement {
     } else {
       body = this.renderTable();
     }
+    const sharedActive = hasIsFlagInQuery(this.filterQueryText, 'shared', PROJECT_ARTIFACTS_SCHEMA);
+    const reviewedActive = hasIsFlagInQuery(
+      this.filterQueryText,
+      'reviewed',
+      PROJECT_ARTIFACTS_SCHEMA
+    );
+    const requestedActive = hasIsFlagInQuery(
+      this.filterQueryText,
+      'requested',
+      PROJECT_ARTIFACTS_SCHEMA
+    );
+    const draftActive = hasIsFlagInQuery(this.filterQueryText, 'draft', PROJECT_ARTIFACTS_SCHEMA);
     return html`
       <div class="toolbar">
-        <sl-input
-          size="small"
-          placeholder="Search title or key"
-          clearable
-          .value=${this.query}
-          @sl-input=${this.onSearch}
-          @sl-clear=${this.onSearch}
+        <scion-filter-box
+          view="artifacts-project"
+          .value=${this.filterQueryText}
+          .notice=${this.filterNotice}
+          placeholder=${this.reviewRequestsEnabled
+            ? 'Filter artifacts… (try is:requested)'
+            : 'Filter artifacts… (try is:reviewed)'}
+          @filter-input=${this.onFilterInput}
+          @filter-commit=${this.onFilterCommit}
+        ></scion-filter-box>
+        <button
+          type="button"
+          class="filter-chip ${sharedActive ? 'active' : ''}"
+          aria-pressed=${sharedActive ? 'true' : 'false'}
+          @click=${(): void => this.onFlagChipClick('shared')}
         >
-          <sl-icon slot="prefix" name="search"></sl-icon>
-        </sl-input>
-        <sl-checkbox size="small" ?checked=${this.sharedOnly} @sl-change=${this.onSharedOnly}
-          >Shared with this project</sl-checkbox
+          Shared with this project
+        </button>
+        <button
+          type="button"
+          class="filter-chip ${reviewedActive ? 'active' : ''}"
+          aria-pressed=${reviewedActive ? 'true' : 'false'}
+          @click=${(): void => this.onFlagChipClick('reviewed')}
         >
+          Review on latest
+        </button>
+        ${this.reviewRequestsEnabled
+          ? html`<button
+              type="button"
+              class="filter-chip ${requestedActive ? 'active' : ''}"
+              aria-pressed=${requestedActive ? 'true' : 'false'}
+              @click=${(): void => this.onFlagChipClick('requested')}
+            >
+              Requested of me
+            </button>`
+          : nothing}
+        ${this.reviewDraftsEnabled
+          ? html`<button
+              type="button"
+              class="filter-chip ${draftActive ? 'active' : ''}"
+              aria-pressed=${draftActive ? 'true' : 'false'}
+              @click=${(): void => this.onFlagChipClick('draft')}
+            >
+              My drafts
+            </button>`
+          : nothing}
         <span class="spacer"></span>
         ${this.newButton()}
       </div>

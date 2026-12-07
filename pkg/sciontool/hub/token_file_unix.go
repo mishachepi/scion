@@ -49,6 +49,9 @@ import (
 // token-provisioning path, only on the one that requires privilege drop.
 func ChownTokenFile(uid, gid int) error {
 	path := TokenFilePath()
+	if path == "" {
+		return nil
+	}
 	dirFd, leaf, err := dirfd.OpenParentNoFollow(path)
 	if err != nil {
 		return fmt.Errorf("failed to open parent directory of token file: %w", err)
@@ -116,8 +119,8 @@ func readTokenAtStat(dirFd int, leaf, path string) (string, dirfd.Stat, error) {
 // guarded reader could not read (TokenFileUnreadable), so a fresh value
 // can replace it.
 func RemoveUnreadableRegularTokenFile() error {
-	if testing.Testing() && !tokenHomeOverridden {
-		panic("scion/hub: RemoveUnreadableRegularTokenFile called during a test without SetTokenHome()")
+	if testing.Testing() && !isTokenHomeIsolated() {
+		panic("scion/hub: RemoveUnreadableRegularTokenFile called during a test without SetTokenHome() or SCION_TOKEN_HOME")
 	}
 	dirFd, leaf, err := dirfd.OpenParentNoFollow(TokenFilePath())
 	if err != nil {

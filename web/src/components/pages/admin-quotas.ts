@@ -22,9 +22,31 @@
 
 import { LitElement, html, css, nothing } from 'lit';
 import { customElement, state } from 'lit/decorators.js';
+import { DialogKeyboardController, keyboardSafeDialogStyles } from '../shared/dialog-keyboard.js';
 
 import { apiFetch, extractApiError } from '../../client/api.js';
+import {
+  BUDGET_UNIT_USD_MICROS,
+  DEFAULT_TOKEN_ACTION,
+  formatMicrosToUsdInput,
+  isBudgetResourceType,
+  isLLMCostResourceType,
+  isLLMTokensResourceType,
+  isPooledGroupLimit,
+  parseUsdToMicros,
+  RESOURCE_TYPE_LLM_COST,
+  tokenActionBadgeVariant,
+  tokenActionLabel,
+  type TokenAction,
+} from '../../shared/usage-budgets.js';
+import {
+  FEATURE_FLAGS_CHANGED_EVENT,
+  tokenBudgetsEnabled,
+  tokenomicsPricingEnabled,
+} from '../../utils/feature-flags.js';
+import { formatNumber } from '../../utils/format-number.js';
 import { formatRelative } from '../../utils/time.js';
+import { formatUsdMicros } from '../../utils/usage-format.js';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -50,6 +72,7 @@ interface EntitlementBinding {
   scopeType: string;
   scopeId: string;
   value: number;
+  tokenAction?: string | null;
   createdBy: string;
   createdAt: string;
   updatedAt: string;
@@ -112,6 +135,7 @@ interface UsageReservation {
 
 @customElement('scion-page-admin-quotas')
 export class ScionPageAdminQuotas extends LitElement {
+  readonly _dialogKeyboard = new DialogKeyboardController(this);
   // --- List state ---
   @state() private loading = true;
   @state() private limits: LimitDefinition[] = [];
@@ -139,24 +163,43 @@ export class ScionPageAdminQuotas extends LitElement {
     // (ptone/scion#2061 P1a review F1: clearing this on a system row like
     // max_agents_per_broker would otherwise turn off the crash ceiling).
     defaultValue: number | null;
+    defaultValueUsd: string;
   } = {
     name: '',
     resourceType: '',
     unit: '',
     description: '',
     defaultValue: 0,
+    defaultValueUsd: '0',
   };
   @state() private limitDialogError: string | null = null;
   @state() private limitDialogSaving = false;
 
-  // --- Create entitlement dialog ---
+  // --- Feature flags ---
+  @state() private tokenBudgetsFlagEnabled = tokenBudgetsEnabled();
+  @state() private pricingFlagEnabled = tokenomicsPricingEnabled();
+
+  // --- Create/Edit entitlement dialog ---
   @state() private showEntitlementDialog = false;
-  @state() private entitlementForm = {
+  @state() private editingEntitlement: EntitlementBinding | null = null;
+  @state() private editingEntitlementEtag: string | null = null;
+  @state() private entitlementDialogConflict = false;
+  @state() private entitlementForm: {
+    subjectType: string;
+    subjectId: string;
+    scopeType: string;
+    scopeId: string;
+    value: number;
+    valueUsd: string;
+    tokenAction: TokenAction;
+  } = {
     subjectType: 'user',
     subjectId: '',
     scopeType: 'system',
     scopeId: '',
     value: 0,
+    valueUsd: '0',
+    tokenAction: DEFAULT_TOKEN_ACTION,
   };
   @state() private entitlementDialogError: string | null = null;
   @state() private entitlementDialogSaving = false;
@@ -172,6 +215,8 @@ export class ScionPageAdminQuotas extends LitElement {
   @state() private deleteDialogError: string | null = null;
 
   static override styles = css`
+    ${keyboardSafeDialogStyles}
+
     :host {
       display: block;
     }
@@ -271,6 +316,16 @@ export class ScionPageAdminQuotas extends LitElement {
     .type-badge.group_member {
       background: var(--sl-color-warning-100, #fef3c7);
       color: var(--sl-color-warning-700, #a16207);
+    }
+
+    .type-badge.llm_tokens {
+      background: var(--sl-color-purple-100);
+      color: var(--sl-color-purple-700);
+    }
+
+    .type-badge.llm_cost {
+      background: var(--sl-color-emerald-100);
+      color: var(--sl-color-emerald-700);
     }
 
     .type-badge.default {
@@ -549,9 +604,28 @@ export class ScionPageAdminQuotas extends LitElement {
   // Lifecycle
   // ---------------------------------------------------------------------------
 
+  private boundOnFeatureFlagsChanged = (): void => {
+    const next = tokenBudgetsEnabled();
+    if (next !== this.tokenBudgetsFlagEnabled) {
+      this.tokenBudgetsFlagEnabled = next;
+    }
+    const nextPricing = tokenomicsPricingEnabled();
+    if (nextPricing !== this.pricingFlagEnabled) {
+      this.pricingFlagEnabled = nextPricing;
+    }
+  };
+
   override connectedCallback(): void {
     super.connectedCallback();
+    this.tokenBudgetsFlagEnabled = tokenBudgetsEnabled();
+    this.pricingFlagEnabled = tokenomicsPricingEnabled();
+    window.addEventListener(FEATURE_FLAGS_CHANGED_EVENT, this.boundOnFeatureFlagsChanged);
     void this.loadData();
+  }
+
+  override disconnectedCallback(): void {
+    super.disconnectedCallback();
+    window.removeEventListener(FEATURE_FLAGS_CHANGED_EVENT, this.boundOnFeatureFlagsChanged);
   }
 
   // ---------------------------------------------------------------------------
@@ -630,9 +704,26 @@ export class ScionPageAdminQuotas extends LitElement {
   // Limit CRUD
   // ---------------------------------------------------------------------------
 
+  private serializeBigIntPayload(payload: Record<string, unknown>): string {
+    const entries: string[] = [];
+    for (const [k, v] of Object.entries(payload)) {
+      if (v === undefined) continue;
+      const serializedVal = typeof v === 'bigint' ? v.toString() : JSON.stringify(v);
+      entries.push(`${JSON.stringify(k)}:${serializedVal}`);
+    }
+    return `{${entries.join(',')}}`;
+  }
+
   private openCreateLimit(): void {
     this.editingLimit = null;
-    this.limitForm = { name: '', resourceType: '', unit: '', description: '', defaultValue: 0 };
+    this.limitForm = {
+      name: '',
+      resourceType: '',
+      unit: '',
+      description: '',
+      defaultValue: 0,
+      defaultValueUsd: '0',
+    };
     this.limitDialogError = null;
     this.showLimitDialog = true;
   }
@@ -640,12 +731,14 @@ export class ScionPageAdminQuotas extends LitElement {
   private openEditLimit(limit: LimitDefinition, e: Event): void {
     e.stopPropagation();
     this.editingLimit = limit;
+    const isCost = isLLMCostResourceType(limit.resourceType);
     this.limitForm = {
       name: limit.name,
       resourceType: limit.resourceType,
-      unit: limit.unit,
+      unit: isCost ? BUDGET_UNIT_USD_MICROS : limit.unit,
       description: limit.description,
       defaultValue: limit.defaultValue,
+      defaultValueUsd: isCost ? formatMicrosToUsdInput(limit.defaultValue) : '0',
     };
     this.limitDialogError = null;
     this.showLimitDialog = true;
@@ -660,22 +753,36 @@ export class ScionPageAdminQuotas extends LitElement {
       this.limitDialogError = 'Resource type is required';
       return;
     }
-    if (this.limitForm.defaultValue === null) {
-      this.limitDialogError =
-        'Default Value is required and must be a non-negative integer (0 = unlimited)';
-      return;
+
+    const isCostLimit = isLLMCostResourceType(this.limitForm.resourceType);
+    let defaultValuePayload: number | bigint;
+    if (isCostLimit) {
+      const parsed = parseUsdToMicros(this.limitForm.defaultValueUsd);
+      if (!parsed.ok) {
+        this.limitDialogError = parsed.error;
+        return;
+      }
+      defaultValuePayload =
+        parsed.micros <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(parsed.micros) : parsed.micros;
+    } else {
+      if (this.limitForm.defaultValue === null) {
+        this.limitDialogError =
+          'Default Value is required and must be a non-negative integer (0 = unlimited)';
+        return;
+      }
+      defaultValuePayload = this.limitForm.defaultValue;
     }
 
     this.limitDialogSaving = true;
     this.limitDialogError = null;
 
     try {
-      const body = JSON.stringify({
+      const body = this.serializeBigIntPayload({
         name: this.limitForm.name.trim(),
         resourceType: this.limitForm.resourceType,
-        unit: this.limitForm.unit.trim(),
+        unit: isCostLimit ? BUDGET_UNIT_USD_MICROS : this.limitForm.unit.trim(),
         description: this.limitForm.description.trim(),
-        defaultValue: this.limitForm.defaultValue,
+        defaultValue: defaultValuePayload,
       });
 
       let res: Response;
@@ -710,51 +817,189 @@ export class ScionPageAdminQuotas extends LitElement {
   // Entitlement CRUD
   // ---------------------------------------------------------------------------
 
-  private openCreateEntitlement(): void {
+  private getExpandedLimit(): LimitDefinition | undefined {
+    return this.limits.find((l) => l.id === this.expandedLimitId);
+  }
+
+  private normalizeTokenAction(action: string | null | undefined): TokenAction {
+    if (action === 'suspend_and_pause' || action === 'notify_only' || action === 'pause_new') {
+      return action;
+    }
+    return DEFAULT_TOKEN_ACTION;
+  }
+
+  private openCreateEntitlement(limit: LimitDefinition): void {
+    this.editingEntitlement = null;
+    this.editingEntitlementEtag = null;
+    this.entitlementDialogConflict = false;
+    const isPooled = isPooledGroupLimit(limit.name);
+    const isProjectScopedDefault =
+      limit.name === 'llm_tokens_per_project_day' ||
+      limit.name === 'llm_tokens_per_project_month' ||
+      limit.name === 'llm_cost_usd_per_project_day' ||
+      limit.name === 'llm_cost_usd_per_project_month';
     this.entitlementForm = {
-      subjectType: 'user',
+      subjectType: isPooled ? 'group' : isProjectScopedDefault ? 'system_default' : 'user',
       subjectId: '',
-      scopeType: 'system',
+      scopeType: isProjectScopedDefault ? 'project' : 'system',
       scopeId: '',
       value: 0,
+      valueUsd: '0',
+      tokenAction: DEFAULT_TOKEN_ACTION,
+    };
+    this.entitlementDialogError = null;
+    this.showEntitlementDialog = true;
+  }
+
+  private formatEntitlementIfMatch(updatedAt: string | undefined): string | null {
+    const trimmed = (updatedAt || '').trim();
+    if (!trimmed || Number.isNaN(Date.parse(trimmed))) {
+      return null;
+    }
+    // Preserve the raw RFC3339Nano string from the list payload (avoiding JS
+    // Date millisecond truncation); the Hub's parseEntitlementIfMatch parses
+    // quoted RFC3339Nano and compares at microsecond precision.
+    return `"${trimmed}"`;
+  }
+
+  private openEditEntitlement(binding: EntitlementBinding): void {
+    const limit = this.getExpandedLimit();
+    const isCost = Boolean(limit && isLLMCostResourceType(limit.resourceType));
+    this.editingEntitlement = binding;
+    this.editingEntitlementEtag = this.formatEntitlementIfMatch(binding.updatedAt);
+    this.entitlementDialogConflict = false;
+    this.entitlementForm = {
+      subjectType: binding.subjectType,
+      subjectId: binding.subjectId,
+      scopeType: binding.scopeType,
+      scopeId: binding.scopeId,
+      value: binding.value,
+      valueUsd: isCost ? formatMicrosToUsdInput(binding.value) : '0',
+      tokenAction: this.normalizeTokenAction(binding.tokenAction),
     };
     this.entitlementDialogError = null;
     this.showEntitlementDialog = true;
   }
 
   private async saveEntitlement(): Promise<void> {
-    if (!this.entitlementForm.subjectId.trim()) {
+    const limit = this.getExpandedLimit();
+    const isBudgetLimit = Boolean(limit && isBudgetResourceType(limit.resourceType));
+    const isCostLimit = Boolean(limit && isLLMCostResourceType(limit.resourceType));
+    const isPooled = Boolean(limit && isPooledGroupLimit(limit.name));
+
+    const subjectType = isPooled ? 'group' : this.entitlementForm.subjectType;
+    const subjectId = subjectType === 'system_default' ? '' : this.entitlementForm.subjectId.trim();
+    const scopeType = this.entitlementForm.scopeType;
+    const scopeId = scopeType === 'project' ? this.entitlementForm.scopeId.trim() : '';
+
+    if (isPooled) {
+      if (!subjectId) {
+        this.entitlementDialogError = 'Group ID is required for pooled group budget limits';
+        return;
+      }
+      if (scopeType !== 'system' && scopeType !== 'project') {
+        this.entitlementDialogError = 'Pooled group bindings must use system or project scope';
+        return;
+      }
+      if (scopeType === 'project' && !scopeId) {
+        this.entitlementDialogError = 'Project ID is required when scope is project';
+        return;
+      }
+    } else if (subjectType !== 'system_default' && !subjectId) {
       this.entitlementDialogError = 'Subject ID is required';
       return;
     }
 
+    if (isBudgetLimit && scopeType === 'project' && !scopeId) {
+      this.entitlementDialogError = 'Project ID is required when scope is project';
+      return;
+    }
+
+    let valuePayload: number | bigint;
+    if (isCostLimit) {
+      const parsed = parseUsdToMicros(this.entitlementForm.valueUsd);
+      if (!parsed.ok) {
+        this.entitlementDialogError = parsed.error;
+        return;
+      }
+      valuePayload =
+        parsed.micros <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(parsed.micros) : parsed.micros;
+    } else {
+      const numericValue = Number(this.entitlementForm.value);
+      if (!Number.isInteger(numericValue) || numericValue < 0) {
+        this.entitlementDialogError = 'Value must be a non-negative integer (0 = unlimited)';
+        return;
+      }
+      valuePayload = numericValue;
+    }
+
     this.entitlementDialogSaving = true;
     this.entitlementDialogError = null;
+    this.entitlementDialogConflict = false;
 
     try {
-      const res = await apiFetch(`/api/v1/admin/limits/${this.expandedLimitId}/entitlements`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          subjectType: this.entitlementForm.subjectType,
-          subjectId: this.entitlementForm.subjectId.trim(),
-          scopeType: this.entitlementForm.scopeType,
-          scopeId: this.entitlementForm.scopeId.trim(),
-          value: Number(this.entitlementForm.value) || 0,
-        }),
-      });
+      const payload: Record<string, unknown> = {
+        subjectType,
+        subjectId,
+        scopeType,
+        scopeId,
+        value: valuePayload,
+      };
+      // PUT replaces tokenAction when omitted, so always send an explicit
+      // tokenAction for llm_tokens and llm_cost limits (defaulting to pause_new).
+      if (isBudgetLimit) {
+        payload.tokenAction = this.normalizeTokenAction(this.entitlementForm.tokenAction);
+      }
+
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      const body = this.serializeBigIntPayload(payload);
+      let res: Response;
+      if (this.editingEntitlement) {
+        if (this.editingEntitlementEtag) {
+          headers['If-Match'] = this.editingEntitlementEtag;
+        }
+        res = await apiFetch(
+          `/api/v1/admin/entitlements/${encodeURIComponent(this.editingEntitlement.id)}`,
+          {
+            method: 'PUT',
+            headers,
+            body,
+          }
+        );
+        if (res.status === 412) {
+          this.entitlementDialogConflict = true;
+          this.entitlementDialogError =
+            'This entitlement binding was modified concurrently (412 precondition failed). Bindings have been refreshed — close and re-open Edit to retry.';
+          if (this.expandedLimitId) {
+            await this.loadEntitlements(this.expandedLimitId);
+          }
+          return;
+        }
+      } else {
+        res = await apiFetch(`/api/v1/admin/limits/${this.expandedLimitId}/entitlements`, {
+          method: 'POST',
+          headers,
+          body,
+        });
+      }
 
       if (!res.ok) {
         throw new Error(await extractApiError(res, `HTTP ${res.status}`));
       }
 
       this.showEntitlementDialog = false;
+      this.editingEntitlement = null;
+      this.editingEntitlementEtag = null;
       if (this.expandedLimitId) {
         await this.loadEntitlements(this.expandedLimitId);
       }
     } catch (err) {
       this.entitlementDialogError =
-        err instanceof Error ? err.message : 'Failed to create entitlement';
+        err instanceof Error
+          ? err.message
+          : this.editingEntitlement
+            ? 'Failed to update entitlement'
+            : 'Failed to create entitlement';
     } finally {
       this.entitlementDialogSaving = false;
     }
@@ -847,11 +1092,20 @@ export class ScionPageAdminQuotas extends LitElement {
     if (rt === 'agent') return 'agent';
     if (rt === 'project') return 'project';
     if (rt === 'group_member') return 'group_member';
+    if (rt === 'llm_tokens') return 'llm_tokens';
+    if (rt === 'llm_cost') return 'llm_cost';
     return 'default';
   }
 
-  private formatValue(value: number): string {
-    return value === 0 ? 'unlimited' : String(value);
+  private formatValue(value: number, resourceType?: string): string {
+    if (value === 0) return 'unlimited';
+    if (resourceType && isLLMCostResourceType(resourceType)) {
+      return `${formatUsdMicros(value)} (Est.)`;
+    }
+    if (resourceType && isLLMTokensResourceType(resourceType)) {
+      return formatNumber(value);
+    }
+    return String(value);
   }
 
   // ---------------------------------------------------------------------------
@@ -864,9 +1118,12 @@ export class ScionPageAdminQuotas extends LitElement {
         <h1>Quotas</h1>
         <div class="header-right">
           ${!this.loading && !this.error
-            ? html`<span class="item-count"
-                >${this.limits.length} limit${this.limits.length !== 1 ? 's' : ''}</span
-              >`
+            ? (() => {
+                const count = this.getVisibleLimits().length;
+                return html`<span class="item-count"
+                  >${count} limit${count !== 1 ? 's' : ''}</span
+                >`;
+              })()
             : ''}
           <sl-button variant="primary" size="small" @click=${this.openCreateLimit}>
             <sl-icon slot="prefix" name="plus-lg"></sl-icon>
@@ -904,8 +1161,21 @@ export class ScionPageAdminQuotas extends LitElement {
     `;
   }
 
+  private getVisibleLimits(): LimitDefinition[] {
+    return this.limits.filter((l) => {
+      if (isLLMTokensResourceType(l.resourceType)) {
+        return this.tokenBudgetsFlagEnabled;
+      }
+      if (isLLMCostResourceType(l.resourceType)) {
+        return this.tokenBudgetsFlagEnabled && this.pricingFlagEnabled;
+      }
+      return true;
+    });
+  }
+
   private renderLimits() {
-    if (this.limits.length === 0) {
+    const visibleLimits = this.getVisibleLimits();
+    if (visibleLimits.length === 0) {
       return html`
         <div class="empty-state">
           <sl-icon name="speedometer2"></sl-icon>
@@ -930,13 +1200,13 @@ export class ScionPageAdminQuotas extends LitElement {
             </tr>
           </thead>
           <tbody>
-            ${this.limits.map((limit) => this.renderLimitRow(limit))}
+            ${visibleLimits.map((limit) => this.renderLimitRow(limit))}
           </tbody>
         </table>
       </div>
       ${this.expandedLimitId
         ? (() => {
-            const limit = this.limits.find((l) => l.id === this.expandedLimitId);
+            const limit = visibleLimits.find((l) => l.id === this.expandedLimitId);
             return limit ? this.renderDetailPanel(limit) : nothing;
           })()
         : nothing}
@@ -959,13 +1229,15 @@ export class ScionPageAdminQuotas extends LitElement {
     // resolved cap), so it gets the same count-only rendering
     // (ptone/scion#6033).
     const isPerProjectLimit = limit.name === 'max_agents_per_project';
+    const isBudgetLimit = isBudgetResourceType(limit.resourceType);
+    const isPooledGroup = isPooledGroupLimit(limit.name);
     const usageMeta = isPerBrokerLimit
       ? 'across all brokers; cap is per broker'
       : isPerProjectLimit
         ? "across all projects; cap applies per project (creator's resolved cap)"
         : '';
     const pct =
-      !usageMeta && limit.defaultValue > 0
+      !usageMeta && !isBudgetLimit && limit.defaultValue > 0
         ? Math.min(100, Math.round((activeCount / limit.defaultValue) * 100))
         : 0;
 
@@ -978,6 +1250,9 @@ export class ScionPageAdminQuotas extends LitElement {
           <span style="font-weight: 500">${limit.name}</span>
           ${limit.system
             ? html`<span class="system-badge" style="margin-left: 0.5rem">system</span>`
+            : nothing}
+          ${isPooledGroup
+            ? html`<span class="system-badge" style="margin-left: 0.375rem">pooled</span>`
             : nothing}
           ${limit.description
             ? html`<br /><span class="meta-text">${limit.description}</span>`
@@ -992,23 +1267,31 @@ export class ScionPageAdminQuotas extends LitElement {
           <span class="mono">${limit.unit || '—'}</span>
         </td>
         <td class="hide-mobile">
-          <span class="mono">${this.formatValue(limit.defaultValue)}</span>
+          <span class="mono">${this.formatValue(limit.defaultValue, limit.resourceType)}</span>
         </td>
         <td class="hide-mobile usage-bar-cell">
           <div class="usage-info">
-            ${usageMeta
-              ? html`
-                  <span>${activeCount}</span>
-                  <span class="meta-text" style="font-size: 0.75rem">${usageMeta}</span>
-                `
-              : html`
-                  <span
-                    >${activeCount}${limit.defaultValue > 0 ? ` / ${limit.defaultValue}` : ''}</span
-                  >
-                  ${limit.defaultValue > 0
-                    ? html`<sl-progress-bar value=${pct}></sl-progress-bar>`
-                    : nothing}
-                `}
+            ${isBudgetLimit
+              ? html`<span class="meta-text" style="font-size: 0.75rem"
+                  >${isPooledGroup
+                    ? 'Pooled across group (non-additive)'
+                    : 'Tracked per UTC window'}</span
+                >`
+              : usageMeta
+                ? html`
+                    <span>${activeCount}</span>
+                    <span class="meta-text" style="font-size: 0.75rem">${usageMeta}</span>
+                  `
+                : html`
+                    <span
+                      >${activeCount}${limit.defaultValue > 0
+                        ? ` / ${limit.defaultValue}`
+                        : ''}</span
+                    >
+                    ${limit.defaultValue > 0
+                      ? html`<sl-progress-bar value=${pct}></sl-progress-bar>`
+                      : nothing}
+                  `}
           </div>
         </td>
         <td class="hide-mobile">
@@ -1039,13 +1322,21 @@ export class ScionPageAdminQuotas extends LitElement {
   }
 
   private renderDetailPanel(limit: LimitDefinition) {
+    const isBudgetLimit = isBudgetResourceType(limit.resourceType);
+    const isCostLimit = isLLMCostResourceType(limit.resourceType);
+    const isPooledGroup = isPooledGroupLimit(limit.name);
+
     return html`
       <div class="detail-panel">
         <!-- Entitlements section -->
         <div class="detail-section">
           <div class="detail-section-header">
             <h3>Entitlement Bindings</h3>
-            <sl-button size="small" @click=${this.openCreateEntitlement}>
+            <sl-button
+              size="small"
+              data-testid="add-entitlement-btn"
+              @click=${() => this.openCreateEntitlement(limit)}
+            >
               <sl-icon slot="prefix" name="plus-lg"></sl-icon>
               Add Binding
             </sl-button>
@@ -1061,7 +1352,8 @@ export class ScionPageAdminQuotas extends LitElement {
               : this.entitlements.length === 0
                 ? html`<div class="inline-empty">
                     No entitlement bindings for this limit. The default value
-                    (${this.formatValue(limit.defaultValue)}) applies to all subjects.
+                    (${this.formatValue(limit.defaultValue, limit.resourceType)}) applies to all
+                    subjects.
                   </div>`
                 : html`
                     <table class="entitlement-table">
@@ -1071,6 +1363,7 @@ export class ScionPageAdminQuotas extends LitElement {
                           <th>Subject ID</th>
                           <th>Scope</th>
                           <th>Value</th>
+                          ${isBudgetLimit ? html`<th>Token Action</th>` : nothing}
                           <th class="hide-mobile">Created By</th>
                           <th class="hide-mobile">Created</th>
                           <th></th>
@@ -1079,15 +1372,31 @@ export class ScionPageAdminQuotas extends LitElement {
                       <tbody>
                         ${this.entitlements.map(
                           (b) => html`
-                            <tr>
+                            <tr data-testid="entitlement-row" data-binding-id=${b.id}>
                               <td><span class="type-badge default">${b.subjectType}</span></td>
-                              <td><span class="mono">${b.subjectId}</span></td>
+                              <td><span class="mono">${b.subjectId || '—'}</span></td>
                               <td>
                                 <span class="mono"
                                   >${b.scopeType}${b.scopeId ? `:${b.scopeId}` : ''}</span
                                 >
                               </td>
-                              <td><span class="mono">${this.formatValue(b.value)}</span></td>
+                              <td>
+                                <span class="mono"
+                                  >${this.formatValue(b.value, limit.resourceType)}</span
+                                >
+                              </td>
+                              ${isBudgetLimit
+                                ? html`
+                                    <td>
+                                      <sl-badge
+                                        variant=${tokenActionBadgeVariant(b.tokenAction)}
+                                        data-testid="entitlement-token-action"
+                                      >
+                                        ${tokenActionLabel(b.tokenAction)}
+                                      </sl-badge>
+                                    </td>
+                                  `
+                                : nothing}
                               <td class="hide-mobile">
                                 <span class="meta-text">${b.createdBy || '—'}</span>
                               </td>
@@ -1095,6 +1404,12 @@ export class ScionPageAdminQuotas extends LitElement {
                                 <span class="meta-text">${formatRelative(b.createdAt)}</span>
                               </td>
                               <td class="actions-cell">
+                                <sl-icon-button
+                                  name="pencil"
+                                  label="Edit"
+                                  data-testid="edit-entitlement-btn"
+                                  @click=${() => this.openEditEntitlement(b)}
+                                ></sl-icon-button>
                                 <sl-icon-button
                                   name="trash"
                                   label="Delete"
@@ -1112,73 +1427,83 @@ export class ScionPageAdminQuotas extends LitElement {
         <!-- Usage detail section -->
         <div class="detail-section">
           <div class="detail-section-header">
-            <h3>Active Usage</h3>
+            <h3>${isBudgetLimit ? 'Budget Window Tracking' : 'Active Usage'}</h3>
           </div>
-          ${this.entitlementsLoading
-            ? html`<div class="loading-state" style="padding: 1.5rem">
-                <sl-spinner></sl-spinner>
+          ${isBudgetLimit
+            ? html`<div class="inline-empty">
+                ${isPooledGroup
+                  ? 'Pooled group budgets are tracked per UTC window on each group detail page and are non-additive across overlapping groups.'
+                  : isCostLimit
+                    ? 'Estimated USD cost budgets are evaluated per UTC day/month window and displayed on Project Settings, Profile Budgets, and Group Detail pages.'
+                    : 'Raw-token budgets are evaluated per UTC day/month window and displayed on Project Settings, Profile Budgets, and Group Detail pages.'}
               </div>`
-            : this.entitlementsError
-              ? nothing
-              : !this.usageDetail || this.usageDetail.reservations.length === 0
-                ? html`<div class="inline-empty">No active usage reservations.</div>`
-                : html`
-                    <div style="margin-bottom: 0.75rem">
-                      <span class="meta-text"
-                        >Total active: <strong>${this.usageDetail.totalActive}</strong></span
-                      >
-                    </div>
-                    <div class="usage-detail-grid">
-                      ${this.usageDetail.reservations.map(
-                        (r) => html`
-                          <div class="usage-card">
-                            <div class="usage-card-header">
-                              <span class="usage-card-subject" title=${r.subjectId}
-                                >${r.subjectId}</span
-                              >
-                              <span class="usage-card-count">${r.reserved} reserved</span>
+            : this.entitlementsLoading
+              ? html`<div class="loading-state" style="padding: 1.5rem">
+                  <sl-spinner></sl-spinner>
+                </div>`
+              : this.entitlementsError
+                ? nothing
+                : !this.usageDetail || this.usageDetail.reservations.length === 0
+                  ? html`<div class="inline-empty">No active usage reservations.</div>`
+                  : html`
+                      <div style="margin-bottom: 0.75rem">
+                        <span class="meta-text"
+                          >Total active: <strong>${this.usageDetail.totalActive}</strong></span
+                        >
+                      </div>
+                      <div class="usage-detail-grid">
+                        ${this.usageDetail.reservations.map(
+                          (r) => html`
+                            <div class="usage-card">
+                              <div class="usage-card-header">
+                                <span class="usage-card-subject" title=${r.subjectId}
+                                  >${r.subjectId}</span
+                                >
+                                <span class="usage-card-count">${r.reserved} reserved</span>
+                              </div>
+                              <div class="meta-text" style="font-size: 0.75rem">
+                                Resource: <span class="mono">${r.resourceId}</span>
+                              </div>
+                              ${r.brokerAgentLimitSource
+                                ? html`
+                                    <div class="meta-text" style="font-size: 0.75rem">
+                                      Broker cap:
+                                      <span class="mono"
+                                        >${r.brokerAgentLimit != null
+                                          ? this.formatValue(r.brokerAgentLimit)
+                                          : 'unlimited'}</span
+                                      >
+                                      <!-- Defensive: brokerAgentLimitSource is
+                                      "unlimited" only when no limit definition
+                                      or quota service is configured hub-wide,
+                                      a state this reservation (which requires
+                                      quota enforcement to have run) can't
+                                      actually reach — kept to avoid ever
+                                      rendering the redundant "(unlimited)".
+                                      "not_enforced" is suppressed here too: the
+                                      ".not-enforced-marker" pill below already
+                                      says "not enforced", so showing the raw
+                                      "(not_enforced)" token alongside it would
+                                      render the same fact twice. -->
+                                      ${r.brokerAgentLimitSource === 'unlimited' ||
+                                      r.brokerAgentLimitSource === 'not_enforced'
+                                        ? nothing
+                                        : html`<span title="Precedence source"
+                                            >(${r.brokerAgentLimitSource})</span
+                                          >`}
+                                      ${r.brokerAgentLimitSource === 'not_enforced'
+                                        ? html`<span class="not-enforced-marker"
+                                            >not enforced</span
+                                          >`
+                                        : nothing}
+                                    </div>
+                                  `
+                                : nothing}
                             </div>
-                            <div class="meta-text" style="font-size: 0.75rem">
-                              Resource: <span class="mono">${r.resourceId}</span>
-                            </div>
-                            ${r.brokerAgentLimitSource
-                              ? html`
-                                  <div class="meta-text" style="font-size: 0.75rem">
-                                    Broker cap:
-                                    <span class="mono"
-                                      >${r.brokerAgentLimit != null
-                                        ? this.formatValue(r.brokerAgentLimit)
-                                        : 'unlimited'}</span
-                                    >
-                                    <!-- Defensive: brokerAgentLimitSource is
-                                    "unlimited" only when no limit definition
-                                    or quota service is configured hub-wide,
-                                    a state this reservation (which requires
-                                    quota enforcement to have run) can't
-                                    actually reach — kept to avoid ever
-                                    rendering the redundant "(unlimited)".
-                                    "not_enforced" is suppressed here too: the
-                                    ".not-enforced-marker" pill below already
-                                    says "not enforced", so showing the raw
-                                    "(not_enforced)" token alongside it would
-                                    render the same fact twice. -->
-                                    ${r.brokerAgentLimitSource === 'unlimited' ||
-                                    r.brokerAgentLimitSource === 'not_enforced'
-                                      ? nothing
-                                      : html`<span title="Precedence source"
-                                          >(${r.brokerAgentLimitSource})</span
-                                        >`}
-                                    ${r.brokerAgentLimitSource === 'not_enforced'
-                                      ? html`<span class="not-enforced-marker">not enforced</span>`
-                                      : nothing}
-                                  </div>
-                                `
-                              : nothing}
-                          </div>
-                        `
-                      )}
-                    </div>
-                  `}
+                          `
+                        )}
+                      </div>
+                    `}
         </div>
       </div>
     `;
@@ -1195,18 +1520,24 @@ export class ScionPageAdminQuotas extends LitElement {
     // updateLimitDefinition). Keep name/resourceType/unit read-only here so
     // the form can't produce a request the server will 403.
     const isSystemEdit = !!this.editingLimit?.system;
+    const isCostLimit = isLLMCostResourceType(this.limitForm.resourceType);
 
     return html`
       <sl-dialog
         label=${title}
         ?open=${this.showLimitDialog}
+        data-testid="limit-dialog"
         @sl-hide=${(e: Event) => {
           if (e.target !== e.currentTarget) return;
           this.showLimitDialog = false;
         }}
       >
         ${this.limitDialogError
-          ? html`<sl-alert variant="danger" open class="dialog-error"
+          ? html`<sl-alert
+              variant="danger"
+              open
+              class="dialog-error"
+              data-testid="limit-dialog-error"
               >${this.limitDialogError}</sl-alert
             >`
           : nothing}
@@ -1222,6 +1553,7 @@ export class ScionPageAdminQuotas extends LitElement {
             label="Name"
             placeholder="e.g. max-agents-per-project"
             value=${this.limitForm.name}
+            data-testid="limit-name-input"
             @sl-input=${(e: Event) => {
               this.limitForm = { ...this.limitForm, name: (e.target as HTMLInputElement).value };
             }}
@@ -1235,10 +1567,18 @@ export class ScionPageAdminQuotas extends LitElement {
             label="Resource Type"
             placeholder="Select resource type"
             value=${this.limitForm.resourceType}
+            data-testid="limit-resource-type-select"
             @sl-change=${(e: Event) => {
+              const nextType = (e.target as HTMLSelectElement).value;
+              const nextIsCost = nextType === RESOURCE_TYPE_LLM_COST;
               this.limitForm = {
                 ...this.limitForm,
-                resourceType: (e.target as HTMLSelectElement).value,
+                resourceType: nextType,
+                unit: nextIsCost
+                  ? BUDGET_UNIT_USD_MICROS
+                  : this.limitForm.resourceType === RESOURCE_TYPE_LLM_COST
+                    ? ''
+                    : this.limitForm.unit,
               };
             }}
             ?disabled=${isSystemEdit}
@@ -1248,6 +1588,13 @@ export class ScionPageAdminQuotas extends LitElement {
             <sl-option value="project">project</sl-option>
             <sl-option value="group">group</sl-option>
             <sl-option value="group_member">group_member</sl-option>
+            ${this.tokenBudgetsFlagEnabled || this.limitForm.resourceType === 'llm_tokens'
+              ? html`<sl-option value="llm_tokens">llm_tokens</sl-option>`
+              : nothing}
+            ${(this.tokenBudgetsFlagEnabled && this.pricingFlagEnabled) ||
+            this.limitForm.resourceType === RESOURCE_TYPE_LLM_COST
+              ? html`<sl-option value="llm_cost">llm_cost</sl-option>`
+              : nothing}
           </sl-select>
         </div>
 
@@ -1255,31 +1602,58 @@ export class ScionPageAdminQuotas extends LitElement {
           <sl-input
             label="Unit"
             placeholder="e.g. agents, projects, members"
-            value=${this.limitForm.unit}
+            help-text=${isCostLimit ? 'Fixed to usd_micros for llm_cost limits.' : ''}
+            value=${isCostLimit ? BUDGET_UNIT_USD_MICROS : this.limitForm.unit}
+            data-testid="limit-unit-input"
             @sl-input=${(e: Event) => {
+              if (isCostLimit) return;
               this.limitForm = { ...this.limitForm, unit: (e.target as HTMLInputElement).value };
             }}
-            ?readonly=${isSystemEdit}
+            ?readonly=${isSystemEdit || isCostLimit}
+            ?disabled=${isCostLimit}
           ></sl-input>
         </div>
 
         <div class="form-row">
-          <sl-input
-            label="Default Value"
-            type="number"
-            min="0"
-            placeholder="0 = unlimited"
-            help-text="Required. Use 0 for unlimited."
-            value=${this.limitForm.defaultValue === null ? '' : String(this.limitForm.defaultValue)}
-            @sl-input=${(e: Event) => {
-              const raw = (e.target as HTMLInputElement).value.trim();
-              const parsed = raw === '' ? NaN : Number(raw);
-              this.limitForm = {
-                ...this.limitForm,
-                defaultValue: Number.isInteger(parsed) && parsed >= 0 ? parsed : null,
-              };
-            }}
-          ></sl-input>
+          ${isCostLimit
+            ? html`
+                <sl-input
+                  label="Default Value (USD, Est.)"
+                  type="text"
+                  inputmode="decimal"
+                  placeholder="0 = unlimited, e.g. 25.00"
+                  help-text="Entered in USD (up to 6 decimal places), stored as exact integer micro-USD. Use 0 for unlimited."
+                  value=${this.limitForm.defaultValueUsd}
+                  data-testid="limit-default-value-usd-input"
+                  @sl-input=${(e: Event) => {
+                    this.limitForm = {
+                      ...this.limitForm,
+                      defaultValueUsd: (e.target as HTMLInputElement).value,
+                    };
+                  }}
+                ></sl-input>
+              `
+            : html`
+                <sl-input
+                  label="Default Value"
+                  type="number"
+                  min="0"
+                  placeholder="0 = unlimited"
+                  help-text="Required. Use 0 for unlimited."
+                  value=${this.limitForm.defaultValue === null
+                    ? ''
+                    : String(this.limitForm.defaultValue)}
+                  data-testid="limit-default-value-input"
+                  @sl-input=${(e: Event) => {
+                    const raw = (e.target as HTMLInputElement).value.trim();
+                    const parsed = raw === '' ? NaN : Number(raw);
+                    this.limitForm = {
+                      ...this.limitForm,
+                      defaultValue: Number.isInteger(parsed) && parsed >= 0 ? parsed : null,
+                    };
+                  }}
+                ></sl-input>
+              `}
         </div>
 
         <div class="form-row">
@@ -1300,6 +1674,7 @@ export class ScionPageAdminQuotas extends LitElement {
           slot="footer"
           variant="primary"
           ?loading=${this.limitDialogSaving}
+          data-testid="limit-submit-btn"
           @click=${this.saveLimitDefinition}
         >
           ${this.editingLimit ? 'Update' : 'Create'}
@@ -1317,50 +1692,90 @@ export class ScionPageAdminQuotas extends LitElement {
   }
 
   private renderEntitlementDialog() {
+    const limit = this.getExpandedLimit();
+    const isBudgetLimit = Boolean(limit && isBudgetResourceType(limit.resourceType));
+    const isCostLimit = Boolean(limit && isLLMCostResourceType(limit.resourceType));
+    const isPooled = Boolean(limit && isPooledGroupLimit(limit.name));
+    const isEdit = Boolean(this.editingEntitlement);
+    const isSystemDefault = !isPooled && this.entitlementForm.subjectType === 'system_default';
+
     return html`
       <sl-dialog
-        label="Create Entitlement Binding"
+        label=${isEdit ? 'Edit Entitlement Binding' : 'Create Entitlement Binding'}
         ?open=${this.showEntitlementDialog}
+        data-testid="entitlement-dialog"
         @sl-hide=${(e: Event) => {
           if (e.target !== e.currentTarget) return;
           this.showEntitlementDialog = false;
+          this.editingEntitlement = null;
+          this.editingEntitlementEtag = null;
+          this.entitlementDialogConflict = false;
         }}
       >
         ${this.entitlementDialogError
-          ? html`<sl-alert variant="danger" open class="dialog-error"
+          ? html`<sl-alert
+              variant="danger"
+              open
+              class="dialog-error"
+              data-testid="entitlement-dialog-error"
               >${this.entitlementDialogError}</sl-alert
+            >`
+          : nothing}
+        ${isPooled
+          ? html`<sl-alert
+              variant="primary"
+              open
+              class="dialog-error"
+              data-testid="pooled-group-binding-notice"
+              >Pooled group budget bindings apply to an explicit user group (system-wide or scoped
+              to a single project). Overlapping group pools are non-additive.</sl-alert
             >`
           : nothing}
 
         <div class="form-row">
           <sl-select
             label="Subject Type"
-            value=${this.entitlementForm.subjectType}
+            value=${isPooled ? 'group' : this.entitlementForm.subjectType}
+            ?disabled=${isPooled}
+            data-testid="entitlement-subject-type"
             @sl-change=${(e: Event) => {
+              const nextSubjectType = (e.target as HTMLSelectElement).value;
               this.entitlementForm = {
                 ...this.entitlementForm,
-                subjectType: (e.target as HTMLSelectElement).value,
+                subjectType: nextSubjectType,
+                subjectId:
+                  nextSubjectType === 'system_default' ? '' : this.entitlementForm.subjectId,
               };
             }}
           >
-            <sl-option value="user">user</sl-option>
-            <sl-option value="group">group</sl-option>
-            <sl-option value="system_default">system_default</sl-option>
+            ${isPooled
+              ? html`<sl-option value="group">group</sl-option>`
+              : html`
+                  <sl-option value="user">user</sl-option>
+                  <sl-option value="group">group</sl-option>
+                  <sl-option value="system_default">system_default</sl-option>
+                `}
           </sl-select>
         </div>
 
         <div class="form-row">
           <sl-input
-            label="Subject ID"
-            placeholder="User or group ID"
-            value=${this.entitlementForm.subjectId}
+            label=${isPooled ? 'Group ID' : 'Subject ID'}
+            placeholder=${isSystemDefault
+              ? 'Not used for system_default'
+              : isPooled
+                ? 'Explicit group ID'
+                : 'User or group ID'}
+            value=${isSystemDefault ? '' : this.entitlementForm.subjectId}
+            ?disabled=${isSystemDefault}
+            ?required=${!isSystemDefault}
+            data-testid="entitlement-subject-id"
             @sl-input=${(e: Event) => {
               this.entitlementForm = {
                 ...this.entitlementForm,
                 subjectId: (e.target as HTMLInputElement).value,
               };
             }}
-            required
           ></sl-input>
         </div>
 
@@ -1368,10 +1783,13 @@ export class ScionPageAdminQuotas extends LitElement {
           <sl-select
             label="Scope Type"
             value=${this.entitlementForm.scopeType}
+            data-testid="entitlement-scope-type"
             @sl-change=${(e: Event) => {
+              const nextScopeType = (e.target as HTMLSelectElement).value;
               this.entitlementForm = {
                 ...this.entitlementForm,
-                scopeType: (e.target as HTMLSelectElement).value,
+                scopeType: nextScopeType,
+                scopeId: nextScopeType === 'project' ? this.entitlementForm.scopeId : '',
               };
             }}
           >
@@ -1387,6 +1805,8 @@ export class ScionPageAdminQuotas extends LitElement {
                   label="Scope ID (Project ID)"
                   placeholder="Project ID"
                   value=${this.entitlementForm.scopeId}
+                  ?required=${isBudgetLimit}
+                  data-testid="entitlement-scope-id"
                   @sl-input=${(e: Event) => {
                     this.entitlementForm = {
                       ...this.entitlementForm,
@@ -1399,33 +1819,85 @@ export class ScionPageAdminQuotas extends LitElement {
           : nothing}
 
         <div class="form-row">
-          <sl-input
-            label="Value"
-            type="number"
-            min="0"
-            placeholder="0 = unlimited"
-            value=${String(this.entitlementForm.value)}
-            @sl-input=${(e: Event) => {
-              this.entitlementForm = {
-                ...this.entitlementForm,
-                value: Number((e.target as HTMLInputElement).value) || 0,
-              };
-            }}
-          ></sl-input>
+          ${isCostLimit
+            ? html`
+                <sl-input
+                  label="Value (USD, Est.)"
+                  type="text"
+                  inputmode="decimal"
+                  placeholder="0 = unlimited, e.g. 50.00"
+                  help-text="Entered in USD (up to 6 decimal places), stored as exact integer micro-USD. Use 0 for unlimited."
+                  value=${this.entitlementForm.valueUsd}
+                  data-testid="entitlement-value-usd"
+                  @sl-input=${(e: Event) => {
+                    this.entitlementForm = {
+                      ...this.entitlementForm,
+                      valueUsd: (e.target as HTMLInputElement).value,
+                    };
+                  }}
+                ></sl-input>
+              `
+            : html`
+                <sl-input
+                  label="Value"
+                  type="number"
+                  min="0"
+                  placeholder="0 = unlimited"
+                  help-text="Use 0 for unlimited."
+                  value=${String(this.entitlementForm.value)}
+                  data-testid="entitlement-value"
+                  @sl-input=${(e: Event) => {
+                    this.entitlementForm = {
+                      ...this.entitlementForm,
+                      value: Number((e.target as HTMLInputElement).value) || 0,
+                    };
+                  }}
+                ></sl-input>
+              `}
         </div>
+
+        ${isBudgetLimit && this.tokenBudgetsFlagEnabled
+          ? html`
+              <div class="form-row">
+                <sl-select
+                  label="Token Breach Action"
+                  value=${this.normalizeTokenAction(this.entitlementForm.tokenAction)}
+                  help-text=${isCostLimit
+                    ? 'Action taken when estimated USD spend reaches 100% of cap.'
+                    : 'Action taken when token usage reaches 100% of cap.'}
+                  data-testid="entitlement-token-action-select"
+                  @sl-change=${(e: Event) => {
+                    this.entitlementForm = {
+                      ...this.entitlementForm,
+                      tokenAction: this.normalizeTokenAction((e.target as HTMLSelectElement).value),
+                    };
+                  }}
+                >
+                  <sl-option value="pause_new">Pause new launches (default)</sl-option>
+                  <sl-option value="suspend_and_pause">Suspend running &amp; pause new</sl-option>
+                  <sl-option value="notify_only">Notify only (shadow)</sl-option>
+                </sl-select>
+              </div>
+            `
+          : nothing}
 
         <sl-button
           slot="footer"
           variant="primary"
           ?loading=${this.entitlementDialogSaving}
+          ?disabled=${this.entitlementDialogConflict}
+          data-testid="entitlement-submit-btn"
           @click=${this.saveEntitlement}
         >
-          Create
+          ${isEdit ? 'Update' : 'Create'}
         </sl-button>
         <sl-button
           slot="footer"
           @click=${() => {
             this.showEntitlementDialog = false;
+            this.editingEntitlement = null;
+            this.editingEntitlementEtag = null;
+            this.entitlementDialogConflict = false;
           }}
         >
           Cancel

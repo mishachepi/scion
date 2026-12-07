@@ -23,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/google/uuid"
 )
@@ -51,20 +52,22 @@ type updateLimitDefinitionRequest struct {
 
 // createEntitlementBindingRequest is the payload for POST /api/v1/admin/limits/:id/entitlements.
 type createEntitlementBindingRequest struct {
-	SubjectType string `json:"subjectType"`
-	SubjectID   string `json:"subjectId"`
-	ScopeType   string `json:"scopeType"`
-	ScopeID     string `json:"scopeId"`
-	Value       int64  `json:"value"`
+	SubjectType string  `json:"subjectType"`
+	SubjectID   string  `json:"subjectId"`
+	ScopeType   string  `json:"scopeType"`
+	ScopeID     string  `json:"scopeId"`
+	Value       int64   `json:"value"`
+	TokenAction *string `json:"tokenAction,omitempty"`
 }
 
 // updateEntitlementBindingRequest is the payload for PUT /api/v1/admin/entitlements/:id.
 type updateEntitlementBindingRequest struct {
-	SubjectType string `json:"subjectType"`
-	SubjectID   string `json:"subjectId"`
-	ScopeType   string `json:"scopeType"`
-	ScopeID     string `json:"scopeId"`
-	Value       int64  `json:"value"`
+	SubjectType string  `json:"subjectType"`
+	SubjectID   string  `json:"subjectId"`
+	ScopeType   string  `json:"scopeType"`
+	ScopeID     string  `json:"scopeId"`
+	Value       int64   `json:"value"`
+	TokenAction *string `json:"tokenAction,omitempty"`
 }
 
 // listLimitDefinitionsResponse wraps the list result for the API.
@@ -395,6 +398,16 @@ func (s *Server) listLimitDefinitions(w http.ResponseWriter, r *http.Request) {
 		writeErrorFromErr(w, err, "")
 		return
 	}
+	if !s.experimentEnabled(experiments.TokenomicsTokenBudgets) || !s.experimentEnabled(experiments.TokenomicsPricing) {
+		filtered := make([]*store.LimitDefinition, 0, len(defs))
+		for _, def := range defs {
+			if !s.usageBudgetResourceVisible(def.ResourceType) {
+				continue
+			}
+			filtered = append(filtered, def)
+		}
+		defs = filtered
+	}
 	if defs == nil {
 		defs = []*store.LimitDefinition{}
 	}
@@ -459,6 +472,7 @@ func (s *Server) updateLimitDefinition(w http.ResponseWriter, r *http.Request, i
 		existing.ResourceType = req.ResourceType
 		existing.Unit = req.Unit
 	}
+	prevDefaultValue := existing.DefaultValue
 	existing.Description = req.Description
 	existing.DefaultValue = req.DefaultValue
 	existing.UpdatedAt = time.Now()
@@ -477,6 +491,12 @@ func (s *Server) updateLimitDefinition(w http.ResponseWriter, r *http.Request, i
 		"limit_id", updated.ID, "name", updated.Name, "actor", user.Email())
 
 	writeJSON(w, http.StatusOK, updated)
+
+	if store.IsUsageBudgetResourceType(updated.ResourceType) && updated.DefaultValue != prevDefaultValue {
+		if eval := s.TokenBudgetEvaluator(); eval != nil {
+			eval.ScheduleReevaluateAfterLimitDefaultChange(r.Context(), updated)
+		}
+	}
 }
 
 func (s *Server) deleteLimitDefinition(w http.ResponseWriter, r *http.Request, id string, user UserIdentity) {
@@ -527,7 +547,7 @@ func (s *Server) createEntitlement(w http.ResponseWriter, r *http.Request, limit
 		BadRequest(w, "subject_type is required")
 		return
 	}
-	if req.SubjectID == "" {
+	if req.SubjectID == "" && req.SubjectType != store.EntitlementSubjectSystemDefault {
 		BadRequest(w, "subject_id is required")
 		return
 	}
@@ -548,12 +568,32 @@ func (s *Server) createEntitlement(w http.ResponseWriter, r *http.Request, limit
 		return
 	}
 
+	tokenAction, err := normalizeAndValidateTokenAction(req.TokenAction, limitDef.ResourceType)
+	if err != nil {
+		BadRequest(w, err.Error())
+		return
+	}
+	if store.IsUsageBudgetResourceType(limitDef.ResourceType) &&
+		req.SubjectType == store.EntitlementSubjectSystemDefault &&
+		req.SubjectID != "" {
+		BadRequest(w, "subject_id must be empty when subject_type is system_default")
+		return
+	}
+
 	// ptone/scion#2061 P2-D4 / ptone/scion#2063 item 2: per-broker
 	// max_agents_per_broker caps are set via the broker settings API, not
 	// via a broker-scoped entitlement binding. System-scoped bindings for
 	// this limit are unaffected — they remain the hub-wide override.
 	if limitDef.Name == store.LimitMaxAgentsPerBroker && req.ScopeType == store.QuotaScopeBroker {
 		BadRequest(w, "per-broker agent caps are set via PUT /api/v1/runtime-brokers/{id}/settings")
+		return
+	}
+	if err := s.validatePooledGroupBindingShape(r.Context(), limitDef.Name, req.SubjectType, req.SubjectID, req.ScopeType, req.ScopeID); err != nil {
+		if errors.Is(err, store.ErrInvalidInput) {
+			BadRequest(w, err.Error())
+		} else {
+			writeErrorFromErr(w, err, "")
+		}
 		return
 	}
 
@@ -566,6 +606,7 @@ func (s *Server) createEntitlement(w http.ResponseWriter, r *http.Request, limit
 		ScopeType:         req.ScopeType,
 		ScopeID:           req.ScopeID,
 		Value:             req.Value,
+		TokenAction:       tokenAction,
 		CreatedBy:         user.Email(),
 		CreatedAt:         now,
 		UpdatedAt:         now,
@@ -583,8 +624,27 @@ func (s *Server) createEntitlement(w http.ResponseWriter, r *http.Request, limit
 
 	slog.Info("entitlement binding created",
 		"binding_id", created.ID, "limit_id", limitID, "actor", user.Email())
+	if pooledGroupLimit(limitDef.Name) {
+		s.InvalidatePooledGroupCacheAll()
+		if created.Value > 0 {
+			_ = s.TokenBudgetEvaluator()
+			if seeder := s.GroupBudgetSeeder(); seeder != nil {
+				if seedErr := seeder.OnGroupBindingActivated(r.Context(), created.SubjectID, time.Time{}); seedErr != nil {
+					slog.Warn("failed to open pooled group charging episode on binding create",
+						"binding_id", created.ID, "group_id", created.SubjectID, "error", seedErr)
+				}
+			}
+		}
+	}
 
+	setEntitlementETag(w, created)
 	writeJSON(w, http.StatusCreated, created)
+
+	if store.IsUsageBudgetResourceType(limitDef.ResourceType) {
+		if eval := s.TokenBudgetEvaluator(); eval != nil {
+			eval.ScheduleReevaluateAfterEntitlementChange(r.Context(), limitDef, created)
+		}
+	}
 }
 
 func (s *Server) getEntitlement(w http.ResponseWriter, r *http.Request, id string) {
@@ -597,6 +657,7 @@ func (s *Server) getEntitlement(w http.ResponseWriter, r *http.Request, id strin
 		writeErrorFromErr(w, err, "")
 		return
 	}
+	setEntitlementETag(w, binding)
 	writeJSON(w, http.StatusOK, binding)
 }
 
@@ -615,6 +676,48 @@ func (s *Server) listEntitlements(w http.ResponseWriter, r *http.Request, limitI
 	})
 }
 
+// entitlementRevision returns the canonical microsecond-truncated UTC revision
+// string for an EntitlementBinding (used in ETag / If-Match CAS headers).
+func entitlementRevision(updatedAt time.Time) string {
+	return updatedAt.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)
+}
+
+func setEntitlementETag(w http.ResponseWriter, binding *store.EntitlementBinding) {
+	if binding == nil || binding.UpdatedAt.IsZero() {
+		return
+	}
+	w.Header().Set("ETag", `"`+entitlementRevision(binding.UpdatedAt)+`"`)
+}
+
+// parseEntitlementIfMatch parses an If-Match header containing a strong quoted
+// or unquoted RFC3339/RFC3339Nano timestamp revision. Per RFC 9110 §13.1.1,
+// If-Match uses strong comparison so weak tags (W/...) are rejected.
+func parseEntitlementIfMatch(raw string) (time.Time, error) {
+	v := strings.TrimSpace(raw)
+	if strings.HasPrefix(v, "W/") || strings.HasPrefix(v, "w/") {
+		return time.Time{}, fmt.Errorf("weak ETags are not allowed in If-Match")
+	}
+	v = strings.Trim(v, `"`)
+	v = strings.TrimSpace(v)
+	if v == "" || v == "*" {
+		return time.Time{}, fmt.Errorf("entitlement revision timestamp is required")
+	}
+	ts, err := time.Parse(time.RFC3339Nano, v)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("invalid If-Match revision timestamp: %w", err)
+	}
+	return ts.UTC().Truncate(time.Microsecond), nil
+}
+
+// updateEntitlement handles PUT /api/v1/admin/entitlements/{id}.
+//
+// Optimistic concurrency (If-Match): when an If-Match header is provided, it
+// must match the binding's current revision (microsecond-truncated UTC
+// updatedAt / ETag) or the request fails with 412 Precondition Failed. Omitting
+// If-Match preserves unconditional update behavior for existing clients.
+//
+// Note on tokenAction: PUT is a full replacement of the editable fields, so
+// omitting tokenAction clears it back to NULL (effective action: pause_new).
 func (s *Server) updateEntitlement(w http.ResponseWriter, r *http.Request, id string, user UserIdentity) {
 	var req updateEntitlementBindingRequest
 	if err := readJSON(r, &req); err != nil {
@@ -626,7 +729,7 @@ func (s *Server) updateEntitlement(w http.ResponseWriter, r *http.Request, id st
 		BadRequest(w, "subject_type is required")
 		return
 	}
-	if req.SubjectID == "" {
+	if req.SubjectID == "" && req.SubjectType != store.EntitlementSubjectSystemDefault {
 		BadRequest(w, "subject_id is required")
 		return
 	}
@@ -636,6 +739,18 @@ func (s *Server) updateEntitlement(w http.ResponseWriter, r *http.Request, id st
 		return
 	}
 
+	var hasIfMatch bool
+	var expectedUpdatedAt time.Time
+	if rawIfMatch := strings.TrimSpace(r.Header.Get("If-Match")); rawIfMatch != "" {
+		ts, err := parseEntitlementIfMatch(rawIfMatch)
+		if err != nil {
+			BadRequest(w, err.Error())
+			return
+		}
+		hasIfMatch = true
+		expectedUpdatedAt = ts
+	}
+
 	existing, err := s.store.GetEntitlementBinding(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -643,6 +758,12 @@ func (s *Server) updateEntitlement(w http.ResponseWriter, r *http.Request, id st
 			return
 		}
 		writeErrorFromErr(w, err, "")
+		return
+	}
+
+	if hasIfMatch && !existing.UpdatedAt.UTC().Truncate(time.Microsecond).Equal(expectedUpdatedAt) {
+		writeError(w, http.StatusPreconditionFailed, ErrCodeRevisionConflict,
+			"entitlement binding revision mismatch; refresh and retry", nil)
 		return
 	}
 
@@ -663,18 +784,54 @@ func (s *Server) updateEntitlement(w http.ResponseWriter, r *http.Request, id st
 		BadRequest(w, "per-broker agent caps are set via PUT /api/v1/runtime-brokers/{id}/settings")
 		return
 	}
+	if err := s.validatePooledGroupBindingShape(r.Context(), limitDef.Name, req.SubjectType, req.SubjectID, req.ScopeType, req.ScopeID); err != nil {
+		if errors.Is(err, store.ErrInvalidInput) {
+			BadRequest(w, err.Error())
+		} else {
+			writeErrorFromErr(w, err, "")
+		}
+		return
+	}
+
+	tokenAction, err := normalizeAndValidateTokenAction(req.TokenAction, limitDef.ResourceType)
+	if err != nil {
+		BadRequest(w, err.Error())
+		return
+	}
+	if store.IsUsageBudgetResourceType(limitDef.ResourceType) &&
+		req.SubjectType == store.EntitlementSubjectSystemDefault &&
+		req.SubjectID != "" {
+		BadRequest(w, "subject_id must be empty when subject_type is system_default")
+		return
+	}
+
+	prev := *existing
 
 	existing.SubjectType = req.SubjectType
 	existing.SubjectID = req.SubjectID
 	existing.ScopeType = req.ScopeType
 	existing.ScopeID = req.ScopeID
 	existing.Value = req.Value
-	existing.UpdatedAt = time.Now()
+	existing.TokenAction = tokenAction
 
-	updated, err := s.store.UpdateEntitlementBinding(r.Context(), existing)
+	var updated *store.EntitlementBinding
+	if hasIfMatch {
+		updated, err = s.store.UpdateEntitlementBindingIfMatch(r.Context(), existing, expectedUpdatedAt)
+	} else {
+		updated, err = s.store.UpdateEntitlementBinding(r.Context(), existing)
+	}
 	if err != nil {
+		if errors.Is(err, store.ErrRevisionConflict) {
+			writeError(w, http.StatusPreconditionFailed, ErrCodeRevisionConflict,
+				"entitlement binding revision mismatch; refresh and retry", nil)
+			return
+		}
 		if errors.Is(err, store.ErrNotFound) {
 			NotFound(w, "Entitlement Binding")
+			return
+		}
+		if errors.Is(err, store.ErrAlreadyExists) {
+			Conflict(w, "an entitlement binding with these parameters already exists")
 			return
 		}
 		writeErrorFromErr(w, err, "")
@@ -683,11 +840,68 @@ func (s *Server) updateEntitlement(w http.ResponseWriter, r *http.Request, id st
 
 	slog.Info("entitlement binding updated",
 		"binding_id", updated.ID, "actor", user.Email())
+	if pooledGroupLimit(limitDef.Name) {
+		s.InvalidatePooledGroupCacheAll()
+		_ = s.TokenBudgetEvaluator()
+		if seeder := s.GroupBudgetSeeder(); seeder != nil {
+			// D6a: If the binding deactivated for prev.SubjectID (value -> 0 or
+			// subject moved), close prev.SubjectID's episode if no active pooled
+			// bindings remain.
+			if prev.Value > 0 && (updated.Value <= 0 || prev.SubjectID != updated.SubjectID) {
+				if seedErr := seeder.OnGroupBindingDeactivated(r.Context(), prev.SubjectID, time.Time{}); seedErr != nil {
+					slog.Warn("failed to close pooled group charging episode on binding update",
+						"binding_id", updated.ID, "group_id", prev.SubjectID, "error", seedErr)
+				}
+			}
+			// D6a: If the binding is active on updated.SubjectID and just
+			// activated (0 -> >0 or subject moved), open an episode if none is
+			// open. Ordinary cap/action/scope edits inside an open episode are
+			// a no-op.
+			if updated.Value > 0 && (prev.Value <= 0 || prev.SubjectID != updated.SubjectID) {
+				if seedErr := seeder.OnGroupBindingActivated(r.Context(), updated.SubjectID, time.Time{}); seedErr != nil {
+					slog.Warn("failed to open pooled group charging episode on binding update",
+						"binding_id", updated.ID, "group_id", updated.SubjectID, "error", seedErr)
+				}
+			}
+		}
+	}
 
+	setEntitlementETag(w, updated)
 	writeJSON(w, http.StatusOK, updated)
+
+	if store.IsUsageBudgetResourceType(limitDef.ResourceType) {
+		if eval := s.TokenBudgetEvaluator(); eval != nil {
+			if prev.SubjectType != updated.SubjectType ||
+				prev.SubjectID != updated.SubjectID ||
+				prev.ScopeType != updated.ScopeType ||
+				prev.ScopeID != updated.ScopeID {
+				eval.ScheduleReevaluateAfterEntitlementChange(r.Context(), limitDef, &prev)
+			}
+			eval.ScheduleReevaluateAfterEntitlementChange(r.Context(), limitDef, updated)
+		}
+	}
 }
 
 func (s *Server) deleteEntitlement(w http.ResponseWriter, r *http.Request, id string, user UserIdentity) {
+	// Fetch binding and its limit definition before deletion so we can close a
+	// pooled group's charging episode (D6a) and re-evaluate affected llm_tokens
+	// budget states after the binding is removed.
+	existing, getErr := s.store.GetEntitlementBinding(r.Context(), id)
+	if getErr != nil {
+		if errors.Is(getErr, store.ErrNotFound) {
+			NotFound(w, "Entitlement Binding")
+			return
+		}
+		writeErrorFromErr(w, getErr, "")
+		return
+	}
+	var limitDef *store.LimitDefinition
+	if existing != nil {
+		if def, defErr := s.store.GetLimitDefinition(r.Context(), existing.LimitDefinitionID); defErr == nil {
+			limitDef = def
+		}
+	}
+
 	if err := s.store.DeleteEntitlementBinding(r.Context(), id); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			NotFound(w, "Entitlement Binding")
@@ -699,8 +913,63 @@ func (s *Server) deleteEntitlement(w http.ResponseWriter, r *http.Request, id st
 
 	slog.Info("entitlement binding deleted",
 		"binding_id", id, "actor", user.Email())
+	s.InvalidatePooledGroupCacheAll()
+	if existing != nil && existing.SubjectType == store.EntitlementSubjectGroup && existing.Value > 0 &&
+		limitDef != nil && pooledGroupLimit(limitDef.Name) {
+		if seeder := s.GroupBudgetSeeder(); seeder != nil {
+			if seedErr := seeder.OnGroupBindingDeactivated(r.Context(), existing.SubjectID, time.Time{}); seedErr != nil {
+				slog.Warn("failed to close pooled group charging episode on binding delete",
+					"binding_id", id, "group_id", existing.SubjectID, "error", seedErr)
+			}
+		}
+	}
 
 	w.WriteHeader(http.StatusNoContent)
+
+	if limitDef != nil && existing != nil && store.IsUsageBudgetResourceType(limitDef.ResourceType) {
+		if eval := s.TokenBudgetEvaluator(); eval != nil {
+			eval.ScheduleReevaluateAfterEntitlementChange(r.Context(), limitDef, existing)
+		}
+	}
+}
+
+// validatePooledGroupBindingShape enforces the required binding shape for
+// pooled group usage budget limits (llm_tokens_per_group_* and
+// llm_cost_usd_per_group_*, §4.4):
+//   - subject_type == "group" with a non-empty subject_id referencing an
+//     existing explicit user group (rejecting project_agents groups)
+//   - scope_type in {"system", "project"} with empty scope_id for "system" and
+//     non-empty scope_id for "project"
+func (s *Server) validatePooledGroupBindingShape(ctx context.Context, limitName, subjectType, subjectID, scopeType, scopeID string) error {
+	if !pooledGroupLimit(limitName) {
+		return nil
+	}
+	if subjectType != store.EntitlementSubjectGroup || subjectID == "" {
+		return fmt.Errorf("%w: %s requires subject_type %q and a non-empty group subject_id", store.ErrInvalidInput, limitName, store.EntitlementSubjectGroup)
+	}
+	switch scopeType {
+	case store.QuotaScopeSystem:
+		if scopeID != "" {
+			return fmt.Errorf("%w: %s with scope_type %q requires an empty scope_id", store.ErrInvalidInput, limitName, store.QuotaScopeSystem)
+		}
+	case store.QuotaScopeProject:
+		if scopeID == "" {
+			return fmt.Errorf("%w: %s with scope_type %q requires a non-empty project scope_id", store.ErrInvalidInput, limitName, store.QuotaScopeProject)
+		}
+	default:
+		return fmt.Errorf("%w: %s requires scope_type %q or %q", store.ErrInvalidInput, limitName, store.QuotaScopeSystem, store.QuotaScopeProject)
+	}
+	grp, err := s.store.GetGroup(ctx, subjectID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return fmt.Errorf("%w: group %q not found", store.ErrInvalidInput, subjectID)
+		}
+		return fmt.Errorf("failed to verify group %q: %w", subjectID, err)
+	}
+	if grp.GroupType != store.GroupTypeExplicit {
+		return fmt.Errorf("%w: %s applies only to explicit user groups (not %q)", store.ErrInvalidInput, limitName, grp.GroupType)
+	}
+	return nil
 }
 
 // ---------------------------------------------------------------------------
@@ -718,6 +987,9 @@ func (s *Server) getUsageSummary(w http.ResponseWriter, r *http.Request) {
 
 	entries := make([]usageSummaryEntry, 0, len(defs))
 	for _, def := range defs {
+		if !s.usageBudgetResourceVisible(def.ResourceType) {
+			continue
+		}
 		// max_agents_per_broker reservations are stored at
 		// store.QuotaScopeBroker scoped to each individual broker
 		// (broker_quota.go), never at store.QuotaScopeSystem, so the
@@ -736,6 +1008,12 @@ func (s *Server) getUsageSummary(w http.ResponseWriter, r *http.Request) {
 			// every project's with one aggregate query, never one per
 			// project (ptone/scion#6033).
 			count, listErr = s.countScopedActiveReservations(ctx, def.ID, store.QuotaScopeProject)
+		case store.LimitMaxNeverSuspendAgentsPerProject:
+			// Never-suspend quota is row-only (no reservations): count
+			// non-deleted agents with suspend_policy = "never" directly.
+			var n int64
+			n, listErr = s.store.CountNeverSuspendAgents(ctx)
+			count = int(n)
 		case store.LimitMaxMembersPerGroup:
 			// Group member reservations are stored at store.QuotaScopeGroup,
 			// one scope per group (handlers_groups.go), never at
@@ -798,6 +1076,30 @@ func (s *Server) getUsageByLimit(w http.ResponseWriter, r *http.Request, limitID
 		// Every project's reservations, as getUsageSummary counts them
 		// (ptone/scion#6033).
 		reservations, err = s.store.ListActiveReservationsByScopeType(ctx, def.ID, store.QuotaScopeProject)
+	case store.LimitMaxNeverSuspendAgentsPerProject:
+		// Row-only accounting: project live never-suspend agent rows into the
+		// existing usage reservation response shape so the admin UI renders
+		// them identically to other per-project quotas.
+		var rows []store.NeverSuspendAgentSummary
+		rows, err = s.store.ListNeverSuspendAgents(ctx)
+		if err == nil {
+			reservations = make([]*store.UsageReservation, 0, len(rows))
+			for _, row := range rows {
+				subj := row.CreatedBy
+				if subj == "" {
+					subj = row.ProjectID
+				}
+				reservations = append(reservations, &store.UsageReservation{
+					LimitDefinitionID: def.ID,
+					SubjectID:         subj,
+					ScopeType:         store.QuotaScopeProject,
+					ScopeID:           row.ProjectID,
+					ResourceID:        row.ID,
+					Reserved:          1,
+					CreatedAt:         row.Created,
+				})
+			}
+		}
 	case store.LimitMaxMembersPerGroup:
 		// Every group's reservations, as getUsageSummary counts them
 		// (ptone/scion#6036).
@@ -979,6 +1281,10 @@ func (s *Server) getMyUsage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, ErrCodeUnauthorized, "authentication required", nil)
 		return
 	}
+	if GetAgentIdentityFromContext(r.Context()) != nil {
+		Forbidden(w)
+		return
+	}
 
 	if s.quotaService == nil {
 		// When quota service is unavailable, return empty usage.
@@ -1006,7 +1312,7 @@ func (s *Server) getMyUsage(w http.ResponseWriter, r *http.Request) {
 		// admin view), the correct fix here is to omit the row from a user's
 		// own usage entirely rather than reporting a broker-wide count under
 		// "my usage". ptone/scion#2313.
-		if def.Name == store.LimitMaxAgentsPerBroker {
+		if def.Name == store.LimitMaxAgentsPerBroker || store.IsUsageBudgetResourceType(def.ResourceType) {
 			continue
 		}
 
@@ -1083,4 +1389,45 @@ func (s *Server) requireWritePermissionForQuota(w http.ResponseWriter, r *http.R
 		return nil, false
 	}
 	return user, true
+}
+
+// usageBudgetResourceVisible reports whether a LimitDefinition with
+// resourceType should be exposed in admin limit lists and usage summaries.
+// Non-budget resource types are always visible; usage budget resource types
+// follow the spec table's experiment requirements.
+func (s *Server) usageBudgetResourceVisible(resourceType string) bool {
+	if !store.IsUsageBudgetResourceType(resourceType) {
+		return true
+	}
+	if !s.experimentEnabled(experiments.TokenomicsTokenBudgets) {
+		return false
+	}
+	if store.UsageBudgetResourceRequiresPricing(resourceType) && !s.experimentEnabled(experiments.TokenomicsPricing) {
+		return false
+	}
+	return true
+}
+
+// normalizeAndValidateTokenAction trims and validates an optional token_action
+// field on entitlement binding create/update requests (Tokenomics D4, P9.2b).
+// Empty or nil returns (nil, nil) which defaults to pause_new at evaluation time.
+// Non-empty values are accepted only for usage budget resource types
+// ("llm_tokens" and "llm_cost") and must be one of pause_new, suspend_and_pause,
+// or notify_only.
+func normalizeAndValidateTokenAction(raw *string, resourceType string) (*string, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	v := strings.TrimSpace(*raw)
+	if v == "" {
+		return nil, nil
+	}
+	if !store.IsUsageBudgetResourceType(resourceType) {
+		return nil, fmt.Errorf("token_action is only valid for %s or %s limits", store.LimitResourceTypeLLMTokens, store.LimitResourceTypeLLMCost)
+	}
+	if !store.ValidTokenAction(v) {
+		return nil, fmt.Errorf("invalid token_action %q: must be %s, %s, or %s",
+			v, store.TokenActionPauseNew, store.TokenActionSuspendAndPause, store.TokenActionNotifyOnly)
+	}
+	return &v, nil
 }

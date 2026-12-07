@@ -231,7 +231,7 @@ func TestOutboundMessage_RateLimitsFloodingAgent(t *testing.T) {
 // class must come from the closed enum, not from whatever the caller puts in
 // the body, so an unfamiliar label cannot buy the cheaper mirror reservation.
 // After the S3 validation audit (M2), outbound messages go through
-// ValidateLegacyMessage which rejects unknown message types.
+// ValidateStructured which rejects unknown message types.
 func TestOutboundMessage_UnknownTypeIsChargedAsAgentTraffic(t *testing.T) {
 	srv, s := testServer(t)
 	ctx := context.Background()
@@ -267,7 +267,7 @@ func TestOutboundMessage_UnknownTypeIsChargedAsAgentTraffic(t *testing.T) {
 
 	rr := postOutboundTyped(t, srv, project.ID, agent.ID, "mislabelled", "not-a-real-type")
 	// After the S3 validation audit (M2), outbound messages go through
-	// ValidateLegacyMessage which rejects unknown message types.
+	// ValidateStructured which rejects unknown message types.
 	if rr.Code != http.StatusBadRequest {
 		t.Fatalf("expected unknown message type to be rejected with 400, got %d: %s", rr.Code, rr.Body.String())
 	}
@@ -470,669 +470,6 @@ func TestAgentMessage_B5_SpoofedSenderDoesNotDeriveConversationKey(t *testing.T)
 			t.Errorf("stored message %s has Sender=%q containing victim identity; should use attacker",
 				m.ID, m.Sender)
 		}
-	}
-}
-
-// B5/F1 SECURITY: handleProjectBroadcast is a sibling ingress that fans out
-// to every running agent. Without the fix, a spoofed Sender/SenderID with
-// Broadcasted=false creates a DM conversation per running agent under the
-// victim's identity — wider blast radius than the handleAgentMessage path.
-//
-// This test verifies both halves of the fix:
-//   - (a) unconditional auth-derivation of sender
-//   - (b) Broadcasted forced to true server-side
-func TestBroadcast_B5F1_SpoofedSenderDoesNotDeriveConversationKey(t *testing.T) {
-	srv, s := testServer(t)
-	ctx := context.Background()
-
-	project := &store.Project{
-		ID: api.NewUUID(), Name: "b5-f1-broadcast", Slug: "b5-f1-broadcast",
-	}
-	if err := s.CreateProject(ctx, project); err != nil {
-		t.Fatalf("CreateProject: %v", err)
-	}
-
-	attacker := &store.User{
-		ID: api.NewUUID(), Email: "attacker@example.com",
-		DisplayName: "Attacker", Role: store.UserRoleMember, Status: "active",
-	}
-	victim := &store.User{
-		ID: api.NewUUID(), Email: "victim@example.com",
-		DisplayName: "Victim", Role: store.UserRoleMember, Status: "active",
-	}
-	if err := s.CreateUser(ctx, attacker); err != nil {
-		t.Fatalf("CreateUser attacker: %v", err)
-	}
-	if err := s.CreateUser(ctx, victim); err != nil {
-		t.Fatalf("CreateUser victim: %v", err)
-	}
-
-	agent := &store.Agent{
-		ID: api.NewUUID(), Name: "target-agent", Slug: "target-agent",
-		ProjectID: project.ID, Phase: "running",
-		RuntimeBrokerID: "test-broker",
-	}
-	if err := s.CreateAgent(ctx, agent); err != nil {
-		t.Fatalf("CreateAgent: %v", err)
-	}
-
-	// Set up broker infrastructure so the broadcast reaches deliverToAgent.
-	inproc := eventbus.NewInProcessEventBus(slog.Default())
-	fanout := eventbus.NewFanOutEventBus([]eventbus.NamedEventBus{
-		{Name: eventbus.InProcessBusName, Bus: inproc},
-		{Name: "web", Bus: nullSpokeEventBus{}},
-	}, slog.Default())
-	events := NewChannelEventPublisher()
-	defer events.Close()
-	proxy := NewMessageBrokerProxy(fanout, s, events,
-		func() AgentDispatcher { return noopDispatcher{} }, slog.Default())
-	proxy.Start()
-	t.Cleanup(proxy.Stop)
-	srv.SetMessageBrokerProxy(proxy)
-	proxy.subscribeProjectBroadcast(project.ID)
-	proxy.subscribeAgent(project.ID, agent.Slug)
-
-	// Attacker sends broadcast with spoofed sender (victim's identity)
-	// and Broadcasted=false to try to reach the DM dual-write path.
-	spoofed := &messages.StructuredMessage{
-		Version:     messages.Version,
-		Timestamp:   time.Now().UTC().Format(time.RFC3339),
-		Type:        messages.TypeInstruction,
-		Sender:      "user:" + victim.Email,
-		SenderID:    victim.ID,
-		Msg:         "broadcast as the victim",
-		Broadcasted: false, // client attempts to disable broadcast flag
-	}
-	body, _ := json.Marshal(BroadcastMessageRequest{StructuredMessage: spoofed})
-	req := httptest.NewRequest(http.MethodPost,
-		"/api/v1/projects/"+project.ID+"/broadcast", bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	req = req.WithContext(contextWithIdentity(req.Context(),
-		NewAuthenticatedUser(attacker.ID, attacker.Email, attacker.DisplayName, "user", "web")))
-
-	rr := httptest.NewRecorder()
-	srv.handleProjectBroadcast(rr, req, project.ID)
-	t.Logf("broadcast response: %d %s", rr.Code, rr.Body.String())
-
-	// Give async bus fan-out time to land.
-	spoofedKey, err := messages.DMConversationKey("user", victim.ID, "agent", agent.ID)
-	if err != nil {
-		t.Fatalf("DMConversationKey spoofed: %v", err)
-	}
-	honestKey, err := messages.DMConversationKey("user", attacker.ID, "agent", agent.ID)
-	if err != nil {
-		t.Fatalf("DMConversationKey honest: %v", err)
-	}
-	t.Logf("spoofed key (victim):  %s", spoofedKey)
-	t.Logf("honest key (attacker): %s", honestKey)
-
-	// Wait briefly for async processing.
-	deadline := time.Now().Add(3 * time.Second)
-	var spoofedFound, honestFound bool
-	for time.Now().Before(deadline) {
-		if !spoofedFound {
-			if c, e := s.GetConversationByExternalRef(ctx, "native", spoofedKey); e == nil && c != nil {
-				spoofedFound = true
-				t.Logf("SPOOFED conversation found: id=%s ref=%s", c.ID, c.ExternalRef)
-			}
-		}
-		if !honestFound {
-			if c, e := s.GetConversationByExternalRef(ctx, "native", honestKey); e == nil && c != nil {
-				honestFound = true
-				t.Logf("honest conversation found: id=%s ref=%s", c.ID, c.ExternalRef)
-			}
-		}
-		if spoofedFound || honestFound {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-
-	if spoofedFound {
-		t.Errorf("SECURITY VIOLATION (B5/F1): broadcast ingress minted DM conversation "+
-			"under spoofed victim key %s. handleProjectBroadcast must derive sender "+
-			"from auth context and force Broadcasted=true.", spoofedKey)
-	}
-
-	// The broadcast path should NOT create DM conversations at all
-	// (Broadcasted=true skips the dual-write). Neither key should exist.
-	if honestFound {
-		t.Errorf("broadcast created DM conversation under honest key %s — "+
-			"Broadcasted must be forced true server-side to skip the DM dual-write", honestKey)
-	}
-}
-
-// B5/F1b: The Broadcasted flag must be forced to true server-side on the
-// broadcast path. Without this, a client setting Broadcasted=false walks the
-// message through the DM dual-write in deliverToAgent, creating a DM
-// conversation per running agent in the project.
-func TestBroadcast_B5F1b_BroadcastedForcedTrueServerSide(t *testing.T) {
-	srv, s := testServer(t)
-	ctx := context.Background()
-
-	project := &store.Project{
-		ID: api.NewUUID(), Name: "b5-bcast-flag", Slug: "b5-bcast-flag",
-	}
-	if err := s.CreateProject(ctx, project); err != nil {
-		t.Fatalf("CreateProject: %v", err)
-	}
-
-	user := &store.User{
-		ID: api.NewUUID(), Email: "user@example.com",
-		DisplayName: "User", Role: store.UserRoleMember, Status: "active",
-	}
-	if err := s.CreateUser(ctx, user); err != nil {
-		t.Fatalf("CreateUser: %v", err)
-	}
-
-	// Create two agents so we can verify broadcast reaches them with
-	// Broadcasted=true (which skips DM dual-write).
-	agent1 := &store.Agent{
-		ID: api.NewUUID(), Name: "a1", Slug: "a1",
-		ProjectID: project.ID, Phase: "running",
-		RuntimeBrokerID: "test-broker",
-	}
-	agent2 := &store.Agent{
-		ID: api.NewUUID(), Name: "a2", Slug: "a2",
-		ProjectID: project.ID, Phase: "running",
-		RuntimeBrokerID: "test-broker",
-	}
-	for _, a := range []*store.Agent{agent1, agent2} {
-		if err := s.CreateAgent(ctx, a); err != nil {
-			t.Fatalf("CreateAgent %s: %v", a.Slug, err)
-		}
-	}
-
-	// Set up broker.
-	inproc := eventbus.NewInProcessEventBus(slog.Default())
-	fanout := eventbus.NewFanOutEventBus([]eventbus.NamedEventBus{
-		{Name: eventbus.InProcessBusName, Bus: inproc},
-		{Name: "web", Bus: nullSpokeEventBus{}},
-	}, slog.Default())
-	events := NewChannelEventPublisher()
-	defer events.Close()
-	proxy := NewMessageBrokerProxy(fanout, s, events,
-		func() AgentDispatcher { return noopDispatcher{} }, slog.Default())
-	proxy.Start()
-	t.Cleanup(proxy.Stop)
-	srv.SetMessageBrokerProxy(proxy)
-	proxy.subscribeProjectBroadcast(project.ID)
-	proxy.subscribeAgent(project.ID, agent1.Slug)
-	proxy.subscribeAgent(project.ID, agent2.Slug)
-
-	// Client explicitly sends Broadcasted=false.
-	msg := &messages.StructuredMessage{
-		Version:     messages.Version,
-		Timestamp:   time.Now().UTC().Format(time.RFC3339),
-		Type:        messages.TypeInstruction,
-		Msg:         "should be broadcast",
-		Broadcasted: false,
-	}
-	body, _ := json.Marshal(BroadcastMessageRequest{StructuredMessage: msg})
-	req := httptest.NewRequest(http.MethodPost,
-		"/api/v1/projects/"+project.ID+"/broadcast", bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	req = req.WithContext(contextWithIdentity(req.Context(),
-		NewAuthenticatedUser(user.ID, user.Email, user.DisplayName, "user", "web")))
-
-	rr := httptest.NewRecorder()
-	srv.handleProjectBroadcast(rr, req, project.ID)
-	t.Logf("broadcast response: %d %s", rr.Code, rr.Body.String())
-
-	// Wait for async processing.
-	time.Sleep(2 * time.Second)
-
-	// With Broadcasted forced true, NO DM conversations should be created.
-	for _, a := range []*store.Agent{agent1, agent2} {
-		key, err := messages.DMConversationKey("user", user.ID, "agent", a.ID)
-		if err != nil {
-			t.Fatalf("DMConversationKey for %s: %v", a.Slug, err)
-		}
-		conv, convErr := s.GetConversationByExternalRef(ctx, "native", key)
-		if convErr == nil && conv != nil {
-			t.Errorf("DM conversation created for agent %s (key=%s) — "+
-				"Broadcasted flag was not forced to true server-side", a.Slug, key)
-		}
-	}
-}
-
-// B5/R1: An agent broadcasting via the broker must not receive its own
-// broadcast. messagebroker.go fanOutToProject/fanOutGlobal must skip by
-// SenderID (the canonical identity), not by the display-label Sender field
-// (which is now in UUID form after the B5 auth-derivation override).
-func TestBroadcast_R1_BroadcastingAgentDoesNotReceiveOwnMessage(t *testing.T) {
-	srv, s := testServer(t)
-	ctx := context.Background()
-
-	project := &store.Project{
-		ID: api.NewUUID(), Name: "r1-selfskip", Slug: "r1-selfskip",
-	}
-	if err := s.CreateProject(ctx, project); err != nil {
-		t.Fatalf("CreateProject: %v", err)
-	}
-
-	sender := &store.Agent{
-		ID: api.NewUUID(), Name: "sender-agent", Slug: "sender-agent",
-		ProjectID: project.ID, Phase: "running",
-		RuntimeBrokerID: "test-broker",
-	}
-	peer := &store.Agent{
-		ID: api.NewUUID(), Name: "peer-agent", Slug: "peer-agent",
-		ProjectID: project.ID, Phase: "running",
-		RuntimeBrokerID: "test-broker",
-	}
-	if err := s.CreateAgent(ctx, sender); err != nil {
-		t.Fatalf("CreateAgent sender: %v", err)
-	}
-	if err := s.CreateAgent(ctx, peer); err != nil {
-		t.Fatalf("CreateAgent peer: %v", err)
-	}
-
-	// Set up broker.
-	inproc := eventbus.NewInProcessEventBus(slog.Default())
-	fanout := eventbus.NewFanOutEventBus([]eventbus.NamedEventBus{
-		{Name: eventbus.InProcessBusName, Bus: inproc},
-		{Name: "web", Bus: nullSpokeEventBus{}},
-	}, slog.Default())
-	events := NewChannelEventPublisher()
-	defer events.Close()
-	proxy := NewMessageBrokerProxy(fanout, s, events,
-		func() AgentDispatcher { return noopDispatcher{} }, slog.Default())
-	proxy.Start()
-	t.Cleanup(proxy.Stop)
-	srv.SetMessageBrokerProxy(proxy)
-	proxy.subscribeProjectBroadcast(project.ID)
-	proxy.subscribeAgent(project.ID, sender.Slug)
-	proxy.subscribeAgent(project.ID, peer.Slug)
-
-	// Agent broadcasts using its slug-form Sender (what agents actually send).
-	body, _ := json.Marshal(BroadcastMessageRequest{
-		StructuredMessage: &messages.StructuredMessage{
-			Version:   messages.Version,
-			Timestamp: time.Now().UTC().Format(time.RFC3339),
-			Type:      messages.TypeInstruction,
-			Sender:    "agent:" + sender.Slug,
-			Msg:       "hello project",
-		},
-	})
-	req := httptest.NewRequest(http.MethodPost,
-		"/api/v1/projects/"+project.ID+"/broadcast", bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	req = req.WithContext(contextWithIdentity(req.Context(),
-		&agentIdentityWrapper{&AgentTokenClaims{
-			Claims:    jwt.Claims{Subject: sender.ID},
-			ProjectID: project.ID,
-			Scopes:    []AgentTokenScope{ScopeAgentLifecycle},
-		}}))
-
-	rr := httptest.NewRecorder()
-	srv.handleProjectBroadcast(rr, req, project.ID)
-	t.Logf("broadcast response: %d %s", rr.Code, rr.Body.String())
-
-	// Wait for async fan-out.
-	countFor := func(agentID string) int {
-		res, err := s.ListMessages(ctx, store.MessageFilter{AgentID: agentID}, store.ListOptions{})
-		if err != nil {
-			t.Fatalf("ListMessages: %v", err)
-		}
-		return len(res.Items)
-	}
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if countFor(peer.ID) > 0 {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-
-	peerN := countFor(peer.ID)
-	selfN := countFor(sender.ID)
-	t.Logf("delivered: peer=%d self=%d", peerN, selfN)
-
-	// Positive control: peer must have received the broadcast.
-	if peerN == 0 {
-		t.Fatalf("PROBE INCONCLUSIVE: peer agent received nothing — fan-out never ran")
-	}
-	if selfN > 0 {
-		t.Errorf("SELF-DELIVERY: broadcasting agent received its own broadcast (%d rows). "+
-			"fanOutToProject must skip by SenderID, not by the Sender display label.", selfN)
-	}
-}
-
-// B5/F1(a) — independent test for unconditional sender override.
-// Pins sub-fix (a) independently of sub-fix (b) (Broadcasted=true).
-// Uses broadcastDirect (no broker) to check stored message rows.
-// Without sub-fix (a), the spoofed SenderID survives into the stored messages.
-func TestBroadcast_B5F1a_SenderOverrideStoresAuthIdentity(t *testing.T) {
-	srv, s := testServer(t)
-	ctx := context.Background()
-
-	project := &store.Project{
-		ID: api.NewUUID(), Name: "b5-f1a", Slug: "b5-f1a",
-	}
-	if err := s.CreateProject(ctx, project); err != nil {
-		t.Fatalf("CreateProject: %v", err)
-	}
-
-	attacker := &store.User{
-		ID: api.NewUUID(), Email: "attacker@example.com",
-		DisplayName: "Attacker", Role: store.UserRoleMember, Status: "active",
-	}
-	victim := &store.User{
-		ID: api.NewUUID(), Email: "victim@example.com",
-		DisplayName: "Victim", Role: store.UserRoleMember, Status: "active",
-	}
-	if err := s.CreateUser(ctx, attacker); err != nil {
-		t.Fatalf("CreateUser attacker: %v", err)
-	}
-	if err := s.CreateUser(ctx, victim); err != nil {
-		t.Fatalf("CreateUser victim: %v", err)
-	}
-
-	// Give the attacker minimum project membership so the ActionAttach authz
-	// check added by #1347 passes and broadcastDirect actually runs.
-	// Setting CreatedBy makes seedProjectCreatorMembership add the
-	// attacker as the group owner, which grants sufficient project access.
-	ensureHubMembership(ctx, s, attacker.ID)
-	project.CreatedBy = attacker.ID
-	if err := s.UpdateProject(ctx, project); err != nil {
-		t.Fatalf("UpdateProject (set CreatedBy): %v", err)
-	}
-	srv.seedProjectCreatorMembership(ctx, project)
-
-	agent := &store.Agent{
-		ID: api.NewUUID(), Name: "a1", Slug: "a1",
-		ProjectID: project.ID, Phase: "running",
-		// No RuntimeBrokerID — uses broadcastDirect path.
-	}
-	if err := s.CreateAgent(ctx, agent); err != nil {
-		t.Fatalf("CreateAgent: %v", err)
-	}
-
-	// Set dispatcher so broadcastDirect doesn't 503.
-	srv.SetDispatcher(noopDispatcher{})
-
-	// Attacker sends broadcast with victim's SenderID.
-	spoofed := &messages.StructuredMessage{
-		Version:   messages.Version,
-		Timestamp: time.Now().UTC().Format(time.RFC3339),
-		Type:      messages.TypeInstruction,
-		Sender:    "user:" + victim.Email,
-		SenderID:  victim.ID,
-		Msg:       "spoofed broadcast",
-	}
-	body, _ := json.Marshal(BroadcastMessageRequest{StructuredMessage: spoofed})
-	req := httptest.NewRequest(http.MethodPost,
-		"/api/v1/projects/"+project.ID+"/broadcast", bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	req = req.WithContext(contextWithIdentity(req.Context(),
-		NewAuthenticatedUser(attacker.ID, attacker.Email, attacker.DisplayName, "user", "web")))
-
-	rr := httptest.NewRecorder()
-	srv.handleProjectBroadcast(rr, req, project.ID)
-	t.Logf("broadcast response: %d %s", rr.Code, rr.Body.String())
-
-	// Check stored messages — SenderID must be the attacker (auth), not victim.
-	res, err := s.ListMessages(ctx, store.MessageFilter{AgentID: agent.ID}, store.ListOptions{})
-	if err != nil {
-		t.Fatalf("ListMessages: %v", err)
-	}
-	if len(res.Items) == 0 {
-		t.Fatalf("no messages stored for agent — broadcastDirect did not run")
-	}
-	for _, m := range res.Items {
-		if m.SenderID == victim.ID {
-			t.Errorf("stored broadcast message %s has SenderID=%s (victim); "+
-				"must be %s (attacker). The sender override is not working.",
-				m.ID, victim.ID, attacker.ID)
-		}
-		if m.SenderID != attacker.ID {
-			t.Errorf("stored broadcast message %s has SenderID=%s; expected %s (attacker)",
-				m.ID, m.SenderID, attacker.ID)
-		}
-		if strings.Contains(m.Sender, victim.Email) || strings.Contains(m.Sender, victim.DisplayName) {
-			t.Errorf("stored broadcast message %s has Sender=%q containing victim identity",
-				m.ID, m.Sender)
-		}
-	}
-}
-
-// B5/F1(c) — independent test for self-skip via authenticatedSender.
-// Pins sub-fix (c) independently: a forged Sender must not change which
-// agents are targeted. Uses broadcastDirect (no broker) to inspect
-// which agents received messages.
-//
-// Scenario: sender-agent broadcasts with Sender forged to "agent:peer-agent".
-// Without (c): the old slug comparison skips peer-agent and delivers to
-// sender-agent — exactly backwards. With (c): auth identity skips
-// sender-agent correctly.
-func TestBroadcast_B5F1c_SelfSkipUsesAuthNotSender(t *testing.T) {
-	srv, s := testServer(t)
-	ctx := context.Background()
-
-	project := &store.Project{
-		ID: api.NewUUID(), Name: "b5-f1c", Slug: "b5-f1c",
-	}
-	if err := s.CreateProject(ctx, project); err != nil {
-		t.Fatalf("CreateProject: %v", err)
-	}
-
-	senderAgent := &store.Agent{
-		ID: api.NewUUID(), Name: "sender-agent", Slug: "sender-agent",
-		ProjectID: project.ID, Phase: "running",
-	}
-	peerAgent := &store.Agent{
-		ID: api.NewUUID(), Name: "peer-agent", Slug: "peer-agent",
-		ProjectID: project.ID, Phase: "running",
-	}
-	if err := s.CreateAgent(ctx, senderAgent); err != nil {
-		t.Fatalf("CreateAgent sender: %v", err)
-	}
-	if err := s.CreateAgent(ctx, peerAgent); err != nil {
-		t.Fatalf("CreateAgent peer: %v", err)
-	}
-
-	srv.SetDispatcher(noopDispatcher{})
-
-	// Sender-agent broadcasts with Sender forged to look like peer-agent.
-	forged := &messages.StructuredMessage{
-		Version:   messages.Version,
-		Timestamp: time.Now().UTC().Format(time.RFC3339),
-		Type:      messages.TypeInstruction,
-		Sender:    "agent:" + peerAgent.Slug, // forged!
-		SenderID:  peerAgent.ID,              // forged!
-		Msg:       "forged broadcast targeting",
-	}
-	body, _ := json.Marshal(BroadcastMessageRequest{StructuredMessage: forged})
-	req := httptest.NewRequest(http.MethodPost,
-		"/api/v1/projects/"+project.ID+"/broadcast", bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	req = req.WithContext(contextWithIdentity(req.Context(),
-		&agentIdentityWrapper{&AgentTokenClaims{
-			Claims:    jwt.Claims{Subject: senderAgent.ID},
-			ProjectID: project.ID,
-			Scopes:    []AgentTokenScope{ScopeAgentLifecycle},
-		}}))
-
-	rr := httptest.NewRecorder()
-	srv.handleProjectBroadcast(rr, req, project.ID)
-	t.Logf("broadcast response: %d %s", rr.Code, rr.Body.String())
-
-	// With correct self-skip: sender-agent is skipped (auth identity),
-	// peer-agent receives the broadcast.
-	// With forged self-skip: peer-agent is skipped (Sender match), sender
-	// receives its own broadcast.
-	peerMsgs, err := s.ListMessages(ctx, store.MessageFilter{AgentID: peerAgent.ID}, store.ListOptions{})
-	if err != nil {
-		t.Fatalf("ListMessages peer: %v", err)
-	}
-	senderMsgs, err := s.ListMessages(ctx, store.MessageFilter{AgentID: senderAgent.ID}, store.ListOptions{})
-	if err != nil {
-		t.Fatalf("ListMessages sender: %v", err)
-	}
-
-	t.Logf("peer received: %d, sender received: %d", len(peerMsgs.Items), len(senderMsgs.Items))
-
-	if len(peerMsgs.Items) == 0 {
-		t.Errorf("peer-agent received no messages — forged Sender caused it to be " +
-			"skipped instead of the real sender. Self-skip must use auth identity.")
-	}
-	if len(senderMsgs.Items) > 0 {
-		t.Errorf("sender-agent received its own broadcast (%d msgs) — "+
-			"self-skip is using the forged Sender instead of auth identity",
-			len(senderMsgs.Items))
-	}
-}
-
-// B5/R2: fanOutGlobal self-skip must use SenderID, not Sender slug.
-// fanOutGlobal is currently unreachable from the HTTP surface (PublishBroadcast
-// only receives non-empty projectID), but fixing the class without testing
-// every member leaves a latent bug that returns when a global broadcast
-// endpoint is added.
-//
-// Direct sink test — no HTTP plumbing.
-func TestBroker_R2_FanOutGlobalSelfSkipBySenderID(t *testing.T) {
-	_, s := testServer(t)
-	ctx := context.Background()
-
-	projectA := &store.Project{
-		ID: api.NewUUID(), Name: "r2-pa", Slug: "r2-pa",
-	}
-	if err := s.CreateProject(ctx, projectA); err != nil {
-		t.Fatalf("CreateProject: %v", err)
-	}
-
-	sender := &store.Agent{
-		ID: api.NewUUID(), Name: "global-sender", Slug: "global-sender",
-		ProjectID: projectA.ID, Phase: "running",
-		RuntimeBrokerID: "test-broker",
-	}
-	peer := &store.Agent{
-		ID: api.NewUUID(), Name: "global-peer", Slug: "global-peer",
-		ProjectID: projectA.ID, Phase: "running",
-		RuntimeBrokerID: "test-broker",
-	}
-	if err := s.CreateAgent(ctx, sender); err != nil {
-		t.Fatalf("CreateAgent sender: %v", err)
-	}
-	if err := s.CreateAgent(ctx, peer); err != nil {
-		t.Fatalf("CreateAgent peer: %v", err)
-	}
-
-	inproc := eventbus.NewInProcessEventBus(slog.Default())
-	fanout := eventbus.NewFanOutEventBus([]eventbus.NamedEventBus{
-		{Name: eventbus.InProcessBusName, Bus: inproc},
-		{Name: "web", Bus: nullSpokeEventBus{}},
-	}, slog.Default())
-	events := NewChannelEventPublisher()
-	defer events.Close()
-	proxy := NewMessageBrokerProxy(fanout, s, events,
-		func() AgentDispatcher { return noopDispatcher{} }, slog.Default())
-	proxy.Start()
-	t.Cleanup(proxy.Stop)
-
-	// Subscribe agents so deliverToAgent can find them.
-	proxy.subscribeAgent(projectA.ID, sender.Slug)
-	proxy.subscribeAgent(projectA.ID, peer.Slug)
-
-	// Call fanOutGlobal directly — SenderID is the sender agent's UUID,
-	// Sender is the UUID form (as it would be after the B5 override).
-	msg := &messages.StructuredMessage{
-		Version:     messages.Version,
-		Timestamp:   time.Now().UTC().Format(time.RFC3339),
-		Type:        messages.TypeInstruction,
-		Sender:      "agent:" + sender.ID, // UUID form, not slug
-		SenderID:    sender.ID,
-		Msg:         "global broadcast",
-		Broadcasted: true,
-	}
-	proxy.fanOutGlobal(ctx, msg)
-
-	// Check stored messages.
-	countFor := func(agentID string) int {
-		res, err := s.ListMessages(ctx, store.MessageFilter{AgentID: agentID}, store.ListOptions{})
-		if err != nil {
-			t.Fatalf("ListMessages: %v", err)
-		}
-		return len(res.Items)
-	}
-
-	peerN := countFor(peer.ID)
-	selfN := countFor(sender.ID)
-	t.Logf("fanOutGlobal delivered: peer=%d self=%d", peerN, selfN)
-
-	if peerN == 0 {
-		t.Fatalf("INCONCLUSIVE: peer received nothing — fanOutGlobal did not deliver")
-	}
-	if selfN > 0 {
-		t.Errorf("SELF-DELIVERY in fanOutGlobal: sender received its own broadcast (%d rows). "+
-			"fanOutGlobal must skip by SenderID, not by the Sender display label.", selfN)
-	}
-}
-
-// R3b/F4: When a broadcast has an agent-prefixed Sender but empty SenderID,
-// the fan-out cannot self-skip and the sender silently receives its own
-// broadcast. The R3b warning makes this visible. This test asserts the
-// warning fires — without it, the safety net can silently disappear.
-func TestBroker_R3b_WarnOnEmptySenderID(t *testing.T) {
-	_, s := testServer(t)
-	ctx := context.Background()
-
-	project := &store.Project{
-		ID: api.NewUUID(), Name: "r3b", Slug: "r3b",
-	}
-	require.NoError(t, s.CreateProject(ctx, project))
-
-	agent := &store.Agent{
-		ID: api.NewUUID(), Name: "warn-agent", Slug: "warn-agent",
-		ProjectID: project.ID, Phase: "running",
-		RuntimeBrokerID: "test-broker",
-	}
-	require.NoError(t, s.CreateAgent(ctx, agent))
-
-	// Capture log output via a slog handler backed by a bytes.Buffer.
-	var logBuf bytes.Buffer
-	handler := slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn})
-	logger := slog.New(handler)
-
-	inproc := eventbus.NewInProcessEventBus(slog.Default())
-	fanout := eventbus.NewFanOutEventBus([]eventbus.NamedEventBus{
-		{Name: eventbus.InProcessBusName, Bus: inproc},
-		{Name: "web", Bus: nullSpokeEventBus{}},
-	}, slog.Default())
-	events := NewChannelEventPublisher()
-	defer events.Close()
-	proxy := NewMessageBrokerProxy(fanout, s, events,
-		func() AgentDispatcher { return noopDispatcher{} }, logger)
-	proxy.Start()
-	t.Cleanup(proxy.Stop)
-	proxy.subscribeAgent(project.ID, agent.Slug)
-
-	// Agent-prefixed Sender, but NO SenderID — the exact scenario R3b warns about.
-	msg := &messages.StructuredMessage{
-		Version:   messages.Version,
-		Timestamp: time.Now().UTC().Format(time.RFC3339),
-		Type:      messages.TypeInstruction,
-		Sender:    "agent:warn-agent",
-		SenderID:  "", // deliberately empty
-		Msg:       "self-skip impossible",
-	}
-
-	// Test fanOutToProject warning.
-	proxy.fanOutToProject(ctx, project.ID, msg)
-
-	logged := logBuf.String()
-	if !strings.Contains(logged, "self-skip not possible") {
-		t.Errorf("fanOutToProject: expected R3b warning in log output, got:\n%s", logged)
-	}
-
-	// Reset and test fanOutGlobal warning.
-	logBuf.Reset()
-	proxy.fanOutGlobal(ctx, msg)
-
-	logged = logBuf.String()
-	if !strings.Contains(logged, "self-skip not possible") {
-		t.Errorf("fanOutGlobal: expected R3b warning in log output, got:\n%s", logged)
 	}
 }
 
@@ -1915,80 +1252,6 @@ func TestPhase9e_GroupMessage_DeliveryText_StampedWhenSwitchOn(t *testing.T) {
 	}
 }
 
-// TestPhase9e_GroupMessage_DeliveryText_EmptyWhenSwitchOff verifies that
-// handleGroupMessage does NOT stamp DeliveryText when the envelope switch
-// is OFF (the default), preserving the legacy format.
-func TestPhase9e_GroupMessage_DeliveryText_EmptyWhenSwitchOff(t *testing.T) {
-	srv, s := testServer(t)
-	ctx := context.Background()
-
-	projectID := tid("9e-off-project")
-	agentSlugA := "9e-off-agent-a"
-	agentIDA := tid("9e-off-agent-a")
-	agentSlugB := "9e-off-agent-b"
-	agentIDB := tid("9e-off-agent-b")
-	userID := DevUserID
-
-	require.NoError(t, s.CreateProject(ctx, &store.Project{
-		ID: projectID, Name: "9e-off-project", Slug: "9e-off-project",
-	}))
-	brokerID := tid("9e-off-broker")
-	require.NoError(t, s.CreateRuntimeBroker(ctx, &store.RuntimeBroker{
-		ID: brokerID, Name: "9e-off-broker", Slug: "9e-off-broker",
-		Status: store.BrokerStatusOnline,
-	}))
-	require.NoError(t, s.AddProjectProvider(ctx, &store.ProjectProvider{
-		ProjectID: projectID, BrokerID: brokerID, BrokerName: "9e-off-broker",
-		Status: store.BrokerStatusOnline,
-	}))
-	require.NoError(t, s.CreateAgent(ctx, &store.Agent{
-		ID: agentIDA, Name: "9e-off-agent-a", Slug: agentSlugA,
-		ProjectID: projectID, RuntimeBrokerID: brokerID,
-		Phase: "running",
-	}))
-	require.NoError(t, s.CreateAgent(ctx, &store.Agent{
-		ID: agentIDB, Name: "9e-off-agent-b", Slug: agentSlugB,
-		ProjectID: projectID, RuntimeBrokerID: brokerID,
-		Phase: "running",
-	}))
-	_ = s.CreateUser(ctx, &store.User{
-		ID: userID, Email: "dev@localhost", DisplayName: "Development User",
-	})
-	_ = agentIDB
-
-	dispatcher := &recordingDispatcher{}
-	srv.SetDispatcher(dispatcher)
-
-	// Do NOT enable the envelope switch — default is OFF.
-
-	rec := doRequest(t, srv, http.MethodPost,
-		"/api/v1/projects/"+projectID+"/agents/"+agentSlugA+"/message",
-		MessageRequest{
-			StructuredMessage: &messages.StructuredMessage{
-				Version:   messages.Version,
-				Timestamp: time.Now().UTC().Format(time.RFC3339),
-				Sender:    "user:9e-off",
-				SenderID:  userID,
-				Recipient: "group[agent:" + agentSlugA + ",agent:" + agentSlugB + "]",
-				Msg:       "Phase 9e group legacy test",
-				Type:      messages.TypeInstruction,
-			},
-		})
-
-	require.Equal(t, http.StatusOK, rec.Code,
-		"expected 200 for group[] message, got %d: %s", rec.Code, rec.Body.String())
-
-	calls := dispatcher.getCalls()
-	require.Equal(t, 2, len(calls), "expected 2 dispatch calls")
-	for i, c := range calls {
-		require.NotNil(t, c.StructuredMessage, "dispatch call %d: StructuredMessage is nil", i)
-		if c.StructuredMessage.DeliveryText != "" {
-			t.Errorf("dispatch call %d (recipient=%s): DeliveryText should be empty when envelope switch is OFF, got %q",
-				i, c.StructuredMessage.Recipient, c.StructuredMessage.DeliveryText)
-		}
-	}
-}
-
 // TestPhase9e_PreResolvedConversation_EnrichesKindSurfaceDisplayName verifies
 // that when a caller supplies a conversation_id, the ConversationResult used
 // for envelope rendering includes Kind, Surface, and DisplayName from the
@@ -2135,13 +1398,17 @@ func TestHandleAgentOutboundMessage_DMSyncBackfill(t *testing.T) {
 	expectedKey, err := messages.DMConversationKey("agent", agent.ID, "user", user.ID)
 	require.NoError(t, err)
 
-	// 1. Verify the persisted message has Channel="web" and the correct ThreadID.
+	// 1. Verify the persisted message has Channel="web" and a direct ConversationID.
 	storedMsg, err := s.GetMessage(ctx, msgID)
 	require.NoError(t, err)
 	require.Equal(t, "web", storedMsg.Channel,
 		"persisted message must have Channel='web' for native-chat visibility")
-	require.Equal(t, expectedKey, storedMsg.ThreadID,
-		"persisted message must have ThreadID set to the derived dm: key")
+	require.NotEmpty(t, storedMsg.ConversationID,
+		"persisted message must have ConversationID set")
+	conv, err := s.GetConversation(ctx, storedMsg.ConversationID)
+	require.NoError(t, err)
+	require.Equal(t, expectedKey, conv.ExternalRef,
+		"persisted message's conversation must have ExternalRef set to the derived dm: key")
 
 	// 2. Verify webchat_dm rows were created for both participants.
 	agentDMs, err := wcs.ListDMs(ctx, agent.ID)
@@ -2172,12 +1439,10 @@ func TestHandleAgentOutboundMessage_DMSyncBackfill(t *testing.T) {
 	require.NotNil(t, userDM, "expected webchat_dm row with correct conversation key for user")
 	require.Equal(t, agent.ID, userDM.PeerID, "user's DM row should have agent as peer")
 
-	// 3. Verify the SSE fan-out guard would fire: Channel="web" and ThreadID
-	//    starts with "dm:". This is a structural assertion — if both fields
-	//    are correctly set, the condition at events.go:768 evaluates true.
+	// 3. Verify the SSE fan-out guard would fire: Channel="web" and direct conversation.
 	require.Equal(t, "web", storedMsg.Channel)
-	require.True(t, strings.HasPrefix(storedMsg.ThreadID, "dm:"),
-		"ThreadID must start with 'dm:' for SSE DM fan-out")
+	require.Equal(t, "direct", conv.Kind,
+		"conversation must have kind 'direct' for SSE DM fan-out")
 }
 
 // TestHandleAgentOutboundMessage_DMSyncBrokerPath verifies that when the broker
@@ -2725,83 +1990,6 @@ func TestGroupMessage_RecipientUsesEmailNotDisplayName(t *testing.T) {
 	})
 }
 
-// TestBroadcast_SenderUsesEmailNotDisplayName verifies that
-// handleProjectBroadcast constructs user: sender principal refs from
-// email, not display name.
-func TestBroadcast_SenderUsesEmailNotDisplayName(t *testing.T) {
-	srv, s := testServer(t)
-	ctx := context.Background()
-
-	project := &store.Project{
-		ID:   api.NewUUID(),
-		Name: "bcast-email-project",
-		Slug: "bcast-email-project",
-	}
-	require.NoError(t, s.CreateProject(ctx, project))
-
-	user := &store.User{
-		ID:          api.NewUUID(),
-		Email:       "ptone@google.com",
-		DisplayName: "Preston Holmes",
-		Role:        store.UserRoleMember,
-		Status:      "active",
-	}
-	require.NoError(t, s.CreateUser(ctx, user))
-
-	// Grant the user project access so the authz middleware passes.
-	ensureHubMembership(ctx, s, user.ID)
-	project.CreatedBy = user.ID
-	require.NoError(t, s.UpdateProject(ctx, project))
-	srv.seedProjectCreatorMembership(ctx, project)
-
-	agent := &store.Agent{
-		ID:        api.NewUUID(),
-		Name:      "bcast-email-agent",
-		Slug:      "bcast-email-agent",
-		ProjectID: project.ID,
-		Phase:     "running",
-	}
-	require.NoError(t, s.CreateAgent(ctx, agent))
-
-	// Set dispatcher so broadcastDirect doesn't 503.
-	srv.SetDispatcher(noopDispatcher{})
-
-	msg := &messages.StructuredMessage{
-		Version:   messages.Version,
-		Timestamp: time.Now().UTC().Format(time.RFC3339),
-		Type:      messages.TypeInstruction,
-		Sender:    "user:ShouldBeOverridden",
-		SenderID:  "should-be-overridden",
-		Msg:       "broadcast sender email test",
-	}
-	body, _ := json.Marshal(BroadcastMessageRequest{StructuredMessage: msg})
-	req := httptest.NewRequest(http.MethodPost,
-		"/api/v1/projects/"+project.ID+"/broadcast", bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	req = req.WithContext(contextWithIdentity(req.Context(),
-		NewAuthenticatedUser(user.ID, user.Email, user.DisplayName, "user", "web")))
-
-	rr := httptest.NewRecorder()
-	srv.handleProjectBroadcast(rr, req, project.ID)
-	t.Logf("broadcast response: %d %s", rr.Code, rr.Body.String())
-	require.True(t, rr.Code >= 200 && rr.Code < 300,
-		"expected 2xx for broadcast, got %d: %s", rr.Code, rr.Body.String())
-
-	// Read stored messages for this agent.
-	result, err := s.ListMessages(ctx, store.MessageFilter{
-		AgentID: agent.ID,
-	}, store.ListOptions{Limit: 10})
-	require.NoError(t, err)
-	require.NotEmpty(t, result.Items)
-
-	for _, m := range result.Items {
-		require.Equal(t, "user:"+user.Email, m.Sender,
-			"broadcast Sender must use email, not display name")
-		require.NotContains(t, m.Sender, user.DisplayName,
-			"broadcast Sender must not contain display name")
-	}
-}
-
 // TestAgentMessage_UserSenderFallsBackToUUID verifies that when a user's
 // authenticated identity has no email, the Sender field falls back to
 // "user:<uuid>" — never "user:<display_name>", which is equally unroutable.
@@ -3091,7 +2279,7 @@ func TestAgentMessage_ThreadDerivedGroup_PrimaryAgentRegistered(t *testing.T) {
 	srv, s, projectID, targetAgent, userID := def49Setup(t)
 	ctx := context.Background()
 
-	threadID := "thread-derived-topic"
+	threadID := "spaces/test-space/threads/thread-derived-topic"
 	extRef, err := messaging.ThreadConversationExternalRef(projectID, threadID)
 	require.NoError(t, err)
 
@@ -3103,6 +2291,7 @@ func TestAgentMessage_ThreadDerivedGroup_PrimaryAgentRegistered(t *testing.T) {
 	rec := doRequest(t, srv, http.MethodPost,
 		"/api/v1/projects/"+targetAgent.ProjectID+"/agents/"+targetAgent.Slug+"/message",
 		MessageRequest{
+			ThreadRef: threadID,
 			StructuredMessage: &messages.StructuredMessage{
 				Version:   messages.Version,
 				Timestamp: time.Now().UTC().Format(time.RFC3339),
@@ -3111,8 +2300,6 @@ func TestAgentMessage_ThreadDerivedGroup_PrimaryAgentRegistered(t *testing.T) {
 				Recipient: "agent:" + targetAgent.Slug,
 				Msg:       "hello via thread-derived group",
 				Type:      messages.TypeInstruction,
-				Channel:   "web",
-				ThreadID:  threadID,
 			},
 		})
 	require.Equal(t, http.StatusOK, rec.Code, "message to agent should succeed: %s", rec.Body.String())
@@ -3169,10 +2356,18 @@ func TestAgentMessage_ThreadDerivedGroup_PrimaryAgentRegistered_AgentSender(t *t
 		Recipient:   "agent:" + targetAgent.Slug,
 		RecipientID: targetAgent.ID,
 		Msg:         "hello via thread-derived group, agent sender",
-		Channel:     "web",
-		ThreadID:    threadID,
 	}
-	reqBody, err := json.Marshal(MessageRequest{StructuredMessage: sm})
+	reqBody, err := json.Marshal(map[string]interface{}{
+		"structured_message": map[string]interface{}{
+			"version":   messages.Version,
+			"timestamp": time.Now().UTC().Format(time.RFC3339),
+			"type":      messages.TypeInstruction,
+			"sender":    "agent:" + senderAgent.Slug,
+			"recipient": "agent:" + targetAgent.Slug,
+			"msg":       "hello via thread-derived group, agent sender",
+			"thread_id": "thread-derived-topic-agent",
+		},
+	})
 	require.NoError(t, err)
 
 	req := httptest.NewRequest(http.MethodPost,
@@ -3186,22 +2381,13 @@ func TestAgentMessage_ThreadDerivedGroup_PrimaryAgentRegistered_AgentSender(t *t
 
 	rr := httptest.NewRecorder()
 	srv.handleAgentMessage(rr, req, targetAgent.ID)
-	require.Equal(t, http.StatusOK, rr.Code, "message to agent should succeed: %s", rr.Body.String())
+	// Under P5d, agent senders cannot send legacy thread_id on /agents/{id}/message.
+	require.Equal(t, http.StatusBadRequest, rr.Code, "legacy thread_id must be refused: %s", rr.Body.String())
+	require.Contains(t, rr.Body.String(), ErrCodeLegacyMessageField)
 
-	conv, err := s.GetConversationByExternalRef(ctx, "native", extRef)
-	require.NoError(t, err)
-	require.Equal(t, "group", conv.Kind)
-
-	parts, err := s.ListParticipants(ctx, conv.ID)
-	require.NoError(t, err)
-	var agentFound bool
-	for _, p := range parts {
-		if p.PrincipalKind == "agent" && p.PrincipalID == targetAgent.ID {
-			agentFound = true
-		}
-	}
-	require.True(t, agentFound,
-		"AC-11/G3: the primary agent dispatched into a thread-derived group (agent sender / ExecuteAgentDM fork) must become a participant")
+	_, err = s.GetConversationByExternalRef(ctx, "native", extRef)
+	require.ErrorIs(t, err, store.ErrNotFound)
+	_ = sm
 }
 
 // TestAgentMessage_ThreadDerivedGroup_PrimaryAgentRegistered_ManagedRuntime is
@@ -3238,13 +2424,14 @@ func TestAgentMessage_ThreadDerivedGroup_PrimaryAgentRegistered_ManagedRuntime(t
 	targetAgent.Runtime = ManagedRuntimePrefix + "stub"
 	require.NoError(t, s.UpdateAgent(ctx, targetAgent))
 
-	threadID := "thread-derived-topic-managed-runtime"
+	threadID := "spaces/test-space/threads/thread-derived-topic-managed-runtime"
 	extRef, err := messaging.ThreadConversationExternalRef(projectID, threadID)
 	require.NoError(t, err)
 
 	rec := doRequest(t, srv, http.MethodPost,
 		"/api/v1/projects/"+targetAgent.ProjectID+"/agents/"+targetAgent.Slug+"/message",
 		MessageRequest{
+			ThreadRef: threadID,
 			StructuredMessage: &messages.StructuredMessage{
 				Version:   messages.Version,
 				Timestamp: time.Now().UTC().Format(time.RFC3339),
@@ -3253,8 +2440,6 @@ func TestAgentMessage_ThreadDerivedGroup_PrimaryAgentRegistered_ManagedRuntime(t
 				Recipient: "agent:" + targetAgent.Slug,
 				Msg:       "hello via thread-derived group, managed runtime",
 				Type:      messages.TypeInstruction,
-				Channel:   "web",
-				ThreadID:  threadID,
 			},
 		})
 	require.Equal(t, http.StatusOK, rec.Code, "message to managed agent should succeed: %s", rec.Body.String())
@@ -3354,8 +2539,6 @@ func TestOutboundMessage_NativeGroupConvRef(t *testing.T) {
 		"native group conversation should have conv:<id> recipient")
 	require.Equal(t, nativeConv.ID, storedMsg.RecipientID,
 		"native group conversation should have conversationID as recipientID")
-	require.Empty(t, storedMsg.ThreadID,
-		"native group conversation should have no thread ID")
 }
 
 // TestOutboundMessage_LegacyGroupConvRef verifies that sending an agent
@@ -3433,8 +2616,6 @@ func TestOutboundMessage_LegacyGroupConvRef(t *testing.T) {
 		"legacy group conversation must have thread-key recipient")
 	require.Equal(t, threadID, storedMsg.RecipientID,
 		"legacy group conversation must have threadID as recipientID")
-	require.Equal(t, threadID, storedMsg.ThreadID,
-		"legacy group conversation must have threadID backfilled")
 
 	// Verify channel was derived from surface "native" → "web" (DEF-158).
 	require.Equal(t, "web", storedMsg.Channel,

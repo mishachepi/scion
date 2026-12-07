@@ -25,7 +25,9 @@ import (
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/entc"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/hubtestutil"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/stdlib"
@@ -68,17 +70,35 @@ func newPGSearchStore(t *testing.T) (WebChatStore, *sql.DB) {
 	_, err = db.ExecContext(ctx, "CREATE SCHEMA "+schema)
 	require.NoError(t, err)
 	t.Cleanup(func() { _, _ = db.Exec("DROP SCHEMA " + schema + " CASCADE") })
+	_, err = db.ExecContext(ctx, `CREATE TABLE conversations (
+    id               uuid PRIMARY KEY,
+    project_id       uuid,
+    kind             text NOT NULL DEFAULT 'group',
+    surface          text NOT NULL DEFAULT 'native',
+    external_ref     text NOT NULL DEFAULT '',
+    parent_ref       text NOT NULL DEFAULT '',
+    display_name     text NOT NULL DEFAULT '',
+    default_agent_id uuid,
+    drift_state      text NOT NULL DEFAULT 'active',
+    last_activity_at timestamptz,
+    last_message_seq bigint NOT NULL DEFAULT 0,
+    created_at       timestamptz,
+    deleted_at       timestamptz
+)`)
+	require.NoError(t, err)
 	_, err = db.ExecContext(ctx, `CREATE TABLE messages (
-    id           uuid PRIMARY KEY,
-    project_id   uuid NOT NULL,
-    created      timestamptz NOT NULL,
-    channel      text,
-    thread_id    text,
-    msg          text NOT NULL DEFAULT '',
-    sender       text,
-    sender_id    text,
-    recipient    text,
-    recipient_id text
+    id              uuid PRIMARY KEY,
+    project_id      uuid NOT NULL,
+    created         timestamptz NOT NULL,
+    channel         text,
+    thread_id       text,
+    conversation_id uuid,
+    type            text NOT NULL DEFAULT 'chat',
+    msg             text NOT NULL DEFAULT '',
+    sender          text,
+    sender_id       text,
+    recipient       text,
+    recipient_id    text
 )`)
 	require.NoError(t, err)
 	wcs := NewWebChatStore(db, "postgres")
@@ -86,10 +106,36 @@ func newPGSearchStore(t *testing.T) (WebChatStore, *sql.DB) {
 	return wcs, db
 }
 
+func pgSeedSearchConversation(t *testing.T, db *sql.DB, projectID, threadID string) any {
+	t.Helper()
+	if threadID == "" {
+		return nil
+	}
+	convID := uuid.NewSHA1(uuid.NameSpaceOID, []byte("search-test:"+threadID)).String()
+	if strings.HasPrefix(threadID, "dm:") {
+		_, err := db.Exec(`INSERT INTO conversations (id, project_id, kind, surface, external_ref, created_at)
+			VALUES ($1, $2, 'direct', 'native', $3, NOW()) ON CONFLICT (id) DO NOTHING`,
+			convID, projectID, threadID)
+		require.NoError(t, err)
+		return convID
+	}
+	extRef := "thread:" + projectID + ":" + threadID
+	_, err := db.Exec(`INSERT INTO conversations (id, project_id, kind, surface, external_ref, created_at)
+		VALUES ($1, $2, 'group', 'native', $3, NOW()) ON CONFLICT (id) DO NOTHING`,
+		convID, projectID, extRef)
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO webchat_topic (id, project_id, name, created_by, created_at, conversation_id)
+		VALUES ($1, $2, $3, 'test', NOW(), $4) ON CONFLICT (id) DO UPDATE SET conversation_id = COALESCE(webchat_topic.conversation_id, EXCLUDED.conversation_id)`,
+		threadID, projectID, "topic-"+threadID, convID)
+	require.NoError(t, err)
+	return convID
+}
+
 func pgInsertMessage(t *testing.T, db *sql.DB, id, projectID, threadID, msg string, at time.Time) {
 	t.Helper()
-	_, err := db.Exec(`INSERT INTO messages (id, project_id, created, channel, thread_id, msg, sender)
-		VALUES ($1, $2, $3, 'web', $4, $5, 'user:a')`, id, projectID, at, threadID, msg)
+	convID := pgSeedSearchConversation(t, db, projectID, threadID)
+	_, err := db.Exec(`INSERT INTO messages (id, project_id, created, channel, thread_id, conversation_id, msg, sender)
+		VALUES ($1, $2, $3, 'web', $4, $5, $6, 'user:a')`, id, projectID, at, threadID, convID, msg)
 	require.NoError(t, err)
 }
 
@@ -316,7 +362,7 @@ func TestChatSearchStoreTimeoutStopsStatement_Postgres(t *testing.T) {
 	for _, stmt := range []string{
 		`ALTER TABLE messages RENAME TO messages_base`,
 		`CREATE FUNCTION slow_text(t text) RETURNS text LANGUAGE plpgsql VOLATILE AS $$ BEGIN PERFORM pg_sleep(0.01); RETURN t; END $$`,
-		`CREATE VIEW messages AS SELECT id, project_id, created, channel, thread_id, slow_text(msg) AS msg, sender, sender_id, recipient, recipient_id FROM messages_base`,
+		`CREATE VIEW messages AS SELECT id, project_id, created, channel, thread_id, conversation_id, type, slow_text(msg) AS msg, sender, sender_id, recipient, recipient_id FROM messages_base`,
 	} {
 		_, err := db.ExecContext(ctx, stmt)
 		require.NoError(t, err, stmt)
@@ -345,4 +391,96 @@ func TestChatSearchStoreTimeoutStopsStatement_Postgres(t *testing.T) {
 		require.True(t, time.Now().Before(deadline), "%d backend(s) still running the search after it returned", active)
 		time.Sleep(50 * time.Millisecond)
 	}
+}
+
+// TestChatSearchTrigramIndex_Postgres verifies ptone/scion#7587 end-to-end with
+// PgWebChatStore.SearchChatMessages: EnsureChatSearchTrigramIndex creates a
+// valid GIN trigram index, Postgres uses it for a 3-character search term, and
+// 3+ character, <3 character, literal wildcard, and paginated searches all
+// return identical results with the index in place.
+func TestChatSearchTrigramIndex_Postgres(t *testing.T) {
+	wcs, db := newPGSearchStore(t)
+	ctx := context.Background()
+	proj := api.NewUUID()
+	base := time.Now().UTC()
+
+	// Seed enough web messages so the planner chooses the GIN trigram index
+	// over a sequential scan.
+	convID := pgSeedSearchConversation(t, db, proj, "topic-trgm")
+	_, err := db.ExecContext(ctx, `
+		INSERT INTO messages (id, project_id, created, channel, thread_id, conversation_id, type, msg, sender)
+		SELECT
+			gen_random_uuid(),
+			$1::uuid,
+			$2::timestamptz - (g || ' seconds')::interval,
+			'web',
+			'topic-trgm',
+			$3::uuid,
+			'chat',
+			'ordinary chatter message number ' || g || ' padding text',
+			'user:a'
+		FROM generate_series(1, 5000) g`, proj, base, convID)
+	require.NoError(t, err)
+
+	needleID := api.NewUUID()
+	shortID := api.NewUUID()
+	wildID := api.NewUUID()
+	pgInsertMessage(t, db, needleID, proj, "topic-trgm", "special xyz deployment note", base.Add(time.Second))
+	pgInsertMessage(t, db, shortID, proj, "topic-trgm", "two-char qz marker", base.Add(2*time.Second))
+	pgInsertMessage(t, db, wildID, proj, "topic-trgm", "discount 50% off_today", base.Add(3*time.Second))
+
+	status, err := entc.EnsureChatSearchTrigramIndex(ctx, db, "postgres", nil)
+	require.NoError(t, err)
+	assert.Equal(t, entc.TrigramIndexCreated, status)
+
+	// Flush GIN pending list and refresh stats so the planner sees the index.
+	_, err = db.ExecContext(ctx, `VACUUM ANALYZE messages`)
+	require.NoError(t, err)
+
+	// Confirm the index exists and is valid.
+	var valid bool
+	require.NoError(t, db.QueryRowContext(ctx, `
+		SELECT i.indisvalid
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		JOIN pg_index i ON i.indexrelid = c.oid
+		WHERE n.nspname = current_schema()
+		  AND c.relname = $1`, entc.ChatSearchTrigramIndexName).Scan(&valid))
+	assert.True(t, valid)
+
+	// Confirm EXPLAIN on the SearchChatMessages query shape uses the trigram
+	// index for a 3-character term.
+	rows, err := db.QueryContext(ctx, `
+		EXPLAIN (COSTS OFF)
+		SELECT m.id, m.project_id, COALESCE(t.id, CASE WHEN c.kind = 'direct' THEN c.external_ref ELSE '' END, ''), m.sender, m.msg, m.created
+		  FROM messages m
+		  LEFT JOIN webchat_message_ext x ON x.message_id = m.id::text
+		  LEFT JOIN conversations c ON c.id = m.conversation_id
+		  LEFT JOIN webchat_topic t ON (CASE WHEN lower(t.conversation_id) ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN lower(t.conversation_id)::uuid END) = m.conversation_id
+		 WHERE m.channel = 'web'
+		   AND m.type NOT IN ('reaction', 'reaction_notice')
+		   AND m.msg ILIKE '%' || 'xyz' || '%' ESCAPE '\'
+		   AND x.deleted_at IS NULL
+		   AND m.project_id = $1::uuid
+		 ORDER BY m.created DESC, m.id DESC
+		 LIMIT 51`, proj)
+	require.NoError(t, err)
+	defer func() { _ = rows.Close() }()
+	var planLines []string
+	for rows.Next() {
+		var line string
+		require.NoError(t, rows.Scan(&line))
+		planLines = append(planLines, line)
+	}
+	require.NoError(t, rows.Err())
+	plan := strings.Join(planLines, "\n")
+	assert.Contains(t, plan, entc.ChatSearchTrigramIndexName, "expected SearchChatMessages query to use %s; plan:\n%s", entc.ChatSearchTrigramIndexName, plan)
+
+	// Confirm SearchChatMessages returns exact results with the index in place:
+	// 3-character term, <3-character term, and literal wildcard terms.
+	assert.Equal(t, []string{needleID}, searchIDs(t, wcs, ChatSearchFilter{Query: "xyz", ProjectID: proj}))
+	assert.Equal(t, []string{needleID}, searchIDs(t, wcs, ChatSearchFilter{Query: "XYZ", ProjectID: proj}))
+	assert.Equal(t, []string{shortID}, searchIDs(t, wcs, ChatSearchFilter{Query: "qz", ProjectID: proj}))
+	assert.Equal(t, []string{wildID}, searchIDs(t, wcs, ChatSearchFilter{Query: "50%", ProjectID: proj}))
+	assert.Equal(t, []string{wildID}, searchIDs(t, wcs, ChatSearchFilter{Query: "off_today", ProjectID: proj}))
 }

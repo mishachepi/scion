@@ -151,8 +151,9 @@ func TestCredentialIssuingEndpoint_NonSessionCallersGetOneRefusal(t *testing.T) 
 	scopedUser := NewScopedUserIdentityWithBoundary(user, TokenBoundary{Kind: BoundaryKindHub}, []string{"agent:read"}, tid("tcr-wd"), ceiling)
 	federatedUser := NewFederatedUserIdentity("https://peer.test", tid("tcr-fed-user"), "fu@peer.test", "Fed User", "member", nil)
 	federatedService := NewFederatedServiceIdentity("https://peer.test", tid("tcr-fed-svc"), "sa@peer.test", nil)
-	hubDelivery := &hubDeliveryIdentity{agentID: tid("tcr-hd-agent"), projectID: projectID,
-		ancestry: []string{ownerID}, originUserID: ownerID, boundAgentID: tid("tcr-hd-agent")}
+	hubDelivery := newTestHubDeliveryIdentity(t, &store.Agent{
+		ID: tid("tcr-hd-agent"), ProjectID: projectID, Ancestry: []string{ownerID}, OwnerID: ownerID,
+	})
 	workloadDelegation := CredentialContext{Kind: CredentialKindWorkloadDelegation, Type: string(CredentialKindWorkloadDelegation)}
 	callers := []struct {
 		name     string
@@ -222,7 +223,7 @@ func TestCredentialIssuingEndpoint_VisitorAndDelegatedRefusedBeforeLookup(t *tes
 	srv, spy := credentialIssuingSpyServer(t, projectID, ownerID)
 
 	visitor := NewVisitorIdentity(ownerID, "https://issuer.test", "sub-1", "v@peer.test", "Visitor")
-	delegated := newDelegatedAgentIdentity(
+	delegated := NewDelegatedAgentIdentity(
 		&store.AgentDelegatedCredential{ID: tid("tcrv-cred")},
 		&store.AgentDelegationGrant{ID: tid("tcrv-grant"), AgentID: tid("tcrv-agent"), AgentProjectID: projectID,
 			IssuerUserID: ownerID, BoundaryKind: string(BoundaryKindHub)},

@@ -21,6 +21,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -151,23 +152,48 @@ const (
 )
 
 // invalidFilePathError reports that a request listed a resource file path
-// that is not canonical or is repeated. Its message names only the request
-// field, never the submitted value.
+// that is not canonical, is repeated, or conflicts with another path's
+// directory prefix. Its message names only the request field, never the
+// submitted value.
 type invalidFilePathError struct {
 	field     string
 	duplicate bool
+	conflict  bool
 }
 
 func (e *invalidFilePathError) Error() string {
 	if e.duplicate {
 		return e.field + " contains a duplicate path"
 	}
+	if e.conflict {
+		return e.field + " contains a path that conflicts with another path's directory prefix"
+	}
 	return e.field + " is not a canonical relative path"
 }
 
-// validateUploadFilePaths requires every requested upload path to be
-// canonical. It stops at the first invalid path.
+// tooManyFilesError reports that an upload or manifest request listed more
+// files than the allowed maximum (importMaxTreeFiles).
+type tooManyFilesError struct {
+	field string
+	count int
+	limit int
+}
+
+func (e *tooManyFilesError) Error() string {
+	return fmt.Sprintf("%s has too many files (%d; max %d)", e.field, e.count, e.limit)
+}
+
+func (e *tooManyFilesError) HTTPStatus() (int, string, string) {
+	return http.StatusBadRequest, ErrCodeValidationError, e.Error()
+}
+
+// validateUploadFilePaths requires the file count to stay within
+// importMaxTreeFiles and every requested upload path to be canonical. It stops
+// at the first invalid path.
 func validateUploadFilePaths(files []FileUploadRequest) error {
+	if len(files) > importMaxTreeFiles {
+		return &tooManyFilesError{field: "files", count: len(files), limit: importMaxTreeFiles}
+	}
 	for _, f := range files {
 		if !isCanonicalResourceFilePath(f.Path) {
 			return &invalidFilePathError{field: uploadFilePathField}
@@ -176,9 +202,14 @@ func validateUploadFilePaths(files []FileUploadRequest) error {
 	return nil
 }
 
-// validateManifestFilePaths requires every manifest path to be canonical and
-// listed once. It stops at the first invalid path.
+// validateManifestFilePaths requires the file count to stay within
+// importMaxTreeFiles and every manifest path to be canonical, listed once, and
+// free of file/directory prefix conflicts (e.g. "SKILL.md" and "SKILL.md/x").
+// It stops at the first invalid path.
 func validateManifestFilePaths(files []store.TemplateFile) error {
+	if len(files) > importMaxTreeFiles {
+		return &tooManyFilesError{field: "manifest.files", count: len(files), limit: importMaxTreeFiles}
+	}
 	seen := make(map[string]struct{}, len(files))
 	for _, f := range files {
 		if !isCanonicalResourceFilePath(f.Path) {
@@ -189,13 +220,33 @@ func validateManifestFilePaths(files []store.TemplateFile) error {
 		}
 		seen[f.Path] = struct{}{}
 	}
+	for _, f := range files {
+		for idx := strings.IndexByte(f.Path, '/'); idx != -1; {
+			if _, exists := seen[f.Path[:idx]]; exists {
+				return &invalidFilePathError{field: manifestFilePathField, conflict: true}
+			}
+			next := strings.IndexByte(f.Path[idx+1:], '/')
+			if next == -1 {
+				break
+			}
+			idx += 1 + next
+		}
+	}
 	return nil
 }
 
 // writeInvalidFilePathError writes a 400 validation_error response and
-// returns true if err is an *invalidFilePathError; otherwise it writes
-// nothing and returns false.
+// returns true if err is an *invalidFilePathError or *tooManyFilesError;
+// otherwise it writes nothing and returns false.
 func writeInvalidFilePathError(w http.ResponseWriter, err error) bool {
+	var tooManyErr *tooManyFilesError
+	if errors.As(err, &tooManyErr) {
+		ValidationError(w, tooManyErr.Error(), map[string]interface{}{
+			"field": tooManyErr.field,
+			"max":   tooManyErr.limit,
+		})
+		return true
+	}
 	var pathErr *invalidFilePathError
 	if !errors.As(err, &pathErr) {
 		return false
@@ -413,10 +464,73 @@ func generateDownloadURLs(ctx context.Context, stor storage.Storage, basePath, l
 //	<hubEndpoint>/api/v1/<resourceType>/<resourceID>/files/<filePath>
 //
 // with method PUT. The client's authenticated HTTP transport handles auth.
-// requestBaseURL derives the external base URL from the incoming HTTP
-// request (requestBaseURLWith with the hub's server.trusted_proxies).
-func (s *Server) requestBaseURL(r *http.Request) string {
-	return requestBaseURLWith(r, s.transportTrustedNets)
+// proxyBaseURL returns the base URL for Hub-proxied upload and download URLs
+// so the returned scheme and host match the Hub URL the caller actually used.
+// Starting from requestBaseURLWith (which honours X-Forwarded-Host and
+// X-Forwarded-Proto only when the immediate peer is in server.trusted_proxies),
+// it checks the Hub's configured candidate endpoints (AgentEndpoint,
+// HubEndpointForAgents, Public, Operator, InternalURL): if the effective
+// request host matches a candidate's host:port (normalising default ports
+// :443/:80), it returns that candidate's scheme with the exact request host
+// string (fixing TLS-terminating proxies that forward X-Forwarded-Proto: http
+// or omit server.trusted_proxies, while matching the client's exact-Host origin
+// check). Otherwise it returns the request-derived base URL, preserving
+// broker-rewritten internal and container-bridge endpoints.
+func (s *Server) proxyBaseURL(r *http.Request) string {
+	base := requestBaseURLWith(r, s.transportTrustedNets)
+	baseU, err := url.Parse(base)
+	reqHost := ""
+	if err == nil {
+		reqHost = strings.TrimSpace(baseU.Host)
+	}
+	if reqHost != "" {
+		endpoints := s.HubEndpoints()
+		candidates := []string{
+			s.config.AgentEndpoint,
+			s.HubEndpointFor(HubEndpointForAgents),
+			endpoints.Public,
+			endpoints.Operator,
+			s.config.InternalURL,
+		}
+		for _, raw := range candidates {
+			ep := strings.TrimRight(strings.TrimSpace(raw), "/")
+			if ep == "" {
+				continue
+			}
+			u, parseErr := url.Parse(ep)
+			if parseErr != nil || u.Scheme == "" || u.Host == "" {
+				continue
+			}
+			if endpointHostPortMatches(reqHost, u.Host, u.Scheme) {
+				return u.Scheme + "://" + reqHost + strings.TrimRight(u.Path, "/")
+			}
+		}
+	}
+	return base
+}
+
+func endpointHostPortMatches(reqHost, candHost, candScheme string) bool {
+	if strings.EqualFold(reqHost, candHost) {
+		return true
+	}
+	cHost, cPort := endpointSplitHostPort(candHost, candScheme)
+	reqH, reqP := endpointSplitHostPort(reqHost, candScheme)
+	return cHost != "" && strings.EqualFold(reqH, cHost) && reqP == cPort
+}
+
+func endpointSplitHostPort(hostport, defaultScheme string) (host, port string) {
+	if h, p, err := net.SplitHostPort(hostport); err == nil {
+		return h, p
+	}
+	host = strings.Trim(hostport, "[]")
+	switch strings.ToLower(defaultScheme) {
+	case "https":
+		return host, "443"
+	case "http":
+		return host, "80"
+	default:
+		return host, ""
+	}
 }
 
 // requestBaseURLWith derives the external base URL from r. X-Forwarded-Host

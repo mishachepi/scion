@@ -28,6 +28,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/permissions"
 	"github.com/GoogleCloudPlatform/scion/pkg/storage"
@@ -102,6 +103,9 @@ type TemplateFileWriteResponse struct {
 // before routing, but r.URL.Path is already percent-decoded by then, so an
 // encoded "..%2f" arrives here intact.
 func (s *Server) handleTemplateFiles(w http.ResponseWriter, r *http.Request, templateID, filePath string) {
+	if r.Method == http.MethodGet && !checkAgentReadScope(w, r) {
+		return
+	}
 	if filePath != "" {
 		if err := validateWorkspaceFilePath(filePath); err != nil {
 			BadRequest(w, "Invalid file path: "+err.Error())
@@ -122,12 +126,14 @@ func (s *Server) handleTemplateFiles(w http.ResponseWriter, r *http.Request, tem
 	// template record itself. A read denial reads as 404 (ptone/scion#1916),
 	// matching getTemplateV2; a write denial stays 403.
 	if r.Method == http.MethodGet {
-		if !s.authorizeTemplateReadRoute(w, r, template) {
+		if !s.authorizeTemplateReadRoute(w, r, template, filePath != "") {
 			return
 		}
 	} else if !requireTemplateProfileWriter(w, r, template) {
 		return
 	} else if !s.authorize(w, r, templateResource(template), catalogWriteAction(permissions.ResourceTemplate, template.Scope, ActionUpdate)) {
+		return
+	} else if refuseAppManaged(w, template.ManagedBy) {
 		return
 	}
 
@@ -301,6 +307,13 @@ func (s *Server) streamTemplateObject(w http.ResponseWriter, r *http.Request, st
 	}
 }
 
+// maxTemplateFileJSONBodySize bounds inline JSON template file write bodies at
+// 16 MiB (same class as maxAgentCreateBodySize). Larger files should use the
+// raw binary upload path.
+const maxTemplateFileJSONBodySize = 16 << 20
+
+const templateFileJSONTooLargeMsg = "request body exceeds the 16 MiB maximum size"
+
 // handleTemplateFileWrite writes content to a template file.
 // Supports two modes:
 //   - JSON body (Content-Type: application/json): existing behavior with TemplateFileWriteRequest
@@ -324,8 +337,7 @@ func (s *Server) handleTemplateFileWrite(w http.ResponseWriter, r *http.Request,
 	}
 
 	var req TemplateFileWriteRequest
-	if err := readJSON(r, &req); err != nil {
-		BadRequest(w, "Invalid request body: "+err.Error())
+	if !decodeJSONWithLimit(w, r, maxTemplateFileJSONBodySize, templateFileJSONTooLargeMsg, &req) {
 		return
 	}
 
@@ -453,13 +465,12 @@ func (s *Server) handleTemplateFileUpload(w http.ResponseWriter, r *http.Request
 	}
 
 	// Apply total request body size limit
-	r.Body = http.MaxBytesReader(w, r.Body, maxUploadTotalSize)
+	r.Body = http.MaxBytesReader(w, r.Body, s.workspaceBodyLimit())
 
 	cleanup, err := parseMultipartUpload(r, s.uploadFormMaxMemory())
 	defer cleanup()
 	if err != nil {
-		if err.Error() == "http: request body too large" {
-			BadRequest(w, "Request body exceeds 100MB limit")
+		if writeWorkspaceBodyTooLarge(w, err) {
 			return
 		}
 		BadRequest(w, "Invalid multipart form: "+err.Error())
@@ -596,14 +607,12 @@ func (s *Server) handleTemplateFileDelete(w http.ResponseWriter, r *http.Request
 }
 
 // refuseInvalidTemplateAgentConfig pre-checks whether applying updates to tmpl
-// changes its effective agent config file to invalid content. When
-// hub.template_config_validation is enabled, it writes 422 invalid_agent_config
-// and returns true before any blob is written. When the experiment is off, it
-// returns false and lets commitTemplateFiles log the warning once.
+// changes its effective agent config file to invalid content before any blob is
+// written. Broker start preflight violations are always refused with 422
+// invalid_agent_config; schema-only violations are refused here when
+// hub.template_config_validation is enabled and otherwise left for
+// commitTemplateFiles to log once.
 func (s *Server) refuseInvalidTemplateAgentConfig(ctx context.Context, w http.ResponseWriter, tmpl *store.Template, updates map[string][]byte) bool {
-	if !s.experimentEnabled(experiments.TemplateConfigValidation) {
-		return false
-	}
 	next := tmpl.Files
 	for p, data := range updates {
 		sum := sha256.Sum256(data)
@@ -622,6 +631,18 @@ func (s *Server) refuseInvalidTemplateAgentConfig(ctx context.Context, w http.Re
 	}
 	data, inBatch := updates[nextEff.Path]
 	if !inBatch {
+		return false
+	}
+	if !s.experimentEnabled(experiments.TemplateConfigValidation) {
+		preflightFindings, preflightErr := config.ValidateTemplatePreflightBytes(nextEff.Path, data)
+		if preflightErr == nil && len(preflightFindings) > 0 {
+			writeTemplateCommitError(w, &invalidAgentConfigError{
+				templateName: tmpl.Name,
+				fileName:     nextEff.Path,
+				findings:     preflightFindings,
+			})
+			return true
+		}
 		return false
 	}
 	if err := s.validateTemplateAgentConfigBytes(ctx, tmpl.Name, nextEff.Path, data); err != nil {

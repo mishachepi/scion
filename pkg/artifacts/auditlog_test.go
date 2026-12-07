@@ -470,23 +470,26 @@ func TestDecisionLogNeverLeaks(t *testing.T) {
 func TestRouteTemplate(t *testing.T) {
 	id := "11111111-2222-4333-8444-555555555555"
 	for target, want := range map[string]string{
-		"/api/v1/artifacts":                                      "/api/v1/artifacts",
-		"/api/v1/artifacts?name=a.md":                            "/api/v1/artifacts",
-		"/api/v1/artifacts/" + id:                                "/api/v1/artifacts/{id}",
-		"/api/v1/artifacts/" + id + "/files/secret/name.md":      "/api/v1/artifacts/{id}/files/{path}",
-		"/api/v1/artifacts/" + id + "/grants":                    "/api/v1/artifacts/{id}/grants",
-		"/api/v1/artifacts/" + id + "/grants/g-1":                "/api/v1/artifacts/{id}/grants/{grantId}",
-		"/api/v1/artifacts/" + id + "/links":                     "/api/v1/artifacts/{id}/links",
-		"/api/v1/artifacts/" + id + "/links/l-1":                 "/api/v1/artifacts/{id}/links/{linkId}",
-		"/api/v1/artifacts/" + id + "/versions":                  "/api/v1/artifacts/{id}/versions",
-		"/api/v1/artifacts/" + id + "/versions/3":                "/api/v1/artifacts/{id}/versions/{seq}",
-		"/api/v1/artifacts/" + id + "/versions/3/finalize":       "/api/v1/artifacts/{id}/versions/{seq}/finalize",
-		"/api/v1/artifacts/" + id + "/versions/3/view":           "/api/v1/artifacts/{id}/versions/{seq}/view",
-		"/api/v1/artifacts/" + id + "/versions/3/archive":        "/api/v1/artifacts/{id}/versions/{seq}/archive",
-		"/api/v1/artifacts/" + id + "/versions/3/files/a/b.png":  "/api/v1/artifacts/{id}/versions/{seq}/files/{path}",
-		"/api/v1/artifacts/" + id + "/versions/3/secret-segment": "/api/v1/artifacts/{id}/unknown",
-		"/api/v1/artifacts/shared/TOKEN-SECRET/files/x.md":       "/api/v1/artifacts/shared/{token}",
-		"/api/v1/artifacts/view/CAP-SECRET/x.html":               "/api/v1/artifacts/view/{capability}",
+		"/api/v1/artifacts":                                         "/api/v1/artifacts",
+		"/api/v1/artifacts?name=a.md":                               "/api/v1/artifacts",
+		"/api/v1/artifacts/" + id:                                   "/api/v1/artifacts/{id}",
+		"/api/v1/artifacts/" + id + "/files/secret/name.md":         "/api/v1/artifacts/{id}/files/{path}",
+		"/api/v1/artifacts/" + id + "/grants":                       "/api/v1/artifacts/{id}/grants",
+		"/api/v1/artifacts/" + id + "/grants/g-1":                   "/api/v1/artifacts/{id}/grants/{grantId}",
+		"/api/v1/artifacts/" + id + "/links":                        "/api/v1/artifacts/{id}/links",
+		"/api/v1/artifacts/" + id + "/links/l-1":                    "/api/v1/artifacts/{id}/links/{linkId}",
+		"/api/v1/artifacts/" + id + "/review-requests":              "/api/v1/artifacts/{id}/review-requests",
+		"/api/v1/artifacts/" + id + "/review-requests/r-1/withdraw": "/api/v1/artifacts/{id}/review-requests/{rid}/withdraw",
+		"/api/v1/artifacts/" + id + "/review-request/dismiss":       "/api/v1/artifacts/{id}/review-request/dismiss",
+		"/api/v1/artifacts/" + id + "/versions":                     "/api/v1/artifacts/{id}/versions",
+		"/api/v1/artifacts/" + id + "/versions/3":                   "/api/v1/artifacts/{id}/versions/{seq}",
+		"/api/v1/artifacts/" + id + "/versions/3/finalize":          "/api/v1/artifacts/{id}/versions/{seq}/finalize",
+		"/api/v1/artifacts/" + id + "/versions/3/view":              "/api/v1/artifacts/{id}/versions/{seq}/view",
+		"/api/v1/artifacts/" + id + "/versions/3/archive":           "/api/v1/artifacts/{id}/versions/{seq}/archive",
+		"/api/v1/artifacts/" + id + "/versions/3/files/a/b.png":     "/api/v1/artifacts/{id}/versions/{seq}/files/{path}",
+		"/api/v1/artifacts/" + id + "/versions/3/secret-segment":    "/api/v1/artifacts/{id}/unknown",
+		"/api/v1/artifacts/shared/TOKEN-SECRET/files/x.md":          "/api/v1/artifacts/shared/{token}",
+		"/api/v1/artifacts/view/CAP-SECRET/x.html":                  "/api/v1/artifacts/view/{capability}",
 		"/elsewhere/x": "unknown",
 	} {
 		r := httptest.NewRequest(http.MethodGet, target, nil)
@@ -566,7 +569,7 @@ func TestMaintenanceLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.take(t)
-	n, err := SweepExpired(ctx, f.store, time.Now(), 10, l)
+	n, err := SweepExpired(ctx, f.store, nil, time.Now(), 10, l)
 	if err != nil || n != 1 {
 		t.Fatalf("SweepExpired = %d, %v", n, err)
 	}
@@ -579,7 +582,7 @@ func TestMaintenanceLog(t *testing.T) {
 		logKeyPrincipalID: AuthorityRetention, logKeyAuthority: AuthorityRetention,
 	})
 	checkEntry(t, "retention pass", entries[1], "INFO", map[string]any{logKeyAction: logActionRetentionPass, logKeyCount: 1.0})
-	if n, _ := SweepExpired(ctx, f.store, time.Now(), 10, l); n != 0 {
+	if n, _ := SweepExpired(ctx, f.store, nil, time.Now(), 10, l); n != 0 {
 		t.Fatalf("second sweep = %d", n)
 	}
 	if entries, raw := c.take(t); len(entries) != 0 {
@@ -631,15 +634,20 @@ type failingStore struct{ Store }
 
 var errStoreDown = errors.New("store down")
 
-func (failingStore) CreatePublished(context.Context, *Artifact, *Version, []File, []Grant) error {
+func (failingStore) CreatePublished(context.Context, *Artifact, *Version, []File, []Grant, ...*PublishExpiry) error {
 	return errStoreDown
 }
-func (failingStore) CreatePending(context.Context, *Artifact, *Version, []File, []Grant) error {
+func (failingStore) CreatePending(context.Context, *Artifact, *Version, []File, []Grant, ...*PublishExpiry) error {
 	return errStoreDown
 }
-func (failingStore) CreateVersion(context.Context, *Version, []File, int) error { return errStoreDown }
+func (failingStore) CreateVersion(context.Context, *Version, []File, int, ...*PublishExpiry) error {
+	return errStoreDown
+}
 func (failingStore) FinalizeVersion(context.Context, string, int, time.Time, []File, int) (*Artifact, error) {
 	return nil, errStoreDown
+}
+func (failingStore) FinalizeVersionWithEffects(context.Context, string, int, time.Time, []File, int) (*Artifact, FinalizeEffects, error) {
+	return nil, FinalizeEffects{}, errStoreDown
 }
 
 // TestDecisionLogVersionFailed: a version that could not be recorded or
@@ -854,8 +862,8 @@ func TestDecisionLogGrantRemovalReadOnlyWhenWritten(t *testing.T) {
 // partway would.
 type sweepFailStore struct{ Store }
 
-func (sweepFailStore) SweepExpired(context.Context, time.Time, int) ([]ArtifactRef, error) {
-	return []ArtifactRef{{ID: "a-swept", ScopeRef: "project-1"}}, errStoreDown
+func (sweepFailStore) SweepExpired(context.Context, time.Time, int) ([]SweptArtifact, error) {
+	return []SweptArtifact{{ArtifactRef: ArtifactRef{ID: "a-swept", ScopeRef: "project-1"}}}, errStoreDown
 }
 
 // TestMaintenanceLogSweepFailure: a sweep that fails partway logs what it
@@ -864,7 +872,7 @@ func TestMaintenanceLogSweepFailure(t *testing.T) {
 	f := newFixture(t, false)
 	c := &logCapture{}
 	l := slog.New(slog.NewJSONHandler(c, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	n, err := SweepExpired(context.Background(), sweepFailStore{f.store}, time.Now(), 10, l)
+	n, err := SweepExpired(context.Background(), sweepFailStore{f.store}, nil, time.Now(), 10, l)
 	if n != 1 || err == nil {
 		t.Fatalf("SweepExpired = %d, %v; want 1 and the error", n, err)
 	}
@@ -897,7 +905,7 @@ func TestDecisionLogVersionsThroughGrants(t *testing.T) {
 // sweepFailFirstStore fails before deleting anything.
 type sweepFailFirstStore struct{ Store }
 
-func (sweepFailFirstStore) SweepExpired(context.Context, time.Time, int) ([]ArtifactRef, error) {
+func (sweepFailFirstStore) SweepExpired(context.Context, time.Time, int) ([]SweptArtifact, error) {
 	return nil, errStoreDown
 }
 
@@ -907,7 +915,7 @@ func TestMaintenanceLogSweepFailsFirst(t *testing.T) {
 	f := newFixture(t, false)
 	c := &logCapture{}
 	l := slog.New(slog.NewJSONHandler(c, nil))
-	if n, err := SweepExpired(context.Background(), sweepFailFirstStore{f.store}, time.Now(), 10, l); n != 0 || err == nil {
+	if n, err := SweepExpired(context.Background(), sweepFailFirstStore{f.store}, nil, time.Now(), 10, l); n != 0 || err == nil {
 		t.Fatalf("SweepExpired = %d, %v; want 0 and the error", n, err)
 	}
 	entries, _ := c.take(t)

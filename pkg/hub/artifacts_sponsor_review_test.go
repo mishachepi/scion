@@ -146,11 +146,11 @@ func TestArtifactHostSponsorReadsHomeChecks(t *testing.T) {
 	// local-development authority on (positive control) and off.
 	_, err = f.s.GetUser(ctx, DevUserID)
 	require.NoError(t, err, "the test server seeds the dev user")
-	f.srv.authzService.setDevLocalAuthorityEnabled(true)
+	f.srv.setDevLocalAuthorityEnabled(true)
 	ok, err = host.sponsorReadsHomeThroughRole(ctx, DevUserID, f.home)
 	require.NoError(t, err)
 	require.True(t, ok, "control: the dev user with local-development authority on reads home")
-	f.srv.authzService.setDevLocalAuthorityEnabled(false)
+	f.srv.setDevLocalAuthorityEnabled(false)
 	ok, err = host.sponsorReadsHomeThroughRole(ctx, DevUserID, f.home)
 	require.NoError(t, err)
 	assert.False(t, ok, "the dev user with local-development authority off")
@@ -329,7 +329,7 @@ func TestArtifactHostSponsorHomeMustExist(t *testing.T) {
 	ctx := context.Background()
 	_, err := f.s.GetUser(ctx, DevUserID)
 	require.NoError(t, err, "the test server seeds the dev user")
-	f.srv.authzService.setDevLocalAuthorityEnabled(true)
+	f.srv.setDevLocalAuthorityEnabled(true)
 	missing := tid("sr-never-created")
 
 	// The system role alone admits the missing id: CheckAccess allows it.
@@ -508,10 +508,10 @@ func TestArtifactSponsorReviewAutomaticFormOnHub(t *testing.T) {
 	require.True(t, homeRead().Allowed, "control without the fault: CheckAccess allows the home read")
 	require.True(t, host.Authorize(asDelegator, f.home, artifacts.PermissionRead), "control without the fault: Authorize allows")
 
-	orig := f.srv.authzService.store
+	orig := f.srv.authzService.Store()
 	fault := &principalBindingFaultStore{Store: orig, userID: f.delegator}
-	f.srv.authzService.store = fault
-	t.Cleanup(func() { f.srv.authzService.store = orig })
+	f.srv.setTestAuthzStore(fault)
+	t.Cleanup(func() { f.srv.setTestAuthzStore(orig) })
 	decision := homeRead()
 	require.Positive(t, fault.firedCount(), "the fault fired")
 	require.False(t, decision.Allowed, "under the fault: CheckAccess denies")
@@ -522,7 +522,7 @@ func TestArtifactSponsorReviewAutomaticFormOnHub(t *testing.T) {
 	// missing one before any write decision.
 	assert.Equal(t, http.StatusNotFound, review(), "role lookup fault: the review is refused (the read fails closed)")
 
-	f.srv.authzService.store = orig
+	f.srv.setTestAuthzStore(orig)
 	assert.True(t, host.Authorize(asDelegator, f.home, artifacts.PermissionRead), "control: fault cleared, Authorize allows")
 	assert.Equal(t, http.StatusCreated, review(), "control: fault cleared")
 

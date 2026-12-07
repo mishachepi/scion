@@ -574,7 +574,7 @@ func TestCPMAcceptance_AC3_MessageLength_ExceedsStructured(t *testing.T) {
 	rr := accPostMessage(t, f,
 		accAgentIdentity(f.hubAgentA.ID, f.projectA, f.hubAgentA.Ancestry),
 		f.projectAgentA, longMsg, false)
-	// The structured message path validates via ValidateLegacyMessage.
+	// The structured message path validates via ValidateStructured.
 	assert.NotEqual(t, http.StatusOK, rr.Code, "overlength message via structured path should be denied")
 }
 
@@ -925,7 +925,7 @@ func TestCPMAcceptance_Wake_ErrorAgent_Denied(t *testing.T) {
 }
 
 func TestCPMAcceptance_NoWake_SuspendedAgent_Denied(t *testing.T) {
-	// Message without wake to a suspended agent should return conflict.
+	// Message without wake to a suspended agent queues for resume (ptone/scion#8363).
 	f := acceptanceSetup(t)
 	ctx := context.Background()
 
@@ -936,7 +936,14 @@ func TestCPMAcceptance_NoWake_SuspendedAgent_Denied(t *testing.T) {
 	rr := accPostMessage(t, f,
 		NewAuthenticatedUser(f.ownerB.ID, f.ownerB.Email, f.ownerB.DisplayName, "member", "cli"),
 		f.hubAgentB, "no-wake-suspended", false)
-	assert.Equal(t, http.StatusConflict, rr.Code, "message to suspended agent without wake: %s", rr.Body.String())
+	require.Equal(t, http.StatusOK, rr.Code, "message to suspended agent without wake: %s", rr.Body.String())
+	var resp MessageDeliveryResponse
+	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &resp))
+	assert.True(t, resp.Held)
+	stored, err := f.store.GetMessage(ctx, resp.MessageID)
+	require.NoError(t, err)
+	assert.Equal(t, store.MessageDispatchAwaitingSession, stored.DispatchState)
+	assert.Equal(t, store.MessageHoldKindSuspended, stored.HoldKind)
 }
 
 // =============================================================================
@@ -1084,10 +1091,10 @@ func TestCPMAcceptance_InvalidDMKey_Denied(t *testing.T) {
 	// A malformed DM key in thread_id should be rejected.
 	f := acceptanceSetup(t)
 
-	body, _ := json.Marshal(OutboundMessageRequest{
-		Recipient: "user:" + f.ownerA.Email,
-		Msg:       "bad dm key",
-		ThreadID:  "dm:invalid-format",
+	body, _ := json.Marshal(map[string]any{
+		"recipient": "user:" + f.ownerA.Email,
+		"msg":       "bad dm key",
+		"thread_id": "dm:invalid-format",
 	})
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/agents/"+f.hubAgentA.ID+"/outbound-message", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
@@ -1143,7 +1150,7 @@ func TestCPMAcceptance_AC1_ModeMatrix_AllPairs(t *testing.T) {
 		Slug:        "acc-lineage-a",
 		Name:        "LineageAgentA",
 		ProjectID:   f.projectA,
-		MessageMode: store.MessageModeLineage,
+		MessageMode: store.MessageModeOwner,
 		Ancestry:    []string{f.ownerA.ID},
 		Phase:       "running",
 		Created:     time.Now(),
@@ -1154,7 +1161,7 @@ func TestCPMAcceptance_AC1_ModeMatrix_AllPairs(t *testing.T) {
 		Slug:        "acc-branch-a",
 		Name:        "BranchAgentA",
 		ProjectID:   f.projectA,
-		MessageMode: store.MessageModeBranch,
+		MessageMode: store.MessageModeDirect,
 		Ancestry:    []string{f.ownerA.ID},
 		Phase:       "running",
 		Created:     time.Now(),
@@ -1163,8 +1170,8 @@ func TestCPMAcceptance_AC1_ModeMatrix_AllPairs(t *testing.T) {
 	require.NoError(t, f.store.CreateAgent(ctx, lineageAgent))
 	require.NoError(t, f.store.CreateAgent(ctx, branchAgent))
 
-	modes[store.MessageModeLineage] = lineageAgent
-	modes[store.MessageModeBranch] = branchAgent
+	modes[store.MessageModeOwner] = lineageAgent
+	modes[store.MessageModeDirect] = branchAgent
 
 	type modeResult struct {
 		sender, target string
@@ -1174,32 +1181,32 @@ func TestCPMAcceptance_AC1_ModeMatrix_AllPairs(t *testing.T) {
 	expected := []modeResult{
 		// none sender: all denied
 		{store.MessageModeNone, store.MessageModeNone, false},
-		{store.MessageModeNone, store.MessageModeLineage, false},
-		{store.MessageModeNone, store.MessageModeBranch, false},
+		{store.MessageModeNone, store.MessageModeOwner, false},
+		{store.MessageModeNone, store.MessageModeDirect, false},
 		{store.MessageModeNone, store.MessageModeProject, false},
 		{store.MessageModeNone, store.MessageModeHub, false},
 		// lineage sender: all denied (no agent-to-agent edges)
-		{store.MessageModeLineage, store.MessageModeNone, false},
-		{store.MessageModeLineage, store.MessageModeLineage, false},
-		{store.MessageModeLineage, store.MessageModeBranch, false},
-		{store.MessageModeLineage, store.MessageModeProject, false},
-		{store.MessageModeLineage, store.MessageModeHub, false},
+		{store.MessageModeOwner, store.MessageModeNone, false},
+		{store.MessageModeOwner, store.MessageModeOwner, false},
+		{store.MessageModeOwner, store.MessageModeDirect, false},
+		{store.MessageModeOwner, store.MessageModeProject, false},
+		{store.MessageModeOwner, store.MessageModeHub, false},
 		// branch sender: all denied (no parent/child in test)
-		{store.MessageModeBranch, store.MessageModeNone, false},
-		{store.MessageModeBranch, store.MessageModeLineage, false},
-		{store.MessageModeBranch, store.MessageModeBranch, false},
-		{store.MessageModeBranch, store.MessageModeProject, false},
-		{store.MessageModeBranch, store.MessageModeHub, false},
+		{store.MessageModeDirect, store.MessageModeNone, false},
+		{store.MessageModeDirect, store.MessageModeOwner, false},
+		{store.MessageModeDirect, store.MessageModeDirect, false},
+		{store.MessageModeDirect, store.MessageModeProject, false},
+		{store.MessageModeDirect, store.MessageModeHub, false},
 		// project sender: none/lineage/branch denied; project and hub allowed
 		{store.MessageModeProject, store.MessageModeNone, false},
-		{store.MessageModeProject, store.MessageModeLineage, false},
-		{store.MessageModeProject, store.MessageModeBranch, false},
+		{store.MessageModeProject, store.MessageModeOwner, false},
+		{store.MessageModeProject, store.MessageModeDirect, false},
 		{store.MessageModeProject, store.MessageModeProject, true},
 		{store.MessageModeProject, store.MessageModeHub, true},
 		// hub sender: none/lineage/branch denied; project and hub allowed
 		{store.MessageModeHub, store.MessageModeNone, false},
-		{store.MessageModeHub, store.MessageModeLineage, false},
-		{store.MessageModeHub, store.MessageModeBranch, false},
+		{store.MessageModeHub, store.MessageModeOwner, false},
+		{store.MessageModeHub, store.MessageModeDirect, false},
 		{store.MessageModeHub, store.MessageModeProject, true},
 		{store.MessageModeHub, store.MessageModeHub, true},
 	}

@@ -8,7 +8,7 @@ An **artifact** is a file or a folder that you or an agent publish to the Hub. I
 This guide walks through the common tasks. For every flag, limit, status code and API route, see the [Artifacts reference](/scion/reference/artifacts/).
 
 :::caution[Experimental]
-Artifacts are behind the `hub.artifacts` [experiment](/scion/reference/experiments/), which is off by default. While the experiment is off, the web UI shows no artifact pages, every `scion artifact` command fails, and messages sent with `--artifact` lose their references. See [The artifacts experiment is off](#the-artifacts-experiment-is-off).
+Artifacts are behind the `hub.artifacts` [experiment](/scion/reference/experiments/), which is on by default. While the experiment is off, the web UI shows no artifact pages, every `scion artifact` command fails, and messages sent with `--artifact` lose their references. See [The artifacts experiment is off](#the-artifacts-experiment-is-off).
 :::
 
 ## Who does what
@@ -126,7 +126,7 @@ scion artifact get scion://artifact/5f1c2d3e-...@2 --out ./design-v2/
 
 ### Web
 
-The **Artifacts** item in the sidebar (under *Management*) lists the artifacts you own, those shared with you and those published in your projects. Search by title or key, or narrow the list with *Review pending*, *Owned by me* and *Shared with me*. A project's **Artifacts** view lists the artifacts of that one project, including those other projects shared with it.
+The **Artifacts** item in the sidebar (under *Management*) lists the artifacts you own, those shared with you and those published in your projects. Search by title or key, or narrow the list with *Review on latest*, *Owned by me* and *Shared with me*. A project's **Artifacts** view lists the artifacts of that one project, including those other projects shared with it.
 
 Opening an artifact shows its page with three tabs:
 
@@ -144,7 +144,7 @@ An artifact whose entry file is HTML, such as a single page or a small site publ
 - **Scripts run, isolated.** The page's scripts run in an isolated origin with no access to the Hub page around it, your session or the Hub API. They cannot make network requests, open windows, submit forms or navigate away.
 - **Keep every asset in the bundle.** Images, styles, scripts and fonts load only from the bundle's own files. Images referenced by absolute `http(s)` URL do not load; the publish prints a warning, and the viewer shows one above the frame.
 - **The view expires.** A view lasts 30 minutes. After that the page says so and offers **Reload view**. **Full screen** and **Open in new tab** are on the bar above the frame.
-- **The view URL works without signing in.** Anyone holding the URL behind **Open in new tab** can open that version until the view expires, and it cannot be revoked. Treat it as a temporary access URL: do not paste it into chat or tickets; share the `scion://artifact/` reference instead. When a Hub administrator configures a separate content host (`server.hub.content_url`; see [`server.hub.content_url`: the content host](/scion/reference/admin-settings/#serverhubcontent_url-the-content-host) and [Content Host](/scion/reference/security/#6-content-host)), share links and the HTML artifact views opened from them are served on that content host with ambient credentials stripped.
+- **The view URL works without signing in.** Anyone holding the URL behind **Open in new tab** can open that version until the view expires, and it cannot be revoked. Treat it as a temporary access URL: do not paste it into chat or tickets; share the `scion://artifact/` reference instead. When a Hub administrator configures a separate content host (`server.hub.content_url`; see [`server.hub.content_url`: the content host](/scion/reference/admin-settings/#serverhubcontent_url-the-content-host) and [Content Host](/scion/reference/security/#6-content-host)), share links and the HTML artifact views opened from them are served on that content host with ambient credentials stripped. Same-host mode remains supported without a content host; see [Trust-Model Guidance and Origin Separation](/scion/reference/security/#62-trust-model-guidance-and-origin-separation) for when a separate origin is recommended.
 
 Markdown artifacts are different. Their preview runs no scripts: HTML written in the Markdown is shown as plain text, and links open in a new tab. When you publish a Markdown artifact, the Hub fetches the remote images it references and serves copies from then on. Images that could not be fetched show a placeholder instead.
 
@@ -166,14 +166,14 @@ On the current version of a Markdown artifact, choose **Review**. An editor open
 
 :::note[Graphical review editor (experimental)]
 When the `web.artifact_review_editor` [experiment](/scion/reference/experiments/) is on (in addition to `hub.artifacts`), **Review** opens a graphical review editor with a **Graphical** and **Source** view toggle:
-- In **Graphical** view (**Track changes** is always on), you edit the rendered document directly — including prose inside paragraphs, headings, blockquotes, list items, and table cells — and typing, deleting, and replacing text are recorded inline as CriticMarkup suggestions, while **Comment** (`Ctrl+Alt+M` or `Cmd+Alt+M`) adds a note on the selection (`Enter` edits a comment you added in this review; comments from earlier reviews are read-only). Unedited list items, table rows, bullet markers, list numbering, alignment colons, and cell padding stay byte-for-byte as written.
+- In **Graphical** view (**Track changes** is always on), you edit the rendered document directly — including prose inside paragraphs, headings, blockquotes, list items, and table cells — and typing, deleting, and replacing text are recorded inline as CriticMarkup suggestions, while **Comment** (`Ctrl+Alt+M` or `Cmd+Alt+M`) adds a note on the selection (`Enter` edits a comment you added in this review; comments from earlier reviews are read-only). Placing the cursor inside a followable link (by click, touch, or keyboard) shows a link card with the resolved address and an **Open** button (`Tab` moves focus to **Open**, `Escape` dismisses the card, and `Ctrl+Enter` or `Cmd+Enter` opens the link directly). Unedited list items, table rows, bullet markers, list numbering, alignment colons, and cell padding stay byte-for-byte as written.
 - Structural changes that cannot be recorded in the graphical view — formatting, adding or removing list items or table rows/columns, code blocks, paragraph breaks, multi-paragraph paste, or edits that would alter CriticMarkup token pairing or move an earlier comment — show a hint to switch to **Source** view.
 - **Large documents**: Markdown documents over **200 KB** (`200,000` UTF-8 bytes) or **4,000** top-level blocks open directly in **Source** view with a notice ("This document is large, so it opened in the Source view."), though you can still switch to **Graphical** view after confirming a prompt. Documents over **500 KB** (`500,000` bytes) or **10,000** top-level blocks open in **Source** view with the **Graphical** toggle disabled ("Too large for the graphical view.").
 - **Source** view uses the CriticMarkup source editor and toolbar (**Comment**, **Suggest**, **Insert**, **Delete**). Suggestions you made in the graphical view become read-only in the graphical view after you switch to **Source**, though you can still edit them in **Source**. Undo history is kept per view and resets when you switch, and your last chosen view is remembered in the browser.
 - Every save goes through the same review publish and Hub checks whether or not `web.artifact_review_editor` is on.
 :::
 
-While a review is the current version, the artifact shows a *Review pending* badge (also in the Artifacts list), and a banner names the reviewer and counts the marks. On a review, the preview's **Marks · Clean · Accepted** switch shows the marks, the text with every mark rejected, or the text with every mark accepted.
+While a review is the current version, the artifact shows a *Review on latest* badge (also in the Artifacts list), and a banner names the reviewer and counts the marks. On a review, the preview's **Marks · Clean · Accepted** switch shows the marks, the text with every mark rejected, or the text with every mark accepted.
 
 **Review** is shown to people who may publish versions of the artifact and to people given review access (see [Share an artifact](#share-an-artifact)). Use **Edit** for a plain edit instead of a review.
 
@@ -184,7 +184,7 @@ When the `hub.artifacts_review_drafts` [experiment](/scion/reference/experiments
 - **Saving and submitting:** The review footer shows **Cancel**, **Save Draft**, and **Submit Review** (replacing **Save review**). **Save Draft** saves immediately and resets the autosave timer; it works even before you add any marks or while text outside marks has changed. **Submit Review** publishes your review version as usual (requiring at least one mark and no unmarked edits) and deletes your saved draft on success. **Cancel** leaves Review mode immediately when there are no unsaved changes (keeping your saved draft); when you have unsaved changes, it asks whether to **Save draft and close**, **Discard changes** (reverts to the last saved draft without deleting it), or go **Back to review**.
 - **Autosave and status line:** A status line at the top of the review editor shows `Unsaved changes`, `Saving…`, `Draft saved HH:MM` (in your local time), or a warning if a save could not complete (`Not saved: retrying`, `Changed on another device or tab`, size or count limits, or lost review access, with a **Download** button when a draft cannot be saved). Nothing is saved until you make a change. Your first change starts a 30-second autosave timer (typing does not reset it), and switching away from the tab also triggers a save (for drafts up to 60 KiB). Leaving the page while changes are unsaved triggers a browser warning. If the same draft was saved in another tab or device, autosave pauses and asks whether to **Load the newer draft**, **Keep this one**, or **Download this one**.
 - **Resuming, discarding, and newer versions:** While you have a saved draft, a private **Draft** badge appears beside the header action button (which changes from **Review** to **Resume draft**), in the header **Version** menu, and on the drafted version's row in the **History** tab. Entering Review mode resumes your saved draft directly; in the graphical view, resumed suggestions are read-only, though they can still be edited in **Source** view. To start over instead, choose **Discard draft** from the **Draft** badge menu or the **Version** menu. If a newer version was published while you had a draft, resuming opens a dialog offering **Move my review to vN** (opens Review mode on the current version with your earlier text kept read-only alongside it; nothing is overwritten until you edit), **Download draft**, or **Discard draft**.
-- **Privacy and retention:** Review drafts are strictly private to you — the artifact owner, project admins, and other reviewers cannot see them, and saving or discarding a draft sends no notifications. Drafts are stored on the Hub (never in browser storage), expire 30 days after your last save, and are deleted if the artifact is deleted. See [Artifacts — Review drafts](/scion/reference/artifacts/#review-drafts).
+- **Privacy and retention:** Your draft's content (body, note, marks, carried text, and base version) is strictly private to you — the artifact owner, project admins, and other reviewers can never read or modify it, and saving or discarding a draft sends no notifications. When a publisher has an open review request assigned to you, the publisher sees only that a requested reviewer has a review in draft (never your draft content); unsolicited reviewers who were not asked stay completely invisible. Artifacts with your saved draft show a **Review in draft** badge in the list and detail header, can be filtered with the **My drafts** chip (`is:draft` / `drafts=1`) or `scion artifact list --drafts`, are stored on the Hub (never in browser storage), expire 30 days after your last save, and are deleted if the artifact is deleted. See [Artifacts — Review drafts](/scion/reference/artifacts/#review-drafts).
 
 ### Review from the CLI
 
@@ -195,6 +195,32 @@ scion artifact publish plan.md --review scion://artifact/5f1c2d3e-...
 ```
 
 As with `--version-of`, a reference with `@<n>` must name the current version. The [reference](/scion/reference/artifacts/#reviews) lists every mark and the rules for code.
+
+### Request, list, withdraw, and dismiss a review (experimental)
+
+When the `hub.artifacts_review_requests` [experiment](/scion/reference/experiments/#server-experiments-with-notes) is on (alpha, off by default; requires `hub.artifacts`), a publisher can ask specific users to review an artifact (raising their grant to `review` automatically when the requester can administer the artifact), list or withdraw requests, and requested reviewers can list, fulfil (by submitting a review), or dismiss their requests with an optional note. Publishing a new version carries open requests forward:
+
+```bash
+# Request a review from one or more users (ID, user:<id>, or email)
+scion artifact request-review scion://artifact/5f1c2d3e-... --user alice@example.com --note "Please check section 3"
+
+# From an owning agent, request a review from your delegating user (grants bounded review access while they hold a project role)
+scion artifact request-review scion://artifact/5f1c2d3e-... --delegator --note "Ready for review"
+
+# List review requests on an artifact (publishers see all; others see their own)
+scion artifact review-requests scion://artifact/5f1c2d3e-...
+
+# Withdraw an open review request
+scion artifact request-review scion://artifact/5f1c2d3e-... --withdraw --user alice@example.com
+
+# List artifacts where your review has been requested
+scion artifact list --requested
+
+# Dismiss an open review request with a note sent to the requester (and owner if different)
+scion artifact dismiss-review scion://artifact/5f1c2d3e-... --note "Out of office this week"
+```
+
+See [Artifacts — Review requests](/scion/reference/artifacts/#review-requests) for the API, notification, and permission details.
 
 ### Act on a review (owner)
 
@@ -208,7 +234,7 @@ scion artifact get scion://artifact/5f1c2d3e-... --accept    # every mark accept
 scion artifact get scion://artifact/5f1c2d3e-... --kind publish  # the newest non-review version
 ```
 
-Apply or answer the marks, then publish the resolved text as the next version with `--version-of`. The *Review pending* badge clears once an ordinary version is current again.
+Apply or answer the marks, then publish the resolved text as the next version with `--version-of`. The *Review on latest* badge clears once an ordinary version is current again.
 
 ## Share an artifact
 
@@ -307,7 +333,7 @@ Keep in mind:
 
 - The Hub keeps only references that you can read, and drops the others with a warning.
 - When you message one agent or one user directly, the Hub warns if the recipient may not be able to read a reference. The message is still delivered; ask whoever manages the artifact to share it with the recipient, or check the recipient agent's scopes (see [`missing_scope`](#missing_scope-when-an-agent-publishes)).
-- `scion message --artifact` cannot be used with `group[...]` recipients. Broadcast messages, @-mention copies and messages that arrive through chat plugins lose their references. See [Artifacts in messages](/scion/reference/artifacts/#artifacts-in-messages).
+- `scion message --artifact` cannot be used with `group[...]` recipients. `@`-mention copies and messages that arrive through chat plugins lose their references. See [Artifacts in messages](/scion/reference/artifacts/#artifacts-in-messages).
 
 ## Expiry, moving and deleting
 
@@ -325,7 +351,7 @@ Agents use the same `scion artifact` command, but in agent mode:
 
 - **No share links.** `scion artifact share` is not available to agents, and the Hub refuses an agent's request to create one, even for an artifact the agent owns.
 - **No grants.** Agents cannot add, change or remove grants, including review access.
-- **No deleting, post-publish expiry changes or moves.** Agents can set publish-time retention with `--expires-in` (subject to the Hub's limits), but cannot change expiry afterwards, move an artifact, or delete one. `scion artifact delete` is not available to agents. In an agent, `share` and `delete` do not exist at all: running one fails with `unknown command "share" for "scion artifact"` (or `"delete"`). That is expected, not a typo or an old CLI.
+- **No deleting, post-publish expiry changes or moves.** Agents can set publish-time retention with `--expires-in` (subject to the Hub's limits), but cannot change expiry afterwards, move an artifact, or delete one. `scion artifact delete` is not available to agents. In an agent, `share` and `delete` are removed from the command tree and hidden from help: running one fails with `command "scion artifact share" is not available in agent mode` (or `"scion artifact delete"`). That is expected, not a typo or an old CLI.
 - **Publishing needs the right agent role.** Agents started with `--role readonly` can read artifacts but not publish them; `baseline` and `full` agents can do both. An agent can publish new versions or reviews of someone else's artifact only with *Can edit* on it, granted to the agent or to its project.
 
 An artifact an agent owns has no user owner, but it does have [stewards](#share-an-agents-artifact): the user who delegated to the agent and the owners of its home project can share it with readers and reviewers outside the project. When someone needs full ownership, they can republish it: fetch it (`scion artifact get <ref> --out <folder>`) and publish it as your own artifact. The copy is a new artifact with its own reference and without the original's history or reviews.
@@ -351,7 +377,7 @@ While `hub.artifacts` is off:
 
 - **Web:** there is no *Artifacts* item in the sidebar, artifact pages show "not found", the project Files area has no *Artifacts* view, and the chat paperclip offers only file upload.
 - **CLI:** every artifact request answers `404`. `scion artifact publish` adds a hint that the experiment may be off; `get` lists it among the possible causes. Messages sent with `--artifact` lose their references, with a warning.
-- **Check.** Inside an agent, `scion whoami --full` lists the experiments that are on now, on its `Experiments:` line. A Hub admin turns the experiment on under **Admin → Server Config → Experiments** (see [Experiments](/scion/reference/experiments/)).
+- **Check.** Inside an agent, `scion whoami --full` lists the experiments that are on now, on its `Experiments:` line. A Hub admin turns the experiment on under **Admin → Operations Settings → Experiments** (see [Experiments](/scion/reference/experiments/)).
 
 If the experiment is on but artifacts are disabled in the Hub's settings, the web controls still appear, but every artifact request behind them, and every `scion artifact` command, answers `404`. Messages sent with `--artifact` lose their references, with a warning. Ask a Hub admin to check the Hub's `artifacts` settings.
 

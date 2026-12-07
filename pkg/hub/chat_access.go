@@ -19,6 +19,7 @@ import (
 	"errors"
 	"slices"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
@@ -56,11 +57,13 @@ const (
 	ChatActionCreateGroup     = "create_group"
 	ChatActionRename          = "rename"
 	ChatActionDelete          = "delete"
+	ChatActionArchive         = "archive"
 	ChatActionSetDefaultAgent = "set_default_agent"
 	ChatActionAddParticipant  = "add_participant"
 	ChatActionEditOwn         = "edit_own"
 	ChatActionDeleteOwn       = "delete_own"
 	ChatActionSetEmoji        = "set_emoji"
+	ChatActionReact           = "react"
 )
 
 // Reasons a ChatAccess gives for missing write actions.
@@ -79,10 +82,13 @@ const (
 var errChatThreadUnresolved = errors.New("chat thread access: the agent decision needs the thread's conversation id")
 
 // chatThreadWriteActions are the thread actions that need project.chat_post.
+// ChatActionReact is appended dynamically in chatThreadAccess only when the
+// web.chat_reactions experiment is enabled.
 var chatThreadWriteActions = []string{
 	ChatActionPost,
 	ChatActionRename,
 	ChatActionDelete,
+	ChatActionArchive,
 	ChatActionSetDefaultAgent,
 	ChatActionAddParticipant,
 	ChatActionEditOwn,
@@ -183,8 +189,12 @@ func (s *Server) chatThreadAccess(ctx context.Context, caller Identity, thread c
 	if !ok || thread.Project == nil {
 		return ChatAccess{}, nil
 	}
+	writes := chatThreadWriteActions
+	if s.experimentEnabled(experiments.ChatReactions) {
+		writes = append(slices.Clone(chatThreadWriteActions), ChatActionReact)
+	}
 	return s.chatUserAccess(ctx, user, thread.Project,
-		[]string{ChatActionRead, ChatActionDeleteOwn}, chatThreadWriteActions,
+		[]string{ChatActionRead, ChatActionDeleteOwn}, writes,
 		[]string{ChatActionDeleteOwn}, !thread.skipTokenScope, thread.readAllowed), nil
 }
 
@@ -235,7 +245,7 @@ func (s *Server) chatUserAccess(ctx context.Context, user UserIdentity, project 
 		access.postDenial = post
 	}
 	if token, isToken := user.(*ScopedUserIdentity); tokenScope && isToken && token != nil &&
-		!s.newSelfScopeCheck(ctx, token, permInboxWrite).allows(project.ID) {
+		!s.newSelfScopeCheck(ctx, token, permInboxWrite).Allows(project.ID) {
 		access.Actions = slices.DeleteFunc(access.Actions, func(a string) bool {
 			return slices.Contains(writes, a) || slices.Contains(tokenDropped, a)
 		})
@@ -251,17 +261,19 @@ func (s *Server) chatUserAccess(ctx context.Context, user UserIdentity, project 
 
 // agentThreadPostPolicy decides what agent may do in a thread by its
 // message mode, exactly as agentGroupPostDecision does: project and hub
-// modes may post (including the cross-project posting hub mode permits by
-// design), lineage and branch only as an existing participant of
-// conversationID, and none and unknown modes may not. Project read and
-// project equality are not applied.
+// modes may post and react (including the cross-project posting hub mode
+// permits by design), owner, direct, and tree only as an existing participant
+// of conversationID, and none and unknown modes may not. When allowed, it
+// grants ChatActionPost and ChatActionReact. Project read and project
+// equality are not applied.
 //
 // It is kept apart from the user branch of chatThreadAccess so that a
 // change to chat permissions cannot change agent posting unnoticed, and so
 // the two policies can move independently.
 //
-// Callers: chatThreadAccess (its agent branch) only. The agent messaging
-// paths (precheckThreadGroupPost, checkAgentGroupPost) still call
+// Callers: chatThreadAccess (its agent branch) and
+// handleConversationMessageReaction. The other agent messaging paths
+// (precheckThreadGroupPost, checkAgentGroupPost) still call
 // agentGroupPostDecision directly until they are routed through
 // chatThreadAccess (ptone/scion#5519 Phase 2).
 func (s *Server) agentThreadPostPolicy(ctx context.Context, agent *store.Agent, conversationID string) (ChatAccess, error) {
@@ -269,7 +281,7 @@ func (s *Server) agentThreadPostPolicy(ctx context.Context, agent *store.Agent, 
 	// resolve it (chatThreadRef.ConversationID).
 	if agent != nil && conversationID == "" {
 		switch effectiveGroupMessageMode(agent.MessageMode) {
-		case store.MessageModeLineage, store.MessageModeBranch:
+		case store.MessageModeOwner, store.MessageModeDirect, store.MessageModeTree:
 			return ChatAccess{}, errChatThreadUnresolved
 		}
 	}
@@ -280,5 +292,5 @@ func (s *Server) agentThreadPostPolicy(ctx context.Context, agent *store.Agent, 
 	if !decision.Allowed {
 		return ChatAccess{postDenial: Decision{Allowed: false, Reason: decision.Reason}}, nil
 	}
-	return ChatAccess{Actions: []string{ChatActionPost}}, nil
+	return ChatAccess{Actions: []string{ChatActionPost, ChatActionReact}}, nil
 }

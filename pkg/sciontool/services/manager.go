@@ -31,6 +31,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/dirfd"
 	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/log"
 	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/procreap"
+	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/supervisor"
 	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/suppgroups"
 )
 
@@ -38,21 +39,22 @@ const maxConsecutiveFailures = 3
 
 // ErrPrivilegeDropRequired is returned by managedService.start when the
 // service's own requirePrivilegeDrop is set but uid/gid do not both pass
-// the same UID>0 && GID>0 predicate the Credential-setting block below
-// uses, instead of silently starting the service with no Credential (i.e.
-// as whatever this process is, root in production) — the same fail-closed
-// principle supervisor.Supervisor.Run's own ErrPrivilegeDropRequired
-// applies to the harness child process. In practice, RunInit's own
-// requirePrivilegeDropOrFail already refuses to reach Manager.Start at all
-// under those conditions, so this is belt-and-suspenders against a future
-// caller that calls Start directly, bypassing that check.
+// suppgroups.ShouldDropPrivileges (UID>0 && GID>0), instead of silently
+// starting the service with no Credential (i.e. as whatever this process is,
+// root in production) — the same fail-closed principle
+// supervisor.Supervisor.Run's own ErrPrivilegeDropRequired applies to the
+// harness child process. In practice, RunInit's own requirePrivilegeDropOrFail
+// already refuses to reach Manager.Start at all under those conditions, so
+// this is belt-and-suspenders against a future caller that calls Start
+// directly, bypassing that check.
 var ErrPrivilegeDropRequired = errors.New("privilege drop required but UID/GID were not both set; refusing to start the service as root")
 
 // Manager manages sidecar service lifecycles.
 type Manager struct {
-	services    []*managedService
-	gracePeriod time.Duration
-	mu          sync.Mutex
+	services          []*managedService
+	gracePeriod       time.Duration
+	workloadIsolation bool
+	mu                sync.Mutex
 }
 
 type managedService struct {
@@ -63,6 +65,7 @@ type managedService struct {
 	username             string
 	env                  []string // merged environment
 	requirePrivilegeDrop bool
+	now                  func() time.Time // optional clock for testing; nil defaults to time.Now
 
 	// log file handles (opened once, closed on shutdown)
 	stdoutFile    *os.File
@@ -162,6 +165,22 @@ func New(gracePeriod time.Duration) *Manager {
 	}
 }
 
+// SetWorkloadIsolation configures whether sidecar services have SCION_*
+// control environment variables stripped before launch (matching
+// supervisor.Config.WorkloadIsolation for shell execution containers).
+func (m *Manager) SetWorkloadIsolation(enabled bool) {
+	m.mu.Lock()
+	m.workloadIsolation = enabled
+	m.mu.Unlock()
+}
+
+// WorkloadIsolation reports whether workload environment isolation is enabled.
+func (m *Manager) WorkloadIsolation() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.workloadIsolation
+}
+
 // Start launches all services in order, honoring ready checks between them.
 //
 // Every service's log files are opened (and, if running as root, chowned)
@@ -207,7 +226,7 @@ func (m *Manager) Start(ctx context.Context, specs []api.ServiceSpec, uid, gid i
 		return fmt.Errorf("failed to create service directory: %w", err)
 	}
 	defer func() { _ = svcDirFile.Close() }()
-	if uid > 0 && gid > 0 {
+	if suppgroups.ShouldDropPrivileges(uid, gid) {
 		_ = svcDirFile.Chown(uid, gid)
 	}
 
@@ -216,12 +235,13 @@ func (m *Manager) Start(ctx context.Context, specs []api.ServiceSpec, uid, gid i
 		return fmt.Errorf("failed to create service log directory: %w", err)
 	}
 	defer func() { _ = logDirFile.Close() }()
-	if uid > 0 && gid > 0 {
+	if suppgroups.ShouldDropPrivileges(uid, gid) {
 		_ = logDirFile.Chown(uid, gid)
 	}
 
 	m.mu.Lock()
 	m.services = make([]*managedService, 0, len(specs))
+	workloadIsolation := m.workloadIsolation
 	m.mu.Unlock()
 
 	svcs := make([]*managedService, 0, len(specs))
@@ -240,6 +260,10 @@ func (m *Manager) Start(ctx context.Context, specs []api.ServiceSpec, uid, gid i
 			openErrs = append(openErrs, fmt.Sprintf("%s: %v", safeName, err))
 			continue
 		}
+		svcEnv := mergeEnv(os.Environ(), spec.Env, uid, username)
+		if workloadIsolation {
+			svcEnv = supervisor.StripScionControlEnv(svcEnv)
+		}
 		svc := &managedService{
 			spec:                 spec,
 			done:                 make(chan struct{}),
@@ -247,7 +271,7 @@ func (m *Manager) Start(ctx context.Context, specs []api.ServiceSpec, uid, gid i
 			uid:                  uid,
 			gid:                  gid,
 			username:             username,
-			env:                  mergeEnv(os.Environ(), spec.Env, uid, username),
+			env:                  svcEnv,
 			requirePrivilegeDrop: requirePrivilegeDrop,
 		}
 
@@ -268,7 +292,7 @@ func (m *Manager) Start(ctx context.Context, specs []api.ServiceSpec, uid, gid i
 		// Chown log files (fd-based fchown; never a path-based chown that
 		// could be redirected by a symlink swapped in after the open) if
 		// running as non-root target.
-		if uid > 0 && gid > 0 {
+		if suppgroups.ShouldDropPrivileges(uid, gid) {
 			for _, f := range []*os.File{svc.stdoutFile, svc.stderrFile, svc.lifecycleFile} {
 				if f != nil {
 					_ = f.Chown(uid, gid)
@@ -398,7 +422,7 @@ func (svc *managedService) start() error {
 		Setpgid: true,
 	}
 
-	if svc.uid > 0 && svc.gid > 0 {
+	if suppgroups.ShouldDropPrivileges(svc.uid, svc.gid) {
 		// Keeps the runtime-granted nfs shared-dir groups (ptone/scion#3155).
 		cmd.SysProcAttr.Credential = suppgroups.Credential(uint32(svc.uid), uint32(svc.gid))
 	} else if svc.requirePrivilegeDrop {
@@ -614,7 +638,11 @@ func (svc *managedService) writeLifecycle(format string, args ...interface{}) {
 	if svc.lifecycleFile == nil {
 		return
 	}
-	timestamp := log.Timestamp(time.Now())
+	now := svc.now
+	if now == nil {
+		now = time.Now
+	}
+	timestamp := log.Timestamp(now())
 	msg := fmt.Sprintf(format, args...)
 	_, _ = fmt.Fprintf(svc.lifecycleFile, "[%s] %s\n", timestamp, msg)
 }

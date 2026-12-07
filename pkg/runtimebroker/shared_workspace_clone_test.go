@@ -24,6 +24,7 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -60,7 +61,7 @@ func TestBuildStartContext_SharedWorkspaceClone_KeepsWorkspaceMount(t *testing.T
 	assert.True(t, sc.Opts.SharedWorkspace)
 	assert.Equal(t, workspace, sc.Opts.Workspace, "the shared workspace must stay mounted")
 	for _, key := range []string{"SCION_GIT_CLONE_URL", "SCION_GIT_BRANCH", "SCION_GIT_DEPTH"} {
-		assert.NotContains(t, sc.Opts.Env, key)
+		testutil.AssertEnvMapNotContainsKey(t, sc.Opts.Env, key)
 	}
 }
 
@@ -84,7 +85,7 @@ func TestBuildStartContext_SharedWorkspace_NoLegacyEnv(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.True(t, sc.Opts.SharedWorkspace)
-	assert.NotContains(t, sc.Opts.Env, "SCION_SHARED_WORKSPACE")
+	testutil.AssertEnvMapNotContainsKey(t, sc.Opts.Env, "SCION_SHARED_WORKSPACE")
 	assert.Equal(t, "shared-plain", sc.Opts.Env["SCION_WORKSPACE_MODE"])
 }
 
@@ -130,6 +131,7 @@ const sharedWorkspaceCloneJSON = `"sharedWorkspace": true,
 
 func TestCreateAgent_SharedWorkspaceClone_PassedThrough(t *testing.T) {
 	srv, mgr := newTestServerWithGitCloneCapture()
+	srv.config.WorkstationMode = true
 	body := `{"name": "shared-agent", "config": {"template": "claude", "workspace": "` + t.TempDir() + `", ` + sharedWorkspaceCloneJSON + `}}`
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/agents", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
@@ -143,7 +145,7 @@ func TestCreateAgent_SharedWorkspaceClone_PassedThrough(t *testing.T) {
 	require.NotNil(t, mgr.lastSharedWorkspaceClone.Depth)
 	assert.Equal(t, 0, *mgr.lastSharedWorkspaceClone.Depth)
 	assert.Nil(t, mgr.lastGitClone)
-	assert.NotContains(t, mgr.lastEnv, "SCION_GIT_CLONE_URL")
+	testutil.AssertEnvMapNotContainsKey(t, mgr.lastEnv, "SCION_GIT_CLONE_URL")
 }
 
 func TestStartAgent_SharedWorkspaceClone_PassedThrough(t *testing.T) {
@@ -159,7 +161,7 @@ func TestStartAgent_SharedWorkspaceClone_PassedThrough(t *testing.T) {
 	require.NotNil(t, mgr.lastSharedWorkspaceClone)
 	assert.Equal(t, "https://github.com/org/shared.git", mgr.lastSharedWorkspaceClone.URL)
 	assert.Nil(t, mgr.lastGitClone)
-	assert.NotContains(t, mgr.lastEnv, "SCION_GIT_CLONE_URL")
+	testutil.AssertEnvMapNotContainsKey(t, mgr.lastEnv, "SCION_GIT_CLONE_URL")
 }
 
 // The wire field name is shared with the hub (RemoteAgentConfig).

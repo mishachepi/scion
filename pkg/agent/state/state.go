@@ -20,6 +20,7 @@ package state
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -106,20 +107,152 @@ const (
 	// existed for the settle period, and transitions initializing -> idle
 	// rather than working (used by the built-in execution container).
 	ReadyStrategyIdle = "idle"
+	// ReadyCapabilityPane is advertised in `sciontool deliver --capabilities`
+	// `ready` to indicate support for optional ready.pane_pattern gating
+	// (ANDed with ready.strategy; not itself a ready.strategy value).
+	ReadyCapabilityPane = "pane"
 )
 
 // Limits on ready spec values, shared by harness-config validation and by
 // the readers of the init-run file and SCION_HARNESS_READY.
 const (
-	MaxReadySettle  = 60 * time.Second
-	MinReadyTimeout = 10 * time.Second
-	MaxReadyTimeout = 10 * time.Minute
+	MaxReadySettle           = 60 * time.Second
+	MinReadyTimeout          = 10 * time.Second
+	MaxReadyTimeout          = 10 * time.Minute
+	MaxReadyPanePatternBytes = 512
 )
 
 // HarnessReadyEnv names the environment variable that carries the resolved
 // ready spec from the broker to `sciontool init`, in the JSON form written by
 // FormatReadySpecEnv.
 const HarnessReadyEnv = "SCION_HARNESS_READY"
+
+// HarnessDeliveryEnv names the environment variable that carries the resolved
+// delivery spec from the broker to `sciontool deliver`, in the JSON form
+// written by FormatDeliverySpecEnv.
+const HarnessDeliveryEnv = "SCION_HARNESS_DELIVERY"
+
+// HarnessPromptEventsFile is written by `sciontool hook` on prompt-submit and
+// model-start events and read by `tmuxdeliver.DeliverVerified` to confirm that
+// a pasted prompt was accepted by the harness.
+const HarnessPromptEventsFile = "/tmp/scion-prompt-events"
+
+// HarnessDeliverLockFile serialises in-container deliveries across
+// `sciontool deliver`, the Conduit deliver-message route, and interrupts.
+const HarnessDeliverLockFile = "/tmp/scion-deliver.lock"
+
+// HarnessReadyTimedOutFile records the init-run nonce once a hook-mode
+// readiness wait has timed out under verify=none, so subsequent deliveries
+// in the same run do not re-wait the full deadline (matching broker-side
+// WaitRunTimedOut).
+const HarnessReadyTimedOutFile = "/tmp/scion-ready-timedout"
+
+// Delivery verification modes and limits, shared by harness-config validation
+// and in-container delivery verification.
+const (
+	DeliveryVerifyNone = "none"
+	DeliveryVerifyHook = "hook"
+
+	DeliveryVerifyEventPromptSubmit = "prompt-submit"
+	DeliveryVerifyEventModelStart   = "model-start"
+
+	DefaultDeliveryVerifyTimeout = 10 * time.Second
+	MinDeliveryVerifyTimeout     = 1 * time.Second
+	MaxDeliveryVerifyTimeout     = 60 * time.Second
+	DefaultDeliveryRetries       = 1
+	MaxDeliveryRetries           = 3
+)
+
+// PromptEvents is the JSON schema of HarnessPromptEventsFile.
+type PromptEvents struct {
+	Nonce    string           `json:"nonce"`
+	Seq      int64            `json:"seq"`
+	AtMS     int64            `json:"at_ms"`
+	Event    string           `json:"event,omitempty"`
+	EventSeq map[string]int64 `json:"event_seq,omitempty"`
+	// LastHook records the most recent normalized turn/model/tool hook event
+	// (e.g. "model-start", "model-end", "tool-start", "tool-end", "agent-end")
+	// so busy detection can treat an unmatched *-start hook as busy (design §3.3).
+	LastHook string `json:"last_hook,omitempty"`
+}
+
+// HarnessDeliveryDisabledEnv names the broker-written environment variable
+// derived from the resolved harness's DeliverySpec.Disabled. When set to "1"
+// (or "true"), sciontool refuses to register the deliver-message control route
+// regardless of SCION_HARNESS or start env (ptone/scion#8812 §3.4 S5).
+const HarnessDeliveryDisabledEnv = "SCION_HARNESS_DELIVERY_DISABLED"
+
+// StartCmdEnvVar is the environment variable that carries the container path to
+// the agent-private start command script written by the runtime (for Kubernetes
+// and FUSE-mounted container runtimes).
+const StartCmdEnvVar = "SCION_START_CMD"
+
+// StartCmdFileRelPath is the path relative to the agent's home directory where
+// the runtime writes the start command script (mode 0600, owned by the agent
+// user).
+const StartCmdFileRelPath = ".scion/start-cmd"
+
+// FUSEStartCmdExecSuffix is the exact trailing shell command emitted by
+// pkg/runtime/common.go (buildCommonRunArgs) when FUSE mounts wrap the tmux
+// start command, and matched by sciontool init's resolveShellStartCmdArgs to
+// resolve SCION_START_CMD from PID 1's environment before workload isolation
+// strips SCION_* variables. Defined once here so runtime and sciontool stay
+// in lockstep.
+const FUSEStartCmdExecSuffix = `exec sh "$SCION_START_CMD"`
+
+// HarnessDeliveryDisabled reports whether the broker-written
+// HarnessDeliveryDisabledEnv signal disables message delivery for this
+// container.
+func HarnessDeliveryDisabled(getenv func(string) string) bool {
+	if getenv == nil {
+		return false
+	}
+	v := strings.TrimSpace(getenv(HarnessDeliveryDisabledEnv))
+	return v == "1" || strings.EqualFold(v, "true")
+}
+
+// IsShellHarnessEnv reports whether SCION_HARNESS names the reserved "shell"
+// harness. Combined with the broker-written DeliverySpec / ReadySpec signals
+// via logical OR, it preserves defence-in-depth refusals when a newer image
+// runs under an older broker that predates HarnessDeliveryDisabledEnv without
+// allowing start env to weaken those refusals.
+func IsShellHarnessEnv(getenv func(string) string) bool {
+	if getenv == nil {
+		return false
+	}
+	return strings.TrimSpace(getenv("SCION_HARNESS")) == ShellHarnessName
+}
+
+// ReadySpecIsIdle reports whether the broker-written HarnessReadyEnv signal
+// declares ReadyStrategyIdle (used by execution containers for attached-terminal
+// liveness and pane-tail suppression, so start env SCION_HARNESS cannot toggle
+// them).
+func ReadySpecIsIdle(getenv func(string) string) bool {
+	if getenv == nil {
+		return false
+	}
+	raw := strings.TrimSpace(getenv(HarnessReadyEnv))
+	if raw == "" {
+		return false
+	}
+	spec, err := ParseReadySpecEnv(raw)
+	return err == nil && spec.Strategy == ReadyStrategyIdle
+}
+
+// IsShellExecContainerEnv reports whether the container environment describes
+// a shell execution container. It keys on the broker-written
+// SCION_HARNESS_READY signal (ReadySpecIsIdle) whenever present so start-env
+// SCION_HARNESS cannot spoof or weaken shell-ness, falling back to
+// IsShellHarnessEnv only when SCION_HARNESS_READY is absent (older brokers).
+func IsShellExecContainerEnv(getenv func(string) string) bool {
+	if getenv == nil {
+		return false
+	}
+	if strings.TrimSpace(getenv(HarnessReadyEnv)) != "" {
+		return ReadySpecIsIdle(getenv)
+	}
+	return IsShellHarnessEnv(getenv)
+}
 
 // LivenessHarnessRootDepthEnv names the environment variable a harness
 // config sets (in its env map) when the harness's TUI is not the direct
@@ -135,6 +268,32 @@ const LivenessHarnessRootDepthEnv = "SCION_LIVENESS_HARNESS_ROOT_DEPTH"
 // of LivenessHarnessRootDepthEnv. When both are set, LivenessHarnessRootDepthEnv
 // wins.
 const LivenessHarnessRootDepthHintEnv = "HARNESS_HINT_LIVENESS_ROOT_DEPTH"
+
+// WakeOnBackgroundExitEnv names the environment variable that enables or
+// disables sciontool init's background-exit wake nudge when an agent is
+// blocked and a tracked background process exits without follow-up turn
+// activity (ptone/scion#10929). When set to a non-empty value, it overrides
+// WakeOnBackgroundExitHintEnv ("1"/"true" enables; any other value disables).
+const WakeOnBackgroundExitEnv = "SCION_WAKE_ON_BG_EXIT"
+
+// WakeOnBackgroundExitHintEnv is the harness-publishable hint equivalent of
+// WakeOnBackgroundExitEnv. Claude sets it to "true" because Claude Code can
+// miss background-shell completion notifications while blocked.
+const WakeOnBackgroundExitHintEnv = "HARNESS_HINT_WAKE_ON_BG_EXIT"
+
+// WakeOnBackgroundExitEnabled reports whether background-exit wake nudging is
+// enabled for the container. WakeOnBackgroundExitEnv takes precedence over
+// WakeOnBackgroundExitHintEnv when non-empty.
+func WakeOnBackgroundExitEnabled(getenv func(string) string) bool {
+	if getenv == nil {
+		return false
+	}
+	if raw := strings.TrimSpace(getenv(WakeOnBackgroundExitEnv)); raw != "" {
+		return raw == "1" || strings.EqualFold(raw, "true")
+	}
+	raw := strings.TrimSpace(getenv(WakeOnBackgroundExitHintEnv))
+	return raw == "1" || strings.EqualFold(raw, "true")
+}
 
 // DefaultReadySpec returns the ready spec used for strategy when no value is
 // configured: the readiness constants above. An unknown strategy gets the
@@ -178,6 +337,14 @@ func CheckReadySpec(spec api.ReadySpec) error {
 	if spec.Settle < 0 || spec.Settle > MaxReadySettle {
 		return fmt.Errorf("ready settle %s out of range [0, %s]", spec.Settle, MaxReadySettle)
 	}
+	if spec.PanePattern != "" {
+		if len(spec.PanePattern) > MaxReadyPanePatternBytes {
+			return fmt.Errorf("ready pane_pattern length %d exceeds max %d", len(spec.PanePattern), MaxReadyPanePatternBytes)
+		}
+		if _, err := regexp.Compile(spec.PanePattern); err != nil {
+			return fmt.Errorf("ready pane_pattern is not a valid regex: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -192,18 +359,20 @@ func FormatInitRun(nonce, mode string) string {
 // versions, so the names and units are fixed here rather than taken from the
 // Go type: whole milliseconds, as in the init-run file's line 2.
 type readySpecWire struct {
-	Strategy  string `json:"strategy"`
-	SettleMs  int64  `json:"settle_ms"`
-	TimeoutMs int64  `json:"timeout_ms"`
+	Strategy    string `json:"strategy"`
+	SettleMs    int64  `json:"settle_ms"`
+	TimeoutMs   int64  `json:"timeout_ms"`
+	PanePattern string `json:"pane_pattern,omitempty"`
 }
 
 // FormatReadySpecEnv renders spec as the HarnessReadyEnv value, for example
 // {"strategy":"hook","settle_ms":1500,"timeout_ms":90000}.
 func FormatReadySpecEnv(spec api.ReadySpec) string {
 	b, _ := json.Marshal(readySpecWire{
-		Strategy:  spec.Strategy,
-		SettleMs:  spec.Settle.Milliseconds(),
-		TimeoutMs: spec.Timeout.Milliseconds(),
+		Strategy:    spec.Strategy,
+		SettleMs:    spec.Settle.Milliseconds(),
+		TimeoutMs:   spec.Timeout.Milliseconds(),
+		PanePattern: spec.PanePattern,
 	})
 	return string(b)
 }
@@ -221,14 +390,98 @@ func ParseReadySpecEnv(raw string) (api.ReadySpec, error) {
 		return api.ReadySpec{}, fmt.Errorf("%s values out of range: settle_ms=%d timeout_ms=%d", HarnessReadyEnv, w.SettleMs, w.TimeoutMs)
 	}
 	spec := api.ReadySpec{
-		Strategy: w.Strategy,
-		Settle:   time.Duration(w.SettleMs) * time.Millisecond,
-		Timeout:  time.Duration(w.TimeoutMs) * time.Millisecond,
+		Strategy:    w.Strategy,
+		Settle:      time.Duration(w.SettleMs) * time.Millisecond,
+		Timeout:     time.Duration(w.TimeoutMs) * time.Millisecond,
+		PanePattern: w.PanePattern,
 	}
 	if err := CheckReadySpec(spec); err != nil {
 		return api.ReadySpec{}, err
 	}
 	return spec, nil
+}
+
+// deliverySpecWire is the JSON form of a delivery spec in HarnessDeliveryEnv
+// and `sciontool deliver --spec-json`. Field names and millisecond units are
+// fixed for mixed-version broker/image compatibility.
+type deliverySpecWire struct {
+	Disabled                bool     `json:"disabled,omitempty"`
+	SubmitKeys              []string `json:"submit_keys,omitempty"`
+	ExtraSubmits            int      `json:"extra_submits"`
+	ExtraSubmitDelayMs      int64    `json:"extra_submit_delay_ms"`
+	EscapeJSONSlashCommands bool     `json:"escape_json_slash_commands,omitempty"`
+	Verify                  string   `json:"verify,omitempty"`
+	VerifyEvents            []string `json:"verify_events,omitempty"`
+	VerifyTimeoutMs         int64    `json:"verify_timeout_ms,omitempty"`
+	Retries                 int      `json:"retries"`
+}
+
+// FormatDeliverySpecEnv renders spec as the HarnessDeliveryEnv value.
+func FormatDeliverySpecEnv(spec api.DeliverySpec) string {
+	verify := spec.Verify
+	if verify == "" {
+		verify = DeliveryVerifyNone
+	}
+	b, _ := json.Marshal(deliverySpecWire{
+		Disabled:                spec.Disabled,
+		SubmitKeys:              spec.SubmitKeys,
+		ExtraSubmits:            spec.ExtraSubmits,
+		ExtraSubmitDelayMs:      spec.ExtraSubmitDelay.Milliseconds(),
+		EscapeJSONSlashCommands: spec.EscapeJSONSlashCommands,
+		Verify:                  verify,
+		VerifyEvents:            spec.VerifyEvents,
+		VerifyTimeoutMs:         spec.VerifyTimeout.Milliseconds(),
+		Retries:                 spec.Retries,
+	})
+	return string(b)
+}
+
+// ParseDeliverySpecEnv parses a HarnessDeliveryEnv / --spec-json value.
+// Unknown fields are ignored for forward compatibility.
+func ParseDeliverySpecEnv(raw string) (api.DeliverySpec, error) {
+	var w deliverySpecWire
+	if err := json.Unmarshal([]byte(raw), &w); err != nil {
+		return api.DeliverySpec{}, fmt.Errorf("%s is not valid JSON: %w", HarnessDeliveryEnv, err)
+	}
+	verify := w.Verify
+	if verify == "" {
+		verify = DeliveryVerifyNone
+	}
+	if verify != DeliveryVerifyNone && verify != DeliveryVerifyHook {
+		return api.DeliverySpec{}, fmt.Errorf("%s: unknown verify mode %q", HarnessDeliveryEnv, verify)
+	}
+	verifyTimeout := DefaultDeliveryVerifyTimeout
+	if w.VerifyTimeoutMs < 0 {
+		return api.DeliverySpec{}, fmt.Errorf("%s: verify_timeout_ms=%d must be non-negative", HarnessDeliveryEnv, w.VerifyTimeoutMs)
+	}
+	if w.VerifyTimeoutMs > 0 {
+		verifyTimeout = time.Duration(w.VerifyTimeoutMs) * time.Millisecond
+		if verifyTimeout < MinDeliveryVerifyTimeout || verifyTimeout > MaxDeliveryVerifyTimeout {
+			return api.DeliverySpec{}, fmt.Errorf("%s: verify_timeout_ms=%d out of range", HarnessDeliveryEnv, w.VerifyTimeoutMs)
+		}
+	}
+	retries := w.Retries
+	if retries < 0 || retries > MaxDeliveryRetries {
+		return api.DeliverySpec{}, fmt.Errorf("%s: retries=%d out of range [0, %d]", HarnessDeliveryEnv, retries, MaxDeliveryRetries)
+	}
+	submitKeys := w.SubmitKeys
+	if len(submitKeys) == 0 && !w.Disabled {
+		submitKeys = []string{"Enter"}
+	}
+	if w.ExtraSubmits < 0 || w.ExtraSubmitDelayMs < 0 {
+		return api.DeliverySpec{}, fmt.Errorf("%s: negative extra submit settings", HarnessDeliveryEnv)
+	}
+	return api.DeliverySpec{
+		Disabled:                w.Disabled,
+		SubmitKeys:              submitKeys,
+		ExtraSubmits:            w.ExtraSubmits,
+		ExtraSubmitDelay:        time.Duration(w.ExtraSubmitDelayMs) * time.Millisecond,
+		EscapeJSONSlashCommands: w.EscapeJSONSlashCommands,
+		Verify:                  verify,
+		VerifyEvents:            w.VerifyEvents,
+		VerifyTimeout:           verifyTimeout,
+		Retries:                 retries,
+	}, nil
 }
 
 // FormatInitRunSpec renders the two-line HarnessInitRunFile content for
@@ -246,6 +499,14 @@ func FormatInitRunSpec(nonce string, spec api.ReadySpec) string {
 // including the trailing newline.
 func FormatReadyMarker(nonce string) string {
 	return "nonce=" + nonce + "\n"
+}
+
+// FormatReadyMarkerAt renders the HarnessReadyFile content for nonce with a
+// millisecond-precision unix timestamp on line 2. Line 1 stays byte-identical
+// to FormatReadyMarker ("nonce=HEX\n") so older brokers that read `head -n 1`
+// and require a single field continue to parse it.
+func FormatReadyMarkerAt(nonce string, at time.Time) string {
+	return "nonce=" + nonce + "\nat_ms=" + strconv.FormatInt(at.UnixMilli(), 10) + "\n"
 }
 
 // ParseInitRun parses line 1 of HarnessInitRunFile content; any later line
@@ -335,14 +596,49 @@ func parseMillis(s string) (time.Duration, bool) {
 	return time.Duration(n) * time.Millisecond, true
 }
 
-// ParseReadyMarker parses HarnessReadyFile content. ok is false when the
-// content is not exactly one well-formed "nonce=HEX" line.
+// ParseReadyMarker parses line 1 of HarnessReadyFile content. ok is false when
+// line 1 is not a well-formed single-field "nonce=HEX" line. Any optional
+// second line (such as "at_ms=MS") is ignored.
 func ParseReadyMarker(content string) (nonce string, ok bool) {
-	fields, ok := parseReadinessFields(content)
+	line1, _, _ := strings.Cut(content, "\n")
+	fields, ok := parseReadinessFields(line1)
 	if !ok || len(fields) != 1 || !validNonce(fields["nonce"]) {
 		return "", false
 	}
 	return fields["nonce"], true
+}
+
+// ParseReadyMarkerWithTime parses HarnessReadyFile content, returning the
+// nonce from line 1 and, when present on line 2, the unix-millisecond
+// timestamp written by markHarnessReady. Accepts both one-line (old image)
+// and two-line markers.
+func ParseReadyMarkerWithTime(content string) (nonce string, at time.Time, hasTime bool, ok bool) {
+	line1, rest, hasRest := strings.Cut(content, "\n")
+	nonce, ok = ParseReadyMarker(line1)
+	if !ok {
+		return "", time.Time{}, false, false
+	}
+	if !hasRest {
+		return nonce, time.Time{}, false, true
+	}
+	line2, _, _ := strings.Cut(rest, "\n")
+	line2 = strings.TrimSuffix(line2, "\r")
+	if strings.TrimSpace(line2) == "" {
+		return nonce, time.Time{}, false, true
+	}
+	fields, ok2 := parseReadinessFields(line2)
+	if !ok2 || len(fields) != 1 {
+		return nonce, time.Time{}, false, true
+	}
+	rawMS, exists := fields["at_ms"]
+	if !exists {
+		return nonce, time.Time{}, false, true
+	}
+	ms, err := strconv.ParseInt(rawMS, 10, 64)
+	if err != nil || ms <= 0 || strings.HasPrefix(rawMS, "+") {
+		return nonce, time.Time{}, false, true
+	}
+	return nonce, time.UnixMilli(ms), true, true
 }
 
 // maxNonceLen bounds an accepted nonce; writers use 32 hex characters.
@@ -514,6 +810,23 @@ const (
 	// sciontool sets it, from a harness signal; a dead harness is
 	// PhaseError instead. Displayed as "harness error".
 	ActivityHarnessError Activity = "harness_error"
+
+	// ActivityQuotaExhausted means the harness process is alive at its
+	// prompt but model calls failed with HTTP 429 / RESOURCE_EXHAUSTED
+	// quota or rate-limit exhaustion. The reason (plus any parsed
+	// retry-after hint) is in Detail.Message. It shares harness_error's
+	// sticky, suspend-eligible, and turn-progress clearing semantics,
+	// while surfacing distinctly in status, notifications, CLI, and web UI.
+	// Displayed as "quota exhausted".
+	ActivityQuotaExhausted Activity = "quota_exhausted"
+
+	// ActivityDegenerateOutput means the harness process is alive but
+	// emitting degenerate repeated-token output (such as repeated
+	// <end_of_image> sentinel tokens or a stuck repetition loop). The
+	// reason is in Detail.Message. It is sticky and cleared by the next
+	// turn-progress hook, and eligible for idle auto-suspend. Displayed as
+	// "degenerate output".
+	ActivityDegenerateOutput Activity = "degenerate_output"
 )
 
 // ExitReason describes why an agent process terminated. Unlike Activity
@@ -615,6 +928,8 @@ var allActivities = []Activity{
 	ActivityOffline,
 	ActivityCrashed,
 	ActivityHarnessError,
+	ActivityQuotaExhausted,
+	ActivityDegenerateOutput,
 }
 
 // Activities returns a copy of all valid Activity values.
@@ -656,7 +971,7 @@ func (a Activity) Validate() error {
 func (a Activity) IsSticky() bool {
 	switch a {
 	case ActivityWaitingForInput, ActivityBlocked, ActivityIdle, ActivityCompleted, ActivityLimitsExceeded, ActivityCrashed,
-		ActivityHarnessError:
+		ActivityHarnessError, ActivityQuotaExhausted, ActivityDegenerateOutput:
 		return true
 	}
 	return false
@@ -670,7 +985,7 @@ func (a Activity) IsSticky() bool {
 // new work so a message still makes the harness retry.
 func (a Activity) IsSuspendEligible() bool {
 	switch a {
-	case ActivityIdle, ActivityCompleted, ActivityHarnessError:
+	case ActivityIdle, ActivityCompleted, ActivityHarnessError, ActivityQuotaExhausted, ActivityDegenerateOutput:
 		return true
 	}
 	return false
@@ -694,7 +1009,7 @@ func SuspendEligibleActivities() []string {
 // case-insensitive.
 func (a Activity) IsRetainedOnSuspend() bool {
 	switch Activity(strings.ToLower(string(a))) {
-	case ActivityIdle, ActivityCompleted, ActivityHarnessError:
+	case ActivityIdle, ActivityCompleted, ActivityHarnessError, ActivityQuotaExhausted, ActivityDegenerateOutput:
 		return true
 	}
 	return false
@@ -768,7 +1083,7 @@ func (a Activity) IsTerminal() bool {
 func (a Activity) ImpliesRunning() bool {
 	switch a {
 	case ActivityWorking, ActivityThinking, ActivityExecuting,
-		ActivityWaitingForInput, ActivityBlocked, ActivityIdle, ActivityCompleted, ActivityHarnessError:
+		ActivityWaitingForInput, ActivityBlocked, ActivityIdle, ActivityCompleted, ActivityHarnessError, ActivityQuotaExhausted, ActivityDegenerateOutput:
 		return true
 	}
 	return false
@@ -821,6 +1136,10 @@ func (a Activity) DisplayLabel() string {
 		return "starting"
 	case ActivityHarnessError:
 		return "harness error"
+	case ActivityQuotaExhausted:
+		return "quota exhausted"
+	case ActivityDegenerateOutput:
+		return "degenerate output"
 	}
 	return string(a)
 }

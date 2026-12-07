@@ -325,21 +325,68 @@ func (s *Server) pendingSaverMayApply(ctx context.Context, agent *store.Agent, d
 	}
 	res := agentResource(agent)
 	decision := s.authzService.CheckAccess(ctx, d.identity, res, ActionUpdate)
-	if decision.Allowed {
-		return d, nil
+	if !decision.Allowed {
+		if pendingFoldDenyIndeterminate(decision) {
+			return d, errPendingReauthIndeterminate
+		}
+		confirm := s.authzService.CheckAccess(maskAllAuthzMemo(ctx), d.identity, res, ActionUpdate)
+		switch {
+		case confirm.Allowed:
+		case pendingFoldDenyIndeterminate(confirm):
+			return d, errPendingReauthIndeterminate
+		default:
+			d.out, d.reason = saverUnauthorized, "agent.update denied: "+confirm.Reason
+			return d, nil
+		}
 	}
-	if pendingFoldDenyIndeterminate(decision) {
-		return d, errPendingReauthIndeterminate
+	// S7 (ptone/scion#8812 §3.4): pending config edits on a shell execution
+	// container mirror the live PATCH gate and require owner-human
+	// ActionAttach through authorizeAgentTargetAction.
+	if isShellAgent(agent) {
+		if denial := s.authorizeAgentTargetAction(ctx, d.identity, agent, ActionAttach); denial != nil {
+			if denial.Indeterminate() {
+				return d, errPendingReauthIndeterminate
+			}
+			confirm := s.authorizeAgentTargetAction(maskAllAuthzMemo(ctx), d.identity, agent, ActionAttach)
+			if confirm != nil {
+				if confirm.Indeterminate() {
+					return d, errPendingReauthIndeterminate
+				}
+				d.out, d.reason = saverUnauthorized, "execution container agent.attach denied: "+confirm.Reason()
+				return d, nil
+			}
+		}
 	}
-	confirm := s.authzService.CheckAccess(maskAllAuthzMemo(ctx), d.identity, res, ActionUpdate)
-	switch {
-	case confirm.Allowed:
-		return d, nil
-	case pendingFoldDenyIndeterminate(confirm):
-		return d, errPendingReauthIndeterminate
-	}
-	d.out, d.reason = saverUnauthorized, "agent.update denied: "+confirm.Reason
 	return d, nil
+}
+
+// pendingSaverCheckAttach mirrors a live PATCH's ActionAttach gate for a
+// resolved pending-config saver (such as config.image, ptone/scion#3402),
+// applying the same determinate/indeterminate confirm contract as
+// pendingSaverMayApply.
+func (s *Server) pendingSaverCheckAttach(ctx context.Context, agent *store.Agent, d *pendingSaverIdentity, denyPrefix string) error {
+	if d == nil || d.out != saverApply {
+		return nil
+	}
+	if s.authzService == nil || d.identity == nil {
+		return errPendingReauthIndeterminate
+	}
+	res := agentResource(agent)
+	decision := s.authzService.CheckAccess(ctx, d.identity, res, ActionAttach)
+	if !decision.Allowed {
+		if pendingFoldDenyIndeterminate(decision) {
+			return errPendingReauthIndeterminate
+		}
+		confirm := s.authzService.CheckAccess(maskAllAuthzMemo(ctx), d.identity, res, ActionAttach)
+		switch {
+		case confirm.Allowed:
+		case pendingFoldDenyIndeterminate(confirm):
+			return errPendingReauthIndeterminate
+		default:
+			d.out, d.reason = saverUnauthorized, denyPrefix+": "+confirm.Reason
+		}
+	}
+	return nil
 }
 
 // pendingFoldDenyResult is how a fold treats a deny's cause.
@@ -489,7 +536,7 @@ func (s *Server) resolvePendingUserSaver(ctx context.Context, id string, legacy 
 
 // resolvePendingDevSaver rebuilds the workstation dev user saver.
 func (s *Server) resolvePendingDevSaver(ctx context.Context) (pendingSaverIdentity, error) {
-	if !s.authzService.devLocalAuthorityEnabled() {
+	if !s.authzService.DevLocalAuthorityEnabled() {
 		return pendingSaverIdentity{out: saverUnresolvable, reason: "dev authority is off"}, nil
 	}
 	u, uErr := checkUserAccount(ctx, s.store, devUserPrincipal())

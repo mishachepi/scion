@@ -16,17 +16,18 @@
 
 /**
  * InboxSummaryStore — client-side store for `GET /api/v1/users/me/inbox/summary`
- * (design §5.3).
+ * (design §6.5).
  *
  * - Lazily started when `web.inbox_dashboard` is enabled.
  * - Cross-tab coordination: leader election via Web Locks (`scion-inbox-summary`),
  *   broadcasting fetched summaries over `localStorage` (`scion:inbox-summary`).
  * - Debounces invalidation triggers (750 ms trailing / 4 s max-wait) so bursts
  *   of SSE events fold into a single fetch.
- * - Badge-only consumers fetch `previews=0`; while any tab has `/profile/inbox`
- *   mounted (tracked via `localStorage`), the leader fetches `previews=3`.
+ * - Always fetches `previews=0`; Inbox cards render summary-of-state prose from
+ *   `count`, `capped`, and `breakdown`.
  * - Safety poll: 5 min while SSE is healthy, 30 s while unhealthy.
- * - Schedules an expiry timer for the soonest approval `expiresAt`.
+ * - Schedules an expiry refresh from `min(category.nextExpiresAt)` across all
+ *   expiring categories.
  */
 
 import { apiFetch } from './api.js';
@@ -42,7 +43,6 @@ export { INBOX_SUMMARY_CHANGED_EVENT };
 export const INBOX_SUMMARY_API = '/api/v1/users/me/inbox/summary';
 export const INBOX_LOCK_NAME = 'scion-inbox-summary';
 export const INBOX_SHARE_KEY = 'scion:inbox-summary';
-export const INBOX_MOUNT_KEY = 'scion:inbox-page-mounted';
 
 export const INBOX_DEBOUNCE_MS = 750;
 export const INBOX_MAX_WAIT_MS = 4000;
@@ -50,29 +50,35 @@ export const INBOX_POLL_HEALTHY_MS = 5 * 60 * 1000;
 export const INBOX_POLL_UNHEALTHY_MS = 30 * 1000;
 export const INBOX_FETCH_TIMEOUT_MS = 15_000;
 export const INBOX_LOCK_WAIT_MS = 10_000;
-export const INBOX_PAGE_PREVIEWS = 3;
 
 const MAX_EXPIRY_TIMER_MS = 60 * 60 * 1000; // 1 hour clamp
-const MOUNT_STALE_MS = 60 * 60 * 1000;
 
 export type InboxCategoryState = 'ok' | 'disabled' | 'unavailable' | 'error';
 
-export type InboxCategoryKey = 'decisions' | 'waiting' | 'reviews' | 'approvals' | 'chat';
+export type InboxCategoryKey =
+  | 'decisions'
+  | 'agent_secrets'
+  | 'agent_executions'
+  | 'waiting'
+  | 'pending_secrets'
+  | 'reviews'
+  | 'chat';
 
-export interface InboxApprovalPreview {
-  id: string;
-  kind: string;
-  projectId: string;
-  projectName: string;
-  createdAt: string;
-  href: string;
-  key: string;
-  agentSlug: string;
-  injectionMode?: string;
-  replacesExisting: boolean;
-  allowProgeny: boolean;
-  expiresAt: string;
-}
+export type InboxBreakdownKey =
+  | 'agents'
+  | 'projects'
+  | 'secretsProjects'
+  | 'toAddress'
+  | 'toAddressCapped'
+  | 'requested'
+  | 'requestedCapped'
+  | 'drafts'
+  | 'draftsCapped'
+  | 'unreadConversations'
+  | 'dms'
+  | 'mentions'
+  | 'starredMessages'
+  | 'starredMessagesCapped';
 
 export interface InboxCategory<TPreview = unknown> {
   state: InboxCategoryState;
@@ -83,7 +89,8 @@ export interface InboxCategory<TPreview = unknown> {
   errorCode?: string;
   previews: TPreview[];
   agentIds?: string[];
-  breakdown?: Record<string, number>;
+  breakdown?: Partial<Record<InboxBreakdownKey, number>> & Record<string, number>;
+  nextExpiresAt?: string;
 }
 
 export interface InboxSummaryResponse {
@@ -93,9 +100,11 @@ export interface InboxSummaryResponse {
   categories: {
     decisions: InboxCategory;
     waiting: InboxCategory;
+    pending_secrets: InboxCategory;
     reviews: InboxCategory;
-    approvals: InboxCategory<InboxApprovalPreview>;
     chat: InboxCategory;
+    agent_secrets?: InboxCategory;
+    agent_executions?: InboxCategory;
   };
 }
 
@@ -107,48 +116,8 @@ export interface InboxHintEvent {
 
 interface SharedInboxPayload {
   userId: string;
-  previews: number;
   fetchedAt: number;
   summary: InboxSummaryResponse;
-}
-
-interface MountMap {
-  [tabId: string]: number;
-}
-
-function createTabId(): string {
-  return `tab-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-}
-
-function readMountMap(): MountMap {
-  try {
-    const raw = localStorage.getItem(INBOX_MOUNT_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    const now = Date.now();
-    const out: MountMap = {};
-    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-      if (typeof v === 'number' && now - v < MOUNT_STALE_MS) {
-        out[k] = v;
-      }
-    }
-    return out;
-  } catch {
-    return {};
-  }
-}
-
-function writeMountMap(map: MountMap): void {
-  try {
-    if (Object.keys(map).length === 0) {
-      localStorage.removeItem(INBOX_MOUNT_KEY);
-    } else {
-      localStorage.setItem(INBOX_MOUNT_KEY, JSON.stringify(map));
-    }
-  } catch {
-    // Ignore storage quota/availability errors.
-  }
 }
 
 function readSharedPayload(userId: string): SharedInboxPayload | null {
@@ -160,7 +129,6 @@ function readSharedPayload(userId: string): SharedInboxPayload | null {
       !parsed ||
       parsed.userId !== userId ||
       typeof parsed.fetchedAt !== 'number' ||
-      typeof parsed.previews !== 'number' ||
       !parsed.summary
     ) {
       return null;
@@ -180,12 +148,9 @@ function writeSharedPayload(payload: SharedInboxPayload): void {
 }
 
 export class InboxSummaryStore {
-  private readonly tabId = createTabId();
   private started = false;
   private userId = '';
-  private pageMountCount = 0;
   private _summary: InboxSummaryResponse | null = null;
-  private _summaryPreviews = 0;
   private _loading = false;
   private _error: string | null = null;
   private _unavailable404 = false;
@@ -225,28 +190,14 @@ export class InboxSummaryStore {
     if (e.key === INBOX_SHARE_KEY && this.userId) {
       const shared = readSharedPayload(this.userId);
       if (shared) {
-        this.applySummary(shared.summary, shared.previews);
+        this.applySummary(shared.summary);
       }
-    } else if (
-      e.key === INBOX_MOUNT_KEY &&
-      this.hasAnyMountedPage() &&
-      this._summaryPreviews < INBOX_PAGE_PREVIEWS
-    ) {
-      this.requestRefresh({ immediate: true });
     }
   };
 
   private boundOnFeatureFlagsChanged = (): void => {
     if (!isInboxDashboardEnabled()) {
       this.stop();
-    }
-  };
-
-  private boundOnUnload = (): void => {
-    if (this.pageMountCount > 0) {
-      const map = readMountMap();
-      delete map[this.tabId];
-      writeMountMap(map);
     }
   };
 
@@ -298,12 +249,11 @@ export class InboxSummaryStore {
           this.expiryTimer = null;
         }
         this._summary = null;
-        this._summaryPreviews = 0;
         this._error = null;
         this._unavailable404 = false;
         const shared = readSharedPayload(this.userId);
         if (shared) {
-          this.applySummary(shared.summary, shared.previews);
+          this.applySummary(shared.summary);
         } else {
           this.emitChanged();
         }
@@ -317,15 +267,16 @@ export class InboxSummaryStore {
     stateManager.addEventListener('inbox-changed', this.boundOnInboxChanged);
     stateManager.addEventListener('notification-created', this.boundOnTriggerEvent);
     stateManager.addEventListener('decision-updated', this.boundOnTriggerEvent);
+    stateManager.addEventListener('message-action-updated', this.boundOnTriggerEvent);
     stateManager.addEventListener('chat-message-received', this.boundOnTriggerEvent);
     stateManager.addEventListener('chat-read-state-updated', this.boundOnTriggerEvent);
+    stateManager.addEventListener('chat-stars-updated', this.boundOnTriggerEvent);
     stateManager.addEventListener('connected', this.boundOnTriggerEvent);
 
     if (typeof window !== 'undefined') {
       window.addEventListener(PENDING_SECRETS_CHANGED_EVENT, this.boundOnTriggerEvent);
       window.addEventListener(FEATURE_FLAGS_CHANGED_EVENT, this.boundOnFeatureFlagsChanged);
       window.addEventListener('storage', this.boundOnStorage);
-      window.addEventListener('beforeunload', this.boundOnUnload);
     }
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', this.boundOnVisibilityChange);
@@ -335,7 +286,7 @@ export class InboxSummaryStore {
     if (this.userId) {
       const shared = readSharedPayload(this.userId);
       if (shared) {
-        this.applySummary(shared.summary, shared.previews);
+        this.applySummary(shared.summary);
       }
     }
 
@@ -351,15 +302,16 @@ export class InboxSummaryStore {
     stateManager.removeEventListener('inbox-changed', this.boundOnInboxChanged);
     stateManager.removeEventListener('notification-created', this.boundOnTriggerEvent);
     stateManager.removeEventListener('decision-updated', this.boundOnTriggerEvent);
+    stateManager.removeEventListener('message-action-updated', this.boundOnTriggerEvent);
     stateManager.removeEventListener('chat-message-received', this.boundOnTriggerEvent);
     stateManager.removeEventListener('chat-read-state-updated', this.boundOnTriggerEvent);
+    stateManager.removeEventListener('chat-stars-updated', this.boundOnTriggerEvent);
     stateManager.removeEventListener('connected', this.boundOnTriggerEvent);
 
     if (typeof window !== 'undefined') {
       window.removeEventListener(PENDING_SECRETS_CHANGED_EVENT, this.boundOnTriggerEvent);
       window.removeEventListener(FEATURE_FLAGS_CHANGED_EVENT, this.boundOnFeatureFlagsChanged);
       window.removeEventListener('storage', this.boundOnStorage);
-      window.removeEventListener('beforeunload', this.boundOnUnload);
     }
     if (typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', this.boundOnVisibilityChange);
@@ -367,32 +319,16 @@ export class InboxSummaryStore {
   }
 
   /**
-   * Registers an active `/profile/inbox` page mount so the leader fetches
-   * previews (`previews=3`) instead of counts-only (`previews=0`).
-   * Returns a cleanup function to call on unmount.
+   * Ensures the store is started when `/profile/inbox` mounts and refreshes
+   * immediately if no summary is loaded yet. Returns a cleanup function.
    */
   mountPage(userId?: string): () => void {
-    this.pageMountCount += 1;
-    const map = readMountMap();
-    map[this.tabId] = Date.now();
-    writeMountMap(map);
-
+    const wasStarted = this.started;
     this.ensureStarted(userId);
-    if (!this._summary || this._summaryPreviews < INBOX_PAGE_PREVIEWS) {
+    if (wasStarted && !this._summary && !this.inFlight) {
       this.requestRefresh({ immediate: true });
     }
-
-    let cleaned = false;
-    return () => {
-      if (cleaned) return;
-      cleaned = true;
-      this.pageMountCount = Math.max(0, this.pageMountCount - 1);
-      if (this.pageMountCount === 0) {
-        const current = readMountMap();
-        delete current[this.tabId];
-        writeMountMap(current);
-      }
-    };
+    return () => {};
   }
 
   /**
@@ -425,71 +361,18 @@ export class InboxSummaryStore {
     }
   }
 
-  /**
-   * Optimistically removes an approval preview and decrements the approvals
-   * count/total immediately after an inline approve/reject, then schedules a
-   * server refetch to reconcile.
-   */
-  optimisticRemoveApproval(id: string): void {
-    if (!this._summary) {
-      this.requestRefresh({ immediate: true });
-      return;
-    }
-    const approvals = this._summary.categories.approvals;
-    if (approvals.state !== 'ok') {
-      this.requestRefresh({ immediate: true });
-      return;
-    }
-    const nextPreviews = approvals.previews.filter((p) => p.id !== id);
-    const nextCount = Math.max(0, approvals.count - 1);
-    const delta = approvals.count - nextCount;
-    const nextSummary: InboxSummaryResponse = {
-      ...this._summary,
-      total: Math.max(0, this._summary.total - delta),
-      categories: {
-        ...this._summary.categories,
-        approvals: {
-          ...approvals,
-          count: nextCount,
-          previews: nextPreviews,
-        },
-      },
-    };
-    this.applySummary(nextSummary, this._summaryPreviews);
-    if (this.userId) {
-      writeSharedPayload({
-        userId: this.userId,
-        previews: this._summaryPreviews,
-        fetchedAt: Date.now(),
-        summary: nextSummary,
-      });
-    }
-    this.requestRefresh({ immediate: true, force: true });
-  }
-
   /** @internal test-only reset. */
   resetForTests(): void {
     this.stop();
     resetInboxSummaryBadgeCacheForTests();
     this.userId = '';
-    this.pageMountCount = 0;
     this._summary = null;
-    this._summaryPreviews = 0;
     this._loading = false;
     this._error = null;
     this._unavailable404 = false;
     this.inFlight = false;
     this.pendingRefetch = false;
     this.pendingEventAt = 0;
-  }
-
-  private hasAnyMountedPage(): boolean {
-    if (this.pageMountCount > 0) return true;
-    return Object.keys(readMountMap()).length > 0;
-  }
-
-  private desiredPreviews(): number {
-    return this.hasAnyMountedPage() ? INBOX_PAGE_PREVIEWS : 0;
   }
 
   private clearDebounceTimers(): void {
@@ -515,18 +398,21 @@ export class InboxSummaryStore {
     }
   }
 
+  private pollIntervalMs(): number {
+    return stateManager.isConnected ? INBOX_POLL_HEALTHY_MS : INBOX_POLL_UNHEALTHY_MS;
+  }
+
   private schedulePoll(): void {
     if (this.pollTimer !== null) {
       clearTimeout(this.pollTimer);
       this.pollTimer = null;
     }
     if (!this.started) return;
-    const healthy = stateManager.isConnected;
-    const delay = healthy ? INBOX_POLL_HEALTHY_MS : INBOX_POLL_UNHEALTHY_MS;
+    const delay = this.pollIntervalMs();
     this.pollTimer = setTimeout(() => {
       this.pollTimer = null;
       if (!this.started) return;
-      void this.fetchNow();
+      void this.fetchNow(false, true);
       this.schedulePoll();
     }, delay);
   }
@@ -536,12 +422,12 @@ export class InboxSummaryStore {
       clearTimeout(this.expiryTimer);
       this.expiryTimer = null;
     }
-    const approvals = summary.categories?.approvals;
-    if (!approvals || approvals.state !== 'ok' || approvals.previews.length === 0) return;
+    const candidates = Object.values(summary.categories ?? {});
 
     let soonestMs = Number.POSITIVE_INFINITY;
-    for (const p of approvals.previews) {
-      const ts = Date.parse(p.expiresAt);
+    for (const cat of candidates) {
+      if (!cat || cat.state !== 'ok' || !cat.nextExpiresAt) continue;
+      const ts = Date.parse(cat.nextExpiresAt);
       if (!Number.isNaN(ts) && ts < soonestMs) {
         soonestMs = ts;
       }
@@ -555,9 +441,8 @@ export class InboxSummaryStore {
     }, delay);
   }
 
-  private applySummary(summary: InboxSummaryResponse, previews: number): void {
+  private applySummary(summary: InboxSummaryResponse): void {
     this._summary = summary;
-    this._summaryPreviews = previews;
     this._error = null;
     this._unavailable404 = false;
     this.scheduleExpiryTimer(summary);
@@ -574,16 +459,20 @@ export class InboxSummaryStore {
     }
   }
 
-  private async fetchNow(force = false): Promise<void> {
+  private async fetchNow(force = false, isPoll = false): Promise<void> {
     if (!this.started || !isInboxDashboardEnabled()) return;
     if (this.inFlight) {
-      this.pendingRefetch = true;
+      if (!isPoll) {
+        this.pendingRefetch = true;
+      }
       return;
     }
 
     this.inFlight = true;
-    const triggeredAt = this.pendingEventAt;
-    const previews = this.desiredPreviews();
+    const triggeredAt = isPoll ? 0 : this.pendingEventAt;
+    if (!isPoll) {
+      this.pendingEventAt = 0;
+    }
     const isFirstLoad = this._summary === null;
     if (isFirstLoad) {
       this._loading = true;
@@ -596,13 +485,20 @@ export class InboxSummaryStore {
         const uid = this.userId || stateManager.getCurrentUserId() || '';
         if (uid) this.userId = uid;
 
-        // If another tab just fetched a fresh summary with enough previews after
-        // our triggering event, adopt it instead of issuing a duplicate request.
-        if (!force && uid && triggeredAt > 0) {
+        // If another tab already fetched a fresh summary, adopt it instead of
+        // issuing a duplicate request:
+        // - event-triggered refreshes adopt payloads fetched at/after the event;
+        // - safety polls adopt payloads younger than the active poll interval.
+        if (!force && uid && (triggeredAt > 0 || isPoll)) {
           const shared = readSharedPayload(uid);
-          if (shared && shared.fetchedAt >= triggeredAt && shared.previews >= previews) {
-            this.applySummary(shared.summary, shared.previews);
-            return;
+          if (shared) {
+            const eventFresh = triggeredAt > 0 && shared.fetchedAt >= triggeredAt;
+            const age = Date.now() - shared.fetchedAt;
+            const pollFresh = isPoll && age >= 0 && age < this.pollIntervalMs();
+            if (eventFresh || pollFresh) {
+              this.applySummary(shared.summary);
+              return;
+            }
           }
         }
 
@@ -610,7 +506,7 @@ export class InboxSummaryStore {
         const timeout = setTimeout(() => controller.abort(), INBOX_FETCH_TIMEOUT_MS);
         const fetchedAt = Date.now();
         try {
-          const res = await apiFetch(`${INBOX_SUMMARY_API}?previews=${previews}`, {
+          const res = await apiFetch(`${INBOX_SUMMARY_API}?previews=0`, {
             signal: controller.signal,
           });
           if (!this.started || (uid && this.userId && this.userId !== uid)) return;
@@ -628,9 +524,9 @@ export class InboxSummaryStore {
           }
           const data = (await res.json()) as InboxSummaryResponse;
           if (!this.started || (uid && this.userId && this.userId !== uid)) return;
-          this.applySummary(data, previews);
+          this.applySummary(data);
           if (uid) {
-            writeSharedPayload({ userId: uid, previews, fetchedAt, summary: data });
+            writeSharedPayload({ userId: uid, fetchedAt, summary: data });
           }
         } catch (err) {
           if (!this.started || (uid && this.userId && this.userId !== uid)) return;

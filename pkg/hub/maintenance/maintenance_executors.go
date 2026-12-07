@@ -29,12 +29,14 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	cloudbuild "cloud.google.com/go/cloudbuild/apiv1/v2"
 	cloudbuildpb "cloud.google.com/go/cloudbuild/apiv1/v2/cloudbuildpb"
 	gcstorage "cloud.google.com/go/storage"
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
+	"github.com/GoogleCloudPlatform/scion/pkg/githubfetch"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/rebuildpreflight"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/unitdrift"
 	"github.com/GoogleCloudPlatform/scion/pkg/preflight"
@@ -547,26 +549,24 @@ func (e *RebuildServerExecutor) RunWithBeforeRestart(ctx context.Context, logger
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 	plan.bin = filepath.Join(tmpDir, "scion")
 	plan.ldflags = GitBuildLDFlags(commit, time.Now())
-	if err := runRebuildSteps(ctx, logger, rebuildBuild, plan); err != nil {
-		return err
-	}
-	_, _ = fmt.Fprintf(logger, "==> Verifying the build\n")
-	if err := VerifyGitBuild(ctx, plan.bin, commit, logger); err != nil {
-		return fmt.Errorf("verification failed: %w", err)
-	}
 
-	// ── Preflight checks on the newly built binary (Slice 2b) ───────────
-	if err := e.runPreflightStage(ctx, logger, plan.bin); err != nil {
-		return err
-	}
-
-	// ── Database snapshot, before anything changes ──────────────────────
+	// ── Database snapshot (concurrent with build and verify) ────────────
 	// As for update-binary (design D4). It is what "Restoring after a
 	// failed update" restores, including after a Git build the
-	// boot-failure guard leaves stopped. On the run ctx: VACUUM INTO of a
-	// large database can take a while.
-	snapshot, err := takeUpdateSnapshot(ctx, e.snapshots, e.current, logger, "hub.maintenance.rebuild-server",
+	// boot-failure guard leaves stopped.
+	buildCtx, cancelBuild := context.WithCancel(ctx)
+	snap := startUpdateSnapshot(ctx, cancelBuild, e.snapshots, e.current, "hub.maintenance.rebuild-server",
 		"The rebuild goes ahead without one.")
+
+	// Cancellation-caused errors wrap buildCtx.Err() at their origin
+	// (runRebuildSteps, VerifyGitBuild, and runPreflightStage). Do not
+	// retroactively wrap buildCtx.Err() here so an independent build or
+	// verification error is not misclassified as context.Canceled when a
+	// concurrent snapshot failure cancels buildCtx first.
+	buildErr := e.buildAndVerify(buildCtx, logger, plan, commit)
+	cancelBuild()
+
+	snapshot, err := snap.finish(ctx, logger, buildErr)
 	if err != nil {
 		return err
 	}
@@ -665,6 +665,19 @@ func (e *RebuildServerExecutor) RunWithBeforeRestart(ctx context.Context, logger
 	return nil
 }
 
+// buildAndVerify runs the rebuild build steps, verifies the built binary, and
+// runs the Slice 2b preflight stage on it.
+func (e *RebuildServerExecutor) buildAndVerify(ctx context.Context, logger io.Writer, plan rebuildPlan, commit string) error {
+	if err := runRebuildSteps(ctx, logger, rebuildBuild, plan); err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintf(logger, "==> Verifying the build\n")
+	if err := VerifyGitBuild(ctx, plan.bin, commit, logger); err != nil {
+		return fmt.Errorf("verification failed: %w", err)
+	}
+	return e.runPreflightStage(ctx, logger, plan.bin)
+}
+
 // checkUnit compares the installed systemd unit with the template in the
 // tree just checked out, records the result for the Maintenance banner
 // and returns the report text.
@@ -716,6 +729,19 @@ type rebuildPlan struct {
 	ldflags       string                // -ldflags value (rebuildBuild)
 }
 
+// syncWriter serializes Write calls to an underlying io.Writer so it can be
+// shared safely between os/exec's concurrent stdout and stderr copy goroutines.
+type syncWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (s *syncWriter) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.w.Write(p)
+}
+
 // runRebuildSteps builds the step table of phase and runs it in order,
 // logging each step, and stops at the first failure. The table (its git
 // commands included) and the process start are kept in this one function so
@@ -747,8 +773,9 @@ func runRebuildSteps(ctx context.Context, logger io.Writer, phase rebuildPhase, 
 		return fmt.Errorf("unknown rebuild phase %d", phase)
 	}
 	log := logging.Subsystem("hub.maintenance.rebuild-server")
+	syncLogger := &syncWriter{w: logger}
 	for i, step := range steps {
-		_, _ = fmt.Fprintf(logger, "==> %s\n", step.name)
+		_, _ = fmt.Fprintf(syncLogger, "==> %s\n", step.name)
 		log.Debug("Executing step",
 			"step", i+1, "name", step.name,
 			"cmd", step.cmd, "args", fmt.Sprint(step.args), "dir", step.dir)
@@ -757,8 +784,8 @@ func runRebuildSteps(ctx context.Context, logger io.Writer, phase rebuildPhase, 
 			cmd.Dir = step.dir
 		}
 		var stderr bytes.Buffer
-		cmd.Stdout = logger
-		cmd.Stderr = io.MultiWriter(logger, &stderr)
+		cmd.Stdout = syncLogger
+		cmd.Stderr = io.MultiWriter(syncLogger, &stderr)
 		if err := cmd.Run(); err != nil {
 			errDetail := strings.TrimSpace(stderr.String())
 			log.Error("Step failed",
@@ -768,15 +795,34 @@ func runRebuildSteps(ctx context.Context, logger io.Writer, phase rebuildPhase, 
 			if p.pin != nil && !p.pin.Detached && len(step.args) > 0 && step.args[0] == "merge-base" {
 				return fmt.Errorf("the failed run's commit is no longer on %s; review and re-run", p.pin.Branch)
 			}
-			if errDetail != "" {
-				return fmt.Errorf("%s failed: %s", step.name, errDetail)
-			}
-			return fmt.Errorf("%s failed: %w", step.name, err)
+			return formatRebuildStepError(step.name, ctx.Err(), err, errDetail)
 		}
 		log.Debug("Step completed", "step", i+1, "name", step.name)
-		_, _ = fmt.Fprintln(logger)
+		_, _ = fmt.Fprintln(syncLogger)
 	}
 	return nil
+}
+
+// formatRebuildStepError formats a failed rebuild step error. When ctxErr is
+// non-nil, the returned error always wraps both err and ctxErr (avoiding a
+// duplicate wrap when err already satisfies errors.Is(err, ctxErr)) even when
+// errDetail is non-empty, so callers such as combineSnapshotError can still
+// classify cancellation via errors.Is.
+func formatRebuildStepError(stepName string, ctxErr, err error, errDetail string) error {
+	if ctxErr != nil {
+		wrapped := err
+		if !errors.Is(err, ctxErr) {
+			wrapped = fmt.Errorf("%w: %w", err, ctxErr)
+		}
+		if errDetail != "" {
+			return fmt.Errorf("%s failed: %s: %w", stepName, errDetail, wrapped)
+		}
+		return fmt.Errorf("%s failed: %w", stepName, wrapped)
+	}
+	if errDetail != "" {
+		return fmt.Errorf("%s failed: %s", stepName, errDetail)
+	}
+	return fmt.Errorf("%s failed: %w", stepName, err)
 }
 
 // errDetachedHead refuses a rebuild with no branch to reset to: the checkout
@@ -844,7 +890,7 @@ func (e *RebuildServerExecutor) persistUnitStatus(ctx context.Context, logger io
 	log := logging.Subsystem("hub.maintenance.rebuild-server")
 	defer func() {
 		if r := recover(); r != nil {
-			log.Warn("Recording the systemd unit status panicked", "panic", fmt.Sprint(r))
+			log.Warn("Recording the systemd unit status panicked", "panic_type", fmt.Sprintf("%T", r))
 			_, _ = fmt.Fprintf(logger, "Warning: could not record the systemd unit status: internal error\n\n")
 		}
 	}()
@@ -957,16 +1003,17 @@ func (e *RebuildWebExecutor) Run(ctx context.Context, logger io.Writer, params m
 	}
 	steps = append(steps, step{"Building web assets", "make", []string{"web"}})
 
+	syncLogger := &syncWriter{w: logger}
 	for i, step := range steps {
-		_, _ = fmt.Fprintf(logger, "==> %s\n", step.name)
+		_, _ = fmt.Fprintf(syncLogger, "==> %s\n", step.name)
 		log.Debug("Executing step",
 			"step", i+1, "name", step.name,
 			"cmd", step.cmd, "args", fmt.Sprint(step.args))
 		cmd := exec.CommandContext(ctx, step.cmd, step.args...)
 		cmd.Dir = repoPath
 		var stderr bytes.Buffer
-		cmd.Stdout = logger
-		cmd.Stderr = io.MultiWriter(logger, &stderr)
+		cmd.Stdout = syncLogger
+		cmd.Stderr = io.MultiWriter(syncLogger, &stderr)
 		if err := cmd.Run(); err != nil {
 			errDetail := strings.TrimSpace(stderr.String())
 			log.Error("Step failed",
@@ -978,7 +1025,7 @@ func (e *RebuildWebExecutor) Run(ctx context.Context, logger io.Writer, params m
 			return fmt.Errorf("%s failed: %w", step.name, err)
 		}
 		log.Debug("Step completed", "step", i+1, "name", step.name)
-		_, _ = fmt.Fprintln(logger)
+		_, _ = fmt.Fprintln(syncLogger)
 	}
 
 	log.Info("Web frontend rebuild complete")
@@ -1769,27 +1816,6 @@ func ExtractScionBinary(tarballPath, destDir string, logger io.Writer) (string, 
 // errExtractTooLarge reports a tarball that decompresses past the cap.
 var errExtractTooLarge = errors.New("release archive exceeds the extraction size limit")
 
-// cappedReader returns errExtractTooLarge once more than n bytes were read.
-type cappedReader struct {
-	r io.Reader
-	n int64 // bytes still allowed
-}
-
-func (c *cappedReader) Read(p []byte) (int, error) {
-	if c.n < 0 {
-		return 0, errExtractTooLarge
-	}
-	if int64(len(p)) > c.n+1 {
-		p = p[:c.n+1]
-	}
-	n, err := c.r.Read(p)
-	c.n -= int64(n)
-	if c.n < 0 {
-		return n, errExtractTooLarge
-	}
-	return n, err
-}
-
 func extractScionBinary(tarballPath, destDir string, logger io.Writer, maxBytes int64) (string, error) {
 	return extractRootEntry(tarballPath, destDir, "scion", logger, maxBytes)
 }
@@ -1812,7 +1838,7 @@ func extractRootEntry(tarballPath, destDir, entry string, logger io.Writer, maxB
 	}
 	defer func() { _ = gz.Close() }()
 
-	tr := tar.NewReader(&cappedReader{r: gz, n: maxBytes})
+	tr := tar.NewReader(githubfetch.NewStreamCapReader(gz, maxBytes, errExtractTooLarge))
 	extractDir := filepath.Join(destDir, "extracted")
 	if err := os.MkdirAll(extractDir, 0o755); err != nil {
 		return "", fmt.Errorf("create extract directory: %w", err)
@@ -1922,6 +1948,9 @@ func VerifyScionBinary(ctx context.Context, binaryPath, expectedVersion string, 
 
 	_, _ = fmt.Fprintf(logger, "Running: %s version --format json\n", binaryPath)
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil && !errors.Is(err, ctx.Err()) {
+			return fmt.Errorf("binary version check failed: %w: %w (stderr: %s)", err, ctx.Err(), strings.TrimSpace(stderr.String()))
+		}
 		return fmt.Errorf("binary version check failed: %w (stderr: %s)", err, strings.TrimSpace(stderr.String()))
 	}
 

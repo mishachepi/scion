@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"os/user"
@@ -26,6 +27,7 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/hooks"
+	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/initenv"
 	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/log"
 	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/procreap"
 	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/services"
@@ -284,6 +286,9 @@ func TestInitCommand_Integration(t *testing.T) {
 	if os.Getenv("SCION_INTEGRATION_TEST") == "" {
 		t.Skip("skipping integration test: SCION_INTEGRATION_TEST not set")
 	}
+	if os.Geteuid() == 0 {
+		t.Skip("skipping integration test as root: subprocess runs real sciontool init against container paths")
+	}
 
 	// Clear Hub env vars so the subprocess cannot talk to the real Hub
 	// and corrupt agent state. See issue #123.
@@ -368,39 +373,45 @@ func TestGitCloneWorkspace_WorkspaceExists(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if isWorkspaceEmpty(tmpDir) {
+	empty, err := isWorkspaceEmpty(tmpDir)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if empty {
 		t.Error("expected non-empty workspace to return false for isWorkspaceEmpty")
 	}
 }
 
 func TestIsWorkspaceEmpty(t *testing.T) {
-	t.Run("nonexistent directory", func(t *testing.T) {
-		if !isWorkspaceEmpty("/nonexistent/path/12345") {
-			t.Error("expected true for nonexistent directory")
+	assertEmpty := func(t *testing.T, path string, want bool) {
+		t.Helper()
+		got, err := isWorkspaceEmpty(path)
+		if err != nil {
+			t.Fatalf("isWorkspaceEmpty(%q) unexpected error: %v", path, err)
 		}
+		if got != want {
+			t.Errorf("isWorkspaceEmpty(%q) = %v, want %v", path, got, want)
+		}
+	}
+
+	t.Run("nonexistent directory", func(t *testing.T) {
+		assertEmpty(t, filepath.Join(t.TempDir(), "does-not-exist"), true)
 	})
 
 	t.Run("empty directory", func(t *testing.T) {
-		tmpDir := t.TempDir()
-		if !isWorkspaceEmpty(tmpDir) {
-			t.Error("expected true for empty directory")
-		}
+		assertEmpty(t, t.TempDir(), true)
 	})
 
 	t.Run("directory with files", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		_ = os.WriteFile(filepath.Join(tmpDir, "file.txt"), []byte("content"), 0644)
-		if isWorkspaceEmpty(tmpDir) {
-			t.Error("expected false for directory with files")
-		}
+		assertEmpty(t, tmpDir, false)
 	})
 
 	t.Run("directory with only .scion marker", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		_ = os.MkdirAll(filepath.Join(tmpDir, ".scion"), 0755)
-		if !isWorkspaceEmpty(tmpDir) {
-			t.Error("expected true when workspace contains only .scion marker")
-		}
+		assertEmpty(t, tmpDir, true)
 	})
 
 	// A workspace whose only entry is an exact-name ".agents" SYMLINK is
@@ -412,26 +423,20 @@ func TestIsWorkspaceEmpty(t *testing.T) {
 		if err := os.Symlink(target, filepath.Join(tmpDir, ".agents")); err != nil {
 			t.Skipf("cannot create symlink: %v", err)
 		}
-		if isWorkspaceEmpty(tmpDir) {
-			t.Error("expected false when the workspace's only entry is a .agents symlink")
-		}
+		assertEmpty(t, tmpDir, false)
 	})
 
 	t.Run("directory with only .scion-volumes", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		_ = os.MkdirAll(filepath.Join(tmpDir, ".scion-volumes"), 0755)
-		if !isWorkspaceEmpty(tmpDir) {
-			t.Error("expected true when workspace contains only .scion-volumes")
-		}
+		assertEmpty(t, tmpDir, true)
 	})
 
 	t.Run("directory with .scion and .scion-volumes", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		_ = os.MkdirAll(filepath.Join(tmpDir, ".scion"), 0755)
 		_ = os.MkdirAll(filepath.Join(tmpDir, ".scion-volumes"), 0755)
-		if !isWorkspaceEmpty(tmpDir) {
-			t.Error("expected true when workspace contains only .scion and .scion-volumes")
-		}
+		assertEmpty(t, tmpDir, true)
 	})
 
 	t.Run("cased marker name on a case-sensitive filesystem is content", func(t *testing.T) {
@@ -446,26 +451,20 @@ func TestIsWorkspaceEmpty(t *testing.T) {
 			t.Skip("the temp filesystem is case-insensitive")
 		}
 		_ = os.MkdirAll(filepath.Join(tmpDir, ".SCION"), 0755)
-		if isWorkspaceEmpty(tmpDir) {
-			t.Error("expected false: .SCION is a different entry on a case-sensitive filesystem")
-		}
+		assertEmpty(t, tmpDir, false)
 	})
 
 	t.Run("directory with .scion marker and real content", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		_ = os.MkdirAll(filepath.Join(tmpDir, ".scion"), 0755)
 		_ = os.WriteFile(filepath.Join(tmpDir, "README.md"), []byte("content"), 0644)
-		if isWorkspaceEmpty(tmpDir) {
-			t.Error("expected false when workspace has .scion and real files")
-		}
+		assertEmpty(t, tmpDir, false)
 	})
 
 	t.Run("directory with only .agents marker", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		_ = os.MkdirAll(filepath.Join(tmpDir, ".agents"), 0755)
-		if !isWorkspaceEmpty(tmpDir) {
-			t.Error("expected true when workspace contains only .agents marker")
-		}
+		assertEmpty(t, tmpDir, true)
 	})
 
 	t.Run("directory with all provisioning markers", func(t *testing.T) {
@@ -473,17 +472,112 @@ func TestIsWorkspaceEmpty(t *testing.T) {
 		_ = os.MkdirAll(filepath.Join(tmpDir, ".scion"), 0755)
 		_ = os.MkdirAll(filepath.Join(tmpDir, ".scion-volumes"), 0755)
 		_ = os.MkdirAll(filepath.Join(tmpDir, ".agents"), 0755)
-		if !isWorkspaceEmpty(tmpDir) {
-			t.Error("expected true when workspace contains only .scion, .scion-volumes, and .agents")
-		}
+		assertEmpty(t, tmpDir, true)
 	})
 
 	t.Run("directory with .agents and real content", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		_ = os.MkdirAll(filepath.Join(tmpDir, ".agents"), 0755)
 		_ = os.WriteFile(filepath.Join(tmpDir, "main.go"), []byte("package main"), 0644)
-		if isWorkspaceEmpty(tmpDir) {
-			t.Error("expected false when workspace has .agents and real files")
+		assertEmpty(t, tmpDir, false)
+	})
+
+	t.Run("path is a regular file returns error", func(t *testing.T) {
+		filePath := filepath.Join(t.TempDir(), "not-a-dir")
+		if err := os.WriteFile(filePath, []byte("content"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		empty, err := isWorkspaceEmpty(filePath)
+		if err == nil {
+			t.Fatal("expected error for non-directory path")
+		}
+		if errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("expected non-ErrNotExist error, got: %v", err)
+		}
+		if empty {
+			t.Error("expected empty=false on read error")
+		}
+	})
+
+	t.Run("unreadable directory returns error", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("running as root; chmod 000 does not block ReadDir")
+		}
+		dir := filepath.Join(t.TempDir(), "unreadable")
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+
+		empty, err := isWorkspaceEmpty(dir)
+		if err == nil {
+			t.Fatal("expected error for unreadable directory")
+		}
+		if !errors.Is(err, fs.ErrPermission) {
+			t.Errorf("expected fs.ErrPermission, got: %v", err)
+		}
+		if empty {
+			t.Error("expected empty=false on read error")
+		}
+	})
+}
+
+func TestGitCloneWorkspace_ReadErrorFailsClosed(t *testing.T) {
+	t.Run("workspace path is a regular file", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		filePath := filepath.Join(tmpDir, "not-a-dir")
+		const origContent = "do not overwrite"
+		if err := os.WriteFile(filePath, []byte(origContent), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Setenv("SCION_GIT_CLONE_URL", "https://example.invalid/repo.git")
+		t.Setenv("SCION_WORKSPACE_PATH", filePath)
+
+		err := gitCloneWorkspace(0, 0, t.TempDir(), false)
+		if err == nil {
+			t.Fatal("expected gitCloneWorkspace to fail when workspace path is a regular file")
+		}
+		if !strings.Contains(err.Error(), "inspect workspace") {
+			t.Errorf("expected workspace inspection error, got: %v", err)
+		}
+		got, readErr := os.ReadFile(filePath)
+		if readErr != nil || string(got) != origContent {
+			t.Errorf("file at workspace path was modified: content=%q err=%v", got, readErr)
+		}
+	})
+
+	t.Run("workspace directory is unreadable", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("running as root; chmod 000 does not block ReadDir")
+		}
+		wsDir := filepath.Join(t.TempDir(), "workspace")
+		if err := os.MkdirAll(wsDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wsDir, "keep.txt"), []byte("keep"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(wsDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(wsDir, 0o755) })
+
+		t.Setenv("SCION_GIT_CLONE_URL", "https://example.invalid/repo.git")
+		t.Setenv("SCION_WORKSPACE_PATH", wsDir)
+
+		err := gitCloneWorkspace(0, 0, t.TempDir(), false)
+		if err == nil {
+			t.Fatal("expected gitCloneWorkspace to fail when workspace directory is unreadable")
+		}
+		if !errors.Is(err, fs.ErrPermission) {
+			t.Errorf("expected fs.ErrPermission, got: %v", err)
+		}
+		if !strings.Contains(err.Error(), "inspect workspace") {
+			t.Errorf("expected workspace inspection error, got: %v", err)
 		}
 	})
 }
@@ -922,13 +1016,13 @@ func TestWriteEnvFile(t *testing.T) {
 	content := string(data)
 
 	// Should contain SCION_ vars
-	if !strings.Contains(content, `export SCION_AGENT_NAME="test-agent"`) {
+	if !strings.Contains(content, `export SCION_AGENT_NAME='test-agent'`) {
 		t.Errorf("expected SCION_AGENT_NAME in env file, got:\n%s", content)
 	}
-	if !strings.Contains(content, `export SCION_AUTH_TOKEN="secret-token-123"`) {
+	if !strings.Contains(content, `export SCION_AUTH_TOKEN='secret-token-123'`) {
 		t.Errorf("expected SCION_AUTH_TOKEN in env file, got:\n%s", content)
 	}
-	if !strings.Contains(content, `export SCION_HARNESS="gemini"`) {
+	if !strings.Contains(content, `export SCION_HARNESS='gemini'`) {
 		t.Errorf("expected SCION_HARNESS in env file, got:\n%s", content)
 	}
 
@@ -956,7 +1050,7 @@ func TestWriteEnvFile_IncludesGitHubToken(t *testing.T) {
 		t.Fatalf("failed to read scion-env file: %v", err)
 	}
 
-	if !strings.Contains(string(data), `export GITHUB_TOKEN="ghp_test123"`) {
+	if !strings.Contains(string(data), `export GITHUB_TOKEN='ghp_test123'`) {
 		t.Errorf("expected GITHUB_TOKEN in env file, got:\n%s", string(data))
 	}
 }
@@ -973,7 +1067,7 @@ func TestWriteEnvFile_ReflectsUpdatedGitHubToken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to read scion-env file: %v", err)
 	}
-	if !strings.Contains(string(data), `export GITHUB_TOKEN="ghs_initial_token_abc123"`) {
+	if !strings.Contains(string(data), `export GITHUB_TOKEN='ghs_initial_token_abc123'`) {
 		t.Fatalf("expected initial GITHUB_TOKEN in env file, got:\n%s", string(data))
 	}
 
@@ -988,7 +1082,7 @@ func TestWriteEnvFile_ReflectsUpdatedGitHubToken(t *testing.T) {
 	}
 	content := string(data)
 
-	if !strings.Contains(content, `export GITHUB_TOKEN="ghs_refreshed_token_xyz789"`) {
+	if !strings.Contains(content, `export GITHUB_TOKEN='ghs_refreshed_token_xyz789'`) {
 		t.Errorf("expected refreshed GITHUB_TOKEN in env file, got:\n%s", content)
 	}
 	if strings.Contains(content, "ghs_initial_token_abc123") {
@@ -1106,7 +1200,8 @@ func TestWriteEnvFile_DirChownSurvivesSwapAfterWrite(t *testing.T) {
 	t.Cleanup(func() { scionDirOwnerUID = origOwnerUID })
 
 	t.Setenv("SCION_AGENT_NAME", "test-agent")
-	writeEnvFile(tmpHome, os.Getuid(), os.Getgid())
+	uid, gid := nonRootTestUIDGID()
+	writeEnvFile(tmpHome, uid, gid)
 
 	// The victim directory must be completely untouched: same mode, same
 	// change time (chowning even to the same uid/gid still bumps ctime, so
@@ -1263,7 +1358,7 @@ func TestConfigureGitCommand_PropagatesTrustBundleEnv(t *testing.T) {
 	configureGitCommand(cmd, os.Getuid(), os.Getgid())
 
 	if !slices.Contains(cmd.Env, "GIT_SSL_CAINFO=/run/ate/trust-bundle.pem") {
-		t.Errorf("cmd.Env = %v, want it to contain GIT_SSL_CAINFO=/run/ate/trust-bundle.pem", cmd.Env)
+		t.Errorf("cmd.Env = %s, want it to contain GIT_SSL_CAINFO=/run/ate/trust-bundle.pem", testutil.FormatEnvSlice(cmd.Env))
 	}
 }
 
@@ -1796,13 +1891,13 @@ func TestCleanFailedCloneAttempt(t *testing.T) {
 
 		cleanFailedCloneAttempt(tmpDir, preExisting)
 
-		if !isWorkspaceEmpty(tmpDir) {
+		if empty, err := isWorkspaceEmpty(tmpDir); err != nil || !empty {
 			entries, _ := os.ReadDir(tmpDir)
 			names := make([]string, len(entries))
 			for i, e := range entries {
 				names[i] = e.Name()
 			}
-			t.Errorf("expected workspace to be cloneable again after cleanup, found: %v", names)
+			t.Errorf("expected workspace to be cloneable again after cleanup, err=%v found: %v", err, names)
 		}
 		// The pre-existing marker must survive.
 		if _, err := os.Stat(filepath.Join(tmpDir, ".scion-volumes")); err != nil {
@@ -1896,13 +1991,13 @@ func TestGitCloneWorkspace_LateFailureCleansUpWholeWorkspace_RetrySucceeds(t *te
 	// workspace is cloneable again. Before this fix, checked-out files from
 	// the (successful) checkout step would remain, and isWorkspaceEmpty
 	// would see them and skip cloning on retry forever.
-	if !isWorkspaceEmpty(workspacePath) {
+	if empty, err := isWorkspaceEmpty(workspacePath); err != nil || !empty {
 		entries, _ := os.ReadDir(workspacePath)
 		names := make([]string, len(entries))
 		for i, e := range entries {
 			names[i] = e.Name()
 		}
-		t.Fatalf("expected workspace to be fully cleaned up after failure, found: %v", names)
+		t.Fatalf("expected workspace to be fully cleaned up after failure, err=%v found: %v", err, names)
 	}
 
 	// Retry with a valid agentHome: must succeed and populate the workspace.
@@ -2892,13 +2987,14 @@ func scionEnvFileCtime(t *testing.T, tmpHome string) syscall.Timespec {
 // chown gate runs — not before the whole call — so the content-write's own
 // ctime bump doesn't get misread as evidence the chown ran.
 func TestWriteEnvFile_ChownGating(t *testing.T) {
+	targetUID, targetGID := nonRootTestUIDGID()
 	tests := []struct {
 		name      string
 		reportUID uint32
 		wantChown bool
 	}{
 		{name: "root-owned (uid 0) triggers chown", reportUID: 0, wantChown: true},
-		{name: "already owned by target uid: no-op skip", reportUID: uint32(os.Getuid()), wantChown: false},
+		{name: "already owned by target uid: no-op skip", reportUID: uint32(targetUID), wantChown: false},
 		{name: "unexpected other owner: refuse/skip", reportUID: 424242, wantChown: false},
 	}
 
@@ -2918,7 +3014,7 @@ func TestWriteEnvFile_ChownGating(t *testing.T) {
 			}
 			t.Cleanup(func() { writeEnvFileAfterWriteForTest = nil })
 
-			writeEnvFile(tmpHome, os.Getuid(), os.Getgid())
+			writeEnvFile(tmpHome, targetUID, targetGID)
 			after := scionEnvFileCtime(t, tmpHome)
 
 			gotChown := after != before
@@ -3696,12 +3792,24 @@ func TestConfigureSharedWorkspaceGit_FollowsSupervisorDropDecision(t *testing.T)
 	}{
 		{"usable pair", w, w, false, drop},
 		{"usable pair, enforced", w, w, true, drop},
+		{"min positive boundary", 1, 1, false, drop},
+		{"min positive boundary, enforced", 1, 1, true, drop},
 		{"uid only (gid 0)", w, 0, false, self},
 		{"uid only (gid 0), enforced", w, 0, true, refuse},
 		{"gid only (uid 0)", 0, w, false, self},
 		{"gid only (uid 0), enforced", 0, w, true, refuse},
 		{"no workload user", 0, 0, false, self},
 		{"no workload user, enforced", 0, 0, true, refuse},
+		{"negative uid, usable gid", -1, w, false, self},
+		{"negative uid, usable gid, enforced", -1, w, true, refuse},
+		{"usable uid, negative gid", w, -1, false, self},
+		{"usable uid, negative gid, enforced", w, -1, true, refuse},
+		{"both negative", -1, -1, false, self},
+		{"both negative, enforced", -1, -1, true, refuse},
+		{"negative uid, zero gid", -1, 0, false, self},
+		{"negative uid, zero gid, enforced", -1, 0, true, refuse},
+		{"zero uid, negative gid", 0, -1, false, self},
+		{"zero uid, negative gid, enforced", 0, -1, true, refuse},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// Supervisor side: what identity would the harness run as?
@@ -3795,10 +3903,9 @@ func TestConfigureSharedWorkspaceGit_UsablePairWritesConfig(t *testing.T) {
 
 // TestConfigureGitCommand_RootInitSetsWorkloadCredential pins the "runs as
 // the container user" half directly: from root init, a usable uid/gid pair
-// gets a Credential for exactly that pair; a uid<=0 gets none. A uid>0 with
-// gid==0 also gets a Credential (uid:0): configureSharedWorkspaceGit never
-// passes that input (its switch requires gid>0 first), but gitCloneWorkspace
-// can, so today's behaviour is pinned here.
+// gets a Credential for exactly that pair; any pair where
+// suppgroups.ShouldDropPrivileges(uid, gid) is false (uid<=0 or gid<=0) gets
+// none.
 func TestConfigureGitCommand_RootInitSetsWorkloadCredential(t *testing.T) {
 	origGetuid := configureGitCommandGetuid
 	configureGitCommandGetuid = func() int { return 0 }
@@ -3815,17 +3922,62 @@ func TestConfigureGitCommand_RootInitSetsWorkloadCredential(t *testing.T) {
 
 	cmd = exec.Command("git")
 	configureGitCommand(cmd, 4242, 0)
-	if cmd.SysProcAttr == nil || cmd.SysProcAttr.Credential == nil {
-		t.Fatal("uid>0, gid 0: expected a Credential from root init")
-	}
-	if c := cmd.SysProcAttr.Credential; c.Uid != 4242 || c.Gid != 0 {
-		t.Errorf("uid>0, gid 0: Credential = %d:%d, want 4242:0", c.Uid, c.Gid)
+	if cmd.SysProcAttr != nil {
+		t.Errorf("uid>0, gid 0: expected no SysProcAttr, got %+v", cmd.SysProcAttr)
 	}
 
 	cmd = exec.Command("git")
 	configureGitCommand(cmd, 0, 4343)
 	if cmd.SysProcAttr != nil {
 		t.Errorf("uid 0: expected no SysProcAttr, got %+v", cmd.SysProcAttr)
+	}
+}
+
+// TestConfigureGitCommandWithPolicy_ShouldDropPrivilegesMatrix verifies that
+// configureGitCommandWithPolicy matches suppgroups.ShouldDropPrivileges across
+// every combination of positive, zero, and negative uid/gid values: only
+// strictly positive uid and gid receive a SysProcAttr.Credential (with those
+// exact ids), while all other combinations leave SysProcAttr nil.
+func TestConfigureGitCommandWithPolicy_ShouldDropPrivilegesMatrix(t *testing.T) {
+	origGetuid := configureGitCommandGetuid
+	configureGitCommandGetuid = func() int { return 0 }
+	t.Cleanup(func() { configureGitCommandGetuid = origGetuid })
+
+	cases := []struct {
+		name     string
+		uid, gid int
+		wantCred bool
+	}{
+		{"positive uid and gid", 4242, 4343, true},
+		{"min positive boundary", 1, 1, true},
+		{"positive uid, zero gid", 4242, 0, false},
+		{"positive uid, negative gid", 4242, -1, false},
+		{"zero uid, positive gid", 0, 4343, false},
+		{"zero uid, zero gid", 0, 0, false},
+		{"zero uid, negative gid", 0, -1, false},
+		{"negative uid, positive gid", -1, 4343, false},
+		{"negative uid, zero gid", -1, 0, false},
+		{"negative uid, negative gid", -1, -1, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.Command("git")
+			configureGitCommandWithPolicy(cmd, tc.uid, tc.gid, "/home/scion", initenv.Policy{})
+			if tc.wantCred {
+				if cmd.SysProcAttr == nil || cmd.SysProcAttr.Credential == nil {
+					t.Fatalf("uid=%d gid=%d: expected Credential, got SysProcAttr=%+v", tc.uid, tc.gid, cmd.SysProcAttr)
+				}
+				c := cmd.SysProcAttr.Credential
+				if c.Uid != uint32(tc.uid) || c.Gid != uint32(tc.gid) {
+					t.Errorf("uid=%d gid=%d: Credential = %d:%d, want %d:%d", tc.uid, tc.gid, c.Uid, c.Gid, tc.uid, tc.gid)
+				}
+				return
+			}
+			if cmd.SysProcAttr != nil {
+				t.Errorf("uid=%d gid=%d: expected nil SysProcAttr, got %+v", tc.uid, tc.gid, cmd.SysProcAttr)
+			}
+		})
 	}
 }
 
@@ -4165,4 +4317,40 @@ func TestScopedCredentialConfigArg_HostScoped(t *testing.T) {
 	if s := scopedCredentialConfigArg("github.com/org/repo"); !strings.HasPrefix(s, "credential.https://github.com.helper=") {
 		t.Errorf("schemeless URL must scope to the https host, got %q", s)
 	}
+}
+
+func TestCloneUserIDs_SingleUIDNamespace(t *testing.T) {
+	origLookup, origMapped := scionUserLookup, setupHostUserIsUIDMapped
+	t.Cleanup(func() {
+		scionUserLookup = origLookup
+		setupHostUserIsUIDMapped = origMapped
+	})
+
+	scionUserLookup = func(name string) (*user.User, error) {
+		return &user.User{Username: name, Uid: "1000", Gid: "1000", HomeDir: "/home/scion"}, nil
+	}
+
+	t.Run("unmapped scion UID keeps 0:0 in single-UID rootless namespace", func(t *testing.T) {
+		setupHostUserIsUIDMapped = func(uid int) bool { return uid == 0 }
+		uid, gid := cloneUserIDs(0, 0)
+		if uid != 0 || gid != 0 {
+			t.Errorf("cloneUserIDs(0, 0) = (%d, %d), want (0, 0) when UID 1000 is unmapped", uid, gid)
+		}
+	})
+
+	t.Run("mapped scion UID falls back to 1000:1000", func(t *testing.T) {
+		setupHostUserIsUIDMapped = func(int) bool { return true }
+		uid, gid := cloneUserIDs(0, 0)
+		if uid != 1000 || gid != 1000 {
+			t.Errorf("cloneUserIDs(0, 0) = (%d, %d), want (1000, 1000) when UID 1000 is mapped", uid, gid)
+		}
+	})
+
+	t.Run("explicit non-zero UID passes through unchanged", func(t *testing.T) {
+		setupHostUserIsUIDMapped = func(int) bool { return false }
+		uid, gid := cloneUserIDs(1002, 1003)
+		if uid != 1002 || gid != 1003 {
+			t.Errorf("cloneUserIDs(1002, 1003) = (%d, %d), want (1002, 1003)", uid, gid)
+		}
+	})
 }

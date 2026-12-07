@@ -36,16 +36,15 @@ import (
 // Phase 2 of starred messages: agent and human DMs, labels, deletion,
 // promotion and lifecycle cleanup through the real handlers.
 
-// dmConversation creates the direct conversation of a DM key (the read
-// switch lists DM history by it) and returns its ID.
+// dmConversation ensures the direct conversation of a DM key exists and returns its ID.
 func (f *starFixture) dmConversation(t *testing.T, key string) string {
 	t.Helper()
-	id := uuid.NewString()
 	at := time.Now().UTC().Add(-2 * time.Hour)
-	require.NoError(t, f.s.CreateConversation(context.Background(), &store.Conversation{
-		ID: id, Kind: "direct", Surface: "native", ExternalRef: key, DriftState: "active", LastActivityAt: at, CreatedAt: at,
-	}))
-	return id
+	conv, err := f.s.UpsertConversationByExternalRef(context.Background(), &store.Conversation{
+		Kind: "direct", Surface: "native", ExternalRef: key, DriftState: "active", LastActivityAt: at, CreatedAt: at,
+	})
+	require.NoError(t, err)
+	return conv.ID
 }
 
 // dmMsg stores a native DM message (projectID must be a UUID: production
@@ -58,7 +57,7 @@ func (f *starFixture) dmMsg(t *testing.T, threadID, convID, projectID, sender, s
 	id := uuid.NewString()
 	require.NoError(t, f.s.CreateMessage(context.Background(), &store.Message{
 		ID: id, ProjectID: projectID, Sender: sender, SenderID: senderID, Recipient: "chat",
-		Msg: text, Type: "chat", Channel: channel, ThreadID: threadID, ConversationID: convID, CreatedAt: at.UTC(),
+		Msg: text, Type: "chat", Channel: channel, ConversationID: convID, CreatedAt: at.UTC(),
 		DispatchState: store.MessageDispatchDispatched,
 	}))
 	return id
@@ -298,7 +297,7 @@ func TestChatStars_SenderLabels(t *testing.T) {
 		id := uuid.NewString()
 		require.NoError(t, f.s.CreateMessage(ctx, &store.Message{
 			ID: id, ProjectID: f.projA, Sender: c.sender, SenderID: c.senderID, Recipient: "chat", Msg: "label " + fmt.Sprint(i),
-			Type: "chat", Channel: "web", ThreadID: f.topicA, ConversationID: conv, CreatedAt: time.Now().UTC(),
+			Type: "chat", Channel: "web", ConversationID: conv, CreatedAt: time.Now().UTC(),
 		}))
 		decodeStarPut(t, f.put(t, f.admin, id, f.topicA))
 		rec := f.session(t, f.admin, http.MethodGet, starPath(id), nil)
@@ -337,45 +336,34 @@ func TestChatStars_LabelLookupFailureIs500(t *testing.T) {
 // TestChatStars_MessageDeleteClearsStarsAndInvalidatesOwners: deleting a
 // message through the chat route removes every owner's star in the same
 // transaction and tells exactly those owners, on their own subjects, to
-// refetch. With the experiment off the stars still go, silently.
+// refetch.
 func TestChatStars_MessageDeleteClearsStarsAndInvalidatesOwners(t *testing.T) {
-	for _, experimentOn := range []bool{true, false} {
-		t.Run(fmt.Sprintf("experiment=%t", experimentOn), func(t *testing.T) {
-			f := newStarFixture(t, true)
-			ctx := context.Background()
-			msg := f.threadMsg(t, f.topicA, f.projA, "will be deleted", time.Now().Add(-time.Minute))
-			kept := f.threadMsg(t, f.topicA, f.projA, "kept", time.Now().Add(-2*time.Minute))
-			decodeStarPut(t, f.put(t, f.admin, msg, f.topicA))
-			decodeStarPut(t, f.put(t, f.member, msg, f.topicA))
-			decodeStarPut(t, f.put(t, f.owner, kept, f.topicA))
-			setStarsExperiment(t, f.srv, experimentOn, true)
-			ch, unsub := f.ep.Subscribe("user.*.chat.stars")
-			defer unsub()
+	f := newStarFixture(t, true)
+	ctx := context.Background()
+	msg := f.threadMsg(t, f.topicA, f.projA, "will be deleted", time.Now().Add(-time.Minute))
+	kept := f.threadMsg(t, f.topicA, f.projA, "kept", time.Now().Add(-2*time.Minute))
+	decodeStarPut(t, f.put(t, f.admin, msg, f.topicA))
+	decodeStarPut(t, f.put(t, f.member, msg, f.topicA))
+	decodeStarPut(t, f.put(t, f.owner, kept, f.topicA))
+	ch, unsub := f.ep.Subscribe("user.*.chat.stars")
+	defer unsub()
 
-			rec := f.session(t, f.admin, http.MethodDelete, chatConversationPath(f.topicA, "messages/"+msg), nil)
-			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	rec := f.session(t, f.admin, http.MethodDelete, chatConversationPath(f.topicA, "messages/"+msg), nil)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 
-			for _, u := range []string{f.admin, f.member} {
-				got, err := f.stars.GetMessageStar(ctx, u, msg)
-				require.NoError(t, err)
-				assert.Nil(t, got, "no association survives the deletion")
-			}
-			got, err := f.stars.GetMessageStar(ctx, f.owner, kept)
-			require.NoError(t, err)
-			assert.NotNil(t, got)
-			if experimentOn {
-				assert.ElementsMatch(t, []string{"user." + f.admin + ".chat.stars", "user." + f.member + ".chat.stars"}, starEvents(t, ch))
-			} else {
-				assert.Empty(t, starEvents(t, ch), "no invalidation while the experiment is off")
-			}
-			if experimentOn {
-				// Nothing of it can be read back or re-added.
-				assert.Equal(t, http.StatusNotFound, f.session(t, f.member, http.MethodGet, starPath(msg), nil).Code)
-				assert.Empty(t, decodeStarState(t, f.session(t, f.member, http.MethodGet, starStatePath(msg), nil)))
-				assert.Equal(t, http.StatusNotFound, f.put(t, f.member, msg, f.topicA).Code)
-			}
-		})
+	for _, u := range []string{f.admin, f.member} {
+		got, err := f.stars.GetMessageStar(ctx, u, msg)
+		require.NoError(t, err)
+		assert.Nil(t, got, "no association survives the deletion")
 	}
+	got, err := f.stars.GetMessageStar(ctx, f.owner, kept)
+	require.NoError(t, err)
+	assert.NotNil(t, got)
+	assert.ElementsMatch(t, []string{"user." + f.admin + ".chat.stars", "user." + f.member + ".chat.stars"}, starEvents(t, ch))
+	// Nothing of it can be read back or re-added.
+	assert.Equal(t, http.StatusNotFound, f.session(t, f.member, http.MethodGet, starPath(msg), nil).Code)
+	assert.Empty(t, decodeStarState(t, f.session(t, f.member, http.MethodGet, starStatePath(msg), nil)))
+	assert.Equal(t, http.StatusNotFound, f.put(t, f.member, msg, f.topicA).Code)
 }
 
 // TestChatStars_PromotionKeepsStarsAndRechecksAccess: promoting an agent
@@ -387,15 +375,13 @@ func TestChatStars_PromotionKeepsStarsAndRechecksAccess(t *testing.T) {
 	f := newStarFixture(t, true)
 	ctx := context.Background()
 	d := f.memberDMs(t)
-	// The modern row is matched only by its conversation ID (no thread ID),
-	// the legacy row only by its thread ID: promotion's two arms.
+	// The modern row has no thread ID, the dual-written row has both:
+	// both match via conversation ID.
 	modern := f.dmMsg(t, "", d.agentConv, f.projA, "user:"+f.member, f.member, "modern", "web", time.Now().Add(-time.Hour))
-	legacy := f.dmMsg(t, d.agentKey, "", f.projA, "user:"+f.member, f.member, "legacy", "web", time.Now().Add(-2*time.Hour))
+	legacy := f.dmMsg(t, d.agentKey, d.agentConv, f.projA, "user:"+f.member, f.member, "legacy", "web", time.Now().Add(-2*time.Hour))
 	first := decodeStarPut(t, f.put(t, f.member, modern, d.agentKey))
-	// The legacy row is in history only under the thread-ID selector (the
-	// read switch off), so its star is stored with that selector.
 	legacyRec, _, err := f.stars.AddMessageStar(ctx, f.member, StarTarget{MessageID: legacy, ProjectID: f.projA,
-		Selector: StarSelector{ConversationKey: d.agentKey, Channel: "web", ThreadID: d.agentKey}})
+		Selector: StarSelector{ConversationKey: d.agentKey, Channel: "web", ConversationID: d.agentConv}})
 	require.NoError(t, err)
 
 	ch, unsub := f.ep.Subscribe("user.*.chat.stars")
@@ -488,8 +474,6 @@ func TestChatStars_UpkeepPass(t *testing.T) {
 	_, err = f.db.Exec(`INSERT INTO webchat_message_star (user_id, message_id, conversation_key, project_id, starred_at) VALUES (?, ?, ?, ?, ?)`,
 		gone, msg, f.topicA, f.projA, sqliteStarTime(time.Now()))
 	require.NoError(t, err)
-	// Upkeep runs while the experiment is off.
-	setStarsExperiment(t, f.srv, false, true)
 
 	rt := &f.srv.messageStarUpkeep
 	rt.busy.Store(true)
@@ -622,7 +606,7 @@ func TestChatStars_StateLeavesOutNonCanonicalStoredDMKey(t *testing.T) {
 		require.NotEqual(t, d.humanKey, swapped)
 		legacy := f.dmMsg(t, swapped, d.humanConv, uuid.Nil.String(), "user:"+f.member, f.member, "legacy", "web", time.Now())
 		_, _, err := f.stars.AddMessageStar(context.Background(), f.member, StarTarget{MessageID: legacy,
-			Selector: StarSelector{ConversationKey: swapped, Channel: "web", ThreadID: swapped}})
+			Selector: StarSelector{ConversationKey: swapped, Channel: "web", ConversationID: d.humanConv}})
 		require.NoError(t, err)
 		thread := f.threadMsg(t, f.topicA, f.projA, "t", time.Now())
 		decodeStarPut(t, f.put(t, f.member, thread, f.topicA))

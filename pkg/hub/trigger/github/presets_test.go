@@ -26,8 +26,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/celengine"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/hubfire"
 	"github.com/GoogleCloudPlatform/scion/pkg/ruleengine"
 	"github.com/GoogleCloudPlatform/scion/pkg/triggerrule"
 	"github.com/GoogleCloudPlatform/scion/pkg/triggertemplate"
@@ -77,26 +79,29 @@ func evalCELRaw(t *testing.T, re *ruleengine.Engine, expr string, attrs map[stri
 	if lists == nil {
 		lists = map[string][]string{}
 	}
-	envRef := ruleengine.EnvironmentRef{
-		Consumer:     triggerrule.ConsumerName,
-		Name:         triggerrule.EnvironmentName,
-		MaxRuleBytes: triggerrule.MaxMatchRuleBytes,
-	}
-	compiled, err := re.Compile(context.Background(), ruleengine.DialectCEL, expr, ruleengine.KindFilter, envRef)
-	require.NoError(t, err, "compile CEL %q", expr)
-	return re.Evaluate(context.Background(), compiled, ruleengine.Input{
-		Activation: map[string]any{
-			"event": map[string]any{
-				"attributes": attrs,
-				"lists":      lists,
-			},
-			"trigger": map[string]any{
-				"id":         "trig-1",
-				"name":       "preset-test",
-				"project_id": "proj-1",
-			},
-		},
-	}, ruleengine.Budget{})
+	rules, err := triggerrule.New(re)
+	require.NoError(t, err)
+	act, err := triggerrule.NewActivation(hubfire.FireEvent{
+		ID:         "ev-preset-1",
+		ProjectID:  "proj-1",
+		SourceKind: "github",
+		SourceID:   "424242",
+		Type:       "github.test",
+		Subject:    "github:org/repo#1",
+		OccurredAt: time.Now().UTC(),
+		ReceivedAt: time.Now().UTC(),
+		Attributes: attrs,
+		Lists:      lists,
+	}, hubfire.FireTriggerRef{
+		ID:   "trig-1",
+		Name: "preset-test",
+	})
+	require.NoError(t, err)
+	matched, evalErr := rules.Match(context.Background(), celengine.CacheScope{ID: "trig-1", Revision: 1}, triggerrule.Rule{
+		Dialect: ruleengine.DialectCEL,
+		Expr:    expr,
+	}, act)
+	return ruleengine.Decision{Kind: ruleengine.KindFilter, Bool: matched}, evalErr
 }
 
 func evalCEL(t *testing.T, re *ruleengine.Engine, expr string, attrs map[string]string, lists map[string][]string) bool {
@@ -262,13 +267,57 @@ func TestPresets_RegistryAndSchemaCompleteness(t *testing.T) {
 	_, ok := LookupPreset("github.nonexistent")
 	assert.False(t, ok)
 
-	// Returned slices must be defensive copies.
+	// Returned slices and option pointers must be defensive copies.
 	all[0].ActionKinds[0] = "mutated"
 	all[0].Fields[0].Name = "mutated"
+	require.NotNil(t, all[0].Fields[0].Options)
+	all[0].Fields[0].Options.Source = "mutated"
 	fresh, ok := LookupPreset(PresetCommand)
 	require.True(t, ok)
 	assert.Equal(t, ActionKindDispatchAgent, fresh.ActionKinds[0])
 	assert.Equal(t, "command", fresh.Fields[0].Name)
+	require.NotNil(t, fresh.Fields[0].Options)
+	assert.Equal(t, "github.commands_in_use", fresh.Fields[0].Options.Source)
+}
+
+func TestPresets_FieldOptionsAnnotations(t *testing.T) {
+	want := map[string]string{
+		PresetCommand + ".command":         "github.commands_in_use",
+		PresetPROpened + ".base_branches":  "github.branches",
+		PresetPRUpdated + ".base_branches": "github.branches",
+		PresetIssueOpened + ".labels_any":  "github.labels",
+		PresetLabelAdded + ".label":        "github.labels",
+	}
+
+	got := make(map[string]string)
+	for _, p := range Presets(SourceKind) {
+		for _, f := range p.Fields {
+			key := p.ID + "." + f.Name
+			if f.Options != nil {
+				got[key] = f.Options.Source
+			}
+			// Verify JSON omitempty behavior: unannotated fields must omit "options".
+			raw, err := json.Marshal(f)
+			require.NoError(t, err)
+			if _, expected := want[key]; expected {
+				assert.Contains(t, string(raw), `"options":{"source":"`+want[key]+`"}`, "field %s", key)
+			} else {
+				assert.NotContains(t, string(raw), `"options"`, "field %s", key)
+			}
+		}
+	}
+	assert.Equal(t, want, got)
+
+	// Verify PresetCatalog.List preserves Options identically on source.PresetField.
+	catalogGot := make(map[string]string)
+	for _, p := range (&PresetCatalog{}).List() {
+		for _, f := range p.Fields {
+			if f.Options != nil {
+				catalogGot[p.ID+"."+f.Name] = f.Options.Source
+			}
+		}
+	}
+	assert.Equal(t, want, catalogGot)
 }
 
 type presetGoldenCase struct {
@@ -337,6 +386,18 @@ func presetGoldenCases() []presetGoldenCase {
 				},
 			},
 			expectBranch: false,
+		},
+		{
+			name: "command__subject_mode_reuse",
+			req: CompilePresetRequest{
+				Preset: PresetCommand,
+				Fields: map[string]any{
+					"command":      "fix",
+					"on":           "pull_request",
+					"subject_mode": SubjectModeReuse,
+				},
+			},
+			expectBranch: true,
 		},
 
 		// 2. github.pr_opened — defaults & toggles
@@ -1130,4 +1191,162 @@ func cloneMap(m map[string]string) map[string]string {
 		out[k] = v
 	}
 	return out
+}
+
+func TestPresets_OmitAgentRoleForReducedInstallationDefault(t *testing.T) {
+	// Design §3.3 (ptone/scion#9837): presets do not set agentRole, so
+	// preset-generated GitHub triggers receive the reduced installation default.
+	samples := map[string]map[string]any{
+		PresetCommand:         {"command": "review"},
+		PresetPROpened:        {},
+		PresetPRUpdated:       {},
+		PresetIssueOpened:     {},
+		PresetLabelAdded:      {"label": "triage"},
+		PresetReviewSubmitted: {},
+	}
+	for _, p := range Presets("github") {
+		fields, ok := samples[p.ID]
+		require.True(t, ok, "missing sample fields for preset %q", p.ID)
+		cp, err := CompilePreset(CompilePresetRequest{
+			Preset: p.ID,
+			Fields: fields,
+		})
+		require.NoError(t, err, "preset %q", p.ID)
+		raw, err := json.Marshal(cp.SuggestedAction)
+		require.NoError(t, err)
+		var m map[string]any
+		require.NoError(t, json.Unmarshal(raw, &m))
+		assert.NotContains(t, m, "agentRole", "preset %q must omit agentRole so installation default applies", p.ID)
+		assert.Equal(t, "installation", cp.SuggestedAction.GitHubToken, "preset %q must default to installation token", p.ID)
+	}
+}
+
+func TestCompilePreset_SubjectMode(t *testing.T) {
+	t.Run("every preset schema declares subject_mode enum with expected default", func(t *testing.T) {
+		for _, p := range Presets(SourceKind) {
+			var found *PresetField
+			for i := range p.Fields {
+				if p.Fields[i].Name == "subject_mode" {
+					found = &p.Fields[i]
+					break
+				}
+			}
+			require.NotNil(t, found, "preset %q missing subject_mode field", p.ID)
+			assert.Equal(t, FieldTypeEnum, found.Type, "preset %q", p.ID)
+			assert.Equal(t, []string{SubjectModeNew, SubjectModeSkip, SubjectModeReuse}, found.Enum, "preset %q", p.ID)
+			assert.False(t, found.Required, "preset %q", p.ID)
+			wantDefault := SubjectModeNew
+			if p.ID == PresetPRUpdated {
+				wantDefault = SubjectModeReuse
+			}
+			assert.Equal(t, wantDefault, found.Default, "preset %q", p.ID)
+		}
+	})
+
+	t.Run("github.command expresses reuse and round-trips through Match.Form", func(t *testing.T) {
+		out, err := CompilePreset(CompilePresetRequest{
+			Preset: PresetCommand,
+			Fields: map[string]any{
+				"command":      "fix",
+				"on":           "pull_request",
+				"subject_mode": SubjectModeReuse,
+			},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, out)
+		assert.Equal(t, SubjectModeReuse, out.Subject.Mode)
+		assert.Equal(t, SubjectModeReuse, out.Form.Fields["subject_mode"])
+
+		// Re-compiling stored Match.Form reproduces subject.mode=reuse identically.
+		recompiled, err := CompilePreset(CompilePresetRequest{
+			Preset: out.Form.Preset,
+			Fields: out.Form.Fields,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, SubjectModeReuse, recompiled.Subject.Mode)
+		assert.Equal(t, string(renderCompiledGolden(t, out)), string(renderCompiledGolden(t, recompiled)))
+	})
+
+	t.Run("all presets accept new, skip, and reuse and round-trip", func(t *testing.T) {
+		baseFields := map[string]map[string]any{
+			PresetCommand:         {"command": "review"},
+			PresetPROpened:        {},
+			PresetPRUpdated:       {},
+			PresetIssueOpened:     {},
+			PresetLabelAdded:      {"label": "triage"},
+			PresetReviewSubmitted: {},
+		}
+		for _, p := range Presets(SourceKind) {
+			for _, mode := range []string{SubjectModeNew, SubjectModeSkip, SubjectModeReuse} {
+				fields := make(map[string]any, len(baseFields[p.ID])+1)
+				for k, v := range baseFields[p.ID] {
+					fields[k] = v
+				}
+				fields["subject_mode"] = mode
+				out, err := CompilePreset(CompilePresetRequest{
+					Preset: p.ID,
+					Fields: fields,
+				})
+				require.NoError(t, err, "preset=%s mode=%s", p.ID, mode)
+				assert.Equal(t, mode, out.Subject.Mode, "preset=%s mode=%s", p.ID, mode)
+				assert.Equal(t, mode, out.Form.Fields["subject_mode"], "preset=%s mode=%s", p.ID, mode)
+
+				roundTrip, err := CompilePreset(CompilePresetRequest{
+					Preset: out.Form.Preset,
+					Fields: out.Form.Fields,
+				})
+				require.NoError(t, err, "round-trip preset=%s mode=%s", p.ID, mode)
+				assert.Equal(t, mode, roundTrip.Subject.Mode, "round-trip preset=%s mode=%s", p.ID, mode)
+			}
+		}
+	})
+
+	t.Run("legacy Match.Form omitting subject_mode falls back to preset default", func(t *testing.T) {
+		cmdOut, err := CompilePreset(CompilePresetRequest{
+			Preset: PresetCommand,
+			Fields: map[string]any{"command": "review"},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, SubjectModeNew, cmdOut.Subject.Mode)
+		assert.Equal(t, SubjectModeNew, cmdOut.Form.Fields["subject_mode"])
+
+		prUpdOut, err := CompilePreset(CompilePresetRequest{
+			Preset: PresetPRUpdated,
+			Fields: map[string]any{"coalesce_window": "30s"},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, SubjectModeReuse, prUpdOut.Subject.Mode)
+		assert.Equal(t, SubjectModeReuse, prUpdOut.Form.Fields["subject_mode"])
+	})
+
+	t.Run("invalid subject_mode rejected with content-free field error", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			val      any
+			wantCode string
+		}{
+			{name: "unknown enum value", val: "evil_mode_marker", wantCode: "invalid_value"},
+			{name: "empty string", val: "", wantCode: "invalid_value"},
+			{name: "wrong type", val: 42, wantCode: "invalid_type"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				out, err := CompilePreset(CompilePresetRequest{
+					Preset: PresetCommand,
+					Fields: map[string]any{
+						"command":      "review",
+						"subject_mode": tc.val,
+					},
+				})
+				require.Error(t, err)
+				assert.Nil(t, out)
+				var cErr *PresetCompileError
+				require.ErrorAs(t, err, &cErr)
+				require.Len(t, cErr.Fields, 1)
+				assert.Equal(t, "subject_mode", cErr.Fields[0].Field)
+				assert.Equal(t, tc.wantCode, cErr.Fields[0].Code)
+				assert.NotContains(t, cErr.Fields[0].Message, "evil_mode_marker")
+			})
+		}
+	})
 }

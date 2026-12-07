@@ -26,6 +26,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/googleid"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/hubstorefakes"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
@@ -49,8 +51,8 @@ type countingGoogleValidator struct {
 // methods a default error means that mutation fails loudly and locally.
 func newRejectingCountingValidator() *countingGoogleValidator {
 	return &countingGoogleValidator{fakeGoogleValidator: fakeGoogleValidator{
-		idTokenErr:     ErrGoogleInvalidCredential,
-		accessTokenErr: ErrGoogleInvalidCredential,
+		idTokenErr:     googleid.ErrGoogleInvalidCredential,
+		accessTokenErr: googleid.ErrGoogleInvalidCredential,
 	}}
 }
 
@@ -66,7 +68,7 @@ type fakeGoogleValidator struct {
 }
 
 type fakeUserStore struct {
-	store.Store
+	store.UserStore
 	mu                   sync.Mutex
 	users                map[string]*store.User // by ID
 	usersByEmail         map[string]*store.User // by email (normalized lower-case key)
@@ -75,6 +77,28 @@ type fakeUserStore struct {
 	updateCalls          int
 	lastLoginUpdateCalls int
 	lastLoginUpdateErr   error
+}
+
+// asStore wraps fakeUserStore in a hubstorefakes.HookStore for callers that
+// require a full store.Store (such as WebServer.store).
+func (s *fakeUserStore) asStore() store.Store {
+	var h *hubstorefakes.HookStore
+	h = &hubstorefakes.HookStore{
+		OnGetUser:               s.GetUser,
+		OnGetUserByEmail:        s.GetUserByEmail,
+		OnCreateUser:            s.CreateUser,
+		OnUpdateUser:            s.UpdateUser,
+		OnUpdateUserLastLogin:   s.UpdateUserLastLogin,
+		OnDeleteUser:            s.DeleteUser,
+		OnIsUserInvitedOrActive: s.IsUserInvitedOrActive,
+		OnClose:                 s.Close,
+		OnPing:                  s.Ping,
+		OnMigrate:               s.Migrate,
+		OnWithTx: func(_ context.Context, fn func(tx store.Store) error) error {
+			return fn(h)
+		},
+	}
+	return h
 }
 
 func newFakeUserStore() *fakeUserStore {
@@ -296,7 +320,7 @@ func (s *fakeUserStore) Close() error                    { return nil }
 func (s *fakeUserStore) Ping(_ context.Context) error    { return nil }
 func (s *fakeUserStore) Migrate(_ context.Context) error { return nil }
 func (s *fakeUserStore) WithTx(_ context.Context, fn func(tx store.Store) error) error {
-	return fn(s)
+	return fn(s.asStore())
 }
 
 type memExtIDStore struct {
@@ -321,7 +345,7 @@ func (s *memExtIDStore) CreateExternalIdentity(_ context.Context, binding *store
 	defer s.mu.Unlock()
 	key := memExtIDKey(binding.Provider, binding.Issuer, binding.Subject)
 	if _, ok := s.bindings[key]; ok {
-		return fmt.Errorf("external identity binding already exists for %s", key)
+		return fmt.Errorf("external identity binding already exists for %s: %w", key, store.ErrAlreadyExists)
 	}
 	cp := *binding
 	s.bindings[key] = &cp

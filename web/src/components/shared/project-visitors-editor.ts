@@ -39,6 +39,7 @@
 
 import { LitElement, html, css, nothing } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
+import { DialogKeyboardController, keyboardSafeDialogStyles } from './dialog-keyboard.js';
 
 import { apiFetch, extractApiError } from '../../client/api.js';
 import { loadAdminStatus } from '../../client/admin-status.js';
@@ -46,13 +47,16 @@ import { principalLabel, principalName } from '../../client/principal-names.js';
 import {
   VISITOR_EXPIRY_CHOICES,
   expiryFromChoice,
+  isWorkloadVisitor,
   issuerShapeError,
   loadVisitorIssuerChoices,
   normalizeVisitorDomain,
   projectVisitorRulesUrl,
   projectVisitorsUrl,
+  visitorDisplayLabel,
   visitorStatusLabel,
   visitorWindowState,
+  workloadClassLabel,
   type ProjectVisitor,
   type ProjectVisitorRule,
   type VisitorIssuerChoices,
@@ -92,6 +96,7 @@ export const VISITORS_UNAVAILABLE_MESSAGE = 'Visitor access is not available on 
 
 @customElement('scion-project-visitors-editor')
 export class ScionProjectVisitorsEditor extends LitElement {
+  readonly _dialogKeyboard = new DialogKeyboardController(this);
   /** Project ID whose visitors are managed. */
   @property() projectId = '';
 
@@ -123,6 +128,8 @@ export class ScionProjectVisitorsEditor extends LitElement {
   @state() private extendError: string | null = null;
 
   static override styles = css`
+    ${keyboardSafeDialogStyles}
+
     :host {
       display: block;
     }
@@ -193,6 +200,21 @@ export class ScionProjectVisitorsEditor extends LitElement {
     .meta-text {
       color: var(--scion-text-muted, #64748b);
       font-size: 0.8125rem;
+    }
+
+    .visitor-primary {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+    }
+
+    .visitor-subject {
+      font-family: var(--scion-font-mono, ui-monospace, monospace);
+      max-width: 24rem;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
 
     .actions-cell {
@@ -651,16 +673,38 @@ export class ScionProjectVisitorsEditor extends LitElement {
   private renderVisitorRow(visitor: ProjectVisitor) {
     const key = `visitor:${visitor.id}`;
     const fromRule = visitor.source === 'rule';
+    const isWorkload = isWorkloadVisitor(visitor);
+    const label = visitorDisplayLabel(visitor);
     const rule = fromRule ? this.rules.find((r) => r.id === visitor.sourceRuleId) : undefined;
     return html`
       <tr data-visitor-row=${visitor.id}>
         <td>
-          ${visitor.email}
-          ${fromRule
-            ? html`<div class="meta-text">
-                Through the rule ${rule ? `@${rule.domain}` : 'for its domain'}
-              </div>`
-            : nothing}
+          ${isWorkload
+            ? html`
+                <div class="visitor-primary">
+                  <span>${label}</span>
+                  <sl-badge variant="primary" pill data-visitor-workload-badge>
+                    ${workloadClassLabel(visitor.workloadClass)}
+                  </sl-badge>
+                </div>
+                ${visitor.subject
+                  ? html`<div
+                      class="meta-text visitor-subject"
+                      data-visitor-subject
+                      title=${visitor.subject}
+                    >
+                      ${visitor.subject}
+                    </div>`
+                  : nothing}
+              `
+            : html`
+                ${label}
+                ${fromRule
+                  ? html`<div class="meta-text">
+                      Through the rule ${rule ? `@${rule.domain}` : 'for its domain'}
+                    </div>`
+                  : nothing}
+              `}
         </td>
         <td class="issuer-cell" title=${visitor.issuer}>${visitor.issuer}</td>
         <td>${this.renderStatus(visitor.status, visitor.issuerAccepted, visitor)}</td>
@@ -677,7 +721,7 @@ export class ScionProjectVisitorsEditor extends LitElement {
                   this.openExtendDialog({
                     kind: 'visitor',
                     id: visitor.id,
-                    label: visitor.email,
+                    label,
                     notBefore: visitor.notBefore ?? null,
                   })}
               >
@@ -689,7 +733,7 @@ export class ScionProjectVisitorsEditor extends LitElement {
             outline
             data-action="revoke"
             ?loading=${this.removingKey === key}
-            @click=${() => this.revoke('visitor', visitor.id, visitor.email)}
+            @click=${() => this.revoke('visitor', visitor.id, label)}
           >
             Revoke
           </sl-button>

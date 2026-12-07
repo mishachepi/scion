@@ -71,6 +71,14 @@ export const LAUNCH_CODE_LABELS: Readonly<Record<string, string>> = {
     'the project path on the runtime broker is not initialized as a project',
   git_config_refused: "the repository's git config sets keys agents may not be given",
   hosted_config_refused: 'the hosted server does not allow this member-written config',
+  agent_policy_refused: "the broker's agent policy refused this configuration",
+  workspace_not_permitted: 'the agent workspace path is not permitted',
+  limit_ceilings_unsupported: 'the runtime broker does not support hub agent limit ceilings',
+  telemetry_enforcement_unsupported:
+    'the runtime broker does not support enforced telemetry; upgrade the broker',
+  git_ssh_unsupported_by_broker:
+    'the runtime broker does not support project ssh git keys; upgrade the broker',
+  git_ssh_unsupported_by_runtime: 'this runtime does not support project ssh git keys',
   skill_resolution_failed: 'a required skill could not be resolved',
   storage_migration_required: "the agent's storage settings must be migrated first",
   image_pull_failed: 'the agent image could not be pulled',
@@ -88,10 +96,24 @@ export const LAUNCH_CODE_LABELS: Readonly<Record<string, string>> = {
   init_container_failed: 'an init container of the agent pod failed',
   volume_mount_failed: 'an agent volume could not be mounted',
   volume_unhealthy: 'an agent volume is mounted but not usable',
+  unsupported_volume_type: 'an agent volume uses a type not supported by this runtime',
   unschedulable: 'the agent pod cannot be scheduled',
   pod_disrupted: 'the agent pod was preempted, evicted or deleted while starting',
   broker_restarted: 'the runtime broker restarted during the launch',
   dispatch_failed: 'the runtime broker did not accept the launch',
+  budget_exhausted: 'the usage budget has been exhausted',
+  budget_unmeasured: "usage is not measured or priced under this project's policy",
+  invalid_max_duration:
+    'invalid max_duration: must be a non-negative duration such as 30m or 2h (check the agent, template, project or hub default)',
+  skill_scheme_unsupported_by_broker:
+    'the runtime broker does not support the skill provider; upgrade the broker',
+  app_mount_name_conflict: 'the bound application mount name collides with a shared directory',
+  app_mount_unsupported: 'this runtime and storage backend cannot mount an application snapshot',
+  app_cache_full: 'the runtime broker application snapshot cache is full',
+  retired_project_layout:
+    'the project directory on this broker uses a retired layout; run scion doctor on the broker host',
+  private_state_permissions:
+    'broker state directories are group or world writable; run scion doctor on the broker host',
 };
 
 function fallbackLabel(key: string): string {
@@ -111,15 +133,17 @@ export function launchCodeLabel(code: string | null | undefined): string {
 }
 
 /**
- * The launch banner title for a launch in flight, by launch kind. A missing
- * kind reads as a create, the only kind before start launches.
+ * The launch banner title for a launch in flight, by launch kind and prior
+ * phase. A start launch from suspended is a resume; a missing kind reads as
+ * a create, the only kind before start launches.
  */
-export function launchKindTitle(kind: string | null | undefined): string {
+export function launchKindTitle(
+  kind: string | null | undefined,
+  priorPhase?: string | null
+): string {
   switch (kind) {
     case 'start':
-      // A resume is a start launch too: the launch view does not say
-      // which phase the agent started from.
-      return 'Starting';
+      return priorPhase === 'suspended' ? 'Resuming' : 'Starting';
     case 'restart':
       return 'Restarting';
     default:
@@ -127,11 +151,16 @@ export function launchKindTitle(kind: string | null | undefined): string {
   }
 }
 
-/** The failed-launch banner title, by launch kind. */
-export function launchFailedTitle(kind: string | null | undefined): string {
+/** The failed-launch banner title, by launch kind and prior phase. */
+export function launchFailedTitle(
+  kind: string | null | undefined,
+  priorPhase?: string | null
+): string {
   switch (kind) {
     case 'start':
-      return 'Agent start did not complete';
+      return priorPhase === 'suspended'
+        ? 'Agent resume did not complete'
+        : 'Agent start did not complete';
     case 'restart':
       return 'Agent restart did not complete';
     default:

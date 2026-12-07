@@ -36,7 +36,7 @@ func TestHubSecretDeliverable(t *testing.T) {
 		{"untyped always", SecretMeta{Name: "K", Scope: ScopeHub, InjectionMode: store.InjectionModeAlways}, true, true},
 		{"env as_needed", SecretMeta{Name: "K", Scope: ScopeHub, SecretType: TypeEnvironment, InjectionMode: store.InjectionModeAsNeeded}, true, false},
 		{"env empty mode", SecretMeta{Name: "K", Scope: ScopeHub, SecretType: TypeEnvironment}, false, false},
-		{"variable always", SecretMeta{Name: "K", Scope: ScopeHub, SecretType: TypeVariable, InjectionMode: store.InjectionModeAlways}, false, false},
+		{"on_demand always", SecretMeta{Name: "K", Scope: ScopeHub, SecretType: TypeOnDemand, InjectionMode: store.InjectionModeAlways}, false, false},
 		{"file always", SecretMeta{Name: "K", Scope: ScopeHub, SecretType: TypeFile, Target: "/etc/k", InjectionMode: store.InjectionModeAlways}, false, false},
 		{"internal always", SecretMeta{Name: "K", Scope: ScopeHub, SecretType: store.SecretTypeInternal, InjectionMode: store.InjectionModeAlways}, false, false},
 		{"telemetry file", SecretMeta{Name: telemetryCredentialFileName, Scope: ScopeHub, SecretType: TypeFile, Target: testTelemetryTarget}, true, false},
@@ -44,7 +44,7 @@ func TestHubSecretDeliverable(t *testing.T) {
 		{"telemetry file uncleaned target", SecretMeta{Name: telemetryCredentialFileName, Scope: ScopeHub, SecretType: TypeFile, Target: "/home/scion/.scion/x/../telemetry-gcp-credentials.json"}, true, false},
 		{"telemetry name other target", SecretMeta{Name: telemetryCredentialFileName, Scope: ScopeHub, SecretType: TypeFile, Target: "/etc/telemetry.json"}, false, false},
 		{"telemetry name target without segment boundary", SecretMeta{Name: telemetryCredentialFileName, Scope: ScopeHub, SecretType: TypeFile, Target: "/tmp/x.scion/telemetry-gcp-credentials.json"}, false, false},
-		{"telemetry name variable type", SecretMeta{Name: telemetryCredentialFileName, Scope: ScopeHub, SecretType: TypeVariable, Target: testTelemetryTarget}, false, false},
+		{"telemetry name on_demand type", SecretMeta{Name: telemetryCredentialFileName, Scope: ScopeHub, SecretType: TypeOnDemand, Target: testTelemetryTarget}, false, false},
 		{"other file name at telemetry target", SecretMeta{Name: "OTHER_FILE", Scope: ScopeHub, SecretType: TypeFile, Target: testTelemetryTarget}, false, false},
 		{"telemetry file outside hub scope", SecretMeta{Name: telemetryCredentialFileName, Scope: ScopeProject, SecretType: TypeFile, Target: testTelemetryTarget}, false, false},
 	}
@@ -83,15 +83,15 @@ func runHubScopeResolveCases(t *testing.T, newBackend func(t *testing.T) hubScop
 	for _, in := range []*SetSecretInput{
 		hub("HUB_ENV_ALWAYS", TypeEnvironment, "", store.InjectionModeAlways),
 		hub("HUB_ENV_AS_NEEDED", TypeEnvironment, "", store.InjectionModeAsNeeded),
-		hub("HUB_VARIABLE", TypeVariable, "", store.InjectionModeAlways),
+		hub("HUB_VARIABLE", TypeOnDemand, "", store.InjectionModeAlways),
 		hub("HUB_FILE", TypeFile, "/etc/hub-file", store.InjectionModeAlways),
 		hub(telemetryCredentialFileName, TypeFile, testTelemetryTarget, ""),
 		hub("HUB_OTHER_TELEMETRY_FILE", TypeFile, "/home/scion/.scion/other/telemetry-gcp-credentials.json", ""),
-		hub("SHADOWED", TypeVariable, "", store.InjectionModeAlways),
-		{Name: "SHADOWED", Value: "broker-SHADOWED", SecretType: TypeVariable, Scope: ScopeRuntimeBroker, ScopeID: "broker-1"},
+		hub("SHADOWED", TypeOnDemand, "", store.InjectionModeAlways),
+		{Name: "SHADOWED", Value: "broker-SHADOWED", SecretType: TypeEnvironment, Scope: ScopeRuntimeBroker, ScopeID: "broker-1"},
 		{Name: "BROKER_FILE", Value: "broker-file", SecretType: TypeFile, Target: "/etc/broker-file", Scope: ScopeRuntimeBroker, ScopeID: "broker-1"},
 		{Name: "PROJECT_ENV_AS_NEEDED", Value: "project-env", SecretType: TypeEnvironment, Scope: ScopeProject, ScopeID: "project-1", InjectionMode: store.InjectionModeAsNeeded},
-		{Name: "PROJECT_VARIABLE", Value: "project-variable", SecretType: TypeVariable, Scope: ScopeProject, ScopeID: "project-1"},
+		{Name: "PROJECT_ON_DEMAND", Value: "project-on-demand", SecretType: TypeOnDemand, Scope: ScopeProject, ScopeID: "project-1"},
 		{Name: "PROJECT_FILE", Value: "project-file", SecretType: TypeFile, Target: "/etc/project-file", Scope: ScopeProject, ScopeID: "project-1"},
 		{Name: "USER_FILE", Value: "user-file", SecretType: TypeFile, Target: "/etc/user-file", Scope: ScopeUser, ScopeID: "user-1"},
 	} {
@@ -114,9 +114,9 @@ func runHubScopeResolveCases(t *testing.T, newBackend func(t *testing.T) hubScop
 			t.Errorf("%s: got %+v (present %v), want the hub row delivered", name, sv.SecretMeta, ok)
 		}
 	}
-	for _, name := range []string{"HUB_VARIABLE", "HUB_FILE", "HUB_OTHER_TELEMETRY_FILE"} {
+	for _, name := range []string{"HUB_VARIABLE", "HUB_FILE", "HUB_OTHER_TELEMETRY_FILE", "PROJECT_ON_DEMAND"} {
 		if _, ok := got[name]; ok {
-			t.Errorf("%s: delivered, want the hub row excluded", name)
+			t.Errorf("%s: delivered, want the row excluded", name)
 		}
 	}
 	if sv := got["SHADOWED"]; sv.Scope != ScopeRuntimeBroker || sv.Value != "broker-SHADOWED" {
@@ -125,7 +125,6 @@ func runHubScopeResolveCases(t *testing.T, newBackend func(t *testing.T) hubScop
 	for name, scope := range map[string]string{
 		"BROKER_FILE":           ScopeRuntimeBroker,
 		"PROJECT_ENV_AS_NEEDED": ScopeProject,
-		"PROJECT_VARIABLE":      ScopeProject,
 		"PROJECT_FILE":          ScopeProject,
 		"USER_FILE":             ScopeUser,
 	} {
@@ -133,8 +132,8 @@ func runHubScopeResolveCases(t *testing.T, newBackend func(t *testing.T) hubScop
 			t.Errorf("%s: got %+v (present %v), want the %s row unchanged", name, sv.SecretMeta, ok, scope)
 		}
 	}
-	if len(got) != 9 {
-		t.Errorf("resolved %d secrets, want 9: %v", len(got), got)
+	if len(got) != 8 {
+		t.Errorf("resolved %d secrets, want 8: %v", len(got), got)
 	}
 }
 

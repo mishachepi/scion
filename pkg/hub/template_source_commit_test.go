@@ -61,15 +61,11 @@ func TestTemplateSourceCommit_InitialRemoteImportMultiTemplate(t *testing.T) {
 	const wantCommit = "3333333333333333333333333333333333333333"
 	archive := buildTarGz(t, []tarEntry{
 		{name: "pax_global_header", typeflag: tar.TypeXGlobalHeader, body: wantCommit},
-		{name: "repo-main/templates/alpha/scion-agent.yaml", body: "schema_version: \"1\"\nharness: claude\n"},
-		{name: "repo-main/templates/beta/scion-agent.yaml", body: "schema_version: \"1\"\nharness: gemini\n"},
+		{name: "repo-main/templates/alpha/scion-agent.yaml", body: "schema_version: \"1\"\ndefault_harness_config: claude\n"},
+		{name: "repo-main/templates/beta/scion-agent.yaml", body: "schema_version: \"1\"\ndefault_harness_config: gemini\n"},
 	})
 
-	prevOverride := importDownloadOverride
-	importDownloadOverride = func(_ context.Context, _, _ string) ([]byte, error) {
-		return archive, nil
-	}
-	t.Cleanup(func() { importDownloadOverride = prevOverride })
+	srv.templateGitHubClient = newFakeReimportGitHubClient(t, &fakeReimportGitHub{body: archive})
 
 	names, err := srv.importFromRemote(
 		ctx, "", "https://github.com/acme/repo/tree/main/templates",
@@ -94,7 +90,7 @@ func TestTemplateSourceCommit_WriterMatrix(t *testing.T) {
 	seedFromGitHub := func(t *testing.T, srv *Server, s store.Store, name string) (*store.Template, string) {
 		t.Helper()
 		dir := t.TempDir()
-		require.NoError(t, os.WriteFile(filepath.Join(dir, "scion-agent.yaml"), []byte("schema_version: \"1\"\nharness: claude\n"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "scion-agent.yaml"), []byte("schema_version: \"1\"\ndefault_harness_config: claude\n"), 0o644))
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "README.md"), []byte("v1"), 0o644))
 
 		rs := srv.templateStore()
@@ -150,7 +146,7 @@ func TestTemplateSourceCommit_WriterMatrix(t *testing.T) {
 		tmpl, _ := seedFromGitHub(t, srv, s, "tpl-finalize-changed")
 
 		next := map[string]string{
-			"scion-agent.yaml": "schema_version: \"1\"\nharness: claude\n",
+			"scion-agent.yaml": "schema_version: \"1\"\ndefault_harness_config: claude\n",
 			"README.md":        "locally edited",
 		}
 		stageObjects(t, srv, tmpl, next)
@@ -171,7 +167,7 @@ func TestTemplateSourceCommit_WriterMatrix(t *testing.T) {
 		tmpl, _ := seedFromGitHub(t, srv, s, "tpl-finalize-same")
 
 		same := map[string]string{
-			"scion-agent.yaml": "schema_version: \"1\"\nharness: claude\n",
+			"scion-agent.yaml": "schema_version: \"1\"\ndefault_harness_config: claude\n",
 			"README.md":        "v1",
 		}
 		rec := doRequestAsUser(t, srv, admin, http.MethodPost, "/api/v1/templates/"+tmpl.ID+"/finalize", FinalizeRequest{
@@ -260,7 +256,7 @@ func TestResolveDerivedConfig_RecordsTemplateProvenance(t *testing.T) {
 	const sourceURL = "https://github.com/acme/repo/tree/main/.scion/templates/dev"
 
 	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "scion-agent.yaml"), []byte("schema_version: \"1\"\nharness: claude\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "scion-agent.yaml"), []byte("schema_version: \"1\"\ndefault_harness_config: claude\n"), 0o644))
 	rs := srv.templateStore()
 	rs.setSourceCommit(commit1)
 	_, err := rs.Bootstrap(ctx, "dev", dir, store.TemplateScopeGlobal, "", sourceURL, true)
@@ -275,7 +271,7 @@ func TestResolveDerivedConfig_RecordsTemplateProvenance(t *testing.T) {
 		Name:          "agent-prov-1",
 		AppliedConfig: &store.AgentAppliedConfig{},
 	}
-	srv.resolveDerivedConfig(ctx, agent, nil, tmpl)
+	require.NoError(t, srv.resolveDerivedConfig(ctx, agent, nil, tmpl))
 
 	assert.Equal(t, tmpl.ID, agent.AppliedConfig.TemplateID)
 	assert.Equal(t, tmpl.ContentHash, agent.AppliedConfig.TemplateHash)

@@ -148,6 +148,13 @@ var compressBypassedUntagged = map[string]string{
 	"POST /api/v1/admin/invites/{id}/revoke": "invites prefix",
 	"DELETE /api/v1/admin/invites/{id}":      "invites prefix",
 
+	// SCIM bearer token routes: /api/v1/admin/scim/tokens is bypassed as a whole
+	// so POST's one-time bearer token is never compressed; list/revoke/delete
+	// carry no secret material.
+	"GET /api/v1/admin/scim/tokens":              "scim tokens prefix",
+	"POST /api/v1/admin/scim/tokens/{id}/revoke": "scim tokens prefix",
+	"DELETE /api/v1/admin/scim/tokens/{id}":      "scim tokens prefix",
+
 	// Webhook endpoints collection: /api/v1/projects/{projectId}/webhook-endpoints
 	// is bypassed as a path so POST's one-time signing secret is never compressed;
 	// GET on the same path returns metadata only.
@@ -202,6 +209,8 @@ var compressBypassedUntagged = map[string]string{
 	"POST /api/v1/secret-requests/{messageId}/dismiss": "secret path substring",
 	"exemption /api/v1/agent/secret-requests":          "agent prefix",
 	"exemption /api/v1/agent/secret-requests/":         "agent prefix",
+	"exemption /api/v1/agent/command-requests":         "agent prefix",
+	"exemption /api/v1/agent/command-requests/":        "agent prefix",
 }
 
 // compressRequestBypassed mirrors the MountHubAPI decision: the request
@@ -360,6 +369,8 @@ func TestCompressBypass_SensitiveResponsesFromCatalog(t *testing.T) {
 		"POST /api/v1/artifacts/{id}/versions/{seq}/view",
 		"POST /api/v1/agents/{id}/workspace/sync-from",
 		"POST /api/v1/runtime-brokers/{id}/agents/{agentId}/workspace-download",
+		"POST /api/v1/runtime-brokers/{id}/agents/{agentId}/move-bundle/{rid}/upload-url",
+		"POST /api/v1/runtime-brokers/{id}/agents/{agentId}/move-bundle/{rid}/download-urls",
 		"POST /api/v1/skills/resolve #ref=skill",
 		"pending POST /api/v1/skills/resolve #ref=registry",
 	} {

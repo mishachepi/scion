@@ -230,8 +230,8 @@ func TestAgentSend_BrokerPathStampsCrossChannelWatermark(t *testing.T) {
 	proxy.webChatStore = orderedWebChatStore{WebChatStore: f.wcs, rec: rec}
 	f.srv.events = orderedEvents{EventPublisher: f.srv.events, rec: rec}
 	id := f.upload(t, f.sender, "x.txt", "x")
-	resp := f.outbound(t, f.sender, OutboundMessageRequest{Recipient: "user:" + f.ua.Email, Msg: "in a thread",
-		Channel: "web", ThreadID: f.topicA, AttachmentIDs: []string{id}})
+	resp := f.outbound(t, f.sender, OutboundMessageRequest{Recipient: "user:" + f.ua.Email, Msg: "in a dm",
+		AttachmentIDs: []string{id}})
 	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
 	msgID := messageIDOf(t, resp)
 	got := rec.list()
@@ -262,7 +262,6 @@ func (failingConvStore) UpsertConversationByExternalRef(context.Context, *store.
 func TestAgentSend_WriteDenyConversationFailureStoresNothing(t *testing.T) {
 	f := newSendFixture(t)
 	proxy := NewMessageBrokerProxy(nil, failingConvStore{f.st}, NewChannelEventPublisher(), func() AgentDispatcher { return f.disp }, slog.Default())
-	proxy.writeDenyEnabled = func() bool { return true }
 	storeMsg := &store.Message{ID: uuid.NewString(), ProjectID: f.projA.ID, Sender: "agent:" + f.sender.Slug, SenderID: f.sender.ID,
 		Recipient: "user:" + f.ua.Email, RecipientID: f.ua.ID, Msg: "no conversation"}
 	structured := &messages.StructuredMessage{Sender: storeMsg.Sender, SenderID: storeMsg.SenderID,
@@ -285,7 +284,7 @@ func TestAgentSend_BusFailureAfterStoreAnswersSuccess(t *testing.T) {
 	inproc := eventbus.NewInProcessEventBus(slog.Default())
 	fanout := eventbus.NewFanOutEventBus([]eventbus.NamedEventBus{
 		{Name: eventbus.InProcessBusName, Bus: inproc},
-		{Name: "failing", Bus: &failingSpokeBus{}},
+		{Name: "web", Bus: &failingSpokeBus{}},
 	}, slog.Default())
 	proxy := NewMessageBrokerProxy(fanout, f.st, NewChannelEventPublisher(), func() AgentDispatcher { return f.disp }, slog.Default())
 	proxy.Start()
@@ -293,7 +292,7 @@ func TestAgentSend_BusFailureAfterStoreAnswersSuccess(t *testing.T) {
 	f.srv.SetMessageBrokerProxy(proxy)
 	id := f.upload(t, f.sender, "x.txt", "x")
 	rec := f.outbound(t, f.sender, OutboundMessageRequest{Recipient: "user:" + f.ua.Email, Msg: "no spoke",
-		Channel: "failing", AttachmentIDs: []string{id}})
+		AttachmentIDs: []string{id}})
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	f.requireBound(t, id, messageIDOf(t, rec))
 	require.Equal(t, 1, f.countStored(t, "no spoke"))

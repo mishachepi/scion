@@ -27,16 +27,19 @@ import (
 	"context"
 	"errors"
 	"go/ast"
+	"go/parser"
 	"go/token"
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/hubstorefakes"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/permissions"
 	"github.com/GoogleCloudPlatform/scion/pkg/secret"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
@@ -48,8 +51,8 @@ var errUSPFault = errors.New("usp: injected store fault")
 // override a user's kind and the progeny rows, and counts the loads the
 // evaluator makes.
 type uspStore struct {
-	store.Store
-	mu sync.Mutex
+	hook *hubstorefakes.HookStore
+	mu   sync.Mutex
 
 	failEdges, failAgent, failHold, failUser bool
 	failBindings, failConstraints            bool
@@ -72,6 +75,107 @@ type uspStore struct {
 
 	calls map[string]int
 }
+
+func newUSPStore(inner store.Store) *uspStore {
+	s := &uspStore{}
+	s.hook = &hubstorefakes.HookStore{
+		Store: inner,
+		OnGetDelegationEdgesForDelegate: func(ctx context.Context, delegateType, delegateID string) ([]*store.DelegationEdge, error) {
+			s.count("GetDelegationEdgesForDelegate")
+			if s.failEdges {
+				return nil, errUSPFault
+			}
+			edges, err := inner.GetDelegationEdgesForDelegate(ctx, delegateType, delegateID)
+			if err != nil {
+				return nil, err
+			}
+			mut, ok := s.edgeMutate[delegateID]
+			if !ok {
+				return edges, nil
+			}
+			out := make([]*store.DelegationEdge, 0, len(edges))
+			for _, e := range edges {
+				c := *e
+				mut(&c)
+				out = append(out, &c)
+			}
+			return out, nil
+		},
+		OnGetAgent: func(ctx context.Context, id string) (*store.Agent, error) {
+			s.count("GetAgent")
+			if s.failAgent {
+				return nil, errUSPFault
+			}
+			return inner.GetAgent(ctx, id)
+		},
+		OnHasActiveAgentHold: func(ctx context.Context, agentID string) (bool, error) {
+			s.count("HasActiveAgentHold")
+			if s.failHold {
+				return false, errUSPFault
+			}
+			return inner.HasActiveAgentHold(ctx, agentID)
+		},
+		OnGetUser: func(ctx context.Context, id string) (*store.User, error) {
+			s.count("GetUser")
+			if s.failUser && (s.failUserID == "" || s.failUserID == id) {
+				return nil, errUSPFault
+			}
+			u, err := inner.GetUser(ctx, id)
+			if err == nil && u != nil {
+				if k, ok := s.userKind[id]; ok {
+					c := *u
+					c.Kind = k
+					return &c, nil
+				}
+			}
+			return u, err
+		},
+		OnListRoleBindingsForPrincipals: func(ctx context.Context, principals []store.PrincipalRef, scopeTypes, scopeIDs []string) ([]*store.RoleBinding, error) {
+			s.count("ListRoleBindingsForPrincipals")
+			if s.failBindings {
+				return nil, errUSPFault
+			}
+			return inner.ListRoleBindingsForPrincipals(ctx, principals, scopeTypes, scopeIDs)
+		},
+		OnListAccessConstraints: func(ctx context.Context, limit, offset int) ([]*store.AccessConstraint, error) {
+			s.count("ListAccessConstraints")
+			if s.failConstraints {
+				return nil, errUSPFault
+			}
+			return inner.ListAccessConstraints(ctx, limit, offset)
+		},
+		OnListProgenySecrets: func(ctx context.Context, ancestorIDs []string) ([]store.Secret, error) {
+			s.count("ListProgenySecrets")
+			if s.failProgeny {
+				return nil, errUSPFault
+			}
+			rows, err := inner.ListProgenySecrets(ctx, ancestorIDs)
+			if err != nil {
+				return nil, err
+			}
+			return append(rows, s.extraProgeny...), nil
+		},
+		OnGetEffectiveGroups: func(ctx context.Context, userID string) ([]string, error) {
+			s.count("GetEffectiveGroups")
+			if s.failGroups {
+				return nil, errUSPFault
+			}
+			s.mu.Lock()
+			late := s.failGroupsAfterConstraints && s.calls["ListAccessConstraints"] > 0
+			if late {
+				s.groupFaults++
+			}
+			s.mu.Unlock()
+			if late {
+				return nil, errUSPFault
+			}
+			return inner.GetEffectiveGroups(ctx, userID)
+		},
+	}
+	return s
+}
+
+func (s *uspStore) asStore() store.Store { return s.hook }
 
 func (s *uspStore) count(name string) {
 	s.mu.Lock()
@@ -98,105 +202,6 @@ func (s *uspStore) totalCalls() int {
 	return n
 }
 
-func (s *uspStore) GetDelegationEdgesForDelegate(ctx context.Context, delegateType, delegateID string) ([]*store.DelegationEdge, error) {
-	s.count("GetDelegationEdgesForDelegate")
-	if s.failEdges {
-		return nil, errUSPFault
-	}
-	edges, err := s.Store.GetDelegationEdgesForDelegate(ctx, delegateType, delegateID)
-	if err != nil {
-		return nil, err
-	}
-	mut, ok := s.edgeMutate[delegateID]
-	if !ok {
-		return edges, nil
-	}
-	out := make([]*store.DelegationEdge, 0, len(edges))
-	for _, e := range edges {
-		c := *e
-		mut(&c)
-		out = append(out, &c)
-	}
-	return out, nil
-}
-
-func (s *uspStore) GetAgent(ctx context.Context, id string) (*store.Agent, error) {
-	s.count("GetAgent")
-	if s.failAgent {
-		return nil, errUSPFault
-	}
-	return s.Store.GetAgent(ctx, id)
-}
-
-func (s *uspStore) HasActiveAgentHold(ctx context.Context, agentID string) (bool, error) {
-	s.count("HasActiveAgentHold")
-	if s.failHold {
-		return false, errUSPFault
-	}
-	return s.Store.HasActiveAgentHold(ctx, agentID)
-}
-
-func (s *uspStore) GetUser(ctx context.Context, id string) (*store.User, error) {
-	s.count("GetUser")
-	if s.failUser && (s.failUserID == "" || s.failUserID == id) {
-		return nil, errUSPFault
-	}
-	u, err := s.Store.GetUser(ctx, id)
-	if err == nil && u != nil {
-		if k, ok := s.userKind[id]; ok {
-			c := *u
-			c.Kind = k
-			return &c, nil
-		}
-	}
-	return u, err
-}
-
-func (s *uspStore) ListRoleBindingsForPrincipals(ctx context.Context, principals []store.PrincipalRef, scopeTypes []string, scopeIDs []string) ([]*store.RoleBinding, error) {
-	s.count("ListRoleBindingsForPrincipals")
-	if s.failBindings {
-		return nil, errUSPFault
-	}
-	return s.Store.ListRoleBindingsForPrincipals(ctx, principals, scopeTypes, scopeIDs)
-}
-
-func (s *uspStore) ListAccessConstraints(ctx context.Context, limit, offset int) ([]*store.AccessConstraint, error) {
-	s.count("ListAccessConstraints")
-	if s.failConstraints {
-		return nil, errUSPFault
-	}
-	return s.Store.ListAccessConstraints(ctx, limit, offset)
-}
-
-func (s *uspStore) ListProgenySecrets(ctx context.Context, ancestorIDs []string) ([]store.Secret, error) {
-	s.count("ListProgenySecrets")
-	if s.failProgeny {
-		return nil, errUSPFault
-	}
-	rows, err := s.Store.ListProgenySecrets(ctx, ancestorIDs)
-	if err != nil {
-		return nil, err
-	}
-	return append(rows, s.extraProgeny...), nil
-}
-
-func (s *uspStore) GetEffectiveGroups(ctx context.Context, userID string) ([]string, error) {
-	s.count("GetEffectiveGroups")
-	if s.failGroups {
-		return nil, errUSPFault
-	}
-	s.mu.Lock()
-	late := s.failGroupsAfterConstraints && s.calls["ListAccessConstraints"] > 0
-	if late {
-		s.groupFaults++
-	}
-	s.mu.Unlock()
-	if late {
-		return nil, errUSPFault
-	}
-	return s.Store.GetEffectiveGroups(ctx, userID)
-}
-
 // uspFixture is base shape K: a plain project-owner user U, an agent in U's
 // project whose stored ancestry is [U], one recorded edge from U to the
 // agent (session source, principal ceiling, provenance version 1), and U's
@@ -207,6 +212,7 @@ type uspFixture struct {
 	base      store.Store
 	st        *uspStore
 	a         *AuthzService
+	devLocal  atomic.Bool
 	projectID string
 	userID    string
 	agentID   string
@@ -233,8 +239,10 @@ func newUSPFixture(t *testing.T, name string) *uspFixture {
 	setBackfillCompleted(t, s)
 	f.edge = f.recordEdge(t, store.DelegationPrincipalUser, f.userID, f.agentID, store.EffectCeiling{Kind: store.EffectCeilingPrincipal}, nil)
 	f.secretID = f.userSecret(t, f.userID, uspSecretKey, f.userID, true, store.SecretTypeEnvironment)
-	f.st = &uspStore{Store: s}
-	f.a = NewAuthzService(f.st, slog.Default())
+	f.st = newUSPStore(s)
+	f.a = newAuthzServiceWith(f.st.asStore(), slog.Default(), authzWiring{
+		DevLocalAuthority: f.devLocal.Load,
+	})
 	return f
 }
 
@@ -332,7 +340,7 @@ func (f *uspFixture) eval(t *testing.T) (ParentCeilingDecision, []DecisionStep) 
 func (f *uspFixture) evalFor(t *testing.T, p AgentIdentity, r Resource) (ParentCeilingDecision, []DecisionStep) {
 	t.Helper()
 	var explain []DecisionStep
-	d, _ := f.a.evaluateUserSecretParentCeiling(context.Background(), p, r, &explain)
+	d, _ := f.a.EvaluateUserSecretParentCeilingDetail(context.Background(), p, r, &explain)
 	// The exported form must agree with the explained one.
 	exp := f.a.EvaluateUserSecretParentCeiling(context.Background(), p, r)
 	require.Equal(t, d.Allowed, exp.Allowed)
@@ -417,12 +425,12 @@ func TestUserSecretParentCeiling_DevLocalWithDevAuthAllows(t *testing.T) {
 		e.SourceCredentialKind = store.SourceCredentialDevLocal
 	})
 	devSecret := f.userSecret(t, DevUserID, "USP_DEV_KEY", DevUserID, true, store.SecretTypeEnvironment)
-	f.a.setDevLocalAuthorityEnabled(true)
+	f.devLocal.Store(true)
 	d, steps := f.evalFor(t, f.identity(devAgent, []string{DevUserID}), userSecretResource(devSecret, DevUserID))
 	require.True(t, d.Allowed, "reason %q steps %+v", d.Reason, steps)
 
 	// T15: with dev auth off the same hop denies at S3b.
-	f.a.setDevLocalAuthorityEnabled(false)
+	f.devLocal.Store(false)
 	d, steps = f.evalFor(t, f.identity(devAgent, []string{DevUserID}), userSecretResource(devSecret, DevUserID))
 	assertUSPDeny(t, d, steps, DenyCauseCeilingSourceNotAllowed, "dev_local")
 }
@@ -601,8 +609,10 @@ func TestUserSecretParentCeiling_SingleFaultDenies(t *testing.T) {
 			// the row accepts either step (cagedSteps below).
 			// A fresh service, so no kind read from the base check is cached.
 			f.st.userKind = map[string]string{f.userID: store.UserKindTestHubAdmin}
-			f.a = NewAuthzService(f.st, slog.Default())
-			setAuthzTestAdminTier(f.a, func(string) bool { return true }, time.Now)
+			f.a = newAuthzServiceWith(f.st.asStore(), slog.Default(), authzWiring{
+				DevLocalAuthority: f.devLocal.Load,
+				TestAdminTier:     TestAdminTierHooks{Enabled: func(string) bool { return true }, Now: time.Now},
+			})
 			return base(f)
 		}, DenyCauseCeilingDelegatorLacksPermission, ""},
 		// T13
@@ -693,10 +703,10 @@ func TestUserSecretParentCeiling_UnrecordedHopNote(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newUSPFixture(t, "note-"+strings.ReplaceAll(tc.name, " ", "-"))
 			f.replaceAgentEdge(t, f.agentID, tc.mutate)
-			d, note := f.a.evaluateUserSecretParentCeiling(context.Background(), f.principal(), f.resource(), nil)
+			d, note := f.a.EvaluateUserSecretParentCeilingDetail(context.Background(), f.principal(), f.resource(), nil)
 			require.False(t, d.Allowed)
 			assert.Equal(t, tc.cause, d.DenyCause, "reason %q", d.Reason)
-			assert.Equal(t, tc.adoptable, note.adoptable)
+			assert.Equal(t, tc.adoptable, note.Adoptable())
 		})
 	}
 }
@@ -707,9 +717,9 @@ func TestUserSecretParentCeiling_DuplicateEdgesAmbiguous(t *testing.T) {
 	f := newUSPFixture(t, "dup")
 	dup := *f.edge
 	dup.ID = "usp-dup-edge"
-	a := NewAuthzService(&extraEdgeStore{Store: f.st, delegateID: f.agentID, extra: &dup}, slog.Default())
+	a := NewAuthzService(newExtraEdgeStore(f.st.asStore(), f.agentID, &dup), slog.Default())
 	var explain []DecisionStep
-	d, _ := a.evaluateUserSecretParentCeiling(context.Background(), f.principal(), f.resource(), &explain)
+	d, _ := a.EvaluateUserSecretParentCeilingDetail(context.Background(), f.principal(), f.resource(), &explain)
 	assertUSPDeny(t, d, explain, DenyCauseCeilingProvenanceAmbiguous, "duplicate_edges")
 }
 
@@ -742,9 +752,9 @@ func TestUserSecretParentCeiling_InternalSecretMissing(t *testing.T) {
 // referenced, so the lookup reports not found.
 func TestUserSecretParentCeiling_TerminalUserMissingOrphaned(t *testing.T) {
 	f := newUSPFixture(t, "nouser")
-	a := NewAuthzService(&userNotFoundStore{Store: f.st, id: f.userID}, slog.Default())
+	a := NewAuthzService(&userNotFoundStore{Store: f.st.asStore(), id: f.userID}, slog.Default())
 	var explain []DecisionStep
-	d, _ := a.evaluateUserSecretParentCeiling(context.Background(), f.principal(), f.resource(), &explain)
+	d, _ := a.EvaluateUserSecretParentCeilingDetail(context.Background(), f.principal(), f.resource(), &explain)
 	assertUSPDeny(t, d, explain, DenyCauseCeilingOrphaned, "source_not_live")
 }
 
@@ -837,8 +847,8 @@ func TestUserSecretParentCeiling_InvalidPrincipalAndMasking(t *testing.T) {
 			assert.False(t, d.Allowed)
 			assert.Equal(t, DenyCauseCeilingError, d.DenyCause)
 			assert.Equal(t, before, f.st.totalCalls(), "no store call for an invalid principal")
-			chain := f.a.userSecretChainVerdict(context.Background(), tc.p, nil)
-			assert.Equal(t, DenyCauseCeilingError, chain.decision.DenyCause)
+			chain := f.a.UserSecretChainVerdict(context.Background(), tc.p, nil)
+			assert.Equal(t, DenyCauseCeilingError, chain.Decision().DenyCause)
 			assert.Equal(t, before, f.st.totalCalls())
 		})
 	}
@@ -854,8 +864,8 @@ func TestUserSecretParentCeiling_InvalidPrincipalAndMasking(t *testing.T) {
 		assert.GreaterOrEqual(t, f.st.callCount("GetEffectiveGroups")-g0, 2, "each evaluation loads the source closure itself")
 		a0 := f.st.callCount("GetAgent")
 		for i := 0; i < 2; i++ {
-			chain := f.a.userSecretChainVerdict(ctx, f.principal(), nil)
-			require.True(t, chain.decision.Allowed)
+			chain := f.a.UserSecretChainVerdict(ctx, f.principal(), nil)
+			require.True(t, chain.Decision().Allowed)
 		}
 		assert.GreaterOrEqual(t, f.st.callCount("GetAgent")-a0, 2, "the chain verdict loads the agent itself")
 	})
@@ -907,23 +917,23 @@ func TestUserSecretParentCeiling_ChainVerdictMatchesProvenanceAndFold(t *testing
 			f := newUSPFixture(t, "fold-"+strings.ReplaceAll(sh.name, " ", "-"))
 			ctx := context.Background()
 			agentID, ancestry := sh.build(t, f)
-			chain := f.a.userSecretChainVerdict(ctx, f.identity(agentID, ancestry), nil)
+			chain := f.a.UserSecretChainVerdict(ctx, f.identity(agentID, ancestry), nil)
 
 			ag, err := f.base.GetAgent(ctx, agentID)
 			require.NoError(t, err)
-			fold, foldErr := f.a.chainEffectCeiling(ctx, ag)
+			fold, foldErr := f.a.ChainEffectCeiling(ctx, ag)
 			foldAllows := foldErr == nil && fold.UnrecordedHops == 0 && fold.Ceiling.Kind != store.EffectCeilingUnrecorded &&
 				EffectCeilingAllows(fold.Ceiling, "secret.use", false)
-			assert.Equal(t, foldAllows, chain.decision.Allowed, "T19: chain verdict %q, fold err %v", chain.decision.Reason, foldErr)
+			assert.Equal(t, foldAllows, chain.Decision().Allowed, "T19: chain verdict %q, fold err %v", chain.Decision().Reason, foldErr)
 
-			root, rootErr := f.a.resolveProvenanceChain(ctx, ag, false)
-			if chain.decision.Allowed {
+			root, rootErr := f.a.ResolveProvenanceChain(ctx, ag, false)
+			if chain.Decision().Allowed {
 				require.NoError(t, rootErr)
 				require.NotNil(t, root.RootUser)
-				assert.Equal(t, root.RootUser.ID, chain.user.ID, "T29: the terminal user is the provenance root user")
+				assert.Equal(t, root.RootUser.ID, chain.User().ID, "T29: the terminal user is the provenance root user")
 			}
 			if _, err := f.a.ResolveProvenanceRoot(ctx, agentID, ResolveProvenanceOptions{PermissionID: "secret.use"}); err != nil {
-				assert.False(t, chain.decision.Allowed, "T29: the evaluator denies whenever the provenance root does not resolve (%v)", err)
+				assert.False(t, chain.Decision().Allowed, "T29: the evaluator denies whenever the provenance root does not resolve (%v)", err)
 			}
 		})
 	}
@@ -942,7 +952,7 @@ func (f *uspFixture) dispatch(t *testing.T, ident Identity, permissionID string,
 		Action:     action,
 		Permission: permissionID,
 	}
-	ok, reason, err := f.srv.authzService.checkDelegationCeiling(context.Background(), req, permissionID, agentIDArg, &explain, &cause)
+	ok, reason, err := f.srv.authzService.CheckDelegationCeiling(context.Background(), req, permissionID, agentIDArg, &explain, &cause)
 	return ok, reason, cause, explain, err
 }
 
@@ -958,7 +968,7 @@ func TestUserSecretParentCeiling_Applicability(t *testing.T) {
 	require.True(t, hasSecretParentStep(steps), "P0 must show the arm: %+v", steps)
 	require.Equal(t, DenyCauseCeilingResourceMissing, cause)
 
-	delivery := &hubDeliveryIdentity{agentID: f.agentID, projectID: f.projectID, ancestry: []string{f.userID}, originUserID: f.userID, boundAgentID: f.agentID}
+	delivery := newTestHubDeliveryIdentity(t, &store.Agent{ID: f.agentID, ProjectID: f.projectID, Ancestry: []string{f.userID}, OwnerID: f.userID})
 	rows := []struct {
 		name    string
 		ident   Identity
@@ -1030,7 +1040,7 @@ func TestUserSecretParentProofApplies_Clauses(t *testing.T) {
 		}
 		return r
 	}
-	delivery := &hubDeliveryIdentity{agentID: "a1", projectID: "p1", ancestry: []string{"u1"}, originUserID: "u1", boundAgentID: "a1"}
+	delivery := newTestHubDeliveryIdentity(t, &store.Agent{ID: "a1", ProjectID: "p1", Ancestry: []string{"u1"}, OwnerID: "u1"})
 	var typedNilDelivery *hubDeliveryIdentity
 	cases := []struct {
 		name string
@@ -1065,35 +1075,56 @@ func TestUserSecretParentProofApplies_Clauses(t *testing.T) {
 // dispatch call in checkDelegationCeiling and this file are the only
 // references in the package sources.
 func TestUserSecretParentProofApplies_OnlyDispatchCallsIt(t *testing.T) {
-	fset, files := parseHubProduction(t)
-	_ = fset
-	calls := 0
-	defs := 0
-	for _, file := range files {
-		for _, decl := range file.Decls {
-			fn, ok := decl.(*ast.FuncDecl)
-			if !ok {
-				continue
-			}
-			if fn.Name.Name == "userSecretParentProofApplies" && fn.Recv == nil {
-				defs++
-				continue
-			}
-			ast.Inspect(fn, func(n ast.Node) bool {
-				call, ok := n.(*ast.CallExpr)
-				if !ok {
-					return true
-				}
-				if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "userSecretParentProofApplies" {
-					calls++
-					assert.Equal(t, "checkDelegationCeiling", fn.Name.Name, "only the step-10 dispatch decides applicability")
-				}
-				return true
-			})
+	_, files := parseHubProduction(t)
+	scan := func(fs []*ast.File) (defs, calls int, bad []string) {
+		isTarget := func(name string) bool {
+			return name == "UserSecretParentProofApplies" || name == "userSecretParentProofApplies"
 		}
+		for _, file := range fs {
+			for _, decl := range file.Decls {
+				fn, ok := decl.(*ast.FuncDecl)
+				if !ok {
+					continue
+				}
+				if isTarget(fn.Name.Name) && fn.Recv == nil {
+					defs++
+					continue
+				}
+				ast.Inspect(fn, func(n ast.Node) bool {
+					call, ok := n.(*ast.CallExpr)
+					if !ok {
+						return true
+					}
+					called := ""
+					switch fun := call.Fun.(type) {
+					case *ast.Ident:
+						called = fun.Name
+					case *ast.SelectorExpr:
+						called = fun.Sel.Name
+					}
+					if isTarget(called) {
+						calls++
+						if fn.Name.Name != "CheckDelegationCeiling" {
+							bad = append(bad, fn.Name.Name)
+						}
+					}
+					return true
+				})
+			}
+		}
+		return defs, calls, bad
 	}
+	defs, calls, bad := scan(files)
 	assert.Equal(t, 1, defs)
 	assert.Equal(t, 1, calls)
+	assert.Empty(t, bad, "only the step-10 dispatch (CheckDelegationCeiling) decides applicability")
+
+	// Planted self-test: both package-qualified selector and hub-alias calls outside CheckDelegationCeiling are caught.
+	planted, err := parser.ParseFile(token.NewFileSet(), "zz_planted.go",
+		"package hub\nfunc rogueSel(r AuthzRequest) bool { return authz.UserSecretParentProofApplies(r, \"secret.use\") }\nfunc rogueAlias(r AuthzRequest) bool { return userSecretParentProofApplies(r, \"secret.use\") }\n", 0)
+	require.NoError(t, err)
+	_, _, plantedBad := scan([]*ast.File{planted})
+	assert.ElementsMatch(t, []string{"rogueSel", "rogueAlias"}, plantedBad)
 }
 
 // ---- Decide level (T6, T18, T28) ---------------------------------------------
@@ -1201,7 +1232,7 @@ func TestUserSecretParentCeiling_DecideDenyPoints(t *testing.T) {
 		}, true, DenyCauseCeilingSourceNotAllowed},
 		{"D7 dev_local with dev auth off", func(t *testing.T, f *uspFixture) (AgentIdentity, Resource) {
 			createDCUser(t, f.base, DevUserID, "dev@localhost", f.projectID, store.ProjectRoleOwner)
-			f.srv.authzService.setDevLocalAuthorityEnabled(false)
+			f.srv.setDevLocalAuthorityEnabled(false)
 			dev := f.agentChild(t, "d-dev", []string{DevUserID}, AgentRoleFull)
 			f.recordEdge(t, store.DelegationPrincipalUser, DevUserID, dev, store.EffectCeiling{Kind: store.EffectCeilingPrincipal}, func(e *store.DelegationEdge) {
 				e.SourceCredentialKind = store.SourceCredentialDevLocal
@@ -1244,16 +1275,16 @@ func TestUserSecretParentCeiling_DecidePreBackfillNoEdgeDeniesBeforeStep10(t *te
 	ctx := context.Background()
 	require.NoError(t, f.base.DeleteHubSetting(ctx, "migration_delegation_edge_backfill_v1"))
 	f.deactivateEdges(t, f.agentID)
-	require.False(t, f.srv.authzService.backfillCompleted(ctx), "the server is pre-backfill")
+	require.False(t, f.srv.authzService.BackfillCompleted(ctx), "the server is pre-backfill")
 
 	d := f.decide(t, f.principal(), f.resource())
 	require.False(t, d.Allowed, "reason %q", d.Reason)
 	assert.NotEqual(t, DeniedByDelegationCeiling, d.DeniedBy, "denied before step 10; reason %q", d.Reason)
 
-	chain := f.a.userSecretChainVerdict(ctx, f.principal(), nil)
-	require.False(t, chain.decision.Allowed)
-	assert.Equal(t, DenyCauseCeilingProvenanceMissing, chain.decision.DenyCause, "reason %q", chain.decision.Reason)
-	assert.True(t, chain.unrecorded)
+	chain := f.a.UserSecretChainVerdict(ctx, f.principal(), nil)
+	require.False(t, chain.Decision().Allowed)
+	assert.Equal(t, DenyCauseCeilingProvenanceMissing, chain.Decision().DenyCause, "reason %q", chain.Decision().Reason)
+	assert.True(t, chain.Unrecorded())
 }
 
 // T28 D6: a user-scope secret in the root's scope whose recorded creator is
@@ -1324,7 +1355,7 @@ func TestUserSecretParentCeiling_HubDeliveryStopsBeforeStep10(t *testing.T) {
 	// the hub_delivery test files call the constructor,
 	// TestHubDelivery_ConstructorCallSites). Step 0b and the arm's
 	// permission check refuse before the stored-agent evidence is read.
-	h := &hubDeliveryIdentity{agentID: f.agentID, projectID: f.projectID, ancestry: []string{f.userID}, originUserID: f.userID, boundAgentID: f.agentID}
+	h := newTestHubDeliveryIdentity(t, &store.Agent{ID: f.agentID, ProjectID: f.projectID, Ancestry: []string{f.userID}, OwnerID: f.userID})
 
 	d := decidePerm(f.srv.authzService, h, f.resource(), ActionUse, "secret.use", true)
 	assertStep0bDenied(t, d, "delivery credential is limited to deliver permissions", "secret.use")

@@ -40,6 +40,7 @@
 
 import { LitElement, html, css, nothing, type TemplateResult } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
+import { DialogKeyboardController, keyboardSafeDialogStyles } from './dialog-keyboard.js';
 
 import { apiFetch, extractApiError, parseApiError } from '../../client/api.js';
 import type { ApiErrorInfo } from '../../client/api.js';
@@ -85,6 +86,8 @@ const MAX_MEMBER_PAGES = 50;
 
 export const EMPTY_SELECTION_MESSAGE = 'A member needs at least one role.';
 export const TIER_REASON = 'Only project owners can assign admin/owner';
+export const MEMBER_TIER_REASON =
+  'Only project admins or owners can assign member and viewer roles';
 export const CUSTOM_TIER_CAPTION = 'Only project owners can change custom roles';
 export const OWNER_ONLY_REMOVE_REASON = 'Holds roles only an owner can remove';
 export const ROW_LOCKED_REASON = "Only project owners can change this member's roles.";
@@ -170,6 +173,35 @@ export function tierAllowed(tier: RoleTier, caps: MembershipCapabilities | null)
     case 'member':
       return caps.canManageMembers;
   }
+}
+
+function anyTierAllowed(caps: MembershipCapabilities | null): boolean {
+  if (!caps) return false;
+  return caps.canManageMembers || caps.canManageAdmins || caps.canManageOwners;
+}
+
+/** Whether the actor may add new project members (falls back to tier authority
+ *  when an older server omits canAddMembers). */
+export function canAddMembers(caps: MembershipCapabilities | null): boolean {
+  if (!caps) return false;
+  if (typeof caps.canAddMembers === 'boolean') return caps.canAddMembers;
+  return anyTierAllowed(caps);
+}
+
+/** Whether the actor may edit existing project members' built-in roles (falls
+ *  back to tier authority when an older server omits canEditMembers). */
+export function canEditMembers(caps: MembershipCapabilities | null): boolean {
+  if (!caps) return false;
+  if (typeof caps.canEditMembers === 'boolean') return caps.canEditMembers;
+  return anyTierAllowed(caps);
+}
+
+/** Whether the actor may remove existing project members (falls back to tier
+ *  authority when an older server omits canRemoveMembers). */
+export function canRemoveMembers(caps: MembershipCapabilities | null): boolean {
+  if (!caps) return false;
+  if (typeof caps.canRemoveMembers === 'boolean') return caps.canRemoveMembers;
+  return anyTierAllowed(caps);
 }
 
 export interface BuiltInOptionContext {
@@ -260,8 +292,9 @@ export function addModeRoleReason(role: AssignableProjectRole, mode: MemberDialo
 export function builtInTierReason(role: AssignableProjectRole, mode: MemberDialogMode): string {
   // The direct-owner refusal ("only direct project owners can manage ...") is
   // collapsed to TIER_REASON on purpose; D3 makes it effectively unreachable.
-  if (!role.denialCode || GOVERNANCE_DENIAL_CODES.includes(role.denialCode)) return TIER_REASON;
-  return addModeRoleReason(role, mode) || TIER_REASON;
+  const tierReason = getRoleTier(role.name) === 'member' ? MEMBER_TIER_REASON : TIER_REASON;
+  if (!role.denialCode || GOVERNANCE_DENIAL_CODES.includes(role.denialCode)) return tierReason;
+  return addModeRoleReason(role, mode) || tierReason;
 }
 
 /**
@@ -509,33 +542,37 @@ export function deriveDialogLock(input: DialogLockInput): DialogLock {
   }
   const tier = tierFromRoleIds(input.roleIds, input.assignable);
   return {
-    lockedReason: tierAllowed(tier, caps) ? null : ROW_LOCKED_REASON,
+    lockedReason: canEditMembers(caps) && tierAllowed(tier, caps) ? null : ROW_LOCKED_REASON,
     isLastOwner: isLastOwnerByTier(input.principalType, tier, groups),
   };
 }
 
-/** Row Edit: the actor must manage the tier of the row's built-in role.
- *  Custom bindings on the row are carried as Keep when the actor cannot
- *  change them. */
+/** Row Edit: the actor must have edit authority and manage the tier of the
+ *  row's built-in role. Custom bindings on the row are carried as Keep when
+ *  the actor cannot change them. */
 export function canEditRow(
   group: ProjectMemberGroup,
   caps: MembershipCapabilities | null
 ): boolean {
-  return tierAllowed(rowTier(group), caps);
+  return canEditMembers(caps) && tierAllowed(rowTier(group), caps);
 }
 
-/** Row Delete removes every binding, so the actor needs authority over all
- *  of them; the last direct owner can never be removed. */
+/** Row Delete removes every binding, so the actor needs remove authority over
+ *  all of them; the last direct owner can never be removed. */
 export function canRemoveRow(
   group: ProjectMemberGroup,
   caps: MembershipCapabilities | null,
   groups: readonly ProjectMemberGroup[]
 ): OptionState {
   if (isLastDirectOwner(group, groups)) return { disabled: true, reason: LAST_OWNER_REMOVE_REASON };
-  if (!tierAllowed(rowTier(group), caps)) {
+  if (!canRemoveMembers(caps) || !tierAllowed(rowTier(group), caps)) {
     return { disabled: true, reason: OWNER_ONLY_REMOVE_REASON };
   }
-  if (customBindings(group).length > 0 && !caps?.canManageCustomRoles) {
+  const canRemoveCustom =
+    typeof caps?.canRemoveCustomRoles === 'boolean'
+      ? caps.canRemoveCustomRoles
+      : !!caps?.canManageCustomRoles;
+  if (customBindings(group).length > 0 && !canRemoveCustom) {
     return { disabled: true, reason: OWNER_ONLY_REMOVE_REASON };
   }
   return { disabled: false, reason: '' };
@@ -567,6 +604,7 @@ export const TRANSFER_OPENED_ON_LOAD_EVENT = 'scion-transfer-opened-on-load';
 
 @customElement('scion-project-members-editor')
 export class ScionProjectMembersEditor extends LitElement {
+  readonly _dialogKeyboard = new DialogKeyboardController(this);
   /** The project ID. */
   @property() projectId = '';
 
@@ -648,10 +686,19 @@ export class ScionProjectMembersEditor extends LitElement {
   @state() private actionFeedback: { message: string; variant: 'success' | 'danger' } | null = null;
 
   static override styles = [
+    keyboardSafeDialogStyles,
     invitedStatusTagStyles,
     css`
       :host {
         display: block;
+      }
+
+      /* Query container for the narrow stacked layout: wraps the header and
+         table (not the sibling <sl-dialog> modals, which need viewport-fixed
+         positioning) so the editor adapts to its own width rather than the
+         viewport (e.g. just above 768px when the 280px sidebar is visible). */
+      .members-layout {
+        container-type: inline-size;
       }
 
       .section {
@@ -703,6 +750,7 @@ export class ScionProjectMembersEditor extends LitElement {
         border: 1px solid var(--scion-border, #e2e8f0);
         border-radius: var(--scion-radius-lg, 0.75rem);
         overflow: hidden;
+        container: members-table / inline-size;
       }
 
       .compact .table-container {
@@ -748,6 +796,7 @@ export class ScionProjectMembersEditor extends LitElement {
         display: flex;
         align-items: center;
         gap: 0.75rem;
+        min-width: 0;
       }
 
       .member-icon {
@@ -1017,18 +1066,142 @@ export class ScionProjectMembersEditor extends LitElement {
         margin-top: 0.375rem;
       }
 
-      @media (max-width: 768px) {
-        .hide-mobile {
-          display: none;
-        }
-
+      @container (max-width: 600px) {
         .section {
           padding: 1rem;
         }
 
-        th,
-        td {
-          padding: 0.5rem 0.75rem;
+        .section-header {
+          flex-direction: column;
+          align-items: stretch;
+          gap: 0.75rem;
+        }
+
+        .section-header-actions {
+          flex-wrap: wrap;
+        }
+      }
+
+      /* Stack table rows whenever .table-container is narrower than the width
+         where the auto-layout table fits long names + roles + actions without
+         clipping (660px for 3-column tables, 780px for 4-column tables with a
+         Source column). Above these thresholds, the base desktop table layout
+         is completely untouched. */
+      @container members-table (max-width: 660px) {
+        table:not(.has-source) thead {
+          display: none;
+        }
+
+        table:not(.has-source),
+        table:not(.has-source) tbody {
+          display: block;
+          width: 100%;
+        }
+
+        table:not(.has-source) tbody tr {
+          display: flex;
+          flex-wrap: wrap;
+          align-items: center;
+          justify-content: space-between;
+          gap: 0.5rem 0.75rem;
+          padding: 0.75rem;
+          border-bottom: 1px solid var(--scion-border, #e2e8f0);
+        }
+
+        table:not(.has-source) tbody tr:last-child {
+          border-bottom: none;
+        }
+
+        table:not(.has-source) tbody tr:hover {
+          background: var(--scion-bg-subtle, #f1f5f9);
+        }
+
+        table:not(.has-source) tbody td {
+          display: block;
+          padding: 0;
+          border-bottom: none;
+        }
+
+        table:not(.has-source) tbody tr:hover td {
+          background: transparent;
+        }
+
+        table:not(.has-source) tbody td:first-child {
+          flex: 1 1 100%;
+          min-width: 0;
+        }
+
+        table:not(.has-source) .actions-cell {
+          display: flex;
+          align-items: center;
+          flex-wrap: wrap;
+          gap: 0.25rem;
+          margin-left: auto;
+          white-space: normal;
+          text-align: left;
+        }
+
+        table:not(.has-source) .hide-mobile {
+          display: none;
+        }
+      }
+
+      @container members-table (max-width: 780px) {
+        table.has-source thead {
+          display: none;
+        }
+
+        table.has-source,
+        table.has-source tbody {
+          display: block;
+          width: 100%;
+        }
+
+        table.has-source tbody tr {
+          display: flex;
+          flex-wrap: wrap;
+          align-items: center;
+          justify-content: space-between;
+          gap: 0.5rem 0.75rem;
+          padding: 0.75rem;
+          border-bottom: 1px solid var(--scion-border, #e2e8f0);
+        }
+
+        table.has-source tbody tr:last-child {
+          border-bottom: none;
+        }
+
+        table.has-source tbody tr:hover {
+          background: var(--scion-bg-subtle, #f1f5f9);
+        }
+
+        table.has-source tbody td {
+          display: block;
+          padding: 0;
+          border-bottom: none;
+        }
+
+        table.has-source tbody tr:hover td {
+          background: transparent;
+        }
+
+        table.has-source tbody td:first-child {
+          flex: 1 1 100%;
+          min-width: 0;
+        }
+
+        table.has-source .actions-cell {
+          display: flex;
+          align-items: center;
+          flex-wrap: wrap;
+          gap: 0.25rem;
+          margin-left: auto;
+          white-space: normal;
+          text-align: left;
+        }
+
+        table.has-source .hide-mobile {
+          display: none;
         }
       }
     `,
@@ -1116,6 +1289,18 @@ export class ScionProjectMembersEditor extends LitElement {
             canTransfer: rawCaps.canTransfer ?? false,
             canManageCustomRoles: rawCaps.canManageCustomRoles ?? false,
             actions: rawCaps.actions ?? [],
+            ...(typeof rawCaps.canAddMembers === 'boolean'
+              ? { canAddMembers: rawCaps.canAddMembers }
+              : {}),
+            ...(typeof rawCaps.canEditMembers === 'boolean'
+              ? { canEditMembers: rawCaps.canEditMembers }
+              : {}),
+            ...(typeof rawCaps.canRemoveMembers === 'boolean'
+              ? { canRemoveMembers: rawCaps.canRemoveMembers }
+              : {}),
+            ...(typeof rawCaps.canRemoveCustomRoles === 'boolean'
+              ? { canRemoveCustomRoles: rawCaps.canRemoveCustomRoles }
+              : {}),
             ...(typeof rawCaps.canLeave === 'boolean'
               ? { canLeave: rawCaps.canLeave, leaveBlockedReason: rawCaps.leaveBlockedReason ?? '' }
               : {}),
@@ -1129,8 +1314,9 @@ export class ScionProjectMembersEditor extends LitElement {
     }
 
     // The role catalog is gated by project.manage, so it is fetched only
-    // once the capabilities say the editor is editable (no 403 for viewers).
-    if (!this.effectiveReadOnly) {
+    // when the actor can open Add or Edit dialogs (no 403 for viewers, and
+    // skipped for delete-only actors).
+    if (!this.effectiveReadOnly && (this.canAdd || this.canEdit)) {
       await this.loadAssignableRoles();
     } else {
       this.assignableRoles = [];
@@ -1170,17 +1356,29 @@ export class ScionProjectMembersEditor extends LitElement {
   // ---------------------------------------------------------------------------
 
   /** Effective read-only: true when the parent says read-only OR the server
-   *  advisory indicates the current user cannot manage any membership tier.
-   *  canManageCustomRoles alone (a hub-override actor) does not make the
+   *  advisory indicates the current user cannot perform any membership
+   *  operation on any tier. canManageCustomRoles alone does not make the
    *  editor editable. */
   private get effectiveReadOnly(): boolean {
     if (this.readOnly) return true;
-    if (!this.capabilities) return true; // fail-closed when capabilities absent
+    if (!this.capabilities || !anyTierAllowed(this.capabilities)) return true;
     return !(
-      this.capabilities.canManageMembers ||
-      this.capabilities.canManageAdmins ||
-      this.capabilities.canManageOwners
+      canAddMembers(this.capabilities) ||
+      canEditMembers(this.capabilities) ||
+      canRemoveMembers(this.capabilities)
     );
+  }
+
+  private get canAdd(): boolean {
+    return !this.effectiveReadOnly && canAddMembers(this.capabilities);
+  }
+
+  private get canEdit(): boolean {
+    return !this.effectiveReadOnly && canEditMembers(this.capabilities);
+  }
+
+  private get canRemove(): boolean {
+    return !this.effectiveReadOnly && canRemoveMembers(this.capabilities);
   }
 
   private get selectedRoleIds(): string[] {
@@ -1558,7 +1756,7 @@ export class ScionProjectMembersEditor extends LitElement {
    * dropped. A locked dialog goes back to the principal's current roles.
    */
   private rederiveAfterAuthorityChange(): void {
-    if (this.effectiveReadOnly) {
+    if (this.effectiveReadOnly || (this.dialogMode === 'add' && !this.canAdd)) {
       this.dialogOpen = false;
       this.actionFeedback = { message: AUTHORITY_REDUCED_MESSAGE, variant: 'danger' };
       return;
@@ -1705,9 +1903,9 @@ export class ScionProjectMembersEditor extends LitElement {
     return leaveVisibility(this.capabilities);
   }
 
-  /** Whether the actions column is shown: editable, or a self row with Leave. */
+  /** Whether the actions column is shown: row edit/remove available, or a self row with Leave. */
   private get showActions(): boolean {
-    if (!this.effectiveReadOnly) return true;
+    if (this.canEdit || this.canRemove) return true;
     return this.selfLeave.kind !== 'hidden' && this.groups.some((g) => this.isSelfRow(g));
   }
 
@@ -1812,47 +2010,7 @@ export class ScionProjectMembersEditor extends LitElement {
 
   private renderStandalone() {
     return html`
-      ${this.renderFeedback()}
-      <div class="section-header">
-        <div class="section-header-info">
-          <h2>
-            ${this.sectionTitle}
-            <span class="member-count">(${this.groups.length})</span>
-          </h2>
-          ${this.sectionDescription ? html`<p>${this.sectionDescription}</p>` : nothing}
-        </div>
-        <div class="section-header-actions">
-          ${this.capabilities?.canTransfer
-            ? html`
-                <sl-button
-                  variant="warning"
-                  size="small"
-                  outline
-                  @click=${() => this.openTransferDialog()}
-                >
-                  <sl-icon slot="prefix" name="arrow-left-right"></sl-icon>
-                  Transfer Ownership
-                </sl-button>
-              `
-            : nothing}
-          ${!this.effectiveReadOnly
-            ? html`
-                <sl-button variant="primary" size="small" @click=${() => this.openAddDialog()}>
-                  <sl-icon slot="prefix" name="person-plus"></sl-icon>
-                  Add Member
-                </sl-button>
-              `
-            : nothing}
-        </div>
-      </div>
-      ${this.renderBody()} ${this.renderMemberDialog()} ${this.renderTransferDialog()}
-      ${this.renderLeaveDialog()}
-    `;
-  }
-
-  private renderCompact() {
-    return html`
-      <div class="section compact">
+      <div class="members-layout">
         ${this.renderFeedback()}
         <div class="section-header">
           <div class="section-header-info">
@@ -1876,9 +2034,9 @@ export class ScionProjectMembersEditor extends LitElement {
                   </sl-button>
                 `
               : nothing}
-            ${!this.effectiveReadOnly
+            ${this.canAdd
               ? html`
-                  <sl-button size="small" variant="default" @click=${() => this.openAddDialog()}>
+                  <sl-button variant="primary" size="small" @click=${() => this.openAddDialog()}>
                     <sl-icon slot="prefix" name="person-plus"></sl-icon>
                     Add Member
                   </sl-button>
@@ -1886,9 +2044,53 @@ export class ScionProjectMembersEditor extends LitElement {
               : nothing}
           </div>
         </div>
-        ${this.renderBody()} ${this.renderMemberDialog()} ${this.renderTransferDialog()}
-        ${this.renderLeaveDialog()}
+        ${this.renderBody()}
       </div>
+      ${this.renderMemberDialog()} ${this.renderTransferDialog()} ${this.renderLeaveDialog()}
+    `;
+  }
+
+  private renderCompact() {
+    return html`
+      <div class="members-layout">
+        <div class="section compact">
+          ${this.renderFeedback()}
+          <div class="section-header">
+            <div class="section-header-info">
+              <h2>
+                ${this.sectionTitle}
+                <span class="member-count">(${this.groups.length})</span>
+              </h2>
+              ${this.sectionDescription ? html`<p>${this.sectionDescription}</p>` : nothing}
+            </div>
+            <div class="section-header-actions">
+              ${this.capabilities?.canTransfer
+                ? html`
+                    <sl-button
+                      variant="warning"
+                      size="small"
+                      outline
+                      @click=${() => this.openTransferDialog()}
+                    >
+                      <sl-icon slot="prefix" name="arrow-left-right"></sl-icon>
+                      Transfer Ownership
+                    </sl-button>
+                  `
+                : nothing}
+              ${this.canAdd
+                ? html`
+                    <sl-button size="small" variant="default" @click=${() => this.openAddDialog()}>
+                      <sl-icon slot="prefix" name="person-plus"></sl-icon>
+                      Add Member
+                    </sl-button>
+                  `
+                : nothing}
+            </div>
+          </div>
+          ${this.renderBody()}
+        </div>
+      </div>
+      ${this.renderMemberDialog()} ${this.renderTransferDialog()} ${this.renderLeaveDialog()}
     `;
   }
 
@@ -1936,7 +2138,7 @@ export class ScionProjectMembersEditor extends LitElement {
           <sl-icon name="people"></sl-icon>
           <h3>No Members</h3>
           <p>Add members to grant access to this project.</p>
-          ${!this.effectiveReadOnly
+          ${this.canAdd
             ? html`
                 <sl-button variant="primary" size="small" @click=${() => this.openAddDialog()}>
                   <sl-icon slot="prefix" name="person-plus"></sl-icon>
@@ -1955,7 +2157,7 @@ export class ScionProjectMembersEditor extends LitElement {
     const showSource = hasNonDirectSource(this.groups);
     return html`
       <div class="table-container">
-        <table>
+        <table class=${showSource ? 'has-source' : ''}>
           <thead>
             <tr>
               <th>Member</th>
@@ -1991,6 +2193,8 @@ export class ScionProjectMembersEditor extends LitElement {
     const inherited = group.bindings.find(isNonDirectSource);
     const lastOwner = isLastDirectOwner(group, this.groups);
     const editable = canEditRow(group, this.capabilities);
+    const removable =
+      canRemoveMembers(this.capabilities) && tierAllowed(rowTier(group), this.capabilities);
     const remove = canRemoveRow(group, this.capabilities, this.groups);
     // The shield-lock icon already explains the last-owner case.
     const removeTip = lastOwner ? '' : remove.reason;
@@ -2008,7 +2212,9 @@ export class ScionProjectMembersEditor extends LitElement {
             </div>
             <div class="member-info">
               <div class="member-name-row">
-                <span class="member-name">${principalLabel(group)}</span>
+                <span class="member-name" title=${principalLabel(group)}
+                  >${principalLabel(group)}</span
+                >
                 ${isInvited
                   ? html`<sl-tooltip content=${invitedTip}>
                       <span class="status-badge invited">Invited</span>
@@ -2044,7 +2250,7 @@ export class ScionProjectMembersEditor extends LitElement {
                     `
                   : nothing}
                 ${selfLeave ? this.renderSelfLeave() : nothing}
-                ${editable && !this.effectiveReadOnly && !selfLeave
+                ${removable && !this.effectiveReadOnly && !selfLeave
                   ? html`
                       <sl-tooltip content=${removeTip} ?disabled=${!removeTip}>
                         <sl-icon-button
@@ -2056,7 +2262,7 @@ export class ScionProjectMembersEditor extends LitElement {
                       </sl-tooltip>
                     `
                   : nothing}
-                ${lastOwner && !this.effectiveReadOnly && !selfLeave
+                ${lastOwner && this.canRemove && !selfLeave
                   ? html`<sl-tooltip content=${LAST_OWNER_REMOVE_REASON}>
                       <sl-icon
                         name="shield-lock"

@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"net/http"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/apierr"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
@@ -61,9 +62,21 @@ func (s *Server) handleSetTemplate(w http.ResponseWriter, r *http.Request, proje
 	if !s.authorize(w, r, target, ActionClone) {
 		return
 	}
+	if s.applicationsEnabled() {
+		if _, bindErr := s.store.GetProjectAppBinding(r.Context(), project.ID); bindErr == nil {
+			if refuseAppManaged(w, store.ManagedByApp) {
+				return
+			}
+		}
+	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, apierr.DefaultMaxJSONBodyBytes)
 	var req SetTemplateRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if apierr.IsMaxBytesError(err) {
+			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds maximum size", nil)
+			return
+		}
 		writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, "invalid request body", nil)
 		return
 	}

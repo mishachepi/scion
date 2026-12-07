@@ -172,7 +172,7 @@ func (s *Server) startProjectConfigIdentityEnsure(ctx context.Context) {
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
-				slog.Error("project configuration identity: recovered from panic", "panic", fmt.Sprint(r))
+				slog.Error("project configuration identity: recovered from panic", "panic_type", fmt.Sprintf("%T", r))
 			}
 		}()
 		ctx, cancel := context.WithTimeout(ctx, projectConfigIdentityTimeout)
@@ -265,6 +265,9 @@ func (s *Server) ensureProjectConfigIdentities(ctx context.Context) projectConfi
 // project get nothing (hubNativeWorkspaceProject).
 func (s *Server) backfillHubNativeWorkspace(ctx context.Context, project *store.Project) (bool, error) {
 	if !s.hubNativeWorkspaceProject(ctx, project) {
+		return false, nil
+	}
+	if err := s.checkWorkspaceMigrationClaim(ctx, project.ID); err != nil {
 		return false, nil
 	}
 	res, err := s.projectWorkspaceResolved(project)

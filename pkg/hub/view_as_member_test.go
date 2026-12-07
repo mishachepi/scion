@@ -398,7 +398,7 @@ func TestViewAsMember_ClampAndNoEscalation(t *testing.T) {
 
 	// D2 synthesis: adminA (who had no hub-member binding) gets synthesized hub-member permissions
 	// like project.create, while admin permissions like hub.admin_mode.read are denied.
-	clampedPerms, err := srv.authzService.getEffectivePermissions(vamCtx, store.RoleBindingPrincipalUser, adminA.ID, store.RoleScopeSystem, "")
+	clampedPerms, err := srv.authzService.GetEffectivePermissions(vamCtx, store.RoleBindingPrincipalUser, adminA.ID, store.RoleScopeSystem, "")
 	require.NoError(t, err)
 	assert.Contains(t, clampedPerms, "project.create", "D2 must synthesize hub-member for super-admin without hub-member binding")
 	assert.NotContains(t, clampedPerms, "hub.admin_mode.read", "admin permission must be dropped")
@@ -438,9 +438,9 @@ func TestViewAsMember_ClampAndNoEscalation(t *testing.T) {
 			})
 			require.NoError(t, err)
 
-			withoutVam, err := srv.authzService.getEffectivePermissions(ctx, store.RoleBindingPrincipalUser, uid, store.RoleScopeSystem, "")
+			withoutVam, err := srv.authzService.GetEffectivePermissions(ctx, store.RoleBindingPrincipalUser, uid, store.RoleScopeSystem, "")
 			require.NoError(t, err)
-			withVam, err := srv.authzService.getEffectivePermissions(contextWithViewAsMember(ctx, uid), store.RoleBindingPrincipalUser, uid, store.RoleScopeSystem, "")
+			withVam, err := srv.authzService.GetEffectivePermissions(contextWithViewAsMember(ctx, uid), store.RoleBindingPrincipalUser, uid, store.RoleScopeSystem, "")
 			require.NoError(t, err)
 
 			for _, p := range withVam {
@@ -1408,9 +1408,11 @@ func TestViewAsMember_TerminationAndW6(t *testing.T) {
 		ws.Handler().ServeHTTP(launchRec, launchReq)
 		require.Equal(t, http.StatusOK, launchRec.Code, launchRec.Body.String())
 		var launchResp struct {
+			Code       string `json:"code"`
 			SignInPath string `json:"signInPath"`
 		}
 		require.NoError(t, json.Unmarshal(launchRec.Body.Bytes(), &launchResp))
+		require.NotEmpty(t, launchResp.Code)
 		require.NotEmpty(t, launchResp.SignInPath)
 
 		// Pre-seed cookie with vam=true, then drive dev sign-in on that same cookie.
@@ -1421,7 +1423,11 @@ func TestViewAsMember_TerminationAndW6(t *testing.T) {
 		sess.Values[sessKeyViewAsMember] = true
 		require.NoError(t, sess.Save(rSetup, wSetup))
 
-		signInReq := httptest.NewRequest(http.MethodGet, launchResp.SignInPath, nil)
+		form := url.Values{"code": {launchResp.Code}, "next": {"/"}}
+		signInReq := httptest.NewRequest(http.MethodPost, devSignInPath, strings.NewReader(form.Encode()))
+		signInReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		signInReq.Header.Set("Origin", "http://example.com")
+		signInReq.Header.Set("Sec-Fetch-Site", "same-origin")
 		for _, c := range wSetup.Result().Cookies() {
 			signInReq.AddCookie(c)
 		}
@@ -2049,15 +2055,13 @@ func TestViewAsMember_AuditSessionModeMarking(t *testing.T) {
 		Action:     ActionRead,
 		Permission: "project.read",
 	}
-	decision := Decision{
-		Allowed:            false,
-		Reason:             "denied in view-as-member",
-		PrincipalKind:      PrincipalKindUser,
-		PrincipalID:        adminID,
-		principalDecorated: true,
-		CredentialKind:     string(CredentialKindInteractive),
-		PermissionID:       "project.read",
-	}
+	decision := decorateDecision(
+		Decision{Allowed: false, Reason: "denied in view-as-member"},
+		decisionReq,
+		PrincipalContext{Kind: PrincipalKindUser, ID: adminID},
+		CredentialContext{Kind: CredentialKindInteractive},
+		"project.read",
+	)
 	reqMetaCtx := logging.ContextWithRequestMeta(vamCtx, &logging.RequestMeta{RequestID: "req-vam-1"})
 	decRec := BuildDecisionAuditRecord(reqMetaCtx, decisionReq, decision)
 	assert.Equal(t, viewAsMemberSessionMode, decRec.SessionMode)
@@ -2584,4 +2588,125 @@ func TestViewAsMember_LogoutPublishAfterResponseFlush(t *testing.T) {
 			assert.Contains(t, strings.Join(publishSetCookies, ";"), webSessionName+"=")
 		})
 	}
+}
+
+// TestViewAsMember_AuthorizeChange_UserAccountStatus pins the account-status
+// check in AuthorizeViewAsMemberChange: an active admin is allowed to enter,
+// while any non-active status (suspended, invited) is refused with
+// errViewAsMemberForbidden.
+func TestViewAsMember_AuthorizeChange_UserAccountStatus(t *testing.T) {
+	srv, s := testServer(t)
+	ctx := context.Background()
+	setExperimentOverrides(t, srv, map[string]bool{experiments.ViewAsMember: true})
+
+	admin := &store.User{
+		ID:          api.NewUUID(),
+		Email:       "vam-status-admin@example.com",
+		DisplayName: "VAM Status Admin",
+		Role:        store.UserRoleAdmin,
+		Status:      store.UserStatusActive,
+	}
+	require.NoError(t, s.CreateUser(ctx, admin))
+	superAdminRD, err := s.GetRoleDefinitionByName(ctx, store.SystemRoleSuperAdmin, store.RoleScopeSystem)
+	require.NoError(t, err)
+	_, err = s.CreateRoleBinding(ctx, &store.RoleBinding{
+		ID:               api.NewUUID(),
+		PrincipalType:    store.RoleBindingPrincipalUser,
+		PrincipalID:      admin.ID,
+		RoleDefinitionID: superAdminRD.ID,
+		ScopeType:        store.RoleScopeSystem,
+		CreatedBy:        store.SystemReconcileCreatedBy,
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, srv.AuthorizeViewAsMemberChange(ctx, admin.ID, true))
+
+	for _, status := range []string{store.UserStatusSuspended, store.UserStatusInvited} {
+		u, err := s.GetUser(ctx, admin.ID)
+		require.NoError(t, err)
+		u.Status = status
+		require.NoError(t, s.UpdateUser(ctx, u))
+
+		err = srv.AuthorizeViewAsMemberChange(ctx, admin.ID, true)
+		assert.ErrorIs(t, err, errViewAsMemberForbidden, "non-active status %q must be forbidden", status)
+	}
+
+	u, err := s.GetUser(ctx, admin.ID)
+	require.NoError(t, err)
+	u.Status = store.UserStatusActive
+	require.NoError(t, s.UpdateUser(ctx, u))
+	require.NoError(t, srv.AuthorizeViewAsMemberChange(ctx, admin.ID, true))
+}
+
+// TestViewAsMember_HandleViewAsMember_UserAccountStatus pins the account-status
+// check in handleViewAsMember: an active user can toggle view-as-member, while
+// any non-active status (suspended, invited) is rejected with 403 Forbidden
+// before reaching viewAsMemberHub.
+func TestViewAsMember_HandleViewAsMember_UserAccountStatus(t *testing.T) {
+	_, s := testServer(t)
+	ctx := context.Background()
+
+	admin := &store.User{
+		ID:          api.NewUUID(),
+		Email:       "vam-http-status-admin@example.com",
+		DisplayName: "VAM HTTP Status Admin",
+		Role:        store.UserRoleAdmin,
+		Status:      store.UserStatusActive,
+	}
+	require.NoError(t, s.CreateUser(ctx, admin))
+
+	ws := NewWebServer(WebServerConfig{
+		Host:          "127.0.0.1",
+		SessionSecret: "test-session-secret-32-bytes-ok!",
+	})
+	ws.SetStore(s)
+	ws.SetViewAsMemberHub(&orderCheckViewAsMemberHub{})
+
+	seedReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	seedRec := httptest.NewRecorder()
+	sess, err := ws.sessionStore.New(seedReq, webSessionName)
+	require.NoError(t, err)
+	sess.Values[sessKeyUserID] = admin.ID
+	sess.Values[sessKeyUserEmail] = admin.Email
+	sess.Values[sessKeyUserName] = admin.DisplayName
+	sess.Values[sessKeyUserRole] = admin.Role
+	sess.Values[sessKeySessionGeneration] = admin.SessionGeneration
+	require.NoError(t, sess.Save(seedReq, seedRec))
+	cookies := seedRec.Result().Cookies()
+
+	postToggle := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/auth/view-as-member", bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		rec := httptest.NewRecorder()
+		ws.handleViewAsMember(rec, req)
+		return rec
+	}
+
+	// Active user succeeds.
+	rec := postToggle(`{"enabled":true}`)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	// Non-active statuses are rejected with 403.
+	for _, status := range []string{store.UserStatusSuspended, store.UserStatusInvited} {
+		u, err := s.GetUser(ctx, admin.ID)
+		require.NoError(t, err)
+		u.Status = status
+		require.NoError(t, s.UpdateUser(ctx, u))
+
+		rec = postToggle(`{"enabled":true}`)
+		assert.Equal(t, http.StatusForbidden, rec.Code, "status %q must return 403", status)
+		assert.Contains(t, rec.Body.String(), "account is not active")
+	}
+
+	// Restoring active status allows toggling again.
+	u, err := s.GetUser(ctx, admin.ID)
+	require.NoError(t, err)
+	u.Status = store.UserStatusActive
+	require.NoError(t, s.UpdateUser(ctx, u))
+
+	rec = postToggle(`{"enabled":true}`)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 }

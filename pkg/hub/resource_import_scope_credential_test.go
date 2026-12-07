@@ -252,7 +252,7 @@ func TestResourcesEndpoints_ScopeCredentialOnTheWire(t *testing.T) {
 
 			var capturedAuth string
 			defer mockSkillTarballWithHook(t, map[string]string{
-				"repo-main/templates/my-template/scion-agent.yaml": "harness: claude\n",
+				"repo-main/templates/my-template/scion-agent.yaml": "default_harness_config: claude\n",
 			}, func(req *http.Request) {
 				capturedAuth = req.Header.Get("Authorization")
 			})()
@@ -347,8 +347,14 @@ func TestHarnessConfigReimport_ScopeCredentialOnTheWire(t *testing.T) {
 			if tt.want200 && rec.Code != http.StatusOK {
 				t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
 			}
-			if len(auths) != 1 || auths[0] != tt.wantAuth {
-				t.Errorf("Authorization headers = %q, want exactly one fetch with %q (status %d: %s)", auths, tt.wantAuth, rec.Code, rec.Body.String())
+			if len(auths) == 0 {
+				t.Errorf("expected outbound GitHub requests with %q, got none (status %d: %s)", tt.wantAuth, rec.Code, rec.Body.String())
+			}
+			for _, a := range auths {
+				if a != tt.wantAuth {
+					t.Errorf("Authorization headers = %q, want all requests with %q (status %d: %s)", auths, tt.wantAuth, rec.Code, rec.Body.String())
+					break
+				}
 			}
 		})
 	}

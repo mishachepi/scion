@@ -800,7 +800,7 @@ func TestEnvVar_ProjectScope_AgentRequiresSecretReadScopeForSecretMetadata(t *te
 		t.Fatalf("expected underlying plain store.EnvVar for SHADOWED_KEY to remain shadowed in store, got %+v, err=%v", storedPlain, err)
 	}
 
-	// 5. Non-environment secret ("variable") sharing a name with a plain EnvVar:
+	// 5. Non-environment secret ("file") sharing a name with a plain EnvVar:
 	// non-environment secrets do not project into /env and must NOT shadow plain env vars.
 	if rec := doRequest(t, srv, http.MethodPut, "/api/v1/projects/"+project.ID+"/env/VAR_SHARED_KEY", SetEnvVarRequest{
 		Value: "var-shared-plain-value",
@@ -808,10 +808,11 @@ func TestEnvVar_ProjectScope_AgentRequiresSecretReadScopeForSecretMetadata(t *te
 		t.Fatalf("seed plain VAR_SHARED_KEY: got %d: %s", rec.Code, rec.Body.String())
 	}
 	if rec := doRequest(t, srv, http.MethodPut, "/api/v1/projects/"+project.ID+"/secrets/VAR_SHARED_KEY", SetSecretRequest{
-		Value: "dmFyLXNlY3JldA==",
-		Type:  store.SecretTypeVariable,
+		Value:  "dmFyLXNlY3JldA==",
+		Type:   store.SecretTypeFile,
+		Target: "/tmp/var-shared-secret",
 	}); rec.Code != http.StatusOK {
-		t.Fatalf("seed variable secret VAR_SHARED_KEY: got %d: %s", rec.Code, rec.Body.String())
+		t.Fatalf("seed non-env secret VAR_SHARED_KEY: got %d: %s", rec.Code, rec.Body.String())
 	}
 
 	// 6. Legacy store.EnvVar row flagged Secret=true (defense-in-depth).
@@ -981,25 +982,23 @@ func TestEnvVar_ProjectScope_AgentRequiresSecretReadScopeForSecretMetadata(t *te
 		})
 	}
 
-	// status_only_default lacks project:read (so /api/v1/projects/{id}/env* stays 403),
-	// and also lacks project:secret:read on /api/v1/env?scope=project&scopeId={id}.
+	// status_only_default lacks project:read, so both nested and flat
+	// project-scoped /env read routes refuse with 403.
 	t.Run("status_only_default", func(t *testing.T) {
 		tok := srv.generateRecordedAgentToken(t, agent.ID, project.ID, nil, nil)
 		for _, projRoute := range []string{
 			"/api/v1/projects/" + project.ID + "/env",
 			"/api/v1/projects/" + project.ID + "/env/PLAIN_KEY",
 			"/api/v1/projects/" + project.ID + "/env/SECRET_ONLY_KEY",
+			"/api/v1/env?scope=project&scopeId=" + project.ID,
+			"/api/v1/env/PLAIN_KEY?scope=project&scopeId=" + project.ID,
+			"/api/v1/env/SECRET_ONLY_KEY?scope=project&scopeId=" + project.ID,
 		} {
 			rec := doRequestWithAgentToken(t, srv, http.MethodGet, projRoute, nil, tok)
 			if rec.Code != http.StatusForbidden {
 				t.Errorf("%s: expected 403 without %s, got %d: %s", projRoute, ScopeProjectRead, rec.Code, rec.Body.String())
 			}
 		}
-		assertRestrictedList(t, tok, "/api/v1/env?scope=project&scopeId="+project.ID)
-		assertRestrictedFilteredList(t, tok)
-		assertRestrictedGetByKey(t, tok, func(key string) string {
-			return "/api/v1/env/" + key + "?scope=project&scopeId=" + project.ID
-		})
 	})
 
 	// Control: full-role agent (holding project:secret:read) and project owner user
@@ -1521,12 +1520,12 @@ func TestEnvVar_NonEnvironmentSecrets_NotMerged(t *testing.T) {
 	srv.SetSecretBackend(secret.NewLocalBackend(s, "test-hub-id", "test-secret"))
 	ctx := context.Background()
 
-	// Create a secret with type "variable" (not "environment")
+	// Create a secret with type "on_demand" (not "environment")
 	if err := s.CreateSecret(ctx, &store.Secret{
 		ID:             tid("sec-var-1"),
 		Key:            "VARIABLE_SECRET",
 		EncryptedValue: "var-val",
-		SecretType:     store.SecretTypeVariable,
+		SecretType:     store.SecretTypeOnDemand,
 		Target:         "VARIABLE_SECRET",
 		Scope:          store.ScopeUser,
 		ScopeID:        DevUserID,

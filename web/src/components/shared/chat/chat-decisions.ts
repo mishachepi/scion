@@ -82,6 +82,7 @@ import {
   messageActionBannerStyles,
   messageActionRowStatusClass,
 } from './message-action-state.js';
+import { DialogKeyboardController } from '../dialog-keyboard.js';
 export { dismissDialogStyles };
 import {
   DecisionPreferencesController,
@@ -100,6 +101,15 @@ import type {
   DecisionView,
   OtherOption,
 } from '../../../shared/types.js';
+import type { MessageArtifactRef } from '../../../client/artifacts.js';
+import { ARTIFACTS_FLAG, isFeatureEnabled } from '../../../utils/feature-flags.js';
+
+/** Detail emitted when the viewer clicks an artifact chip on a decision card. */
+export interface DecisionArtifactOpenDetail {
+  id: string;
+  seq: number;
+  title?: string;
+}
 
 let hintSeq = 0;
 
@@ -107,6 +117,7 @@ let hintSeq = 0;
 export class ScionChatDecisions extends LitElement {
   readonly _zone = new DisplayZoneController(this);
   readonly _decisionPrefs = new DecisionPreferencesController(this);
+  readonly _dialogKeyboard = new DialogKeyboardController(this);
   private readonly touchPrimary = new TouchPrimaryController(this);
   private readonly actionState = new MessageActionStateController(this, {
     kind: 'decision',
@@ -164,6 +175,18 @@ export class ScionChatDecisions extends LitElement {
   @property({ type: Boolean })
   askerGone = false;
 
+  /** Resolved artifact references attached to this prompt message (ptone/scion#9424). */
+  @property({ attribute: false })
+  artifactRefs: MessageArtifactRef[] = [];
+
+  /** True when the hub could not load artifact references for this prompt (ptone/scion#4295). */
+  @property({ type: Boolean })
+  artifactsUnavailable = false;
+
+  /** Optional prompt intro text, used to order artifact chips to match mention order. */
+  @property()
+  intro = '';
+
   /** Injectable clock for deterministic dismissal-age tests. */
   clockNow: () => number = () => Date.now();
 
@@ -196,6 +219,18 @@ export class ScionChatDecisions extends LitElement {
   /** Single mode: draft text in the inline free-form Other editor (memory only). */
   @state()
   private otherDraft = '';
+
+  /** Single and set modes: whether the optional comment field is open. */
+  @state()
+  private commentOpen = false;
+
+  /** Single and set modes: draft text in the optional comment field (memory only). */
+  @state()
+  private commentDraft = '';
+
+  /** Inline hint shown on the comment field when a confirm-with-comment was refused 403. */
+  @state()
+  private commentError = '';
 
   /** Single mode: row/response key whose interpreted Other text seeded `otherDraft`. */
   @state()
@@ -301,6 +336,70 @@ export class ScionChatDecisions extends LitElement {
       padding: 0.65rem 0.75rem;
     }
 
+    .card-artifacts {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.375rem;
+      padding: 0.5rem 0.75rem;
+      border-bottom: 1px solid var(--scion-border, #e2e8f0);
+      background: var(--scion-bg-subtle, #f8fafc);
+    }
+
+    .artifact-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.375rem;
+      max-width: 100%;
+      padding: 0.25rem 0.625rem;
+      background: var(--scion-surface, #fff);
+      border: 1px solid var(--scion-border, #cbd5e1);
+      border-radius: var(--scion-radius);
+      font: inherit;
+      font-size: var(--chat-fs-sm, 0.875rem);
+      color: var(--scion-text, #0f172a);
+      cursor: pointer;
+    }
+
+    .artifact-chip:hover,
+    .artifact-chip:focus-visible {
+      border-color: var(--sl-color-primary-500, #3b82f6);
+      background: var(--sl-color-primary-50, #eff6ff);
+    }
+
+    .artifact-chip sl-icon {
+      flex: none;
+      font-size: var(--chat-fs-base, 0.9375rem);
+    }
+
+    .artifact-chip .artifact-title {
+      font-weight: 600;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .artifact-chip .artifact-meta {
+      flex: none;
+      color: var(--scion-text-muted, #64748b);
+    }
+
+    .artifact-chip.unavailable {
+      background: var(--scion-bg-subtle, #f1f5f9);
+      border-style: dashed;
+      color: var(--scion-text-muted, #64748b);
+    }
+
+    .card-artifacts-unavailable {
+      align-items: center;
+      font-size: var(--chat-fs-sm, 0.875rem);
+      color: var(--scion-text-muted, #64748b);
+    }
+
+    .card-artifacts-unavailable sl-icon {
+      flex: none;
+      color: var(--scion-status-warning, #d97706);
+    }
+
     .row + .row {
       border-top: 1px solid var(--scion-border, #e2e8f0);
     }
@@ -369,9 +468,9 @@ export class ScionChatDecisions extends LitElement {
     }
 
     /*
-     * A set card's plain choices are native buttons (renderSetButton) drawn
-     * as a small sl-button using Shoelace's own rules and tokens, so both
-     * themes match the single card's sl-buttons.
+     * Plain choice controls (renderButton, renderSetButton) are native buttons
+     * drawn as small sl-buttons using Shoelace's own rules and tokens, so
+     * aria-pressed reaches assistive technology in both themes.
      */
     .sb {
       appearance: none;
@@ -1141,6 +1240,162 @@ export class ScionChatDecisions extends LitElement {
       overflow-wrap: anywhere;
     }
 
+    .addc {
+      margin-top: 0.5rem;
+      display: inline-flex;
+      gap: 0.3rem;
+      align-items: center;
+      font-size: var(--chat-fs-sm, 0.875rem);
+      color: var(--scion-text-secondary, #475569);
+      background: none;
+      border: 0;
+      padding: 0.15rem 0;
+      cursor: pointer;
+      font-family: inherit;
+    }
+
+    .addc sl-icon {
+      font-size: 0.95rem;
+    }
+
+    .addc:hover:not(:disabled) {
+      color: var(--scion-primary, #3b82f6);
+    }
+
+    .addc:focus-visible {
+      outline: 2px solid var(--scion-primary, #3b82f6);
+      outline-offset: 2px;
+      border-radius: var(--scion-radius-sm);
+    }
+
+    .addc:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
+    .cbox {
+      margin-top: 0.5rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.3rem;
+    }
+
+    .cbox .lab {
+      font-size: var(--chat-fs-sm, 0.875rem);
+      color: var(--scion-text-secondary, #475569);
+      display: flex;
+      gap: 0.35rem;
+      align-items: center;
+    }
+
+    .cbox .lab .opt-tag {
+      color: var(--scion-text-muted, #64748b);
+    }
+
+    .cbox .lab .spacer {
+      flex: 1;
+    }
+
+    .cbox .cnt {
+      font-size: 0.75rem;
+      color: var(--scion-text-muted, #64748b);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .cbox .cnt.warn {
+      color: var(--scion-status-warning, #d97706);
+    }
+
+    .cbox .cnt.over {
+      color: var(--scion-status-danger, #dc2626);
+    }
+
+    .cbox sl-input {
+      width: 100%;
+    }
+
+    .cbox sl-input::part(form-control-label) {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0 0 0 0);
+      clip-path: inset(50%);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    .cbox sl-input::part(base) {
+      background: var(--scion-surface, #fff);
+      border-color: var(--scion-border, #e2e8f0);
+    }
+
+    .cbox sl-input::part(input) {
+      color: var(--scion-text, #1e293b);
+    }
+
+    .cbox sl-input::part(input)::placeholder {
+      color: var(--scion-text-muted, #64748b);
+    }
+
+    .cbox.has-error sl-input::part(base) {
+      border-color: var(--scion-status-danger, #dc2626);
+    }
+
+    .cbox .sub {
+      font-size: 0.75rem;
+      color: var(--scion-text-muted, #64748b);
+    }
+
+    .cbox .sub.err {
+      color: var(--scion-status-danger, #dc2626);
+    }
+
+    .cmt {
+      margin-top: 0.45rem;
+      display: flex;
+      gap: 0.45rem;
+      align-items: flex-start;
+      padding: 0.4rem 0.6rem;
+      border-radius: var(--scion-radius, 0.5rem);
+      background: var(--scion-bg-subtle, #f1f5f9);
+      font-size: var(--chat-fs-base, 0.9375rem);
+      color: var(--scion-text, #1e293b);
+    }
+
+    .cmt sl-icon {
+      margin-top: 0.2rem;
+      color: var(--scion-text-muted, #64748b);
+      flex-shrink: 0;
+    }
+
+    .cmt .t {
+      overflow-wrap: anywhere;
+    }
+
+    .card-cmt {
+      padding: 0.55rem 0.75rem 0;
+      border-top: 1px solid var(--scion-border, #e2e8f0);
+      background: var(--scion-bg, #f8fafc);
+    }
+
+    .card-cmt + .card-foot {
+      border-top: 0;
+    }
+
+    .card-cmt .addc,
+    .card-cmt .cbox {
+      margin-top: 0;
+    }
+
+    .card-foot .cmt {
+      flex-basis: 100%;
+      margin-top: 0;
+    }
+
     @media (max-width: 480px) {
       .editor .ctl sl-input {
         flex-basis: 100%;
@@ -1274,6 +1529,29 @@ export class ScionChatDecisions extends LitElement {
             this.otherOpen = false;
           }
         }
+      }
+      if (this.commentOpen || this.commentDraft || this.commentError) {
+        if (!row || !isOpenDecision(row) || !this.rowActionable(row)) {
+          this.commentOpen = false;
+          this.commentDraft = '';
+          this.commentError = '';
+        } else if (this.answerBlocked) {
+          this.commentOpen = false;
+          this.commentError = '';
+        }
+      }
+    } else if (
+      this.isSet &&
+      (changed.has('decisions') || changed.has('currentUserId') || changed.has('answerability')) &&
+      (this.commentOpen || this.commentDraft || this.commentError)
+    ) {
+      if (!this.views.some((d) => this.rowActionable(d))) {
+        this.commentOpen = false;
+        this.commentDraft = '';
+        this.commentError = '';
+      } else if (this.answerBlocked) {
+        this.commentOpen = false;
+        this.commentError = '';
       }
     }
   }
@@ -1870,21 +2148,77 @@ export class ScionChatDecisions extends LitElement {
     await this.choose(d, OTHER_CHOICE_ID, trimmed);
   }
 
+  private async openComment(d: DecisionView): Promise<void> {
+    if (!this.actionable(d)) return;
+    if (d.status !== 'pending' && !this.isActionableInterpreted(d)) return;
+    await this.openCommentField();
+  }
+
+  private async openSetComment(): Promise<void> {
+    if (this.setSubmitting || this.answerBlocked) return;
+    if (!this.views.some((d) => this.rowActionable(d))) return;
+    await this.openCommentField();
+  }
+
+  private async openCommentField(): Promise<void> {
+    this.commentOpen = true;
+    await this.focusCommentInput();
+  }
+
+  private async focusCommentInput(): Promise<void> {
+    await this.updateComplete;
+    const input = this.shadowRoot?.querySelector<
+      HTMLElement & { updateComplete?: Promise<unknown> }
+    >('.cbox sl-input');
+    if (input?.updateComplete) {
+      await input.updateComplete;
+    }
+    focusElement(input);
+  }
+
+  /**
+   * A 403 message_denied whose delivery was triggered solely by the comment
+   * on an interpreted confirmation (single or set): keep the card interactive,
+   * keep the comment draft visible, and prompt the user to remove it so the
+   * confirm can succeed without delivery.
+   */
+  private applyCommentDenied(d: DecisionView): void {
+    const who = d.askerAgentName || 'the agent';
+    const msg = `Comments can't be delivered to ${who}. Remove the comment to confirm.`;
+    this.commentOpen = true;
+    this.commentError = msg;
+    showToast(msg, 'warning');
+    void this.focusCommentInput();
+  }
+
+  private async closeEmptyComment(): Promise<void> {
+    if (this.commentDraft !== '') return;
+    this.commentOpen = false;
+    await this.updateComplete;
+    const btn = this.shadowRoot?.querySelector<HTMLElement>('[data-action="add-comment"]');
+    focusElement(btn);
+  }
+
   private async choose(d: DecisionView, choiceId: string, otherText?: string): Promise<void> {
     if (!this.actionable(d)) return;
     this.submitting = { rowId: d.rowId, choiceId };
+    const trimmedComment = this.commentDraft.trim();
     try {
       const res = await answerDecision(
         d.rowId,
         choiceId,
         crypto.randomUUID(),
         this.surface,
-        otherText
+        otherText,
+        trimmedComment || undefined
       );
       if (res.ok) {
         this.pendingChange = null;
         this.otherOpen = false;
         this.otherDraft = '';
+        this.commentOpen = false;
+        this.commentDraft = '';
+        this.commentError = '';
         this.applyOwn(res.decision, res.responseMessageId);
         return;
       }
@@ -1893,32 +2227,49 @@ export class ScionChatDecisions extends LitElement {
         // (`not_recorded_answerer`, where `writeNotRecordedAnswerer` includes
         // `details.decision`): refresh the card to the authoritative view (read-only
         // for non-owner, not blocked) and warn.
+        const hadComment = this.commentDraft.trim().length > 0;
+        const commentNote = hadComment ? ' Your comment was not sent.' : '';
         this.pendingChange = null;
         this.otherOpen = false;
         this.otherDraft = '';
+        this.commentOpen = false;
+        this.commentDraft = '';
+        this.commentError = '';
         this.applyOwn(res.decision);
         if (res.code === 'already_answered') {
           const who = this.answeredBy(res.decision);
-          showToast(`Already answered by ${who}.`, 'warning');
+          showToast(`Already answered by ${who}.${commentNote}`, 'warning');
         } else if (res.code === 'replaced') {
           const v = res.replacedBy?.version ?? res.decision.replacedBy?.version;
-          showToast(v ? `Replaced by v${v}.` : 'This decision was replaced.', 'warning');
+          showToast(
+            `${v ? `Replaced by v${v}.` : 'This decision was replaced.'}${commentNote}`,
+            'warning'
+          );
         } else if (res.code === 'dismissed') {
           const who = this.dismissedBy(res.decision);
           showToast(
-            who === 'you' ? 'You dismissed this decision.' : `${who} dismissed this decision.`,
+            `${who === 'you' ? 'You dismissed this decision.' : `${who} dismissed this decision.`}${commentNote}`,
             'warning'
           );
         } else if (res.code === 'withdrawn') {
           const who = this.withdrawnBy(res.decision);
-          showToast(`No longer needed: ${who} withdrew this decision`, 'warning');
+          showToast(
+            `No longer needed: ${who} withdrew this decision${hadComment ? '. Your comment was not sent.' : ''}`,
+            'warning'
+          );
         } else {
-          showToast(res.message, 'warning');
+          showToast(`${res.message}${commentNote}`, 'warning');
         }
         return;
       }
       if (res.status === 403) {
+        if (res.code === 'message_denied' && res.commentOnly) {
+          this.applyCommentDenied(d);
+          return;
+        }
         this.otherOpen = false;
+        this.commentOpen = false;
+        this.commentError = '';
         this.applyDenied(d, res.code, res.reason);
         return;
       }
@@ -1934,10 +2285,16 @@ export class ScionChatDecisions extends LitElement {
    * tells the thread so the asker's other prompts (or the whole read-only
    * thread) show it too.
    */
-  private applyDenied(d: DecisionView, code: string, reason: string | undefined): void {
+  private applyDenied(
+    d: DecisionView,
+    code: string,
+    reason: string | undefined,
+    hadComment = false
+  ): void {
     const answerability = answerabilityFromDenial(code, reason, d.askerAgentName);
     this.denied = answerability;
-    showToast(blockedText(answerability), 'warning');
+    const note = hadComment ? ' Your comment was not sent.' : '';
+    showToast(`${blockedText(answerability)}${note}`, 'warning');
     const detail: DecisionAnswerDeniedDetail = {
       messageId: this.messageId,
       askerAgentId: d.askerAgentId,
@@ -2008,10 +2365,62 @@ export class ScionChatDecisions extends LitElement {
           </span>
           ${this.renderSingleBadge(d)} ${this.renderCardMenu([d])}
         </div>
-        ${this.renderRow(d, showEnterHint)} ${this.renderAskerGoneNote()}
+        ${this.renderArtifacts()} ${this.renderRow(d, showEnterHint)} ${this.renderAskerGoneNote()}
       </div>
       ${this.renderDismissDialog([d])}
     `;
+  }
+
+  private renderArtifacts(): TemplateResult | typeof nothing {
+    if (!isFeatureEnabled(ARTIFACTS_FLAG)) return nothing;
+    if (this.artifactsUnavailable) {
+      return html`
+        <div class="card-artifacts card-artifacts-unavailable" role="status">
+          <sl-icon name="exclamation-triangle" aria-hidden="true"></sl-icon>
+          <span>Artifact references could not be loaded</span>
+        </div>
+      `;
+    }
+    if (!this.artifactRefs || this.artifactRefs.length === 0) return nothing;
+    const refs = orderDecisionArtifactRefs(this.artifactRefs, this.intro ?? '');
+    return html`
+      <div class="card-artifacts" role="group" aria-label="Referenced artifacts">
+        ${refs.map((r) =>
+          r.available
+            ? html`<button
+                type="button"
+                class="artifact-chip"
+                title=${r.ref}
+                @click=${() => this.emitArtifactOpen(r.id, r.seq ?? 0, r.title)}
+              >
+                <sl-icon name="file-earmark-richtext" aria-hidden="true"></sl-icon>
+                <span class="artifact-title">${r.title}</span>
+                <span class="artifact-meta"
+                  >· v${r.version}${r.ownerName ? html` · ${r.ownerName}` : nothing}</span
+                >
+              </button>`
+            : html`<button
+                type="button"
+                class="artifact-chip unavailable"
+                @click=${() => this.emitArtifactOpen(r.id, r.seq ?? 0)}
+              >
+                <sl-icon name="lock" aria-hidden="true"></sl-icon>
+                <span>Artifact unavailable</span>
+              </button>`
+        )}
+      </div>
+    `;
+  }
+
+  private emitArtifactOpen(id: string, seq: number, title?: string): void {
+    const detail: DecisionArtifactOpenDetail = title ? { id, seq, title } : { id, seq };
+    this.dispatchEvent(
+      new CustomEvent<DecisionArtifactOpenDetail>('decision-artifact-open', {
+        detail,
+        bubbles: true,
+        composed: true,
+      })
+    );
   }
 
   private renderSingleBadge(d: DecisionView): TemplateResult | typeof nothing {
@@ -2071,6 +2480,13 @@ export class ScionChatDecisions extends LitElement {
         </div>
         ${!stacked && editorOpen && otherOpt ? this.renderOtherEditor(d, otherOpt) : nothing}
         ${showStaticOtherText ? html`<div class="otext">“${d.decision!.otherText}”</div>` : nothing}
+        ${d.status === 'decided' && d.decision?.provenance === 'direct' && d.decision.comment
+          ? html`<div class="cmt" data-decision-comment>
+              <sl-icon name="chat-square-text" aria-hidden="true"></sl-icon>
+              <span class="t">${d.decision.comment}</span>
+            </div>`
+          : nothing}
+        ${d.status === 'pending' ? this.renderSingleCommentControl(d) : nothing}
         ${this.renderSingleActionsAndFoot(d)}
         ${showHint && !this.submitting
           ? html`<div class="hint" id=${this.hintId}>
@@ -2488,28 +2904,50 @@ export class ScionChatDecisions extends LitElement {
     e.stopPropagation();
   };
 
+  /**
+   * A plain single-choice control: a native button styled as a small
+   * `sl-button` (`.sb` rules) so `aria-pressed` (used when staging an
+   * override of an agent-interpreted answer) reaches assistive technology.
+   */
   private renderButton(d: DecisionView, c: ChoiceOption): TemplateResult {
     const s = this.singleChoiceAppearance(d, c);
-    const btn = html`<sl-button
-      size="small"
+    const look =
+      s.variant === 'primary'
+        ? s.outlined
+          ? 'outline'
+          : 'filled'
+        : s.outlined
+          ? 'subtle'
+          : 'default';
+    const hasPrefix = Boolean(s.loading || s.icon);
+    const btn = html`<button
+      type="button"
+      class="sb sb-${look}${hasPrefix ? ' has-prefix' : ''}"
       data-choice=${c.id}
-      variant=${s.variant}
-      ?outline=${s.outlined}
-      ?loading=${s.loading}
+      data-look=${look}
       ?disabled=${s.disabled}
+      ?data-loading=${s.loading}
       ?data-readonly=${!s.clickable && !s.disabled && !s.loading}
       aria-disabled=${s.disabled ? 'true' : nothing}
+      aria-busy=${s.loading ? 'true' : nothing}
       aria-pressed=${s.pressed ? 'true' : nothing}
       title=${s.title}
       @click=${() => {
         if (s.clickable) this.onSingleChoiceClick(d, c.id);
       }}
-      >${s.icon
-        ? html`<sl-icon slot="prefix" name=${s.icon}></sl-icon>`
-        : nothing}${c.label}${s.recommended
-        ? html`<span class="sr-only"> (recommended)</span>`
-        : nothing}${renderRecommendedMark(s.recommendedMuted)}</sl-button
-    >`;
+    >
+      ${s.loading
+        ? html`<span class="sb-prefix"><sl-spinner></sl-spinner></span>`
+        : s.icon
+          ? html`<span class="sb-prefix"
+              ><sl-icon name=${s.icon} aria-hidden="true"></sl-icon
+            ></span>`
+          : nothing}<span class="sb-label"
+        >${c.label}${s.recommended
+          ? html`<span class="sr-only"> (recommended)</span>`
+          : nothing}${renderRecommendedMark(s.recommendedMuted)}</span
+      >
+    </button>`;
     return s.notOwnerTip ? html`<sl-tooltip content=${s.notOwnerTip}>${btn}</sl-tooltip>` : btn;
   }
 
@@ -2575,9 +3013,9 @@ export class ScionChatDecisions extends LitElement {
   }
 
   /**
-   * The asker no longer exists (design §4.3 "Asker gone"): still
-   * answerable, the hub records the answer without delivering it. Single
-   * and set cards.
+   * The asker no longer exists (design §4.3 "Asker gone", ptone/scion#10983):
+   * still answerable; the hub routes the answer to a supervising agent if one
+   * is running, or records it without delivery otherwise. Single and set cards.
    */
   renderAskerGoneNote(): TemplateResult | typeof nothing {
     if (this.effectiveAnswerability.state !== 'gone') return nothing;
@@ -2587,8 +3025,101 @@ export class ScionChatDecisions extends LitElement {
     return html`<div class="note" role="note" data-note="asker-gone">
       <sl-icon name="info-circle" aria-hidden="true"></sl-icon>
       <span
-        ><b>${name}</b> is no longer running. Your answer will be recorded but not delivered.</span
+        ><b>${name}</b> was deleted. Your answer will be routed to its supervising agent if one is
+        running.</span
       >
+    </div>`;
+  }
+
+  private renderSingleCommentControl(d: DecisionView): TemplateResult | typeof nothing {
+    if (this.isSet) return nothing;
+    if (this.answerBlocked || !this.rowActionable(d)) return nothing;
+    if (d.status !== 'pending' && !this.isActionableInterpreted(d)) return nothing;
+    if (!this.commentOpen && !this.commentDraft) {
+      return html`<button
+        type="button"
+        class="addc"
+        data-action="add-comment"
+        ?disabled=${!!this.submitting}
+        @click=${() => void this.openComment(d)}
+      >
+        <sl-icon name="chat-square-text" aria-hidden="true"></sl-icon>Add comment
+      </button>`;
+    }
+    const trimmed = this.commentDraft.trim();
+    const isInterpretedConfirm =
+      this.isActionableInterpreted(d) &&
+      this.pendingChange?.rowId !== d.rowId &&
+      !this.otherOpen &&
+      (!this.isActionableInterpretedOther(d) ||
+        this.otherDraft.trim() === (d.decision?.otherText ?? ''));
+    const subText =
+      isInterpretedConfirm && trimmed.length > 0
+        ? `Confirming with a comment sends it to ${d.askerAgentName || 'the agent'}.`
+        : 'Sent with the choice you click.';
+    return this.renderCommentBox({
+      disabled: !!this.submitting,
+      subText,
+      showError: isInterpretedConfirm,
+    });
+  }
+
+  private renderCommentBox(opts: {
+    disabled: boolean;
+    subText: string;
+    showError: boolean;
+  }): TemplateResult {
+    const trimmedLen = [...this.commentDraft.trim()].length;
+    const showCounter = trimmedLen >= 160;
+    const warnCounter = trimmedLen >= 180 && trimmedLen <= 200;
+    const overCounter = trimmedLen > 200;
+    const announceCounter = warnCounter || overCounter;
+    const hasError = opts.showError && this.commentError.length > 0;
+    return html`<div class="cbox${hasError ? ' has-error' : ''}" data-comment-editor>
+      <span class="lab">
+        <sl-icon name="chat-square-text" aria-hidden="true"></sl-icon>
+        Comment <span class="opt-tag">(optional)</span>
+        <span class="spacer"></span>
+        ${showCounter
+          ? html`<span
+              class="cnt${overCounter ? ' over' : warnCounter ? ' warn' : ''}"
+              role=${announceCounter ? 'status' : nothing}
+              aria-live=${announceCounter ? 'polite' : nothing}
+              >${trimmedLen} / 200</span
+            >`
+          : nothing}
+      </span>
+      <sl-input
+        size="small"
+        label="Comment (optional)"
+        maxlength="200"
+        .value=${this.commentDraft}
+        ?disabled=${opts.disabled}
+        @sl-input=${(e: Event) => {
+          this.commentDraft = (e.target as HTMLInputElement).value ?? '';
+          if (this.commentError && this.commentDraft.trim() === '') {
+            this.commentError = '';
+          }
+        }}
+        @keydown=${(e: KeyboardEvent) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            e.stopPropagation();
+          } else if (e.key === 'Escape' && this.commentDraft === '') {
+            e.preventDefault();
+            e.stopPropagation();
+            void this.closeEmptyComment();
+          }
+        }}
+      >
+        ${hasError
+          ? html`<span slot="help-text" class="sub err" data-comment-error
+              >${this.commentError}</span
+            >`
+          : opts.subText
+            ? html`<span slot="help-text" class="sub">${opts.subText}</span>`
+            : nothing}
+      </sl-input>
     </div>`;
   }
 
@@ -2611,40 +3142,41 @@ export class ScionChatDecisions extends LitElement {
       if (this.pendingChange?.rowId === d.rowId) {
         const target = d.choices.find((c) => c.id === this.pendingChange?.choiceId);
         if (target) {
-          return html`<div class="confirmbar" role="region" aria-label="Confirm answer change">
-            <sl-icon name="arrow-left-right" aria-hidden="true"></sl-icon>
-            <span role="status" aria-live="polite"
-              >Change your answer from ${origDisplay} to <b>${target.label}</b>?
-              ${d.askerAgentName || 'The agent'} will be told.</span
-            >
-            <span class="spacer"></span>
-            <sl-button
-              size="small"
-              data-action="cancel-change"
-              @click=${() => {
-                this.pendingChange = null;
-              }}
-              >Cancel</sl-button
-            >
-            <sl-button
-              size="small"
-              variant="primary"
-              data-action="confirm-change"
-              @click=${() => {
-                const cid = target.id;
-                this.pendingChange = null;
-                void this.choose(d, cid);
-              }}
-              >Change answer</sl-button
-            >
-          </div>`;
+          return html`${this.renderTerminalFoot(d)}${this.renderSingleCommentControl(d)}
+            <div class="confirmbar" role="region" aria-label="Confirm answer change">
+              <sl-icon name="arrow-left-right" aria-hidden="true"></sl-icon>
+              <span role="status" aria-live="polite"
+                >Change your answer from ${origDisplay} to <b>${target.label}</b>?
+                ${d.askerAgentName || 'The agent'} will be told.</span
+              >
+              <span class="spacer"></span>
+              <sl-button
+                size="small"
+                data-action="cancel-change"
+                @click=${() => {
+                  this.pendingChange = null;
+                }}
+                >Cancel</sl-button
+              >
+              <sl-button
+                size="small"
+                variant="primary"
+                data-action="confirm-change"
+                @click=${() => {
+                  const cid = target.id;
+                  this.pendingChange = null;
+                  void this.choose(d, cid);
+                }}
+                >Change answer</sl-button
+              >
+            </div>`;
         }
       }
       if (!origIsOther && this.otherOpen && d.other) {
         const trimmed = this.otherDraft.trim();
         const trimmedLen = [...trimmed].length;
         const canSubmit = trimmedLen > 0 && trimmedLen <= 200 && !this.submitting;
-        return html`${this.renderTerminalFoot(d)}
+        return html`${this.renderTerminalFoot(d)}${this.renderSingleCommentControl(d)}
           <div class="confirmbar" role="region" aria-label="Confirm answer change">
             <sl-icon name="arrow-left-right" aria-hidden="true"></sl-icon>
             <span role="status" aria-live="polite"
@@ -2680,7 +3212,7 @@ export class ScionChatDecisions extends LitElement {
         const otherLabel = d.other?.label || d.decision.label;
         if (trimmed !== origText) {
           const canSubmit = trimmedLen > 0 && trimmedLen <= 200 && !this.submitting;
-          return html`${this.renderTerminalFoot(d)}
+          return html`${this.renderTerminalFoot(d)}${this.renderSingleCommentControl(d)}
             <div class="confirmbar" role="region" aria-label="Confirm answer change">
               <sl-icon name="arrow-left-right" aria-hidden="true"></sl-icon>
               <span role="status" aria-live="polite"
@@ -2711,7 +3243,7 @@ export class ScionChatDecisions extends LitElement {
               >
             </div>`;
         }
-        return html`${this.renderTerminalFoot(d)}
+        return html`${this.renderTerminalFoot(d)}${this.renderSingleCommentControl(d)}
           <div class="confirm-row">
             <sl-button
               size="small"
@@ -2725,7 +3257,7 @@ export class ScionChatDecisions extends LitElement {
             <span>or edit your answer or pick another choice to change it</span>
           </div>`;
       }
-      return html`${this.renderTerminalFoot(d)}
+      return html`${this.renderTerminalFoot(d)}${this.renderSingleCommentControl(d)}
         <div class="confirm-row">
           <sl-button
             size="small"
@@ -2989,6 +3521,8 @@ export class ScionChatDecisions extends LitElement {
       }
     }
     if (answers.length === 0) return;
+    const trimmedComment = this.commentDraft.trim();
+    if ([...trimmedComment].length > 200) return;
     this.changedAlert = null;
     this.setSubmitting = true;
     try {
@@ -2996,11 +3530,15 @@ export class ScionChatDecisions extends LitElement {
         this.messageId,
         answers,
         crypto.randomUUID(),
-        this.surface
+        this.surface,
+        trimmedComment || undefined
       );
       if (res.ok) {
         this.picked = new Map();
         this.setOtherDrafts = new Map();
+        this.commentOpen = false;
+        this.commentDraft = '';
+        this.commentError = '';
         this.applyOwnViews(res.decisions, res.responseMessageId);
         return;
       }
@@ -3009,9 +3547,15 @@ export class ScionChatDecisions extends LitElement {
         return;
       }
       if (res.status === 403 && actionable[0]) {
-        // Same authoritative handling as a single click; local selections
-        // stay, nothing was recorded.
-        this.applyDenied(actionable[0], res.code, res.reason);
+        if (res.code === 'message_denied' && res.commentOnly) {
+          this.applyCommentDenied(actionable[0]);
+          return;
+        }
+        const hadComment = this.commentDraft.trim().length > 0;
+        this.commentOpen = false;
+        this.commentDraft = '';
+        this.commentError = '';
+        this.applyDenied(actionable[0], res.code, res.reason, hadComment);
         return;
       }
       showToast(res.message, 'danger');
@@ -3041,6 +3585,16 @@ export class ScionChatDecisions extends LitElement {
       }
     }
     this.setOtherDrafts = keptDrafts;
+    const stillActionable = fresh.some((d) => this.rowActionable(d));
+    if (!stillActionable && (this.commentOpen || this.commentDraft || this.commentError)) {
+      const hadComment = this.commentDraft.trim().length > 0;
+      this.commentOpen = false;
+      this.commentDraft = '';
+      this.commentError = '';
+      if (hadComment) {
+        showToast('Your comment was not sent.', 'warning');
+      }
+    }
     const changed: { key: string; phrase: string }[] = [];
     for (const d of fresh) {
       const reason = reasons[d.rowId];
@@ -3118,6 +3672,7 @@ export class ScionChatDecisions extends LitElement {
           </span>
           ${this.renderCardMenu(views)}
         </div>
+        ${this.renderArtifacts()}
         ${this.changedAlert?.length
           ? html`<sl-alert variant="warning" open class="changed">
               <sl-icon slot="icon" name="exclamation-triangle"></sl-icon>
@@ -3625,6 +4180,41 @@ export class ScionChatDecisions extends LitElement {
     );
   }
 
+  private renderSetCommentControl(actionable: DecisionView[]): TemplateResult {
+    if (!this.commentOpen && !this.commentDraft) {
+      return html`<div class="card-cmt">
+        <button
+          type="button"
+          class="addc"
+          data-action="add-comment"
+          ?disabled=${this.setSubmitting}
+          @click=${() => void this.openSetComment()}
+        >
+          <sl-icon name="chat-square-text" aria-hidden="true"></sl-icon>Add comment
+        </button>
+      </div>`;
+    }
+    const trimmed = this.commentDraft.trim();
+    const allConfirm =
+      actionable.length > 0 &&
+      actionable.every((d) => {
+        if (d.decision?.provenance !== 'agent_interpreted') return false;
+        const sel = this.selectionOf(d);
+        if (sel !== d.decision.choiceId) return false;
+        if (sel === OTHER_CHOICE_ID) {
+          return this.setRowOtherDraft(d).trim() === (d.decision.otherText ?? '');
+        }
+        return true;
+      });
+    const subText =
+      allConfirm && trimmed.length > 0
+        ? `Confirming with a comment sends it to ${actionable[0]?.askerAgentName || 'the agent'}.`
+        : '';
+    return html`<div class="card-cmt">
+      ${this.renderCommentBox({ disabled: this.setSubmitting, subText, showError: allConfirm })}
+    </div>`;
+  }
+
   private renderSetFoot(views: DecisionView[]): TemplateResult | typeof nothing {
     const actionable = views.filter((d) => this.rowActionable(d));
     if (actionable.length === 0) return this.renderSetDoneFoot(views);
@@ -3635,6 +4225,7 @@ export class ScionChatDecisions extends LitElement {
     const missingKeys = missing.map((d) => d.key || d.ref).join(', ');
     const onlyOverLimit = remaining > 0 && missing.every((d) => this.setRowOverLimit(d));
     const hasOtherMissing = missing.some((d) => !!d.other);
+    const commentOverLimit = [...this.commentDraft.trim()].length > 200;
     const hint =
       remaining > 0
         ? onlyOverLimit
@@ -3642,8 +4233,10 @@ export class ScionChatDecisions extends LitElement {
           : hasOtherMissing
             ? `Choose or type an answer for ${missingKeys} first`
             : `Choose an answer for ${missingKeys} first`
-        : '';
-    const disabled = remaining > 0;
+        : commentOverLimit
+          ? 'Shorten the comment'
+          : '';
+    const disabled = remaining > 0 || commentOverLimit;
     const submit = html`<sl-button
       class="submit"
       size="small"
@@ -3655,16 +4248,17 @@ export class ScionChatDecisions extends LitElement {
       @click=${() => void this.submitSet()}
       >Submit answers</sl-button
     >`;
-    return html`<div class="card-foot">
-      <span class="counter${remaining > 0 ? ' missing' : ''}" role="status"
-        >${this.renderSetCounterContent(views, actionable, remaining)}</span
-      >
-      <span class="spacer"></span>
-      ${disabled
-        ? html`<span class="sr-only" id=${this.submitHintId}>${hint}</span>
-            <sl-tooltip content=${hint}>${submit}</sl-tooltip>`
-        : submit}
-    </div>`;
+    return html`${this.renderSetCommentControl(actionable)}
+      <div class="card-foot">
+        <span class="counter${remaining > 0 ? ' missing' : ''}" role="status"
+          >${this.renderSetCounterContent(views, actionable, remaining)}</span
+        >
+        <span class="spacer"></span>
+        ${disabled
+          ? html`<span class="sr-only" id=${this.submitHintId}>${hint}</span>
+              <sl-tooltip content=${hint}>${submit}</sl-tooltip>`
+          : submit}
+      </div>`;
   }
 
   /**
@@ -3689,8 +4283,18 @@ export class ScionChatDecisions extends LitElement {
     const batch = decided[0]?.decision?.batchId;
     const oneBatch = !!batch && decided.every((d) => d.decision?.batchId === batch);
     const first = decided[0];
+    const setComment = oneBatch
+      ? decided.find((d) => d.decision?.provenance === 'direct' && d.decision.comment)?.decision
+          ?.comment
+      : undefined;
     const others = [...new Set(this.answeredElsewhere.values())];
     return html`<div class="card-foot">
+        ${setComment
+          ? html`<div class="cmt" data-decision-comment>
+              <sl-icon name="chat-square-text" aria-hidden="true"></sl-icon>
+              <span class="t">${setComment}</span>
+            </div>`
+          : nothing}
         <span class="counter" role="status"
           >${oneBatch && first
             ? html`<sl-icon class="ok" name="check-circle-fill"></sl-icon> Submitted by
@@ -3704,6 +4308,20 @@ export class ScionChatDecisions extends LitElement {
           </div>`
         : nothing}`;
   }
+}
+
+/** Order artifact chips by where each reference appears in intro, then original order. */
+function orderDecisionArtifactRefs(
+  refs: readonly MessageArtifactRef[],
+  intro: string
+): MessageArtifactRef[] {
+  const lower = intro.toLowerCase();
+  const indexed = refs.map((r, i) => {
+    const at = lower.indexOf(`scion://artifact/${r.id.toLowerCase()}`);
+    return { r, i, at: at < 0 ? Number.MAX_SAFE_INTEGER : at };
+  });
+  indexed.sort((a, b) => a.at - b.at || a.i - b.i);
+  return indexed.map((x) => x.r);
 }
 
 /** Whether c is the decision's recommended choice. */

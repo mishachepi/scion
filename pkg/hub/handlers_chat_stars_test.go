@@ -34,12 +34,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
-// starFixture is a chatFixture with the starred-messages experiment set
-// and an event publisher.
+// starFixture is a chatFixture with an event publisher and MessageStarStore.
 type starFixture struct {
 	*chatFixture
 	ep    *ChannelEventPublisher
@@ -47,24 +45,7 @@ type starFixture struct {
 	db    *sql.DB
 }
 
-// setStarsExperiment sets web.chat_starred_messages and the conversation
-// read switch through operational settings.
-func setStarsExperiment(t *testing.T, srv *Server, enabled, readSwitch bool) {
-	t.Helper()
-	fakeStore := newFakeHubSettingStore()
-	fakeStore.seed("experiments", json.RawMessage(fmt.Sprintf(`{"overrides":{%q:%t}}`, experiments.ChatStarredMessages, enabled)))
-	fakeStore.seed("messaging", json.RawMessage(fmt.Sprintf(`{"conversation_envelope_switch":%t}`, readSwitch)))
-	ops := NewOperationalSettings(fakeStore, emptyKoanf(), emptyKoanf())
-	_, err := ops.Refresh(context.Background())
-	require.NoError(t, err)
-	srv.SetOperationalSettings(ops)
-	if ops := srv.GetOperationalSettings(); ops != nil {
-		require.Equal(t, readSwitch, ops.ConversationEnvelopeSwitch())
-	}
-	require.Equal(t, enabled, srv.experimentEnabled(experiments.ChatStarredMessages))
-}
-
-func newStarFixture(t *testing.T, readSwitch bool) *starFixture {
+func newStarFixture(t *testing.T, _ bool) *starFixture {
 	t.Helper()
 	f := &starFixture{chatFixture: newChatFixture(t)}
 	f.ep = NewChannelEventPublisher()
@@ -75,7 +56,6 @@ func newStarFixture(t *testing.T, readSwitch bool) *starFixture {
 	db, ok := f.s.(interface{ DB() *sql.DB })
 	require.True(t, ok)
 	f.db = db.DB()
-	setStarsExperiment(t, f.srv, true, readSwitch)
 	return f
 }
 
@@ -91,7 +71,7 @@ func (f *starFixture) threadMsgOn(t *testing.T, topic, projectID, text, channel 
 	id := uuid.NewString()
 	require.NoError(t, f.s.CreateMessage(context.Background(), &store.Message{
 		ID: id, ProjectID: projectID, Sender: "user:" + f.admin + "@test.com", SenderID: f.admin, Recipient: "chat",
-		Msg: text, Type: "chat", Channel: channel, ThreadID: topic, ConversationID: topicConversationID(t, f.wcs, topic),
+		Msg: text, Type: "chat", Channel: channel, ConversationID: topicConversationID(t, f.wcs, topic),
 		CreatedAt: at.UTC(),
 	}))
 	return id
@@ -200,29 +180,6 @@ func starEvents(t *testing.T, ch <-chan Event) []string {
 		subjects = append(subjects, e.Subject)
 	}
 	return subjects
-}
-
-func TestChatStars_ExperimentOffIs404(t *testing.T) {
-	f := newStarFixture(t, true)
-	msg := f.threadMsg(t, f.topicA, f.projA, "hello", time.Now())
-	setStarsExperiment(t, f.srv, false, true)
-	for _, c := range []struct{ method, path string }{
-		{http.MethodPut, starPath(msg)},
-		{http.MethodDelete, starPath(msg)},
-		{http.MethodGet, starPath(msg)},
-		{http.MethodGet, starStatePath(msg)},
-		{http.MethodGet, starListPath(f.topicA)},
-		{http.MethodPost, "/api/v1/chat/stars"},
-	} {
-		rec := f.session(t, f.admin, c.method, c.path, map[string]string{"conversationKey": f.topicA})
-		assert.Equal(t, http.StatusNotFound, rec.Code, "%s %s: %s", c.method, c.path, rec.Body.String())
-	}
-	// Stored stars are kept while it is off.
-	_, _, err := f.stars.AddMessageStar(context.Background(), f.admin, StarTarget{MessageID: msg, ProjectID: f.projA,
-		Selector: StarSelector{ConversationKey: f.topicA, Channel: "web", ThreadID: f.topicA}})
-	require.NoError(t, err)
-	setStarsExperiment(t, f.srv, true, true)
-	assert.Equal(t, []string{msg}, decodeStarState(t, f.session(t, f.admin, http.MethodGet, starStatePath(msg), nil)))
 }
 
 func TestChatStars_NoCapableStoreIs503(t *testing.T) {
@@ -471,7 +428,7 @@ func TestChatStars_StateFiltersByAccess(t *testing.T) {
 	// A retained association in a thread the member cannot read (stored
 	// directly: the API would refuse it) is hidden from every read.
 	_, _, err := f.stars.AddMessageStar(ctx, f.member, StarTarget{MessageID: b1, ProjectID: f.projB,
-		Selector: StarSelector{ConversationKey: f.topicB, Channel: "web", ThreadID: f.topicB}})
+		Selector: StarSelector{ConversationKey: f.topicB, Channel: "web", ConversationID: topicConversationID(t, f.wcs, f.topicB)}})
 	require.NoError(t, err)
 
 	assert.Equal(t, []string{a1}, decodeStarState(t, f.session(t, f.member, http.MethodGet, starStatePath(a2, b1, a1), nil)))
@@ -738,7 +695,7 @@ func TestChatStars_StateUnresolvedConversation(t *testing.T) {
 	driftMsg := uuid.NewString()
 	require.NoError(t, f.s.CreateMessage(ctx, &store.Message{
 		ID: driftMsg, ProjectID: f.projA, Sender: "user:" + f.admin + "@test.com", SenderID: f.admin, Recipient: "chat",
-		Msg: "drifted", Type: "chat", Channel: "web", ThreadID: drift, CreatedAt: time.Now().UTC(),
+		Msg: "drifted", Type: "chat", Channel: "web", CreatedAt: time.Now().UTC(),
 	}))
 	// Stored directly: the guarded add refuses a key with no webchat_topic
 	// row, and creating the topic would link a conversation (no drift).
@@ -830,4 +787,52 @@ func TestChatReadError_WriteHistoryIsTotal(t *testing.T) {
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &page))
 	assert.NotNil(t, page.Messages)
 	assert.Empty(t, page.Messages)
+}
+
+// TestStarredHistory_SQLiteLegacyTimeSuffix: on SQLite a message row
+// written before the UTC store boundary may carry a monotonic-clock suffix
+// in its created text. Starred history orders, bounds and parses such a
+// row at its instant.
+func TestStarredHistory_SQLiteLegacyTimeSuffix(t *testing.T) {
+	f := newStarFixture(t, false)
+	ctx := context.Background()
+	base := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	older := f.threadMsg(t, f.topicA, f.projA, "older", base)
+	legacy := f.threadMsg(t, f.topicA, f.projA, "legacy", base.Add(time.Minute))
+	newer := f.threadMsg(t, f.topicA, f.projA, "newer", base.Add(2*time.Minute))
+	topicConv := topicConversationID(t, f.wcs, f.topicA)
+	for _, id := range []string{older, legacy, newer} {
+		_, _, err := f.stars.AddMessageStar(ctx, f.admin, StarTarget{
+			MessageID: id,
+			ProjectID: f.projA,
+			Selector:  StarSelector{ConversationKey: f.topicA, Channel: "web", ConversationID: topicConv},
+		})
+		require.NoError(t, err)
+	}
+	_, err := f.db.Exec(`UPDATE messages SET created = created || ' m=+0.0336' WHERE id = ?`, legacy)
+	require.NoError(t, err)
+
+	historyIDs := func(p StarHistoryPage) []string {
+		ids := []string{}
+		for _, it := range p.Items {
+			ids = append(ids, it.ID)
+		}
+		return ids
+	}
+
+	q := StarHistoryQuery{
+		UserID:   f.admin,
+		Selector: StarSelector{ConversationKey: f.topicA, Channel: "web", ConversationID: topicConv},
+		Limit:    50,
+	}
+	page, err := f.stars.ListStarredHistory(ctx, q)
+	require.NoError(t, err)
+	assert.Equal(t, []string{newer, legacy, older}, historyIDs(page))
+	assert.True(t, page.Items[1].Created.Equal(base.Add(time.Minute)), "parsed without the suffix")
+
+	q.Cursor = &MessagePosition{Created: base.Add(time.Minute), ID: legacy}
+	q.Ascending = true
+	page, err = f.stars.ListStarredHistory(ctx, q)
+	require.NoError(t, err)
+	assert.Equal(t, []string{newer}, historyIDs(page), "the legacy row is at its own instant, not after it")
 }

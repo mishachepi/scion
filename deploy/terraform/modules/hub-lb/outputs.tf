@@ -42,6 +42,25 @@ output "neg_zones_read" {
 }
 
 output "firewall_destination_ranges" {
-  description = "Destination ranges of the health-check firewall rule (the cluster's pod range). For operators and tests."
-  value       = google_compute_firewall.health_check.destination_ranges
+  description = "Destination ranges of the optional per-hub health-check firewall rule (the cluster's pod range), or null when create_health_check_firewall is false (the default; shared-infra owns the rule)."
+  value       = one(google_compute_firewall.health_check[*].destination_ranges)
+}
+
+output "public_ingress_url" {
+  description = "The non-IAP public ingress external URL (https://<public_ingress_hostname>), or null when public_ingress_hostname is empty."
+  value       = local.public_ingress_enabled ? "https://${var.public_ingress_hostname}" : null
+}
+
+output "public_ingress_backend_service_name" {
+  description = "Name of the non-IAP public ingress backend service, or null when public_ingress_hostname is empty."
+  value       = one(google_compute_backend_service.public_ingress[*].name)
+}
+
+output "public_ingress_dns_record" {
+  description = "The DNS record a human must create for public_ingress_hostname (pointing to the same ALB IP), or null when public_ingress_hostname is empty."
+  value = local.public_ingress_enabled ? {
+    name  = var.public_ingress_hostname
+    type  = "A"
+    value = google_compute_global_address.this.address
+  } : null
 }

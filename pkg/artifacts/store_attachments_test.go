@@ -20,6 +20,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -86,11 +87,24 @@ func TestStoreMigratesAttachments(t *testing.T) {
 				}
 			}
 			ctx := context.Background()
-			existing := seedOwned(t, st, PrincipalKindUser, "user-old")
+			// Seed a pre-0009 row directly using the 0008 schema (before
+			// source_attachment_id and source_message_id existed on artifact_version).
+			existingID := uuid.NewString()
+			nowArg := st.timeArg(time.Now().UTC())
+			if _, err := db.Exec(st.rebind(`INSERT INTO artifact (id, scope_kind, scope_ref, owner_kind, owner_ref, title, current_seq, created_at, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`),
+				existingID, ScopeKindProject, "project-1", PrincipalKindUser, "user-old", "old.md", nowArg, nowArg); err != nil {
+				t.Fatalf("seed pre-0009 artifact: %v", err)
+			}
+			if _, err := db.Exec(st.rebind(`INSERT INTO artifact_version (id, artifact_id, seq, kind, entry_path, total_bytes, file_count, created_at, state)
+				VALUES (?, ?, 1, ?, ?, 1, 1, ?, ?)`),
+				uuid.NewString(), existingID, VersionKindPublish, "old.md", nowArg, VersionStateReady); err != nil {
+				t.Fatalf("seed pre-0009 version: %v", err)
+			}
 			if err := st.Init(ctx); err != nil {
 				t.Fatalf("Init over 0008: %v", err)
 			}
-			got, err := st.GetArtifact(ctx, existing.ID)
+			got, err := st.GetArtifact(ctx, existingID)
 			if err != nil || got.ScopeKind != ScopeKindProject || got.OwnerRef != "user-old" {
 				t.Fatalf("existing row after migration = %+v, %v", got, err)
 			}
@@ -716,4 +730,357 @@ func TestRecordDeliveryRedemption_Concurrent(t *testing.T) {
 			t.Fatalf("first uses = %d, want exactly 1", firsts)
 		}
 	})
+}
+
+// TestMigration0017_SourceAttachmentIndex: a database at 0016 migrates to
+// 0017_source_attachment_index, creates idx_artifact_version_source_attachment,
+// records the ledger row once, and a second Init is a no-op.
+func TestMigration0017_SourceAttachmentIndex(t *testing.T) {
+	if i := migrationIndex(migrationSourceAttachmentIndex); i < 1 || migrations[i-1].name != migrationReviewRequests {
+		t.Fatalf("migration %q is not right after %q", migrationSourceAttachmentIndex, migrationReviewRequests)
+	}
+	if got := migrationSourceAttachmentIndex; got != "0017_source_attachment_index" {
+		t.Fatalf("migrationSourceAttachmentIndex = %q", got)
+	}
+	for _, b := range testBackends() {
+		t.Run(b.name, func(t *testing.T) {
+			db, _ := b.open(t)
+			st := NewStore(db, b.driver).(*sqlStore)
+			migrateTo(t, db, st, migrationSourceAttachmentIndex)
+			ctx := context.Background()
+			if err := st.Init(ctx); err != nil {
+				t.Fatalf("Init over 0016: %v", err)
+			}
+			var idxCount int
+			if st.dialect == dialectPostgres {
+				if err := db.QueryRow(`SELECT COUNT(*) FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'idx_artifact_version_source_attachment'`).Scan(&idxCount); err != nil {
+					t.Fatalf("check pg_indexes: %v", err)
+				}
+			} else {
+				if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_artifact_version_source_attachment'`).Scan(&idxCount); err != nil {
+					t.Fatalf("check sqlite_master: %v", err)
+				}
+			}
+			if idxCount != 1 {
+				t.Fatalf("idx_artifact_version_source_attachment count = %d, want 1", idxCount)
+			}
+			count := func() int {
+				var n int
+				if err := db.QueryRow(st.rebind("SELECT COUNT(*) FROM artifact_migrations WHERE name = ?"), migrationSourceAttachmentIndex).Scan(&n); err != nil {
+					t.Fatal(err)
+				}
+				return n
+			}
+			if n := count(); n != 1 {
+				t.Errorf("ledger rows for 0017 = %d, want 1", n)
+			}
+			if err := st.Init(ctx); err != nil {
+				t.Errorf("Init again: %v", err)
+			}
+			if n := count(); n != 1 {
+				t.Errorf("ledger rows for 0017 after a second Init = %d, want 1", n)
+			}
+		})
+	}
+}
+
+// TestStoreListArtifactsBySourceAttachments verifies reverse lookup across
+// both SQLite and Postgres: distinct live artifacts ordered by created_at DESC,
+// deleted artifacts excluded, multiple versions referencing the same attachment
+// deduplicated, and batch lookup across multiple attachment IDs.
+func TestStoreListArtifactsBySourceAttachments(t *testing.T) {
+	forEachBackend(t, func(t *testing.T, _ *sql.DB, st Store, _ func() *sql.DB) {
+		ctx := context.Background()
+		att1 := uuid.NewString()
+		att2 := uuid.NewString()
+		attUnused := uuid.NewString()
+		t0 := time.Now().UTC().Truncate(time.Microsecond)
+
+		seedPublishedFrom := func(srcAttID string, createdAt time.Time, title string) *Artifact {
+			t.Helper()
+			artID := uuid.NewString()
+			verID := uuid.NewString()
+			a := &Artifact{
+				ID:         artID,
+				ScopeKind:  ScopeKindProject,
+				ScopeRef:   "proj-1",
+				OwnerKind:  PrincipalKindUser,
+				OwnerRef:   "user-1",
+				Title:      title,
+				CurrentSeq: 1,
+				CreatedAt:  createdAt,
+				UpdatedAt:  createdAt,
+			}
+			v := &Version{
+				ID:                 verID,
+				ArtifactID:         artID,
+				Seq:                1,
+				Kind:               VersionKindPublish,
+				EntryPath:          "file.txt",
+				TotalBytes:         4,
+				FileCount:          1,
+				CreatedByKind:      PrincipalKindUser,
+				CreatedByRef:       "user-1",
+				CreatedAt:          createdAt,
+				State:              VersionStateReady,
+				SourceAttachmentID: srcAttID,
+			}
+			files := []File{{VersionID: verID, Path: "file.txt", Size: 4, SHA256: strings.Repeat("a", 64), MediaType: "text/plain"}}
+			if err := st.CreatePublished(ctx, a, v, files, nil); err != nil {
+				t.Fatalf("CreatePublished %s: %v", title, err)
+			}
+			return a
+		}
+
+		// Empty input returns empty map without error.
+		empty, err := st.ListArtifactsBySourceAttachments(ctx, nil)
+		if err != nil || len(empty) != 0 {
+			t.Fatalf("empty input = %+v, %v; want empty map", empty, err)
+		}
+
+		older := seedPublishedFrom(att1, t0.Add(-2*time.Minute), "older")
+		newer := seedPublishedFrom(att1, t0.Add(-1*time.Minute), "newer")
+		deleted := seedPublishedFrom(att1, t0, "deleted")
+		otherAtt := seedPublishedFrom(att2, t0.Add(-30*time.Second), "other")
+
+		// Append a second version of `older` referencing the same att1: `older`
+		// must still appear only once (distinct).
+		v2ID := uuid.NewString()
+		v2 := &Version{
+			ID:                 v2ID,
+			ArtifactID:         older.ID,
+			Seq:                2,
+			Kind:               VersionKindPublish,
+			EntryPath:          "file.txt",
+			TotalBytes:         4,
+			FileCount:          1,
+			CreatedByKind:      PrincipalKindUser,
+			CreatedByRef:       "user-1",
+			CreatedAt:          t0.Add(time.Minute),
+			State:              VersionStateReady,
+			SourceAttachmentID: att1,
+		}
+		if _, err := st.AppendPublishedVersion(ctx, v2, []File{{VersionID: v2ID, Path: "file.txt", Size: 4, SHA256: strings.Repeat("b", 64), MediaType: "text/plain"}}); err != nil {
+			t.Fatalf("AppendPublishedVersion: %v", err)
+		}
+
+		// Soft-delete `deleted`: must not appear in results.
+		actor := Actor{Kind: PrincipalKindUser, Ref: "user-1", Authority: AuthorityOwner}
+		if _, err := st.DeleteArtifact(ctx, deleted.ID, DeleteOptions{Actor: &actor}); err != nil {
+			t.Fatalf("DeleteArtifact: %v", err)
+		}
+
+		// Batch query with duplicate att1 and unused attUnused.
+		got, err := st.ListArtifactsBySourceAttachments(ctx, []string{att1, att1, att2, attUnused, ""})
+		if err != nil {
+			t.Fatalf("ListArtifactsBySourceAttachments: %v", err)
+		}
+		if _, hasUnused := got[attUnused]; hasUnused {
+			t.Errorf("unused attachment should be absent from result map")
+		}
+		got1 := got[att1]
+		if len(got1) != 2 {
+			t.Fatalf("att1 artifacts = %d, want 2 (newer, older)", len(got1))
+		}
+		if got1[0].ID != newer.ID || got1[1].ID != older.ID {
+			t.Errorf("att1 order = [%s, %s], want [%s, %s] (created_at DESC)", got1[0].ID, got1[1].ID, newer.ID, older.ID)
+		}
+		got2 := got[att2]
+		if len(got2) != 1 || got2[0].ID != otherAtt.ID {
+			t.Errorf("att2 artifacts = %+v, want [%s]", got2, otherAtt.ID)
+		}
+	})
+}
+
+func TestStoreBackfillMessageAttachment(t *testing.T) {
+	forEachBackend(t, func(t *testing.T, _ *sql.DB, st Store, _ func() *sql.DB) {
+		ctx := context.Background()
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		legacyID := uuid.NewString()
+		msg1 := "msg-backfill-1"
+		msg2 := "msg-backfill-2"
+		proj := "proj-1"
+		digest := strings.Repeat("a", 64)
+
+		art1ID := BackfillAttachmentArtifactID(legacyID, msg1)
+		art2ID := BackfillAttachmentArtifactID(legacyID, msg2)
+
+		exists, err := st.HasBackfilledAttachment(ctx, art1ID)
+		if err != nil || exists {
+			t.Fatalf("before backfill: exists=%v, err=%v; want false, nil", exists, err)
+		}
+
+		makeRow := func(artID, msgID, legacyCol string) (*Artifact, *Version, File) {
+			vID := uuid.NewString()
+			p := proj
+			return &Artifact{
+					ID: artID, ScopeKind: ScopeKindMessage, ScopeRef: msgID,
+					OwnerKind: PrincipalKindUser, OwnerRef: "user-1", Title: "doc.txt",
+					CurrentSeq: 1, CreatedAt: now, UpdatedAt: now,
+					MessageProjectID: &p, LegacyAttachmentID: legacyCol,
+				}, &Version{
+					ID: vID, ArtifactID: artID, Seq: 1, Kind: VersionKindAttachment,
+					EntryPath: "doc.txt", TotalBytes: 5, FileCount: 1,
+					CreatedByKind: PrincipalKindUser, CreatedByRef: "user-1",
+					CreatedAt: now, State: VersionStateReady,
+				}, File{
+					VersionID: vID, Path: "doc.txt", Size: 5, SHA256: digest, MediaType: "text/plain",
+				}
+		}
+
+		a1, v1, f1 := makeRow(art1ID, msg1, legacyID)
+		created, err := st.BackfillMessageAttachment(ctx, a1, v1, f1)
+		if err != nil || !created {
+			t.Fatalf("first backfill = (%v, %v); want (true, nil)", created, err)
+		}
+
+		// Idempotent second call creates nothing.
+		a1Dup, v1Dup, f1Dup := makeRow(art1ID, msg1, legacyID)
+		created, err = st.BackfillMessageAttachment(ctx, a1Dup, v1Dup, f1Dup)
+		if err != nil || created {
+			t.Fatalf("second backfill = (%v, %v); want (false, nil)", created, err)
+		}
+
+		// Resolves by both artifact ID and legacy_attachment_id.
+		byArtID, err := st.GetAttachment(ctx, art1ID)
+		if err != nil || byArtID.ID != art1ID || byArtID.ScopeRef != msg1 {
+			t.Fatalf("GetAttachment(art1ID) = %+v, %v", byArtID, err)
+		}
+		if byArtID.MessageProjectID == nil || *byArtID.MessageProjectID != proj {
+			t.Fatalf("MessageProjectID = %v, want %q", byArtID.MessageProjectID, proj)
+		}
+		byLegacy, err := st.GetAttachment(ctx, legacyID)
+		if err != nil || byLegacy.ID != art1ID {
+			t.Fatalf("GetAttachment(legacyID) = %+v, %v; want %s", byLegacy, err, art1ID)
+		}
+
+		// Multi-linked second message (legacyCol = "") succeeds with its own deterministic ID.
+		a2, v2, f2 := makeRow(art2ID, msg2, "")
+		created, err = st.BackfillMessageAttachment(ctx, a2, v2, f2)
+		if err != nil || !created {
+			t.Fatalf("second linked message backfill = (%v, %v); want (true, nil)", created, err)
+		}
+		listed, err := st.ListMessageAttachments(ctx, []string{msg1, msg2})
+		if err != nil {
+			t.Fatalf("ListMessageAttachments: %v", err)
+		}
+		if len(listed[msg1]) != 1 || listed[msg1][0].Artifact.LegacyAttachmentID != legacyID {
+			t.Fatalf("msg1 attachments = %+v", listed[msg1])
+		}
+		if len(listed[msg2]) != 1 || listed[msg2][0].Artifact.ID != art2ID {
+			t.Fatalf("msg2 attachments = %+v", listed[msg2])
+		}
+
+		// Soft-deleting art1 must still count as already backfilled (no resurrection).
+		if _, err := st.RetireScope(ctx, ScopeKindMessage, msg1, &messageGoneActor, 10); err != nil {
+			t.Fatalf("RetireScope: %v", err)
+		}
+		exists, err = st.HasBackfilledAttachment(ctx, art1ID)
+		if err != nil || !exists {
+			t.Fatalf("after soft-delete: exists=%v, err=%v; want true, nil", exists, err)
+		}
+		a1Resurrect, v1Resurrect, f1Resurrect := makeRow(art1ID, msg1, legacyID)
+		created, err = st.BackfillMessageAttachment(ctx, a1Resurrect, v1Resurrect, f1Resurrect)
+		if err != nil || created {
+			t.Fatalf("backfill after soft-delete = (%v, %v); want (false, nil)", created, err)
+		}
+	})
+}
+
+func TestStoreBackfillMessageAttachment_LegacyIDClaimedByRetiredRow(t *testing.T) {
+	forEachBackend(t, func(t *testing.T, _ *sql.DB, st Store, _ func() *sql.DB) {
+		ctx := context.Background()
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		legacyID := uuid.NewString()
+		msg1 := "msg-multi-1"
+		msg2 := "msg-multi-2"
+		proj := "proj-1"
+		digest := strings.Repeat("b", 64)
+
+		art1ID := BackfillAttachmentArtifactID(legacyID, msg1)
+		art2ID := BackfillAttachmentArtifactID(legacyID, msg2)
+
+		makeRow := func(artID, msgID, legacyCol string) (*Artifact, *Version, File) {
+			vID := uuid.NewString()
+			p := proj
+			return &Artifact{
+					ID: artID, ScopeKind: ScopeKindMessage, ScopeRef: msgID,
+					OwnerKind: PrincipalKindUser, OwnerRef: "user-1", Title: "doc.txt",
+					CurrentSeq: 1, CreatedAt: now, UpdatedAt: now,
+					MessageProjectID: &p, LegacyAttachmentID: legacyCol,
+				}, &Version{
+					ID: vID, ArtifactID: artID, Seq: 1, Kind: VersionKindAttachment,
+					EntryPath: "doc.txt", TotalBytes: 5, FileCount: 1,
+					CreatedByKind: PrincipalKindUser, CreatedByRef: "user-1",
+					CreatedAt: now, State: VersionStateReady,
+				}, File{
+					VersionID: vID, Path: "doc.txt", Size: 5, SHA256: digest, MediaType: "text/plain",
+				}
+		}
+
+		// Pass 1 backfills msg1 with legacy_attachment_id = legacyID, then stops before msg2.
+		a1, v1, f1 := makeRow(art1ID, msg1, legacyID)
+		created, err := st.BackfillMessageAttachment(ctx, a1, v1, f1)
+		if err != nil || !created {
+			t.Fatalf("backfill msg1 = (%v, %v); want (true, nil)", created, err)
+		}
+
+		// Before resume, msg1 is soft-deleted and retired (retaining legacy_attachment_id on the soft-deleted row).
+		if _, err := st.RetireScope(ctx, ScopeKindMessage, msg1, &messageGoneActor, 10); err != nil {
+			t.Fatalf("RetireScope(msg1): %v", err)
+		}
+
+		// On resume, msg2 is promoted to first live message and requests legacy_attachment_id = legacyID.
+		// HasBackfilledAttachment(art2ID) must report false even though retired art1 holds legacyID,
+		// and BackfillMessageAttachment must still insert art2ID (with legacy_attachment_id = NULL).
+		exists, err := st.HasBackfilledAttachment(ctx, art2ID)
+		if err != nil || exists {
+			t.Fatalf("HasBackfilledAttachment(art2ID) = (%v, %v); want (false, nil)", exists, err)
+		}
+		a2, v2, f2 := makeRow(art2ID, msg2, legacyID)
+		created, err = st.BackfillMessageAttachment(ctx, a2, v2, f2)
+		if err != nil || !created {
+			t.Fatalf("backfill msg2 after msg1 retired = (%v, %v); want (true, nil)", created, err)
+		}
+		if a2.LegacyAttachmentID != "" {
+			t.Errorf("a2.LegacyAttachmentID = %q, want empty (claimed by retired art1)", a2.LegacyAttachmentID)
+		}
+		got2, err := st.GetAttachment(ctx, art2ID)
+		if err != nil || got2.ID != art2ID || got2.ScopeRef != msg2 {
+			t.Fatalf("GetAttachment(art2ID) = %+v, %v", got2, err)
+		}
+		// Subsequent backfill of art2ID is a no-op.
+		a2Dup, v2Dup, f2Dup := makeRow(art2ID, msg2, legacyID)
+		created, err = st.BackfillMessageAttachment(ctx, a2Dup, v2Dup, f2Dup)
+		if err != nil || created {
+			t.Fatalf("second backfill msg2 = (%v, %v); want (false, nil)", created, err)
+		}
+	})
+}
+
+func TestNormalizeBackfillAttachmentName(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{in: "report.txt", want: "report.txt"},
+		{in: ".gitignore", want: "gitignore"},
+		{in: "..hidden", want: "hidden"},
+		{in: "../etc/passwd", want: "passwd"},
+		{in: `..\..\secret.txt`, want: "secret.txt"},
+		{in: "..", want: defaultBackfillAttachmentName},
+		{in: ".", want: defaultBackfillAttachmentName},
+		{in: "", want: defaultBackfillAttachmentName},
+		{in: "_remote", want: defaultBackfillAttachmentName},
+		{in: "bad\x00name.txt", want: "badname.txt"},
+	}
+	for _, tc := range cases {
+		got := NormalizeBackfillAttachmentName(tc.in)
+		if got != tc.want {
+			t.Errorf("NormalizeBackfillAttachmentName(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		if clean, err := cleanFilePath(got); err != nil || clean != got || strings.Contains(clean, "/") || isReservedPath(clean) {
+			t.Errorf("NormalizeBackfillAttachmentName(%q) = %q failed cleanFilePath check: %v", tc.in, got, err)
+		}
+	}
 }

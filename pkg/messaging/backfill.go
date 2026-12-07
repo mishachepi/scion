@@ -184,7 +184,7 @@ func (s *BackfillService) Run(ctx context.Context, cfg BackfillConfig) (*Backfil
 				continue
 			}
 
-			g, deriveErr := s.groupForMessage(msg, cfg.ProjectID, groups)
+			g, deriveErr := s.groupForMessage(msg, "", cfg.ProjectID, groups)
 			if deriveErr != nil {
 				// Classify and record the derive failure (DEF-114).
 				var de *DeriveError
@@ -260,12 +260,12 @@ func (s *BackfillService) Run(ctx context.Context, cfg BackfillConfig) (*Backfil
 // groupForMessage finds or creates the conversation group for a message.
 // Returns (nil, err) when key derivation fails; the caller propagates the
 // error into result.Errors with the actual cause (DEF-114).
-func (s *BackfillService) groupForMessage(msg *store.Message, projectID string, groups map[string]*conversationGroup) (*conversationGroup, error) {
+func (s *BackfillService) groupForMessage(msg *store.Message, legacyThreadID, projectID string, groups map[string]*conversationGroup) (*conversationGroup, error) {
 	senderKind, senderID := parsePrincipal(msg.Sender, msg.SenderID)
 	recipientKind, recipientID := parsePrincipal(msg.Recipient, msg.RecipientID)
 
 	extRef, derivedKind, _, deriveErr := DeriveConversationKey(KeyInputs{
-		ThreadID:      msg.ThreadID,
+		ThreadID:      legacyThreadID,
 		ProjectID:     projectID,
 		SenderKind:    senderKind,
 		SenderID:      senderID,

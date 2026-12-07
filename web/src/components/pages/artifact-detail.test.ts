@@ -189,7 +189,11 @@ async function mount(
   flag: boolean,
   path = `/projects/p-1/artifacts/${ID}`
 ): Promise<ScionPageArtifactDetail> {
-  window.__SCION_FEATURES__ = { 'hub.artifacts': flag };
+  window.__SCION_FEATURES__ = {
+    'hub.artifacts': flag,
+    'web.artifact_review_editor': false,
+    'web.artifact_manage_access': false,
+  };
   const el = document.createElement('scion-page-artifact-detail') as ScionPageArtifactDetail;
   el.pageData = { path } as ScionPageArtifactDetail['pageData'];
   document.body.appendChild(el);
@@ -1126,11 +1130,125 @@ describe('artifact page', () => {
     expect(el.shadowRoot!.querySelector('.meta')!.textContent).toContain(
       'Owner: metrics-agent (agent)'
     );
+    const ownerLink = el.shadowRoot!.querySelector('.meta a.owner-agent-link');
+    expect(ownerLink).not.toBeNull();
+    expect(ownerLink!.getAttribute('href')).toBe('/agents/agent-1');
+    expect(ownerLink!.getAttribute('aria-label')).toBe('metrics-agent (agent)');
+    expect(ownerLink!.textContent!.trim()).toBe('metrics-agent');
+    const robotIcon = ownerLink!.querySelector('sl-icon[name="robot"]');
+    expect(robotIcon).not.toBeNull();
+    expect(robotIcon!.getAttribute('aria-hidden')).toBe('true');
     expect(el.shadowRoot!.querySelector('.untrusted-bar')!.textContent).toContain(
       'Content published by metrics-agent (agent)'
     );
     const history = el.shadowRoot!.querySelector('sl-tab-panel[name="history"] tbody tr')!;
     expect(history.textContent).toContain('Jane Doe');
+  });
+
+  it('renders agent owner with robot icon and agent detail link, and degrades gracefully for deleted, missing, and user owners (ptone/scion#10981)', async () => {
+    // 1. Live agent owner with URI-encodable ref
+    const agentMeta = artifact('notes.md', 'text/markdown');
+    agentMeta.artifact.ownerKind = 'agent';
+    agentMeta.artifact.ownerRef = 'agent/special id';
+    mockFetch(agentMeta);
+    const inner = globalThis.fetch as unknown as (
+      i: RequestInfo | URL,
+      n?: RequestInit
+    ) => Promise<Response>;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = requestUrl(input);
+        if (url === `/api/v1/agents/${encodeURIComponent('agent/special id')}`) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ name: 'release-bot' }), { status: 200 })
+          );
+        }
+        if (url === '/api/v1/users/u-42') {
+          return Promise.resolve(
+            new Response(JSON.stringify({ displayName: 'Alex Rivera' }), { status: 200 })
+          );
+        }
+        return inner(input, init);
+      })
+    );
+    let el = await mount(true);
+    const ownerMeta = el.shadowRoot!.querySelector('.meta .owner-meta')!;
+    const link = ownerMeta.querySelector('a.owner-agent-link')!;
+    expect(link).not.toBeNull();
+    expect(link.getAttribute('href')).toBe('/agents/agent%2Fspecial%20id');
+    expect(link.getAttribute('aria-label')).toBe('release-bot (agent)');
+    expect(link.textContent!.trim()).toBe('release-bot');
+    const icon = link.querySelector('sl-icon');
+    expect(icon?.getAttribute('name')).toBe('robot');
+    expect(icon?.getAttribute('aria-hidden')).toBe('true');
+    expect(ownerMeta.textContent).toContain('Owner: release-bot (agent)');
+    el.remove();
+
+    // 2. Deleted agent owner: keeps struck-through non-link display and owner-deleted badge
+    resetPrincipalNames();
+    const deletedMeta = artifact('notes.md', 'text/markdown');
+    deletedMeta.artifact.ownerKind = 'agent';
+    deletedMeta.artifact.ownerRef = '9d0e1f2a-3b4c-4d5e-8f6a-7b8c9d0e1f2a';
+    deletedMeta.artifact.ownerDeleted = true;
+    mockFetch(deletedMeta);
+    el = await mount(true);
+    const deletedOwnerMeta = el.shadowRoot!.querySelector('.meta .owner-meta')!;
+    expect(deletedOwnerMeta.querySelector('a.owner-agent-link')).toBeNull();
+    expect(deletedOwnerMeta.querySelector('sl-icon[name="robot"]')).toBeNull();
+    expect(deletedOwnerMeta.querySelector('.owner-gone')?.textContent).toBe('9d0e1f2a…');
+    expect(deletedOwnerMeta.textContent).toContain('Owner: 9d0e1f2a… (agent)');
+    expect(el.shadowRoot!.querySelector('sl-badge.owner-deleted')).not.toBeNull();
+    el.remove();
+
+    // 3. Missing/whitespace agent ref: returns Unknown early without querying names or emitting a link
+    resetPrincipalNames();
+    for (const emptyRef of ['', '   ']) {
+      const missingMeta = artifact('notes.md', 'text/markdown');
+      missingMeta.artifact.ownerKind = 'agent';
+      missingMeta.artifact.ownerRef = emptyRef;
+      mockFetch(missingMeta);
+      el = await mount(true);
+      const priv = el as unknown as { names: Map<string, string> };
+      const spyNames = new Map<string, string>([[`agent:${emptyRef}`, 'should-not-match']]);
+      const getSpy = vi.spyOn(spyNames, 'get');
+      priv.names = spyNames;
+      await el.updateComplete;
+      const missingOwnerMeta = el.shadowRoot!.querySelector('.meta .owner-meta')!;
+      expect(missingOwnerMeta.querySelector('a')).toBeNull();
+      expect(missingOwnerMeta.querySelector('sl-icon[name="robot"]')).not.toBeNull();
+      expect(missingOwnerMeta.textContent).toContain('Owner: Unknown (agent)');
+      expect(missingOwnerMeta.textContent).not.toContain('should-not-match');
+      expect(getSpy).not.toHaveBeenCalledWith(`agent:${emptyRef}`);
+      el.remove();
+    }
+
+    // 4. Human user owner: renders as before (no robot icon, no agent link)
+    resetPrincipalNames();
+    const userMeta = artifact('notes.md', 'text/markdown');
+    userMeta.artifact.ownerKind = 'user';
+    userMeta.artifact.ownerRef = 'u-42';
+    mockFetch(userMeta);
+    const userInner = globalThis.fetch as unknown as (
+      i: RequestInfo | URL,
+      n?: RequestInit
+    ) => Promise<Response>;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        if (requestUrl(input) === '/api/v1/users/u-42') {
+          return Promise.resolve(
+            new Response(JSON.stringify({ displayName: 'Alex Rivera' }), { status: 200 })
+          );
+        }
+        return userInner(input, init);
+      })
+    );
+    el = await mount(true);
+    const userOwnerMeta = el.shadowRoot!.querySelector('.meta .owner-meta')!;
+    expect(userOwnerMeta.querySelector('a')).toBeNull();
+    expect(userOwnerMeta.querySelector('sl-icon[name="robot"]')).toBeNull();
+    expect(userOwnerMeta.textContent).toContain('Owner: Alex Rivera');
   });
 
   it('forgets the HTML view timer when the page reloads', async () => {
@@ -1352,7 +1470,7 @@ describe('artifact page', () => {
     });
     const el = await mount(true);
     const badge = el.shadowRoot!.querySelector('scion-detail-header > sl-badge');
-    expect(badge?.textContent).toContain('Review pending');
+    expect(badge?.textContent).toContain('Review on latest');
     const banner = el.shadowRoot!.querySelector('sl-alert.review-banner');
     expect(banner?.textContent).toContain('1 comment and 1 suggestion on v1');
     expect(banner?.textContent).toContain('was notified');
@@ -1470,7 +1588,7 @@ describe('artifact page', () => {
       true
     );
     expect(el.shadowRoot!.querySelector('scion-detail-header > sl-badge')?.textContent).toContain(
-      'Review pending'
+      'Review on latest'
     );
   });
 
@@ -1759,7 +1877,7 @@ describe('artifact page', () => {
     expect(el.shadowRoot!.querySelector('.review-editor')).toBeNull();
   });
 
-  it('shows Review pending while the current version is a review, also on an older version', async () => {
+  it('shows Review on latest while the current version is a review, also on an older version', async () => {
     const meta = reviewMeta();
     const old = {
       ...meta,
@@ -1773,7 +1891,7 @@ describe('artifact page', () => {
     });
     const el = await mount(true, `/projects/p-1/artifacts/${ID}/v/1`);
     expect(el.shadowRoot!.querySelector('scion-detail-header > sl-badge')?.textContent).toContain(
-      'Review pending'
+      'Review on latest'
     );
   });
 
@@ -1784,7 +1902,7 @@ describe('artifact page', () => {
     mockFetch(meta, MARKED);
     const el = await mount(true);
     const banner = el.shadowRoot!.querySelector('sl-alert.review-banner')!;
-    expect(banner.textContent).toContain('Review pending');
+    expect(banner.textContent).toContain('Review on latest');
     expect(banner.textContent).not.toContain('was notified');
   });
 
@@ -2125,7 +2243,7 @@ describe('artifact page', () => {
 });
 
 /**
- * ptone/scion#6851 (Refresh, and the Review pending badge following a newer
+ * ptone/scion#6851 (Refresh, and the Review on latest badge following a newer
  * version), ptone/scion#6847 (back and after a delete, return to where the
  * page was opened from) and ptone/scion#6852 (version kind, author, date
  * and state in the version menu and the header).
@@ -2158,7 +2276,11 @@ describe('artifact page: refresh, origin and version labels', () => {
 
   /** Mounts the page as user u-1, so a version by u-1 shows as "You". */
   async function mountAs(path = `/projects/p-1/artifacts/${ID}`): Promise<ScionPageArtifactDetail> {
-    window.__SCION_FEATURES__ = { 'hub.artifacts': true };
+    window.__SCION_FEATURES__ = {
+      'hub.artifacts': true,
+      'web.artifact_review_editor': false,
+      'web.artifact_manage_access': false,
+    };
     const el = document.createElement('scion-page-artifact-detail') as ScionPageArtifactDetail;
     el.pageData = { path, user: { id: 'u-1' } } as ScionPageArtifactDetail['pageData'];
     document.body.appendChild(el);
@@ -2207,7 +2329,7 @@ describe('artifact page: refresh, origin and version labels', () => {
 
   function reviewBadge(el: ScionPageArtifactDetail): Element | undefined {
     return Array.from(el.shadowRoot!.querySelectorAll('scion-detail-header > sl-badge')).find(
-      (b) => text(b) === 'Review pending'
+      (b) => text(b) === 'Review on latest'
     );
   }
 
@@ -2592,6 +2714,30 @@ describe('Files tab shared file viewer (ptone/scion#8957)', () => {
     return Array.from(el.shadowRoot!.querySelectorAll('sl-tab-panel[name="files"] tbody tr'));
   }
 
+  /**
+   * Waits for the lazily imported `<scion-chat-file-preview>` chunk to register,
+   * upgrade, receive `.target`, and render the expected content element.
+   */
+  async function waitForPreviewReady(
+    el: ScionPageArtifactDetail,
+    preview: PreviewEl,
+    selector: string
+  ): Promise<Element> {
+    await customElements.whenDefined('scion-chat-file-preview');
+    return vi.waitFor(
+      async () => {
+        await el.updateComplete;
+        await preview.updateComplete;
+        const found = preview.shadowRoot?.querySelector(selector);
+        if (!found) {
+          throw new Error(`Expected ${selector} inside <scion-chat-file-preview>`);
+        }
+        return found;
+      },
+      { timeout: 4000, interval: 10 }
+    );
+  }
+
   it('opens the shared file viewer when clicking the eye icon, keeping raw and download actions available', async () => {
     const meta = artifact('docs/readme.md', 'text/markdown');
     meta.version!.seq = 2;
@@ -2650,11 +2796,7 @@ describe('Files tab shared file viewer (ptone/scion#8957)', () => {
     expect(preview.target).toBeNull();
 
     (jsEye as HTMLElement).click();
-    for (let i = 0; i < 10; i++) {
-      await new Promise((r) => setTimeout(r, 0));
-      await el.updateComplete;
-      await preview.updateComplete;
-    }
+    const editor = await waitForPreviewReady(el, preview, 'scion-code-editor');
 
     expect(preview.target).toEqual({
       kind: 'artifact',
@@ -2666,7 +2808,7 @@ describe('Files tab shared file viewer (ptone/scion#8957)', () => {
     const dialog = preview.shadowRoot!.querySelector('sl-dialog.file-preview-dialog');
     expect(dialog).not.toBeNull();
     expect(dialog!.getAttribute('label')).toBe('app.js');
-    expect(preview.shadowRoot!.querySelector('scion-code-editor')).not.toBeNull();
+    expect(editor).not.toBeNull();
 
     // Closing the preview clears the target.
     preview.dispatchEvent(
@@ -2689,13 +2831,8 @@ describe('Files tab shared file viewer (ptone/scion#8957)', () => {
 
     (htmlEye as HTMLElement).click();
     const preview = el.shadowRoot!.querySelector('scion-chat-file-preview') as PreviewEl;
-    for (let i = 0; i < 10; i++) {
-      await new Promise((r) => setTimeout(r, 0));
-      await el.updateComplete;
-      await preview.updateComplete;
-    }
+    const frame = await waitForPreviewReady(el, preview, 'iframe');
 
-    const frame = preview.shadowRoot!.querySelector('iframe');
     expect(frame).not.toBeNull();
     expect(frame!.getAttribute('sandbox')).toBe('allow-scripts');
     expect(frame!.getAttribute('src')).toBe(VIEW_URL);

@@ -221,6 +221,18 @@ export function getPreferredTimeZone(): string {
 }
 
 /**
+ * Returns the browser-detected IANA time zone when the user's Display timezone
+ * preference is Auto (no pinned zone), or `undefined` when a zone is pinned
+ * (the hub stamps the pinned profile zone itself). Sent as `client_timezone`
+ * on chat and agent message sends (ptone/scion#10366).
+ */
+export function autoDetectedClientTimeZone(): string | undefined {
+  if (preferredTimeZone) return undefined;
+  const tz = currentBrowserTimeZone();
+  return tz && isValidTimeZone(tz) ? tz : undefined;
+}
+
+/**
  * Returns the *effective* display zone: `preferences.timezone` if set, else
  * `browserTimeZone()` (design.md §3 A (a)). Every formatter in this module
  * that renders an absolute time uses this.
@@ -398,6 +410,37 @@ export function formatInstant(iso: string, style: InstantStyle = 'datetime'): st
 export function formatInstantWithZone(iso: string, style: InstantStyle = 'datetime-full'): string {
   const formatted = formatInstant(iso, style);
   return formatted ? `${formatted} (${zoneLabel()})` : '';
+}
+
+const UTC_MONTHS_SHORT = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+] as const;
+
+/**
+ * Formats an ISO instant as a compact UTC timestamp for tooltips
+ * (e.g. `"Nov 25, 2026, 04:17 UTC"`). Returns `''` on empty or unparsable input.
+ */
+export function formatUtcInstant(iso: string | undefined | null): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const mon = UTC_MONTHS_SHORT[d.getUTCMonth()];
+  const day = d.getUTCDate();
+  const year = d.getUTCFullYear();
+  const hh = String(d.getUTCHours()).padStart(2, '0');
+  const mm = String(d.getUTCMinutes()).padStart(2, '0');
+  return `${mon} ${day}, ${year}, ${hh}:${mm} UTC`;
 }
 
 // ---------------------------------------------------------------------------

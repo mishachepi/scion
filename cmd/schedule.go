@@ -35,7 +35,15 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const defaultExecTimeoutSeconds = 60
+const (
+	defaultExecTimeoutSeconds     = 60
+	defaultScheduleRunWaitTimeout = 2 * time.Minute
+)
+
+var (
+	scheduleRunInitialPollDelay = 250 * time.Millisecond
+	scheduleRunPollInterval     = 500 * time.Millisecond
+)
 
 // Schedule command flags
 var (
@@ -53,6 +61,8 @@ var (
 	scheduleCron          string
 	scheduleTimeZone      string
 	scheduleListType      string // "events", "recurring", "all"
+	scheduleListLimit     = 50
+	scheduleListAll       bool
 )
 
 // scheduleCmd is the top-level command group for schedule management.
@@ -167,6 +177,20 @@ var scheduleResumeCmd = &cobra.Command{
 	Short: "Resume a paused recurring schedule",
 	Args:  cobra.ExactArgs(1),
 	RunE:  runScheduleResume,
+}
+
+// scheduleRunCmd triggers a recurring schedule once immediately.
+var scheduleRunCmd = &cobra.Command{
+	Use:   "run <id>",
+	Short: "Trigger a recurring schedule immediately",
+	Long: `Trigger a recurring schedule once immediately without changing its cron timing or status.
+
+Records a manual run in the schedule's execution history under the caller's live
+authority. For exec schedules, waits for the run to complete and prints its status
+and, when output capture is enabled and the caller has attach permission, the
+captured output.`,
+	Args: cobra.ExactArgs(1),
+	RunE: runScheduleRun,
 }
 
 // scheduleDeleteCmd deletes a recurring schedule.
@@ -322,6 +346,10 @@ func resolveScheduleID(ctx context.Context, hubCtx *HubContext, projectID, prefi
 }
 
 func scheduleHubContext() (*HubContext, string, context.Context, context.CancelFunc, error) {
+	return scheduleHubContextWithTimeout(defaultListTimeout)
+}
+
+func scheduleHubContextWithTimeout(timeout time.Duration) (*HubContext, string, context.Context, context.CancelFunc, error) {
 	hubCtx, err := requireHub(projectPath)
 	if err != nil {
 		return nil, "", nil, nil, err
@@ -335,12 +363,20 @@ func scheduleHubContext() (*HubContext, string, context.Context, context.CancelF
 		return nil, "", nil, nil, wrapHubError(err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	return hubCtx, projectID, ctx, cancel, nil
 }
 
 func runScheduleList(cmd *cobra.Command, args []string) error {
-	hubCtx, projectID, ctx, cancel, err := scheduleHubContext()
+	if err := validateListLimitFlags(cmd, scheduleListLimit, scheduleListAll, "limit", "all"); err != nil {
+		return err
+	}
+
+	timeout := defaultListTimeout
+	if scheduleListAll {
+		timeout = allPagesTimeout
+	}
+	hubCtx, projectID, ctx, cancel, err := scheduleHubContextWithTimeout(timeout)
 	if err != nil {
 		return err
 	}
@@ -353,59 +389,147 @@ func scheduleListViaHub(ctx context.Context, hubCtx *HubContext, projectID strin
 	showEvents := scheduleListType == "" || scheduleListType == "all" || scheduleListType == "events"
 	showRecurring := scheduleListType == "" || scheduleListType == "all" || scheduleListType == "recurring"
 
+	limit := scheduleListLimit
+	if !scheduleListAll && limit <= 0 {
+		limit = 50
+	}
+
+	type scheduleEventsListJSON struct {
+		*hubclient.ListScheduledEventsResponse
+		Truncated bool `json:"truncated"`
+	}
+	type schedulesListJSON struct {
+		*hubclient.ListSchedulesResponse
+		Truncated bool `json:"truncated"`
+	}
 	type listOutput struct {
-		Scope     string                                 `json:"scope,omitempty"`
-		Events    *hubclient.ListScheduledEventsResponse `json:"events,omitempty"`
-		Schedules *hubclient.ListSchedulesResponse       `json:"schedules,omitempty"`
+		Scope     string                  `json:"scope,omitempty"`
+		Events    *scheduleEventsListJSON `json:"events,omitempty"`
+		Schedules *schedulesListJSON      `json:"schedules,omitempty"`
 	}
 	output := listOutput{}
 
-	if showEvents {
-		opts := &hubclient.ListScheduledEventsOptions{}
-		if scheduleStatus != "" {
-			opts.Status = scheduleStatus
-		}
-		if scheduleType != "" {
-			opts.EventType = scheduleType
-		}
+	var (
+		eventsResp    *hubclient.ListScheduledEventsResponse
+		schedulesResp *hubclient.ListSchedulesResponse
+		eventsRes     listPageResult[hubclient.ScheduledEvent]
+		schedulesRes  listPageResult[hubclient.Schedule]
+	)
 
-		resp, err := hubCtx.Client.ScheduledEvents(projectID).List(ctx, opts)
+	if showEvents {
+		var scope string
+		var serverTime time.Time
+		var err error
+		eventsRes, err = fetchListPages(ctx, limit, scheduleListAll, 200, func(ctx context.Context, pageLimit int, cursor string) ([]hubclient.ScheduledEvent, string, int, error) {
+			opts := &hubclient.ListScheduledEventsOptions{
+				Page: apiclient.PageOptions{
+					Limit:  pageLimit,
+					Cursor: cursor,
+				},
+			}
+			if scheduleStatus != "" {
+				opts.Status = scheduleStatus
+			}
+			if scheduleType != "" {
+				opts.EventType = scheduleType
+			}
+			resp, err := hubCtx.Client.ScheduledEvents(projectID).List(ctx, opts)
+			if err != nil {
+				return nil, "", 0, err
+			}
+			if resp.Scope != "" {
+				scope = resp.Scope
+			}
+			if !resp.ServerTime.IsZero() {
+				serverTime = resp.ServerTime
+			}
+			return resp.Events, resp.NextCursor, resp.TotalCount, nil
+		})
 		if err != nil {
 			return wrapHubError(fmt.Errorf("failed to list scheduled events: %w", err))
 		}
-		output.Events = resp
+		eventsResp = &hubclient.ListScheduledEventsResponse{
+			Scope:      scope,
+			Events:     eventsRes.Items,
+			NextCursor: eventsRes.NextCursor,
+			TotalCount: eventsRes.TotalCount,
+			ServerTime: serverTime,
+		}
+		output.Events = &scheduleEventsListJSON{
+			ListScheduledEventsResponse: eventsResp,
+			Truncated:                   eventsRes.Truncated,
+		}
 	}
 
 	if showRecurring {
-		opts := &hubclient.ListSchedulesOptions{}
-		if scheduleStatus != "" {
-			opts.Status = scheduleStatus
-		}
-
-		resp, err := hubCtx.Client.Schedules(projectID).List(ctx, opts)
+		var scope string
+		var serverTime time.Time
+		var err error
+		schedulesRes, err = fetchListPages(ctx, limit, scheduleListAll, 200, func(ctx context.Context, pageLimit int, cursor string) ([]hubclient.Schedule, string, int, error) {
+			opts := &hubclient.ListSchedulesOptions{
+				Page: apiclient.PageOptions{
+					Limit:  pageLimit,
+					Cursor: cursor,
+				},
+			}
+			if scheduleStatus != "" {
+				opts.Status = scheduleStatus
+			}
+			resp, err := hubCtx.Client.Schedules(projectID).List(ctx, opts)
+			if err != nil {
+				return nil, "", 0, err
+			}
+			if resp.Scope != "" {
+				scope = resp.Scope
+			}
+			if !resp.ServerTime.IsZero() {
+				serverTime = resp.ServerTime
+			}
+			return resp.Schedules, resp.NextCursor, resp.TotalCount, nil
+		})
 		if err != nil {
 			return wrapHubError(fmt.Errorf("failed to list recurring schedules: %w", err))
 		}
-		output.Schedules = resp
+		schedulesResp = &hubclient.ListSchedulesResponse{
+			Scope:      scope,
+			Schedules:  schedulesRes.Items,
+			NextCursor: schedulesRes.NextCursor,
+			TotalCount: schedulesRes.TotalCount,
+			ServerTime: serverTime,
+		}
+		output.Schedules = &schedulesListJSON{
+			ListSchedulesResponse: schedulesResp,
+			Truncated:             schedulesRes.Truncated,
+		}
 	}
 
-	callerScoped := isCallerScopedScheduleView(hubCtx, output.Events, output.Schedules)
+	callerScoped := isCallerScopedScheduleView(hubCtx, eventsResp, schedulesResp)
 	if callerScoped {
 		output.Scope = hubclient.ScheduleListScopeCaller
 	}
 
-	if isJSONOutput() {
-		return outputJSON(output)
+	emitNotices := func() {
+		printListTruncationNotice(os.Stderr, len(eventsRes.Items), eventsRes.TotalCount, eventsRes.Truncated, "scheduled events", "limit", "all")
+		printListTruncationNotice(os.Stderr, len(schedulesRes.Items), schedulesRes.TotalCount, schedulesRes.Truncated, "recurring schedules", "limit", "all")
 	}
 
-	hasEvents := showEvents && output.Events != nil && len(output.Events.Events) > 0
-	hasSchedules := showRecurring && output.Schedules != nil && len(output.Schedules.Schedules) > 0
+	if isJSONOutput() {
+		if err := outputJSON(output); err != nil {
+			return err
+		}
+		emitNotices()
+		return nil
+	}
+
+	hasEvents := showEvents && eventsResp != nil && len(eventsResp.Events) > 0
+	hasSchedules := showRecurring && schedulesResp != nil && len(schedulesResp.Schedules) > 0
 	if !hasEvents && !hasSchedules {
 		if callerScoped {
 			fmt.Println("No scheduled events or recurring schedules held by this agent (other project schedules are hidden).")
 		} else {
 			fmt.Println("No scheduled events or recurring schedules found.")
 		}
+		emitNotices()
 		return nil
 	}
 
@@ -418,7 +542,7 @@ func scheduleListViaHub(ctx context.Context, hubCtx *HubContext, projectID strin
 
 	// Print one-shot events
 	if hasEvents {
-		events := output.Events.Events
+		events := eventsResp.Events
 		fmt.Printf("SCHEDULED EVENTS (one-shot)\n")
 		w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 		_, _ = fmt.Fprintln(w, "ID\tTYPE\tSTATUS\tFIRE AT\tCREATED")
@@ -437,7 +561,7 @@ func scheduleListViaHub(ctx context.Context, hubCtx *HubContext, projectID strin
 
 	// Print recurring schedules
 	if hasSchedules {
-		schedules := output.Schedules.Schedules
+		schedules := schedulesResp.Schedules
 		if printed {
 			fmt.Println()
 		}
@@ -458,6 +582,7 @@ func scheduleListViaHub(ctx context.Context, hubCtx *HubContext, projectID strin
 		_ = w.Flush()
 	}
 
+	emitNotices()
 	return nil
 }
 
@@ -747,6 +872,10 @@ func writeExecOutput(out *hubclient.ExecOutput) error {
 	if isJSONOutput() {
 		return outputJSON(out)
 	}
+	return writeExecOutputText(out)
+}
+
+func writeExecOutputText(out *hubclient.ExecOutput) error {
 	if len(out.Output) == 0 {
 		if out.OutputStatus != "" {
 			fmt.Printf("No captured output (status: %s).\n", out.OutputStatus)
@@ -1196,6 +1325,186 @@ func runScheduleResume(cmd *cobra.Command, args []string) error {
 	})
 }
 
+func runScheduleRun(cmd *cobra.Command, args []string) error {
+	scheduleID := args[0]
+
+	hubCtx, err := requireHub(projectPath)
+	if err != nil {
+		return err
+	}
+	if !isJSONOutput() {
+		PrintUsingHub(hubCtx.Endpoint)
+	}
+
+	projectID, err := GetProjectID(hubCtx)
+	if err != nil {
+		return wrapHubError(err)
+	}
+
+	return scheduleRunViaHub(context.Background(), hubCtx, projectID, scheduleID)
+}
+
+func isExecRunTerminal(evt *hubclient.ScheduledEvent) bool {
+	if evt == nil {
+		return true
+	}
+	if evt.ExecSummary != nil {
+		switch evt.ExecSummary.Outcome {
+		case "ok", "nonzero", "timeout", "skipped", "error", "abandoned":
+			return true
+		}
+	}
+	switch evt.Status {
+	case "failed", "skipped", "cancelled", "expired":
+		return true
+	}
+	return false
+}
+
+func scheduleRunWaitTimeout(evt *hubclient.ScheduledEvent) time.Duration {
+	timeout := defaultScheduleRunWaitTimeout
+	if evt == nil || evt.EventType != "exec" || evt.Payload == "" {
+		return timeout
+	}
+	var p execPayloadView
+	if err := json.Unmarshal([]byte(evt.Payload), &p); err == nil && p.TimeoutSeconds > 0 {
+		candidate := time.Duration(p.TimeoutSeconds)*time.Second + 30*time.Second
+		if candidate > timeout {
+			timeout = candidate
+		}
+	}
+	return timeout
+}
+
+func pollExecScheduledEvent(ctx context.Context, hubCtx *HubContext, projectID string, initial *hubclient.ScheduledEvent) (*hubclient.ScheduledEvent, bool, error) {
+	latest := initial
+	delay := scheduleRunInitialPollDelay
+	for {
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return latest, true, nil
+			}
+			return latest, false, ctx.Err()
+		case <-timer.C:
+		}
+		delay = scheduleRunPollInterval
+
+		refreshed, err := hubCtx.Client.ScheduledEvents(projectID).Get(ctx, latest.ID)
+		if err != nil {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return latest, true, nil
+			}
+			return latest, false, err
+		}
+		latest = refreshed
+		if isExecRunTerminal(latest) {
+			return latest, false, nil
+		}
+	}
+}
+
+type scheduleRunJSON struct {
+	*hubclient.ScheduledEvent
+	ExecOutput      *hubclient.ExecOutput `json:"execOutput,omitempty"`
+	ExecOutputError string                `json:"execOutputError,omitempty"`
+	TimedOut        bool                  `json:"timedOut,omitempty"`
+}
+
+func scheduleRunViaHub(ctx context.Context, hubCtx *HubContext, projectID, scheduleID string) error {
+	reqCtx, cancelReq := context.WithTimeout(ctx, defaultListTimeout)
+	defer cancelReq()
+
+	fullID, _, err := resolveScheduleID(reqCtx, hubCtx, projectID, scheduleID, "schedule")
+	if err != nil {
+		return err
+	}
+
+	evt, err := hubCtx.Client.Schedules(projectID).Run(reqCtx, fullID)
+	if err != nil {
+		return wrapScheduleHubError(hubCtx, fmt.Errorf("failed to run schedule: %w", err))
+	}
+
+	timedOut := false
+	if evt.EventType == "exec" && !isExecRunTerminal(evt) {
+		pollCtx, cancelPoll := context.WithTimeout(ctx, scheduleRunWaitTimeout(evt))
+		defer cancelPoll()
+
+		var pollErr error
+		evt, timedOut, pollErr = pollExecScheduledEvent(pollCtx, hubCtx, projectID, evt)
+		if pollErr != nil {
+			return wrapScheduleHubError(hubCtx, fmt.Errorf("failed to check exec schedule run status: %w", pollErr))
+		}
+	}
+
+	var (
+		execOut       *hubclient.ExecOutput
+		execOutErrMsg string
+	)
+	if evt.EventType == "exec" && isExecRunTerminal(evt) &&
+		evt.ExecSummary != nil && evt.ExecSummary.CaptureMode != "" && evt.ExecSummary.CaptureMode != "none" {
+		outCtx, cancelOut := context.WithTimeout(ctx, defaultListTimeout)
+		defer cancelOut()
+
+		out, outErr := hubCtx.Client.ScheduledEvents(projectID).GetOutput(outCtx, evt.ID)
+		if outErr != nil {
+			if apiclient.IsForbiddenError(outErr) {
+				execOutErrMsg = "unavailable (requires attach permission on the target agent)"
+			} else {
+				execOutErrMsg = outErr.Error()
+			}
+		} else {
+			execOut = out
+		}
+	}
+
+	if isJSONOutput() {
+		return outputJSON(scheduleRunJSON{
+			ScheduledEvent:  evt,
+			ExecOutput:      execOut,
+			ExecOutputError: execOutErrMsg,
+			TimedOut:        timedOut,
+		})
+	}
+
+	fmt.Printf("Schedule %s run triggered.\n", fullID)
+	fmt.Printf("  Event ID:   %s\n", evt.ID)
+	fmt.Printf("  Type:       %s\n", evt.EventType)
+	fmt.Printf("  Status:     %s\n", evt.Status)
+	if evt.FiredAt != nil {
+		fmt.Printf("  Fired At:   %s\n", clitime.Format(*evt.FiredAt, clitime.Full))
+	}
+	if evt.Error != "" {
+		fmt.Printf("  Error:      %s\n", evt.Error)
+	}
+	if evt.ExecSummary != nil {
+		printEventExecSummary(evt.ExecSummary)
+	}
+	if timedOut {
+		fmt.Printf("  Note:       timed out waiting for exec run to complete; inspect with 'scion schedule get %s'\n", evt.ID)
+	}
+	if execOutErrMsg != "" {
+		fmt.Printf("  Captured:   %s\n", execOutErrMsg)
+	} else if execOut != nil {
+		if len(execOut.Output) == 0 {
+			if execOut.OutputStatus != "" {
+				fmt.Printf("No captured output (status: %s).\n", execOut.OutputStatus)
+			} else {
+				fmt.Println("No captured output.")
+			}
+		} else {
+			fmt.Println("\nCaptured Output:")
+			if err := writeExecOutputText(execOut); err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
+}
+
 func runScheduleDelete(cmd *cobra.Command, args []string) error {
 	scheduleID := args[0]
 
@@ -1356,6 +1665,7 @@ func init() {
 	scheduleCmd.AddCommand(scheduleCreateRecurringCmd)
 	scheduleCmd.AddCommand(schedulePauseCmd)
 	scheduleCmd.AddCommand(scheduleResumeCmd)
+	scheduleCmd.AddCommand(scheduleRunCmd)
 	scheduleCmd.AddCommand(scheduleDeleteCmd)
 	scheduleCmd.AddCommand(scheduleHistoryCmd)
 
@@ -1363,6 +1673,8 @@ func init() {
 	scheduleListCmd.Flags().StringVar(&scheduleStatus, "status", "", "Filter by status (pending, firing, fired, skipped, cancelled, expired, failed, active, paused)")
 	scheduleListCmd.Flags().StringVar(&scheduleType, "type", "", "Filter by event type (message, dispatch_agent, exec)")
 	scheduleListCmd.Flags().StringVar(&scheduleListType, "show", "", "Filter by resource type: events, recurring, or all (default: all)")
+	scheduleListCmd.Flags().IntVar(&scheduleListLimit, "limit", 50, "Maximum number of events and schedules to show per section")
+	scheduleListCmd.Flags().BoolVar(&scheduleListAll, "all", false, "Return all events and schedules without a limit")
 
 	// Create one-shot flags
 	registerScheduleCreateFlags(scheduleCreateCmd)

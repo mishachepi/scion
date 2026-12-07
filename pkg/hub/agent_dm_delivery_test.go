@@ -558,7 +558,7 @@ func TestDelivery_AutoWakeMentionDispatchTimeout_FinalizedFailed(t *testing.T) {
 	}
 
 	item := srv.agentDMAutoWakeItem(in, storeMsg, sm, sm)
-	item.deliver(ctx, target)
+	item.deliver(ctx, target, false)
 
 	got, err := s.GetMessage(ctx, storeMsg.ID)
 	require.NoError(t, err)
@@ -660,7 +660,7 @@ func TestDelivery_AutoWakeMentionAmbiguousDispatch_NotifiesSenderOnce(t *testing
 			}
 
 			item := srv.agentDMAutoWakeItem(in, storeMsg, sm, sm)
-			item.deliver(ctx, target)
+			item.deliver(ctx, target, false)
 
 			got, err := s.GetMessage(ctx, storeMsg.ID)
 			require.NoError(t, err)
@@ -749,7 +749,7 @@ func TestDelivery_AutoWakeMentionAmbiguousDispatch_NotifiesSenderOnce(t *testing
 		}
 
 		item := srv.agentDMAutoWakeItem(in, storeMsg, sm, sm)
-		item.deliver(ctx, target)
+		item.deliver(ctx, target, false)
 
 		got, err := s.GetMessage(ctx, storeMsg.ID)
 		require.NoError(t, err)
@@ -801,7 +801,7 @@ func TestDelivery_AutoWakeMentionAmbiguousDispatch_NotifiesSenderOnce(t *testing
 		}
 
 		item := srv.agentDMAutoWakeItem(in, storeMsg, sm, sm)
-		item.deliver(ctx, target)
+		item.deliver(ctx, target, false)
 
 		got, err := s.GetMessage(ctx, storeMsg.ID)
 		require.NoError(t, err)
@@ -1040,12 +1040,7 @@ func TestDelivery_DelegatedSendShuttingDown_RefusesBeforePersistence(t *testing.
 	require.NoError(t, err)
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/agents/"+target.ID+"/message", bytes.NewReader(bodyBytes))
 	req.Header.Set("Content-Type", "application/json")
-	delegated := &DelegatedAgentIdentity{
-		agentID:           sender.ID,
-		agentProjectID:    sender.ProjectID,
-		authorizingUserID: target.Ancestry[0],
-		grantID:           tid("delegated-shutdown-grant"),
-	}
+	delegated := newTestDelegatedAgentIdentity(sender.ID, sender.ProjectID, target.Ancestry[0], tid("delegated-shutdown-grant"))
 	req = req.WithContext(contextWithIdentity(req.Context(), delegated))
 	rec := httptest.NewRecorder()
 
@@ -1068,6 +1063,7 @@ func TestDelivery_ShuttingDownDuringWake_RefusesBeforePersistence(t *testing.T) 
 	// Grant owner role so sender is permitted to wake target, and suspend target.
 	target.Phase = "suspended"
 	require.NoError(t, s.UpdateAgent(ctx, target))
+	require.NoError(t, s.UpdateAgentStatus(ctx, target.ID, store.AgentStatusUpdate{Phase: "suspended"}))
 	ownerID := target.Ancestry[0]
 	userCtx := contextWithIdentity(ctx, NewAuthenticatedUser(ownerID, "delivery-owner@test.example", "Owner", "member", "cli"))
 	in := deliveryDMInput(sender, target, "shutting-down-after-wake")
@@ -1082,6 +1078,7 @@ func TestDelivery_ShuttingDownDuringWake_RefusesBeforePersistence(t *testing.T) 
 		target.Phase = "running"
 		target.Activity = "idle"
 		_ = s.UpdateAgent(ctx, target)
+		_ = s.UpdateAgentStatus(ctx, target.ID, store.AgentStatusUpdate{Phase: "running", Activity: "idle"})
 		srv.BeginShutdown()
 	}
 

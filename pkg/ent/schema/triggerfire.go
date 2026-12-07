@@ -58,8 +58,16 @@ func (TriggerFire) Fields() []ent.Field {
 		field.String("action_type").
 			NotEmpty().
 			Immutable(),
+		field.Int("action_index").
+			Default(0).
+			Immutable(),
 		field.String("status").
 			Default("firing"),
+		field.String("rate_decision").
+			Default("").
+			MaxLen(16),
+		field.Bool("counter_flushed").
+			Default(false),
 		field.String("error").
 			Optional(),
 		field.String("result_ref").
@@ -76,6 +84,11 @@ func (TriggerFire) Fields() []ent.Field {
 		field.UUID("target_agent_id", uuid.UUID{}).
 			Optional().
 			Nillable(),
+		field.Time("wait_until").
+			Optional().
+			Nillable(),
+		field.Int("attempts").
+			Default(0),
 		field.String("executor_kind").
 			Default(""),
 		field.String("executor_id").
@@ -89,6 +102,9 @@ func (TriggerFire) Fields() []ent.Field {
 			Nillable(),
 		field.Time("started_at").
 			Immutable(),
+		field.Time("delivery_started_at").
+			Optional().
+			Nillable(),
 		field.Time("finished_at").
 			Optional().
 			Nillable(),
@@ -111,11 +127,12 @@ func (TriggerFire) Edges() []ent.Edge {
 func (TriggerFire) Indexes() []ent.Index {
 	return []ent.Index{
 		index.Fields("trigger_id", "created"),
-		index.Fields("event_id", "trigger_id").
+		index.Fields("event_id", "trigger_id", "action_index").
 			Unique(),
-		index.Fields("trigger_id", "subject", "status"),
+		index.Fields("trigger_id", "action_index", "subject", "status"),
 		index.Fields("status", "lease_until"),
 		index.Fields("target_agent_id", "status"),
+		index.Fields("project_id", "status"),
 		index.Fields("result_ref"),
 	}
 }

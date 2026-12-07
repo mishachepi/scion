@@ -54,7 +54,19 @@ import {
 import { apiFetch, extractApiError } from '../../client/api.js';
 import { projectDisplayName } from '../../client/project-label.js';
 import { getPublicSettings, invalidatePublicSettings } from '../../client/server-feature-flags.js';
+import {
+  getUploadLimits,
+  legacyWorkspaceMaxFileSize,
+  validateWorkspaceUploadFiles,
+} from '../../client/upload-limits.js';
+import {
+  UploadCancelledError,
+  UploadHttpError,
+  uploadWorkspaceFiles,
+  type WorkspaceUploadEntry,
+} from '../../client/chunked-upload.js';
 import { dispatchPageTitle } from '../../client/page-title.js';
+import { dragAxis, wheelNotches } from '../../shared/terminal-wheel.js';
 import type { TerminalAgentMetadata } from '../../client/terminal-metadata.js';
 import '../shared/breadcrumb.js';
 import type { Crumb } from '../shared/breadcrumb.js';
@@ -62,12 +74,29 @@ import '../shared/status-badge.js';
 import { showToast } from '../../utils/toast.js';
 import { copyToClipboard, copyWithToast } from '../../utils/clipboard.js';
 import { buildAgentDMKey, chatConversationPath } from '../../client/chat-routes.js';
-import { isFeatureEnabled } from '../../utils/feature-flags.js';
+import {
+  FEATURE_FLAGS_CHANGED_EVENT,
+  isFeatureEnabled,
+  TERMINAL_KEY_BAR_FLAG,
+} from '../../utils/feature-flags.js';
 import {
   TERMINAL_DRAG_MIME,
   TERMINAL_PANE_DIALOG_OPEN_EVENT,
+  TERMINAL_PANE_MENU_EVENT,
 } from '../../client/terminal-workspace-events.js';
 import { navigateTo } from '../../client/navigation.js';
+import { TouchPrimaryController } from '../../utils/input-modality.js';
+import { deepActiveElement } from '../shared/deep-active-element.js';
+import {
+  applyModifiers,
+  barKeySequence,
+  consumeModifier,
+  nextModifierState,
+  type ModifierState,
+  type Modifiers,
+  type TerminalBarKey,
+} from './terminal-keys.js';
+import { detectTmuxCopyMode } from './tmux-copy-mode.js';
 
 /**
  * Reads the clipboard text for a paste, resolving `null` instead of throwing
@@ -96,6 +125,53 @@ type TmuxWindow = 'agent' | 'shell';
 /** Where captured harness credentials are stored. */
 type CaptureAuthScope = 'project' | 'user';
 
+/** localStorage key: 'true' while the user has hidden the touch key bar. */
+export const KEY_BAR_HIDDEN_STORAGE_KEY = 'scion-terminal-key-bar-hidden';
+
+/** `<input>` types that do not open a text keyboard when focused. */
+const NON_TEXT_INPUT_TYPES = new Set([
+  'button',
+  'checkbox',
+  'color',
+  'file',
+  'hidden',
+  'image',
+  'radio',
+  'range',
+  'reset',
+  'submit',
+]);
+
+/**
+ * Keys on the touch key bar, in order: the common ones first, the rest
+ * scroll. Each accessible name starts with the visible text, so a voice
+ * control user can say what they see.
+ */
+const KEY_BAR_KEYS: ReadonlyArray<
+  { label: string; aria: string } & (
+    | { key: TerminalBarKey }
+    | { char: string }
+    | { modifier: 'ctrl' | 'alt' }
+  )
+> = [
+  { label: 'Esc', aria: 'Esc (Escape)', key: 'escape' },
+  { label: 'Tab', aria: 'Tab', key: 'tab' },
+  { label: '⇧Tab', aria: 'Shift Tab', key: 'backtab' },
+  { label: 'Ctrl', aria: 'Ctrl (Control)', modifier: 'ctrl' },
+  { label: 'Alt', aria: 'Alt', modifier: 'alt' },
+  { label: '←', aria: 'Left arrow', key: 'left' },
+  { label: '↑', aria: 'Up arrow', key: 'up' },
+  { label: '↓', aria: 'Down arrow', key: 'down' },
+  { label: '→', aria: 'Right arrow', key: 'right' },
+  { label: 'Home', aria: 'Home', key: 'home' },
+  { label: 'End', aria: 'End', key: 'end' },
+  { label: 'PgUp', aria: 'PgUp (Page up)', key: 'pageup' },
+  { label: 'PgDn', aria: 'PgDn (Page down)', key: 'pagedown' },
+  { label: '|', aria: '| (pipe)', char: '|' },
+  { label: '~', aria: '~ (tilde)', char: '~' },
+  { label: '/', aria: '/ (slash)', char: '/' },
+];
+
 // The terminal viewport stays dark in both app themes: it renders TUI output
 // that is generally authored against a dark background. The viewport wrapper
 // and the xterm theme share these so they cannot drift apart.
@@ -122,6 +198,17 @@ export class ScionTerminalPane extends LitElement {
    * show as icon-only links (ptone/scion#4324).
    */
   @state() compactHeader = false;
+
+  /**
+   * Set by the workspace root on a phone-width viewport, where the terminal
+   * takes the screen: the header leads with a menu button (the terminal
+   * list, in a drawer), keeps the agent name, the agent/shell switch and the
+   * connection state, and moves every other action into a "More" menu.
+   */
+  @state() phoneChrome = false;
+
+  /** Set by the workspace root while its phone drawer is open (the menu button's aria-expanded). */
+  @state() drawerOpen = false;
 
   private registry: TerminalSessionRegistry | null = null;
   private disposed = false;
@@ -214,6 +301,9 @@ export class ScionTerminalPane extends LitElement {
   @state()
   private captureAuthScopeDialogOpen = false;
 
+  @state()
+  private helpDialogOpen = false;
+
   /** Remembers the scope chosen in the scope dialog so force-update reuses it. */
   @state()
   private captureAuthSelectedScope: CaptureAuthScope = 'project';
@@ -253,6 +343,17 @@ export class ScionTerminalPane extends LitElement {
   @state() private isDragOver = false;
   @state() private isUploading = false;
   @state() private uploadStatus = ''; // progress/error message in overlay
+  private _uploadAbortController: AbortController | null = null;
+
+  /** True while tmux copy-mode is detected on the active terminal buffer. */
+  @state() private inCopyMode = false;
+
+  // --- Touch key bar state ---
+  /** The key bar shows only where the primary pointer is touch; see input-modality.ts. */
+  private touchPrimary = new TouchPrimaryController(this);
+  @state() private keyBarHidden = false;
+  @state() private ctrlState: ModifierState = 'off';
+  @state() private altState: ModifierState = 'off';
 
   private terminal: Terminal | null = null;
   private terminalStyle: HTMLStyleElement | null = null;
@@ -288,6 +389,9 @@ export class ScionTerminalPane extends LitElement {
   private _errorTimer: ReturnType<typeof setTimeout> | null = null;
   private _windowDragOver: ((e: DragEvent) => void) | null = null;
   private _windowDrop: ((e: DragEvent) => void) | null = null;
+  /** Aborts the touch-scroll listeners installed on the xterm element. */
+  private _touchScrollAbort: AbortController | null = null;
+  private _writeParsedDisposable: { dispose(): void } | null = null;
 
   // Theme: the pane chrome (toolbar, buttons, dialogs, loading/error states)
   // follows the app theme through --scion-* tokens. The terminal viewport and
@@ -308,6 +412,14 @@ export class ScionTerminalPane extends LitElement {
       display: none;
     }
 
+    .toolbar-container {
+      position: relative;
+      z-index: 20;
+      flex-shrink: 0;
+      container-type: inline-size;
+      container-name: terminal-toolbar;
+    }
+
     .toolbar {
       display: flex;
       align-items: center;
@@ -317,6 +429,76 @@ export class ScionTerminalPane extends LitElement {
       border-bottom: 1px solid var(--scion-border, #e2e8f0);
       flex-shrink: 0;
       min-height: 40px;
+      box-sizing: border-box;
+    }
+
+    .toolbar-tail {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.75rem;
+      flex-shrink: 0;
+    }
+
+    .toolbar-status-badge {
+      display: inline-flex;
+      align-items: center;
+      flex-shrink: 0;
+    }
+
+    .toolbar-overflow {
+      display: none;
+      flex-shrink: 0;
+    }
+
+    .toolbar-overflow sl-menu {
+      --sl-panel-background-color: var(--scion-surface-raised, #ffffff);
+      --sl-panel-border-color: var(--scion-border, #e2e8f0);
+      min-width: 180px;
+    }
+
+    .toolbar-overflow-agent-label {
+      max-width: 220px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    @container terminal-toolbar (max-width: 520px) {
+      .toolbar {
+        gap: 0.375rem;
+        padding: 0.375rem 0.5rem;
+      }
+
+      .toolbar .separator,
+      .toolbar:not(.phone) .agent-name,
+      .toolbar .pane-action-btn:not(.toolbar-overflow-btn):not(.menu-btn),
+      .toolbar .spacer,
+      .toolbar .port-btn,
+      .toolbar .port-dropdown,
+      .toolbar .capture-auth-btn,
+      .toolbar .reconnect-btn,
+      .toolbar .status-label {
+        display: none;
+      }
+
+      .toolbar .toggle-group button {
+        width: 36px;
+      }
+
+      .toolbar .toolbar-tail {
+        margin-left: auto;
+        gap: 0.375rem;
+      }
+
+      .toolbar .toolbar-overflow {
+        display: inline-flex;
+      }
+    }
+
+    @container terminal-toolbar (max-width: 360px) {
+      .toolbar .toolbar-status-badge {
+        display: none;
+      }
     }
 
     .back-link {
@@ -388,6 +570,49 @@ export class ScionTerminalPane extends LitElement {
 
     .spacer {
       flex: 1;
+    }
+
+    /* Phone header (phoneChrome): one tight row that clears safe-area insets
+       (since <scion-header> lives inside the phone drawer) and moves secondary
+       actions into .toolbar-overflow across all narrow widths (<= 760px). */
+    .toolbar.phone {
+      gap: 0.375rem;
+      padding: calc(0.375rem + env(safe-area-inset-top, 0px))
+        max(0.5rem, env(safe-area-inset-right, 0px)) 0.375rem
+        max(0.5rem, env(safe-area-inset-left, 0px));
+      min-height: calc(40px + env(safe-area-inset-top, 0px));
+    }
+
+    .toolbar.phone .separator,
+    .toolbar.phone .pane-action-btn:not(.toolbar-overflow-btn):not(.menu-btn),
+    .toolbar.phone .spacer,
+    .toolbar.phone .port-btn,
+    .toolbar.phone .port-dropdown,
+    .toolbar.phone .capture-auth-btn,
+    .toolbar.phone .reconnect-btn,
+    .toolbar.phone .status-label {
+      display: none;
+    }
+
+    .toolbar.phone .agent-name {
+      min-width: 0;
+    }
+
+    .toolbar.phone .toggle-group button {
+      width: 36px;
+    }
+
+    .toolbar.phone .toolbar-tail {
+      margin-left: auto;
+      gap: 0.375rem;
+    }
+
+    .toolbar.phone .toolbar-overflow {
+      display: inline-flex;
+    }
+
+    .toolbar.phone .status-indicator {
+      flex-shrink: 0;
     }
 
     .status-indicator {
@@ -541,6 +766,72 @@ export class ScionTerminalPane extends LitElement {
     sl-dialog {
       --sl-panel-background-color: var(--scion-surface-raised, #ffffff);
       --sl-panel-border-color: var(--scion-border, #e2e8f0);
+    }
+
+    .terminal-help-dialog {
+      --width: 34rem;
+    }
+
+    .help-section {
+      margin-bottom: 1rem;
+    }
+
+    .help-section:last-child {
+      margin-bottom: 0;
+    }
+
+    .help-section h3 {
+      margin: 0 0 0.375rem;
+      font-size: var(--scion-font-size-sm, 0.875rem);
+      font-weight: 600;
+      color: var(--scion-text);
+    }
+
+    .help-section p {
+      margin: 0 0 0.375rem;
+      font-size: var(--scion-font-size-sm, 0.875rem);
+      line-height: 1.5;
+      color: var(--scion-text-secondary);
+    }
+
+    .help-section p:last-child {
+      margin-bottom: 0;
+    }
+
+    .help-list {
+      margin: 0;
+      padding: 0;
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 0.375rem;
+      font-size: var(--scion-font-size-sm, 0.875rem);
+      color: var(--scion-text-secondary);
+    }
+
+    .help-list li {
+      display: flex;
+      align-items: baseline;
+      gap: 0.5rem;
+      line-height: 1.45;
+    }
+
+    .help-keys {
+      flex-shrink: 0;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.25rem;
+      white-space: nowrap;
+    }
+
+    .terminal-help-dialog kbd {
+      font-family: var(--scion-font-mono);
+      font-size: var(--scion-font-size-xs, 0.75rem);
+      padding: 0.1rem 0.35rem;
+      border-radius: var(--scion-radius-sm);
+      background: var(--scion-bg-subtle);
+      border: 1px solid var(--scion-border);
+      color: var(--scion-text);
     }
 
     .terminal-wrapper {
@@ -731,6 +1022,53 @@ export class ScionTerminalPane extends LitElement {
 
     .drop-overlay sl-icon {
       font-size: 2rem;
+    }
+
+    .drop-overlay .upload-cancel-btn {
+      pointer-events: auto;
+    }
+
+    /* Floating jump-to-live pill shown while tmux copy-mode is active. */
+    .copy-mode-banner {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 0.75rem;
+      display: flex;
+      justify-content: center;
+      pointer-events: none;
+      z-index: 5;
+    }
+
+    .jump-to-live-btn {
+      pointer-events: auto;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.375rem;
+      padding: 0.375rem 0.75rem;
+      background: var(--scion-primary, #3b82f6);
+      color: var(--scion-primary-text, #ffffff);
+      border: 1px solid var(--scion-primary-hover, #2563eb);
+      border-radius: var(--scion-radius-full);
+      font-size: 0.8125rem;
+      font-weight: 500;
+      line-height: 1.25;
+      cursor: pointer;
+      box-shadow: var(--scion-shadow-md, 0 4px 6px -1px rgb(0 0 0 / 0.1));
+      transition: background 0.15s;
+    }
+
+    .jump-to-live-btn:hover {
+      background: var(--scion-primary-hover, #2563eb);
+    }
+
+    .jump-to-live-btn:focus-visible {
+      outline: 2px solid var(--scion-primary-text, #ffffff);
+      outline-offset: 2px;
+    }
+
+    .jump-to-live-btn sl-icon {
+      font-size: 0.875rem;
     }
 
     .loading-state,
@@ -994,7 +1332,90 @@ export class ScionTerminalPane extends LitElement {
     .port-dropdown-menu a:hover {
       background: var(--scion-badge-success-bg, #dcfce7);
     }
+
+    /* Touch key bar. It sits below the terminal in the pane's column, so it
+       stays just above the on-screen keyboard while client/viewport.ts
+       shrinks the app frame to the visible area. It scrolls sideways when
+       the keys do not fit; the bottom safe-area inset is dropped while the
+       keyboard is open (--scion-kb-open). */
+    .key-bar {
+      display: flex;
+      gap: 0.25rem;
+      padding: 0.25rem 0.25rem
+        calc(0.25rem + env(safe-area-inset-bottom, 0px) * (1 - var(--scion-kb-open, 0)));
+      background: var(--scion-bg-subtle, #f1f5f9);
+      border-top: 1px solid var(--scion-border, #e2e8f0);
+      flex-shrink: 0;
+      overflow-x: auto;
+      overscroll-behavior-x: contain;
+      touch-action: pan-x;
+      scrollbar-width: none;
+      -webkit-user-select: none;
+      user-select: none;
+    }
+
+    .key-bar::-webkit-scrollbar {
+      display: none;
+    }
+
+    .key-bar button {
+      flex: 0 0 auto;
+      min-width: 44px;
+      height: 44px;
+      padding: 0 0.5rem;
+      background: var(--scion-surface, #ffffff);
+      border: 1px solid var(--scion-border, #e2e8f0);
+      border-radius: var(--scion-radius-sm);
+      color: var(--scion-text, #1e293b);
+      font-family: var(--scion-font-mono, monospace);
+      font-size: 0.875rem;
+      cursor: pointer;
+      -webkit-tap-highlight-color: transparent;
+      -webkit-touch-callout: none;
+    }
+
+    .key-bar button.key-bar-toggle {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 44px;
+      padding: 0;
+      font-size: 1rem;
+    }
+
+    .key-bar button.key-bar-toggle[aria-expanded='true'] {
+      color: var(--scion-primary, #3b82f6);
+      border-color: var(--scion-primary, #3b82f6);
+    }
+
+    .key-bar button:active:not([aria-disabled='true']) {
+      background: var(--scion-badge-neutral-bg, #e2e8f0);
+    }
+
+    .key-bar button.armed {
+      color: var(--scion-badge-primary-text, #1e40af);
+      border-color: var(--scion-primary, #3b82f6);
+      background: var(--scion-badge-primary-bg, #dbeafe);
+    }
+
+    .key-bar button.locked {
+      color: var(--scion-primary-text, #ffffff);
+      border-color: var(--scion-primary, #3b82f6);
+      background: var(--scion-primary, #3b82f6);
+    }
+
+    .key-bar button[aria-disabled='true'] {
+      opacity: 0.4;
+      cursor: default;
+    }
   `;
+
+  protected override willUpdate(changed: PropertyValues): void {
+    super.willUpdate(changed);
+    // An armed modifier must not outlive the bar, whatever hid it: the
+    // toolbar toggle, or the touch query flipping (a trackpad attached).
+    if (!this.keyBarShown) this.clearKeyBarModifiers();
+  }
 
   override connectedCallback(): void {
     super.connectedCallback();
@@ -1012,6 +1433,8 @@ export class ScionTerminalPane extends LitElement {
     // browser tab is in the foreground), not just this pane's slot in the
     // workspace layout.
     document.addEventListener('visibilitychange', this._onDocumentVisibilityChange);
+    window.addEventListener(FEATURE_FLAGS_CHANGED_EVENT, this._onFeatureFlagsChanged);
+    this.readKeyBarHidden();
     this.updateFrontmost();
     void this.reveal();
   }
@@ -1022,6 +1445,7 @@ export class ScionTerminalPane extends LitElement {
     this.removeEventListener('focusin', this._onFocusIn);
     this.removeEventListener('focusout', this._onFocusOut);
     document.removeEventListener('visibilitychange', this._onDocumentVisibilityChange);
+    window.removeEventListener(FEATURE_FLAGS_CHANGED_EVENT, this._onFeatureFlagsChanged);
     this.session?.setFrontmost(false);
     this.removeWindowListeners();
     this.terminal?.blur();
@@ -1029,15 +1453,20 @@ export class ScionTerminalPane extends LitElement {
   }
 
   /**
-   * Announces each capture-auth dialog as it opens, with
+   * Announces each pane dialog as it opens, with
    * TERMINAL_PANE_DIALOG_OPEN_EVENT. The dialogs render already open, so
    * they fire no `sl-show` a surface outside the pane could observe.
    */
   protected override updated(changed: PropertyValues): void {
     super.updated(changed);
-    const opened = (key: 'captureAuthConflicts' | 'captureAuthScopeDialogOpen'): boolean =>
-      changed.has(key) && !changed.get(key) && Boolean(this[key]);
-    if (opened('captureAuthConflicts') || opened('captureAuthScopeDialogOpen')) {
+    const opened = (
+      key: 'captureAuthConflicts' | 'captureAuthScopeDialogOpen' | 'helpDialogOpen'
+    ): boolean => changed.has(key) && !changed.get(key) && Boolean(this[key]);
+    if (
+      opened('captureAuthConflicts') ||
+      opened('captureAuthScopeDialogOpen') ||
+      opened('helpDialogOpen')
+    ) {
       this.dispatchEvent(
         new CustomEvent(TERMINAL_PANE_DIALOG_OPEN_EVENT, { bubbles: true, composed: true })
       );
@@ -1046,7 +1475,14 @@ export class ScionTerminalPane extends LitElement {
 
   /** Recompute and push the combined frontmost signal. */
   private _onDocumentVisibilityChange = (): void => {
+    // A one-shot modifier armed before the user left must not hit the first
+    // key typed when they come back.
+    if (document.hidden) this.consumeKeyBarModifiers();
     this.updateFrontmost();
+  };
+
+  private _onFeatureFlagsChanged = (): void => {
+    this.requestUpdate();
   };
 
   private updateFrontmost(): void {
@@ -1144,12 +1580,21 @@ export class ScionTerminalPane extends LitElement {
     this.focus();
   }
 
+  /** Focuses the phone header's menu button (where a closed drawer returns focus). */
+  focusMenuButton(): void {
+    const button = this.renderRoot.querySelector<HTMLElement>('.menu-btn');
+    if (button) button.focus();
+    else this.focusTerminal();
+  }
+
   /** Presentation only. Output continues to be parsed by the same xterm. */
   setVisible(visible: boolean): void {
     this.hidden = !visible;
     this.inert = !visible;
     this._visible = visible;
     if (visible) {
+      // Another pane may have toggled the key bar while this one was hidden.
+      this.readKeyBarHidden();
       // Derive focus from actual DOM state, never assume it.
       // If the terminal or a descendant has focus, _focused is true.
       // Otherwise _focused stays false until a focusin event fires
@@ -1166,6 +1611,7 @@ export class ScionTerminalPane extends LitElement {
     } else {
       this._focused = false;
       delete this.dataset.focused;
+      this.clearKeyBarModifiers();
       this.terminal?.blur();
       this.cancelResize();
       // Navigating away cancels any in-flight resume wait and disarms
@@ -1231,6 +1677,7 @@ export class ScionTerminalPane extends LitElement {
     if (this.disposed) return;
     const newlyConnected = !this.connected && state.connection === 'connected';
     this.connected = state.connection === 'connected';
+    if (!this.connected) this.inCopyMode = false;
     this.error = this.metadataError ?? state.error;
     this.disconnectReason = state.disconnectReason;
     this.reconnectInProgress = this.ownedSession?.reconnecting ?? false;
@@ -1258,11 +1705,16 @@ export class ScionTerminalPane extends LitElement {
       this.resumeSawTransition = false;
     }
     if (newlyConnected) {
+      // A one-shot modifier armed before a drop must not hit the first key
+      // typed into the new session; a locked one stays.
+      if (this.wasConnected) this.consumeKeyBarModifiers();
       this.wasConnected = true;
       if (this.measurable()) {
         this.fitAddon?.fit();
         this.sendResize();
-        if (this.shouldAutoFocusTerminal()) this.terminal?.focus();
+        if (this.shouldAutoFocusTerminal()) {
+          this.terminal?.focus();
+        }
       }
     }
   }
@@ -1403,6 +1855,7 @@ export class ScionTerminalPane extends LitElement {
     this.terminal.open(container);
     const terminal = this.terminal;
     this.enableShiftSelectionOnMac();
+    this.enableTouchWheelScroll();
 
     // Detect active tmux window from OSC 7337 sequence sent by the broker
     // on connect. Format: \033]7337;tmuxwindow=<name>\007
@@ -1629,18 +2082,28 @@ export class ScionTerminalPane extends LitElement {
       return true;
     });
 
-    // Handle terminal input
+    // Handle terminal input. The key bar's sticky Ctrl/Alt apply to the next
+    // character typed on the on-screen keyboard.
     this.terminal.onData((data: string) => {
-      this.sendData(data);
+      this.sendData(this.applyKeyBarModifiers(data));
     });
 
     this.terminal.onBinary((data: string) => {
       this.sendData(data);
     });
 
+    this._writeParsedDisposable?.dispose();
+    this._writeParsedDisposable = this.terminal.onWriteParsed(() => {
+      if (!this.connected || this.disposed || !this.terminal) return;
+      this.inCopyMode = detectTmuxCopyMode(this.terminal) !== null;
+    });
+
     return {
       write: (bytes) => terminal.write(bytes),
-      reset: () => terminal.reset(),
+      reset: () => {
+        this.inCopyMode = false;
+        terminal.reset();
+      },
       size: () => ({ cols: terminal.cols, rows: terminal.rows }),
       dispose: () => {
         xtermStyle.remove();
@@ -1673,8 +2136,299 @@ export class ScionTerminalPane extends LitElement {
     };
   }
 
+  /**
+   * Turns a one-finger vertical drag into wheel events while the application
+   * has mouse reporting on (tmux with `mouse on`), so its scrollback can be
+   * reached on a device that has no wheel. xterm.js ignores touch while mouse
+   * reporting is on. With it off this does nothing and xterm.js scrolls its
+   * own viewport on touch, which has scrollback only on the normal screen: an
+   * application on the alternate screen that does not report the mouse (tmux
+   * with `mouse off`) does not scroll by touch.
+   *
+   * Only a vertical drag is taken. A horizontal one, a second finger and a
+   * pinch stay with the browser.
+   *
+   * The wheel events are dispatched on the xterm element, so xterm.js reports
+   * them itself: in the encoding the application asked for, and at the cell
+   * under the finger, so a split tmux window scrolls the pane that is touched.
+   *
+   * The listeners are bound to an AbortController that disposeTerminal()
+   * aborts, so they live as long as this pane's xterm element.
+   */
+  private enableTouchWheelScroll(): void {
+    const el = this.terminal?.element;
+    if (!el) return;
+    this._touchScrollAbort?.abort();
+    const abort = new AbortController();
+    this._touchScrollAbort = abort;
+    const { signal } = abort;
+
+    const mouseActive = (): boolean =>
+      !!this.terminal && this.terminal.modes.mouseTrackingMode !== 'none';
+    // One wheel notch per row of finger travel. How far a notch scrolls is
+    // up to the application: tmux's default copy-mode binding scrolls five
+    // lines for each, so its scrollback moves faster than the finger.
+    const rowHeight = (): number => Math.max(8, el.clientHeight / (this.terminal?.rows ?? 24));
+    // Stops the browser panning vertically on the next gesture; panning
+    // sideways and pinch-zoom still work.
+    const setTouchAction = (on: boolean): void => {
+      el.style.touchAction = on ? 'pan-x pinch-zoom' : '';
+    };
+
+    let startX = 0;
+    let startY = 0;
+    let lastY: number | null = null;
+    let carry = 0;
+    // Whether this gesture can still be, or is, a drag to translate.
+    let consuming = false;
+    // Set once the drag is known to be vertical (dragAxis).
+    let vertical = false;
+
+    el.addEventListener(
+      'touchstart',
+      (ev: TouchEvent): void => {
+        consuming = ev.touches.length === 1 && mouseActive();
+        // The browser reads touch-action when a gesture begins, so this
+        // applies to the next one; preventDefault below handles this one.
+        setTouchAction(consuming);
+        if (!consuming) return;
+        startX = ev.touches[0].clientX;
+        startY = lastY = ev.touches[0].clientY;
+        carry = 0;
+        vertical = false;
+      },
+      { passive: true, signal }
+    );
+
+    el.addEventListener(
+      'touchmove',
+      (ev: TouchEvent): void => {
+        if (!consuming || lastY === null) return;
+        // A second finger is a pinch-zoom, which belongs to the browser. The
+        // application can also turn mouse reporting off during a drag.
+        if (ev.touches.length !== 1 || !mouseActive()) {
+          consuming = false;
+          return;
+        }
+        const touch = ev.touches[0];
+        if (!vertical) {
+          // Browsers hold the first touchmove back until the finger has
+          // left a slop region, so this is normally decided on that move.
+          const axis = dragAxis(touch.clientX - startX, touch.clientY - startY);
+          if (axis === null) return;
+          if (axis === 'horizontal') {
+            consuming = false;
+            return;
+          }
+          vertical = true;
+        }
+        // Every move of a vertical drag, not only one that crosses a row, or
+        // the page moves under the finger. The first gesture after mouse
+        // reporting turns on can arrive with the browser's scroll already
+        // under way, and that move cannot be cancelled.
+        if (ev.cancelable) ev.preventDefault();
+
+        carry += lastY - touch.clientY;
+        lastY = touch.clientY;
+
+        const { notches, up, remainder } = wheelNotches(carry, rowHeight());
+        carry = remainder;
+        for (let i = 0; i < notches; i++) {
+          el.dispatchEvent(
+            new WheelEvent('wheel', {
+              deltaY: up ? -1 : 1,
+              deltaMode: WheelEvent.DOM_DELTA_LINE,
+              clientX: touch.clientX,
+              clientY: touch.clientY,
+              bubbles: true,
+              cancelable: true,
+            })
+          );
+        }
+      },
+      { passive: false, signal }
+    );
+
+    const end = (ev: TouchEvent): void => {
+      if (ev.touches.length > 0) return;
+      lastY = null;
+      carry = 0;
+      consuming = false;
+      setTouchAction(mouseActive());
+    };
+    el.addEventListener('touchend', end, { passive: true, signal });
+    el.addEventListener('touchcancel', end, { passive: true, signal });
+  }
+
   private sendData(data: string): void {
     this.session?.sendData(data);
+  }
+
+  // --- Touch key bar ---
+
+  private get keyBarAvailable(): boolean {
+    return this.touchPrimary.isTouch && isFeatureEnabled(TERMINAL_KEY_BAR_FLAG);
+  }
+
+  private get keyBarShown(): boolean {
+    return this.keyBarAvailable && !this.keyBarHidden;
+  }
+
+  private get keyBarModifiers(): Modifiers {
+    return { ctrl: this.ctrlState !== 'off', alt: this.altState !== 'off' };
+  }
+
+  private consumeKeyBarModifiers(): void {
+    this.ctrlState = consumeModifier(this.ctrlState);
+    this.altState = consumeModifier(this.altState);
+  }
+
+  private clearKeyBarModifiers(): void {
+    this.ctrlState = 'off';
+    this.altState = 'off';
+  }
+
+  private applyKeyBarModifiers(data: string): string {
+    if (!this.keyBarShown || !this.connected) return data;
+    const result = applyModifiers(data, this.keyBarModifiers);
+    if (result.consumed) this.consumeKeyBarModifiers();
+    return result.data;
+  }
+
+  /** Panes are retained, so this runs on connect and each time one is shown. */
+  private readKeyBarHidden(): void {
+    try {
+      this.keyBarHidden = localStorage.getItem(KEY_BAR_HIDDEN_STORAGE_KEY) === 'true';
+    } catch {
+      // localStorage may be unavailable (SecurityError in restricted contexts)
+    }
+  }
+
+  private toggleKeyBar(): void {
+    this.keyBarHidden = !this.keyBarHidden;
+    try {
+      if (this.keyBarHidden) localStorage.setItem(KEY_BAR_HIDDEN_STORAGE_KEY, 'true');
+      else localStorage.removeItem(KEY_BAR_HIDDEN_STORAGE_KEY);
+    } catch {
+      // localStorage may be unavailable (SecurityError in restricted contexts)
+    }
+  }
+
+  /**
+   * Keeps focus where it is (normally xterm's hidden textarea) when a bar
+   * key or the bar toggle is pressed, so the on-screen keyboard stays open.
+   * Focus moves on mousedown, which a tap also fires, so preventing it is
+   * enough and click still fires. Not pointerdown: preventing that cancels
+   * the tap's click in WebKit.
+   */
+  private keepFocus = (e: Event): void => {
+    e.preventDefault();
+  };
+
+  /**
+   * Sends a bar key through xterm's own input path (terminal.input fires
+   * onData exactly as a typed key does, and scrolls to the bottom and
+   * clears the selection like one). A named key carries its modifiers in
+   * its own sequence, and they are consumed before it is sent, so onData
+   * leaves it alone (a locked Ctrl has no code for Tab or Esc, and Alt is
+   * already in the sequence); a character key is typed and so picks them
+   * up in onData like an on-screen keyboard character.
+   */
+  private pressBarKey(entry: (typeof KEY_BAR_KEYS)[number]): void {
+    const terminal = this.terminal;
+    if (!terminal || !this.connected) return;
+    // A bar key acts on this pane, so when another pane's terminal or a
+    // text input has focus, the next typed key must land here instead (several
+    // panes can show at once). When nothing takes typed text the user closed
+    // the keyboard, e.g. to read with the arrows or PgUp, so it stays closed.
+    if (this.typingFocusIsElsewhere()) terminal.focus();
+    if ('modifier' in entry) {
+      if (entry.modifier === 'ctrl') this.ctrlState = nextModifierState(this.ctrlState);
+      else this.altState = nextModifierState(this.altState);
+      return;
+    }
+    if ('char' in entry) {
+      terminal.input(entry.char);
+      return;
+    }
+    const sequence = barKeySequence(
+      entry.key,
+      terminal.modes.applicationCursorKeysMode,
+      this.keyBarModifiers
+    );
+    this.consumeKeyBarModifiers();
+    terminal.input(sequence);
+  }
+
+  /**
+   * Whether an element outside this pane that takes typed text has focus:
+   * a textarea (another pane's xterm input is one), a text-entry input, or an
+   * editable element. A focused button, link, or non-text input (checkbox,
+   * radio, range, etc.) does not count: no keyboard is open.
+   */
+  private typingFocusIsElsewhere(): boolean {
+    const active = deepActiveElement();
+    if (!active || this.contains(active) || this.shadowRoot?.contains(active)) return false;
+    if (active.tagName === 'TEXTAREA' || (active as HTMLElement).isContentEditable === true) {
+      return true;
+    }
+    if (active.tagName === 'INPUT') {
+      const type = ((active as HTMLInputElement).type || 'text').toLowerCase();
+      return !NON_TEXT_INPUT_TYPES.has(type);
+    }
+    return false;
+  }
+
+  private renderKeyBar() {
+    if (!this.keyBarAvailable) return nothing;
+    if (this.keyBarHidden) {
+      return html`
+        <div class="key-bar collapsed" @mousedown=${this.keepFocus}>
+          <button
+            type="button"
+            class="key-bar-toggle"
+            title="Show terminal keys"
+            aria-label="Show terminal keys"
+            aria-expanded="false"
+            @click=${() => this.toggleKeyBar()}
+          >
+            <sl-icon name="keyboard"></sl-icon>
+          </button>
+        </div>
+      `;
+    }
+    return html`
+      <div class="key-bar" role="group" aria-label="Terminal keys" @mousedown=${this.keepFocus}>
+        <button
+          type="button"
+          class="key-bar-toggle"
+          title="Hide terminal keys"
+          aria-label="Hide terminal keys"
+          aria-expanded="true"
+          @click=${() => this.toggleKeyBar()}
+        >
+          <sl-icon name="keyboard"></sl-icon>
+        </button>
+        ${KEY_BAR_KEYS.map((entry) => {
+          const state =
+            'modifier' in entry
+              ? entry.modifier === 'ctrl'
+                ? this.ctrlState
+                : this.altState
+              : null;
+          return html`<button
+            type="button"
+            class=${state && state !== 'off' ? state : ''}
+            aria-label=${state === 'locked' ? `${entry.aria}, locked` : entry.aria}
+            aria-pressed=${state ? String(state !== 'off') : nothing}
+            aria-disabled=${!this.connected ? 'true' : nothing}
+            @click=${() => this.pressBarKey(entry)}
+          >
+            ${entry.label}
+          </button>`;
+        })}
+      </div>
+    `;
   }
 
   private sendResize(): void {
@@ -1760,21 +2514,23 @@ export class ScionTerminalPane extends LitElement {
     await this._handleFileDrop(e.dataTransfer.files);
   }
 
+  private _cancelUpload(): void {
+    this._uploadAbortController?.abort();
+  }
+
   private async _handleFileDrop(files: FileList): Promise<void> {
-    // Client-side size validation
-    const MAX_FILE = 50 * 1024 * 1024; // 50MB
-    const MAX_TOTAL = 100 * 1024 * 1024; // 100MB
-    let total = 0;
-    for (const f of files) {
-      if (f.size > MAX_FILE) {
-        this._showUploadError(`File "${f.name}" exceeds 50MB limit`);
+    const useChunked = isFeatureEnabled('hub.large_uploads');
+    if (!useChunked) {
+      // Client-side size validation using hub-published limits (clamped to legacy 100 MiB cap).
+      const limits = await getUploadLimits();
+      const sizeErr = validateWorkspaceUploadFiles(
+        files,
+        legacyWorkspaceMaxFileSize(limits.maxWorkspaceFileSize)
+      );
+      if (sizeErr) {
+        this._showUploadError(sizeErr);
         return;
       }
-      total += f.size;
-    }
-    if (total > MAX_TOTAL) {
-      this._showUploadError('Total upload exceeds 100MB limit');
-      return;
     }
 
     this.isUploading = true;
@@ -1785,32 +2541,49 @@ export class ScionTerminalPane extends LitElement {
       typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
         ? crypto.randomUUID()
         : Math.random().toString(36).substring(2, 15) + Date.now().toString(36);
-    const formData = new FormData();
+    const entries: WorkspaceUploadEntry[] = [];
     const paths: string[] = [];
 
     for (const file of files) {
       const relPath = `.attachments/_web/${batchId}/${file.name}`;
-      formData.append(relPath, file);
+      entries.push({ path: relPath, file });
       paths.push(`${this.uploadBasePath}/.attachments/_web/${batchId}/${file.name}`);
     }
 
     this.uploadStatus = `Uploading ${files.length} file${files.length > 1 ? 's' : ''}...`;
+    const controller = new AbortController();
+    this._uploadAbortController = controller;
+
+    const encodedDir = encodeURIComponent(this.uploadTargetDir);
+    const filesUrl = `/api/v1/projects/${this.projectId}/shared-dirs/${encodedDir}/files`;
+    const uploadsUrl = `/api/v1/projects/${this.projectId}/shared-dirs/${encodedDir}/uploads`;
 
     try {
-      const resp = await apiFetch(
-        `/api/v1/projects/${this.projectId}/shared-dirs/${this.uploadTargetDir}/files`,
-        { method: 'POST', body: formData }
-      );
-      if (!resp.ok) {
-        if (resp.status === 409) {
-          this._showUploadError('File upload requires a co-located runtime broker');
-          this.uploadEnabled = false;
-          this.uploadDisabledReason = 'File upload requires a co-located runtime broker';
+      if (useChunked) {
+        await uploadWorkspaceFiles(filesUrl, uploadsUrl, entries, {
+          onProgress: (sent, total) => {
+            const pct = total > 0 ? Math.min(100, Math.floor((sent / total) * 100)) : 100;
+            this.uploadStatus = `Uploading ${pct}%`;
+          },
+          signal: controller.signal,
+        });
+      } else {
+        const formData = new FormData();
+        for (const entry of entries) {
+          formData.append(entry.path, entry.file);
+        }
+        const resp = await apiFetch(filesUrl, { method: 'POST', body: formData });
+        if (!resp.ok) {
+          if (resp.status === 409) {
+            this._showUploadError('File upload requires a co-located runtime broker');
+            this.uploadEnabled = false;
+            this.uploadDisabledReason = 'File upload requires a co-located runtime broker';
+            return;
+          }
+          const err = await extractApiError(resp, 'Upload failed');
+          this._showUploadError(err);
           return;
         }
-        const err = await extractApiError(resp, 'Upload failed');
-        this._showUploadError(err);
-        return;
       }
 
       // Guard: do not inject paths if pane lost focus, was hidden, disposed
@@ -1827,10 +2600,30 @@ export class ScionTerminalPane extends LitElement {
       const quoted = paths.map((p) => this._quoteForShell(p));
       this.sendData(quoted.join(' ') + ' ');
       this.terminal?.focus();
-    } catch {
+    } catch (err) {
+      if (err instanceof UploadCancelledError) {
+        return;
+      }
+      if (err instanceof UploadHttpError) {
+        if (err.code === 'experiment_disabled') {
+          this._showUploadError('Large uploads were disabled.');
+          return;
+        }
+        if (err.status === 409 && (err.code === 'conflict' || !err.code)) {
+          this._showUploadError('File upload requires a co-located runtime broker');
+          this.uploadEnabled = false;
+          this.uploadDisabledReason = 'File upload requires a co-located runtime broker';
+          return;
+        }
+        this._showUploadError(err.message);
+        return;
+      }
       this._showUploadError('Upload failed: network error');
     } finally {
-      // Only clear on success — error paths use _showUploadError which manages its own state
+      if (this._uploadAbortController === controller) {
+        this._uploadAbortController = null;
+      }
+      // Only clear on success or cancel — error paths use _showUploadError which manages its own state
       if (this.isUploading) {
         this.isUploading = false;
         this.uploadStatus = '';
@@ -1858,6 +2651,8 @@ export class ScionTerminalPane extends LitElement {
   private cleanup(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this._uploadAbortController?.abort();
+    this._uploadAbortController = null;
     this.resumeRequestSeq++;
     this.resumeState = 'idle';
     this.resumeSawTransition = false;
@@ -1902,6 +2697,11 @@ export class ScionTerminalPane extends LitElement {
   }
 
   private disposeTerminal(): void {
+    this._touchScrollAbort?.abort();
+    this._touchScrollAbort = null;
+    this._writeParsedDisposable?.dispose();
+    this._writeParsedDisposable = null;
+    this.inCopyMode = false;
     this.terminalStyle?.remove();
     this.terminalStyle = null;
     if (this.terminal) {
@@ -1922,6 +2722,19 @@ export class ScionTerminalPane extends LitElement {
     }
     this.fitAddon = null;
     this.wasConnected = false;
+  }
+
+  /**
+   * Exits tmux copy-mode (`q`) and jumps back to live output.
+   */
+  private exitCopyMode(): void {
+    if (!this.connected || !this.terminal || !this.inCopyMode) return;
+    this.inCopyMode = false;
+    if (detectTmuxCopyMode(this.terminal) === null) return;
+    this.sendData('q');
+    if (!this.touchPrimary.isTouch || this.typingFocusIsElsewhere()) {
+      this.terminal.focus();
+    }
   }
 
   /**
@@ -2418,6 +3231,24 @@ export class ScionTerminalPane extends LitElement {
     </svg>`;
   }
 
+  /** The menu button that opens the terminal list on a phone. */
+  private renderMenuButton() {
+    if (!this.phoneChrome) return nothing;
+    return html`<button
+      type="button"
+      class="pane-action-btn menu-btn"
+      aria-expanded=${this.drawerOpen ? 'true' : 'false'}
+      title="Terminals"
+      aria-label="Open terminals and navigation"
+      @click=${() =>
+        this.dispatchEvent(
+          new CustomEvent(TERMINAL_PANE_MENU_EVENT, { bubbles: true, composed: true })
+        )}
+    >
+      <sl-icon name="list" aria-hidden="true"></sl-icon>
+    </button>`;
+  }
+
   /**
    * Breadcrumb navigation to the agent's project (when present) and agent
    * detail page. Full mode renders `<scion-breadcrumb>` with linked crumbs
@@ -2426,7 +3257,7 @@ export class ScionTerminalPane extends LitElement {
    * accessible names, and tooltips.
    */
   private renderBackLinks() {
-    if (!this.agentId) {
+    if (!this.agentId || this.phoneChrome) {
       return nothing;
     }
     const projectHref = `/projects/${encodeURIComponent(this.projectId)}`;
@@ -2466,6 +3297,118 @@ export class ScionTerminalPane extends LitElement {
     return html`<scion-breadcrumb class="toolbar-crumbs" .crumbs=${crumbs}></scion-breadcrumb>`;
   }
 
+  private get connectionStatusLabel(): string {
+    return this.connected ? 'Connected' : this.idle ? 'Not connected' : 'Disconnected';
+  }
+
+  private handleOverflowSelect(value: string): void {
+    if (value === 'project') {
+      if (this.projectId) navigateTo(`/projects/${encodeURIComponent(this.projectId)}`);
+    } else if (value === 'agent') {
+      if (this.agentId) navigateTo(`/agents/${encodeURIComponent(this.agentId)}`);
+    } else if (value === 'graph') {
+      this.openInGraph();
+    } else if (value === 'chat') {
+      this.openInChat();
+    } else if (value === 'capture-auth') {
+      if (!this.captureAuthLoading) void this.openCaptureAuthScopeDialog();
+    } else if (value === 'reconnect') {
+      if (!this.reconnectDisabled) this.handleReconnect();
+    } else if (value === 'help') {
+      this.helpDialogOpen = true;
+    } else if (value.startsWith('port:')) {
+      const port = value.slice('port:'.length);
+      window.open(
+        `/api/v1/agents/${encodeURIComponent(this.agentId)}/ports/${encodeURIComponent(port)}/proxy/`,
+        '_blank',
+        'noopener'
+      );
+    }
+  }
+
+  private renderToolbarOverflow() {
+    const displayName = this.agentName || this.agentId;
+    const projectName = projectDisplayName({
+      name: this.agent?.project,
+      slug: this.agent?.projectSlug,
+    });
+    const showGraph = Boolean(this.projectId);
+    const showChat = Boolean(this.userId && isFeatureEnabled('web.native_chat'));
+    const showReconnect = !this.connected && !this.idle;
+    return html`
+      <sl-dropdown class="toolbar-overflow" hoist placement="bottom-end">
+        <button
+          slot="trigger"
+          type="button"
+          class="pane-action-btn toolbar-overflow-btn"
+          title="More actions"
+          aria-label="More actions"
+        >
+          <sl-icon name="three-dots-vertical" aria-hidden="true"></sl-icon>
+        </button>
+        <sl-menu
+          @sl-select=${(e: CustomEvent<{ item: { value: string } }>) =>
+            this.handleOverflowSelect(e.detail.item.value)}
+        >
+          ${displayName
+            ? html`<sl-menu-label class="toolbar-overflow-agent-label"
+                >${displayName}${this.agentDisplayStatus
+                  ? ` · ${this.agentDisplayStatus.replace(/_/g, ' ')}`
+                  : ''}</sl-menu-label
+              >`
+            : nothing}
+          ${this.phoneChrome && this.projectId
+            ? html`<sl-menu-item value="project">
+                <sl-icon slot="prefix" name="folder" aria-hidden="true"></sl-icon>
+                ${projectName ? `Back to ${projectName}` : 'Back to Project'}
+              </sl-menu-item>`
+            : nothing}
+          ${this.phoneChrome && this.agentId
+            ? html`<sl-menu-item value="agent">
+                <sl-icon slot="prefix" name="cpu" aria-hidden="true"></sl-icon>
+                Back to Agent
+              </sl-menu-item>`
+            : nothing}
+          ${showGraph
+            ? html`<sl-menu-item value="graph">
+                <sl-icon slot="prefix" name="diagram-3" aria-hidden="true"></sl-icon>
+                Open in graph
+              </sl-menu-item>`
+            : nothing}
+          ${showChat
+            ? html`<sl-menu-item value="chat">
+                <sl-icon slot="prefix" name="chat-dots" aria-hidden="true"></sl-icon>
+                Open in chat
+              </sl-menu-item>`
+            : nothing}
+          ${this.exposedPorts.map(
+            (p) =>
+              html`<sl-menu-item value=${`port:${p.port}`}>
+                <sl-icon slot="prefix" name="box-arrow-up-right" aria-hidden="true"></sl-icon>
+                Open :${p.port}${p.label ? ` — ${p.label}` : ''}
+              </sl-menu-item>`
+          )}
+          ${this.showCaptureAuth
+            ? html`<sl-menu-item value="capture-auth" ?disabled=${this.captureAuthLoading}>
+                <sl-icon slot="prefix" name="key" aria-hidden="true"></sl-icon>
+                ${this.captureAuthLoading ? 'Capturing...' : 'Capture Auth'}
+              </sl-menu-item>`
+            : nothing}
+          ${showReconnect
+            ? html`<sl-menu-item value="reconnect" ?disabled=${this.reconnectDisabled}>
+                <sl-icon slot="prefix" name="arrow-clockwise" aria-hidden="true"></sl-icon>
+                ${this.attempting ? 'Reconnecting...' : 'Reconnect'}
+              </sl-menu-item>`
+            : nothing}
+          <sl-menu-item value="help">
+            <sl-icon slot="prefix" name="question-circle" aria-hidden="true"></sl-icon>
+            Terminal help
+          </sl-menu-item>
+        </sl-menu>
+      </sl-dropdown>
+    `;
+  }
+
   /** The agent name in the header, with its length for the .agent-name minimum width. */
   private renderAgentName(name: string) {
     return html`<span class="agent-name" style="--agent-name-chars: ${[...name].length}"
@@ -2476,11 +3419,19 @@ export class ScionTerminalPane extends LitElement {
   override render() {
     if (this.loading) {
       return html`
-        <div class="toolbar">${this.renderBackLinks()}</div>
+        <div class="toolbar-container">
+          <div class="toolbar ${this.phoneChrome ? 'phone' : ''}">
+            ${this.renderMenuButton()} ${this.renderBackLinks()}
+            ${this.phoneChrome && this.agentId
+              ? html`<div class="toolbar-tail">${this.renderToolbarOverflow()}</div>`
+              : nothing}
+          </div>
+        </div>
         <div class="loading-state">
           <div class="spinner"></div>
           <p>Connecting to agent...</p>
         </div>
+        ${this.renderHelpDialog()}
       `;
     }
 
@@ -2489,14 +3440,19 @@ export class ScionTerminalPane extends LitElement {
       const suspendHint =
         this.isSuspended && this.agent ? suspendReasonHint(this.agent) : undefined;
       return html`
-        <div class="toolbar">
-          ${this.renderBackLinks()}
-          ${this.agentName
-            ? html`
-                <div class="separator"></div>
-                ${this.renderAgentName(this.agentName)}
-              `
-            : ''}
+        <div class="toolbar-container">
+          <div class="toolbar ${this.phoneChrome ? 'phone' : ''}">
+            ${this.renderMenuButton()} ${this.renderBackLinks()}
+            ${this.agentName
+              ? html`
+                  <div class="separator"></div>
+                  ${this.renderAgentName(this.agentName)}
+                `
+              : ''}
+            ${this.phoneChrome && this.agentId
+              ? html`<div class="toolbar-tail">${this.renderToolbarOverflow()}</div>`
+              : nothing}
+          </div>
         </div>
         <div class="error-state">
           <div
@@ -2575,27 +3531,34 @@ export class ScionTerminalPane extends LitElement {
                     `}
               `}
         </div>
+        ${this.renderHelpDialog()}
       `;
     }
 
     // prettier-ignore
     return html`
-      <div class="toolbar">
+      <div class="toolbar-container">
+      <div class="toolbar ${this.phoneChrome ? 'phone' : ''}">
+        ${this.renderMenuButton()}
         ${this.renderBackLinks()}
         <div class="separator"></div>
         ${this.renderAgentName(this.agentName || this.agentId)}
         <div class="toggle-group" title="Switch between agent and shell tmux windows">
           <button
+            type="button"
             class=${this.activeWindow === 'agent' ? 'active' : ''}
             title="Agent window"
+            aria-label="Agent window"
             @click=${() => this.switchToAgent()}
             ?disabled=${!this.connected}
           >
             ${this.renderRobotIcon()}
           </button>
           <button
+            type="button"
             class=${this.activeWindow === 'shell' ? 'active' : ''}
             title="Shell window"
+            aria-label="Shell window"
             @click=${() => this.switchToShell()}
             ?disabled=${!this.connected}
           >
@@ -2636,31 +3599,54 @@ export class ScionTerminalPane extends LitElement {
               </button>
             `
           : ''}
-        ${this.agent
-          ? agentStatusBadge(this.agent, {
-              status: this.agentDisplayStatus,
-              size: 'small',
-            })
-          : html`<scion-status-badge
-              status=${this.agentDisplayStatus}
-              tooltip=${ifDefined(activityTooltip(this.agentDisplayStatus))}
-              size="small"
-            ></scion-status-badge>`}
-        <div class="status-indicator">
-          <span class="status-dot ${this.connected ? 'connected' : ''}"></span>
-          ${this.connected ? 'Connected' : this.idle ? 'Not connected' : 'Disconnected'}
+        <div class="toolbar-tail">
+          <span class="toolbar-status-badge">
+            ${this.agent
+              ? agentStatusBadge(this.agent, {
+                  status: this.agentDisplayStatus,
+                  size: 'small',
+                })
+              : html`<scion-status-badge
+                  status=${this.agentDisplayStatus}
+                  tooltip=${ifDefined(activityTooltip(this.agentDisplayStatus))}
+                  size="small"
+                ></scion-status-badge>`}
+          </span>
+          <div
+            class="status-indicator"
+            title=${this.connectionStatusLabel}
+            aria-label=${this.connectionStatusLabel}
+          >
+            <span class="status-dot ${this.connected ? 'connected' : ''}" aria-hidden="true"></span>
+            <span class="status-label">${this.connectionStatusLabel}</span>
+          </div>
+          ${!this.connected && !this.idle
+            ? html`
+                <button
+                  class="reconnect-btn"
+                  ?disabled=${this.reconnectDisabled}
+                  @click=${() => this.handleReconnect()}
+                >
+                  ${this.attempting ? 'Reconnecting...' : 'Reconnect'}
+                </button>
+              `
+            : ''}
+          <button
+            type="button"
+            class="pane-action-btn"
+            data-testid="terminal-help-btn"
+            title="Terminal help"
+            aria-label="Terminal help"
+            aria-haspopup="dialog"
+            @click=${() => {
+              this.helpDialogOpen = true;
+            }}
+          >
+            <sl-icon name="question-circle" aria-hidden="true"></sl-icon>
+          </button>
+          ${this.renderToolbarOverflow()}
         </div>
-        ${!this.connected && !this.idle
-          ? html`
-              <button
-                class="reconnect-btn"
-                ?disabled=${this.reconnectDisabled}
-                @click=${() => this.handleReconnect()}
-              >
-                ${this.attempting ? 'Reconnecting...' : 'Reconnect'}
-              </button>
-            `
-          : ''}
+      </div>
       </div>
       <div class="stopping-notice ${this.agentStopping ? '' : 'idle'}" role="status">
         ${this.agentStopping ? 'Agent is stopping…' : nothing}
@@ -2685,6 +3671,24 @@ export class ScionTerminalPane extends LitElement {
         @drop=${(e: DragEvent) => this._onDrop(e)}
       >
         <div class="terminal-container"></div>
+        <div class="copy-mode-banner" role="status" aria-live="polite">
+          ${this.connected && this.inCopyMode
+            ? html`
+                <button
+                  type="button"
+                  class="jump-to-live-btn"
+                  data-testid="terminal-jump-to-live"
+                  title="Exit tmux copy-mode and jump to live output (q)"
+                  aria-label="Jump to live — exit tmux copy-mode"
+                  @mousedown=${this.keepFocus}
+                  @click=${() => this.exitCopyMode()}
+                >
+                  <sl-icon name="arrow-down" aria-hidden="true"></sl-icon>
+                  <span>Jump to live</span>
+                </button>
+              `
+            : nothing}
+        </div>
         ${this.idle
           ? html`<div class="idle-overlay">
               <span class="overlay-title">Not connected.</span>
@@ -2780,7 +3784,15 @@ export class ScionTerminalPane extends LitElement {
             : ''}"
         >
           ${this.isUploading
-            ? html`<sl-spinner></sl-spinner><span>${this.uploadStatus}</span>`
+            ? html`<sl-spinner></sl-spinner><span>${this.uploadStatus}</span>
+                <sl-button
+                  class="upload-cancel-btn"
+                  size="small"
+                  variant="default"
+                  @click=${() => this._cancelUpload()}
+                >
+                  Cancel
+                </sl-button>`
             : this.uploadStatus
               ? html`<sl-icon name="x-circle"></sl-icon><span>${this.uploadStatus}</span>`
               : this.uploadEnabled
@@ -2789,7 +3801,105 @@ export class ScionTerminalPane extends LitElement {
                     ><span>${this.uploadDisabledReason}</span>`}
         </div>
       </div>
-      ${this.renderCaptureAuthConflictDialog()} ${this.renderCaptureAuthScopeDialog()}
+      ${this.renderKeyBar()} ${this.renderCaptureAuthConflictDialog()}
+      ${this.renderCaptureAuthScopeDialog()} ${this.renderHelpDialog()}
+    `;
+  }
+
+  private closeHelpDialog(): void {
+    this.helpDialogOpen = false;
+    this.terminal?.focus();
+  }
+
+  private renderHelpDialog() {
+    if (!this.helpDialogOpen) return nothing;
+    return html`
+      <sl-dialog
+        class="terminal-help-dialog"
+        label="Terminal Help"
+        open
+        @sl-request-close=${(e: Event) => {
+          if (e.target !== e.currentTarget) return;
+          this.closeHelpDialog();
+        }}
+      >
+        <section class="help-section">
+          <h3>Switching views &amp; windows</h3>
+          <ul class="help-list">
+            <li>
+              <span class="help-keys"><kbd>Ctrl+B A</kbd> / <kbd>Ctrl+B S</kbd></span>
+              <span
+                >Switch between the <strong>Agent</strong> tmux window (running harness) and the
+                <strong>Shell</strong> window (or use the toolbar toggle).</span
+              >
+            </li>
+            <li>
+              <span class="help-keys"><kbd>Ctrl+1</kbd> / <kbd>2</kbd> / <kbd>3</kbd></span>
+              <span
+                >Switch between Console, Chat, and Terminals views (<kbd>Cmd</kbd> on macOS).</span
+              >
+            </li>
+            <li>
+              <span class="help-keys"><kbd>Ctrl+K</kbd> / <kbd>Cmd+K</kbd></span>
+              <span
+                >Open the Jump to agent palette (<kbd>Cmd+K</kbd> works from inside a pane on macOS;
+                <kbd>Ctrl+K</kbd> works when focus is outside a pane).</span
+              >
+            </li>
+          </ul>
+        </section>
+
+        <section class="help-section">
+          <h3>Text selection &amp; tmux copy-mode</h3>
+          <p>
+            tmux runs with mouse mode enabled so scrolling and pane clicks work natively. Hold
+            <kbd>Shift</kbd> while dragging (or <kbd>Option</kbd> on macOS) to bypass tmux mouse
+            reporting and select text in the browser.
+          </p>
+          <ul class="help-list">
+            <li>
+              <span class="help-keys"><kbd>Ctrl+B [</kbd></span>
+              <span
+                >Enter tmux copy-mode to scroll through terminal history (press <kbd>q</kbd> or
+                <kbd>Esc</kbd> to exit).</span
+              >
+            </li>
+            <li>
+              <span class="help-keys"><kbd>Ctrl+B m</kbd> / <kbd>Ctrl+B M</kbd></span>
+              <span>Turn tmux mouse mode off or back on for plain drag selection.</span>
+            </li>
+          </ul>
+        </section>
+
+        <section class="help-section">
+          <h3>Keyboard shortcuts</h3>
+          <ul class="help-list">
+            <li>
+              <span class="help-keys"><kbd>Shift+Enter</kbd></span>
+              <span>Insert a newline in agent CLIs without submitting.</span>
+            </li>
+            <li>
+              <span class="help-keys"><kbd>Ctrl+C</kbd> / <kbd>Cmd+C</kbd></span>
+              <span
+                >Copy selected text (<kbd>Ctrl+C</kbd> sends interrupt / SIGINT when nothing is
+                selected).</span
+              >
+            </li>
+            <li>
+              <span class="help-keys"><kbd>Ctrl+V</kbd> / <kbd>Cmd+V</kbd></span>
+              <span>Paste from clipboard into the terminal.</span>
+            </li>
+            <li>
+              <span class="help-keys"><kbd>Ctrl+Shift+C</kbd> / <kbd>Ctrl+Shift+V</kbd></span>
+              <span>Always copy selection / always paste.</span>
+            </li>
+          </ul>
+        </section>
+
+        <sl-button slot="footer" variant="primary" @click=${() => this.closeHelpDialog()}>
+          Close
+        </sl-button>
+      </sl-dialog>
     `;
   }
 

@@ -173,9 +173,9 @@ func TestAgentDelegatedProjectRead_AttributionOnTheDecision(t *testing.T) {
 	st := adtLoadedState(t, f, cred.Token)
 	entry, ok := agentDelegationAdmissionFor(http.MethodGet, projectResourceRouteID)
 	require.True(t, ok)
-	dctx := withStandingMemo(contextWithDelegatedAdmission(contextWithDelegatedState(ctx, st), entry))
+	dctx := withStandingMemo(ContextWithDelegatedAdmission(ContextWithDelegatedState(ctx, st), entry))
 
-	d := f.srv.authzService.Decide(dctx, AuthzRequest{Principal: PrincipalContext{Identity: st.identity}, Resource: projectResource(f.other), Action: ActionRead})
+	d := f.srv.authzService.Decide(dctx, AuthzRequest{Principal: PrincipalContext{Identity: st.Identity()}, Resource: projectResource(f.other), Action: ActionRead})
 	require.True(t, d.Allowed, d.Reason)
 	assert.True(t, d.AlwaysAudit)
 	require.NotNil(t, d.AgentDelegation)
@@ -183,15 +183,15 @@ func TestAgentDelegatedProjectRead_AttributionOnTheDecision(t *testing.T) {
 	assert.Equal(t, f.agentA.ID, d.AgentDelegation.ActorAgentID)
 	assert.Equal(t, f.alice.ID, d.AgentDelegation.AuthorizingUserID)
 	assert.Equal(t, grant.ID, d.AgentDelegation.SourceGrantID)
-	assert.Equal(t, st.credential.ExchangeAgentCredentialID, d.AgentDelegation.ExchangeAgentCredentialID)
+	assert.Equal(t, st.Credential().ExchangeAgentCredentialID, d.AgentDelegation.ExchangeAgentCredentialID)
 	assert.Empty(t, d.AgentDelegation.AgentDelegationCode)
 
 	// The agent.read entry does not admit a project.read check: the
 	// permission is not that operation's own and not a listed secondary.
-	agentEntry, ok := agentDelegationAdmissionFor(http.MethodGet, delegatedRouteID(AgentRouteRoot))
+	agentEntry, ok := agentDelegationAdmissionFor(http.MethodGet, DelegatedRouteID(AgentRouteRoot))
 	require.True(t, ok)
-	actx := withStandingMemo(contextWithDelegatedAdmission(contextWithDelegatedState(ctx, st), agentEntry))
-	d = f.srv.authzService.Decide(actx, AuthzRequest{Principal: PrincipalContext{Identity: st.identity}, Resource: projectResource(f.other), Action: ActionRead})
+	actx := withStandingMemo(ContextWithDelegatedAdmission(ContextWithDelegatedState(ctx, st), agentEntry))
+	d = f.srv.authzService.Decide(actx, AuthzRequest{Principal: PrincipalContext{Identity: st.Identity()}, Resource: projectResource(f.other), Action: ActionRead})
 	assert.False(t, d.Allowed)
 	require.NotNil(t, d.AgentDelegation)
 	assert.Equal(t, agentDelegationCodeCredentialNotAdmitted, d.AgentDelegation.AgentDelegationCode)
@@ -199,16 +199,16 @@ func TestAgentDelegatedProjectRead_AttributionOnTheDecision(t *testing.T) {
 	assert.True(t, d.AlwaysAudit)
 
 	// An entry that is not the table's own for its route never admits.
-	forged := agentDelegationAdmission{Method: http.MethodGet, RouteID: projectResourceRouteID, Operation: opAgentRead}
-	fctx := withStandingMemo(contextWithDelegatedAdmission(contextWithDelegatedState(ctx, st), forged))
-	d = f.srv.authzService.Decide(fctx, AuthzRequest{Principal: PrincipalContext{Identity: st.identity}, Resource: agentResource(f.agentB), Action: ActionRead})
+	forged := AgentDelegationAdmission{Method: http.MethodGet, RouteID: projectResourceRouteID, Operation: opAgentRead}
+	fctx := withStandingMemo(ContextWithDelegatedAdmission(ContextWithDelegatedState(ctx, st), forged))
+	d = f.srv.authzService.Decide(fctx, AuthzRequest{Principal: PrincipalContext{Identity: st.Identity()}, Resource: agentResource(f.agentB), Action: ActionRead})
 	assert.False(t, d.Allowed)
 	require.NotNil(t, d.AgentDelegation)
 	assert.Equal(t, agentDelegationCodeCredentialNotAdmitted, d.AgentDelegation.AgentDelegationCode)
 }
 
 // adtLoadedState loads the request state the middleware builds for token.
-func adtLoadedState(t *testing.T, f *adtFixture, token string) *delegatedRequestState {
+func adtLoadedState(t *testing.T, f *adtFixture, token string) *DelegatedRequestState {
 	t.Helper()
 	ctx := context.Background()
 	row, err := f.store.GetAgentDelegatedCredentialByKeyHash(ctx, hashDelegatedCredential(token))
@@ -221,10 +221,10 @@ func adtLoadedState(t *testing.T, f *adtFixture, token string) *delegatedRequest
 	require.NoError(t, err)
 	ac, err := f.store.GetAgentCredentialByID(ctx, row.ExchangeAgentCredentialID)
 	require.NoError(t, err)
-	return &delegatedRequestState{
-		identity: newDelegatedAgentIdentity(row, grant), credential: row, grant: grant,
-		issuer: issuer, agent: agent, exchangeCred: ac, issuerPC: issuerPrincipal(issuer), memo: &ProjectAdmissionCache{},
-	}
+	return NewDelegatedRequestState(
+		NewDelegatedAgentIdentity(row, grant), row, grant,
+		issuer, agent, ac, issuerPrincipal(issuer), &ProjectAdmissionCache{},
+	)
 }
 
 // TestAgentDelegatedProjectRead_OrdinaryAgentTokenGainsNothing: agent A's

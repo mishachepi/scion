@@ -35,6 +35,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/runtimebroker"
 	"github.com/GoogleCloudPlatform/scion/pkg/storage"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -180,7 +181,7 @@ func TestTemplateTiers_TemplateEnvironmentKeysNeverDispatched(t *testing.T) {
 			ac := agent.AppliedConfig
 			assert.Empty(t, ac.Image, "a template image never fills AppliedConfig.Image")
 			for _, k := range tiersTemplateEnvKeys {
-				assert.NotContains(t, ac.Env, k, "template env never reaches AppliedConfig.Env")
+				testutil.AssertEnvMapNotContainsKey(t, ac.Env, k, "template env never reaches AppliedConfig.Env")
 			}
 			if ac.InlineConfig != nil {
 				assert.Nil(t, ac.InlineConfig.Telemetry, "a create without request telemetry leaves InlineConfig.Telemetry nil")
@@ -191,7 +192,7 @@ func TestTemplateTiers_TemplateEnvironmentKeysNeverDispatched(t *testing.T) {
 			require.NotNil(t, req.Config)
 			assert.Empty(t, req.Config.Image)
 			for _, k := range tiersTemplateEnvKeys {
-				assert.NotContains(t, req.ResolvedEnv, k, "template env never reaches ResolvedEnv")
+				testutil.AssertEnvMapNotContainsKey(t, req.ResolvedEnv, k, "template env never reaches ResolvedEnv")
 			}
 			if req.InlineConfig != nil {
 				assert.Empty(t, req.InlineConfig.Image)
@@ -223,7 +224,7 @@ func TestTemplateTiers_HubTelemetryDelivery(t *testing.T) {
 			assert.Equal(t, tiersHubEndpoint, req.Config.HubAgentDefaults.Telemetry.Cloud.Endpoint)
 			require.NotNil(t, req.Config.TelemetryPolicy, "the project annotation always travels as TelemetryPolicy")
 			assert.False(t, *req.Config.TelemetryPolicy)
-			assert.NotContains(t, req.ResolvedEnv, envTelemetryEnabled, "no requester flag without request telemetry")
+			testutil.AssertEnvMapNotContainsKey(t, req.ResolvedEnv, envTelemetryEnabled, "no requester flag without request telemetry")
 		})
 	}
 }
@@ -262,9 +263,8 @@ func TestTemplateTiers_RequesterTelemetry(t *testing.T) {
 
 // TestTemplateTiers_RestartDoesNotResendStoredHubCopy: an agent created by
 // an older hub has a hub-default copy in its stored InlineConfig.Telemetry.
-// A start never resends it (start InlineConfig carries no telemetry,
-// acceptance 5) and a restart sends no inline config; both carry the tiers,
-// for every broker.
+// Neither start nor restart resends it (both strip Telemetry from
+// InlineConfig, acceptance 5), and both carry the tiers, for every broker.
 func TestTemplateTiers_RestartDoesNotResendStoredHubCopy(t *testing.T) {
 	staleAgent := func(f *tiersFixture) *store.Agent {
 		on := true
@@ -297,6 +297,9 @@ func TestTemplateTiers_RestartDoesNotResendStoredHubCopy(t *testing.T) {
 			assert.False(t, *f.client.lastStartExtras.TelemetryPolicy)
 
 			require.NoError(t, f.d.DispatchAgentRestart(ctx, ag))
+			require.NotNil(t, f.client.lastRestartExtras.InlineConfig, "the stored inline config is still sent on restart")
+			assert.Equal(t, "kept-model", f.client.lastRestartExtras.InlineConfig.Model)
+			assert.Nil(t, f.client.lastRestartExtras.InlineConfig.Telemetry, "restart InlineConfig never carries telemetry")
 			require.NotNil(t, f.client.lastRestartExtras.HubAgentDefaults)
 			require.NotNil(t, f.client.lastRestartExtras.HubAgentDefaults.Telemetry)
 			assert.Equal(t, tiersHubEndpoint, f.client.lastRestartExtras.HubAgentDefaults.Telemetry.Cloud.Endpoint)
@@ -477,7 +480,7 @@ func TestTemplateJobConfig_ExcludesEnvironmentKeys(t *testing.T) {
 	assert.Nil(t, jc.Telemetry)
 	// Only the SCION_ namespace is reserved in template env (ptone/scion#4524);
 	// other keys, OTEL_* included, are the job's own and are kept.
-	assert.Equal(t, map[string]string{"SNAP_PLAIN": "snap", "OTEL_SNAP": "snap"}, jc.Env, "reserved (SCION_) env keys are stripped")
+	testutil.AssertEnvMapEqual(t, map[string]string{"SNAP_PLAIN": "snap", "OTEL_SNAP": "snap"}, jc.Env, "reserved (SCION_) env keys are stripped")
 	assert.Len(t, jc.Secrets, 1, "job keys are kept")
 
 	assert.Equal(t, "snap-image:v1", f.template.AgentConfig.Image, "the snapshot itself is not modified")
@@ -508,10 +511,14 @@ func TestCreateAgent_MessageModeFromSnapshot(t *testing.T) {
 		name, snapshot string
 		wantCode       int
 		wantMode       string
+		wantHint       string
 	}{
-		{name: "snapshot mode applies", snapshot: store.MessageModeLineage, wantCode: http.StatusCreated, wantMode: store.MessageModeLineage},
+		{name: "snapshot mode applies", snapshot: store.MessageModeOwner, wantCode: http.StatusCreated, wantMode: store.MessageModeOwner},
+		{name: "snapshot tree mode applies", snapshot: store.MessageModeTree, wantCode: http.StatusCreated, wantMode: store.MessageModeTree},
 		{name: "no snapshot mode: default", wantCode: http.StatusCreated, wantMode: store.MessageModeProject},
 		{name: "invalid snapshot mode refused", snapshot: "bogus", wantCode: http.StatusBadRequest},
+		{name: "retired lineage snapshot refused with hint", snapshot: "lineage", wantCode: http.StatusBadRequest, wantHint: "owner"},
+		{name: "retired branch snapshot refused with hint", snapshot: "branch", wantCode: http.StatusBadRequest, wantHint: "direct"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -526,6 +533,9 @@ func TestCreateAgent_MessageModeFromSnapshot(t *testing.T) {
 				Name: "mm-agent", ProjectID: project.ID, Template: "mm-tmpl", Task: "x",
 			})
 			require.Equal(t, tc.wantCode, rec.Code, rec.Body.String())
+			if tc.wantHint != "" {
+				assert.Contains(t, rec.Body.String(), tc.wantHint)
+			}
 			if tc.wantCode != http.StatusCreated {
 				return
 			}
@@ -539,12 +549,15 @@ func TestCreateAgent_MessageModeFromSnapshot(t *testing.T) {
 // TestValidateMessageMode_MatchesStore pins api.ValidateMessageMode (used by
 // LoadConfig) to the hub's store message modes.
 func TestValidateMessageMode_MatchesStore(t *testing.T) {
-	for _, m := range []string{store.MessageModeNone, store.MessageModeLineage, store.MessageModeBranch, store.MessageModeProject, store.MessageModeHub} {
+	assert.Equal(t, store.MessageModes(), api.ValidMessageModes())
+	for _, m := range store.MessageModes() {
 		assert.NoError(t, api.ValidateMessageMode(m), m)
 		assert.True(t, store.IsValidMessageMode(m), m)
 	}
-	assert.Error(t, api.ValidateMessageMode("bogus"))
-	assert.False(t, store.IsValidMessageMode("bogus"))
+	for _, bad := range []string{"bogus", "lineage", "branch"} {
+		assert.Error(t, api.ValidateMessageMode(bad), bad)
+		assert.False(t, store.IsValidMessageMode(bad), bad)
+	}
 	assert.NoError(t, api.ValidateMessageMode(""))
 }
 
@@ -573,13 +586,13 @@ func tiersCommittedTemplate(t *testing.T, srv *Server, s store.Store, name strin
 func TestTemplateAgentConfig_LazyDeriveAndBackfill(t *testing.T) {
 	ctx := context.Background()
 	srv, s := newCommitTestServer(t, newCommitTestStorage(t))
-	agentYAML := "model: lazy-model\nmessage_mode: lineage\nimage: lazy-image:v1\n"
+	agentYAML := "model: lazy-model\nmessage_mode: owner\nimage: lazy-image:v1\n"
 
 	lazy := tiersCommittedTemplate(t, srv, s, "lazy-tmpl", map[string]string{"scion-agent.yaml": agentYAML})
 	jc := srv.templateJobConfigByID(ctx, lazy.ID)
 	require.NotNil(t, jc, "a missing snapshot is derived at read time")
 	assert.Equal(t, "lazy-model", jc.Model)
-	assert.Equal(t, store.MessageModeLineage, jc.MessageMode)
+	assert.Equal(t, store.MessageModeOwner, jc.MessageMode)
 	assert.Empty(t, jc.Image, "the derived job config excludes environment keys")
 	row, err := s.GetTemplate(ctx, lazy.ID)
 	require.NoError(t, err)
@@ -758,7 +771,7 @@ func TestTelemetryDispatch_Units(t *testing.T) {
 	assert.Equal(t, "false", env[envTelemetryEnabled], "an explicit env flag is kept")
 	env = map[string]string{}
 	telemetryDispatch{hubDefault: hub, policy: &off}.injectRequesterEnabled(env, &cls)
-	assert.NotContains(t, env, envTelemetryEnabled, "no requester on/off, no flag")
+	testutil.AssertEnvMapNotContainsKey(t, env, envTelemetryEnabled, "no requester on/off, no flag")
 
 	assert.Equal(t, []string{"cloud", "hub", "resource"}, requesterTelemetryDroppedFields(&api.TelemetryConfig{
 		Enabled: &on, Cloud: &api.TelemetryCloudConfig{}, Hub: &api.TelemetryHubConfig{}, Resource: map[string]string{"a": "b"},

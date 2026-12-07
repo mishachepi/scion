@@ -15,6 +15,7 @@
 package hub
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 
@@ -177,8 +178,7 @@ func (s *Server) createUserTemplate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req CreateTemplateRequest
-	if err := readJSON(r, &req); err != nil {
-		BadRequest(w, "Invalid request body: "+err.Error())
+	if !decodeJSONWithLimit(w, r, maxFileManifestBodySize, fileManifestTooLargeMsg, &req) {
 		return
 	}
 	if refuseTemplateConfigFields(w, req.Config, req.Image) {
@@ -240,7 +240,7 @@ func (s *Server) createUserTemplate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.store.CreateTemplate(ctx, template); err != nil {
-		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+		if errors.Is(err, store.ErrAlreadyExists) {
 			writeError(w, http.StatusConflict, "conflict", "A template with this name already exists in your user scope. Choose a different name.", nil)
 			return
 		}
@@ -256,7 +256,7 @@ func (s *Server) createUserTemplate(w http.ResponseWriter, r *http.Request) {
 	// commits them.
 	if len(req.Files) > 0 && stor != nil {
 		uploadID := api.NewUUID()
-		uploadURLs, err := s.generateTemplateUploadURLs(ctx, stor, template, req.Files, uploadID, s.requestBaseURL(r))
+		uploadURLs, err := s.generateTemplateUploadURLs(ctx, stor, template, req.Files, uploadID, s.proxyBaseURL(r))
 		if err == nil {
 			response.UploadURLs = uploadURLs
 			response.UploadID = uploadID

@@ -224,7 +224,7 @@ type fixtureCleanupScope struct {
 // delegation state (fail closed).
 func (s *Server) cleanupScopeFor(ctx context.Context, caller UserIdentity) (fixtureCleanupScope, bool) {
 	if st := workloadDelegationCaller(ctx); st != nil {
-		return fixtureCleanupScope{name: fixtureCleanupScopeDelegation, issuerID: st.delegation.GrantorID, delegationID: st.delegation.ID}, true
+		return fixtureCleanupScope{name: fixtureCleanupScopeDelegation, issuerID: st.Delegation().GrantorID, delegationID: st.Delegation().ID}, true
 	}
 	if GetCredentialContextFromContext(ctx).Kind == CredentialKindWorkloadDelegation {
 		return fixtureCleanupScope{}, false
@@ -409,6 +409,11 @@ func (s *Server) handleTestIdentityCleanup(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
+	scope, ok := s.cleanupScopeFor(ctx, caller)
+	if !ok {
+		writeForbiddenStructured(w, "requires test_identity.issue permission", permissions.ResourceTestIdentity, ActionIssue)
+		return
+	}
 	dryRun := false
 	for key, vals := range r.URL.Query() {
 		if key != "dryRun" {
@@ -428,11 +433,6 @@ func (s *Server) handleTestIdentityCleanup(w http.ResponseWriter, r *http.Reques
 	}
 	if len(bytes.TrimSpace(body)) > 0 {
 		BadRequest(w, "a cleanup takes no request body: the hub selects what it removes")
-		return
-	}
-	scope, ok := s.cleanupScopeFor(ctx, caller)
-	if !ok {
-		writeForbiddenStructured(w, "requires test_identity.issue permission", permissions.ResourceTestIdentity, ActionIssue)
 		return
 	}
 	// Its own bucket per issuer (or delegation), so a run's issuance does
